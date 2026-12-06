@@ -1,0 +1,36 @@
+name: macOS Apple Silicon
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/macos-arm64]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+          enable-cache: false
+      - name: Prepare native tools
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          df -h .
+          brew install autoconf@2.13 brotli fontconfig nasm cbindgen
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
+          uv python install 3.13
+      - name: Build SpiderMonkey and both TabBraid binaries
+        run: |
+          export AUTOCONF="$(brew --prefix autoconf@2.13)/bin/autoconf"
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
+          uv run --no-project --python 3.13 python tools/build.py --cache "$RUNNER_TEMP/tabbraid-engine" --jobs 3

@@ -61,8 +61,12 @@ def acquire(supplied=None, pin=PIN):
     return source
 
 
+def engine_library(pin=PIN):
+    return pin['soname'].removesuffix('.so') + '.dylib' if sys.platform == 'darwin' else pin['soname']
+
+
 def engine_outputs(obj, pin=PIN):
-    for name in ('dist/include/jsapi.h', 'dist/include/js-config.h', 'js/src/js-confdefs.h', 'dist/bin/' + pin['soname']):
+    for name in ('dist/include/jsapi.h', 'dist/include/js-config.h', 'js/src/js-confdefs.h', 'dist/bin/' + engine_library(pin)):
         if not (obj / name).is_file():
             raise ValueError(f'incomplete SpiderMonkey object directory: missing {obj / name}')
     config = (obj / 'dist/include/js-config.h').read_text()
@@ -152,8 +156,10 @@ def main():
         parser.error('--jobs must be positive')
     if args.fetch_only and (args.objdir or args.sdk):
         parser.error('--fetch-only needs source mode')
-    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
-        parser.error('initial bootstrap supports native Linux x86_64')
+    if (platform.system(), platform.machine()) not in {('Linux', 'x86_64'), ('Darwin', 'arm64')}:
+        parser.error('bootstrap supports native Linux x86_64 and macOS arm64')
+    if args.sdk and sys.platform == 'darwin':
+        parser.error('the binary SDK requires Linux x86_64; use the pinned source build on macOS')
     try:
         if args.sdk:
             build_runtime(sdk=args.sdk.resolve(strict=True))
