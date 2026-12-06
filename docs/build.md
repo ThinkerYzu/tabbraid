@@ -84,8 +84,9 @@ Parser and HarfBuzz objects are built automatically. Parser compiler failures st
 Use Xcode 26.5 with the macOS 26.5 SDK, a native arm64 Rust toolchain, Python 3.13, and Homebrew. Xcode 26.5 requires macOS Tahoe 26.2 or later. The executable deployment target is macOS 15.0. Install the build tools and the Fontconfig CLI used for font lookup.
 
 ```sh
-brew install brotli fontconfig nasm cbindgen
-MACOSX_DEPLOYMENT_TARGET=15.0 python3 tools/build.py
+brew install brotli fontconfig nasm cbindgen llvm lld
+export PATH="$(brew --prefix lld)/bin:$(brew --prefix llvm)/bin:$PATH"
+CC=/usr/bin/clang CXX=/usr/bin/clang++ MACOSX_DEPLOYMENT_TARGET=15.0 python3 tools/build.py
 ```
 
 Keep the engine cache while running source-built binaries. The macOS build links system libc++ and static Brotli, and loads the pinned SpiderMonkey dylib from the source build's object directory. Optional `MRT_BROTLI_PREFIX` selects a development installation outside Homebrew.

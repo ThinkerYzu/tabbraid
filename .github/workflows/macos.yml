@@ -37,7 +37,9 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
           df -h .
-          brew install brotli fontconfig nasm cbindgen
+          brew install brotli fontconfig nasm cbindgen llvm lld
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.95.0 --profile minimal
           rustup override set 1.95.0
           uv python install 3.13
@@ -45,24 +47,34 @@ jobs:
           revision=$(python3 -c 'import json; print(json.load(open("tools/engine/source.json"))["revision"])')
           echo "engine=$RUNNER_TEMP/tabbraid-engine/$revision/obj" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: source-cache
+        with:
+          path: firefox-source
+          key: mozilla-source-macos-arm64-${{ hashFiles('tools/engine/source.json') }}
+      - name: Fetch the pinned Mozilla source
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        run: uv run --no-project --python 3.13 python tools/build.py --fetch-only
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        with:
+          path: firefox-source
+          key: ${{ steps.source-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         id: engine-cache
         with:
-          path: |
-            firefox-source
-            ${{ runner.temp }}/tabbraid-engine
+          path: ${{ runner.temp }}/tabbraid-engine
           key: macos-arm64-engine-${{ steps.tools.outputs.xcode }}-${{ hashFiles('tools/engine/source.json', 'tools/build.py') }}
       - name: Build the pinned SpiderMonkey engine
         if: steps.engine-cache.outputs.cache-hit != 'true'
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
+          export CC=/usr/bin/clang CXX=/usr/bin/clang++
           uv run --no-project --python 3.13 python tools/build.py --engine-only \
             --cache "$RUNNER_TEMP/tabbraid-engine" --jobs 3
       - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         if: steps.engine-cache.outputs.cache-hit != 'true'
         with:
-          path: |
-            firefox-source
-            ${{ runner.temp }}/tabbraid-engine
+          path: ${{ runner.temp }}/tabbraid-engine
           key: ${{ steps.engine-cache.outputs.cache-primary-key }}
       - name: Build both TabBraid binaries
         env:
