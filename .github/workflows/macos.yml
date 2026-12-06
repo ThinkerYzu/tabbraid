@@ -41,7 +41,11 @@ jobs:
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.95.0 --profile minimal
-          rustup override set 1.95.0
+          rustc_path=$(rustup which --toolchain 1.95.0 rustc)
+          cargo_path=$(rustup which --toolchain 1.95.0 cargo)
+          echo "$(dirname "$rustc_path")" >> "$GITHUB_PATH"
+          echo "RUSTC=$rustc_path" >> "$GITHUB_ENV"
+          echo "CARGO=$cargo_path" >> "$GITHUB_ENV"
           uv python install 3.13
           echo "xcode=$(xcodebuild -version | paste -sd - - | tr ' ' '-')" >> "$GITHUB_OUTPUT"
           revision=$(python3 -c 'import json; print(json.load(open("tools/engine/source.json"))["revision"])')

@@ -22,7 +22,7 @@ unsafe fn malloc_usable_size(p: *mut u8) -> usize {
 #[cfg(not(target_os = "macos"))]
 mod linux;
 #[cfg(not(target_os = "macos"))]
-pub use linux::{arena_walk, split_unique, thread_stack};
+pub use linux::{ArenaWalk, arena_walk, split_unique, thread_stack};
 
 static RUST_LIVE: AtomicUsize = AtomicUsize::new(0);
 

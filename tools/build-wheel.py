@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -103,8 +104,16 @@ def stage_macos_binaries(package, engine, soname):
             raise ValueError(f"{binary.name}: expected only arm64, found {arch}")
         info = subprocess.check_output(["vtool", "-show-build", binary], text=True)
         minimum = next((line.split()[1] for line in info.splitlines() if line.strip().startswith("minos ")), None)
-        if not minimum or tuple(map(int, minimum.split("."))) > (15, 0):
-            raise ValueError(f"{binary.name}: unexpected minimum macOS version {minimum}")
+        target = tuple(map(int, MACOS_TARGET.split("."))) + (0,)
+        if not minimum:
+            raise ValueError(f"{binary.name}: missing minimum macOS version")
+        version = tuple(map(int, minimum.split(".")))
+        if version + (0,) * (len(target) - len(version)) > target:
+            raise ValueError(f"{binary.name}: minimum macOS version {minimum} exceeds {MACOS_TARGET}")
+        commands = subprocess.check_output(["otool", "-l", binary], text=True)
+        rpaths = re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.+?) \(offset", commands)
+        if rpaths != (["@loader_path/lib"] if binary == realsite else []):
+            raise ValueError(f"{binary.name}: unexpected loader search paths {rpaths}")
         dependencies = macos_dependencies(binary)
         if binary in (realsite, bundled_engine) and expected_engine not in dependencies:
             raise ValueError(f"{binary.name}: missing expected {expected_engine}")
