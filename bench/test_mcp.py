@@ -111,7 +111,12 @@ class Service(unittest.TestCase):
     def start(self, url=None):
         env = dict(os.environ, XDG_CACHE_HOME=str(self.root / "cache"), XDG_DATA_HOME=str(self.root / "data"))
         env.pop("DISPLAY", None) if not os.environ.get("VIEWER_BROWSER") else None
-        cmd = [sys.executable, str(ROOT / "tools" / "view.py"), "--mcp", "--profile", str(self.root / "profile")]
+        wheel = os.environ.get("MRT_TEST_WHEEL")
+        if wheel:
+            cmd = ["uvx", "--from", str(Path(wheel).resolve(strict=True)), "tabbraid"]
+        else:
+            cmd = [sys.executable, str(ROOT / "tools" / "view.py")]
+        cmd.extend(["--mcp", "--profile", str(self.root / "profile")])
         self.log = open(self.root / "service.log", "w")
         self.proc = subprocess.Popen(cmd + ([url] if url else []), env=env, stdout=subprocess.PIPE, stderr=self.log, text=True,
                                      cwd=str(self.root))

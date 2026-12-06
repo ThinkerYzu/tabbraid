@@ -1,6 +1,6 @@
 # Build and initial setup
 
-The default command downloads the pinned Mozilla source checkout when absent, builds SpiderMonkey locally, then builds the standalone viewer binaries. A separate SDK download is optional. The initial target is native Linux x86_64 with glibc and the GNU C++ ABI. This builds the JS engine, not Firefox's browser application.
+The default command downloads the pinned Mozilla source checkout when absent, builds SpiderMonkey locally, then builds the standalone viewer binaries. The source build supports native Linux x86_64 and Apple Silicon on macOS. A separate binary SDK is available for Linux builds. The build compiles SpiderMonkey and the standalone viewer.
 
 ## Automatic source checkout and build
 
@@ -28,6 +28,7 @@ python3 tools/build.py --fetch-only             # acquire source, no compilation
 python3 tools/build.py --jobs 4                 # limit engine compilation concurrency
 python3 tools/build.py --cache /path/to/cache   # choose object/tool storage
 python3 tools/build.py --source /path/to/source # existing clean checkout at the pinned revision
+python3 tools/build.py --engine-only           # build the pinned SpiderMonkey engine only
 python3 tools/build.py --objdir /path/to/obj-js # compatible engine already built
 python3 tools/build.py --sdk /path/to/sdk       # optional SDK, no source download or engine compile
 ```
@@ -77,6 +78,28 @@ Compression uses exact public libz-rs-sys/zlib-rs 0.6.8 crates with the existing
 Both modes produce `mrt-js/target/release/realsite` and `mrt-api/target/release/mrt-api`. Source builds load the engine from the cached object directory, which must be retained. SDK builds also stage `mrt-js/target/release/lib/libmozjs-154a1.so`; their JS binaries and tests load that engine via `$ORIGIN/lib:$ORIGIN/../lib`, without an SDK/producer absolute loader path. For SDK builds, keep `realsite` and its `lib/` directory together when moving them; `mrt-api` does not link libmozjs. The runtime does not need the SDK headers after compilation. An ordinary browser displays the viewer, with its own codecs and playback policies.
 
 Parser and HarfBuzz objects are built automatically. Parser compiler failures stop the build; its objects live in Cargo's output directory. The build script uses Clang by default for source builds; `CC`/`CXX` can override the compilers. SDK builds use `CXX` or `c++`. A rebuilt executable does not replace a running service; restart a service when you want it to use new code.
+
+## Build and test on Apple Silicon
+
+Use Xcode 26.5 with the macOS 26.5 SDK, a native arm64 Rust toolchain, Python 3.13, and Homebrew. Xcode 26.5 requires macOS Tahoe 26.2 or later. The executable deployment target is macOS 15.0. Install the build tools and the Fontconfig CLI used for font lookup.
+
+```sh
+brew install brotli fontconfig nasm cbindgen
+MACOSX_DEPLOYMENT_TARGET=15.0 python3 tools/build.py
+```
+
+Keep the engine cache while running source-built binaries. The macOS build links system libc++ and static Brotli, and loads the pinned SpiderMonkey dylib from the source build's object directory. Optional `MRT_BROTLI_PREFIX` selects a development installation outside Homebrew.
+
+Run the [macOS Apple Silicon workflow](../.github/workflows/macos.yml) to build on GitHub's arm64 macOS 26 runner with the pinned source's required SDK. The workflow checks MCP stdio with a local fixture, uses Firefox to exercise shared MCP and viewer control across tab closure and reconnection, and audits a `macosx_15_0_arm64` wheel. The macOS 15 runner downloads the artifact and reruns both checks through `uvx` outside the checkout.
+
+To use the extracted wheel, install Fontconfig and run:
+
+```sh
+brew install fontconfig
+uvx --from ./tabbraid-0.1.1rc1-py3-none-macosx_15_0_arm64.whl tabbraid --mcp-stdio
+```
+
+The wheel includes SpiderMonkey and links the remaining native dependencies from macOS. The API process's EGL/GLES WebGL backend and the Linux memory-analysis tools (USS/PSS, glibc arena reports, and forced pageout) are unavailable on macOS. The viewer can use system fonts found by Fontconfig.
 
 ## Build a viewer wheel for uvx
 

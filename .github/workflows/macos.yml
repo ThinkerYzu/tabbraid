@@ -14,9 +14,11 @@ permissions:
 
 jobs:
   native:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     env:
+      # The pinned Mozilla source requires SDK 26.5. The candidate still targets macOS 15.
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "15.0"
       CARGO_BUILD_JOBS: "3"
     steps:
@@ -33,6 +35,7 @@ jobs:
           test "$(uname -m)" = arm64
           sw_vers
           xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
           df -h .
           brew install brotli fontconfig nasm cbindgen
           rustup toolchain install 1.95.0 --profile minimal
@@ -116,17 +119,25 @@ jobs:
           name: tabbraid-macos-arm64-wheel
           path: ${{ runner.temp }}/wheel
       - name: Test the artifact through uvx outside the checkout
+        env:
+          VIEWER_BROWSER: "1"
+          MOZ_HEADLESS: "1"
         run: |
           test "$(uname -m)" = arm64
           sw_vers
           brew install fontconfig
+          if [[ ! -x /Applications/Firefox.app/Contents/MacOS/firefox ]]; then
+            brew install --cask firefox
+          fi
+          export FIREFOX_BIN=/Applications/Firefox.app/Contents/MacOS/firefox
+          "$FIREFOX_BIN" --version
           fixture=$(mktemp -d)
-          cp bench/test_mcp.py tools/requirements-mcp.txt "$fixture/"
+          cp bench/test_mcp.py bench/firefox_exit.py tools/requirements-mcp.txt "$fixture/"
           cd "$fixture"
           export UV_NO_CONFIG=1 UV_PYTHON=3.13
           uv venv --python 3.13 mcp
-          uv pip install --python mcp/bin/python -r requirements-mcp.txt
+          uv pip install --python mcp/bin/python -r requirements-mcp.txt marionette_driver==3.7.0
           wheels=("$RUNNER_TEMP/wheel/"*.whl)
           test "${#wheels[@]}" -eq 1
           export MRT_TEST_WHEEL="${wheels[0]}"
-          mcp/bin/python test_mcp.py Stdio -v
+          mcp/bin/python test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v
