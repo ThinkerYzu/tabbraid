@@ -31,6 +31,7 @@ struct MallInfo2 {
     keepcost: usize,
 }
 
+#[cfg(not(target_os = "macos"))]
 unsafe extern "C" {
     // bionic's mallinfo is mallinfo2 (the same struct of size_t, malloc.h)
     #[cfg_attr(target_os = "android", link_name = "mallinfo")]
@@ -41,6 +42,30 @@ unsafe extern "C" {
     fn fopen(path: *const std::ffi::c_char, mode: *const std::ffi::c_char) -> *mut std::ffi::c_void;
     fn fclose(stream: *mut std::ffi::c_void) -> i32;
     fn mallopt(param: i32, value: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut libc::malloc_zone_t, goal: usize) -> usize;
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn malloc_trim(_pad: usize) {
+    // A null zone applies pressure relief to every registered zone.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn mallinfo2() -> MallInfo2 {
+    let mut stats = std::mem::MaybeUninit::<libc::malloc_statistics_t>::uninit();
+    unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), stats.as_mut_ptr()) };
+    let stats = unsafe { stats.assume_init() };
+    MallInfo2 {
+        arena: stats.size_allocated,
+        uordblks: stats.size_in_use,
+        fordblks: stats.size_allocated.saturating_sub(stats.size_in_use),
+        ..Default::default()
+    }
 }
 
 /// Android's allocator (bionic's scudo) has no malloc_trim; M_PURGE_ALL gives its free pages back to
@@ -55,6 +80,7 @@ unsafe fn malloc_trim(_pad: usize) -> i32 {
 /// trimmed measurement: glibc's per-arena statistics (malloc_info's XML), then the thread count and a
 /// walk of every arena (procmem::arena_walk), for telling which arena and which kind of free chunk
 /// holds a run-to-run difference (GAPS A19), and what pins the pages that keep free bytes (GAPS B95).
+#[cfg(not(target_os = "macos"))]
 fn dump_malloc_info() {
     let Some(path) = std::env::var_os("MRT_MALLOC_INFO") else { return };
     // one file a process: a page's cross-origin frames run in realsites of their own
@@ -89,6 +115,7 @@ fn dump_malloc_info() {
 /// With 1 every thread allocates in the main arena, whose top chunk malloc_trim gives back; glibc's
 /// default gives the page's thread an arena of its own, whose top malloc_trim leaves resident, 1 to
 /// 30 MB that differ from run to run (GAPS A19; the default since the owner's SPEC decision 24).
+#[cfg(not(target_os = "macos"))]
 fn set_arena_max() {
     const M_ARENA_MAX: i32 = -8;
     let n = std::env::var("MRT_ARENA_MAX").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(1);
@@ -108,6 +135,7 @@ fn mb(b: usize) -> f64 {
 /// Then one line on stderr, `MRT_PAGEOUT {json}`: this process's smaps_rollup before and after (kB),
 /// and the process stays S seconds, so that the harness can read zram's use (dumpsys meminfo; zram's
 /// sysfs is closed to adb) while the pages are still in it.
+#[cfg(not(target_os = "macos"))]
 fn pageout(hold_s: u64) {
     pageout_now();
     std::thread::sleep(std::time::Duration::from_secs(hold_s));
@@ -115,6 +143,7 @@ fn pageout(hold_s: u64) {
 
 /// The MADV_PAGEOUT of `pageout` without the hold: also asked for by an interactive driver's wait
 /// answer (`pageout`, the background driver of task 9ccca), while the page stays hidden.
+#[cfg(not(target_os = "macos"))]
 fn pageout_now() {
     const MADV_PAGEOUT: i32 = 21;
     unsafe extern "C" {
@@ -159,6 +188,7 @@ fn pageout_now() {
 
 /// Unique memory (USS: Private_Clean + Private_Dirty) and PSS of this process, from smaps_rollup, as
 /// bench/firefox_realsites.py reads Firefox's processes.
+#[cfg(not(target_os = "macos"))]
 fn uss_pss() -> (usize, usize) {
     let mut uss = 0;
     let mut pss = 0;
@@ -173,6 +203,28 @@ fn uss_pss() -> (usize, usize) {
         }
     }
     (uss, pss)
+}
+
+#[cfg(target_os = "macos")]
+fn uss_pss() -> (usize, usize) {
+    (0, 0)
+}
+
+#[cfg(target_os = "macos")]
+fn pageout_now() {
+    eprintln!("MRT_PAGEOUT is unavailable on macOS");
+}
+
+#[cfg(target_os = "macos")]
+fn pageout(_hold_s: u64) {
+    pageout_now();
+}
+
+fn unique_memory() -> std::collections::BTreeMap<&'static str, usize> {
+    #[cfg(not(target_os = "macos"))]
+    return procmem::split_unique(procmem::thread_stack());
+    #[cfg(target_os = "macos")]
+    std::collections::BTreeMap::new()
 }
 
 /// The Rust heap and the whole malloc heap in use, in MB, at one step of the load.
@@ -597,11 +649,23 @@ impl LoopProfile {
 }
 
 /// The process's user and system CPU time so far, seconds (/proc/self/stat).
+#[cfg(not(target_os = "macos"))]
 fn cpu_s() -> f64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let fields: Vec<&str> = stat.rsplit_once(')').map_or("", |r| r.1).split_whitespace().collect();
     let ticks = |i: usize| fields.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
     (ticks(11) + ticks(12)) / 100.0
+}
+
+#[cfg(target_os = "macos")]
+fn cpu_s() -> f64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return 0.0;
+    }
+    let usage = unsafe { usage.assume_init() };
+    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0;
+    seconds(usage.ru_utime) + seconds(usage.ru_stime)
 }
 
 /// The interactive page's hibernation as its bridge tab is hidden and shown (task e83d, the tab's
@@ -815,6 +879,7 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
     // holds, without what layout flushes and loading freed
     unsafe { malloc_trim(0) };
     let (uss_trimmed, pss_trimmed) = uss_pss();
+    #[cfg(not(target_os = "macos"))]
     dump_malloc_info();
     // where the heap and the unique memory are (GAPS A16): the Rust heap, glibc's totals,
     // SpiderMonkey's whole runtime, and the unique memory split by mapping
@@ -822,7 +887,7 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         let m = unsafe { mallinfo2() };
         let rust = procmem::rust_heap();
         let console: usize = page.console().iter().map(|l| l.capacity()).sum();
-        let unique = procmem::split_unique(procmem::thread_stack());
+        let unique = unique_memory();
         let unique: Vec<String> = unique.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
         // the arena's arrays: removed nodes and replaced text stay in them (GAPS B10)
         let arena = {
@@ -915,7 +980,7 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
     unsafe { malloc_trim(0) };
     let (uss_pressure, _) = uss_pss();
     let pressure_unique = {
-        let unique = procmem::split_unique(procmem::thread_stack());
+        let unique = unique_memory();
         let unique: Vec<String> = unique.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
         unique.join(",")
     };
@@ -1070,8 +1135,9 @@ fn is_potentially_trustworthy(url: &str) -> bool {
 
 fn main() {
     // before SpiderMonkey starts: its wasm signal handlers keep this one as the handler to chain to
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
     crash_report::install();
+    #[cfg(not(target_os = "macos"))]
     set_arena_max();
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: realsite <document.html> <url> [--console] [--timer-limit MS] [--max-flushes N] [--render] [--origin O] [--secure-context 0|1] [--cross-origin-isolated 0|1] [--viewport W H] [--frame START_MS] [--interactive] [--content-type T] [--bytes]";
@@ -1137,7 +1203,7 @@ fn main() {
 /// glibc's backtrace_symbols_fd prints it (`realsite(+0x...)` offsets, resolved with
 /// `addr2line -fCe` or gdb's `info symbol` against the same build). The process then dies of the
 /// same signal, so its exit status and the driver's account of it do not change.
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod crash_report {
     use std::ffi::{c_int, c_void};
 

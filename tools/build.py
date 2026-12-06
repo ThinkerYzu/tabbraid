@@ -136,6 +136,10 @@ def build_runtime(obj=None, sdk=None):
     else:
         env.update(MRT_ENGINE_SOURCE='1', MRT_JS_OBJDIR=str(obj), JS=str(obj))
     env['CXX'] = os.environ.get('CXX', 'c++')
+    if sys.platform == 'darwin' and not env.get('MRT_BROTLI_PREFIX'):
+        env['MRT_BROTLI_PREFIX'] = subprocess.check_output(
+            ['brew', '--prefix', 'brotli'], text=True
+        ).strip()
     run(['cargo', 'build', '--release', '--locked', '--bin', 'realsite'], cwd=ROOT / 'mrt-js', env=env)
     run(['cargo', 'build', '--release', '--locked'], cwd=ROOT / 'mrt-api', env=env)
     print('Built mrt-js/target/release/realsite and mrt-api/target/release/mrt-api.')

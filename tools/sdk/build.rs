@@ -37,13 +37,18 @@ pub fn engine(root: &Path) -> Engine {
     let obj = PathBuf::from(std::env::var_os("MRT_JS_OBJDIR").or_else(|| std::env::var_os("JS"))
         .expect("MRT_ENGINE_SOURCE=1 requires MRT_JS_OBJDIR (or JS)"));
     let lib = obj.join("dist/bin");
+    let suffix = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        ".dylib"
+    } else {
+        ".so"
+    };
     let names: Vec<_> = std::fs::read_dir(&lib).expect("read engine dist/bin").filter_map(|e| {
         let name = e.ok()?.file_name().into_string().ok()?;
-        (name.starts_with("libmozjs-") && name.ends_with(".so")).then_some(name)
+        (name.starts_with("libmozjs-") && name.ends_with(suffix)).then_some(name)
     }).collect();
     assert_eq!(names.len(), 1, "expected exactly one shared libmozjs in dist/bin");
     Engine { include: obj.join("dist/include"), confdefs: obj.join("js/src/js-confdefs.h"),
-             lib, name: names[0][3..names[0].len()-3].into(), sdk: false }
+             lib, name: names[0][3..names[0].len()-suffix.len()].into(), sdk: false }
 }
 
 fn watch(path: &Path) {

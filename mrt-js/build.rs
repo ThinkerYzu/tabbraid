@@ -13,6 +13,8 @@ fn compiler() -> String {
 }
 
 fn main() {
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let cxx_runtime = if macos { "c++" } else { "stdc++" };
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let engine = sdk::engine(&dir.join(".."));
@@ -48,6 +50,11 @@ fn main() {
     // brotli's headers: the system's on the host, the tree's own copy (built by build-android.sh) on Android
     let brotli_include: Vec<String> = if android {
         vec!["-isystem".into(), Path::new(&objdir).join("../modules/brotli/include").display().to_string()]
+    } else if macos {
+        println!("cargo:rerun-if-env-changed=MRT_BROTLI_PREFIX");
+        let prefix = PathBuf::from(std::env::var_os("MRT_BROTLI_PREFIX").expect("MRT_BROTLI_PREFIX"));
+        println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
+        vec!["-isystem".into(), prefix.join("include").display().to_string()]
     } else {
         vec![]
     };
@@ -126,7 +133,7 @@ fn main() {
     } else {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", bin.display());
     }
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-link-lib=dylib={cxx_runtime}");
     // CompressionStream's brotli (dom/compression); its zlib is libz-rs-sys, a dependency
     for lib in ["brotlienc", "brotlidec"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
