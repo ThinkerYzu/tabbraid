@@ -3024,6 +3024,10 @@ mod tests {
         prefer_software();
         let mut gl = Gl::default();
         let r = run(&mut gl, json!([[1, 0, "$create", ["webgl", {"antialias": false}, 4, 4, 0], 0]]), None);
+        if cfg!(target_os = "macos") {
+            assert!(r["result"].is_null(), "the macOS backend must reject context creation");
+            return;
+        }
         // (MRT_GL_TEST=skip on a machine without EGL's surfaceless platform)
         if r["result"].is_null() && std::env::var("MRT_GL_TEST").as_deref() == Ok("skip") {
             return;

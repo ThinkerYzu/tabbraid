@@ -85,6 +85,8 @@ jobs:
           ENGINE_OBJDIR: ${{ steps.tools.outputs.engine }}
         run: |
           uv run --no-project --python 3.13 python tools/build.py --objdir "$ENGINE_OBJDIR"
+      - name: Check the macOS WebGL fallback
+        run: cargo test --release --locked --manifest-path mrt-api/Cargo.toml webgl::tests::draws_and_reads_back
       - name: Test MCP stdio and browser reconnect
         env:
           VIEWER_BROWSER: "1"
