@@ -1,4 +1,5 @@
 .github/workflows/sdk.yml
+.github/workflows/macos.yml
 .github/workflows/wheel.yml
 .gitignore
 LICENSE
@@ -455,6 +456,7 @@ mrt-js/src/flushrec.rs
 mrt-js/src/host.rs
 mrt-js/src/lib.rs
 mrt-js/src/procmem.rs
+mrt-js/src/procmem/linux.rs
 mrt-js/src/worker.rs
 mrt-js/tests/bindings.rs
 mrt-js/tools/build-android.sh

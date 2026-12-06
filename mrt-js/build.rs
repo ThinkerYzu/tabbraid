@@ -135,6 +135,12 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=dylib={cxx_runtime}");
     // CompressionStream's brotli (dom/compression); its zlib is libz-rs-sys, a dependency
+    if macos {
+        for lib in ["brotlienc", "brotlidec", "brotlicommon"] {
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
+        return;
+    }
     for lib in ["brotlienc", "brotlidec"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }

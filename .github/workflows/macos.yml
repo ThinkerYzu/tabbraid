@@ -1,6 +1,11 @@
 name: macOS Apple Silicon
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: PEP 440 version for the candidate wheel
+        default: "0.1.1rc1"
+        required: true
   push:
     branches: [ci/macos-arm64]
 
@@ -11,6 +16,9 @@ jobs:
   native:
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_BUILD_JOBS: "3"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -33,3 +41,68 @@ jobs:
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
           uv run --no-project --python 3.13 python tools/build.py --cache "$RUNNER_TEMP/tabbraid-engine" --jobs 3
+      - name: Test MCP stdio and browser reconnect
+        env:
+          VIEWER_BROWSER: "1"
+          MOZ_HEADLESS: "1"
+        run: |
+          if [[ ! -x /Applications/Firefox.app/Contents/MacOS/firefox ]]; then
+            brew install --cask firefox
+          fi
+          export FIREFOX_BIN=/Applications/Firefox.app/Contents/MacOS/firefox
+          "$FIREFOX_BIN" --version
+          uv venv --python 3.13 "$RUNNER_TEMP/mcp"
+          uv pip install --python "$RUNNER_TEMP/mcp/bin/python" -r tools/requirements-mcp.txt \
+            ./firefox-source/testing/marionette/client
+          "$RUNNER_TEMP/mcp/bin/python" bench/test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v
+      - name: Assemble and audit the macOS wheel
+        env:
+          VERSION: ${{ inputs.version || '0.1.1rc1' }}
+        run: |
+          revision=$(python3 -c 'import json; print(json.load(open("tools/engine/source.json"))["revision"])')
+          engine="$RUNNER_TEMP/tabbraid-engine/$revision/obj"
+          for crate in mrt-js mrt-api; do
+            cargo fetch --locked --target aarch64-apple-darwin --manifest-path "$crate/Cargo.toml"
+          done
+          python3 tools/wheel-notices.py "$RUNNER_TEMP/notices" --mozilla-source firefox-source \
+            --engine-objdir "$engine"
+          python3 tools/build-wheel.py --version "$VERSION" --mozilla-source firefox-source \
+            --engine-objdir "$engine" --additional-licenses "$RUNNER_TEMP/notices" --out-dir "$RUNNER_TEMP/wheel"
+          uvx --from twine==6.2.0 twine check --strict "$RUNNER_TEMP/wheel/"*.whl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tabbraid-macos-arm64-wheel
+          path: ${{ runner.temp }}/wheel/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
+  installed-wheel:
+    needs: native
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tabbraid-macos-arm64-wheel
+          path: ${{ runner.temp }}/wheel
+      - name: Test the artifact through uvx outside the checkout
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          brew install fontconfig
+          fixture=$(mktemp -d)
+          cp bench/test_mcp.py tools/requirements-mcp.txt "$fixture/"
+          cd "$fixture"
+          export UV_NO_CONFIG=1 UV_PYTHON=3.13
+          uv venv --python 3.13 mcp
+          uv pip install --python mcp/bin/python -r requirements-mcp.txt
+          wheels=("$RUNNER_TEMP/wheel/"*.whl)
+          test "${#wheels[@]}" -eq 1
+          export MRT_TEST_WHEEL="${wheels[0]}"
+          mcp/bin/python test_mcp.py Stdio -v

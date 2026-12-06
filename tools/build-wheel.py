@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Build a Linux x86_64 wheel from the compiled standalone viewer."""
+"""Build a platform wheel from the compiled standalone viewer."""
 import argparse
 import ast
 import hashlib
@@ -13,11 +13,12 @@ import subprocess
 import sys
 import tempfile
 
-from build import validate_source
+from build import engine_library, validate_source
 
 ROOT = Path(__file__).resolve().parents[1]
 REALSITE = Path("mrt-js/target/release/realsite")
 API = Path("mrt-api/target/release/mrt-api")
+MACOS_TARGET = "15.0"
 SOURCE_URL = "https://github.com/ThinkerYzu/tabbraid"
 FILES = (
     "tools/view.py",
@@ -82,6 +83,44 @@ def stage_binaries(package, engine, soname):
     linked_libraries(package / API)
 
 
+def macos_dependencies(binary):
+    output = subprocess.check_output(["otool", "-L", binary], text=True)
+    return [line.strip().split(" (", 1)[0] for line in output.splitlines()[1:]]
+
+
+def stage_macos_binaries(package, engine, soname):
+    for relative in (REALSITE, API):
+        copy_file(ROOT / relative, package / relative)
+    realsite, api = package / REALSITE, package / API
+    bundled_engine = realsite.parent / "lib" / soname
+    copy_file(engine, bundled_engine)
+    subprocess.run(["install_name_tool", "-rpath", engine.parent, "@loader_path/lib", realsite], check=True)
+
+    expected_engine = "@rpath/" + soname
+    for binary in (realsite, api, bundled_engine):
+        arch = subprocess.check_output(["lipo", "-archs", binary], text=True).strip()
+        if arch != "arm64":
+            raise ValueError(f"{binary.name}: expected only arm64, found {arch}")
+        info = subprocess.check_output(["vtool", "-show-build", binary], text=True)
+        minimum = next((line.split()[1] for line in info.splitlines() if line.strip().startswith("minos ")), None)
+        if not minimum or tuple(map(int, minimum.split("."))) > (15, 0):
+            raise ValueError(f"{binary.name}: unexpected minimum macOS version {minimum}")
+        dependencies = macos_dependencies(binary)
+        if binary in (realsite, bundled_engine) and expected_engine not in dependencies:
+            raise ValueError(f"{binary.name}: missing expected {expected_engine}")
+        external = [link for link in dependencies
+                    if link != expected_engine and not link.startswith(("/usr/lib/", "/System/Library/"))]
+        if external:
+            raise ValueError(f"{binary.name}: wheel has external dependencies {external}")
+        subprocess.run(["strip", "-S", binary], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", binary], check=True)
+        subprocess.run(["codesign", "--verify", binary], check=True)
+        print(f"{binary.name}: {arch}, minimum macOS {minimum}, links {', '.join(dependencies)}")
+    # The missing-argument diagnostic proves dyld loaded the staged engine before main ran.
+    probe = subprocess.run([realsite], capture_output=True, check=False, timeout=10)
+    if b"usage: realsite" not in probe.stderr:
+        raise ValueError(probe.stderr.decode(errors="replace"))
+
 def file_digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -142,7 +181,7 @@ def stage_notices(stage, args, engine, pin):
     )
 
 
-def stage_metadata(stage, version):
+def stage_metadata(stage, version, macos):
     requirements = (ROOT / "tools/requirements-mcp.txt").read_text().splitlines()
     dependencies = [line for line in requirements if line and not line.startswith("#")]
     license_files = ["LICENSE", *sorted(
@@ -150,12 +189,14 @@ def stage_metadata(stage, version):
         for path in (stage / "licenses").rglob("*")
         if path.is_file()
     )]
-    (stage / "README.md").write_text("""# TabBraid
+    wheel_platform = "macosx_15_0_arm64" if macos else "linux_x86_64"
+    baseline = f"macOS {MACOS_TARGET} or newer on Apple Silicon" if macos else "Linux x86_64 with glibc 2.39 or newer"
+    (stage / "README.md").write_text(f"""# TabBraid
 
 TabBraid is a standalone web viewer with a Model Context Protocol (MCP) server.
 
 Run the stdio server with `uvx tabbraid --mcp-stdio`. The wheel supports
-Linux x86_64 with glibc 2.39 or newer and Python 3.11 or newer. Install
+{baseline} and Python 3.11 or newer. Install
 Fontconfig and system fonts for text layout.
 
 See the [source repository](https://github.com/ThinkerYzu/tabbraid) for
@@ -189,22 +230,24 @@ packages = ["mini_runtime"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
 """)
-    (stage / "hatch_build.py").write_text("""\
+    (stage / "hatch_build.py").write_text(f"""\
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 
 class CustomBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
         build_data["pure_python"] = False
-        build_data["tag"] = "py3-none-linux_x86_64"
+        build_data["tag"] = "py3-none-{wheel_platform}"
 """)
 
 
 def build(args):
     pin = json.loads((ROOT / "tools/engine/source.json").read_text())
-    engine = linked_libraries(ROOT / REALSITE).get(pin["soname"])
-    if engine is None:
-        raise ValueError(f"{REALSITE} does not link the pinned engine {pin['soname']}")
+    macos = sys.platform == "darwin"
+    soname = engine_library(pin)
+    engine = args.engine_objdir / "dist/bin" / soname if macos else linked_libraries(ROOT / REALSITE).get(soname)
+    if engine is None or not engine.is_file():
+        raise ValueError(f"{REALSITE} requires the pinned engine {soname}")
     with tempfile.TemporaryDirectory(prefix="mini-runtime-wheel-") as temp:
         stage = Path(temp)
         package = stage / "mini_runtime"
@@ -214,8 +257,11 @@ def build(args):
         (package / "tools/__init__.py").touch()
 
         stage_notices(stage, args, engine, pin)
-        stage_binaries(package, engine, pin["soname"])
-        stage_metadata(stage, args.version)
+        if macos:
+            stage_macos_binaries(package, engine, soname)
+        else:
+            stage_binaries(package, engine, soname)
+        stage_metadata(stage, args.version, macos)
         subprocess.run(["uv", "build", "--no-config", "--wheel", "--no-create-gitignore",
                         "--out-dir", args.out_dir.resolve(), stage], check=True)
 
@@ -228,9 +274,16 @@ def main():
     notices = parser.add_mutually_exclusive_group()
     notices.add_argument("--mozilla-source", type=Path, help="verify this checkout against the linked engine's configured source")
     notices.add_argument("--sdk", type=Path, help="the pinned SDK used to build realsite")
+    parser.add_argument("--engine-objdir", type=lambda path: Path(path).resolve(),
+                        help="the configured SpiderMonkey object directory used by the macOS build")
     args = parser.parse_args()
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        parser.error("wheel assembly supports native Linux x86_64")
+    host = (platform.system(), platform.machine())
+    if host not in {("Linux", "x86_64"), ("Darwin", "arm64")}:
+        parser.error("wheel assembly supports native Linux x86_64 and macOS arm64")
+    if host[0] == "Darwin" and (not args.engine_objdir or args.sdk):
+        parser.error("macOS wheel assembly requires --engine-objdir from the pinned source build")
+    if host[0] == "Linux" and args.engine_objdir:
+        parser.error("Linux wheel assembly discovers the engine from realsite")
     if args.additional_licenses and not args.additional_licenses.is_dir():
         parser.error("--additional-licenses must point to a directory")
     try:
