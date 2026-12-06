@@ -89,6 +89,8 @@ export PATH="$(brew --prefix lld)/bin:$(brew --prefix llvm)/bin:$PATH"
 CC=/usr/bin/clang CXX=/usr/bin/clang++ MACOSX_DEPLOYMENT_TARGET=15.0 python3 tools/build.py
 ```
 
+If you use a rustup installation whose proxy confuses Mozilla configure, point it directly to the selected toolchain with `export RUSTC="$(rustup which rustc)" CARGO="$(rustup which cargo)"`. The hosted build uses Rust 1.95.0 this way.
+
 Keep the engine cache while running source-built binaries. The macOS build links system libc++ and static Brotli, and loads the pinned SpiderMonkey dylib from the source build's object directory. Optional `MRT_BROTLI_PREFIX` selects a development installation outside Homebrew.
 
 Run the [macOS Apple Silicon workflow](../.github/workflows/macos.yml) to build on GitHub's arm64 macOS 26 runner with the pinned source's required SDK. The workflow checks MCP stdio with a local fixture, uses Firefox to exercise shared MCP and viewer control across tab closure and reconnection, and audits a `macosx_15_0_arm64` wheel. The macOS 15 runner downloads the artifact and reruns both checks through `uvx` outside the checkout.

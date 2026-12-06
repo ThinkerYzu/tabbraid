@@ -305,12 +305,10 @@ class Stdio(Service):
         else:
             command = sys.executable
             args = [str(ROOT / "tools/view.py"), *args]
-        return StdioServerParameters(
-            command=command,
-            args=args,
-            cwd=self.root,
-            env={"XDG_CACHE_HOME": str(self.root / "cache"), "XDG_DATA_HOME": str(self.root / "data")},
-        )
+        env = {"XDG_CACHE_HOME": str(self.root / "cache"), "XDG_DATA_HOME": str(self.root / "data")}
+        if wheel and os.environ.get("UV_CACHE_DIR"):
+            env["UV_CACHE_DIR"] = os.environ["UV_CACHE_DIR"]
+        return StdioServerParameters(command=command, args=args, cwd=self.root, env=env)
 
     def assert_profile_released(self):
         with (self.root / "profile/.viewer.lock").open("a") as lock:
@@ -400,9 +398,15 @@ class Stdio(Service):
 
     def test_eof_during_initial_fetch(self):
         with socket.create_server(("127.0.0.1", 0)) as server:
-            server.settimeout(10)
+            server.settimeout(30)
             with self.launch(f"http://127.0.0.1:{server.getsockname()[1]}/pending") as process:
-                connection, _ = server.accept()
+                try:
+                    connection, _ = server.accept()
+                except TimeoutError:
+                    status = process.poll()
+                    if status is not None:
+                        self.fail(f"launcher exited {status}: {process.stderr.read().decode(errors='replace')}")
+                    self.fail("launcher did not connect to the fixture within 30 seconds")
                 with connection:
                     process.stdin.close()
                     self.assert_clean_exit(process)
