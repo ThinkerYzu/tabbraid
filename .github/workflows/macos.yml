@@ -25,12 +25,11 @@ jobs:
           sw_vers
           xcodebuild -version
           df -h .
-          brew install autoconf@2.13 brotli fontconfig nasm cbindgen
+          brew install brotli fontconfig nasm cbindgen
           rustup toolchain install 1.95.0 --profile minimal
           rustup override set 1.95.0
           uv python install 3.13
       - name: Build SpiderMonkey and both TabBraid binaries
         run: |
-          export AUTOCONF="$(brew --prefix autoconf@2.13)/bin/autoconf"
           export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
           uv run --no-project --python 3.13 python tools/build.py --cache "$RUNNER_TEMP/tabbraid-engine" --jobs 3
