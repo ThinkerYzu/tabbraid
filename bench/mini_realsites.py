@@ -57,7 +57,7 @@ MRT_ADB=1           the runtime on a phone (task 6da8, bench/mrt_phone.py): real
                     runtime pages its anonymous memory out into zram and stays S seconds, while zram's use is read
 VIEWER_HTTP=127.0.0.1:8765  keep one runtime alive and serve an attachable HTTP viewer (ONLY=name).
                     Implies NO_FIREFOX=1 and API_PROCESS=all; open the printed VIEWER_URL in any browser.
-MRT_DIRECT_FETCH=0  use the Python fetch route for the standalone viewer. Headless-only runs opt in with 1.
+MRT_DIRECT_FETCH=0  route the standalone viewer’s fetch and image jobs through Python. Headless-only runs opt in with 1.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
 VIEWER_CONTROL=FILE  with VIEWER_HTTP: runtime control (bench/runtime_control.py). The listener starts
                     before any runtime and outlives it; ONLY/EXTRA_SITES name an optional first page,
@@ -2430,10 +2430,11 @@ class Frames:
 
     def read_request(self, rt, line):
         req = json.loads(line)
-        calls = req.pop("directFetchCalls", 0)
+        fetch_calls = req.pop("directFetchCalls", 0)
+        image_calls = req.pop("directImageCalls", 0)
         reports = req.pop("directFetchReports", ())
-        if calls or reports:
-            self.report_fetch(rt, calls, reports)
+        if fetch_calls or image_calls or reports:
+            self.report_direct_jobs(rt, fetch_calls, image_calls, reports)
         return req
 
     def serve_frame(self, rt):
@@ -3538,14 +3539,27 @@ def run(name, url, app=None):
             if observer is not None and (rt is frames.page or rt in frames.runtimes[1:]):
                 observer.request_outcome(rt.id, req["op"], req, reply)
 
-        def report_fetch(rt, calls, reports):
-            requests["fetch"] = requests.get("fetch", 0) + calls
+        def log_image(rt, req, reply):
+            ok = reply.get("ok") or {}
+            if req.get("call") == "cancel" or ok.get("pending"):
+                return
+            rt.fetches.write(json.dumps({"t": req.get("t"), "method": "IMAGE", "url": req.get("url"), "job": req.get("id"),
+                                         "ok": ok.get("ok"), "size": [ok.get("width"), ok.get("height")],
+                                         "ms": ok.get("ms"), "err": reply.get("err")}) + "\n")
+
+        def report_direct_jobs(rt, fetch_calls, image_calls, reports):
+            for op, count in (("fetch", fetch_calls), ("image", image_calls)):
+                if count:
+                    requests[op] = requests.get(op, 0) + count
             for report in reports:
                 req, reply = report["request"], report["reply"]
-                log_fetch(rt, req, reply)
+                if req["op"] == "fetch":
+                    log_fetch(rt, req, reply)
+                else:
+                    log_image(rt, req, reply)
                 request_outcome(rt, req, reply)
 
-        frames.report_fetch = report_fetch
+        frames.report_direct_jobs = report_direct_jobs
 
         def serve(rt, req):
             """A request of runtime `rt` that is not about the merged event loop: its reply."""
@@ -3604,11 +3618,8 @@ def run(name, url, app=None):
                     log_fetch(rt, req, reply)
                 elif req["op"] == "ws" and req.get("call") == "open":
                     log_ws(rt, req, reply)
-                elif req["op"] == "image" and req.get("call") != "cancel" and not (reply.get("ok") or {}).get("pending"):
-                    # (B218: a live job's start and its unfinished polls are not logged; its last poll is, without a URL)
-                    ok = reply.get("ok") or {}
-                    rt.fetches.write(json.dumps({"t": req.get("t"), "method": "IMAGE", "url": req.get("url"), "job": req.get("id"), "ok": ok.get("ok"),
-                                                 "size": [ok.get("width"), ok.get("height")], "ms": ok.get("ms"), "err": reply.get("err")}) + "\n")
+                elif req["op"] == "image":
+                    log_image(rt, req, reply)
                 return reply
             if req["op"] == "bridgeDrop":
                 # the page's bridge tab dropped (SPEC decision 14), and the API processes before it; a

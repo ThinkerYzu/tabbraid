@@ -46,7 +46,7 @@ SITE = {
     "app.html": """<!doctype html><title>app</title>
 <input id=q><button id=go>go</button><ul id=list></ul><a id=next href="next.html">next</a>
 <iframe id=kid src="http://127.0.0.1:@PORT@/kid.html" width=300 height=100></iframe>
-<div style="height:3000px">tall</div>
+<img src="/missing-image.gif" alt=""><div style="height:3000px">tall</div>
 <script>
 window.appState = {clicks: 0, loads: (window.appState ? 1 : 0)};
 document.getElementById('go').addEventListener('click', () => {
@@ -560,6 +560,8 @@ class Headless(Service):
             self.assertIn(("console", False, "kid error"), kinds)
             self.assertTrue(any(e["kind"] == "request_failed" and e["url"].endswith("/missing.json") and e.get("status") == 404
                                 for e in entries), entries)
+            self.assertTrue(any(e["kind"] == "request_failed" and e.get("resource") == "image"
+                                and (e.get("url") or "").endswith("/missing-image.gif") for e in entries), entries)
             self.assertEqual([e["seq"] for e in entries], sorted(e["seq"] for e in entries))
 
             # --- cooperative deadline and cancellation; the runtime lives on ---

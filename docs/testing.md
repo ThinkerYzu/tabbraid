@@ -116,7 +116,7 @@ The socket carries the same calls with about a fifth of the bytes when idle and 
 
 ## Direct fetch pilot
 
-The standalone viewer and its MCP launch modes route fetch job start, poll and cancel directly to the API process by default. The launcher loads navigation documents, handles other bridge calls and supervises both processes. Set `MRT_DIRECT_FETCH=0` to route fetch jobs through Python. Headless-only runs opt in with `MRT_DIRECT_FETCH=1`.
+The standalone viewer and its MCP launch modes route live fetch and image job start, poll and cancel directly to the API process by default. The launcher loads navigation documents, handles other bridge calls and supervises both processes. Set `MRT_DIRECT_FETCH=0` to route those jobs through Python. Headless-only runs opt in with `MRT_DIRECT_FETCH=1`.
 
 Run both paths against the checked-in frame-load fixture after building both release binaries:
 
@@ -126,7 +126,7 @@ env -u MRT_DIRECT_FETCH MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py 
 (cd mrt-api && cargo test --release fetch_jobs)
 ```
 
-The fixture checks concurrent fetches from 16 cross-site frame runtimes, cookie isolation, a CORS failure, cancellation, pending work during a navigation, fetch from the replacement document and socket directory cleanup. It reports the top-level document's fetch call p50 and p95, total time blocked on fetch calls, and task count and wall time at or above 30 ms. Compare alternating runs under the same host load. The native job suite checks that closing a direct connection revokes its handles and removes its queued jobs. Already-running transfers retain their existing fetch deadline.
+The fixture checks concurrent fetches from 16 cross-site frame runtimes, cookie isolation, a CORS failure, decoded image sizes, broken and replaced images, both job types’ cancellation, pending work during a navigation, fetch from the replacement document and socket directory cleanup. It reports the top-level document's fetch call p50 and p95, total time blocked on fetch calls, and task count and wall time at or above 30 ms. Compare alternating runs under the same host load. The native job suite checks that closing a direct connection revokes its handles and removes its queued jobs. Already-running transfers retain their existing fetch deadline.
 
 ## Service discovery runs
 

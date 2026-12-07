@@ -9,7 +9,7 @@ flowchart LR
     Browser[Browser: sandboxed viewer] <-->|HTTP snapshots and input| Driver[Python driver and HTTP service]
     Driver <-->|requests and replies| Runtime[realsite: JavaScript, DOM, style, layout]
     Driver <-->|document loading and other API calls| API[mrt-api: network, storage, crypto, WebGL]
-    Runtime <-->|live fetch jobs over a private Unix socket| API
+    Runtime <-->|live fetch and image jobs over a private Unix socket| API
     API <--> Network[Page servers]
     API <--> Store[Partitioned SQLite stores]
 ```
@@ -20,7 +20,7 @@ flowchart LR
 
 `mrt-api` handles supported browser APIs without a privileged Firefox tab: HTTP requests, WebSockets, cookies, storage, cryptography, environment answers, image metadata, permissions and native WebGL. Stores are partitioned by site and top-level site. Original page URLs and origins govern API requests; attaching a viewer does not change that origin. The native process supplies a built-in desktop environment, also exported through `mrt-api --default-env` for the driver's initial viewport and network identity. Explicit `API_ENV` selects an optional comparison recording.
 
-In the standalone viewer and its MCP modes, `realsite` starts, polls and cancels live fetch jobs directly in `mrt-api`. The driver grants the document a private Unix socket connection scoped to its site, top-level partition and document policy. When the document disconnects, the API process releases its job handles and removes its queued jobs. Python handles document loads and other API calls. Set `MRT_DIRECT_FETCH=0` to forward live fetch jobs through Python as well.
+In the standalone viewer and its MCP modes, `realsite` starts, polls and cancels live fetch and image jobs directly in `mrt-api`. The driver grants the document a private Unix socket connection scoped to its site, top-level partition and document policy. When the document disconnects, the API process releases its job handles and removes its queued jobs. Python handles document loads and other API calls. Set `MRT_DIRECT_FETCH=0` to forward those jobs through Python as well.
 
 The browser adapter rebuilds a sandboxed document from runtime snapshots and incremental changes. Page scripts do not execute there. The browser supplies painting, user input and media playback. Native WebGL runs in the API process; the viewer replays commands to display graphics. The displayed document still has the service's origin, so browser resource behavior is not identical to loading the original site directly.
 

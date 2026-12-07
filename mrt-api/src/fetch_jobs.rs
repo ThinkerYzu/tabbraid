@@ -14,10 +14,11 @@ const LIMIT: usize = 16;
 const HOST_LIMIT: usize = 6;
 // Handles a page may hold before a start is refused; only a page that never polls gets here.
 const PENDING_LIMIT: usize = 4096;
-type Owner = (String, String, bool, String, Option<String>);
+type Owner = (String, String, bool, String, Option<DirectOwner>);
+type DirectOwner = (String, String); // connection token and operation
 fn owner(req: &Value, connection: Option<&str>) -> Owner {
     let text = |k: &str| req[k].as_str().unwrap_or("").to_owned();
-    (text("site"), text("top"), req["ancestor"].as_bool().unwrap_or(false), text("origin"), connection.map(str::to_owned))
+    (text("site"), text("top"), req["ancestor"].as_bool().unwrap_or(false), text("origin"), connection.map(|token| (token.to_owned(), text("op"))))
 }
 fn host(req: &Value) -> String {
     let url = url::Url::parse(req["url"].as_str().unwrap_or(""));
@@ -122,7 +123,7 @@ impl Jobs {
 
     pub fn disconnect(&mut self, connection: &str) {
         let ids: std::collections::HashSet<_> = self.jobs.iter()
-            .filter(|(_, job)| job.owner.4.as_deref() == Some(connection))
+            .filter(|(_, job)| job.owner.4.as_ref().is_some_and(|(token, _)| token == connection))
             .map(|(id, _)| id.clone())
             .collect();
         self.jobs.retain(|id, _| !ids.contains(id));
@@ -330,6 +331,9 @@ mod tests {
         poll["id"] = ids[0].clone();
         assert!(handle_shared(&jobs, &poll, &stores, Some("next")).unwrap_err().contains("wrong fetch owner"));
         assert!(handle_shared(&jobs, &poll, &stores, None).is_err());
+        let mut wrong_api = poll.clone();
+        wrong_api["op"] = json!("image");
+        assert!(handle_shared(&jobs, &wrong_api, &stores, Some("old")).unwrap_err().contains("wrong fetch owner"));
         jobs.lock().unwrap().disconnect("old");
         assert!(handle_shared(&jobs, &poll, &stores, Some("old")).unwrap_err().contains("unknown fetch job"));
         {

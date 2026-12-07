@@ -1411,9 +1411,10 @@ class Runtime(unittest.TestCase):
                     try: self.wfile.write(bytes([255, 0, 65]))
                     except (BrokenPipeError, ConnectionResetError): pass
                     return
-                if self.path.startswith("/slow-image.gif?"):
-                    # a 3x2 GIF; the runtime's request (not the viewer browser's) waits for the test
-                    if "MiniRuntime/" in self.headers.get("User-Agent", ""):
+                if self.path.startswith(("/slow-image.gif?", "/fetch-pilot-image.gif?")):
+                    # A 3x2 GIF. Hold the runtime's slow and replaced image requests.
+                    held = self.path.startswith("/slow-image.gif?") or self.path.endswith("?cancel")
+                    if held and "MiniRuntime/" in self.headers.get("User-Agent", ""):
                         runtime.image_requested.set()
                         runtime.image_release.wait(10)
                     gif = base64.b64decode("R0lGODlhAwACAIAAAP///wAAACH5BAEAAAAALAAAAAADAAIAAAICjF8AOw==")
@@ -1823,7 +1824,7 @@ class Runtime(unittest.TestCase):
         return out
 
     def test_direct_fetch_frame_load(self):
-        """Replay fixed overlapping browser fetches and check routing, policy and navigation."""
+        """Replay overlapping fetch and image jobs and check routing, policy and navigation."""
         route = "direct" if os.environ.get("MRT_DIRECT_FETCH", "1") == "1" else "driver"
         logs = self.root / "logs"
         def result(elements):
@@ -1841,6 +1842,8 @@ class Runtime(unittest.TestCase):
 
         self.call("stop", {})
         self.assertEqual(self.proc.wait(timeout=10), 0)
+        summary = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertGreaterEqual(summary["requests"]["image"], 6)
         self.assertFalse(list((self.root / "ipc").glob("mrt-fetch-*")))
         main = (logs / "demo.log").read_text()
         page = [float(ms) for ms in re.findall(rf"mrt-fetch-rtt {route} \w+ ([\d.]+)", main)]
@@ -1849,6 +1852,13 @@ class Runtime(unittest.TestCase):
         self.assertGreaterEqual(sum(f"mrt-fetch-rtt {route} start" in f.read_text() for f in frames), 16)
         self.assertIn(f"mrt-fetch-rtt {route} start", (logs / "demo-nav1.log").read_text())
         self.assertIn(f"mrt-fetch-rtt {route} cancel", main)
+        for call in ("start", "poll", "cancel"):
+            self.assertIn(f"mrt-image-rtt {route} {call}", main)
+        self.assertTrue(self.image_requested.is_set())
+        requests = [json.loads(line) for line in (logs / "demo-requests.jsonl").read_text().splitlines()]
+        images = [item for item in requests if item["method"] == "IMAGE"]
+        self.assertTrue(any(item["ok"] is True and item["size"] == [3, 2] for item in images))
+        self.assertTrue(any(item["ok"] is False for item in images))
         self.assertNotIn("direct fetch:", main)
         stalls = [int(ms) for ms in re.findall(r"trace \d+: task (\d+) ms", main) if int(ms) >= 30]
         page.sort()

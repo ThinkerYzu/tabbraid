@@ -267,12 +267,14 @@
     else if (op === "env") req = { ...req, secure: global.isSecureContext, isolated: global.crossOriginIsolated };
     // the wait for the answer is not the page's time (prelude.js clockNow): Firefox answers in process
     const sent = bridgeWallNow();
-    const liveFetch = op === "fetch" && (req.call === "start" || req.call === "poll" || req.call === "cancel");
-    if (liveFetch && !fetchDocument) {
+    const liveJob = (op === "fetch" || op === "image") &&
+      (req.call === "start" || req.call === "poll" || req.call === "cancel");
+    if (liveJob && !fetchDocument) {
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
-    const answer = __mrtBridge((liveFetch ? "!" + req.call + "/" + fetchDocument + ":" : "") + bridgeEncode(req));
+    const marker = liveJob ? "!" + (op === "image" ? "image-" : "") + req.call + "/" + fetchDocument + ":" : "";
+    const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);
     if (reply && bridgeOwn(reply, "bridgeNew") && reply.bridgeNew !== undefined) {

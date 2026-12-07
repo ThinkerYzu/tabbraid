@@ -1,4 +1,4 @@
-//! The launcher's control pipe grants access to fetch jobs on a private Unix socket.
+//! The launcher's control pipe grants access to fetch and image jobs on a private Unix socket.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -132,10 +132,13 @@ fn dispatch(
     sockets: &Mutex<Sockets>,
     token: &str,
 ) -> (Value, Value) {
-    if req["op"] != "fetch" || !matches!(req["call"].as_str(), Some("start" | "poll" | "cancel")) {
+    let is_fetch = req["op"] == "fetch";
+    if !(is_fetch || req["op"] == "image")
+        || !matches!(req["call"].as_str(), Some("start" | "poll" | "cancel"))
+    {
         return (
             Value::Null,
-            json!({"err": "mrt-api: direct channel accepts fetch jobs only"}),
+            json!({"err": "mrt-api: direct channel accepts fetch and image jobs only"}),
         );
     }
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
@@ -160,6 +163,7 @@ fn dispatch(
             // Live fetch jobs report took=0. Match the launcher's fetch_reply shape.
             if let Some(fields) = reply
                 .as_object_mut()
+                .filter(|_| is_fetch)
                 .filter(|fields| fields.get("pending") != Some(&Value::Bool(true)))
             {
                 fields.shift_remove("took");
@@ -175,12 +179,13 @@ fn dispatch(
         Value::Null
     } else {
         json!({
-            "request": {"op": "fetch", "call": req["call"], "url": req["url"], "id": req["id"],
+            "request": {"op": req["op"], "call": req["call"], "url": req["url"], "id": req["id"],
                         "method": req["method"], "headers": req["headers"].as_array().map(|hs|
                             hs.iter().filter_map(|h| h[0].as_str().map(|name| [name, ""])).collect::<Vec<_>>()),
                         "script": req["script"], "t": req["t"]},
             "reply": {"err": reply["err"], "ok": {"job": ok["job"], "url": ok["url"], "pending": ok["pending"],
-                                                 "status": ok["status"], "ms": ok["ms"]}}
+                                                 "status": ok["status"], "ms": ok["ms"], "ok": ok["ok"],
+                                                 "width": ok["width"], "height": ok["height"]}}
         })
     };
     if !report.is_null() && reply.get("err").is_none() {
