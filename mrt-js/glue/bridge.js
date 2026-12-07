@@ -273,9 +273,10 @@
     const glBatch = op === "webgl" && !isWorker;
     // a window's document.cookie, which the runtime may ask its API process directly (task ba430)
     const cookieCall = op === "cookie" && !isWorker;
-    // a window's or a worker's Web Crypto operation, likewise (task 4ea38)
+    // a window's or a worker's Web Crypto operation, likewise (task 4ea38), and WebSocket call (task 8b043)
     const cryptoCall = op === "crypto" && typeof args.call === "string";
-    if ((liveJob || glBatch || cookieCall || cryptoCall) && !fetchDocument) {
+    const wsCall = op === "ws" && typeof args.call === "string";
+    if ((liveJob || glBatch || cookieCall || cryptoCall || wsCall) && !fetchDocument) {
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
@@ -283,7 +284,8 @@
     const marker = liveJob ? "!" + (op === "image" ? "image-" : "") + req.call + "/" + fetchDocument + ":" :
       glBatch ? "!webgl/" + fetchDocument + ":" : op === "env" ? "!env/0:" :
       cookieCall ? "!cookie-" + (bridgeOwn(args, "value") ? "set" : "get") + "/" + fetchDocument + ":" :
-      cryptoCall ? "!crypto-" + args.call + "/" + fetchDocument + ":" : "";
+      cryptoCall ? "!crypto-" + args.call + "/" + fetchDocument + ":" :
+      wsCall ? "!ws-" + args.call + "/" + fetchDocument + ":" : "";
     const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);

@@ -1,0 +1,177 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direct WebSocket fixture</title>
+<output id="result">pending</output>
+<script>
+// Task 8b043: WebSockets on the route MRT_DIRECT_WS selects (bench/test_http_viewer.py
+// test_direct_ws). The test server's /ws/echo?tag=T echoes, closes 4001 on "bye", sets the cookie
+// ws_T and records each connection (/ws/log); held=MS holds its 101 that long. The page logs
+// WS_VALUES; the test compares the lines of the routes and reads the server's record.
+const query = new URLSearchParams(location.search);
+const result = document.querySelector("#result");
+const base = `ws://${location.host}/ws`;
+// a connection's events as "type" / "message data" / "close code wasClean reason"
+const WATCH = `
+function watch(ws) {
+    const seen = [];
+    for (const type of ["open", "message", "error", "close"]) {
+        ws.addEventListener(type, e => seen.push(type === "message" ? "message " + (typeof e.data === "string" ? e.data : "binary " + e.data.byteLength)
+                                                 : type === "close" ? ["close", e.code, e.wasClean, e.reason].join(" ") : type));
+    }
+    return seen;
+}
+function until(ws, type) { return new Promise(r => ws.addEventListener(type, r, {once: true})); }
+`;
+eval(WATCH);
+
+if (query.has("child")) {
+    // a same-origin frame (a window of the page's runtime): one connection, left open until the page
+    // removes the frame
+    result.removeAttribute("id");
+    const ws = new WebSocket(base + "/echo?tag=child");
+    ws.onopen = () => parent.postMessage({child: "open"}, "*");
+} else if (query.has("cross")) {
+    // another site's frame (its own runtime and API process): a connection and its own jar; then,
+    // asked by the page, a frame of the page's site in it (a runtime of its own on the page's API
+    // process), whose messages it passes on
+    result.removeAttribute("id");
+    const ws = new WebSocket(base + "/echo?tag=cross");
+    const seen = watch(ws);
+    until(ws, "open").then(async () => {
+        ws.send("x");
+        await until(ws, "message");
+        ws.close(1000);
+        await until(ws, "close");
+        parent.postMessage({cross: {seen, cookie: document.cookie.split("; ").filter(c => c.startsWith("ws_")).sort()}}, "*");
+    });
+    addEventListener("message", e => {
+        if (e.data === "held") {
+            const inner = document.createElement("iframe");
+            inner.src = "http://localhost:" + location.port + "/direct-ws.html?held";
+            document.body.append(inner);
+        } else if (e.data && e.data.held) parent.postMessage(e.data, "*");
+    });
+} else if (query.has("held")) {
+    // the page's site under another site's frame: a connection whose handshake the server holds for
+    // 1.5 s, made at once; the page's thread is free meanwhile
+    result.removeAttribute("id");
+    const ws = new WebSocket(base + "/echo?tag=held&held=1500");
+    const seen = watch(ws);
+    until(ws, "open").then(async () => {
+        ws.close(1000);
+        await until(ws, "close");
+        parent.postMessage({held: seen}, "*");
+    });
+} else {
+    const out = {};
+    const messages = {};
+    addEventListener("message", e => {
+        for (const [k, v] of Object.entries(e.data || {})) (messages[k] = messages[k] || []).push(v);
+    });
+    const message = async key => { while (!(messages[key] || []).length) await new Promise(r => setTimeout(r, 20)); return messages[key].shift(); };
+    const serverLog = async () => (await fetch("/ws/log")).json();
+    async function run() {
+        // a connection's whole life: messages both ways, the page's close
+        const ws = new WebSocket(base + "/echo?tag=main", ["chat"]);
+        out.constructed = [ws.readyState, ws.url, ws.protocol];
+        const seen = watch(ws);
+        await until(ws, "open");
+        out.opened = [ws.readyState, ws.protocol, ws.extensions];
+        ws.binaryType = "arraybuffer";
+        ws.send("hello");
+        ws.send(new Uint8Array([1, 2, 3]));
+        await until(ws, "message");
+        await until(ws, "message");
+        ws.close(1000, "done");
+        out.closing = ws.readyState;
+        await until(ws, "close");
+        out.main = seen;
+        out.cookieAfterHandshake = document.cookie.split("; ").filter(c => c.startsWith("ws_")).sort();
+
+        // the server closes
+        const bye = new WebSocket(base + "/echo?tag=bye");
+        const byeSeen = watch(bye);
+        await until(bye, "open");
+        bye.send("bye");
+        await until(bye, "close");
+        out.serverClose = byeSeen;
+
+        // a refused handshake, and a close while connecting
+        const refused = new WebSocket(base + "/refuse");
+        const refusedSeen = watch(refused);
+        await until(refused, "close");
+        out.refused = [refusedSeen, refused.readyState];
+        const early = new WebSocket(base + "/echo?tag=early&held=300");
+        const earlySeen = watch(early);
+        early.close();
+        await until(early, "close");
+        out.closedConnecting = earlySeen;
+        // (bad arguments: the constructor's and close's checks, on the runtime either way)
+        try { new WebSocket(base + "/echo#x"); } catch (e) { out.badUrl = e.name; }
+
+        // a worker's connection
+        const worker = new Worker(URL.createObjectURL(new Blob([WATCH + `
+onmessage = async e => {
+    const ws = new WebSocket(e.data.url);
+    const seen = watch(ws);
+    await until(ws, "open");
+    if (e.data.echo) { ws.send("w"); await until(ws, "message"); }
+    ws.close(1000);
+    await until(ws, "close");
+    postMessage(seen);
+};`], {type: "text/javascript"})));
+        const fromWorker = () => new Promise(r => worker.addEventListener("message", e => r(e.data), {once: true}));
+        const answer = fromWorker();
+        worker.postMessage({url: base + "/echo?tag=worker", echo: true});
+        out.worker = await answer;
+
+        // a same-origin frame's connection ends with its window
+        const child = document.createElement("iframe");
+        child.src = "/direct-ws.html?child";
+        document.body.append(child);
+        await message("child");
+        child.remove();
+        const removedAt = Date.now();
+        let log;
+        while (!(log = await serverLog()).child.end && Date.now() - removedAt < 3000) await new Promise(r => setTimeout(r, 50));
+        out.childEnd = log.child.end || null;
+
+        // another site's frame
+        const cross = document.createElement("iframe");
+        cross.src = "http://127.0.0.1:" + location.port + "/direct-ws.html?cross";
+        document.body.append(cross);
+        out.cross = await message("cross");
+        // a handshake held in another runtime on this page's API process; meanwhile this page's
+        // fetch and document.cookie, which the server times against it
+        cross.contentWindow.postMessage("held", "*");
+        while (!(await serverLog()).held) await new Promise(r => setTimeout(r, 10));
+        await fetch("/ws/probe?n=1");
+        document.cookie = "during=1; path=/";
+        out.cookieDuringHeld = document.cookie.includes("during=1");
+        await fetch("/ws/probe?n=2");
+        out.held = await message("held");
+
+        // the API process ends with the bridge: an open connection closes as one the network ended
+        // (1006), and a new one opens
+        out.dropped = typeof window.__mrt?.dropBridge === "function";
+        const lost = new WebSocket(base + "/echo?tag=lost");
+        const lostSeen = watch(lost);
+        await until(lost, "open");
+        if (out.dropped) window.__mrt.dropBridge();
+        await until(lost, "close");
+        out.lost = lostSeen;
+        const again = new WebSocket(base + "/echo?tag=again");
+        const againSeen = watch(again);
+        await until(again, "open");
+        again.send("again");
+        await until(again, "message");
+        again.close();
+        await until(again, "close");
+        out.again = againSeen;
+
+        console.log("WS_VALUES " + JSON.stringify(out));
+        result.textContent = "ws done";
+    }
+    run().catch(e => { console.log("WS_FAILED " + JSON.stringify(e.message + " " + e.stack)); result.textContent = "failed: " + e.message; });
+}
+</script>

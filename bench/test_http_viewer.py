@@ -1357,6 +1357,11 @@ class Runtime(unittest.TestCase):
         self.corp_requests = []
         # (B201) the cross-origin frame fixtures' document requests: path, host and the headers that matter
         self.xsite_requests = []
+        # (task 8b043) direct-ws.html's connections by tag: when the request came, when its 101 went,
+        # how it ended ("close CODE" from the client, "server close", "eof"), the Cookie it sent; and
+        # /ws/probe's request times (monotonic seconds)
+        self.ws_log = {}
+        self.ws_probes = {}
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def navigation(self, body=b""):
@@ -1449,9 +1454,77 @@ class Runtime(unittest.TestCase):
                 if not self.navigation(body):
                     self.send_response(405); self.send_header("Content-Length", "0"); self.end_headers()
 
+            def websocket(self):
+                """(task 8b043) direct-ws.html's server: /ws/echo?tag=T[&held=MS] (a WebSocket that
+                echoes, closes 4001 on "bye" and sets ws_T=1; held: its 101 that much later),
+                /ws/refuse (404), /ws/log (runtime.ws_log as JSON), /ws/probe?n=N (its time recorded)"""
+                url = urlsplit(self.path)
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                def reply(data, kind="application/json"):
+                    self.send_response(200); self.send_header("Content-Type", kind)
+                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                if url.path == "/ws/log":
+                    return reply(json.dumps(runtime.ws_log).encode())
+                if url.path == "/ws/probe":
+                    runtime.ws_probes[query.get("n")] = time.monotonic()
+                    return reply(b"ok", "text/plain")
+                if url.path != "/ws/echo" or self.headers.get("Upgrade", "").lower() != "websocket":
+                    self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+                    return
+                tag = query.get("tag", "")
+                record = runtime.ws_log[tag] = {"came": time.monotonic(), "cookie": self.headers.get("Cookie")}
+                time.sleep(int(query.get("held", 0)) / 1000)
+                key = self.headers.get("Sec-WebSocket-Key", "")
+                accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                self.send_response(101); self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept); self.send_header("Set-Cookie", f"ws_{tag}=1; Path=/")
+                if "chat" in self.headers.get("Sec-WebSocket-Protocol", ""):
+                    self.send_header("Sec-WebSocket-Protocol", "chat")
+                self.end_headers(); self.wfile.flush()
+                record["opened"] = time.monotonic()
+                self.close_connection = True
+                conn = self.connection
+                conn.settimeout(30)
+                def read(n):
+                    data = b""
+                    while len(data) < n:
+                        chunk = conn.recv(n - len(data))
+                        if not chunk:
+                            raise EOFError
+                        data += chunk
+                    return data
+                def send(opcode, payload):
+                    head = bytes([0x80 | opcode, len(payload)]) if len(payload) < 126 else bytes([0x80 | opcode, 126]) + len(payload).to_bytes(2, "big")
+                    conn.sendall(head + payload)
+                try:
+                    while True:
+                        b0, b1 = read(2)
+                        n = b1 & 0x7f
+                        n = int.from_bytes(read(2), "big") if n == 126 else int.from_bytes(read(8), "big") if n == 127 else n
+                        mask = read(4) if b1 & 0x80 else b"\0\0\0\0"
+                        data = bytes(c ^ mask[i % 4] for i, c in enumerate(read(n)))
+                        opcode = b0 & 0x0f
+                        if opcode == 0x8:
+                            record["end"] = "close " + str(int.from_bytes(data[:2], "big") if len(data) >= 2 else 1005)
+                            send(0x8, data[:2])
+                            return
+                        if opcode == 0x1 and data == b"bye":
+                            record["end"] = "server close"
+                            send(0x8, (4001).to_bytes(2, "big") + b"server bye")
+                            read(2)
+                            return
+                        if opcode in (0x1, 0x2):
+                            send(opcode, data)
+                        elif opcode == 0x9:
+                            send(0xA, data)
+                except (EOFError, OSError):
+                    record.setdefault("end", "eof")
+
             def do_GET(self):
                 if self.path.startswith("/nav-") and self.navigation():
                     return
+                if self.path.startswith("/ws/"):
+                    return self.websocket()
                 if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-same.html", "/xsite-media.html", "/xsite-media-child.html"):
                     # (B201) the page names both servers' ports; the cross-site child sets a cookie
                     runtime.xsite_requests.append(dict({k: self.headers.get(k) for k in ("Cookie", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site")},
@@ -1687,6 +1760,8 @@ class Runtime(unittest.TestCase):
             page = "direct-cookie.html"
         if self._testMethodName == "test_direct_crypto":
             page = "direct-crypto.html"
+        if self._testMethodName == "test_direct_ws":
+            page = "direct-ws.html"
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
         if self._testMethodName == "test_browser_webgl_attached_timing":
@@ -1752,6 +1827,13 @@ class Runtime(unittest.TestCase):
         if "MRT_DIRECT_CRYPTO" in os.environ:
             env["MRT_DIRECT_CRYPTO"] = os.environ["MRT_DIRECT_CRYPTO"]
         if self._testMethodName == "test_direct_crypto":
+            env["MRT_FETCH_TRACE"] = "1"
+            if "MRT_DIRECT_FETCH" in os.environ:
+                env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task 8b043) direct WebSocket calls, likewise: MRT_DIRECT_WS=0 runs the suite on the driver's route
+        if "MRT_DIRECT_WS" in os.environ:
+            env["MRT_DIRECT_WS"] = os.environ["MRT_DIRECT_WS"]
+        if self._testMethodName == "test_direct_ws":
             env["MRT_FETCH_TRACE"] = "1"
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
@@ -2205,6 +2287,82 @@ class Runtime(unittest.TestCase):
             print("CRYPTO_COMPARE " + json.dumps({"route": route, "values": values, "calls": len(times),
                                                   "rtt_p50_ms": statistics.median(times),
                                                   "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
+
+    def test_direct_ws(self):
+        """Task 8b043: WebSockets on the route MRT_DIRECT_FETCH and MRT_DIRECT_WS select: a
+        connection's events in order, messages both ways and closes from either side, a refused
+        handshake and a close while connecting, the handshake's cookie, a worker's connection,
+        another site's frame, a removed frame's connection, and the bridge dropped (the API process
+        ends). While a worker's handshake is held, the page's fetch and document.cookie answer. Run on
+        the routes and compare the WS_COMPARE lines (printed with MRT_WS_COMPARE=1)."""
+        fetch_direct = os.environ.get("MRT_DIRECT_FETCH", "1") == "1"
+        direct = fetch_direct and os.environ.get("MRT_DIRECT_WS", "1") == "1"
+        route = "direct" if direct else "driver"
+        logs = self.root / "logs"
+        def logged(name, tag):
+            text = (logs / name).read_text() if (logs / name).exists() else ""
+            found = re.search(tag + r" (.*)", text)
+            return json.loads(found.group(1)) if found else None
+
+        self.until(lambda: logged("demo.log", "WS_VALUES") or logged("demo.log", "WS_FAILED"), timeout=60)
+        self.assertIsNone(logged("demo.log", "WS_FAILED"), (logs / "demo.log").read_text()[-3000:])
+        values = logged("demo.log", "WS_VALUES")
+        port = self.server.server_port
+        self.assertEqual(values["constructed"], [0, f"ws://localhost:{port}/ws/echo?tag=main", ""])
+        self.assertEqual(values["opened"], [1, "chat", ""])
+        self.assertEqual(values["main"], ["open", "message hello", "message binary 3", "close 1000 true "])
+        self.assertEqual(values["closing"], 2)
+        self.assertEqual(values["cookieAfterHandshake"], ["ws_main=1"])
+        self.assertEqual(values["serverClose"], ["open", "close 4001 true server bye"])
+        self.assertEqual(values["refused"], [["error", "close 1006 false "], 3])
+        self.assertEqual(values["closedConnecting"], ["error", "close 1006 false "])
+        self.assertEqual(values["badUrl"], "SyntaxError")
+        self.assertEqual(values["worker"], ["open", "message w", "close 1000 true "])
+        self.assertEqual(values["held"], ["open", "close 1000 true "])
+        self.assertIs(values["cookieDuringHeld"], True)
+        self.assertEqual(values["cross"], {"seen": ["open", "message x", "close 1000 true "], "cookie": ["ws_cross=1"]})
+        self.assertIs(values["dropped"], True)
+        self.assertEqual(values["lost"], ["open", "close 1006 false "])
+        self.assertEqual(values["again"], ["open", "message again", "close 1005 true "])
+        log, probes = self.ws_log, self.ws_probes
+        # the handshakes sent the page's cookies: main's own, set by its 101, was in the jar for the next
+        self.assertIn("ws_main=1", log["bye"]["cookie"] or "")
+        self.assertEqual(log["main"]["end"], "close 1000")
+        self.assertEqual(log["lost"]["end"], "eof")
+        # the page's fetch and document.cookie while the worker's handshake was held (its 101 at 1.5 s):
+        # answered within it whenever the API process serves them beside the handshake, i.e. unless
+        # every call goes through the launcher's pipe (MRT_DIRECT_FETCH=0)
+        held = log["held"]
+        during = probes["1"] < held["opened"] and probes["2"] < held["opened"]
+        self.assertGreater(probes["1"], held["came"])
+        if fetch_direct:
+            self.assertTrue(during, (held, probes))
+        # a removed frame's connection: closed as going away (Firefox's 1001) by the API process when
+        # the frame's direct channel ends; the launcher's route leaves it open until the process ends
+        self.assertEqual(values["childEnd"], "close 1001" if direct else None)
+
+        main = (logs / "demo.log").read_text()
+        times = [float(ms) for ms in re.findall(rf"mrt-ws-rtt {route} \w+ ([\d.]+)", main)]
+        # (after the drop, a connection to the ended API process fails once and asks the launcher)
+        off = [line for line in main.splitlines() if "mrt-ws-rtt" in line and f"rtt {route} " not in line]
+        self.assertLessEqual(len(off), 2 if direct else 0, off)
+        self.assertGreaterEqual(len(times), 20)
+        frame_log = "".join(f.read_text() for f in logs.glob("demo-frame*.log"))
+        self.assertIn(f"mrt-ws-rtt {route} open", frame_log)
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        summary = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertGreaterEqual(summary["requests"]["ws"], len(times))
+        # the launcher logged each open, on either route
+        opened = [json.loads(line) for f in logs.glob("demo*requests.jsonl") for line in f.read_text().splitlines() if "WEBSOCKET" in line]
+        if os.environ.get("MRT_WS_COMPARE") == "1":
+            times.sort()
+            print("WS_COMPARE " + json.dumps({"route": route, "fetch_direct": fetch_direct, "values": values, "calls": len(times),
+                                              "held_ms": round((held["opened"] - held["came"]) * 1000),
+                                              "probes_ms": [round((probes[n] - held["came"]) * 1000) for n in ("1", "2")],
+                                              "opened_logged": len(opened),
+                                              "rtt_p50_ms": statistics.median(times),
+                                              "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
 
     def test_direct_webgl_values(self):
         """Task f6d0a: the page's WebGL answers with no viewer attached, on the route MRT_DIRECT_WEBGL

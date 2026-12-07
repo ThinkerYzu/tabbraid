@@ -14,9 +14,14 @@
 // connection the network ends without a close frame is a close 1006 alone.
 //
 // One thread per connection reads its frames and keeps its events; the page's sends and closes go
-// to it through a channel. The 101's Set-Cookie headers come back to the main thread, which stores
-// them (take_cookies) before it serves the next request. Firefox sends no pings of its own
+// to it through a channel. The 101's Set-Cookie headers come back to the thread that serves the
+// next request, which stores them (take_cookies) first. Firefox sends no pings of its own
 // (network.websocket.timeout.ping.request is 0); it answers the server's, as this does.
+//
+// The calls come on both transports: the launcher's pipe and a document's direct channel
+// (direct_fetch.rs, task 8b043), several at once. None holds the stores or the connection table
+// while it waits on the network (open's first event, a poll's catching up): a handshake or a poll
+// held by a slow server never holds up another client's document.cookie, fetch or image reply.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -72,6 +77,11 @@ struct Socket {
     /// the partition its cookies go to (site, top-level site), whether it is a foreign request, and
     /// whether the partition has the foreign-ancestor bit
     store: (String, String, bool, bool),
+    /// the site and top-level site of the global that made it: a direct channel reaches only its
+    /// own grant's connections
+    client: (String, String),
+    /// the direct channel it was made on (its grant's token), which closes it when it ends
+    owner: Option<String>,
 }
 
 /// The connections of one API process, by the id the runtime knows them by
@@ -83,6 +93,7 @@ pub struct Sockets {
 
 /// Where a connection goes: through the replay's proxy (an HTTP CONNECT tunnel, as Firefox takes a
 /// WebSocket through an HTTP proxy), and which roots its TLS trusts
+#[derive(Clone)]
 pub struct Network {
     proxy: Option<String>,
     tls: Arc<rustls::ClientConfig>,
@@ -137,11 +148,26 @@ fn loopback_host(u: &Url) -> bool {
     }
 }
 
-/// The `ws` op: {call: open | poll | send | close, ...}
-pub fn handle(req: &Value, net: &Network, sockets: &mut Sockets, stores: &mut Stores) -> Result<Value, String> {
+/// The `ws` op: {call: open | poll | send | close, ...}, for the global the request's `site` and
+/// `top` name. `owner` is the direct channel's token when the call came on one (direct_fetch.rs,
+/// which put its grant's site and top-level site in the request): its sends, closes and polls reach
+/// only that partition's connections, and the connections it opens close when it ends
+/// (Sockets::disconnect). The caller holds neither lock: each is taken only for a moment, never
+/// across a wait (the stores before the connections, the order of every thread).
+pub fn handle(req: &Value, net: &Network, sockets: &Mutex<Sockets>, stores: &Mutex<Stores>, owner: Option<&str>) -> Result<Value, String> {
     let s = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("");
+    let client = (s("site").to_string(), s("top").to_string());
+    // a connection this call may reach: any on the launcher's pipe, the grant's own on a direct channel
+    let reaches = |sock: &Socket| owner.is_none() || sock.client == client;
+    // the page's send or close, for the connection's thread
+    let tell = |cmd: Cmd| -> Result<Value, String> {
+        let sockets = sockets.lock().unwrap();
+        let sock = req.get("id").and_then(Value::as_u64).and_then(|id| sockets.open.get(&id)).filter(|s| reaches(s)).ok_or("ws: no such connection")?;
+        let _ = sock.tx.send(cmd);
+        Ok(Value::Null)
+    };
     match s("call") {
-        "open" => sockets.open(req, net, stores),
+        "open" => Sockets::open(req, net, sockets, stores, client.clone(), owner),
         "poll" => {
             let ids: Vec<u64> = req.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
             // The page's clock runs ahead of the network's when it has nothing else to do: its polls
@@ -149,49 +175,50 @@ pub fn handle(req: &Value, net: &Network, sockets: &mut Sockets, stores: &mut St
             // open, in real time, as long as the page's clock says (`ages`, ms), at most POLL_WAIT, so
             // that an answer the server sends at once is there for the poll that follows it.
             let ages: Vec<f64> = req.get("ages").and_then(Value::as_array).into_iter().flatten().map(|a| a.as_f64().unwrap_or(0.0)).collect();
+            // (the connections' shared events, taken from the table at once: the wait holds no lock but theirs)
+            let socks: Vec<(u64, Arc<Mutex<Shared>>, Instant, f64)> = {
+                let sockets = sockets.lock().unwrap();
+                ids.iter().zip(ages.iter().chain(std::iter::repeat(&0.0)))
+                    .filter_map(|(id, age)| sockets.open.get(id).filter(|s| reaches(s)).map(|s| (*id, s.shared.clone(), s.t0, *age)))
+                    .collect()
+            };
             let waited = Instant::now();
             loop {
-                let socks: Vec<(&Socket, f64)> =
-                    ids.iter().zip(ages.iter().chain(std::iter::repeat(&0.0))).filter_map(|(id, age)| Some((sockets.open.get(id)?, *age))).collect();
-                let any = socks.iter().any(|(s, _)| !s.shared.lock().unwrap().events.is_empty());
-                let behind = socks.iter().any(|(s, age)| s.t0.elapsed().as_secs_f64() * 1000.0 < *age);
+                let any = socks.iter().any(|(_, shared, _, _)| !shared.lock().unwrap().events.is_empty());
+                let behind = socks.iter().any(|(_, _, t0, age)| t0.elapsed().as_secs_f64() * 1000.0 < *age);
                 if any || !behind || waited.elapsed() >= POLL_WAIT {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
             let mut out = serde_json::Map::new();
-            for id in ids {
-                if let Some(sock) = sockets.open.get(&id) {
-                    let events = std::mem::take(&mut sock.shared.lock().unwrap().events);
-                    out.insert(id.to_string(), Value::Array(events));
-                }
+            for (id, shared, _, _) in socks {
+                let events = std::mem::take(&mut shared.lock().unwrap().events);
+                out.insert(id.to_string(), Value::Array(events));
             }
             Ok(Value::Object(out))
         }
         "send" => {
-            let sock = req.get("id").and_then(Value::as_u64).and_then(|id| sockets.open.get(&id)).ok_or("ws: no such connection")?;
             let cmd = match req.get("dataBase64").and_then(Value::as_str) {
                 Some(b) => Cmd::Binary(base64::engine::general_purpose::STANDARD.decode(b).map_err(|e| e.to_string())?),
                 None => Cmd::Text(s("data").to_string()),
             };
-            let _ = sock.tx.send(cmd);
-            Ok(Value::Null)
+            tell(cmd)
         }
         "close" => {
-            let sock = req.get("id").and_then(Value::as_u64).and_then(|id| sockets.open.get(&id)).ok_or("ws: no such connection")?;
             // (the runtime checked the code and the reason, as WebSocket::Close)
             let code = req.get("code").and_then(Value::as_u64).map(|c| c as u16);
             let reason = req.get("reason").and_then(Value::as_str).map(str::to_string);
-            let _ = sock.tx.send(Cmd::Close(code, reason));
-            Ok(Value::Null)
+            tell(Cmd::Close(code, reason))
         }
         c => Err(format!("unknown ws call {c}")),
     }
 }
 
 impl Sockets {
-    fn open(&mut self, req: &Value, net: &Network, stores: &mut Stores) -> Result<Value, String> {
+    /// `open`: the constructor's checks, then the connection's thread started and its first event
+    /// awaited, holding neither lock while it waits
+    fn open(req: &Value, net: &Network, sockets: &Mutex<Sockets>, stores: &Mutex<Stores>, client: (String, String), owner: Option<&str>) -> Result<Value, String> {
         let s = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("");
         // WebSocket::ConstructorCommon: the protocol list first
         let protocols: Vec<String> = req.get("protocols").and_then(Value::as_array).into_iter().flatten().map(|p| p.as_str().unwrap_or("").to_string()).collect();
@@ -244,7 +271,9 @@ impl Sockets {
         let ancestor = req.get("ancestor").and_then(Value::as_bool).unwrap_or(false);
         let foreign = ancestor || url_site != top_site || site_of_url_str(s("site")) != top_site;
         let store = (url_site.clone(), s("top").to_string(), foreign, ancestor);
-        let cookies = if url_site.is_empty() { String::new() } else { stores.get(&store.0, &store.1, ancestor).map(|st| cookie::for_request(st, http.as_str(), foreign)).unwrap_or_default() };
+        let cookies = if url_site.is_empty() { String::new() } else {
+            stores.lock().unwrap().get(&store.0, &store.1, ancestor).map(|st| cookie::for_request(st, http.as_str(), foreign)).unwrap_or_default()
+        };
         let origin_url = Url::parse(&origin).ok();
         let fetch_site = match &origin_url {
             Some(o) if o.origin() == http.origin() => "same-origin",
@@ -275,8 +304,6 @@ impl Sockets {
         }
         head += "Pragma: no-cache\r\nCache-Control: no-cache\r\nUpgrade: websocket\r\n\r\n";
 
-        self.next += 1;
-        let id = self.next;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::channel();
         let t0 = Instant::now();
@@ -298,8 +325,14 @@ impl Sockets {
             shared: shared.clone(),
             t0,
         };
+        let id = {
+            let mut sockets = sockets.lock().unwrap();
+            sockets.next += 1;
+            let id = sockets.next;
+            sockets.open.insert(id, Socket { shared: shared.clone(), t0, tx, store, client, owner: owner.map(str::to_string) });
+            id
+        };
         std::thread::spawn(move || conn.run(rx));
-        self.open.insert(id, Socket { shared: shared.clone(), t0, tx, store });
         // as WS_SCRIPT: the first event, if it comes within PENDING; not for one the admission
         // holds back, whose events the polls get
         while t0.elapsed() < PENDING {
@@ -310,12 +343,27 @@ impl Sockets {
             drop(sh);
             std::thread::sleep(Duration::from_millis(2));
         }
-        self.take_cookies(stores);
+        {
+            let mut stores = stores.lock().unwrap();
+            sockets.lock().unwrap().take_cookies(&mut stores);
+        }
         let events = std::mem::take(&mut shared.lock().unwrap().events);
         Ok(json!({ "id": id, "url": url.as_str(), "events": events }))
     }
 
     pub fn is_empty(&self) -> bool { self.open.is_empty() }
+
+    /// The direct channel `owner` ended (its window closed, its runtime ended, or the channel
+    /// broke): the connections made on it close as a discarded window's do in Firefox
+    /// (WebSocketImpl's inner-window-destroyed observer: CloseConnection with 1001, going away; one
+    /// still connecting is given up). Their events stay for a poll that may still come on the
+    /// launcher's route.
+    pub fn disconnect(&mut self, owner: &str) {
+        for sock in self.open.values_mut().filter(|s| s.owner.as_deref() == Some(owner)) {
+            sock.owner = None;
+            let _ = sock.tx.send(Cmd::Close(Some(1001), None));
+        }
+    }
 
     /// Stores the Set-Cookie lines of the handshakes answered since the last call (the cookies a
     /// WebSocket's 101 sets, as Firefox's parent does for any response)

@@ -348,6 +348,29 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
         self.assertIn("done", lines)
 
+    def test_websocket_routes(self):
+        """Task 8b043: the websocket case on the direct channel (MRT_DIRECT_FETCH=1, which headless
+        runs opt in to) logs what it logs through the launcher: the constructor's checks, events in
+        order, messages both ways, closes from either side, a refused handshake and a close while
+        connecting. On the direct route no WebSocket call reaches the launcher's pipe."""
+        logs = {}
+        for route, overrides in (("driver", {}), ("direct", {"MRT_DIRECT_FETCH": "1"})):
+            with self.subTest(route=route):
+                result, data = self.run_page("websocket", MRT_FETCH_TRACE="1", **overrides)
+                self.assert_standalone(result, data)
+                text = (self.root / "logs" / "websocket.log").read_text()
+                logs[route] = next(json.loads(line.split("CASELOG ", 1)[1]) for line in text.splitlines() if "CASELOG " in line)
+                self.assertIn("done", logs[route])
+                traced = re.findall(r"mrt-ws-rtt (\w+) (\w+) ", text)
+                self.assertEqual({r for r, _ in traced}, {route})
+                self.assertTrue({"open", "poll", "send", "close"} <= {c for _, c in traced}, traced)
+                if route == "direct":
+                    self.assertEqual(data["requests"]["ws"], len(traced))
+                    self.assertEqual(data["api_process"]["calls"].get("ws", 0), 0)
+                else:
+                    self.assertEqual(data["api_process"]["calls"]["ws"], len(traced))
+        self.assertEqual(logs["direct"], logs["driver"])
+
     def environment_output(self, case, **overrides):
         result, data = self.run_page(case, **overrides)
         self.assert_standalone(result, data)

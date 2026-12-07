@@ -89,13 +89,13 @@ fn main() {
     let sockets = Arc::new(Mutex::new(ws::Sockets::default()));
     // the page's WebGL contexts (GAPS B169), on their own thread, made at the first `webgl` request
     let gl = webgl::GlThread::spawn(shared_stores.clone(), sockets.clone());
+    let ws_net = ws::Network::from_env();
     let direct = std::env::var_os("API_FETCH_SOCKET").map(|path| {
-        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone(), gl.clone(), keys.clone())
+        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone(), gl.clone(), keys.clone(), ws_net.clone())
             .expect("mrt-api: direct fetch socket")
     });
     let mut databases = std::collections::HashMap::<(String, String, bool, String), idb::State>::new();
     let mut net = fetch::Net::from_env();
-    let ws_net = ws::Network::from_env();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -165,6 +165,18 @@ fn main() {
                     }
                     continue;
                 }
+                // A WebSocket call waits on the network without a lock (ws.rs; the direct channel
+                // serves them too, task 8b043)
+                if op == Some("ws") {
+                    let reply = match ws::handle(&req, &ws_net, &sockets, &shared_stores, None).map(|mut value| { value.sort_all_objects(); value }) {
+                        Ok(v) => json!({ "ok": v }),
+                        Err(e) => json!({ "err": e }),
+                    };
+                    if writeln!(out, "{}", surrogates::write_line(reply.to_string())).and_then(|_| out.flush()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 // document.cookie and Web Crypto, as the direct channel serves them (sync_api.rs),
                 // each holding only its own lock
                 if let Some(r) = sync_api::call(&req, &shared_stores, &keys) {
@@ -181,7 +193,6 @@ fn main() {
                 let r = match req.get("op").and_then(Value::as_str) {
                     Some("storage") => stores.get(&site, &top, ancestor).and_then(|s| storage::handle(&req, s)),
                     Some("fetch") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
-                    Some("ws") => ws::handle(&req, &ws_net, &mut sockets.lock().unwrap(), &mut stores),
                     Some("env") => env::handle(&req),
                     Some("image") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
                     Some("image") => image::handle(&req, &mut net, &mut stores),

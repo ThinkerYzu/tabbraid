@@ -19,6 +19,10 @@
 //! A runtime's synchronous API calls come here too, served by sync_api.rs as the launcher's
 //! forwarded call is, in the grant's partition: `document.cookie` (task ba430) and Web Crypto, whose
 //! keys the two routes share (task 4ea38).
+//!
+//! So do its WebSocket calls (task 8b043): open, poll, send and close, served by ws.rs from the
+//! same connection table as the launcher's, in the grant's partition. The connections a channel
+//! opened close (1001) when it ends.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -28,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{env, fetch_jobs, store::Stores, surrogates, sync_api::{self, CryptoKeys}, webgl::GlThread, ws::Sockets};
+use crate::{env, fetch_jobs, store::Stores, surrogates, sync_api::{self, CryptoKeys}, webgl::GlThread, ws::{self, Sockets}};
 
 type Grants = Arc<Mutex<HashMap<String, (Instant, Value)>>>;
 
@@ -57,6 +61,7 @@ impl DirectFetch {
         sockets: Arc<Mutex<Sockets>>,
         gl: GlThread,
         keys: CryptoKeys,
+        net: ws::Network,
     ) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         let grants = Grants::default();
@@ -68,7 +73,7 @@ impl DirectFetch {
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (grants, held, jobs, stores, sockets, gl, keys) = (
+                    let (grants, held, jobs, stores, sockets, gl, keys, net) = (
                         shared.clone(),
                         shared_held.clone(),
                         jobs.clone(),
@@ -76,10 +81,11 @@ impl DirectFetch {
                         sockets.clone(),
                         gl.clone(),
                         keys.clone(),
+                        net.clone(),
                     );
                     let _ = std::thread::Builder::new()
                         .name("fetch-client".into())
-                        .spawn(move || serve(stream, &grants, &held, &jobs, &stores, &sockets, &gl, &keys));
+                        .spawn(move || serve(stream, &grants, &held, &jobs, &stores, &sockets, &gl, &keys, &net));
                 }
             })?;
         Ok(Self(grants, held))
@@ -197,6 +203,7 @@ fn serve(
     sockets: &Mutex<Sockets>,
     gl: &GlThread,
     keys: &CryptoKeys,
+    net: &ws::Network,
 ) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -267,6 +274,7 @@ fn serve(
         let (report, reply) = match parsed {
             Ok(req) if req["op"] == "webgl" => (Value::Null, webgl(req, &scope, gl)),
             Ok(req) if req["op"] == "env" => environment(&req, &scope),
+            Ok(req) if req["op"] == "ws" => websocket(req, &scope, stores, sockets, net, &token),
             Ok(req) if req["op"].as_str().is_some_and(|op| sync_api::OPS.contains(&op)) => {
                 (Value::Null, synchronous(req, &scope, stores, sockets, keys))
             }
@@ -285,6 +293,7 @@ fn serve(
         }
     }
     jobs.lock().unwrap().disconnect(&token);
+    sockets.lock().unwrap().disconnect(&token);
 }
 
 /// A WebGL batch of the connection's document: run under the grant's site, top-level site and
@@ -364,6 +373,45 @@ fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &
     }
 }
 
+/// A WebSocket call of the connection's runtime (task 8b043), in the partition of the grant's site
+/// and top-level site, an open under the grant's document's policies (CSP connect-src and
+/// upgrade-insecure-requests) unless a worker from the network made it, as the launcher adds them. A
+/// call made for an older bridge generation answers `bridgeNew`. The handshake cookies already
+/// answered are stored first, as for any request. An open's report carries what the launcher logs
+/// for it and turns into page diagnostics: the URL, the first events' types, a constructor's
+/// exception, an error.
+fn websocket(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, net: &ws::Network, token: &str) -> (Value, Value) {
+    if !req["gen"].is_null() && req["gen"] != scope["gen"] {
+        return (Value::Null, json!({"bridgeNew": scope["gen"]}));
+    }
+    surrogates::make_lossy(&mut req);
+    req["site"] = scope["site"].clone();
+    req["top"] = scope["top"].clone();
+    req["doc"] = if req["docless"] == true { Value::Null } else { scope["doc"].clone() };
+    {
+        let mut stores = stores.lock().unwrap();
+        sockets.lock().unwrap().take_cookies(&mut stores);
+    }
+    let reply = match ws::handle(&req, net, sockets, stores, Some(token)) {
+        Ok(mut value) => {
+            value.sort_all_objects();
+            json!({"ok": value, "gen": scope["gen"]})
+        }
+        Err(error) => json!({"err": error, "gen": scope["gen"]}),
+    };
+    if req["call"] != "open" {
+        return (Value::Null, reply);
+    }
+    let ok = &reply["ok"];
+    let events: Vec<Value> = ok["events"].as_array().into_iter().flatten().map(|e| json!({"type": e["type"]})).collect();
+    let mut outcome = json!({"ok": {"url": ok["url"], "id": ok["id"], "events": events, "throws": ok["throws"]}});
+    if !reply["err"].is_null() {
+        outcome = json!({"err": reply["err"]});
+    }
+    let report = json!({"request": {"op": "ws", "call": "open", "url": req["url"], "t": req["t"]}, "reply": outcome});
+    (report, reply)
+}
+
 /// A viewer media load's job call on the launcher's `viewerMedia` connection (MRT_DIRECT_MEDIA,
 /// task 2b7f7): start, poll (with `wait`, up to 50 ms) or cancel of an op `media` job, under the
 /// grant's site, top-level site and document. The request's origin, referrer, crossOrigin, kind and
@@ -406,7 +454,7 @@ fn dispatch(
     {
         return (
             Value::Null,
-            json!({"err": "mrt-api: direct channel accepts fetch and image jobs, WebGL batches and synchronous calls only"}),
+            json!({"err": "mrt-api: direct channel accepts fetch and image jobs, WebGL batches, synchronous calls and WebSockets only"}),
         );
     }
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
@@ -545,7 +593,7 @@ mod tests {
         let stores = Arc::new(Mutex::new(Stores::default()));
         let sockets = Arc::new(Mutex::new(Sockets::default()));
         let gl = GlThread::spawn(stores.clone(), sockets.clone());
-        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores, sockets, gl, CryptoKeys::default()).unwrap();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores, sockets, gl, CryptoKeys::default(), ws::Network::from_env()).unwrap();
         let connect = |role: Value| {
             let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "role": role})).unwrap();
             let mut stream = UnixStream::connect(&path).unwrap();
@@ -598,7 +646,7 @@ mod tests {
         }
         let sockets = Arc::new(Mutex::new(Sockets::default()));
         let gl = GlThread::spawn(stores.clone(), sockets.clone());
-        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, CryptoKeys::default()).unwrap();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, CryptoKeys::default(), ws::Network::from_env()).unwrap();
         let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 2})).unwrap();
         let mut stream = UnixStream::connect(&path).unwrap();
         writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
@@ -639,7 +687,7 @@ mod tests {
         let sockets = Arc::new(Mutex::new(Sockets::default()));
         let gl = GlThread::spawn(stores.clone(), sockets.clone());
         let keys = CryptoKeys::default();
-        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, keys.clone()).unwrap();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, keys.clone(), ws::Network::from_env()).unwrap();
         let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 2})).unwrap();
         let mut stream = UnixStream::connect(&path).unwrap();
         writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
@@ -679,6 +727,138 @@ mod tests {
         assert_eq!(ask(json!({"op": "crypto", "call": "token", "gen": 1})), json!({"bridgeNew": 2}));
         assert_eq!(ask(json!({"op": "crypto", "call": "forget"})), json!({"ok": null, "gen": 2}));
         assert_eq!(ask(sign), json!({"ok": {"missing": ["t-2"]}, "gen": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A WebSocket server for the tests: `/slow` answers its 101 after 1.5 s, `/fail` with a 404;
+    /// each 101 sets the cookie `ws=1`. The close code of each close frame a client sends goes to
+    /// the receiver, as (path, code).
+    fn ws_server() -> (u16, std::sync::mpsc::Receiver<(String, u16)>) {
+        use base64::Engine;
+        use sha1::Digest;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (Ok(mut stream), tx) = (stream, tx.clone()) else { break };
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let key = head.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap_or("").trim().to_string();
+                    if path == "/fail" {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        return;
+                    }
+                    if path == "/slow" {
+                        std::thread::sleep(Duration::from_millis(1500));
+                    }
+                    let accept = base64::engine::general_purpose::STANDARD
+                        .encode(sha1::Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+                    let _ = write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSet-Cookie: ws=1; Path=/\r\n\r\n");
+                    // the client's frames: on a close frame, its code, and the close answered
+                    let mut frame = [0u8; 6];
+                    while stream.read_exact(&mut frame).is_ok() {
+                        let len = (frame[1] & 0x7f) as usize;
+                        let mut payload = vec![0u8; len];
+                        if stream.read_exact(&mut payload).is_err() {
+                            break;
+                        }
+                        let data: Vec<u8> = payload.iter().enumerate().map(|(i, b)| b ^ frame[2 + i % 4]).collect();
+                        if frame[0] & 0x0f == 0x8 {
+                            let _ = tx.send((path.clone(), data.get(..2).map_or(1005, |c| u16::from_be_bytes([c[0], c[1]]))));
+                            let _ = stream.write_all(&[0x88, 2, data[0], data[1]]);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn websockets_are_the_grant_s_and_close_with_their_channel() {
+        // (task 8b043) WebSocket calls over a runtime's connection: the grant's partition; a held
+        // handshake holds up no other client's document.cookie or poll; a channel's connections
+        // close as going-away (1001) when it ends; the launcher's route sees the same table
+        let dir = std::env::temp_dir().join(format!("mrt-direct-ws-{:032x}", rand::random::<u128>()));
+        let path = dir.join("socket");
+        let site = "http://127.0.0.1";
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        stores.lock().unwrap().open_in(&dir, site, site, false);
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets.clone(), gl, CryptoKeys::default(), ws::Network::from_env()).unwrap();
+        let connect = |site: &str| {
+            let grant = server.grant(&json!({"site": site, "top": site, "doc": null, "gen": 2})).unwrap();
+            let mut stream = UnixStream::connect(&path).unwrap();
+            writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            (stream, reader)
+        };
+        let ask = |(stream, reader): &mut (UnixStream, BufReader<UnixStream>), req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            (serde_json::from_str::<Value>(&report).unwrap(), serde_json::from_str::<Value>(&reply).unwrap())
+        };
+        let (port, closes) = ws_server();
+        let open = |path: &str| json!({"op": "ws", "call": "open", "url": format!("ws://127.0.0.1:{port}{path}"), "origin": site, "gen": 2});
+
+        // a handshake the server holds for 1.5 s, on one connection; on another of the same
+        // document, document.cookie and a poll answer meanwhile
+        let mut first = connect(site);
+        let mut second = connect(site);
+        let held = std::thread::scope(|s| {
+            let held = s.spawn(|| ask(&mut first, open("/slow")));
+            std::thread::sleep(Duration::from_millis(200));
+            let t = Instant::now();
+            assert_eq!(ask(&mut second, json!({"op": "cookie", "url": "http://127.0.0.1/"})).1, json!({"ok": "", "gen": 2}));
+            assert_eq!(ask(&mut second, json!({"op": "ws", "call": "poll", "ids": [1], "ages": [0]})).1["gen"], 2);
+            assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+            held.join().unwrap()
+        });
+        let (report, reply) = held;
+        let id = reply["ok"]["id"].as_u64().unwrap();
+        assert_eq!(reply["ok"]["events"][0]["type"], "open", "{reply}");
+        assert_eq!(report["request"]["call"], "open");
+        assert_eq!(report["reply"]["ok"]["events"], json!([{"type": "open"}]));
+        // the handshake's cookie, in the page's jar for document.cookie on any route
+        assert_eq!(ask(&mut second, json!({"op": "cookie", "url": "http://127.0.0.1/"})).1["ok"], "ws=1");
+        assert_eq!(sync_api::call(&json!({"op": "cookie", "url": "http://127.0.0.1/", "site": site, "top": site}), &stores, &CryptoKeys::default()).unwrap().unwrap(), "ws=1");
+        // another document of the partition reaches it; another partition does not; nor an old generation
+        assert_eq!(ask(&mut second, json!({"op": "ws", "call": "send", "id": id, "data": "hi"})).1, json!({"ok": null, "gen": 2}));
+        let mut other = connect("http://localhost");
+        assert_eq!(ask(&mut other, json!({"op": "ws", "call": "poll", "ids": [id], "ages": [0]})).1["ok"], json!({}));
+        assert_eq!(ask(&mut other, json!({"op": "ws", "call": "close", "id": id})).1["err"], "ws: no such connection");
+        assert_eq!(ask(&mut second, json!({"op": "ws", "call": "poll", "ids": [id], "gen": 1})).1, json!({"bridgeNew": 2}));
+        // the launcher's route reaches any connection (its runtime's site and top-level site named)
+        let forwarded = json!({"op": "ws", "call": "poll", "ids": [id], "ages": [0], "site": "http://localhost", "top": "http://localhost"});
+        assert_eq!(ws::handle(&forwarded, &ws::Network::from_env(), &sockets, &stores, None).unwrap(), json!({id.to_string(): []}));
+        // the channel that opened it ends: the server gets a close 1001, and a poll the close event
+        drop(first);
+        assert_eq!(closes.recv_timeout(Duration::from_secs(5)).unwrap(), ("/slow".to_string(), 1001));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let events = loop {
+            let events = ask(&mut second, json!({"op": "ws", "call": "poll", "ids": [id], "ages": [0]})).1["ok"][id.to_string()].clone();
+            if events.as_array().is_some_and(|e| !e.is_empty()) || Instant::now() > deadline {
+                break events;
+            }
+        };
+        assert_eq!(events[0]["type"], "close");
+        assert_eq!(events[0]["code"], 1001);
+        // a refused handshake: error, then close 1006, in the open's reply and its report
+        let (report, reply) = ask(&mut second, open("/fail"));
+        let types: Vec<&str> = reply["ok"]["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["error", "close"]);
+        assert_eq!(report["reply"]["ok"]["events"], json!([{"type": "error"}, {"type": "close"}]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

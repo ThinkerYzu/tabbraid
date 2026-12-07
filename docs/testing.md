@@ -158,6 +158,21 @@ MRT_DIRECT_CRYPTO=0 python3 bench/test_http_viewer.py
 
 `test_direct_crypto` loads `bench/http-viewer/direct-crypto.html`. The page, a worker, a same-origin frame and another site's frame each import, generate, use and export keys. This includes non-extractable keys, whose export is refused, and import and usage errors. The page then drops its bridge, which ends the API processes. Each global uses its keys again, which are imported again from the material the runtime kept. Every global must log the same values. With `MRT_FETCH_TRACE=1`, which the test sets, each call is logged with its route. Every call must take the selected route, except one call per runtime after the drop on the direct route: a connection to the ended process fails and that call asks the driver. The `CRYPTO_COMPARE` lines of the routes must have the same `values`. `test_crypto_routes` runs `bridge-cases/crypto.html` (100 lines, keys imported again after the API forgets them) headless through the driver and with `MRT_DIRECT_FETCH=1`, and requires the same lines. The native test checks that the grant sets the partition, that both routes share one key table, that another partition has none of its keys, and the bridge generation and `forget`.
 
+### Direct WebSockets
+
+WebSocket calls use the direct channel by default in the viewer. `MRT_DIRECT_WS=0` or `MRT_DIRECT_FETCH=0` selects the Python route. Run all three and compare the printed lines, then the headless WebSocket case on both routes:
+
+```sh
+for route in "MRT_DIRECT_WS=1" "MRT_DIRECT_WS=0" "MRT_DIRECT_FETCH=0"; do
+  env $route MRT_WS_COMPARE=1 python3 bench/test_http_viewer.py Runtime.test_direct_ws
+done
+python3 bench/test_no_firefox.py NoFirefox.test_websocket_routes
+MRT_DIRECT_WS=0 python3 bench/test_http_viewer.py
+(cd mrt-api && cargo test --release direct_fetch)
+```
+
+`test_direct_ws` loads `bench/http-viewer/direct-ws.html` against the test server's `/ws/` endpoints. It checks one connection's events in order, with text and binary messages and the page's close, then a close the server starts, a refused handshake, a close while connecting and the constructor's URL check. It also checks the handshake's `Set-Cookie`, a worker's connection and another site's frame with its own jar. A frame of the page's site under that frame has a runtime of its own on the page's API process. It opens a connection whose handshake the server holds for 1.5 s. Meanwhile the page fetches, writes `document.cookie` and fetches again, and the server times both fetches against the held handshake. They must arrive inside it unless every call goes through the pipe (`MRT_DIRECT_FETCH=0`). The page then removes a same-origin frame with an open connection: on the direct route the server must see a close 1001. The page drops its bridge: an open connection must close 1006 and a new one must open. The `WS_COMPARE` lines of the routes must have the same `values` apart from `childEnd`, the removed frame's close, which only the direct route sends. `test_websocket_routes` runs `bridge-cases/websocket.html` headless through the driver and with `MRT_DIRECT_FETCH=1`, and requires the same lines and every call on the selected route. The native test checks that the grant sets the partition, that another partition cannot reach a connection, the bridge generation, that a held handshake leaves another connection's cookie call and poll free, that the handshake's cookie is in the jar on both routes, and the close 1001 when the channel ends.
+
 ## Held documents
 
 By default a viewer runtime takes its document from the API process that fetched it, over its direct channel, instead of reading a file the launcher wrote. This covers the first document, a window's first document and each navigation's document. `MRT_DIRECT_DOCUMENT=0` selects the file route, and every viewer test passes the variable on. Run the document suites on both routes:
