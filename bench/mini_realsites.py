@@ -58,6 +58,8 @@ MRT_ADB=1           the runtime on a phone (task 6da8, bench/mrt_phone.py): real
 VIEWER_HTTP=127.0.0.1:8765  keep one runtime alive and serve an attachable HTTP viewer (ONLY=name).
                     Implies NO_FIREFOX=1 and API_PROCESS=all; open the printed VIEWER_URL in any browser.
 MRT_DIRECT_FETCH=0  route the standalone viewer’s fetch and image jobs through Python. Headless-only runs opt in with 1.
+MRT_DIRECT_DOCUMENT=1  pilot (task b8ab4): a viewer navigation's document stays in its API process and the new
+                    runtime takes it over the direct channel, instead of the driver writing it to a file.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
 VIEWER_CONTROL=FILE  with VIEWER_HTTP: runtime control (bench/runtime_control.py). The listener starts
                     before any runtime and outlives it; ONLY/EXTRA_SITES name an optional first page,
@@ -1292,6 +1294,8 @@ def api_routed():
 
 API_ROUTED = api_routed()
 DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH", "1" if VIEWER_HTTP else "0") == "1"
+# The held-document pilot (task b8ab4): viewer navigations only, on the direct channel
+DIRECT_DOCUMENT = DIRECT_FETCH and VIEWER_HTTP and os.environ.get("MRT_DIRECT_DOCUMENT") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
 # keeps the tab of before, so that there is one to ask
 API_ENV_CHECK = os.environ.get("API_ENV_CHECK") == "1"
@@ -3838,11 +3842,19 @@ def run(name, url, app=None):
                 fetch_req["doc"] = rt.doc
             if req.get("traverse") is not None:
                 fetch_req.update(referrer=entry_referrer.get(url, ""), referrerPolicy="", metaReferrer="")
+            if DIRECT_DOCUMENT:
+                # (the bytes stay in the API process; the reply has the <head> for the policy scan)
+                fetch_req["hold"] = True
+            t = time.perf_counter()
             reply = document_bytes(fetch_reply(new_api.call(dest_site, dest_site, fetch_req)))
+            fetch_ms = (time.perf_counter() - t) * 1000
             log_fetch(rt, fetch_req, reply)
             if "err" in reply:
                 return None, reply["err"]
             got = reply["ok"]
+            got["fetchMs"] = fetch_ms
+            if got.get("held"):
+                got.update(body=got.get("head") or "", heldSite=dest_site)
             headers = {k.lower(): v for k, v in got.get("headers") or []}
             if got.get("status") in (204, 205):
                 return None, f"HTTP {got['status']}: no content, the document stays"
@@ -3864,14 +3876,31 @@ def run(name, url, app=None):
             if env_key(secure, isolated) not in load_env(env_path)["entries"]:
                 return None, f"{env_path} has no {env_key(secure, isolated)} environment"
             html = os.path.join(OUT_DIR, f"{name}-nav{n}.html")
-            doc_args = write_document(html, got)
+            env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, f"{name}-mini-nav{n}.json"))
+            t = time.perf_counter()
+            if got.get("held"):
+                # The runtime takes its document from the API process that fetched it, once, with a
+                # grant for that process's partition; the file is not written.
+                grant = new_api.grant_fetch(got["heldSite"], got["heldSite"], None, frames.gen)
+                if "err" in grant:
+                    return None, "held document: " + grant["err"]
+                held = got["held"]
+                if os.environ.get("MRT_TEST_HELD_DOCUMENT_REFUSED") and os.environ["MRT_TEST_HELD_DOCUMENT_REFUSED"] in dest:
+                    held = "0" * 32     # (bench/test_http_viewer.py: the take is refused before commit)
+                env["MRT_DOCUMENT_GRANT"] = json.dumps(grant)
+                content_type = next((v for k, v in got.get("headers") or [] if k.lower() == "content-type"), "")
+                doc_args = ["--held-document", held] + (["--content-type", content_type] if content_type else [])
+            else:
+                doc_args = write_document(html, got)
+            handoff_ms = (time.perf_counter() - t) * 1000
             width, height = frames.viewer.viewport
             args = [REALSITE, html, dest, "--origin", origin, "--secure-context", str(int(bool(secure))),
                     "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(width), str(height)] + doc_args + shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"]
-            env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, f"{name}-mini-nav{n}.json"))
             new = Runtime(start_realsite(args, open(os.path.join(OUT_DIR, f"{name}-nav{n}.log"), "w"), env), None, origin,
                           open(os.path.join(OUT_DIR, f"{name}-nav{n}-requests.jsonl"), "w"), None)
             new.viewport = [width, height]
+            new.document_route = {"route": "held" if got.get("held") else "file", "fetch_ms": round(got.get("fetchMs") or 0, 1),
+                                  "handoff_ms": round(handoff_ms, 1), "bytes": got.get("length") if got.get("held") else len(got.get("raw") or b"")}
             if inherit:
                 new.csp, new.doc = rt.csp, rt.doc
             else:
@@ -3928,7 +3957,7 @@ def run(name, url, app=None):
                 navigations.append(record)
                 viewer.navigation_failed(req["url"], why)
                 return {"err": why}
-            record.update(url=new.url, origin=new.origin, pid=new.proc.pid)
+            record.update(url=new.url, origin=new.origin, pid=new.proc.pid, document=new.document_route)
             navigations.append(record)
             frames.pending_page = new
             return {"ok": {"committed": True}}

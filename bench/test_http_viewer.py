@@ -1338,6 +1338,10 @@ class Runtime(unittest.TestCase):
                     send(200, ("<!doctype html><script>" + script + "</script>").encode())
                 elif url.path in ("/nav-win-start", "/nav-win-child"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
+                elif url.path == "/nav-big":
+                    # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
+                    send(200, b"<!doctype html><meta charset=utf-8><!--" + b"x" * (4 << 20) +
+                         b"--><p id=state>big</p><a id=again href=/nav-big>Again</a>")
                 elif url.path == "/nav-redirect":
                     send(302, extra=[("Location", query["to"][0])])
                 elif url.path == "/nav-nocontent":
@@ -1603,6 +1607,11 @@ class Runtime(unittest.TestCase):
             env.update(MRT_FETCH_TRACE="1", MRT_LOOP_TRACE="1", TMPDIR=str(self.root / "ipc"))
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task b8ab4) the held-document pilot, for the navigation and window tests
+        if self._testMethodName.startswith(("test_navigation", "test_windows")) and "MRT_DIRECT_DOCUMENT" in os.environ:
+            env["MRT_DIRECT_DOCUMENT"] = os.environ["MRT_DIRECT_DOCUMENT"]
+        if self._testMethodName == "test_navigation_held_document_refused":
+            env.update(MRT_DIRECT_DOCUMENT="1", MRT_TEST_HELD_DOCUMENT_REFUSED="step=same")
         if self._testMethodName == "test_media_replay_unlimited":
             env["VIEWER_MEDIA_REPLAY_UNLIMITED"] = "1"
         elif self._testMethodName == "test_media_replay_quota_with_zero":
@@ -4314,6 +4323,9 @@ class Runtime(unittest.TestCase):
         kinds = [n.get("refused") or ("error" if "error" in n else n["how"]) for n in result["navigations"]]
         self.assertEqual(kinds, ["error", "error", "error", "push", "push", "push", "traverse", "push", "replace", "reload"])
         self.assertEqual(len({n["pid"] for n in result["navigations"] if "pid" in n}), 7)
+        # (task b8ab4) every committed document came by the route MRT_DIRECT_DOCUMENT selects
+        route = "held" if os.environ.get("MRT_DIRECT_DOCUMENT") == "1" else "file"
+        self.assertEqual({n["document"]["route"] for n in result["navigations"] if "pid" in n}, {route})
 
     # ---- top-level windows (DESIGN "Top-level windows in the HTTP viewer", GAPS B188) ----
 
@@ -4536,6 +4548,51 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["js_errors"], 0, result)
         self.assertEqual(result["viewer"]["navigations"], 5)
         self.assertEqual(result["viewer"]["navigation_failures"], 1)
+
+    def test_navigation_held_document_refused(self):
+        """(task b8ab4) A destination runtime that cannot take its held document fails before
+        commit: the old document, its runtime and its input stay, and its API process set goes."""
+        port = self.server.server_port
+        pid = self.call("runtimes")[0]["pid"]
+        a, seq, el = self.document()
+        self.send_input(a, seq, el["same"])
+        self.notice(a, seq, "exited")
+        self.assertEqual(self.call("runtimes")[0]["pid"], pid)
+        self.send_input(a, seq, el["increment"], task=2)
+        self.until(lambda: self.text(self.document()[2]["count"]) == "1")
+        self.assertEqual(sorted(self.children(self.proc.pid)), ["mrt-api", "realsite"])
+        # another destination takes its document and commits
+        a, seq, el = self.document()
+        self.send_input(a, seq, el["startup-failure"], task=3)
+        self.until(lambda: self.call("runtimes")[0]["url"] == f"http://localhost:{port}/nav-startup?step=bad")
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        first, second = [n for n in result["navigations"] if "refused" not in n][:2]
+        self.assertIn("exited", first["error"])
+        self.assertEqual(second["document"]["route"], "held", second)
+
+    def test_navigation_large_document(self):
+        """(task b8ab4) A 4 MiB document loaded four times; prints each navigation's fetch, hand-off
+        and total time for the route MRT_DIRECT_DOCUMENT selects."""
+        a, seq, el = self.document()
+        self.send_input(a, seq, el["big"])
+        for _ in range(3):
+            a, seq, el = self.navigated(a)
+            self.send_input(a, seq, el["again"])
+        self.navigated(a)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        route = "held" if os.environ.get("MRT_DIRECT_DOCUMENT") == "1" else "file"
+        navs = [n for n in result["navigations"] if "document" in n]
+        self.assertEqual(len(navs), 4, result["navigations"])
+        for n in navs:
+            self.assertEqual(n["document"]["route"], route, n)
+            self.assertGreater(n["document"]["bytes"], 4 << 20)
+            print(f"large-document {route} fetch={n['document']['fetch_ms']} handoff={n['document']['handoff_ms']} total={n['ms']}", file=sys.stderr)
 
     def test_navigation_forms(self):
         port = self.server.server_port

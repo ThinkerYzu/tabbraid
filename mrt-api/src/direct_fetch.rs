@@ -1,4 +1,8 @@
 //! The launcher's control pipe grants access to fetch and image jobs on a private Unix socket.
+//!
+//! The same socket hands a navigation's document to its new runtime: the launcher's fetch with
+//! `hold` leaves the response bytes here, and the runtime takes them once over its granted
+//! connection (MRT_DIRECT_DOCUMENT pilot, task b8ab4).
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,7 +16,22 @@ use crate::{fetch_jobs, store::Stores, surrogates, ws::Sockets};
 
 type Grants = Arc<Mutex<HashMap<String, (Instant, Value)>>>;
 
-pub struct DirectFetch(Grants);
+/// A navigation document waiting for its runtime: when it was fetched, the site and top-level site
+/// it was fetched for, and the response bytes.
+struct HeldDocument {
+    time: Instant,
+    site: Value,
+    top: Value,
+    bytes: Vec<u8>,
+}
+
+type HeldDocuments = Arc<Mutex<HashMap<String, HeldDocument>>>;
+
+/// How long a held document waits for its runtime, and how many may wait at once.
+const HOLD_LIMIT: Duration = Duration::from_secs(30);
+const HOLD_CAPACITY: usize = 16;
+
+pub struct DirectFetch(Grants, HeldDocuments);
 
 impl DirectFetch {
     pub fn listen(
@@ -24,23 +43,26 @@ impl DirectFetch {
         let listener = UnixListener::bind(path)?;
         let grants = Grants::default();
         let shared = grants.clone();
+        let held = HeldDocuments::default();
+        let shared_held = held.clone();
         std::thread::Builder::new()
             .name("direct-fetch".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (grants, jobs, stores, sockets) = (
+                    let (grants, held, jobs, stores, sockets) = (
                         shared.clone(),
+                        shared_held.clone(),
                         jobs.clone(),
                         stores.clone(),
                         sockets.clone(),
                     );
                     let _ = std::thread::Builder::new()
                         .name("fetch-client".into())
-                        .spawn(move || serve(stream, &grants, &jobs, &stores, &sockets));
+                        .spawn(move || serve(stream, &grants, &held, &jobs, &stores, &sockets));
                 }
             })?;
-        Ok(Self(grants))
+        Ok(Self(grants, held))
     }
 
     pub fn grant(&self, req: &Value) -> Result<Value, String> {
@@ -60,6 +82,83 @@ impl DirectFetch {
         grants.insert(token.clone(), (Instant::now(), scope));
         Ok(json!({"token": token}))
     }
+
+    /// Keep a navigation fetch's response bytes for the runtime that will show them, in place of
+    /// returning them to the launcher. Replaces `bodyBase64` and `body` in `reply` with `held`
+    /// (the one-time id the runtime takes them by), `length`, and `head`: the text up to the
+    /// first `<body` or `</head>`, which is all the launcher's CSP `<meta>` scan reads.
+    pub fn hold(&self, req: &Value, reply: &mut Value) -> Result<(), String> {
+        use base64::Engine;
+        let bytes = match reply["bodyBase64"].as_str() {
+            Some(encoded) => base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| format!("mrt-api: held document: {e}"))?,
+            None => reply["body"].as_str().unwrap_or("").as_bytes().to_vec(),
+        };
+        let mut held = self.1.lock().unwrap();
+        held.retain(|_, doc| doc.time.elapsed() < HOLD_LIMIT);
+        if held.len() >= HOLD_CAPACITY {
+            return Err("mrt-api: held document capacity exceeded".into());
+        }
+        let id = loop {
+            let id = format!("{:032x}", rand::random::<u128>());
+            if !held.contains_key(&id) {
+                break id;
+            }
+        };
+        let fields = reply
+            .as_object_mut()
+            .ok_or("mrt-api: held document: no response")?;
+        fields.insert("head".into(), json!(head_text(&bytes)));
+        fields.insert("length".into(), json!(bytes.len()));
+        fields.insert("held".into(), json!(id));
+        fields.insert("body".into(), Value::Null);
+        fields.insert("bodyBase64".into(), Value::Null);
+        held.insert(
+            id,
+            HeldDocument {
+                time: Instant::now(),
+                site: req["site"].clone(),
+                top: req["top"].clone(),
+                bytes,
+            },
+        );
+        Ok(())
+    }
+}
+
+/// A document's text up to its first `<body` (followed by whitespace or `>`) or `</head>`, read
+/// as UTF-8 with replacement: the part mini_realsites.py's csp_policies scans for `<meta>` CSP.
+fn head_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lower = text.to_ascii_lowercase();
+    let at = lower.match_indices('<').map(|(i, _)| i).find(|&i| {
+        let rest = &lower.as_bytes()[i..];
+        if let Some(after) = rest.strip_prefix(b"<body") {
+            return after
+                .first()
+                .is_some_and(|&c| c == b'>' || c.is_ascii_whitespace());
+        }
+        rest.strip_prefix(b"</head")
+            .is_some_and(|after| after.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'>'))
+    });
+    text[..at.unwrap_or(text.len())].to_string()
+}
+
+/// The direct channel's `document` take: the held bytes for `req["id"]`, removed, when the
+/// connection's grant is for the site and top-level site they were fetched for.
+fn take_document(req: &Value, scope: &Value, held: &HeldDocuments) -> Result<Vec<u8>, String> {
+    let id = req["id"].as_str().unwrap_or("");
+    let mut held = held.lock().unwrap();
+    let doc = held.get(id).ok_or("mrt-api: no such held document")?;
+    if doc.site != scope["site"] || doc.top != scope["top"] {
+        return Err("mrt-api: held document belongs to another partition".into());
+    }
+    let doc = held.remove(id).unwrap();
+    if doc.time.elapsed() >= HOLD_LIMIT {
+        return Err("mrt-api: held document expired".into());
+    }
+    Ok(doc.bytes)
 }
 
 fn send(stream: &mut impl Write, reply: Value) -> io::Result<()> {
@@ -69,6 +168,7 @@ fn send(stream: &mut impl Write, reply: Value) -> io::Result<()> {
 fn serve(
     stream: UnixStream,
     grants: &Grants,
+    held: &HeldDocuments,
     jobs: &Mutex<fetch_jobs::Jobs>,
     stores: &Arc<Mutex<Stores>>,
     sockets: &Mutex<Sockets>,
@@ -106,7 +206,26 @@ fn serve(
         line.clear();
         matches!(stream.read_line(&mut line), Ok(n) if n != 0)
     } {
-        let (report, reply) = match serde_json::from_str(&surrogates::read_line(&line)) {
+        let parsed: Result<Value, _> = serde_json::from_str(&surrogates::read_line(&line));
+        if let Some(req) = parsed
+            .as_ref()
+            .ok()
+            .filter(|req| req["op"] == "document" && req["call"] == "take")
+        {
+            // A JSON header line, then the document's bytes as they are.
+            let result = match take_document(req, &scope, held) {
+                Ok(bytes) => send(&mut writer, Value::Null)
+                    .and_then(|_| send(&mut writer, json!({"ok": {"length": bytes.len()}})))
+                    .and_then(|_| writer.write_all(&bytes)),
+                Err(error) => send(&mut writer, Value::Null)
+                    .and_then(|_| send(&mut writer, json!({"err": error}))),
+            };
+            if result.and_then(|_| writer.flush()).is_err() {
+                break;
+            }
+            continue;
+        }
+        let (report, reply) = match parsed {
             Ok(req) => dispatch(req, &scope, jobs, stores, sockets, &token),
             Err(e) => (
                 Value::Null,
@@ -192,4 +311,72 @@ fn dispatch(
         report["reply"].as_object_mut().unwrap().shift_remove("err");
     }
     (report, reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held_reply(server: &DirectFetch, site: &str, body: &[u8]) -> Value {
+        use base64::Engine;
+        let req = json!({"site": site, "top": site});
+        let mut reply = json!({"status": 200, "body": null,
+                               "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body)});
+        server.hold(&req, &mut reply).unwrap();
+        reply
+    }
+
+    #[test]
+    fn held_documents_are_taken_once_by_their_own_partition() {
+        let server = DirectFetch(Grants::default(), HeldDocuments::default());
+        let body = b"<!doctype html><meta http-equiv=content-security-policy content=\"default-src 'self'\"><BODY class=x><p>\xff";
+        let reply = held_reply(&server, "http://a.test", body);
+        assert_eq!(
+            (
+                reply["body"].is_null(),
+                reply["bodyBase64"].is_null(),
+                reply["length"].as_u64()
+            ),
+            (true, true, Some(body.len() as u64))
+        );
+        assert_eq!(
+            reply["head"],
+            "<!doctype html><meta http-equiv=content-security-policy content=\"default-src 'self'\">"
+        );
+        let take = json!({"op": "document", "call": "take", "id": reply["held"]});
+        let other = json!({"site": "http://b.test", "top": "http://b.test"});
+        assert_eq!(
+            take_document(&take, &other, &server.1).unwrap_err(),
+            "mrt-api: held document belongs to another partition"
+        );
+        let own = json!({"site": "http://a.test", "top": "http://a.test"});
+        assert_eq!(take_document(&take, &own, &server.1).unwrap(), body);
+        assert_eq!(
+            take_document(&take, &own, &server.1).unwrap_err(),
+            "mrt-api: no such held document"
+        );
+    }
+
+    #[test]
+    fn held_documents_expire() {
+        let server = DirectFetch(Grants::default(), HeldDocuments::default());
+        let reply = held_reply(&server, "http://a.test", b"<p>late");
+        let id = reply["held"].as_str().unwrap().to_string();
+        server.1.lock().unwrap().get_mut(&id).unwrap().time -= HOLD_LIMIT;
+        let own = json!({"site": "http://a.test", "top": "http://a.test"});
+        assert_eq!(
+            take_document(&json!({"id": id}), &own, &server.1).unwrap_err(),
+            "mrt-api: held document expired"
+        );
+    }
+
+    #[test]
+    fn head_stops_at_body_or_head_end_only() {
+        assert_eq!(
+            head_text(b"<head><bodyx><title>t</title></HEAD  ><body>"),
+            "<head><bodyx><title>t</title>"
+        );
+        assert_eq!(head_text(b"<p>no head"), "<p>no head");
+        assert_eq!(head_text(b"<meta><body\n>"), "<meta>");
+    }
 }

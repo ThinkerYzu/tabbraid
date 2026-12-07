@@ -135,6 +135,10 @@ fn main() {
                     Some("cookie") => stores.get(&site, &top, ancestor).and_then(|s| cookie::handle(&req, s)),
                     Some("storage") => stores.get(&site, &top, ancestor).and_then(|s| storage::handle(&req, s)),
                     Some("fetch") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
+                    // A navigation's document kept here for its runtime (MRT_DIRECT_DOCUMENT, task b8ab4)
+                    Some("fetch") if req["hold"] == true => direct.as_ref().ok_or("mrt-api: direct fetch disabled".to_string())
+                        .and_then(|server| fetch::handle(&req, &mut net, &mut *stores)
+                            .and_then(|mut reply| server.hold(&req, &mut reply).map(|_| reply))),
                     Some("fetch") => fetch::handle(&req, &mut net, &mut *stores),
                     Some("ws") => ws::handle(&req, &ws_net, &mut sockets.lock().unwrap(), &mut stores),
                     Some("env") => env::handle(&req),

@@ -40,3 +40,26 @@ impl FetchChannel {
         Ok((report, reply))
     }
 }
+
+/// A navigation's document that the API process holds for this runtime (MRT_DIRECT_DOCUMENT,
+/// task b8ab4): its response bytes, taken once over a connection made with `grant` (the
+/// launcher's `directFetchGrant` reply, with the socket path). An error means the runtime cannot
+/// show the document: the launcher keeps the old one.
+pub fn take_held_document(grant: &str, id: &str) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut channel = FetchChannel::connect(grant)?;
+    let request = serde_json::json!({"op": "document", "call": "take", "id": id}).to_string();
+    let (_, reply) = channel.request(&request)?;
+    let reply: serde_json::Value = serde_json::from_str(&reply)?;
+    let Some(length) = reply["ok"]["length"].as_u64() else {
+        return Err(io::Error::other(
+            reply["err"]
+                .as_str()
+                .unwrap_or("bad held document reply")
+                .to_owned(),
+        ));
+    };
+    let mut bytes = vec![0; usize::try_from(length).map_err(io::Error::other)?];
+    channel.stream.read_exact(&mut bytes)?;
+    Ok(bytes)
+}

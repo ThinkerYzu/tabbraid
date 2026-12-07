@@ -1183,8 +1183,21 @@ fn main() {
     let content_type = text_opt("--content-type");
     // --bytes: the file holds the response's bytes, decoded here as Gecko decodes a document (BOM,
     // the Content-Type's charset, a <meta>, chardetng's guess; B282); without it, UTF-8 text
-    let raw = std::fs::read(&file).unwrap();
-    let (html, encoding) = if args.iter().any(|a| a == "--bytes") {
+    // --held-document ID: the API process holds the response's bytes (a navigation in the
+    // MRT_DIRECT_DOCUMENT pilot, task b8ab4), taken over the direct channel with the grant in
+    // MRT_DOCUMENT_GRANT instead of read from the file; they are decoded as --bytes are
+    let held = text_opt("--held-document");
+    let raw = match &held {
+        Some(id) => {
+            let grant = std::env::var("MRT_DOCUMENT_GRANT").unwrap_or_default();
+            mrt_js::take_held_document(&grant, id).unwrap_or_else(|e| {
+                eprintln!("realsite: held document: {e}");
+                std::process::exit(3);
+            })
+        }
+        None => std::fs::read(&file).unwrap(),
+    };
+    let (html, encoding) = if held.is_some() || args.iter().any(|a| a == "--bytes") {
         let (text, used) = mrt_js::mrt_style::mrt_dom::loaded::decode_page_bytes(&raw, content_type.as_deref().unwrap_or(""), &url);
         (text, used.name().to_string())
     } else {
