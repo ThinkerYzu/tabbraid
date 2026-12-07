@@ -6,6 +6,16 @@ on:
         description: PEP 440 version for the candidate wheel
         default: "0.1.1rc1"
         required: true
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+    outputs:
+      artifact-id:
+        value: ${{ jobs.native.outputs.artifact-id }}
+      wheel-sha256:
+        value: ${{ jobs.installed-wheel.outputs.wheel-sha256 }}
 
 permissions:
   contents: read
@@ -14,6 +24,8 @@ jobs:
   native:
     runs-on: macos-26
     timeout-minutes: 90
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
       # The pinned Mozilla source requires SDK 26.5. The candidate still targets macOS 15.
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
@@ -101,7 +113,7 @@ jobs:
           "$RUNNER_TEMP/mcp/bin/python" bench/test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v
       - name: Assemble and audit the macOS wheel
         env:
-          VERSION: ${{ inputs.version || '0.1.1rc1' }}
+          VERSION: ${{ inputs.version }}
           ENGINE_OBJDIR: ${{ steps.tools.outputs.engine }}
         run: |
           for crate in mrt-js mrt-api; do
@@ -113,6 +125,7 @@ jobs:
             --engine-objdir "$ENGINE_OBJDIR" --additional-licenses "$RUNNER_TEMP/notices" --out-dir "$RUNNER_TEMP/wheel"
           uvx --from twine==6.2.0 twine check --strict "$RUNNER_TEMP/wheel/"*.whl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
         with:
           name: tabbraid-macos-arm64-wheel
           path: ${{ runner.temp }}/wheel/*.whl
@@ -122,6 +135,8 @@ jobs:
   installed-wheel:
     needs: native
     runs-on: macos-15
+    outputs:
+      wheel-sha256: ${{ steps.check.outputs.sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -130,11 +145,12 @@ jobs:
         with:
           version: "0.12.15"
           enable-cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          name: tabbraid-macos-arm64-wheel
+          artifact-ids: ${{ needs.native.outputs.artifact-id }}
           path: ${{ runner.temp }}/wheel
       - name: Test the artifact through uvx outside the checkout
+        id: check
         env:
           VIEWER_BROWSER: "1"
           MOZ_HEADLESS: "1"
@@ -159,3 +175,5 @@ jobs:
           export UV_CACHE_DIR="$fixture/uv-cache"
           uvx --from "$MRT_TEST_WHEEL" tabbraid --help > /dev/null
           mcp/bin/python test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v
+          digest=$(shasum -a 256 "$MRT_TEST_WHEEL")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"

@@ -199,7 +199,7 @@ See [SDK production and release checks](sdk-build-plan.md) and [testing](testing
 
 ## Build a Linux release candidate
 
-Run the [Linux wheels workflow](../.github/workflows/wheel.yml) with a PEP 440 version. It builds from the public SpiderMonkey pin in a clean Ubuntu 24.04 x86_64 container, runs the stdio acceptance tests in a separate Ubuntu 24.04 container, and saves the candidate wheel as a GitHub Actions artifact.
+Run the [Release wheels workflow](../.github/workflows/wheel.yml) with a PEP 440 version and leave `publish` off. The Linux job builds from the public SpiderMonkey pin in a clean Ubuntu 24.04 x86_64 container, runs the stdio acceptance tests in a separate Ubuntu 24.04 container, and saves the candidate wheel as a GitHub Actions artifact. The same run also builds and tests the Apple Silicon wheel.
 
 The equivalent local build uses a clean Ubuntu 24.04 x86_64 environment with the workflow's compiler, Rust and other packages.
 
@@ -209,14 +209,16 @@ bash tools/release-wheel.sh 0.1.0rc1 /path/to/candidate-wheel
 
 The release script remaps build paths, includes the Cargo and Rust toolchain notices, and uses `auditwheel` to bundle Brotli and verify the `manylinux_2_39_x86_64` tag. The first supported baseline is Ubuntu 24.04 x86_64 with Python 3.11 or newer, Fontconfig and installed fonts. WebGL uses the host's EGL and GLES libraries and a compatible driver. Core viewer and MCP features work without a graphics driver. On Ubuntu, install `libegl1`, `libgles2` and `libegl-mesa0` for the Mesa backend.
 
-## Publish a wheel to PyPI
+## Publish release wheels
 
 In [PyPI account publishing](https://pypi.org/manage/account/publishing/), add a pending GitHub Trusted Publisher with project `tabbraid`, owner `ThinkerYzu`, repository `tabbraid`, workflow `wheel.yml`, and environment `pypi`. Use an existing project publisher after the first release. [PyPI setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
-Choose a stable version and push a matching tag on a reviewed commit from public `master`. Dispatch the wheel workflow using that tag and set `publish` to true. For example, for version `0.1.0`:
+Choose a stable version, push a matching `vMAJOR.MINOR.PATCH` tag on a reviewed commit from public `master`, then publish its GitHub release. The workflow builds and tests the Linux x86_64 and macOS 15+ Apple Silicon wheels, uploads them to PyPI through Trusted Publishing, and verifies both digests against the public index. After the Linux PyPI install passes the MCP smoke tests, it attaches the same wheels to the GitHub release.
+
+To publish both wheels to PyPI directly from a matching tag, dispatch the workflow with `publish` enabled:
 
 ```sh
 gh workflow run wheel.yml --ref v0.1.0 -f version=0.1.0 -f publish=true
 ```
 
-The workflow builds, audits and tests the wheel before uploading it through Trusted Publishing. A separate job compares the file on PyPI with the tested wheel and reruns the MCP tests through `uvx` from PyPI. The workflow defaults to a build-only run.
+Manual runs default to building and testing candidates. For those runs, both wheels are available as GitHub Actions artifacts.

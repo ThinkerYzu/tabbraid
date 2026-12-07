@@ -1,5 +1,7 @@
-name: Linux wheels
+name: Release wheels
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
@@ -7,7 +9,7 @@ on:
         required: true
         default: "0.1.0rc1"
       publish:
-        description: Publish the tested wheel from a matching release tag to PyPI
+        description: Publish both tested wheels from a matching release tag to PyPI
         type: boolean
         default: false
 
@@ -15,7 +17,43 @@ permissions:
   contents: read
 
 jobs:
-  candidate:
+  prepare:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: github.event_name == 'release' || inputs.publish
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve the version and verify publishing refs
+        id: version
+        env:
+          PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            VERSION=${GITHUB_REF_NAME#v}
+          fi
+          if [[ "$PUBLISH" == true ]]; then
+            if [[ "$GITHUB_REPOSITORY" != ThinkerYzu/tabbraid ||
+                  ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ||
+                  "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
+              echo "Publish from the matching vMAJOR.MINOR.PATCH tag in ThinkerYzu/tabbraid." >&2
+              exit 1
+            fi
+            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
+          fi
+          if [[ -z "$VERSION" || "$VERSION" == *$'\n'* || "$VERSION" == *$'\r'* ]]; then
+            echo "Enter a single wheel version." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: prepare
     runs-on: ubuntu-24.04
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
@@ -25,25 +63,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify the release tag and public source
-        if: inputs.publish
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          if [[ "$GITHUB_REPOSITORY" != ThinkerYzu/tabbraid ||
-                ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ||
-                "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
-            echo "Publish from the matching vMAJOR.MINOR.PATCH tag in ThinkerYzu/tabbraid." >&2
-            exit 1
-          fi
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.15"
           enable-cache: false
       - name: Build and audit the wheel in Ubuntu 24.04
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/wheel" "$RUNNER_TEMP/launchers"
           cp "$(command -v uv)" "$(command -v uvx)" "$RUNNER_TEMP/launchers/"
@@ -92,9 +118,15 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  macos:
+    needs: prepare
+    uses: ./.github/workflows/macos.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
   publish:
-    if: inputs.publish
-    needs: candidate
+    if: github.event_name == 'release' || inputs.publish
+    needs: [prepare, linux, macos]
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -102,24 +134,45 @@ jobs:
     permissions:
       id-token: write
     concurrency:
-      group: pypi-tabbraid-${{ inputs.version }}
+      group: pypi-tabbraid-${{ needs.prepare.outputs.version }}
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
+          artifact-ids: ${{ needs.linux.outputs.artifact-id }},${{ needs.macos.outputs.artifact-id }}
           path: dist
-      - name: Verify the tested wheel digest
+          merge-multiple: true
+      - name: Verify the tested wheels and check for conflicting PyPI files
         env:
-          SHA256: ${{ needs.candidate.outputs.wheel-sha256 }}
+          LINUX_SHA256: ${{ needs.linux.outputs.wheel-sha256 }}
+          MACOS_SHA256: ${{ needs.macos.outputs.wheel-sha256 }}
         run: |
+          shopt -s nullglob
           wheels=(dist/*.whl)
-          test "${#wheels[@]}" -eq 1
-          printf '%s  %s\n' "$SHA256" "${wheels[0]}" | sha256sum --check
+          linux=(dist/*-manylinux_2_39_x86_64.whl)
+          macos=(dist/*-macosx_15_0_arm64.whl)
+          test "${#wheels[@]}" -eq 2
+          test "${#linux[@]}" -eq 1
+          test "${#macos[@]}" -eq 1
+          printf '%s  %s\n' "$LINUX_SHA256" "${linux[0]}" "$MACOS_SHA256" "${macos[0]}" |
+            sha256sum --check
+          curl --fail --silent --show-error --retry 3 --max-time 10 \
+            -H 'Accept: application/vnd.pypi.simple.v1+json' \
+            'https://pypi.org/simple/tabbraid/' > "$RUNNER_TEMP/pypi.json"
+          for wheel in "${linux[0]}" "${macos[0]}"; do
+            digest=$(sha256sum "$wheel")
+            if ! jq -e --arg filename "${wheel##*/}" --arg sha "${digest%% *}" \
+              'all(.files[]; .filename != $filename or .hashes.sha256 == $sha)' "$RUNNER_TEMP/pypi.json"; then
+              echo "PyPI already contains ${wheel##*/} with a different digest." >&2
+              exit 1
+            fi
+          done
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
 
   verify-pypi:
-    needs: [candidate, publish]
+    needs: [prepare, linux, macos, publish]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -129,22 +182,61 @@ jobs:
         with:
           version: "0.12.15"
           enable-cache: false
-      - name: Verify the uploaded wheel on PyPI
+      - name: Verify both uploaded wheel digests on PyPI
         env:
-          SHA256: ${{ needs.candidate.outputs.wheel-sha256 }}
+          LINUX_SHA256: ${{ needs.linux.outputs.wheel-sha256 }}
+          MACOS_SHA256: ${{ needs.macos.outputs.wheel-sha256 }}
         run: |
           for attempt in {1..12}; do
             if curl --fail --silent --show-error --max-time 10 \
               -H 'Accept: application/vnd.pypi.simple.v1+json' \
               'https://pypi.org/simple/tabbraid/' |
-              jq -e --arg sha "$SHA256" '.files | any(.hashes.sha256 == $sha)'; then
+              jq -e --arg linux "$LINUX_SHA256" --arg macos "$MACOS_SHA256" \
+                '.files | any(.hashes.sha256 == $linux) and any(.hashes.sha256 == $macos)'; then
               exit 0
             fi
             sleep 10
           done
-          echo "The tested wheel digest did not appear on PyPI." >&2
+          echo "The tested wheel digests did not both appear on PyPI." >&2
           exit 1
       - name: Test the installed wheel from PyPI
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: bash tools/smoke-wheel.sh --pypi "$VERSION"
+
+  attach-wheels:
+    if: github.event_name == 'release'
+    needs: [linux, macos, verify-pypi]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact-id }},${{ needs.macos.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+      - name: Attach the verified wheels to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" |
+            jq -s 'add' > "$RUNNER_TEMP/release-assets.json"
+          missing=()
+          for wheel in dist/*.whl; do
+            asset=$(jq -c --arg name "${wheel##*/}" \
+              '.[] | select(.name == $name)' "$RUNNER_TEMP/release-assets.json")
+            if [[ -z "$asset" ]]; then
+              missing+=("$wheel")
+            else
+              digest=$(sha256sum "$wheel")
+              if ! jq -e --arg sha "sha256:${digest%% *}" '.digest == $sha' <<< "$asset"; then
+                echo "GitHub already has ${wheel##*/} with a different digest." >&2
+                exit 1
+              fi
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$GITHUB_REF_NAME" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
