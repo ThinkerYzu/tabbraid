@@ -7,6 +7,9 @@
 //! With the MRT_DIRECT_WEBGL pilot (task f6d0a) a runtime's WebGL batches come here too and run on
 //! the process's one WebGL thread, the same one the launcher's forwarded batches use. The runtime
 //! sends each batch on to the launcher afterwards, for the viewer to draw.
+//!
+//! With the MRT_DIRECT_ENV pilot (task 3ff29) a runtime asks `env` here first: the launcher grants
+//! the connection before the runtime starts, with the document's part of the reply in the grant.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{fetch_jobs, store::Stores, surrogates, webgl::GlThread, ws::Sockets};
+use crate::{env, fetch_jobs, store::Stores, surrogates, webgl::GlThread, ws::Sockets};
 
 type Grants = Arc<Mutex<HashMap<String, (Instant, Value)>>>;
 
@@ -83,8 +86,9 @@ impl DirectFetch {
                 break token;
             }
         };
-        let scope =
-            json!({"site": req["site"], "top": req["top"], "doc": req["doc"], "gen": req["gen"]});
+        // (env and viewport: only in a grant made before the runtime started, MRT_DIRECT_ENV)
+        let scope = json!({"site": req["site"], "top": req["top"], "doc": req["doc"], "gen": req["gen"],
+                           "env": req["env"], "viewport": req["viewport"]});
         grants.insert(token.clone(), (Instant::now(), scope));
         Ok(json!({"token": token}))
     }
@@ -234,6 +238,7 @@ fn serve(
         }
         let (report, reply) = match parsed {
             Ok(req) if req["op"] == "webgl" => (Value::Null, webgl(req, &scope, gl)),
+            Ok(req) if req["op"] == "env" => environment(&req, &scope),
             Ok(req) => dispatch(req, &scope, jobs, stores, sockets, &token),
             Err(e) => (
                 Value::Null,
@@ -269,6 +274,30 @@ fn webgl(mut req: Value, scope: &Value, gl: &GlThread) -> Value {
         Ok(reply) => json!({"ok": reply}),
         Err(error) => json!({"err": error}),
     }
+}
+
+/// `env` of the connection's runtime (MRT_DIRECT_ENV, task 3ff29): the profile's entry for the
+/// global's kind of context (env.rs) at the viewport the launcher granted, with the launcher's part
+/// of the reply (its document's CSP, navigation state and viewer capabilities) over it, as the
+/// launcher's serve_env adds them. A grant without them answers an error, and so does a profile
+/// without the context: the runtime then asks the launcher, whose reply and error are the reference.
+fn environment(req: &Value, scope: &Value) -> (Value, Value) {
+    let Some(overlay) = scope["env"].as_object() else {
+        return (Value::Null, json!({"err": "mrt-api: no environment granted"}));
+    };
+    let mut req = req.clone();
+    req["viewport"] = scope["viewport"].clone();
+    let reply = match env::handle(&req) {
+        Ok(mut env) => {
+            for (key, value) in overlay {
+                env[key] = value.clone();
+            }
+            json!({"ok": env, "gen": scope["gen"]})
+        }
+        Err(error) => return (Value::Null, json!({"err": error})),
+    };
+    let report = json!({"env": {"secure": req["secure"], "isolated": req["isolated"], "ctx": req["ctx"]}});
+    (report, reply)
 }
 
 fn dispatch(
@@ -396,6 +425,24 @@ mod tests {
             take_document(&json!({"id": id}), &own, &server.1).unwrap_err(),
             "mrt-api: held document expired"
         );
+    }
+
+    #[test]
+    fn environment_puts_the_granted_document_part_over_the_profile() {
+        // (no API_ENV in the test environment: the built-in desktop profile)
+        let scope = json!({"gen": 3, "viewport": [640, 480],
+                           "env": {"csp": [["require-trusted-types-for"]], "httpViewer": true, "innerWidth": 1}});
+        let (report, reply) = environment(&json!({"op": "env", "secure": true, "isolated": false}), &scope);
+        assert_eq!(reply["gen"], 3);
+        assert_eq!(reply["ok"]["innerHeight"], 480);
+        assert_eq!(reply["ok"]["innerWidth"], 1, "the launcher's part comes last");
+        assert_eq!(reply["ok"]["httpViewer"], true);
+        assert_eq!(reply["ok"]["navigator"]["userAgent"], env::DEFAULT_UA);
+        assert_eq!(report["env"]["secure"], true);
+        let (_, refused) = environment(&json!({"op": "env"}), &json!({"gen": 3, "env": null}));
+        assert!(refused["err"].is_string());
+        let (_, missing) = environment(&json!({"op": "env", "isolated": true}), &scope);
+        assert!(missing["err"].is_string());
     }
 
     #[test]

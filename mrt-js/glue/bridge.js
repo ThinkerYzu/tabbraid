@@ -275,8 +275,9 @@
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
+    // (env: the runtime may ask its API process first, MRT_DIRECT_ENV, task 3ff29)
     const marker = liveJob ? "!" + (op === "image" ? "image-" : "") + req.call + "/" + fetchDocument + ":" :
-      glBatch ? "!webgl/" + fetchDocument + ":" : "";
+      glBatch ? "!webgl/" + fetchDocument + ":" : op === "env" ? "!env/0:" : "";
     const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);

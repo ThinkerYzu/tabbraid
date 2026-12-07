@@ -1413,6 +1413,23 @@ class Runtime(unittest.TestCase):
                     send(204)
                 elif url.path == "/nav-json":
                     send(200, b"{}", "application/json")
+                elif url.path == "/nav-env":
+                    # (task 3ff29) a document with CSP Trusted Types directives, a worker, a frame of
+                    # another site (a frame runtime) and a link to a cross-origin isolated document
+                    send(200, ("<!doctype html><meta charset=utf-8>"
+                               "<meta http-equiv=Content-Security-Policy content=\"trusted-types one two\">"
+                               "<p id=state>env-page</p><a id=next href=/nav-env-isolated>Isolated</a>"
+                               f"<iframe id=frame src=http://127.0.0.1:{runtime.server.server_port}/nav-env-frame width=320 height=160></iframe>"
+                               "<script>const w = new Worker(URL.createObjectURL(new Blob(['postMessage([navigator.userAgent, isSecureContext])'])));"
+                               "const seen = Promise.all([new Promise(r => { w.onmessage = e => r(e.data[1]); }),"
+                               " new Promise(r => document.getElementById('frame').addEventListener('load', r))]);"
+                               "seen.then(([secure]) => { document.getElementById('state').textContent = 'env-page ' + secure; });"
+                               "</script>").encode())
+                elif url.path == "/nav-env-frame":
+                    send(200, b"<!doctype html><meta charset=utf-8><p id=frame-state>frame</p>")
+                elif url.path == "/nav-env-isolated":
+                    send(200, b"<!doctype html><meta charset=utf-8><p id=state>isolated</p>",
+                         extra=[("Cross-Origin-Opener-Policy", "same-origin"), ("Cross-Origin-Embedder-Policy", "require-corp")])
                 else:
                     return False
                 return True
@@ -1631,6 +1648,8 @@ class Runtime(unittest.TestCase):
             (self.root / "ipc").mkdir()
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
+        if self._testMethodName.startswith("test_direct_env"):
+            page = "nav-env"
         if self._testMethodName.startswith("test_frame_flood_"):
             page = "frame-flood.html"
         # (B201) a second server: another origin of the page's site (localhost on its own port)
@@ -1679,6 +1698,19 @@ class Runtime(unittest.TestCase):
             env.update(MRT_DIRECT_WEBGL=os.environ["MRT_DIRECT_WEBGL"], MRT_FETCH_TRACE="1")
         if self._testMethodName == "test_direct_webgl_values":
             env["VIEWER_GL_MAX_BATCHES"] = "150"
+        # (task 3ff29) the direct environment pilot, its replies written to the runtimes' logs; the
+        # explicit profile is a comparison recording of a made-up browser
+        # (selected for every test, to run the suite with the pilot on)
+        if "MRT_DIRECT_ENV" in os.environ:
+            env["MRT_DIRECT_ENV"] = os.environ["MRT_DIRECT_ENV"]
+        if self._testMethodName.startswith("test_direct_env"):
+            env["MRT_ENV_TRACE"] = "1"
+        if self._testMethodName == "test_direct_env_explicit_profile":
+            entry = {"navigator": {"userAgent": "explicit-profile", "platform": "Test", "languages": ["fr"]}, "screen": {"width": 1000, "height": 700},
+                     "innerWidth": 1, "innerHeight": 1, "names": {"HTMLElement": ["ontouchstart"]}}
+            (self.root / "env.json").write_text(json.dumps({"viewport": [1000, 700], "entries": {
+                "secure=1,isolated=0": entry, "secure=1,isolated=1": dict(entry, navigator={"userAgent": "explicit-isolated", "languages": ["fr"]})}}))
+            env["API_ENV"] = str(self.root / "env.json")
         # (task b8ab4) the held-document pilot, for the navigation and window tests
         if self._testMethodName.startswith(("test_navigation", "test_windows")) and "MRT_DIRECT_DOCUMENT" in os.environ:
             env["MRT_DIRECT_DOCUMENT"] = os.environ["MRT_DIRECT_DOCUMENT"]
@@ -1981,6 +2013,62 @@ class Runtime(unittest.TestCase):
             times.sort()
             print("WEBGL_COMPARE " + json.dumps({"route": route, "values": values, "batches": viewer["webgl_native"],
                                                  "rtt_p50_ms": statistics.median(times) if times else None}, sort_keys=True))
+
+    def direct_env_run(self):
+        """Task 3ff29: load nav-env (page, worker, frame runtime), attach a second viewer session,
+        navigate to an isolated document; return every env reply from the runtimes' logs, by log,
+        after checking each took the route MRT_DIRECT_ENV selects and the driver counted it. With
+        MRT_ENV_COMPARE=1 print them, to compare the two routes' runs."""
+        route = "direct" if os.environ.get("MRT_DIRECT_ENV") == "1" else "driver"
+        session, batches = self.snapshot()
+        batches, elements = self.collect(session, lambda e: self.text(e.get("state", {"c": []})) == "env-page true", batches, limit=30)
+        pid = self.call("runtimes")[0]["pid"]
+        # (a viewer reconnect: the runtime and its environment stay)
+        session, seq, elements = self.document((640, 480))
+        self.assertEqual(self.call("runtimes")[0]["pid"], pid)
+        self.send_input(session, seq, elements["next"])
+        self.navigated(session)
+        self.until(lambda: self.text(self.document()[2].get("state", {"c": []})) == "isolated", timeout=20)
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        logs = self.root / "logs"
+        replies, times = {}, []
+        for log in sorted(logs.glob("demo*.log")):
+            lines = re.findall(r"^mrt-env (\w+) ([\d.]+) (.*)$", log.read_text(), re.M)
+            if lines:
+                self.assertEqual({r for r, _, _ in lines}, {route}, log.name)
+                replies[log.name] = [json.loads(reply) for _, _, reply in lines]
+                times += [float(ms) for _, ms, _ in lines]
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(result["js_errors"], 0)
+        # (the page's window and worker, the frame runtime and the navigation's runtime)
+        self.assertEqual(result["requests"]["env"], sum(map(len, replies.values())))
+        if os.environ.get("MRT_ENV_COMPARE") == "1":
+            print("ENV_COMPARE " + json.dumps({"route": route, "replies": replies, "ms": times}, sort_keys=True))
+        return replies
+
+    def test_direct_env_replies(self):
+        """Task 3ff29: env's replies with the built-in profile, on either route"""
+        replies = self.direct_env_run()
+        page, frame, nav = replies["demo.log"][0]["ok"], next(v for k, v in replies.items() if "frame" in k)[0]["ok"], replies["demo-nav1.log"][0]["ok"]
+        self.assertTrue(page["navigator"]["userAgent"].endswith(" MiniRuntime/0.1"))
+        self.assertEqual([page["innerWidth"], page["innerHeight"]], [1280, 720])
+        self.assertTrue(page["csp"])
+        self.assertTrue(page["httpViewer"] and page["fetchAsync"] and page["imageAsync"])
+        self.assertNotIn("remoteFrame", page)
+        self.assertIsInstance(frame["remoteFrame"], int)
+        self.assertEqual([frame["innerWidth"], frame["innerHeight"]], [320, 160])
+        self.assertEqual(nav["navigation"]["history"]["index"], 1)
+        # (the viewport of the viewer session the navigation started from)
+        self.assertEqual([nav["innerWidth"], nav["innerHeight"]], [640, 480])
+
+    def test_direct_env_explicit_profile(self):
+        """Task 3ff29: env's replies from an explicit comparison recording (API_ENV), on either route"""
+        replies = self.direct_env_run()
+        page, nav = replies["demo.log"][0]["ok"], replies["demo-nav1.log"][0]["ok"]
+        self.assertEqual(page["navigator"], {"userAgent": "explicit-profile", "platform": "Test", "languages": ["fr"]})
+        self.assertEqual([page["innerWidth"], page["innerHeight"]], [1000, 700])
+        self.assertEqual(nav["navigator"], {"userAgent": "explicit-isolated", "languages": ["fr"]})
 
     def test_frame_churn_releases_descriptors(self):
         """Retiring frames must release pipes/logs even while diagnostic Runtime objects live."""

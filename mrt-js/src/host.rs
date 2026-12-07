@@ -2866,6 +2866,21 @@ extern "C" fn mrt_bridge(h: *mut c_void, req: *const c_char, len: usize, out: *m
     1
 }
 
+/// The connection `env` is asked on (MRT_DIRECT_ENV, task 3ff29), one for the runtime's windows and
+/// workers (each worker has a host of its own).
+struct EnvChannel {
+    /// whether the launcher's one-time startup grant MRT_ENV_GRANT was tried
+    tried: bool,
+    /// the connection it made, closed when the bridge drops its API processes
+    connection: Option<crate::direct_fetch::FetchChannel>,
+    /// the replies' reports for the launcher, sent with the runtime's next request to it from any
+    /// host (the host that asked may make no other)
+    reports: Vec<String>,
+}
+
+static ENV_CHANNEL: std::sync::Mutex<EnvChannel> =
+    std::sync::Mutex::new(EnvChannel { tried: false, connection: None, reports: Vec::new() });
+
 /// The largest WebGL batch the direct channel takes, as JSON text: below the viewer's 8 MiB limit
 /// on the batch it journals (Python's JSON of it is a little longer)
 const GL_DIRECT_LIMIT: usize = 7 << 20;
@@ -2896,9 +2911,12 @@ impl Host {
         // (http_viewer.py MAX_GL, 8 MiB of its JSON): a larger one keeps the launcher's route and error.
         static DIRECT_WEBGL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MRT_DIRECT_WEBGL").as_deref() == Ok("1"));
         let webgl = job == Some("webgl");
-        let direct = job.is_some() && *DIRECT && (!webgl || (*DIRECT_WEBGL && req.len() <= GL_DIRECT_LIMIT));
+        let env = job == Some("env");
+        let direct = job.is_some() && !env && *DIRECT && (!webgl || (*DIRECT_WEBGL && req.len() <= GL_DIRECT_LIMIT));
         let image_job = job.is_some_and(|job| job.starts_with("image-"));
-        let reply = if direct && webgl {
+        let reply = if env {
+            self.environment(req)
+        } else if direct && webgl {
             self.direct_webgl(document, req)
         } else if direct {
             if self.fetch_reports.len() >= 64 {
@@ -2932,11 +2950,12 @@ impl Host {
         } else {
             if req.starts_with(r#"{"op":"bridgeDrop""#) {
                 self.fetch_channels.clear();
+                ENV_CHANNEL.lock().unwrap().connection = None;
             }
             Self::driver_request(req, &mut self.fetch_reports, &mut self.direct_job_calls)
         };
         let ms = t.elapsed().as_secs_f64() * 1000.0;
-        if let Some(job) = job.filter(|_| *TRACE) {
+        if let Some(job) = job.filter(|_| *TRACE && !env) {
             let (api, operation) = if webgl { ("webgl", "batch") } else { job.strip_prefix("image-").map_or(("fetch", job), |call| ("image", call)) };
             eprintln!("mrt-{api}-rtt {} {operation} {ms:.3}", if direct { "direct" } else { "driver" });
         }
@@ -2945,6 +2964,48 @@ impl Host {
             tt.bridge_ms += ms;
         });
         reply.trim_end_matches('\n').to_string()
+    }
+
+    /// `env`'s reply (MRT_DIRECT_ENV pilot, task 3ff29): asked of the runtime's API process over the
+    /// connection the launcher granted before the runtime started, so the first request needs no
+    /// grant from the launcher; the API process puts the launcher's part (the document's CSP,
+    /// navigation state, viewer capabilities) over its profile. Any failure (no grant, an expired
+    /// one, a closed connection, a profile without the global's kind of context) asks the launcher,
+    /// whose reply and errors are the reference. MRT_ENV_TRACE=1 writes each reply with its route and
+    /// round trip in ms (a direct one includes connecting with the grant).
+    fn environment(&mut self, req: &str) -> String {
+        static DIRECT_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("MRT_DIRECT_FETCH").as_deref() == Ok("1") && std::env::var("MRT_DIRECT_ENV").as_deref() == Ok("1")
+        });
+        static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MRT_ENV_TRACE").as_deref() == Ok("1"));
+        let t = std::time::Instant::now();
+        let mut shared = ENV_CHANNEL.lock().unwrap();
+        if *DIRECT_ENV && !shared.tried {
+            shared.tried = true;
+            shared.connection = std::env::var("MRT_ENV_GRANT").ok()
+                .and_then(|grant| crate::direct_fetch::FetchChannel::connect(&grant).ok());
+        }
+        if let Some(connection) = shared.connection.as_mut() {
+            match connection.request(req) {
+                Ok((report, reply)) if reply.starts_with(r#"{"ok":"#) => {
+                    if report.trim_end() != "null" {
+                        shared.reports.push(report);
+                    }
+                    if *TRACE {
+                        eprintln!("mrt-env direct {:.3} {}", t.elapsed().as_secs_f64() * 1000.0, reply.trim_end());
+                    }
+                    return reply;
+                }
+                Ok(_) => {}
+                Err(_) => shared.connection = None,
+            }
+        }
+        drop(shared);
+        let reply = Self::driver_request(req, &mut self.fetch_reports, &mut self.direct_job_calls);
+        if *TRACE {
+            eprintln!("mrt-env driver {:.3} {}", t.elapsed().as_secs_f64() * 1000.0, reply.trim_end());
+        }
+        reply
     }
 
     /// A WebGL batch run by the document's API process over its direct channel (MRT_DIRECT_WEBGL,
@@ -2985,8 +3046,10 @@ impl Host {
         }
     }
 
+    /// Send the queued direct-channel reports and call counts to the launcher now: a worker's, which
+    /// has no wait exchange to carry them (an env reply's report may be all it has, task 3ff29).
     pub(crate) fn flush_direct_fetch_reports(&mut self) {
-        if self.direct_job_calls != [0; 2] {
+        if self.direct_job_calls != [0; 2] || !self.fetch_reports.is_empty() || !ENV_CHANNEL.lock().unwrap().reports.is_empty() {
             let _ = Self::driver_request(r#"{"op":"directFetchReports"}"#, &mut self.fetch_reports, &mut self.direct_job_calls);
         }
     }
@@ -2997,6 +3060,7 @@ impl Host {
         calls: &mut [usize; 2],
     ) -> String {
         use std::io::{BufRead, Write};
+        reports.append(&mut ENV_CHANNEL.lock().unwrap().reports);
         let mut stdout = std::io::stdout().lock();
         let write = if *calls == [0; 2] && reports.is_empty() {
             writeln!(stdout, "{req}")

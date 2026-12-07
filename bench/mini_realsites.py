@@ -62,6 +62,9 @@ MRT_DIRECT_WEBGL=1  pilot (task f6d0a): the standalone viewer runtime's WebGL ba
                     direct channel; the batches still reach the viewer, after the answer, to be drawn.
 MRT_DIRECT_DOCUMENT=1  pilot (task b8ab4): a viewer navigation's document stays in its API process and the new
                     runtime takes it over the direct channel, instead of the driver writing it to a file.
+MRT_DIRECT_ENV=1  pilot (task 3ff29): a viewer runtime asks env of its API process over a connection the driver
+                    grants before it starts, with the document's part of the reply (env_context) in the grant.
+                    MRT_ENV_TRACE=1 writes each env reply and its route to the runtime's log.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
 VIEWER_CONTROL=FILE  with VIEWER_HTTP: runtime control (bench/runtime_control.py). The listener starts
                     before any runtime and outlives it; ONLY/EXTRA_SITES name an optional first page,
@@ -1301,6 +1304,8 @@ DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH", "1" if VIEWER_H
 DIRECT_DOCUMENT = DIRECT_FETCH and VIEWER_HTTP and os.environ.get("MRT_DIRECT_DOCUMENT") == "1"
 # The direct WebGL pilot (task f6d0a): viewer runs whose API process has the contexts
 DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and os.environ.get("MRT_DIRECT_WEBGL") == "1"
+# The direct environment pilot (task 3ff29): viewer runtimes ask env over a grant made at their start
+DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
 # keeps the tab of before, so that there is one to ask
 API_ENV_CHECK = os.environ.get("API_ENV_CHECK") == "1"
@@ -1334,6 +1339,44 @@ def standalone_env_file():
 def default_environment():
     """One native source of truth for the driver's viewport, network headers and context checks."""
     return json.loads(subprocess.check_output([API_BIN, "--default-env"], text=True))
+
+
+def env_context(rt, viewer):
+    """The launcher's part of runtime `rt`'s env reply, put over the profile's entry on both routes
+    (serve_env, and the API process with MRT_DIRECT_ENV): its document's Trusted Types directives,
+    navigation state, and what the viewer (`viewer`: an HTTP viewer run) and the driver offer it."""
+    ctx = {"csp": rt.csp}
+    if rt.navigation:
+        ctx["navigation"] = rt.navigation
+    if viewer:
+        ctx["httpViewer"] = True
+        # a frame runtime's document is a remote frame of the page's copy (B201): its mirror ids
+        # and media ids start at its own base
+        if rt.id is not None:
+            ctx["remoteFrame"] = rt.id
+        ctx["fetchAsync"] = "fetch" in API_ROUTED
+        # (B218) images load in live jobs of the API process, as the page's fetches do
+        ctx["imageAsync"] = "image" in API_ROUTED and "fetch" in API_ROUTED
+        ctx["mediaReplayUnlimited"] = os.environ.get("VIEWER_MEDIA_REPLAY_UNLIMITED") == "1"
+    if BACKGROUND:
+        # the background driver's control records run in the page (bridge.js runControl)
+        ctx["driverControl"] = True
+    if TESTDRIVER:
+        # the WPT runner's WebDriver actions, done by the runtime (bridge.js __mrtTestDriver)
+        ctx["testDriver"] = True
+    return ctx
+
+
+def env_grant(env, api, site, top, rt, gen):
+    """MRT_DIRECT_ENV (task 3ff29): before viewer runtime `rt` starts, a grant of a connection to its
+    API process with what env's reply needs that the process does not have (env_context, and the
+    viewport it starts at), given to it in `env` as MRT_ENV_GRANT. Its first env request then needs
+    no grant from the driver. Without one (the pilot off, or a refused grant) it asks the driver."""
+    if not DIRECT_ENV:
+        return
+    reply = api.grant_fetch(site, top, rt.doc, gen, env=env_context(rt, True), viewport=rt.viewport)
+    if "ok" in reply:
+        env["MRT_ENV_GRANT"] = json.dumps(reply)
 
 
 def env_file(m, replayed):
@@ -1591,9 +1634,11 @@ class ApiProcesses:
             return {"err": f"mrt-api for {site} ended (exit {proc.poll()})"}
         return json.loads(line)
 
-    def grant_fetch(self, site, top, doc, gen):
+    def grant_fetch(self, site, top, doc, gen, **startup):
+        """A one-time grant of a connection to the site's process for a document's fetch and image
+        jobs (with `startup` env and viewport: env too, MRT_DIRECT_ENV): {"ok": {token, socket}}."""
         with self.site_lock(site):
-            reply = self._call(site, top, {"op": "directFetchGrant", "doc": doc, "gen": gen})
+            reply = self._call(site, top, {"op": "directFetchGrant", "doc": doc, "gen": gen, **startup})
             if "ok" in reply:
                 reply["ok"]["socket"] = self.procs[site].fetch_socket
             return reply
@@ -2001,6 +2046,8 @@ class Frames:
         # NO_FIREFOX with the HTTP viewer (B201, task d0ea9): a frame's document fetched through the
         # API process, set by run(): (runtime, request, frame site, ancestor) -> the fetch reply
         self.standalone_doc = None
+        # MRT_DIRECT_ENV: set by run(): (runtime, its environment variables) -> env_grant for it
+        self.env_grant = None
         # the frame runtimes on the real clock, each served by its own thread (open_standalone); the
         # lock keeps the frame state (ids, hosts, queues) consistent between those threads
         self.serving = threading.RLock()
@@ -2318,6 +2365,8 @@ class Frames:
                 return
             w, h = self.frame_sizes.pop(fid, (w, h))
             rt.viewport = [w, h]
+            if self.env_grant:
+                self.env_grant(rt, env)
             args = [REALSITE, html_file, url, "--origin", origin, "--secure-context", str(int(bool(secure))),
                     "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(w), str(h), "--frame", "0"] + doc_args
             args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"]
@@ -3177,6 +3226,8 @@ def start_realsite(args, log, env=None):
         env = dict(os.environ if env is None else env, MRT_DIRECT_FETCH="1" if DIRECT_FETCH else "0")
     if DIRECT_WEBGL or "MRT_DIRECT_WEBGL" in os.environ:
         env = dict(os.environ if env is None else env, MRT_DIRECT_WEBGL="1" if DIRECT_WEBGL else "0")
+    if DIRECT_ENV or "MRT_DIRECT_ENV" in os.environ:
+        env = dict(os.environ if env is None else env, MRT_DIRECT_ENV="1" if DIRECT_ENV else "0")
     return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env)
 
 
@@ -3363,8 +3414,24 @@ def run(name, url, app=None):
         env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, name + "-mini" + ("-" + os.path.basename(os.path.normpath(os.environ["MINI_DIR"])) if os.environ.get("MINI_DIR") else "") + ".json"))
         if HEAP_SCAN:
             env["MRT_DUMP_DOM"] = dom_file
+        fetches = open(os.path.join(OUT_DIR, name + "-requests.jsonl"), "w")
+        page = Runtime(None, None, origin, fetches, None)
+        page.viewport = [view_w, view_h]
+        # the Trusted Types directives of its CSP: the tab's (env) or its document's, read here
+        page.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final)))
+        page.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final))
+        if WINDOW is not None:
+            # (its referrer, a one-entry history, its opener's sessionStorage if of its origin, its name)
+            kept = WINDOW.get("sessionStorage") or {}
+            page.navigation = {"referrer": doc["ok"].get("referrer") or "", "type": 0,
+                               "history": {"entries": [document_url(doc["ok"]["url"], final)], "index": 0},
+                               "sessionStorage": {"origin": origin, "items": (kept.get("items") or []) if kept.get("origin") == origin else []},
+                               "auxiliary": True, "opener": bool(WINDOW.get("opener")), "name": WINDOW.get("name") or ""}
+        # (its site as api_site(page) finds it, and the first bridge generation, Frames.gen)
+        env_grant(env, api, site_of(origin) or origin, site_of(origin) or origin, page, 1)
         started_at = time.time()
         proc = start_realsite(args, log, env)
+        page.proc = proc
         heap = bridge_mem = api_mem = None
         tab_ops = {}            # op kind -> [calls, ms]: the requests the bridge tab served (Marionette round trips)
         # IndexedDB calls by kind (task 80d08): [calls, round trip ms, Firefox's ms, pending replies]
@@ -3376,21 +3443,8 @@ def run(name, url, app=None):
         pageout = {}
         report, requests, rendered = None, {}, None
         mirrored = {"flushes": 0, "ops": 0, "errors": 0}
-        fetches = open(os.path.join(OUT_DIR, name + "-requests.jsonl"), "w")
-        page = Runtime(proc, None, origin, fetches, None)
-        page.viewport = [view_w, view_h]
         page.log_path = log_path
         page.started_at = started_at
-        # the Trusted Types directives of its CSP: the tab's (env) or its document's, read here
-        page.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final)))
-        page.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final))
-        if WINDOW is not None:
-            # (its referrer, a one-entry history, its opener's sessionStorage if of its origin, its name)
-            kept = WINDOW.get("sessionStorage") or {}
-            page.navigation = {"referrer": doc["ok"].get("referrer") or "", "type": 0,
-                               "history": {"entries": [document_url(doc["ok"]["url"], final)], "index": 0},
-                               "sessionStorage": {"origin": origin, "items": (kept.get("items") or []) if kept.get("origin") == origin else []},
-                               "auxiliary": True, "opener": bool(WINDOW.get("opener")), "name": WINDOW.get("name") or ""}
         frames = Frames(m, name, page, global_args, page_url=document_url(doc["ok"]["url"], final))
         frames.site_of = site_of
         if VIEWER_HTTP:
@@ -3464,19 +3518,7 @@ def run(name, url, app=None):
             reply = api_of(rt).call(api_site(rt), top_of(rt), dict(req, viewport=rt.viewport))
             if "ok" not in reply:
                 return reply
-            reply["ok"]["csp"] = rt.csp
-            if rt.navigation:
-                reply["ok"]["navigation"] = rt.navigation
-            if frames.viewer:
-                reply["ok"]["httpViewer"] = True
-                # a frame runtime's document is a remote frame of the page's copy (B201): its mirror ids
-                # and media ids start at its own base
-                if rt.id is not None:
-                    reply["ok"]["remoteFrame"] = rt.id
-                reply["ok"]["fetchAsync"] = "fetch" in API_ROUTED
-                # (B218) images load in live jobs of the API process, as the page's fetches do
-                reply["ok"]["imageAsync"] = "image" in API_ROUTED and "fetch" in API_ROUTED
-                reply["ok"]["mediaReplayUnlimited"] = os.environ.get("VIEWER_MEDIA_REPLAY_UNLIMITED") == "1"
+            reply["ok"].update(env_context(rt, bool(frames.viewer)))
             if API_ENV_CHECK and not frames.dropped:
                 frames.use(rt, req.get("ctx"))
                 tab = run_op(m, {"op": "env"}).get("ok") or {}
@@ -3564,6 +3606,10 @@ def run(name, url, app=None):
                 if count:
                     requests[op] = requests.get(op, 0) + count
             for report in reports:
+                if "env" in report:
+                    # env answered by the API process over the startup grant (MRT_DIRECT_ENV)
+                    requests["env"] = requests.get("env", 0) + 1
+                    continue
                 if "webgl" in report:
                     # a batch the API process already ran over the direct channel (task f6d0a): the
                     # viewer journals and draws it
@@ -3579,18 +3625,16 @@ def run(name, url, app=None):
                 request_outcome(rt, req, reply)
 
         frames.report_direct_jobs = report_direct_jobs
+        frames.env_grant = lambda rt, env: env_grant(env, api_of(rt), api_site(rt), top_of(rt), rt, frames.gen)
 
         def serve(rt, req):
             """A request of runtime `rt` that is not about the merged event loop: its reply."""
             reply = serve_request(rt, req)
             if req["op"] in ("fetch", "image", "ws") and isinstance(reply, dict):
                 request_outcome(rt, req, reply)
-            if BACKGROUND and req["op"] == "env" and isinstance(reply, dict) and isinstance(reply.get("ok"), dict):
-                # the background driver's control records run in the page (bridge.js runControl)
-                reply["ok"]["driverControl"] = True
-            if TESTDRIVER and req["op"] == "env" and isinstance(reply, dict) and isinstance(reply.get("ok"), dict):
-                # the WPT runner's WebDriver actions, done by the runtime (bridge.js __mrtTestDriver)
-                reply["ok"]["testDriver"] = True
+            if req["op"] == "env" and isinstance(reply, dict) and isinstance(reply.get("ok"), dict):
+                # (env_context's driver part: also for env from the bridge tab, which serve_env does not answer)
+                reply["ok"].update({k: True for k, on in (("driverControl", BACKGROUND), ("testDriver", TESTDRIVER)) if on})
             return reply
 
         def serve_request(rt, req):
@@ -3911,8 +3955,7 @@ def run(name, url, app=None):
             width, height = frames.viewer.viewport
             args = [REALSITE, html, dest, "--origin", origin, "--secure-context", str(int(bool(secure))),
                     "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(width), str(height)] + doc_args + shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"]
-            new = Runtime(start_realsite(args, open(os.path.join(OUT_DIR, f"{name}-nav{n}.log"), "w"), env), None, origin,
-                          open(os.path.join(OUT_DIR, f"{name}-nav{n}-requests.jsonl"), "w"), None)
+            new = Runtime(None, None, origin, open(os.path.join(OUT_DIR, f"{name}-nav{n}-requests.jsonl"), "w"), None)
             new.viewport = [width, height]
             new.document_route = {"route": "held" if got.get("held") else "file", "fetch_ms": round(got.get("fetchMs") or 0, 1),
                                   "handoff_ms": round(handoff_ms, 1), "bytes": got.get("length") if got.get("held") else len(got.get("raw") or b"")}
@@ -3928,6 +3971,9 @@ def run(name, url, app=None):
             if WINDOW is not None:
                 # (a window keeps its opener across its navigations; its name is not carried)
                 new.navigation.update(auxiliary=True, opener=bool(WINDOW.get("opener")))
+            # (the replacing document's own env: its viewport, CSP and navigation state)
+            env_grant(env, new_api, api_site(new), top_of(new), new, frames.gen)
+            new.proc = start_realsite(args, open(os.path.join(OUT_DIR, f"{name}-nav{n}.log"), "w"), env)
             why = frames.load_until_ready(new)
             if why:
                 if new.proc.poll() is None:

@@ -158,6 +158,20 @@ python3 bench/test_http_viewer.py Protocol.test_webgl_direct_record
 
 `test_direct_webgl_values` runs `bench/http-viewer/webgl-direct.html` with no viewer attached. The page reads WebGL 1 and 2 parameters, errors, shader and program state, active uniforms, pixels, a texture, `toDataURL`, a 256 by 256 upload, a lost and restored context, and a journal overflow with `VIEWER_GL_MAX_BATCHES=150`. The `WEBGL_COMPARE` lines of the two routes must have the same `values`. `test_browser_webgl` checks the viewer's pixels before and after attachment, a draw while detached, replay into a new tab and a context lost in the viewer browser. Both tests check that every batch took the selected route. The protocol case checks the journal itself: no wait for a viewer, live jobs versus replays, a journal cleared under a running job, and overflow.
 
+## Direct environment replies
+
+`MRT_DIRECT_ENV=1` selects a pilot route for the runtimes' `env` replies in the viewer. The runtime asks its API process over a connection the driver granted before it started. Run both routes and compare the printed replies:
+
+```sh
+for route in 0 1; do
+  MRT_DIRECT_ENV=$route MRT_ENV_COMPARE=1 python3 bench/test_http_viewer.py \
+    Runtime.test_direct_env_replies Runtime.test_direct_env_explicit_profile
+done
+MRT_DIRECT_ENV=1 python3 bench/test_http_viewer.py
+```
+
+Both tests load `/nav-env`: a document with a Trusted Types CSP, a worker, a frame of another site in its own runtime, and a link to a cross-origin isolated document. They attach a second viewer session at another size and follow the link. `test_direct_env_explicit_profile` uses an `API_ENV` recording written by the test. With `MRT_ENV_TRACE=1` each runtime logs each reply with its route and round trip. The tests check that every reply took the selected route and that the driver counted it. The `ENV_COMPARE` lines of the two routes must have the same `replies`, apart from the test server's port. The last command runs the whole viewer suite with the pilot on.
+
 ## Service discovery runs
 
 `tools/discovery_run.py` writes the private records of a service discovery run (a plain-Firefox reference journey, then the same journey in the standalone viewer): run manifest and step results, timestamped events, screenshots, URLs, DOM, consoles, the identity of the runtime and API binaries actually running, and the launcher's logs, copied before cleanup. Runs live in `$XDG_DATA_HOME/mini-runtime/discovery/runs/`, outside the repository. Its module docstring lists the CLI (`recover`, `link-bug`, `report`, `check`).
