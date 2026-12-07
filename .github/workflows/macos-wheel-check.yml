@@ -1,0 +1,51 @@
+name: macOS wheel diagnostic
+on:
+  push:
+    branches: [ci/macos-wheel-check]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  installed-wheel:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tabbraid-macos-arm64-wheel
+          run-id: 47695651252
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/wheel
+      - name: Test the artifact through uvx outside the checkout
+        env:
+          VIEWER_BROWSER: "1"
+          MOZ_HEADLESS: "1"
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          brew install fontconfig
+          if [[ ! -x /Applications/Firefox.app/Contents/MacOS/firefox ]]; then
+            brew install --cask firefox
+          fi
+          export FIREFOX_BIN=/Applications/Firefox.app/Contents/MacOS/firefox
+          "$FIREFOX_BIN" --version
+          fixture=$(mktemp -d)
+          cp bench/test_mcp.py bench/firefox_exit.py tools/requirements-mcp.txt "$fixture/"
+          cd "$fixture"
+          export UV_NO_CONFIG=1 UV_PYTHON=3.13
+          uv venv --python 3.13 mcp
+          uv pip install --python mcp/bin/python -r requirements-mcp.txt marionette_driver==3.7.0
+          wheels=("$RUNNER_TEMP/wheel/"*.whl)
+          test "${#wheels[@]}" -eq 1
+          export MRT_TEST_WHEEL="${wheels[0]}"
+          export UV_CACHE_DIR="$fixture/uv-cache"
+          uvx --from "$MRT_TEST_WHEEL" tabbraid --help > /dev/null
+          mcp/bin/python test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v
