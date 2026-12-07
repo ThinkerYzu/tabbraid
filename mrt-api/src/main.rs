@@ -41,8 +41,14 @@ use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 
+#[cfg(not(target_os = "macos"))]
 unsafe extern "C" {
     fn malloc_trim(pad: usize) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
 }
 
 /// The `trim` op, for the driver's memory measurement (BRIDGE_MEMORY, DESIGN "Phase 6"): what memory
@@ -53,7 +59,10 @@ fn trim(stores: &store::Stores, net: &mut fetch::Net, jobs: &mut fetch_jobs::Job
     net.drop_idle();
     jobs.drop_idle();
     // SAFETY: malloc_trim only returns free heap memory to the system
+    #[cfg(not(target_os = "macos"))]
     unsafe { malloc_trim(0) };
+    #[cfg(target_os = "macos")]
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
     Value::Null
 }
 

@@ -1,0 +1,161 @@
+name: macOS Apple Silicon
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: PEP 440 version for the candidate wheel
+        default: "0.1.1rc1"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      # The pinned Mozilla source requires SDK 26.5. The candidate still targets macOS 15.
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+          enable-cache: false
+      - name: Prepare native tools
+        id: tools
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          df -h .
+          brew install brotli fontconfig nasm cbindgen llvm lld
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.95.0 --profile minimal
+          rustc_path=$(rustup which --toolchain 1.95.0 rustc)
+          cargo_path=$(rustup which --toolchain 1.95.0 cargo)
+          echo "$(dirname "$rustc_path")" >> "$GITHUB_PATH"
+          echo "RUSTC=$rustc_path" >> "$GITHUB_ENV"
+          echo "CARGO=$cargo_path" >> "$GITHUB_ENV"
+          uv python install 3.13
+          echo "xcode=$(xcodebuild -version | paste -sd - - | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+          revision=$(python3 -c 'import json; print(json.load(open("tools/engine/source.json"))["revision"])')
+          echo "engine=$RUNNER_TEMP/tabbraid-engine/$revision/obj" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: source-cache
+        with:
+          path: firefox-source
+          key: mozilla-source-macos-arm64-${{ hashFiles('tools/engine/source.json') }}
+      - name: Fetch the pinned Mozilla source
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        run: uv run --no-project --python 3.13 python tools/build.py --fetch-only
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        with:
+          path: firefox-source
+          key: ${{ steps.source-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: engine-cache
+        with:
+          path: ${{ runner.temp }}/tabbraid-engine
+          key: macos-arm64-engine-${{ steps.tools.outputs.xcode }}-${{ hashFiles('tools/engine/source.json', 'tools/build.py') }}
+      - name: Build the pinned SpiderMonkey engine
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
+          export CC=/usr/bin/clang CXX=/usr/bin/clang++
+          uv run --no-project --python 3.13 python tools/build.py --engine-only \
+            --cache "$RUNNER_TEMP/tabbraid-engine" --jobs 3
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/tabbraid-engine
+          key: ${{ steps.engine-cache.outputs.cache-primary-key }}
+      - name: Build both TabBraid binaries
+        env:
+          ENGINE_OBJDIR: ${{ steps.tools.outputs.engine }}
+        run: |
+          uv run --no-project --python 3.13 python tools/build.py --objdir "$ENGINE_OBJDIR"
+      - name: Check the macOS WebGL fallback
+        run: cargo test --release --locked --manifest-path mrt-api/Cargo.toml webgl::tests::draws_and_reads_back
+      - name: Test MCP stdio and browser reconnect
+        env:
+          VIEWER_BROWSER: "1"
+          MOZ_HEADLESS: "1"
+        run: |
+          if [[ ! -x /Applications/Firefox.app/Contents/MacOS/firefox ]]; then
+            brew install --cask firefox
+          fi
+          export FIREFOX_BIN=/Applications/Firefox.app/Contents/MacOS/firefox
+          "$FIREFOX_BIN" --version
+          uv venv --python 3.13 "$RUNNER_TEMP/mcp"
+          uv pip install --python "$RUNNER_TEMP/mcp/bin/python" -r tools/requirements-mcp.txt \
+            ./firefox-source/testing/marionette/client
+          "$RUNNER_TEMP/mcp/bin/python" bench/test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v
+      - name: Assemble and audit the macOS wheel
+        env:
+          VERSION: ${{ inputs.version || '0.1.1rc1' }}
+          ENGINE_OBJDIR: ${{ steps.tools.outputs.engine }}
+        run: |
+          for crate in mrt-js mrt-api; do
+            cargo fetch --locked --target aarch64-apple-darwin --manifest-path "$crate/Cargo.toml"
+          done
+          python3 tools/wheel-notices.py "$RUNNER_TEMP/notices" --mozilla-source firefox-source \
+            --engine-objdir "$ENGINE_OBJDIR"
+          python3 tools/build-wheel.py --version "$VERSION" --mozilla-source firefox-source \
+            --engine-objdir "$ENGINE_OBJDIR" --additional-licenses "$RUNNER_TEMP/notices" --out-dir "$RUNNER_TEMP/wheel"
+          uvx --from twine==6.2.0 twine check --strict "$RUNNER_TEMP/wheel/"*.whl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tabbraid-macos-arm64-wheel
+          path: ${{ runner.temp }}/wheel/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
+  installed-wheel:
+    needs: native
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tabbraid-macos-arm64-wheel
+          path: ${{ runner.temp }}/wheel
+      - name: Test the artifact through uvx outside the checkout
+        env:
+          VIEWER_BROWSER: "1"
+          MOZ_HEADLESS: "1"
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          brew install fontconfig
+          if [[ ! -x /Applications/Firefox.app/Contents/MacOS/firefox ]]; then
+            brew install --cask firefox
+          fi
+          export FIREFOX_BIN=/Applications/Firefox.app/Contents/MacOS/firefox
+          "$FIREFOX_BIN" --version
+          fixture=$(mktemp -d)
+          cp bench/test_mcp.py bench/firefox_exit.py tools/requirements-mcp.txt "$fixture/"
+          cd "$fixture"
+          export UV_NO_CONFIG=1 UV_PYTHON=3.13
+          uv venv --python 3.13 mcp
+          uv pip install --python mcp/bin/python -r requirements-mcp.txt marionette_driver==3.7.0
+          wheels=("$RUNNER_TEMP/wheel/"*.whl)
+          test "${#wheels[@]}" -eq 1
+          export MRT_TEST_WHEEL="${wheels[0]}"
+          export UV_CACHE_DIR="$fixture/uv-cache"
+          uvx --from "$MRT_TEST_WHEEL" tabbraid --help > /dev/null
+          mcp/bin/python test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v

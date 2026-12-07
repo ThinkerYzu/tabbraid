@@ -111,7 +111,12 @@ class Service(unittest.TestCase):
     def start(self, url=None):
         env = dict(os.environ, XDG_CACHE_HOME=str(self.root / "cache"), XDG_DATA_HOME=str(self.root / "data"))
         env.pop("DISPLAY", None) if not os.environ.get("VIEWER_BROWSER") else None
-        cmd = [sys.executable, str(ROOT / "tools" / "view.py"), "--mcp", "--profile", str(self.root / "profile")]
+        wheel = os.environ.get("MRT_TEST_WHEEL")
+        if wheel:
+            cmd = ["uvx", "--from", str(Path(wheel).resolve(strict=True)), "tabbraid"]
+        else:
+            cmd = [sys.executable, str(ROOT / "tools" / "view.py")]
+        cmd.extend(["--mcp", "--profile", str(self.root / "profile")])
         self.log = open(self.root / "service.log", "w")
         self.proc = subprocess.Popen(cmd + ([url] if url else []), env=env, stdout=subprocess.PIPE, stderr=self.log, text=True,
                                      cwd=str(self.root))
@@ -199,8 +204,11 @@ class Service(unittest.TestCase):
     def pid_alive(self, pid):
         try:
             os.kill(pid, 0)
+            if sys.platform == "darwin":
+                stat = subprocess.check_output(["ps", "-o", "stat=", "-p", str(pid)], text=True).strip()
+                return bool(stat) and not stat.startswith("Z")
             return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-        except (ProcessLookupError, FileNotFoundError):
+        except (ProcessLookupError, FileNotFoundError, subprocess.CalledProcessError):
             return False
 
     def raw(self, body, headers=None, path="/mcp"):
@@ -297,16 +305,31 @@ class Stdio(Service):
         else:
             command = sys.executable
             args = [str(ROOT / "tools/view.py"), *args]
-        return StdioServerParameters(
-            command=command,
-            args=args,
-            cwd=self.root,
-            env={"XDG_CACHE_HOME": str(self.root / "cache"), "XDG_DATA_HOME": str(self.root / "data")},
-        )
+        env = {"XDG_CACHE_HOME": str(self.root / "cache"), "XDG_DATA_HOME": str(self.root / "data")}
+        if wheel and os.environ.get("UV_CACHE_DIR"):
+            env["UV_CACHE_DIR"] = os.environ["UV_CACHE_DIR"]
+        return StdioServerParameters(command=command, args=args, cwd=self.root, env=env)
 
     def assert_profile_released(self):
         with (self.root / "profile/.viewer.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def assert_packaged_runtime(self, pid):
+        if sys.platform == "darwin":
+            result = subprocess.check_output(["lsof", "-a", "-p", str(pid), "-d", "txt", "-Fn"], text=True)
+            files = [Path(line[1:]) for line in result.splitlines() if line.startswith("n/")]
+            binary = next(path for path in files if path.name == "realsite")
+            engine = [path for path in files if path.name.startswith("libmozjs-")]
+            self.assertIn("mini_runtime", binary.parts)
+            self.assertTrue(engine)
+            self.assertTrue(all(path.parent == binary.parent / "lib" for path in engine), engine)
+            return
+        binary = Path(f"/proc/{pid}/exe").resolve(strict=True)
+        self.assertIn("mini_runtime", binary.parts)
+        maps = Path(f"/proc/{pid}/maps").read_text().splitlines()
+        engine = [mapping for mapping in maps if "/libmozjs-" in mapping]
+        self.assertTrue(engine)
+        self.assertTrue(all(str(binary.parent / "lib") in mapping for mapping in engine), engine)
 
     async def flow(self, mode):
         with (self.root / "stderr.log").open("w+") as stderr:
@@ -318,12 +341,7 @@ class Stdio(Service):
                 opened = await self.ok(client, "runtime.open", url=self.base + "app.html", operation_id=self.op())
                 rid, pid, viewer_url = opened["runtime_id"], opened["pid"], opened["viewer_url"]
                 if os.environ.get("MRT_TEST_WHEEL") or os.environ.get("MRT_TEST_PYPI_VERSION"):
-                    binary = Path(f"/proc/{pid}/exe").resolve(strict=True)
-                    self.assertIn("mini_runtime", binary.parts)
-                    maps = Path(f"/proc/{pid}/maps").read_text().splitlines()
-                    engine = [mapping for mapping in maps if "/libmozjs-" in mapping]
-                    self.assertTrue(engine)
-                    self.assertTrue(all(str(binary.parent / "lib") in mapping for mapping in engine), engine)
+                    self.assert_packaged_runtime(pid)
                 doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
                 await self.ok(client, "page.click", runtime_id=rid, document_id=doc, target={"selector": "#go"},
                               operation_id=self.op())
@@ -364,25 +382,33 @@ class Stdio(Service):
     @contextmanager
     def launch(self, *args):
         params = self.parameters(*args)
-        with subprocess.Popen([params.command, *params.args], env=dict(os.environ, **params.env),
-                              cwd=params.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                yield process
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        with (self.root / "launcher.stderr").open("wb") as stderr:
+            with subprocess.Popen([params.command, *params.args], env=dict(os.environ, **params.env),
+                                  cwd=params.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as process:
+                try:
+                    yield process
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+    def launcher_stderr(self):
+        return (self.root / "launcher.stderr").read_bytes()
 
     def assert_clean_exit(self, process):
-        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(process.wait(timeout=5), 0, self.launcher_stderr())
         self.assertEqual(process.stdout.read(), b"")
-        self.assertIn(b"VIEWER_URL ", process.stderr.read())
+        self.assertIn(b"VIEWER_URL ", self.launcher_stderr())
         self.assert_profile_released()
 
     def test_eof_during_initial_fetch(self):
         with socket.create_server(("127.0.0.1", 0)) as server:
-            server.settimeout(10)
+            server.settimeout(30)
             with self.launch(f"http://127.0.0.1:{server.getsockname()[1]}/pending") as process:
-                connection, _ = server.accept()
+                try:
+                    connection, _ = server.accept()
+                except TimeoutError:
+                    log = self.launcher_stderr().decode(errors="replace")
+                    self.fail(f"launcher did not connect to the fixture (status {process.poll()}):\n{log}")
                 with connection:
                     process.stdin.close()
                     self.assert_clean_exit(process)
@@ -731,7 +757,14 @@ class Viewer(Service):
         from marionette_driver.marionette import Marionette
         sys.path.insert(0, str(HERE))
         import firefox_exit
-        self.start(self.base + "app.html")
+        self.start()
+
+        async def open_page():
+            async with self.client() as client:
+                return await self.ok(client, "runtime.open", url=self.base + "app.html", operation_id=self.op())
+
+        opened = self.run_async(open_page())
+        viewer_url = opened["viewer_url"]
         browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
             "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
         browser.start_session()
@@ -754,7 +787,7 @@ class Viewer(Service):
             first = runtime()
             rid, pid = first["runtime_id"], first["pid"]
             doc = self.run_async(self._doc(rid))
-            browser.navigate(self.viewer_url)
+            browser.navigate(viewer_url)
             wait_for(connected, what="viewer connected")
             wait_for(lambda: runtime()["renderer"]["attached"], what="renderer attached")
             # MCP leaves page state, a person types in the tab, MCP types after it: one value, no takeover
@@ -787,7 +820,7 @@ class Viewer(Service):
             # a new tab on the same viewer URL: same runtime, same document, the page's JS state kept
             tab = browser.open(type="tab", focus=True)["handle"]
             browser.switch_to_window(tab)
-            browser.navigate(self.viewer_url)
+            browser.navigate(viewer_url)
             wait_for(connected, what="new tab connected")
             now = runtime()
             self.assertEqual((now["runtime_id"], now["pid"], now["renderer"]["attached"]), (rid, pid, True))

@@ -39,7 +39,11 @@
 #include <js/experimental/TypedData.h>
 #include <js/experimental/JSStencil.h>
 
-#include <malloc.h>
+#ifdef __APPLE__
+#  include <malloc/malloc.h>
+#else
+#  include <malloc.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -10177,7 +10181,13 @@ static bool CoverageRun() {
 // the realm or zone in `extra`, so the page's can be picked out.
 struct Stats : JS::RuntimeStats {
   Stats() : JS::RuntimeStats(malloc_usable_size_of) {}
-  static size_t malloc_usable_size_of(const void* p) { return malloc_usable_size(const_cast<void*>(p)); }
+  static size_t malloc_usable_size_of(const void* p) {
+#ifdef __APPLE__
+    return malloc_size(p);
+#else
+    return malloc_usable_size(const_cast<void*>(p));
+#endif
+  }
   void initExtraRealmStats(JS::Realm* realm, JS::RealmStats* r, const JS::AutoRequireNoGC&) override { r->extra = realm; }
   void initExtraZoneStats(JS::Zone* zone, JS::ZoneStats* z, const JS::AutoRequireNoGC&) override { z->extra = zone; }
 };

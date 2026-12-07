@@ -1,5 +1,6 @@
 //! EGL and OpenGL ES 3.0 entry points for the native WebGL backend (webgl.rs, GAPS B169), linked
 //! with libEGL and libGLESv2. Linux loads the host driver on the first WebGL request.
+//! macOS has no driver for this backend.
 #![allow(non_snake_case, dead_code, clippy::too_many_arguments)]
 
 use std::ffi::c_void;
@@ -9,7 +10,7 @@ use {libloading::Library, std::sync::LazyLock};
 
 macro_rules! driver_functions {
     ($table:ident, $driver:ident, $link:literal, $soname:literal; $(pub fn $fn:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         #[link(name = $link)]
         unsafe extern "C" {
             $(pub fn $fn($($arg: $ty),*) $(-> $ret)?;)*
@@ -41,6 +42,11 @@ macro_rules! driver_functions {
                 // WebGL initializes both libraries before creating any context.
                 unsafe { ($driver.as_ref().expect("WebGL driver initialized").$fn)($($arg),*) }
             }
+            #[cfg(target_os = "macos")]
+            #[allow(unused_variables)]
+            pub unsafe fn $fn($($arg: $ty),*) $(-> $ret)? {
+                unreachable!("WebGL context creation requires a driver")
+            }
         )*
 
         #[cfg(target_os = "linux")]
@@ -54,6 +60,9 @@ pub fn init_driver() -> Result<(), String> {
         EGL.as_ref().map_err(|error| format!("libEGL.so.1: {error}"))?;
         GLES.as_ref().map_err(|error| format!("libGLESv2.so.2: {error}"))?;
     }
+    #[cfg(target_os = "macos")]
+    return Err("the standalone EGL/GLES driver is unavailable on macOS".into());
+    #[cfg(not(target_os = "macos"))]
     Ok(())
 }
 

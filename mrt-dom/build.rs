@@ -6,6 +6,8 @@ use std::process::Command;
 mod sdk;
 
 fn main() {
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let cxx_runtime = if macos { "c++" } else { "stdc++" };
     let parser = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../parser");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
@@ -36,7 +38,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=c++_static");
         println!("cargo:rustc-link-lib=static=c++abi");
     } else {
-        println!("cargo:rustc-link-lib=dylib=stdc++");
+        println!("cargo:rustc-link-lib=dylib={cxx_runtime}");
     }
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-changed={}", parser.join("shim").display());

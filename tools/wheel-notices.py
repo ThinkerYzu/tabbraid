@@ -7,10 +7,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET = "aarch64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
 NOTICE = re.compile(r"^(license|copying|copyright|notice|unlicense)([._-].*|$)", re.I)
 
 
@@ -117,7 +118,15 @@ def collect(output):
         + subprocess.check_output(["rustc", "--version", "--verbose"], text=True).split("commit-hash: ")[1].splitlines()[0]
         + "/library\n"
     )
-    copy(Path("/usr/share/doc/libbrotli1/copyright"), output / "Ubuntu-Brotli-copyright")
+    if sys.platform == "darwin":
+        brotli = Path(subprocess.check_output(["brew", "--prefix", "brotli"], text=True).strip())
+        copy(brotli / "LICENSE", output / "Brotli-LICENSE")
+        (output / "Brotli-source.txt").write_text(
+            subprocess.check_output(["brew", "list", "--versions", "brotli"], text=True)
+            + "Source: https://github.com/google/brotli\n"
+        )
+    else:
+        copy(Path("/usr/share/doc/libbrotli1/copyright"), output / "Ubuntu-Brotli-copyright")
     print(f"Collected notices and source locations for {len(sources)} Cargo dependencies.")
 
 

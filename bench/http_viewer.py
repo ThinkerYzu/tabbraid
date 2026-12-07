@@ -18,6 +18,7 @@ import re
 import secrets
 import signal
 import socket
+import socketserver
 import struct
 import sys
 import threading
@@ -1435,12 +1436,20 @@ class BaseService:
         return message
 
 
+class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer resolves a hostname here. The viewer binds a numeric loopback address
+        # and uses it for its origin, so a reverse lookup can only delay startup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 class Service(BaseService):
     """The viewer's loopback HTTP listener on the standard library (ThreadingHTTPServer): the
     frontend of ordinary runs, which need no third-party package."""
     def __init__(self, address, viewer):
         super().__init__(address, viewer)
-        self.server = http.server.ThreadingHTTPServer((self.host, self.port), self.handler())
+        self.server = _LoopbackHTTPServer((self.host, self.port), self.handler())
         self.server.daemon_threads = True
         self.bound(self.server.server_port)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

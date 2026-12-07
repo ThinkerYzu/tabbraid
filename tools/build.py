@@ -61,8 +61,12 @@ def acquire(supplied=None, pin=PIN):
     return source
 
 
+def engine_library(pin=PIN):
+    return pin['soname'].removesuffix('.so') + '.dylib' if sys.platform == 'darwin' else pin['soname']
+
+
 def engine_outputs(obj, pin=PIN):
-    for name in ('dist/include/jsapi.h', 'dist/include/js-config.h', 'js/src/js-confdefs.h', 'dist/bin/' + pin['soname']):
+    for name in ('dist/include/jsapi.h', 'dist/include/js-config.h', 'js/src/js-confdefs.h', 'dist/bin/' + engine_library(pin)):
         if not (obj / name).is_file():
             raise ValueError(f'incomplete SpiderMonkey object directory: missing {obj / name}')
     config = (obj / 'dist/include/js-config.h').read_text()
@@ -132,6 +136,10 @@ def build_runtime(obj=None, sdk=None):
     else:
         env.update(MRT_ENGINE_SOURCE='1', MRT_JS_OBJDIR=str(obj), JS=str(obj))
     env['CXX'] = os.environ.get('CXX', 'c++')
+    if sys.platform == 'darwin' and not env.get('MRT_BROTLI_PREFIX'):
+        env['MRT_BROTLI_PREFIX'] = subprocess.check_output(
+            ['brew', '--prefix', 'brotli'], text=True
+        ).strip()
     run(['cargo', 'build', '--release', '--locked', '--bin', 'realsite'], cwd=ROOT / 'mrt-js', env=env)
     run(['cargo', 'build', '--release', '--locked'], cwd=ROOT / 'mrt-api', env=env)
     print('Built mrt-js/target/release/realsite and mrt-api/target/release/mrt-api.')
@@ -145,15 +153,19 @@ def main():
     choice.add_argument('--source', type=Path, help='reuse an existing clean checkout at the pinned revision')
     choice.add_argument('--objdir', type=Path, help='reuse an existing compatible built SpiderMonkey')
     choice.add_argument('--sdk', type=Path, help='use the optional pinned binary SDK instead of building the engine')
-    parser.add_argument('--fetch-only', action='store_true', help='acquire/check source without compiling')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--fetch-only', action='store_true', help='acquire/check source without compiling')
+    mode.add_argument('--engine-only', action='store_true', help='build SpiderMonkey without the viewer binaries')
     parser.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error('--jobs must be positive')
-    if args.fetch_only and (args.objdir or args.sdk):
-        parser.error('--fetch-only needs source mode')
-    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
-        parser.error('initial bootstrap supports native Linux x86_64')
+    if (args.fetch_only or args.engine_only) and (args.objdir or args.sdk):
+        parser.error('--fetch-only and --engine-only require source mode')
+    if (platform.system(), platform.machine()) not in {('Linux', 'x86_64'), ('Darwin', 'arm64')}:
+        parser.error('bootstrap supports native Linux x86_64 and macOS arm64')
+    if args.sdk and sys.platform == 'darwin':
+        parser.error('the binary SDK requires Linux x86_64; use the pinned source build on macOS')
     try:
         if args.sdk:
             build_runtime(sdk=args.sdk.resolve(strict=True))
@@ -163,7 +175,9 @@ def main():
             source = acquire(args.source)
             print(f'Pinned Mozilla source: {source}', flush=True)
             if not args.fetch_only:
-                build_runtime(obj=build_engine(source, args.cache.absolute(), args.jobs))
+                obj = build_engine(source, args.cache.absolute(), args.jobs)
+                if not args.engine_only:
+                    build_runtime(obj=obj)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Build setup failed: {error}\nSee docs/build.md for native prerequisites. Existing checkouts are never switched or cleaned.\n')
 
