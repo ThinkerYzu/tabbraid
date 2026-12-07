@@ -382,18 +382,22 @@ class Stdio(Service):
     @contextmanager
     def launch(self, *args):
         params = self.parameters(*args)
-        with subprocess.Popen([params.command, *params.args], env=dict(os.environ, **params.env),
-                              cwd=params.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                yield process
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        with (self.root / "launcher.stderr").open("wb") as stderr:
+            with subprocess.Popen([params.command, *params.args], env=dict(os.environ, **params.env),
+                                  cwd=params.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as process:
+                try:
+                    yield process
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+    def launcher_stderr(self):
+        return (self.root / "launcher.stderr").read_bytes()
 
     def assert_clean_exit(self, process):
-        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(process.wait(timeout=5), 0, self.launcher_stderr())
         self.assertEqual(process.stdout.read(), b"")
-        self.assertIn(b"VIEWER_URL ", process.stderr.read())
+        self.assertIn(b"VIEWER_URL ", self.launcher_stderr())
         self.assert_profile_released()
 
     def test_eof_during_initial_fetch(self):
@@ -403,10 +407,8 @@ class Stdio(Service):
                 try:
                     connection, _ = server.accept()
                 except TimeoutError:
-                    status = process.poll()
-                    if status is not None:
-                        self.fail(f"launcher exited {status}: {process.stderr.read().decode(errors='replace')}")
-                    self.fail("launcher did not connect to the fixture within 30 seconds")
+                    log = self.launcher_stderr().decode(errors="replace")
+                    self.fail(f"launcher did not connect to the fixture (status {process.poll()}):\n{log}")
                 with connection:
                     process.stdin.close()
                     self.assert_clean_exit(process)
