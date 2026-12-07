@@ -67,7 +67,7 @@ gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
 console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, gl.COMPILE_STATUS), gl.getParameter(gl.VERSION), gl.getError()]));
 </script>''')
         # Serve the established storage/crypto cases alongside the network fixture.
-        for name in ("storage", "crypto", "websocket", "images", "images-api", "permissions-storage", "media-types", "idb", "idb-native", "fetch-bytes", "document-input", "frame-transfers", "secondary-sheets", "rule-style", "idle-deadline", "link-preload", "stylesheet-list", "worker-timer-dispatch"):
+        for name in ("storage", "crypto", "websocket", "images", "images-api", "permissions-storage", "media-types", "idb", "idb-native", "idb-release", "fetch-bytes", "document-input", "frame-transfers", "secondary-sheets", "rule-style", "idle-deadline", "link-preload", "stylesheet-list", "worker-timer-dispatch"):
             cls.root.joinpath(name + ".html").write_bytes((HERE / "bridge-cases" / (name + ".html")).read_bytes())
         for name in ("stylesheet-list.css", "link-preload.css", "link-preload.js", "images-a.png", "images-b.png", "images-bad.png",
                      "images-api.png", "images-api.jpg", "images-api.gif", "images-api.webp",
@@ -384,6 +384,45 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
                 self.assertIn(lines[-1], ("done", '\"done\"'))
                 self.assertFalse(any("uncaught" in line or "main threw" in line for line in lines), lines)
                 self.assertGreater(data["api_process"]["calls"]["idb"], 0)
+
+    def test_idb_routes(self):
+        """Task 9a797: the idb and idb-native cases on the direct channel (MRT_DIRECT_FETCH=1, which
+        headless runs opt in to) log what they log through the launcher: upgrades, transactions and
+        their order, aborts, cursors, indexes, structured clones, the errors, versionchange and
+        blocked between connections, and a worker's connection beside the page's. On the direct
+        route no IndexedDB call reaches the launcher's pipe."""
+        for case in ("idb", "idb-native"):
+            logs = {}
+            for route, overrides in (("driver", {}), ("direct", {"MRT_DIRECT_FETCH": "1"})):
+                with self.subTest(case=case, route=route):
+                    result, data = self.run_page(case, MRT_FETCH_TRACE="1", **overrides)
+                    self.assert_standalone(result, data)
+                    text = (self.root / "logs" / (case + ".log")).read_text()
+                    logs[route] = next(json.loads(line.split("CASELOG ", 1)[1]) for line in text.splitlines() if "CASELOG " in line)
+                    self.assertIn(logs[route][-1], ("done", '"done"'))
+                    traced = re.findall(r"mrt-idb-rtt (\w+) (\w+) ", text)
+                    self.assertGreaterEqual(len(traced), 10)
+                    self.assertEqual({r for r, _ in traced}, {route})
+                    if route == "direct":
+                        self.assertEqual(data["requests"]["idb"], len(traced))
+                        self.assertEqual(data["api_process"]["calls"].get("idb", 0), 0)
+                    else:
+                        self.assertEqual(data["api_process"]["calls"]["idb"], len(traced))
+            with self.subTest(case=case):
+                self.assertEqual(logs["direct"], logs["driver"])
+
+    def test_idb_released_with_window(self):
+        """Task 9a797: a removed frame's IndexedDB connection and its busy write transaction go with
+        its window (Gecko's FreeInnerObjects, IDBDatabase::DisconnectFromOwner): the page's upgrade
+        goes on without a blocked event and the frame's write is not kept, on both routes."""
+        for route, overrides in (("driver", {}), ("direct", {"MRT_DIRECT_FETCH": "1"})):
+            with self.subTest(route=route):
+                result, data = self.run_page("idb-release", MRT_FETCH_TRACE="1", **overrides)
+                self.assert_standalone(result, data)
+                text = (self.root / "logs" / "idb-release.log").read_text()
+                lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in text.splitlines() if "CASELOG " in line)
+                self.assertEqual(lines, ["message frame open", "upgradeneeded 1", "success 2", "frame write 0", "done"])
+                self.assertEqual(re.findall(r"mrt-idb-rtt (\w+) release ", text), [route])
 
     def test_websocket(self):
         result, data = self.run_page("websocket")

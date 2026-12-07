@@ -278,7 +278,9 @@
     const wsCall = op === "ws" && typeof args.call === "string";
     // a window's localStorage call (task fe183; a worker has none)
     const storageCall = op === "storage" && !isWorker && typeof args.call === "string";
-    if ((liveJob || glBatch || cookieCall || cryptoCall || wsCall || storageCall) && !fetchDocument) {
+    // a window's or a worker's IndexedDB call (task 9a797)
+    const idbCall = op === "idb" && typeof args.call === "string";
+    if ((liveJob || glBatch || cookieCall || cryptoCall || wsCall || storageCall || idbCall) && !fetchDocument) {
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
@@ -288,7 +290,8 @@
       cookieCall ? "!cookie-" + (bridgeOwn(args, "value") ? "set" : "get") + "/" + fetchDocument + ":" :
       cryptoCall ? "!crypto-" + args.call + "/" + fetchDocument + ":" :
       wsCall ? "!ws-" + args.call + "/" + fetchDocument + ":" :
-      storageCall ? "!storage-" + args.call + "/" + fetchDocument + ":" : "";
+      storageCall ? "!storage-" + args.call + "/" + fetchDocument + ":" :
+      idbCall ? "!idb-" + args.call + "/" + fetchDocument + ":" : "";
     const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);
@@ -9525,6 +9528,8 @@
   // or reads indexedDB. Until then the hooks stand in: with no database open there is nothing to
   // clean up after the microtasks, to report or to lose.
   const idbFactory = { value: null };
+  // what this window's IndexedDB does when the window goes (set by the piece; windowClosed)
+  const idbRelease = { run: null };
   define(global, "__mrtAfterMicrotasks", () => {});
   const ensureIndexedDB = lazyGlobals(["IDBVersionChangeEvent", "IDBFactory", "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex", "IDBCursor", "IDBCursorWithValue", "IDBKeyRange", "IDBRequest", "IDBOpenDBRequest", "DOMStringList"], () => {
   // @PIECE indexeddb
@@ -9601,6 +9606,15 @@
     }
     return moved;
   }
+  // (nsGlobalWindowInner::FreeInnerObjects: IDBDatabase::DisconnectFromOwner aborts the transactions
+  // and closes) this window is gone, a removed frame's: the API process closes its connections,
+  // aborts its live transactions and drops its opens not answered yet, which would otherwise block
+  // another window's upgrade or delete for ever (task 9a797). A navigated page's runtime ends with
+  // its API processes; Firefox's bridge tab closes them with its own window.
+  idbRelease.run = () => {
+    if (!idbNative) return;
+    try { bridge("idb", { call: "release" }); } catch (e) {}
+  };
   // Native connections in another window/worker need versionchange delivery
   // even while their owner makes no requests. Firefox's bridge has its own path.
   function pollNativeIdb() {
@@ -12971,6 +12985,8 @@
     // (the C++ layer's CloseWindow) this window is gone, a removed frame's or a navigated one's: the
     // cross-origin frames it opened go with it
     windowClosed() {
+      // (first: the release may go over the document's direct channel)
+      if (idbRelease.run) idbRelease.run();
       if (fetchDocument) {
         __mrtBridge("!close/" + fetchDocument + ":{}");
         fetchDocument = 0;

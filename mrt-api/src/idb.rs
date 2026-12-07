@@ -391,6 +391,41 @@ impl State {
             Ok(json!({"kind":"success","db":self.db_info(db,&data)}))
         }
     }
+    /// Forget a client whose window went away, a removed frame's (task 9a797). Gecko's
+    /// nsGlobalWindowInner::FreeInnerObjects reaches IDBDatabase::DisconnectFromOwner, which aborts
+    /// and closes. Here its connections close, its unfinished transactions abort (an upgrade with
+    /// them, which fails its open), and its opens, deletes, answers and events not taken are
+    /// dropped. Another client's open, delete or transaction that waited on them goes on at the
+    /// next pump. Answers how many connections and aborted transactions it had.
+    fn release(&mut self, client: &str, store: &Store, origin: &str) -> Result<Value> {
+        let dbs = self
+            .dbs
+            .iter()
+            .filter(|(_, d)| d.client == client)
+            .map(|(id, _)| *id)
+            .collect::<BTreeSet<_>>();
+        let txs = self
+            .txs
+            .iter()
+            .filter(|(_, t)| dbs.contains(&t.db))
+            .map(|(id, t)| (*id, t.finished))
+            .collect::<Vec<_>>();
+        let mut aborted = 0;
+        for (tx, finished) in &txs {
+            if !finished {
+                self.finish(*tx, true, store, origin)?;
+                aborted += 1;
+            }
+        }
+        for id in &dbs {
+            self.dbs.get_mut(id).unwrap().closed = true;
+        }
+        let owned = txs.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+        self.pending.retain(|_, p| !owned.contains(&number(&p.req, "tx")));
+        self.opens.retain(|_, o| o.client != client);
+        self.events.retain(|e| text(e, "client") != client);
+        Ok(json!({"connections":dbs.len(),"aborted":aborted}))
+    }
     fn enqueue(&mut self, req: Value) -> Value {
         let id = self.id();
         self.pending.insert(id, Pending { req, result: None });
@@ -458,6 +493,7 @@ impl State {
     fn run(&mut self, r: &Value, store: &Store, origin: &str) -> Result<Value> {
         match text(r, "call") {
             "poll" => Ok(Value::Null),
+            "release" => self.release(text(r, "client"), store, origin),
             "cmp" => Ok(json!(
                 match key::parse(&r["a"]["v"])?.cmp(&key::parse(&r["b"]["v"])?) {
                     std::cmp::Ordering::Less => -1,

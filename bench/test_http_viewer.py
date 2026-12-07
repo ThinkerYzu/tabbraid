@@ -1764,6 +1764,8 @@ class Runtime(unittest.TestCase):
             page = "direct-ws.html"
         if self._testMethodName == "test_direct_storage":
             page = "direct-storage.html"
+        if self._testMethodName == "test_direct_idb":
+            page = "direct-idb.html"
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
         if self._testMethodName == "test_browser_webgl_attached_timing":
@@ -1844,6 +1846,14 @@ class Runtime(unittest.TestCase):
         if "MRT_DIRECT_STORAGE" in os.environ:
             env["MRT_DIRECT_STORAGE"] = os.environ["MRT_DIRECT_STORAGE"]
         if self._testMethodName == "test_direct_storage":
+            env.update(MRT_FETCH_TRACE="1", MRT_VIEWER_STORE=str(self.root / "store"))
+            if "MRT_DIRECT_FETCH" in os.environ:
+                env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task 9a797) direct IndexedDB, likewise: MRT_DIRECT_IDB=0 runs the suite on the driver's
+        # route; the IndexedDB test keeps its store for a restart
+        if "MRT_DIRECT_IDB" in os.environ:
+            env["MRT_DIRECT_IDB"] = os.environ["MRT_DIRECT_IDB"]
+        if self._testMethodName == "test_direct_idb":
             env.update(MRT_FETCH_TRACE="1", MRT_VIEWER_STORE=str(self.root / "store"))
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
@@ -2310,6 +2320,97 @@ class Runtime(unittest.TestCase):
             print("STORAGE_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
                                                    "calls": len(times), "rtt_p50_ms": statistics.median(times),
                                                    "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
+
+    def test_direct_idb(self):
+        """Task 9a797: IndexedDB on the route MRT_DIRECT_FETCH and MRT_DIRECT_IDB select: an upgrade,
+        structured clones, transaction order, auto-increment keys, abort, errors, cursors, a worker's
+        connection, a same-origin frame's connection blocking the page's upgrade until it closes, a
+        removed frame's connection not blocking one, another site's frame and the page's site under
+        it, a navigation that leaves the page's connection open, and a new driver on the same store.
+        Run on the routes and compare the IDB_COMPARE lines (printed with MRT_IDB_COMPARE=1)."""
+        direct = os.environ.get("MRT_DIRECT_FETCH", "1") == "1" and os.environ.get("MRT_DIRECT_IDB", "1") == "1"
+        route = "direct" if direct else "driver"
+        logs = self.root / "logs"
+        def logged(name, tag):
+            text = (logs / name).read_text() if (logs / name).exists() else ""
+            found = re.search(tag + r" (.*)", text)
+            return json.loads(found.group(1)) if found else None
+
+        self.until(lambda: logged("demo.log", "IDB_VALUES") or logged("demo.log", "IDB_FAILED"), timeout=90)
+        self.assertIsNone(logged("demo.log", "IDB_FAILED"))
+        values = logged("demo.log", "IDB_VALUES")
+        self.assertEqual(values["upgrade"], [[[0, 1, "versionchange"]], 1, ["auto", "s"]])
+        self.assertEqual(values["databases"], [["t", 1]])
+        self.assertEqual(values["clone"], [["id", "name", "z", "a", "date", "map", "set", "bytes", "nested", "re", "lone", "big", "undef", "nul"],
+                                           86400000, [[1, "x"]], ["y"], [1, 2, 3], {"b": {"c": [1, {"d": 2}]}}, "/x/gi", True, "12", True, None])
+        # the reader of the written store starts after the writer completes and sees its write; the
+        # reader of the other store does not wait for it
+        order = values["order"]
+        self.assertEqual(sorted(order), sorted(["w put", "w complete", "r1 get four", "r1 complete", "r2 count 0", "r2 complete"]))
+        self.assertLess(order.index("w complete"), order.index("r1 get four"))
+        self.assertLess(order.index("r2 count 0"), order.index("w complete"))
+        self.assertEqual(values["autoKeys"], [1, 2, 3])
+        self.assertEqual(values["abort"], ["abort null", "AbortError", None])
+        self.assertEqual(values["constraint"], ["ConstraintError", "abort ConstraintError"])
+        self.assertEqual(values["syncErrors"], ["DataError", "DataCloneError", "DataError", "NotFoundError", "NotFoundError", "NotFoundError"])
+        self.assertEqual([values["inactive"], values["versionError"]], ["TransactionInactiveError", "VersionError"])
+        self.assertEqual(values["cursors"], [[4, 3, 2], [["four", 4], ["one", 1], ["three", 3], ["two", 2]]])
+        self.assertEqual(values["worker"], [1, "one"])
+        self.assertEqual(values["frames"]["same"], 1)
+        self.assertEqual(values["frames"]["cross"], [[], ["cross"]])
+        # GAPS B371: the frame runtime under another site's frame has no foreign-ancestor bit, on
+        # every route, so it sees the page's databases (Firefox: [])
+        self.assertEqual(values["frames"]["ancestor"], ["gone", "t"])
+        # (GAPS B178: Firefox also fires blocked at the page, for the frame's connection)
+        self.assertEqual(values["versionchange"], [[["page versionchange", 1, 2], ["upgradeneeded", 1, 2], ["success", 2]],
+                                                   [["versionchange", 1, 2], ["closed"]]])
+        # a removed frame's connection is closed with its window (task 9a797, on every route)
+        self.assertEqual(values["removedFrame"], ["upgradeneeded 1", "success 2"])
+        self.assertEqual(values["closed"], "InvalidStateError")
+        expected = [2, ["auto", "s", "v2"], [[1, "one"], [2, "two"], [3, "three"], [4, "four"]], ["a", "b", "c"]]
+        self.assertEqual(values["records"], expected)
+        main = (logs / "demo.log").read_text()
+        times = [float(ms) for ms in re.findall(rf"mrt-idb-rtt {route} \w+ ([\d.]+)", main)]
+        self.assertGreaterEqual(len(times), 50)
+        # the removed frame's window released its connections (its windowClosed)
+        self.assertEqual(main.count(f"mrt-idb-rtt {route} release"), 1)
+        self.assertEqual(len(times), main.count("mrt-idb-rtt"), "every call took the selected route")
+        frame_logs = "".join(f.read_text() for f in logs.glob("demo-frame*.log"))
+        self.assertIn(f"mrt-idb-rtt {route} open", frame_logs)
+        self.assertEqual(frame_logs.count(f"mrt-idb-rtt {route}"), frame_logs.count("mrt-idb-rtt"))
+
+        session, batches = self.snapshot()
+        batches, elements = self.collect(session, lambda e: self.text(e.get("result", {"c": []})) == "idb done", batches, limit=30)
+        self.assertEqual(self.text(elements["result"]), "idb done")
+        self.send_input(session, batches[-1]["seq"], elements["next"])
+        self.navigated(session)
+        self.until(lambda: logged("demo-nav1.log", "IDB_NEXT") or logged("demo-nav1.log", "IDB_FAILED"), timeout=30)
+        self.assertIsNone(logged("demo-nav1.log", "IDB_FAILED"))
+        after_navigation = logged("demo-nav1.log", "IDB_NEXT")
+        self.assertEqual(after_navigation, {"blocked": [], "upgraded": [3, ["auto", "next", "s", "v2"]] + expected[2:]})
+        self.assertIn(f"mrt-idb-rtt {route} open", (logs / "demo-nav1.log").read_text())
+        # the page's connection, left open, held nothing back: the replaced document's runtime and
+        # API processes ended at the commit (mini_realsites.py switch), and the next document has its
+        # own, on the same store; the old runtime sent no release
+        self.assertEqual((logs / "demo.log").read_text().count(f"mrt-idb-rtt {route} release"), 1)
+
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        summary = json.loads((self.root / "result.json").read_text())["demo"]
+        if direct:
+            self.assertGreaterEqual(summary["requests"]["idb"], len(times))
+        self.proc.stdout.close()
+        # a new driver on the same store: the databases are still there
+        self.start_driver()
+        self.until(lambda: logged("demo.log", "IDB_RESTART"), timeout=30)
+        restart = logged("demo.log", "IDB_RESTART")
+        self.assertEqual(restart, {"records": [3, ["auto", "next", "s", "v2"]] + expected[2:], "names": [["gone", 2], ["t", 3]]})
+        self.assertIn(f"mrt-idb-rtt {route} open", (logs / "demo.log").read_text())
+        if os.environ.get("MRT_IDB_COMPARE") == "1":
+            times.sort()
+            print("IDB_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
+                                               "calls": len(times), "rtt_p50_ms": statistics.median(times),
+                                               "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
 
     def test_direct_crypto(self):
         """Task 4ea38: Web Crypto on the route MRT_DIRECT_FETCH and MRT_DIRECT_CRYPTO select, in the

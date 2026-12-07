@@ -1,0 +1,229 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direct IndexedDB fixture</title>
+<a id="next" href="?next">Next document</a>
+<output id="result">pending</output>
+<script>
+// Task 9a797: IndexedDB on the route MRT_DIRECT_IDB selects. The page logs what it saw (IDB_VALUES,
+// then IDB_NEXT after the link, IDB_RESTART in a new driver with the same store); the test compares
+// the lines of the routes.
+const query = new URLSearchParams(location.search);
+const result = document.querySelector("#result");
+const other = "http://127.0.0.1:" + location.port;
+const done = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+const finished = tx => new Promise(resolve => { tx.oncomplete = () => resolve("complete"); tx.onabort = () => resolve("abort " + (tx.error && tx.error.name)); });
+const tick = (ms = 50) => new Promise(resolve => setTimeout(resolve, ms));
+const errorName = f => { try { f(); return "no error"; } catch (e) { return e.name; } };
+const open = (name, version, upgrade) => new Promise((resolve, reject) => {
+    const r = version === undefined ? indexedDB.open(name) : indexedDB.open(name, version);
+    r.onupgradeneeded = e => upgrade && upgrade(r.result, r.transaction, e.oldVersion, e.newVersion);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+});
+const records = async db => {
+    const tx = db.transaction(["s", "auto"], "readonly");
+    const s = await done(tx.objectStore("s").getAll());
+    const auto = await done(tx.objectStore("auto").getAll());
+    return [db.version, [...db.objectStoreNames], s.map(r => [r.id, r.name]), auto];
+};
+if (["same", "cross", "ancestor", "gone"].some(mode => query.has(mode))) {
+    // (a frame's document: the viewer test finds the page's #result and #next by id)
+    result.removeAttribute("id");
+    document.querySelector("#next").remove();
+}
+
+if (query.has("same")) {
+    // a same-origin frame: a second connection to the page's database, which an upgrade the page
+    // asks for waits on until the frame closes it, a moment after its versionchange event
+    open("t").then(db => {
+        window.seen = [];
+        db.onversionchange = e => {
+            window.seen.push(["versionchange", e.oldVersion, e.newVersion]);
+            setTimeout(() => { db.close(); window.seen.push(["closed"]); }, 300);
+        };
+        parent.postMessage({frame: "same", version: db.version}, "*");
+    });
+} else if (query.has("gone")) {
+    // a frame the page removes with its connection open: the page's upgrade does not wait for it
+    open("gone", 1, db => db.createObjectStore("g")).then(db => {
+        db.transaction("g", "readwrite").objectStore("g").put("frame", 1);
+        parent.postMessage({frame: "gone"}, "*");
+    });
+} else if (query.has("cross")) {
+    // another site's frame: its own origin and partition under the page's top-level site
+    addEventListener("message", e => { if (e.data && e.data.frame === "ancestor") parent.postMessage(e.data, "*"); });
+    (async () => {
+        const names = (await indexedDB.databases()).map(d => d.name);
+        const db = await open("t", 1, db => db.createObjectStore("cross"));
+        db.close();
+        const inner = document.createElement("iframe");
+        inner.src = "http://localhost:" + location.port + "/direct-idb.html?ancestor";
+        document.body.append(inner);
+        parent.postMessage({frame: "cross", names, stores: [...db.objectStoreNames]}, "*");
+    })();
+} else if (query.has("ancestor")) {
+    // the page's site under another site's frame: the foreign-ancestor partition
+    indexedDB.databases().then(list => parent.postMessage({frame: "ancestor", names: list.map(d => d.name).sort()}, "*"));
+} else if (query.has("next")) {
+    // the document that replaced the page, which left its connection to "t" open: an upgrade
+    // goes on without waiting for it
+    (async () => {
+        const blocked = [];
+        const r = indexedDB.open("t", 3);
+        r.onblocked = e => blocked.push([e.oldVersion, e.newVersion]);
+        r.onupgradeneeded = e => r.result.createObjectStore("next");
+        const db = await Promise.race([done(r), tick(5000).then(() => null)]);
+        const out = {blocked, upgraded: db ? await records(db) : "timed out"};
+        console.log("IDB_NEXT " + JSON.stringify(out));
+        result.textContent = "next ok";
+    })().catch(e => { console.log("IDB_FAILED " + e.name + " " + e.message); result.textContent = "failed"; });
+} else if (localStorage.getItem("idb-restart") === "1") {
+    // a new driver on the same store (the test's restart)
+    open("t").then(async db => {
+        console.log("IDB_RESTART " + JSON.stringify({records: await records(db), names: (await indexedDB.databases()).map(d => [d.name, d.version])}));
+        result.textContent = "restart ok";
+    });
+} else {
+    const out = {};
+    const frames = {};
+    const frameMessages = new Promise(resolve => addEventListener("message", e => {
+        if (!e.data || !e.data.frame) return;
+        frames[e.data.frame] = e.data;
+        if (frames.same && frames.cross && frames.ancestor && frames.gone) resolve();
+    }));
+    async function run() {
+        await done(indexedDB.deleteDatabase("t"));
+        await done(indexedDB.deleteDatabase("gone"));
+        // an upgrade: stores, an index, records written in the versionchange transaction
+        const upgrade = [];
+        let db = await open("t", 1, (db, tx, oldVersion, newVersion) => {
+            upgrade.push([oldVersion, newVersion, tx.mode]);
+            const s = db.createObjectStore("s", {keyPath: "id"});
+            s.createIndex("byName", "name", {unique: true});
+            db.createObjectStore("auto", {autoIncrement: true});
+            s.put({id: 1, name: "one"});
+            s.put({id: 2, name: "two"});
+        });
+        out.upgrade = [upgrade, db.version, [...db.objectStoreNames]];
+        out.databases = (await indexedDB.databases()).map(d => [d.name, d.version]);
+
+        // structured clone: property order, Date, Map, Set, typed arrays, nested, RegExp, lone surrogate
+        const value = {id: 3, name: "three", z: 1, a: 2, date: new Date(86400000), map: new Map([[1, "x"]]), set: new Set(["y"]),
+                       bytes: new Uint8Array([1, 2, 3]), nested: {b: {c: [1, {d: 2}]}}, re: /x/gi, lone: "\ud800", big: 12n, undef: undefined, nul: null};
+        let tx = db.transaction("s", "readwrite");
+        tx.objectStore("s").put(value);
+        await finished(tx);
+        const back = await done(db.transaction("s").objectStore("s").get(3));
+        out.clone = [Object.keys(back), back.date instanceof Date && back.date.getTime(), back.map instanceof Map && [...back.map],
+                     back.set instanceof Set && [...back.set], back.bytes instanceof Uint8Array && [...back.bytes], back.nested,
+                     back.re instanceof RegExp && String(back.re), back.lone === "\ud800", typeof back.big === "bigint" && String(back.big),
+                     "undef" in back && back.undef === undefined, back.nul];
+
+        // transaction order: a writer, then a reader of the same store (sees the write), and a
+        // reader of another store that does not wait; events in the order they fire
+        const order = [];
+        const w = db.transaction("s", "readwrite");
+        const r1 = db.transaction("s", "readonly");
+        const r2 = db.transaction("auto", "readonly");
+        w.objectStore("s").put({id: 4, name: "four"}).onsuccess = () => order.push("w put");
+        r1.objectStore("s").get(4).onsuccess = e => order.push("r1 get " + (e.target.result && e.target.result.name));
+        r2.objectStore("auto").count().onsuccess = e => order.push("r2 count " + e.target.result);
+        w.addEventListener("complete", () => order.push("w complete"));
+        r1.addEventListener("complete", () => order.push("r1 complete"));
+        r2.addEventListener("complete", () => order.push("r2 complete"));
+        await Promise.all([finished(w), finished(r1), finished(r2)]);
+        out.order = order;
+        // auto-increment keys
+        tx = db.transaction("auto", "readwrite");
+        const keys = await Promise.all(["a", "b", "c"].map(v => done(tx.objectStore("auto").add(v))));
+        await finished(tx);
+        out.autoKeys = keys;
+
+        // abort: the write is gone, the request fails with AbortError
+        tx = db.transaction("s", "readwrite");
+        const aborted = tx.objectStore("s").put({id: 5, name: "five"});
+        const abortedRequest = new Promise(resolve => { aborted.onerror = e => { e.preventDefault(); resolve(aborted.error.name); }; });
+        tx.abort();
+        out.abort = [await finished(tx), await abortedRequest, await done(db.transaction("s").objectStore("s").get(5))];
+
+        // errors: a unique index's ConstraintError aborts its transaction; the synchronous ones
+        tx = db.transaction("s", "readwrite");
+        const dup = tx.objectStore("s").add({id: 6, name: "one"});
+        const dupError = new Promise(resolve => { dup.onerror = () => resolve(dup.error.name); });
+        out.constraint = [await dupError, await finished(tx)];
+        tx = db.transaction("s", "readwrite");
+        const store = tx.objectStore("s");
+        out.syncErrors = [errorName(() => store.get({})), errorName(() => store.put({id: 7, f() {}})),
+                          errorName(() => store.put({name: "no key"})), errorName(() => db.transaction("nope")),
+                          errorName(() => tx.objectStore("auto")), errorName(() => store.index("nope"))];
+        await finished(tx);
+        out.inactive = errorName(() => store.get(1));
+
+        // cursors over the store and the index
+        const cursorKeys = [], indexKeys = [];
+        await new Promise(resolve => {
+            const c = db.transaction("s").objectStore("s").openCursor(IDBKeyRange.lowerBound(2), "prev");
+            c.onsuccess = () => { if (c.result) { cursorKeys.push(c.result.key); c.result.continue(); } else resolve(); };
+        });
+        await new Promise(resolve => {
+            const c = db.transaction("s").objectStore("s").index("byName").openKeyCursor();
+            c.onsuccess = () => { if (c.result) { indexKeys.push([c.result.key, c.result.primaryKey]); c.result.continue(); } else resolve(); };
+        });
+        out.cursors = [cursorKeys, indexKeys];
+
+        // a worker reads the page's database
+        const worker = new Worker(URL.createObjectURL(new Blob([`
+            const r = indexedDB.open("t");
+            r.onsuccess = () => { const g = r.result.transaction("s").objectStore("s").get(1);
+                g.onsuccess = () => { r.result.close(); postMessage([r.result.version, g.result.name]); }; };
+            r.onerror = () => postMessage(["error", r.error.name]);`], {type: "text/javascript"})));
+        // (closed before it answers: a worker ended with its connection open keeps it, GAPS B178)
+        out.worker = await new Promise(resolve => worker.onmessage = e => resolve(e.data));
+        worker.terminate();
+
+        // frames: a same-origin one with a second connection, one removed with its connection open,
+        // another site's, and the page's site under it
+        for (const [id, src] of [["same", "/direct-idb.html?same"], ["gone", "/direct-idb.html?gone"], ["cross", other + "/direct-idb.html?cross"]]) {
+            const f = document.createElement("iframe");
+            f.id = id;
+            f.src = src;
+            document.body.append(f);
+        }
+        await frameMessages;
+        out.frames = {same: frames.same.version, cross: [frames.cross.names, frames.cross.stores], ancestor: frames.ancestor.names};
+        // the page's upgrade to 2: versionchange at both connections; it waits for the frame's to close
+        // (no blocked event at the page: the runtime fires it only for a connection of the page's
+        // own still open, GAPS B178; Firefox fires it for the frame's)
+        const same = document.querySelector("#same").contentWindow;
+        const events = [];
+        db.onversionchange = e => { events.push(["page versionchange", e.oldVersion, e.newVersion]); db.close(); };
+        const r = indexedDB.open("t", 2);
+        r.onblocked = e => events.push(["blocked", e.oldVersion, e.newVersion]);
+        r.onupgradeneeded = e => { events.push(["upgradeneeded", e.oldVersion, e.newVersion]); r.result.createObjectStore("v2"); };
+        db = await done(r);
+        events.push(["success", db.version]);
+        out.versionchange = [events, same.seen];
+        out.versionError = await open("t", 1).then(db => { db.close(); return "opened"; }, e => e.name);
+        // the removed frame's connection does not hold an upgrade back
+        document.querySelector("#gone").remove();
+        await tick(200);
+        const goneEvents = [];
+        const g = indexedDB.open("gone", 2);
+        g.onblocked = () => goneEvents.push("blocked");
+        g.onupgradeneeded = e => goneEvents.push("upgradeneeded " + e.oldVersion);
+        const gone = await Promise.race([done(g), tick(5000).then(() => null)]);
+        goneEvents.push(gone ? "success " + gone.version : "timed out");
+        if (gone) gone.close();
+        out.removedFrame = goneEvents;
+        // a transaction of a closed connection, and the database the next documents read
+        out.closed = errorName(() => { const c = db; c.close(); c.transaction("s"); });
+        db = await open("t");
+        out.records = await records(db);
+        localStorage.setItem("idb-restart", "1");
+        // (the connection stays open into the next document)
+        console.log("IDB_VALUES " + JSON.stringify(out));
+        result.textContent = "idb done";
+    }
+    run().catch(e => { console.log("IDB_FAILED " + e.name + " " + e.message + " " + e.stack); result.textContent = "failed: " + e.message; });
+}
+</script>

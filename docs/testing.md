@@ -188,6 +188,29 @@ MRT_DIRECT_STORAGE=0 python3 bench/test_http_viewer.py
 
 `test_direct_storage` loads `bench/http-viewer/direct-storage.html`. The page sets, overwrites, removes and clears items, and reads them in the same task and the next, which checks key order and missing items. It stores lone surrogates in a key and a value, and an item over the 5 MB quota, which must throw `QuotaExceededError` and store nothing. A same-origin frame must read the page's write in the same task. It must get the page's storage events in order, with no event for a write that changes nothing, and the page must get the frame's. Another site's frame must see none of the page's items. A frame of the page's site under that frame shares the page's store on every route (GAPS B371). The items must survive a navigation and a new driver on the same store. Every call must take the selected route, frames included. The `STORAGE_COMPARE` lines of the routes must have the same `values`, `next` and `restart`. `test_storage_routes` runs `bridge-cases/storage.html` and `bridge-cases/storage-edges.html` (lone surrogates, the quota, storage events to a same-origin frame and none to another origin's frame) headless through the driver and with `MRT_DIRECT_FETCH=1`. It requires the same lines, every call on the selected route, and no localStorage call on the launcher's pipe on the direct route. `test_direct_fetch_frame_load` also writes and reads localStorage between its fetch bursts and, with `MRT_FETCH_BENCHMARK=1`, prints the calls' round trips. The native test checks that the grant sets the partition, the foreign-ancestor bit and origin from the request, a lone surrogate kept, the quota, the bridge generation, and that both routes share the store.
 
+### Direct IndexedDB
+
+The IndexedDB calls of a window or worker use the direct channel by default in the viewer. `MRT_DIRECT_IDB=0` or `MRT_DIRECT_FETCH=0` selects the Python route. Run all three and compare the printed lines, then the headless cases on both routes:
+
+```sh
+for route in "MRT_DIRECT_IDB=1" "MRT_DIRECT_IDB=0" "MRT_DIRECT_FETCH=0"; do
+  env $route MRT_IDB_COMPARE=1 python3 bench/test_http_viewer.py Runtime.test_direct_idb
+done
+python3 bench/test_no_firefox.py NoFirefox.test_idb_routes NoFirefox.test_idb_released_with_window
+MRT_DIRECT_IDB=0 python3 bench/test_http_viewer.py
+(cd mrt-api && cargo test --release direct_fetch)
+```
+
+`test_direct_idb` loads `bench/http-viewer/direct-idb.html`. The page upgrades a database, creating stores and an index and writing records in the upgrade. It stores and reads back a structured clone: property order, `Date`, `Map`, `Set`, a typed array, nested objects, `RegExp`, a lone surrogate, a `BigInt`, `undefined` and `null`. It then checks:
+
+- transaction order: a reader of the written store starts after the writer completes and sees its write, and a reader of another store does not wait;
+- auto-increment keys, an abort (the write is gone), a unique index's `ConstraintError`, and the synchronous errors (`DataError`, `DataCloneError`, `NotFoundError`, `TransactionInactiveError`, `VersionError`, `InvalidStateError`);
+- cursors over a store and an index, and a worker reading the page's database;
+- an upgrade that waits until a same-origin frame closes its connection;
+- an upgrade that does not wait for a removed frame's open connection (the frame's window sends one `release`).
+
+Another site's frame sees none of the page's databases. A frame of the page's site under that frame sees them on every route (GAPS B371). The page sees no `blocked` event for the frame's connection (GAPS B178). The next document upgrades the database again, with no blocked event, although the page left its connection open. A new driver on the same store finds the databases. Every call must take the selected route, frames included. The `IDB_COMPARE` lines of the routes must have the same `values`, `next` and `restart`. `test_idb_routes` runs `bridge-cases/idb.html` and `bridge-cases/idb-native.html` (with a worker's connection) headless through the driver and with `MRT_DIRECT_FETCH=1`. It requires the same lines, every call on the selected route, and no IndexedDB call on the launcher's pipe on the direct route. `test_idb_released_with_window` runs `bridge-cases/idb-release.html` on both routes: a removed frame's busy write transaction is aborted and the page's upgrade goes on. The native test checks that the grant sets the partition, origin isolation, the foreign-ancestor partition, the bridge generation, property order and a lone surrogate kept. It also checks that both routes share connections and transactions: an upgrade asked on one route is blocked by a connection on the other, and each client gets its own `versionchange` event.
+
 ## Held documents
 
 By default a viewer runtime takes its document from the API process that fetched it, over its direct channel, instead of reading a file the launcher wrote. This covers the first document, a window's first document and each navigation's document. `MRT_DIRECT_DOCUMENT=0` selects the file route, and every viewer test passes the variable on. Run the document suites on both routes:

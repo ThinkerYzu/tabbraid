@@ -81,9 +81,10 @@ fn main() {
         println!("{}", env::defaults());
         return;
     }
-    // the crypto keys of each partition (a site, under one top-level site), which the direct channel
-    // uses too (sync_api.rs, task 4ea38); the cookie jars and localStorage, on disk, are the stores'
-    let keys = sync_api::CryptoKeys::default();
+    // the crypto keys of each partition (a site, under one top-level site) and its IndexedDB
+    // connections and transactions, which the direct channel uses too (sync_api.rs, tasks 4ea38,
+    // 9a797); the cookie jars, localStorage and IndexedDB's records, on disk, are the stores'
+    let sync_state = sync_api::SyncState::default();
     let shared_stores = std::sync::Arc::new(std::sync::Mutex::new(store::Stores::default()));
     let fetch_jobs = Arc::new(Mutex::new(fetch_jobs::Jobs::default()));
     let sockets = Arc::new(Mutex::new(ws::Sockets::default()));
@@ -91,10 +92,9 @@ fn main() {
     let gl = webgl::GlThread::spawn(shared_stores.clone(), sockets.clone());
     let ws_net = ws::Network::from_env();
     let direct = std::env::var_os("API_FETCH_SOCKET").map(|path| {
-        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone(), gl.clone(), keys.clone(), ws_net.clone())
+        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone(), gl.clone(), sync_state.clone(), ws_net.clone())
             .expect("mrt-api: direct fetch socket")
     });
-    let mut databases = std::collections::HashMap::<(String, String, bool, String), idb::State>::new();
     let mut net = fetch::Net::from_env();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -107,7 +107,7 @@ fn main() {
             Err(e) => json!({ "err": format!("mrt-api: bad request: {e}") }),
             Ok(mut req) => {
                 // localStorage and IndexedDB keep a lone surrogate; the others see U+FFFD
-                if !matches!(req.get("op").and_then(Value::as_str), Some("storage" | "idb")) {
+                if !sync_api::keeps_surrogates(&req["op"]) {
                     surrogates::make_lossy(&mut req);
                 }
                 let field = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -177,10 +177,10 @@ fn main() {
                     }
                     continue;
                 }
-                // document.cookie, Web Crypto and localStorage, as the direct channel serves them
-                // (sync_api.rs), each holding only its own lock
-                if let Some(r) = sync_api::call(&req, &shared_stores, &keys) {
-                    let reply = match r.map(|mut value| { value.sort_all_objects(); value }) {
+                // document.cookie, Web Crypto, localStorage and IndexedDB, as the direct channel
+                // serves them (sync_api.rs), each holding only its own locks
+                if let Some(r) = sync_api::call(&req, &shared_stores, &sync_state) {
+                    let reply = match r {
                         Ok(v) => json!({ "ok": v }),
                         Err(e) => json!({ "err": e }),
                     };
@@ -198,7 +198,6 @@ fn main() {
                     // the HTTP viewer's load for its copy as a job (B367): a slow image server must
                     // not hold this process, and with it the page's own requests, for seconds
                     Some("media") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
-                    Some("idb") => stores.get(&site, &top, ancestor).and_then(|s| databases.entry((site.clone(),top.clone(),ancestor,field("origin"))).or_default().handle(&req,s)),
                     Some("mediaType") => Ok(media::handle()),
                     Some("permissions") => stores.get(&site, &top, ancestor).and_then(|s| permissions::handle(&req, s)),
                     Some("trim") => Ok(trim(&stores, &mut net, &mut fetch_jobs.lock().unwrap())),
@@ -206,9 +205,9 @@ fn main() {
                         .and_then(|server| server.grant(&req)),
                     op => Err(format!("mrt-api: no op {op:?}")),
                 };
-                // Existing API replies used serde_json's sorted object order.
-                // IndexedDB clone graphs must instead retain JS property order.
-                let r = r.map(|mut value| { if req["op"] != "idb" { value.sort_all_objects(); } value });
+                // API replies use serde_json's sorted object order (IndexedDB's, whose clone graphs
+                // keep the page's property order, are sync_api's)
+                let r = r.map(|mut value| { value.sort_all_objects(); value });
                 match r {
                     Ok(v) => json!({ "ok": v }),
                     Err(e) => json!({ "err": e }),

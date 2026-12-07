@@ -3,17 +3,23 @@
 //!
 //! A call here answers from the process's own state and never waits on the network, so its caller
 //! holds a lock only for the call: `document.cookie` the stores, Web Crypto its partition's keys
-//! (task 4ea38), localStorage the stores (task fe183). Permissions and IndexedDB are to join them
-//! (tasks 6a3e0, 9a797).
+//! (task 4ea38), localStorage the stores (task fe183), IndexedDB the stores and then the database
+//! table (task 9a797). Permissions are to join them (task 6a3e0).
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::{cookie, crypto, storage, store::Stores};
+use crate::{cookie, crypto, idb, storage, store::Stores};
 
 /// The ops `call` serves.
-pub const OPS: &[&str] = &["cookie", "crypto", "storage"];
+pub const OPS: &[&str] = &["cookie", "crypto", "storage", "idb"];
+
+/// Whether `op`'s requests keep a lone surrogate: localStorage and IndexedDB store strings as the
+/// page gave them; the others see U+FFFD (surrogates::make_lossy), on both transports.
+pub fn keeps_surrogates(op: &Value) -> bool {
+    matches!(op.as_str(), Some("storage" | "idb"))
+}
 
 /// The Web Crypto keys of each partition (a site, under one top-level site), by the runtime's ids:
 /// one table for both transports, so a key imported on one is used on the other. A partition's keys
@@ -28,18 +34,49 @@ impl CryptoKeys {
     }
 }
 
+/// The IndexedDB state of each origin in each partition (its site, top-level site and
+/// foreign-ancestor bit): the open connections, transactions, their queued requests and the
+/// versionchange events not yet taken by their client (idb.rs State). One table for both
+/// transports, so a transaction a window began on one route is the same transaction on the other,
+/// and an upgrade on one waits for the connections opened on the other. Locked after the stores:
+/// every call reads the partition's SQLite store.
+#[derive(Clone, Default)]
+pub struct Databases(Arc<Mutex<HashMap<(String, String, bool, String), idb::State>>>);
+
+/// The state the synchronous calls share between the transports.
+#[derive(Clone, Default)]
+pub struct SyncState {
+    pub keys: CryptoKeys,
+    pub databases: Databases,
+}
+
 /// The answer to `req` for the partition its `site`, `top` and `ancestor` name, or None when its op
-/// is not one of `OPS`. The caller has made the request lossy (all but `storage`, whose lone
-/// surrogates localStorage keeps) and drained the WebSocket handshake cookies into `stores` (ws.rs
-/// take_cookies), as for any request, and holds neither lock. Crypto keys are by site and
-/// top-level site alone, as they were before this table was shared.
-pub fn call(req: &Value, stores: &Mutex<Stores>, keys: &CryptoKeys) -> Option<Result<Value, String>> {
+/// is not one of `OPS`. The caller has made the request lossy (unless `keeps_surrogates`) and
+/// drained the WebSocket handshake cookies into `stores` (ws.rs take_cookies), as for any request,
+/// and holds no lock. Crypto keys are by site and top-level site alone, as they were before this
+/// table was shared. Objects in the answer are sorted, as serde_json gave them before, but for
+/// IndexedDB's: its clone graphs keep the page's property order.
+pub fn call(req: &Value, stores: &Mutex<Stores>, state: &SyncState) -> Option<Result<Value, String>> {
     let field = |k: &str| req[k].as_str().unwrap_or("");
     let ancestor = req["ancestor"].as_bool().unwrap_or(false);
-    match req["op"].as_str()? {
-        "cookie" => Some(stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| cookie::handle(req, s))),
-        "storage" => Some(stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| storage::handle(req, s))),
-        "crypto" => Some(crypto::handle(req, &mut keys.of(field("site"), field("top")).lock().unwrap())),
-        _ => None,
-    }
+    let op = req["op"].as_str()?;
+    let reply = match op {
+        "cookie" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| cookie::handle(req, s)),
+        "storage" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| storage::handle(req, s)),
+        "crypto" => crypto::handle(req, &mut state.keys.of(field("site"), field("top")).lock().unwrap()),
+        "idb" => {
+            let mut stores = stores.lock().unwrap();
+            stores.get(field("site"), field("top"), ancestor).and_then(|s| {
+                let key = (field("site").to_string(), field("top").to_string(), ancestor, field("origin").to_string());
+                state.databases.0.lock().unwrap().entry(key).or_default().handle(req, s)
+            })
+        }
+        _ => return None,
+    };
+    Some(reply.map(|mut value| {
+        if op != "idb" {
+            value.sort_all_objects();
+        }
+        value
+    }))
 }

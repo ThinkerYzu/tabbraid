@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IndexedDB: a removed frame's connection</title>
+<script>
+// Task 9a797: a same-origin frame opens a database and starts a write, and the page removes the
+// frame. Gecko closes the frame window's connections and aborts its transactions with the window
+// (nsGlobalWindowInner::FreeInnerObjects, IDBDatabase::DisconnectFromOwner), so the page's upgrade
+// goes on with no blocked event, and the frame's write is not there.
+window.__log = [];
+const L = s => __log.push(s);
+const P = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+if (location.search === "?frame") {
+  const r = indexedDB.open("gone", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("s");
+  r.onsuccess = () => {
+    const db = r.result;
+    db.onversionchange = () => parent.postMessage("frame versionchange", "*");
+    // a write that keeps its transaction busy: a request after another, until the window goes
+    const tx = db.transaction("s", "readwrite");
+    const store = tx.objectStore("s");
+    let n = 0;
+    const next = () => { store.put("frame", 1).onsuccess = () => { if (++n === 1) parent.postMessage("frame open", "*"); next(); }; };
+    next();
+  };
+} else {
+  (async () => {
+    await P(indexedDB.deleteDatabase("gone"));
+    const frame = document.createElement("iframe");
+    const opened = new Promise(resolve => addEventListener("message", e => { L("message " + e.data); if (e.data === "frame open") resolve(); }));
+    frame.src = location.pathname + "?frame";
+    document.body.append(frame);
+    await opened;
+    frame.remove();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const r = indexedDB.open("gone", 2);
+    r.onblocked = e => L("blocked " + e.oldVersion);
+    r.onupgradeneeded = e => L("upgradeneeded " + e.oldVersion);
+    const timeout = new Promise(resolve => setTimeout(() => resolve("timed out"), 5000));
+    const db = await Promise.race([P(r), timeout]);
+    if (typeof db === "string") { L(db); L("done"); return; }
+    L("success " + db.version);
+    L("frame write " + await P(db.transaction("s").objectStore("s").count()));
+    db.close();
+    await P(indexedDB.deleteDatabase("gone"));
+    L("done");
+  })().catch(e => { L("threw " + e.name + " " + e.message); L("done"); });
+}
+</script>
