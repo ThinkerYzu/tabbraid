@@ -1,5 +1,7 @@
 # TabBraid
 
+[![TabBraid MCP server](https://glama.ai/mcp/servers/ThinkerYzu/tabbraid/badges/score.svg)](https://glama.ai/mcp/servers/ThinkerYzu/tabbraid)
+
 TabBraid lets you and an AI agent work on the same live web page. The agent can navigate, inspect, click, and type through MCP while you watch or interact in your browser. TabBraid runs the page in a small standalone runtime on your machine, so closing the viewer tab leaves the current page alive.
 
 The TabBraid 0.1.2 Linux x86_64 wheel is about **32 MiB** to download, including the native runtime and SpiderMonkey. [PyPI release files](https://pypi.org/project/tabbraid/0.1.2/#files)
@@ -71,6 +73,10 @@ For a source checkout, install the MCP dependencies, then configure your client 
 ### Streamable HTTP
 
 Run `tools/view.py --mcp` with the MCP environment's Python to serve `/mcp` on the viewer's loopback origin. [HTTP client setup](docs/mcp.md#connect-a-client)
+
+## Listings
+
+TabBraid is listed in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=tabbraid) as `io.github.ThinkerYzu/tabbraid` and on [Glama](https://glama.ai/mcp/servers/ThinkerYzu/tabbraid), where you can browse its tools, check its quality score and try it in the [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## What you can try
 
