@@ -67,8 +67,9 @@ MRT_DIRECT_ENV=0  a standalone viewer runtime asks env of the driver. By default
                     process over a connection the driver grants before it starts, with the document's part of
                     the reply (env_context) in the grant. MRT_ENV_TRACE=1 writes each env reply and its route to
                     the runtime's log.
-MRT_DIRECT_MEDIA=1  pilot (task 2b7f7): the viewer's /media/ loads (media Range chunks, copy images) start and
-                    wait on their API-process jobs over a launcher connection of their own instead of the pipe.
+MRT_DIRECT_MEDIA=0  the viewer's /media/ loads (media Range chunks, copy images) start their API-process jobs
+                    over its pipe and poll them every 20 ms. By default (task a5bfb) each /media/ response
+                    starts and waits on them over a launcher connection of its own, granted for media only.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
 VIEWER_CONTROL=FILE  with VIEWER_HTTP: runtime control (bench/runtime_control.py). The listener starts
                     before any runtime and outlives it; ONLY/EXTRA_SITES name an optional first page,
@@ -1312,8 +1313,9 @@ DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and 
 # Direct environment replies (pilot 3ff29, default since task 32cdd): viewer runtimes ask env over a
 # grant made at their start; MRT_DIRECT_ENV=0 keeps the driver's route
 DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV", "1") == "1"
-# The direct media pilot (task 2b7f7): the viewer's /media/ loads over the launcher's own connection
-DIRECT_MEDIA = DIRECT_FETCH and bool(VIEWER_HTTP) and "fetch" in API_ROUTED and os.environ.get("MRT_DIRECT_MEDIA") == "1"
+# Direct media loads (pilot 2b7f7, default since task a5bfb): the viewer's /media/ loads over the
+# launcher's own connection; MRT_DIRECT_MEDIA=0 keeps the pipe route
+DIRECT_MEDIA = DIRECT_FETCH and bool(VIEWER_HTTP) and "fetch" in API_ROUTED and os.environ.get("MRT_DIRECT_MEDIA", "1") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
 # keeps the tab of before, so that there is one to ask
 API_ENV_CHECK = os.environ.get("API_ENV_CHECK") == "1"

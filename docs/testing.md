@@ -175,20 +175,21 @@ Both tests load `/nav-env`: a document with a Trusted Types CSP, a worker, a fra
 
 ## Direct media loads
 
-`MRT_DIRECT_MEDIA=1` selects a pilot route for the viewer's `/media/` loads: each response gets a connection of its own to the page site's API process, granted for media jobs only, in place of polling the jobs over the API process's pipe. Run both routes:
+The viewer's `/media/` loads use the direct route by default: each response gets a connection of its own to the page site's API process, granted for media jobs only. `MRT_DIRECT_MEDIA=0` selects the pipe route, which polls the jobs over the API process's pipe every 20 ms. Run both routes:
 
 ```sh
 for route in 0 1; do
   MRT_DIRECT_MEDIA=$route MRT_MEDIA_COMPARE=1 python3 bench/test_http_viewer.py \
-    Runtime.test_media_resources Runtime.test_image_resources Runtime.test_direct_media_held
+    Runtime.test_media_resources Runtime.test_image_resources Runtime.test_direct_media_held Runtime.test_direct_media_long
   MRT_DIRECT_MEDIA=$route VIEWER_BROWSER=1 FIREFOX_BIN=/path/to/firefox xvfb-run -a .venv/bin/python bench/test_http_viewer.py \
     Runtime.test_browser_media_resources Runtime.test_browser_image_resources Runtime.test_browser_media
 done
 python3 bench/test_http_viewer.py Runtime.test_direct_media_fallback
+MRT_DIRECT_MEDIA=0 python3 bench/test_http_viewer.py
 (cd mrt-api && cargo test --release direct_fetch fetch_jobs)
 ```
 
-With `MRT_MEDIA_TRACE=1`, which the media tests set, the driver logs each load with its route and time. Each test checks that every load took the selected route. `test_media_resources` checks the page's cookie, a CORS refusal and a CORS-allowed load, and ranges read in 8 KB chunks; `MRT_MEDIA_COMPARE=1` prints the loads' median and maximum time. `test_direct_media_held` holds six loads of one video at its server while the page fetches, loads an image and reads `document.cookie` every 100 ms; three of those rounds must finish while the loads are held, and the held loads must then return the right ranges. `test_direct_media_fallback` refuses the grant and checks that the loads go through the pipe with the same bytes and cookie. The browser tests play the cookie-gated video, show the copy's images and reconnect from a new tab. The native tests check that a media connection runs only media jobs, a runtime's connection runs none, held media loads leave a page fetch of the same host free, and closing the media connection removes its queued loads.
+With `MRT_MEDIA_TRACE=1`, which the media tests set, the driver logs each load with its route and time. Each test checks that every load took the selected route. `test_media_resources` checks the page's cookie, a CORS refusal and a CORS-allowed load, and ranges read in 8 KB chunks; `MRT_MEDIA_COMPARE=1` prints the loads' median and maximum time. `test_direct_media_held` holds six loads of one video at its server while the page fetches, loads an image and reads `document.cookie` every 100 ms; three of those rounds must finish while the loads are held, and the held loads must then return the right ranges. `test_direct_media_long` streams a 6.5 MiB resource whole in the default 1 MiB chunks and prints each chunk's time and the response's total. `test_direct_media_fallback` refuses the grant and checks that the loads go through the pipe with the same bytes and cookie. `MRT_DIRECT_MEDIA=0 python3 bench/test_http_viewer.py` runs the whole viewer suite on the pipe route. The browser tests play the cookie-gated video, show the copy's images and reconnect from a new tab. The native tests check that a media connection runs only media jobs, a runtime's connection runs none, held media loads leave a page fetch of the same host free, and closing the media connection removes its queued loads.
 
 ## Service discovery runs
 

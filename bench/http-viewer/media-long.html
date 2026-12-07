@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>HTTP media long</title>
+<video id="long" muted width="160" height="90"></video>
+<pre id="log"></pre>
+<script>
+// Task a5bfb: a 6.5 MiB resource that needs the page's cookie, for timing the viewer's /media/
+// loads in their default 1 MiB chunks (its bytes are not a playable video)
+function log(s){document.getElementById('log').textContent+=s+'\n';console.log(s);}
+document.cookie='mediaauth=page-secret; path=/';
+document.getElementById('long').src='media-long.mp4';
+log('PAGE_READY');
+</script>
