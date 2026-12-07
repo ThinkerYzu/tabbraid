@@ -127,7 +127,10 @@ impl Jobs {
             .map(|(id, _)| id.clone())
             .collect();
         self.jobs.retain(|id, _| !ids.contains(id));
-        self.queue.lock().unwrap().waiting.retain(|request| !ids.contains(&request.id));
+        // (the viewer's media loads on the launcher's connection wait in their own queue, task 2b7f7)
+        for queue in [&self.queue, &self.viewer_queue] {
+            queue.lock().unwrap().waiting.retain(|request| !ids.contains(&request.id));
+        }
     }
 
     pub fn handle_owned(&mut self, req: &Value, stores: &Arc<Mutex<Stores>>, connection: Option<&str>) -> Answer {
@@ -347,6 +350,40 @@ mod tests {
             release.send(()).unwrap();
         }
         assert_eq!(poll_until_owned_done(&jobs, &stores, &ids[HOST_LIMIT + 1])["type"], "opaque");
+    }
+
+    #[test]
+    fn held_viewer_media_leaves_page_jobs_free_and_disconnect_clears_its_queue() {
+        // (task 2b7f7) a viewer connection's media loads, all held by their server, fill the viewer
+        // queue to its host limit and queue beyond it; a page fetch of the same host still runs,
+        // and closing the viewer connection drops its queued loads
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let jobs = Mutex::new(Jobs::default());
+        let (release, held) = mpsc::channel();
+        let url = held_server(held);
+        let mut media = live_start(&url);
+        media["op"] = json!("media");
+        let media_ids: Vec<_> = (0..HOST_LIMIT + 2)
+            .map(|_| handle_shared(&jobs, &media, &stores, Some("viewer")).unwrap()["job"].clone())
+            .collect();
+        {
+            let jobs = jobs.lock().unwrap();
+            assert_eq!(jobs.viewer_queue.lock().unwrap().waiting.len(), 2);
+            assert_eq!(jobs.queue.lock().unwrap().running, 0);
+        }
+        let fetch = live_start(&url);
+        let id = handle_shared(&jobs, &fetch, &stores, Some("next")).unwrap()["job"].clone();
+        assert_eq!(jobs.lock().unwrap().queue.lock().unwrap().running, 1, "the page's fetch did not wait behind the viewer's");
+        let mut wrong = request("poll");
+        wrong["op"] = json!("media");
+        wrong["id"] = media_ids[0].clone();
+        assert!(handle_shared(&jobs, &wrong, &stores, Some("next")).unwrap_err().contains("wrong fetch owner"));
+        jobs.lock().unwrap().disconnect("viewer");
+        assert!(jobs.lock().unwrap().viewer_queue.lock().unwrap().waiting.is_empty());
+        for _ in 0..HOST_LIMIT + 1 {
+            release.send(()).unwrap();
+        }
+        assert_eq!(poll_until_owned_done(&jobs, &stores, &id)["type"], "opaque");
     }
 
     fn poll_until_owned_done(jobs: &Mutex<Jobs>, stores: &Arc<Mutex<Stores>>, id: &Value) -> Value {

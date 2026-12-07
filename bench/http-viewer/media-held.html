@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8"><title>HTTP media held</title>
+<video id="held" muted width="160" height="90"></video>
+<pre id="log"></pre>
+<script>
+// Task 2b7f7: while the viewer's loads of this video are held by their server, the page's own
+// fetch, image and document.cookie keep answering
+function log(s){document.getElementById('log').textContent+=s+'\n';console.log(s);}
+document.cookie='mediaauth=page-secret; path=/';
+document.getElementById('held').src='media-held.mp4';
+let n=0;
+async function tick(){
+ const t=performance.now(); n++;
+ const text=await fetch('fast-reply').then(r=>r.text()).catch(e=>'ERR');
+ const width=await new Promise(done=>{const img=new Image();img.onload=()=>done(img.naturalWidth);
+  img.onerror=()=>done(-1);img.src='fetch-pilot-image.gif?tick'+n;document.body.append(img);});
+ log('TICK '+n+' '+text+' '+width+' '+document.cookie.includes('mediaauth')+' '+Math.round(performance.now()-t));
+ setTimeout(tick,100);
+}
+log('PAGE_READY');tick();
+</script>

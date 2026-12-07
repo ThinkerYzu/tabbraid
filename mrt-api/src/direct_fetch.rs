@@ -10,6 +10,11 @@
 //!
 //! With the MRT_DIRECT_ENV pilot (task 3ff29) a runtime asks `env` here first: the launcher grants
 //! the connection before the runtime starts, with the document's part of the reply in the grant.
+//!
+//! With the MRT_DIRECT_MEDIA pilot (task 2b7f7) the launcher itself is a client: a grant with role
+//! `viewerMedia` is for the viewer's loads of the page's media and copy images (op `media`), whose
+//! replies carry bytes the page itself may not read. Such a connection serves only those jobs, and
+//! a runtime's connection never serves them.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -87,8 +92,10 @@ impl DirectFetch {
             }
         };
         // (env and viewport: only in a grant made before the runtime started, MRT_DIRECT_ENV)
+        // (role viewerMedia: the launcher's own connection for the viewer's media loads, task 2b7f7)
+        let role = if req["role"] == "viewerMedia" { json!("viewerMedia") } else { Value::Null };
         let scope = json!({"site": req["site"], "top": req["top"], "doc": req["doc"], "gen": req["gen"],
-                           "env": req["env"], "viewport": req["viewport"]});
+                           "env": req["env"], "viewport": req["viewport"], "role": role});
         grants.insert(token.clone(), (Instant::now(), scope));
         Ok(json!({"token": token}))
     }
@@ -218,6 +225,20 @@ fn serve(
         matches!(stream.read_line(&mut line), Ok(n) if n != 0)
     } {
         let parsed: Result<Value, _> = serde_json::from_str(&surrogates::read_line(&line));
+        if scope["role"] == "viewerMedia" {
+            let reply = match parsed {
+                Ok(req) => viewer_media(req, &scope, jobs, stores, &token),
+                Err(e) => json!({"err": format!("mrt-api: bad direct media request: {e}")}),
+            };
+            if send(&mut writer, Value::Null)
+                .and_then(|_| send(&mut writer, reply))
+                .and_then(|_| writer.flush())
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         if let Some(req) = parsed
             .as_ref()
             .ok()
@@ -298,6 +319,34 @@ fn environment(req: &Value, scope: &Value) -> (Value, Value) {
     };
     let report = json!({"env": {"secure": req["secure"], "isolated": req["isolated"], "ctx": req["ctx"]}});
     (report, reply)
+}
+
+/// A viewer media load's job call on the launcher's `viewerMedia` connection (MRT_DIRECT_MEDIA,
+/// task 2b7f7): start, poll (with `wait`, up to 50 ms) or cancel of an op `media` job, under the
+/// grant's site, top-level site and document. The request's origin, referrer, crossOrigin, kind and
+/// Range are the launcher's, as on the forwarded route; the job runs in the viewer's own queue.
+/// The launcher has the request, so there is no report.
+fn viewer_media(
+    mut req: Value,
+    scope: &Value,
+    jobs: &Mutex<fetch_jobs::Jobs>,
+    stores: &Arc<Mutex<Stores>>,
+    token: &str,
+) -> Value {
+    if req["op"] != "media" || !matches!(req["call"].as_str(), Some("start" | "poll" | "cancel")) {
+        return json!({"err": "mrt-api: a viewer media connection accepts media jobs only"});
+    }
+    surrogates::make_lossy(&mut req);
+    req["site"] = scope["site"].clone();
+    req["top"] = scope["top"].clone();
+    req["doc"] = scope["doc"].clone();
+    match fetch_jobs::handle_shared(jobs, &req, stores, Some(token)) {
+        Ok(mut reply) => {
+            reply.sort_all_objects();
+            json!({"ok": reply})
+        }
+        Err(error) => json!({"err": error}),
+    }
 }
 
 fn dispatch(
@@ -443,6 +492,54 @@ mod tests {
         assert!(refused["err"].is_string());
         let (_, missing) = environment(&json!({"op": "env", "isolated": true}), &scope);
         assert!(missing["err"].is_string());
+    }
+
+    #[test]
+    fn viewer_media_and_runtime_connections_serve_only_their_own_jobs() {
+        // (task 2b7f7) the launcher's viewerMedia connection runs media jobs only; a runtime's
+        // connection never does, since a media reply carries bytes the page may not read
+        let path = std::env::temp_dir().join(format!("mrt-direct-test-{:032x}", rand::random::<u128>()));
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores, sockets, gl).unwrap();
+        let connect = |role: Value| {
+            let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "role": role})).unwrap();
+            let mut stream = UnixStream::connect(&path).unwrap();
+            writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            (stream, reader)
+        };
+        let ask = |(stream, reader): &mut (UnixStream, BufReader<UnixStream>), req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            serde_json::from_str::<Value>(&reply).unwrap()
+        };
+        let media = json!({"op": "media", "call": "start", "url": "http://127.0.0.1:1/v.mp4", "kind": "video", "origin": "http://a.test"});
+        let mut runtime = connect(Value::Null);
+        assert!(ask(&mut runtime, media.clone())["err"].as_str().unwrap().contains("fetch and image jobs"));
+        let mut viewer = connect(json!("viewerMedia"));
+        for refused in [json!({"op": "fetch", "call": "start", "url": "http://127.0.0.1:1/"}),
+                        json!({"op": "image", "call": "start", "url": "http://127.0.0.1:1/"}),
+                        json!({"op": "document", "call": "take", "id": "x"}), json!({"op": "env"}),
+                        json!({"op": "webgl", "calls": []})] {
+            assert!(ask(&mut viewer, refused)["err"].as_str().unwrap().contains("media jobs only"));
+        }
+        let job = ask(&mut viewer, media)["ok"]["job"].clone();
+        let poll = json!({"op": "media", "call": "poll", "id": job, "origin": "http://a.test", "wait": 50});
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let answer = loop {
+            let reply = ask(&mut viewer, poll.clone());
+            if reply["ok"]["pending"] != true {
+                break reply;
+            }
+            assert!(Instant::now() < deadline);
+        };
+        // (a refused connection: the network error of a media load, as on the forwarded route)
+        assert!(answer.get("err").is_some() || answer["ok"]["status"].is_number(), "{answer}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

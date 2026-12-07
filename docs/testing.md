@@ -172,6 +172,23 @@ MRT_DIRECT_ENV=1 python3 bench/test_http_viewer.py
 
 Both tests load `/nav-env`: a document with a Trusted Types CSP, a worker, a frame of another site in its own runtime, and a link to a cross-origin isolated document. They attach a second viewer session at another size and follow the link. `test_direct_env_explicit_profile` uses an `API_ENV` recording written by the test. With `MRT_ENV_TRACE=1` each runtime logs each reply with its route and round trip. The tests check that every reply took the selected route and that the driver counted it. The `ENV_COMPARE` lines of the two routes must have the same `replies`, apart from the test server's port. The last command runs the whole viewer suite with the pilot on.
 
+## Direct media loads
+
+`MRT_DIRECT_MEDIA=1` selects a pilot route for the viewer's `/media/` loads: each response gets a connection of its own to the page site's API process, granted for media jobs only, in place of polling the jobs over the API process's pipe. Run both routes:
+
+```sh
+for route in 0 1; do
+  MRT_DIRECT_MEDIA=$route MRT_MEDIA_COMPARE=1 python3 bench/test_http_viewer.py \
+    Runtime.test_media_resources Runtime.test_image_resources Runtime.test_direct_media_held
+  MRT_DIRECT_MEDIA=$route VIEWER_BROWSER=1 FIREFOX_BIN=/path/to/firefox xvfb-run -a .venv/bin/python bench/test_http_viewer.py \
+    Runtime.test_browser_media_resources Runtime.test_browser_image_resources Runtime.test_browser_media
+done
+python3 bench/test_http_viewer.py Runtime.test_direct_media_fallback
+(cd mrt-api && cargo test --release direct_fetch fetch_jobs)
+```
+
+With `MRT_MEDIA_TRACE=1`, which the media tests set, the driver logs each load with its route and time. Each test checks that every load took the selected route. `test_media_resources` checks the page's cookie, a CORS refusal and a CORS-allowed load, and ranges read in 8 KB chunks; `MRT_MEDIA_COMPARE=1` prints the loads' median and maximum time. `test_direct_media_held` holds six loads of one video at its server while the page fetches, loads an image and reads `document.cookie` every 100 ms; three of those rounds must finish while the loads are held, and the held loads must then return the right ranges. `test_direct_media_fallback` refuses the grant and checks that the loads go through the pipe with the same bytes and cookie. The browser tests play the cookie-gated video, show the copy's images and reconnect from a new tab. The native tests check that a media connection runs only media jobs, a runtime's connection runs none, held media loads leave a page fetch of the same host free, and closing the media connection removes its queued loads.
+
 ## Service discovery runs
 
 `tools/discovery_run.py` writes the private records of a service discovery run (a plain-Firefox reference journey, then the same journey in the standalone viewer): run manifest and step results, timestamped events, screenshots, URLs, DOM, consoles, the identity of the runtime and API binaries actually running, and the launcher's logs, copied before cleanup. Runs live in `$XDG_DATA_HOME/mini-runtime/discovery/runs/`, outside the repository. Its module docstring lists the CLI (`recover`, `link-bug`, `report`, `check`).

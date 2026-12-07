@@ -169,6 +169,9 @@ class Viewer:
         # for a network resource's byte range: fetch(entry, range) -> the `media` op's reply
         self.resource_base = ""
         self.media_fetch = None
+        # MRT_DIRECT_MEDIA (task 2b7f7): entry -> the loads of one /media/ response, a callable like
+        # media_fetch with close(), which the response calls when it ends; None: media_fetch
+        self.media_loader = None
         self.streams = threading.BoundedSemaphore(MAX_STREAMS)
         # a navigation (DESIGN "Top-level navigation in the HTTP viewer"): the URL loading, the last
         # message for the status line (a failure or refusal) with its number, and the sessions the
@@ -197,7 +200,7 @@ class Viewer:
         self.on_windows_changed = None
         self.doc_epoch = 0
         self.dispatch_seq = 0
-        self.stats = {"media_resources": 0, "media_resource_requests": 0, "media_resource_bytes": 0, "media_resource_chunks": 0, "media_resource_cancels": 0, "image_resource_fetches": 0, "image_resource_errors": 0, "media_ops": 0, "media_replays": 0, "media_bytes": 0, "media_events": 0, "media_queries": 0, "media_attach_waits": 0, "media_cache_answers": 0, "media_resets": 0, "media_stale_events": 0, "webgl_jobs": 0, "webgl_timeouts": 0, "webgl_dummy": 0, "webgl_native": 0, "webgl_direct": 0, "webgl_replays": 0, "webgl_overflows": 0, "attachments": 0, "snapshots": 0, "resyncs": 0, "events": 0,
+        self.stats = {"media_resources": 0, "media_resource_requests": 0, "media_resource_bytes": 0, "media_resource_chunks": 0, "media_resource_cancels": 0, "media_direct_loads": 0, "media_direct_fallbacks": 0, "media_pipe_loads": 0, "image_resource_fetches": 0, "image_resource_errors": 0, "media_ops": 0, "media_replays": 0, "media_bytes": 0, "media_events": 0, "media_queries": 0, "media_attach_waits": 0, "media_cache_answers": 0, "media_resets": 0, "media_stale_events": 0, "webgl_jobs": 0, "webgl_timeouts": 0, "webgl_dummy": 0, "webgl_native": 0, "webgl_direct": 0, "webgl_replays": 0, "webgl_overflows": 0, "attachments": 0, "snapshots": 0, "resyncs": 0, "events": 0,
                       "navigations": 0, "navigation_failures": 0, "navigation_refusals": 0, "navigation_input_dropped": 0,
                       "resync_input": 0, "update_peak_bytes": 0, "journal_peak_bytes": 0, "journal_peak_batches": 0, "last_overflow": None,
                       "http_api_calls": 0, "http_api_bytes_in": 0, "http_api_bytes_out": 0,
@@ -1286,15 +1289,19 @@ class BaseService:
         if not (viewer.streams.acquire(timeout=30) if image else viewer.streams.acquire(blocking=False)):
             yield from self._media_reply(503, [("Retry-After", "1")])
             return
+        # (the loads of this response: one direct connection, closed with the response, task 2b7f7)
+        load = viewer.media_loader(entry) if viewer.media_loader and viewer.media_fetch else viewer.media_fetch
         try:
             if image:
-                yield from self._image_stream(viewer, entry, media_range(range_header))
+                yield from self._image_stream(viewer, entry, media_range(range_header), load)
             else:
-                yield from self._media_stream(viewer, handle, session, entry, media_range(range_header))
+                yield from self._media_stream(viewer, handle, session, entry, media_range(range_header), load)
         except GeneratorExit:
             viewer.stats["media_resource_cancels"] += 1
             raise
         finally:
+            if hasattr(load, "close"):
+                load.close()
             viewer.streams.release()
 
     @staticmethod
@@ -1323,7 +1330,7 @@ class BaseService:
                                            ("Content-Range", f"bytes {start}-{end}/{total}")], data[start:end + 1])
         viewer.stats["media_resource_bytes"] += end + 1 - start
 
-    def _image_stream(self, viewer, entry, wanted):
+    def _image_stream(self, viewer, entry, wanted, load):
         """An <img>'s resource (GAPS B229): one API request without Range, its whole answer kept for
         the copy's next load of it. The status and type are the server's (Gecko shows an image body
         whatever the status); a network error, a refusal by the page's CORP or CORS among them, is a
@@ -1332,7 +1339,7 @@ class BaseService:
             if viewer.media_fetch is None:
                 yield from self._media_reply(502, body=b"No API process")
                 return
-            reply = viewer.media_fetch(entry, None)
+            reply = load(entry, None)
             viewer.stats["image_resource_fetches"] += 1
             ok = reply.get("ok")
             if not isinstance(ok, dict) or ok.get("pending"):
@@ -1352,7 +1359,7 @@ class BaseService:
                 return
         yield from self._media_held(viewer, entry["data"], entry.get("type") or "", wanted)
 
-    def _media_stream(self, viewer, handle, session, entry, wanted):
+    def _media_stream(self, viewer, handle, session, entry, wanted, load):
         if entry.get("data") is not None:
             yield from self._media_held(viewer, entry["data"], entry.get("type") or "", wanted)
             return
@@ -1368,7 +1375,7 @@ class BaseService:
         if first is None:
             yield from self._media_reply(416, [("Content-Range", "bytes */*")])
             return
-        reply = viewer.media_fetch(entry, first)
+        reply = load(entry, first)
         viewer.stats["media_resource_chunks"] += 1
         ok = reply.get("ok")
         if not isinstance(ok, dict) or ok.get("pending"):
@@ -1414,7 +1421,7 @@ class BaseService:
                 viewer.stats["media_resource_cancels"] += 1
                 return
             stop = at + MEDIA_CHUNK - 1 if end is None else min(end, at + MEDIA_CHUNK - 1)
-            reply = viewer.media_fetch(entry, f"bytes={at}-{stop}")
+            reply = load(entry, f"bytes={at}-{stop}")
             viewer.stats["media_resource_chunks"] += 1
             ok = reply.get("ok") or {}
             got = re.match(r"bytes (\d+)-(\d+)/", dict((k.lower(), v) for k, v in ok.get("headers") or []).get("content-range", ""))

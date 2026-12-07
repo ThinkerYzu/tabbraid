@@ -1335,6 +1335,9 @@ class Runtime(unittest.TestCase):
         self.css_release = threading.Event()
 
         self.media_requests = []
+        # (task 2b7f7) media-held.mp4's requests, each held until media_release
+        self.media_held = []
+        self.media_release = threading.Event()
         # the navigation test's document requests, as its server saw them
         self.nav_requests = []
         self.slow_requested = threading.Event()
@@ -1459,6 +1462,12 @@ class Runtime(unittest.TestCase):
                     self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
                     return
                 media_file = self.path.rsplit("/", 1)[-1]
+                if media_file == "media-held.mp4":
+                    # (task 2b7f7) held for a while (less than the media job's 5 s deadline), then
+                    # served as media-auth.mp4 is
+                    runtime.media_held.append(dict({k: self.headers.get(k) for k in ("Cookie", "Range", "Sec-Fetch-Dest")}, at=time.monotonic()))
+                    runtime.media_release.wait(4)
+                    media_file = "media-auth.mp4"
                 if media_file in ("media-auth.mp4", "media-cors.mp4"):
                     # needs the cookie the page set (in the API process's jar), or (the cross-origin
                     # one) allows CORS; both serve ranges
@@ -1672,9 +1681,11 @@ class Runtime(unittest.TestCase):
             page = "fragment-scroll.html#initial"
         if self._testMethodName == "test_browser_transition_completion":
             page = "transition-completion.html"
-        resources = self._testMethodName in ("test_media_resources", "test_browser_media_resources")
+        resources = self._testMethodName in ("test_media_resources", "test_browser_media_resources", "test_direct_media_fallback")
         if resources:
             page = "media-origin.html"
+        if self._testMethodName == "test_direct_media_held":
+            page = "media-held.html"
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -1703,6 +1714,13 @@ class Runtime(unittest.TestCase):
         # (selected for every test, to run the suite with the pilot on)
         if "MRT_DIRECT_ENV" in os.environ:
             env["MRT_DIRECT_ENV"] = os.environ["MRT_DIRECT_ENV"]
+        # (task 2b7f7) the direct media pilot, selected for every test; the media tests trace each load
+        if "MRT_DIRECT_MEDIA" in os.environ:
+            env["MRT_DIRECT_MEDIA"] = os.environ["MRT_DIRECT_MEDIA"]
+        if "media" in self._testMethodName or "image_resources" in self._testMethodName:
+            env["MRT_MEDIA_TRACE"] = "1"
+        if self._testMethodName == "test_direct_media_fallback":
+            env.update(MRT_DIRECT_MEDIA="1", MRT_TEST_MEDIA_GRANT_REFUSED="1")
         if self._testMethodName.startswith("test_direct_env"):
             env["MRT_ENV_TRACE"] = "1"
         if self._testMethodName == "test_direct_env_explicit_profile":
@@ -1761,6 +1779,7 @@ class Runtime(unittest.TestCase):
 
     def tearDown(self):
         self.css_release.set()
+        self.media_release.set()
         if self.proc:
             if self.proc.poll() is None:
                 try:
@@ -3613,6 +3632,78 @@ class Runtime(unittest.TestCase):
             with e:
                 return e.code, dict(e.headers), e.read()
 
+    def assert_media_route(self):
+        """(task 2b7f7) every /media/ load took the selected route: the launcher's direct connection
+        with MRT_DIRECT_MEDIA=1, the API process's pipe otherwise. Returns their times, ms."""
+        route = "direct" if os.environ.get("MRT_DIRECT_MEDIA") == "1" else "pipe"
+        self.stderr.flush()
+        lines = [line.split() for line in (self.root / "driver.log").read_text().splitlines() if line.startswith("media-trace ")]
+        self.assertTrue(lines, "no media loads traced")
+        self.assertEqual({line[1] for line in lines}, {route}, [l for l in lines if l[1] != route][:3])
+        return [float(line[-2]) for line in lines]
+
+    def test_direct_media_held(self):
+        """(task 2b7f7) six viewer loads of a video, all held by their server, take the viewer's
+        connections to that host; the page's own fetch, image and document.cookie keep answering
+        meanwhile, and the held loads then complete with the right bytes."""
+        log = self.root / "logs" / "demo.log"
+        ticks = lambda: [line.split()[1:] for line in log.read_text().splitlines() if line.startswith("console: TICK ")]
+        try:
+            self.until(lambda: log.exists() and len(ticks()) >= 2)
+        except AssertionError:
+            print("MEDIA_HELD LOG", log.read_text()[-3000:] if log.exists() else None); raise
+        session, batches = self.snapshot()
+        src = next(dict(spec["a"])["src"] for spec in self.specs(batches).values()
+                   if spec.get("n") == "video" and dict(spec["a"]).get("id") == "held")
+        data = (HERE / "bridge-cases" / "media-plain.mp4").read_bytes()
+        results = {}
+        def load(i):
+            results[i] = self.media_get(src, f"bytes={i * 100}-")
+        loads = [threading.Thread(target=load, args=(i,)) for i in range(6)]
+        for thread in loads:
+            thread.start()
+        try:
+            self.until(lambda: len(self.media_held) >= 6, timeout=4)
+            held_at, before = time.monotonic(), len(ticks())
+            self.until(lambda: len(ticks()) >= before + 3, timeout=3)
+            took = time.monotonic() - held_at
+            # (still held: the page's work did not wait for the media)
+            self.assertFalse(self.media_release.is_set())
+            for tick in ticks()[before:before + 3]:
+                self.assertEqual(tick[2:5], ["fast", "3", "true"], tick)
+        finally:
+            self.media_release.set()
+            for thread in loads:
+                thread.join(15)
+        for i in range(6):
+            status, headers, body = results[i]
+            self.assertEqual((status, headers["Content-Range"], body), (206, f"bytes {i * 100}-{len(data) - 1}/{len(data)}", data[i * 100:]))
+        self.assertTrue(all(r["Cookie"] == "mediaauth=page-secret" and r["Sec-Fetch-Dest"] == "video" for r in self.media_held))
+        times = self.assert_media_route()
+        print(f"MEDIA_HELD route={os.environ.get('MRT_DIRECT_MEDIA', '0')} three_ticks_s={took:.2f} "
+              f"tick_ms={[int(t[-1]) for t in ticks()[before:before + 3]]} loads_ms={sorted(round(t) for t in times)}", flush=True)
+        self.call("detach", {"session": session})
+
+    def test_direct_media_fallback(self):
+        """(task 2b7f7) with the direct media pilot on and its grant refused, each /media/ response
+        loads by the API process's pipe instead: the same bytes, cookie and Range."""
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "BLOB_SET" in log.read_text())
+        session, batches = self.snapshot()
+        src = next(dict(spec["a"])["src"] for spec in self.specs(batches).values()
+                   if spec.get("n") == "video" and dict(spec["a"]).get("id") == "cookie")
+        data = (HERE / "bridge-cases" / "media-plain.mp4").read_bytes()
+        for rng, want in (("bytes=0-", data), ("bytes=9000-9999", data[9000:10000])):
+            status, _, body = self.media_get(src, rng)
+            self.assertEqual((status, body), (206, want))
+        self.stderr.flush()
+        routes = [line.split()[1] for line in (self.root / "driver.log").read_text().splitlines() if line.startswith("media-trace ")]
+        self.assertEqual(routes.count("fallback"), 2, routes)
+        self.assertNotIn("direct", routes)
+        self.assertEqual(routes.count("pipe"), 7, routes)  # 6 ranges of the 41 KB file, then one
+        self.assertTrue(all(r["Cookie"] == "mediaauth=page-secret" for r in self.media_requests if r["path"] == "media-auth.mp4"))
+        self.call("detach", {"session": session})
+
     def test_image_resources(self):
         """GAPS B229: an <img> the viewer reports it could not load gets a service URL, which loads
         it through the API process as the page's image (its origin, cookies, CORP); one the page may
@@ -3659,6 +3750,7 @@ class Runtime(unittest.TestCase):
         count = len(self.corp_requests)
         self.assertEqual(self.media_get(changed["corp"]["src"], None)[0], 200)
         self.assertEqual(len(self.corp_requests), count)
+        self.assert_media_route()
         self.call("detach", {"session": a})
 
     def test_media_resources(self):
@@ -3688,6 +3780,10 @@ class Runtime(unittest.TestCase):
         allowed = [r for r in self.media_requests if r["path"] == "media-cors.mp4"]
         self.assertEqual((allowed[0]["Sec-Fetch-Mode"], allowed[0]["Cookie"], allowed[0]["Origin"].startswith("http://localhost:")),
                          ("cors", None, True))
+        times = self.assert_media_route()
+        if os.environ.get("MRT_MEDIA_COMPARE"):
+            print(f"MEDIA_COMPARE route={os.environ.get('MRT_DIRECT_MEDIA', '0')} loads={len(times)} "
+                  f"p50_ms={sorted(times)[len(times) // 2]:.2f} max_ms={max(times):.2f}", flush=True)
         self.call("detach", {"session": session})
         count = len(self.media_requests)
         self.assertEqual(self.media_get(videos["cookie"]["src"], "bytes=0-")[0], 409)
@@ -3735,6 +3831,7 @@ class Runtime(unittest.TestCase):
             # the viewer's own loads of the CORP images were refused; the plain one was its own
             self.assertTrue(any(r["by"] == "viewer" and r["query"] == "top" for r in self.corp_requests))
             self.assertTrue(any(r["by"] == "viewer" and r["query"] == "plain" for r in self.corp_requests))
+            self.assert_media_route()
         except Exception:
             print("IMAGES", seen, self.corp_requests[-12:], log.read_text()[-3000:]); raise
         finally:
@@ -3773,6 +3870,7 @@ class Runtime(unittest.TestCase):
             self.assertTrue(browser.execute_script('return document.getElementById("cookie").src.includes("/media/")'))
             browser.execute_script('document.getElementById("cookie").play()')
             self.until(lambda: browser.execute_script('return document.getElementById("cookie").currentTime > 0.3'))
+            self.assert_media_route()
         except Exception:
             print("RUNTIME MEDIA LOG", log.read_text()[-8000:], self.media_requests[-5:]); raise
         finally:

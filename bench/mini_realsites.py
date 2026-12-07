@@ -65,6 +65,8 @@ MRT_DIRECT_DOCUMENT=1  pilot (task b8ab4): a viewer navigation's document stays 
 MRT_DIRECT_ENV=1  pilot (task 3ff29): a viewer runtime asks env of its API process over a connection the driver
                     grants before it starts, with the document's part of the reply (env_context) in the grant.
                     MRT_ENV_TRACE=1 writes each env reply and its route to the runtime's log.
+MRT_DIRECT_MEDIA=1  pilot (task 2b7f7): the viewer's /media/ loads (media Range chunks, copy images) start and
+                    wait on their API-process jobs over a launcher connection of their own instead of the pipe.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
 VIEWER_CONTROL=FILE  with VIEWER_HTTP: runtime control (bench/runtime_control.py). The listener starts
                     before any runtime and outlives it; ONLY/EXTRA_SITES name an optional first page,
@@ -1306,6 +1308,8 @@ DIRECT_DOCUMENT = DIRECT_FETCH and VIEWER_HTTP and os.environ.get("MRT_DIRECT_DO
 DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and os.environ.get("MRT_DIRECT_WEBGL") == "1"
 # The direct environment pilot (task 3ff29): viewer runtimes ask env over a grant made at their start
 DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV") == "1"
+# The direct media pilot (task 2b7f7): the viewer's /media/ loads over the launcher's own connection
+DIRECT_MEDIA = DIRECT_FETCH and bool(VIEWER_HTTP) and "fetch" in API_ROUTED and os.environ.get("MRT_DIRECT_MEDIA") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
 # keeps the tab of before, so that there is one to ask
 API_ENV_CHECK = os.environ.get("API_ENV_CHECK") == "1"
@@ -1780,6 +1784,87 @@ def media_job(api, entry, rng):
     could not load, `rng` its Range or None), as a job (api_job) in the page site's API process."""
     req = {"op": "media", "range": rng, **{k: v for k, v in entry.items() if k in ("url", "crossOrigin", "kind", "origin", "referrer", "metaReferrer", "referrerPolicy", "doc") and v is not None}}
     return api_job(api, entry["site"], entry["top"], req)
+
+
+class DirectMediaLoad:
+    """One /media/ response's loads over a connection of its own to the page site's API process
+    (MRT_DIRECT_MEDIA, task 2b7f7), in place of media_job's start and 20 ms polls on the site's pipe.
+
+    The connection's grant has role viewerMedia: the API process serves it op `media` jobs only (the
+    viewer's no-cors bytes), and a runtime's connection never serves those. Each load starts a job
+    and waits on it with `wait` polls (the API process holds each up to 50 ms), so the answer comes
+    as soon as the job has it and no pipe lock is taken after the grant. Jobs stay op `media`: the
+    viewer's queue, apart from the page's fetches and images. close() ends the connection, which
+    drops its queued and unanswered jobs (a browser that closed the response). A grant or
+    connection failure sends this and the later loads of the response by `pipe` (media_job), the
+    reference route. `api` gives the current ApiProcesses (a committed navigation replaces it)."""
+
+    def __init__(self, api, pipe, entry, stats=None):
+        self.api, self.pipe, self.entry, self.stats = api, pipe, entry, stats if stats is not None else {}
+        self.sock = self.reader = None
+        self.failed = False
+
+    def __call__(self, entry, rng):
+        if not self.failed:
+            try:
+                return fetch_reply(self._load(entry, rng))
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                self.failed = True
+                self.stats["media_direct_fallbacks"] = self.stats.get("media_direct_fallbacks", 0) + 1
+                if os.environ.get("MRT_MEDIA_TRACE"):
+                    print(f"media-trace fallback {e!r}"[:300], file=sys.stderr, flush=True)
+                self.close()
+        self.stats["media_pipe_loads"] = self.stats.get("media_pipe_loads", 0) + 1
+        return self.pipe(entry, rng)
+
+    def _connect(self, entry):
+        import socket
+        # (MRT_TEST_MEDIA_GRANT_REFUSED=1: as if the grant failed, for the fallback's test)
+        grant = ({"err": "refused for the test"} if os.environ.get("MRT_TEST_MEDIA_GRANT_REFUSED") == "1"
+                 else self.api().grant_fetch(entry["site"], entry["top"], entry.get("doc"), None, role="viewerMedia"))
+        ok = grant.get("ok")
+        if not isinstance(ok, dict) or not ok.get("socket"):
+            raise ValueError(f"no direct media grant: {grant.get('err')}")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(30)
+        try:
+            sock.connect(ok["socket"])
+            sock.sendall((ok["token"] + "\n").encode())
+        except OSError:
+            sock.close()
+            raise
+        self.sock, self.reader = sock, sock.makefile("rb")
+
+    def _ask(self, req):
+        self.sock.sendall((json.dumps(req) + "\n").encode())
+        report, line = self.reader.readline(), self.reader.readline()
+        if not report or not line:
+            raise ConnectionResetError("direct media connection closed")
+        return json.loads(line)
+
+    def _load(self, entry, rng):
+        t = time.perf_counter()
+        if self.sock is None:
+            self._connect(entry)
+        req = {"op": "media", "range": rng, **{k: v for k, v in entry.items() if k in ("url", "crossOrigin", "kind", "origin", "referrer", "metaReferrer", "referrerPolicy") and v is not None}}
+        reply = self._ask(dict(req, call="start"))
+        while isinstance(reply.get("ok"), dict) and reply["ok"].get("pending") and reply["ok"].get("job"):
+            reply = self._ask({"op": "media", "call": "poll", "id": reply["ok"]["job"], "wait": 50,
+                               **{k: req[k] for k in ("origin",) if k in req}})
+        self.stats["media_direct_loads"] = self.stats.get("media_direct_loads", 0) + 1
+        if os.environ.get("MRT_MEDIA_TRACE"):
+            ok = reply.get("ok") if isinstance(reply.get("ok"), dict) else {}
+            print(f"media-trace direct {entry.get('kind')} {rng} {ok.get('status')} {(time.perf_counter() - t) * 1000:.2f} ms", file=sys.stderr, flush=True)
+        return reply
+
+    def close(self):
+        for part in (self.reader, self.sock):
+            if part is not None:
+                try:
+                    part.close()
+                except OSError:
+                    pass
+        self.sock = self.reader = None
 
 
 def document_bytes(reply):
@@ -3464,7 +3549,17 @@ def run(name, url, app=None):
             if "fetch" in API_ROUTED:
                 # the page's media resources, and the images its copy could not load itself, as its
                 # origin and jar get them (GAPS B172, B229)
-                frames.viewer.media_fetch = lambda entry, rng: fetch_reply(media_job(api, entry, rng))
+                def pipe_media(entry, rng):
+                    t = time.perf_counter()
+                    reply = fetch_reply(media_job(api, entry, rng))
+                    if os.environ.get("MRT_MEDIA_TRACE"):
+                        ok = reply.get("ok") if isinstance(reply.get("ok"), dict) else {}
+                        print(f"media-trace pipe {entry.get('kind')} {rng} {ok.get('status')} {(time.perf_counter() - t) * 1000:.2f} ms", file=sys.stderr, flush=True)
+                    return reply
+                frames.viewer.media_fetch = pipe_media
+                if DIRECT_MEDIA:
+                    # (task 2b7f7) each /media/ response's loads over a connection of its own
+                    frames.viewer.media_loader = lambda entry: DirectMediaLoad(lambda: api, pipe_media, entry, frames.viewer.stats)
             if app is None:
                 print(f"VIEWER_URL {viewer_service.url}", flush=True)
             if OPENER_LINK is not None:
