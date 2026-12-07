@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>The frame</title>
+<video id="mse" muted width="320" height="180"></video>
+<script>
+// (frame-registry-media.html) a registry of its own, MediaCapabilities, and a MediaSource video
+const post = s => parent.postMessage(s, "*");
+const once = (o, t) => new Promise(resolve => o.addEventListener(t, resolve, {once: true}));
+const before = String(customElements.get("x-same"));
+customElements.define("x-same", class extends HTMLElement {});
+const Own = customElements.get("x-same");
+post("FRAME_REG " + before + " " + typeof Own + " " + (document.createElement("x-same") instanceof Own));
+(async () => {
+  const config = {type: "media-source", video: {contentType: 'video/mp4; codecs="avc1.42c01e"', width: 320, height: 180, bitrate: 300000, framerate: 25}};
+  const info = await navigator.mediaCapabilities.decodingInfo(config);
+  const bad = await navigator.mediaCapabilities.decodingInfo({type: "media-source", video: {contentType: "video/mp4", width: 320, height: 180, bitrate: 1, framerate: 25}}).then(() => "resolved", e => e.name);
+  post("FRAME_DECODING " + info.supported + " " + info.smooth + " " + info.powerEfficient + " " + bad);
+  const [a, v] = await Promise.all(["../bridge-cases/media-a.mp4", "../bridge-cases/media-v.mp4"].map(f => fetch(f).then(r => r.arrayBuffer())));
+  const video = document.getElementById("mse"), ms = new MediaSource();
+  video.src = URL.createObjectURL(ms); await once(ms, "sourceopen");
+  const sa = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"'), sv = ms.addSourceBuffer('video/mp4; codecs="avc1.42c01e"');
+  sa.appendBuffer(a); sv.appendBuffer(v);
+  await Promise.all([once(sa, "updateend"), once(sv, "updateend")]);
+  if (video.readyState < 3) await once(video, "canplay");
+  await video.play(); post("FRAME_PLAYING");
+})().catch(e => post("FRAME_ERROR " + e));
+</script>

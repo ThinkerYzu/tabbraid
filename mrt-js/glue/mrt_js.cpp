@@ -184,13 +184,25 @@ struct CustomElementReaction {
   LifecycleCallbackArgs mArgs;
 };
 
-// The document's CustomElementRegistry and the DocGroup's CustomElementReactionsStack (one page,
-// one of each). Elements are node ids; the per-element CustomElementData lives in the two maps.
-struct CustomElements {
+// One window's CustomElementRegistry (Gecko: nsGlobalWindowInner::mCustomElements): the names it
+// defined, with their constructors from that window's script, and its whenDefined promises.
+struct CustomElementRegistryData {
+  uint32_t mDoc = 0;  // its window's document
   std::vector<std::unique_ptr<CustomElementDefinition>> mDefinitions;  // in definition order
   std::unordered_map<std::string, CustomElementDefinition*> mCustomDefinitions;
   std::unordered_map<std::string, JS::Heap<JSObject*>> mWhenDefinedPromiseMap;
   bool mIsCustomDefinitionRunning = false;
+};
+
+// The windows' CustomElementRegistries and the DocGroup's CustomElementReactionsStack (one stack
+// for the page and its same-site frames, a registry for each window). Elements are node ids; the
+// per-element CustomElementData lives in the two maps.
+struct CustomElements {
+  // by the document of the window that owns it (1 for the page's); kept when the window closes,
+  // since its elements keep their definitions
+  std::unordered_map<uint32_t, std::unique_ptr<CustomElementRegistryData>> mRegistries;
+  // the definitions of all registries: 0 means no custom element exists and none can upgrade
+  size_t mDefinitionCount = 0;
   // CustomElementData::mCustomElementDefinition and mReactionQueue
   std::unordered_map<uint32_t, CustomElementDefinition*> mElementDefinition;
   std::unordered_map<uint32_t, std::vector<CustomElementReaction>> mReactionQueue;
@@ -749,16 +761,18 @@ static void TracePreserved(JSTracer* trc, void* data) {
       JS::TraceEdge(trc, &js->cache[i], "preserved wrapper");
     }
   }
-  // the registry's definitions and promises (CustomElementRegistry::TraceDefinitions)
-  for (auto& def : js->ce.mDefinitions) {
-    JS::TraceEdge(trc, &def->mConstructor, "custom element constructor");
-    for (JS::Heap<JSObject*>* cb : {&def->mConnectedCallback, &def->mDisconnectedCallback, &def->mAdoptedCallback,
-                                    &def->mAttributeChangedCallback, &def->mConnectedMoveCallback}) {
-      if (cb->unbarrieredGet()) JS::TraceEdge(trc, cb, "custom element callback");
+  // the registries' definitions and promises (CustomElementRegistry::TraceDefinitions)
+  for (auto& [doc, registry] : js->ce.mRegistries) {
+    for (auto& def : registry->mDefinitions) {
+      JS::TraceEdge(trc, &def->mConstructor, "custom element constructor");
+      for (JS::Heap<JSObject*>* cb : {&def->mConnectedCallback, &def->mDisconnectedCallback, &def->mAdoptedCallback,
+                                      &def->mAttributeChangedCallback, &def->mConnectedMoveCallback}) {
+        if (cb->unbarrieredGet()) JS::TraceEdge(trc, cb, "custom element callback");
+      }
     }
-  }
-  for (auto& [name, promise] : js->ce.mWhenDefinedPromiseMap) {
-    JS::TraceEdge(trc, &promise, "custom element whenDefined promise");
+    for (auto& [name, promise] : registry->mWhenDefinedPromiseMap) {
+      JS::TraceEdge(trc, &promise, "custom element whenDefined promise");
+    }
   }
   // the module map and the inline module scripts (ModuleScript is traced by the cycle collector)
   auto traceModule = [trc](ModuleScript* ms) {
@@ -1449,16 +1463,55 @@ static CustomElementDefinition* GetCustomElementDefinition(uint32_t aElement) {
   return it == tJs->ce.mElementDefinition.end() ? nullptr : it->second;
 }
 
-// CustomElementRegistry::LookupCustomElementDefinition by local name (HTML namespace, no `is`).
-static CustomElementDefinition* LookupCustomElementDefinition(const std::string& aLocalName) {
-  auto it = tJs->ce.mCustomDefinitions.find(aLocalName);
-  return it == tJs->ce.mCustomDefinitions.end() ? nullptr : it->second;
+// The registry of document `aDoc`'s window (Document::GetCustomElementRegistry), made at its first
+// use; null for a document without a window of its own (createHTMLDocument, DOMParser, a template's
+// contents owner), whose elements are never upgraded, as in Gecko.
+static CustomElementRegistryData* RegistryForDoc(uint32_t aDoc) {
+  if (!aDoc) return nullptr;
+  auto it = tJs->ce.mRegistries.find(aDoc);
+  if (it != tJs->ce.mRegistries.end()) return it->second.get();
+  bool hasWindow = aDoc == 1;
+  for (auto& w : tJs->windows) hasWindow = hasWindow || w.doc == aDoc;
+  if (!hasWindow) return nullptr;
+  auto& registry = tJs->ce.mRegistries[aDoc] = std::make_unique<CustomElementRegistryData>();
+  registry->mDoc = aDoc;
+  return registry.get();
+}
+
+// The document of the window whose global is `aGlobal`, 0 if it is not a window's.
+static uint32_t DocOfWindowGlobal(JSObject* aGlobal) {
+  if (aGlobal == *tJs->global) return 1;
+  for (auto& w : tJs->windows)
+    if (*w.global == aGlobal) return w.doc;
+  return 0;
+}
+
+// The registry of the window of the current global (the HTML element constructor's "current global
+// object", the realm of the native called).
+static CustomElementRegistryData* CurrentRegistry(JSContext* cx) {
+  JSObject* global = JS::CurrentGlobalOrNull(cx);
+  return global ? RegistryForDoc(DocOfWindowGlobal(global)) : nullptr;
+}
+
+// CustomElementRegistry::LookupCustomElementDefinition by local name (HTML namespace, no `is`), in
+// the registry of document `aDoc`'s window.
+static CustomElementDefinition* LookupCustomElementDefinition(uint32_t aDoc, const std::string& aLocalName) {
+  CustomElementRegistryData* registry = tJs->ce.mDefinitionCount ? RegistryForDoc(aDoc) : nullptr;
+  if (!registry) return nullptr;
+  auto it = registry->mCustomDefinitions.find(aLocalName);
+  return it == registry->mCustomDefinitions.end() ? nullptr : it->second;
+}
+
+// The definition for element `aElement`'s name in its document's registry.
+static CustomElementDefinition* LookupCustomElementDefinitionFor(uint32_t aElement) {
+  return LookupCustomElementDefinition(mrt_dom_node_document(tJs->host, aElement), LocalName(aElement));
 }
 
 // CustomElementRegistry::LookupCustomElementDefinition by constructor. A scan: a page defines a few
 // hundred at most, and a moving GC would invalidate a map keyed by the object's address.
-static CustomElementDefinition* LookupCustomElementDefinition(JSObject* aConstructor) {
-  for (auto& def : tJs->ce.mDefinitions) {
+static CustomElementDefinition* LookupCustomElementDefinition(CustomElementRegistryData* aRegistry, JSObject* aConstructor) {
+  if (!aRegistry) return nullptr;
+  for (auto& def : aRegistry->mDefinitions) {
     if (def->mConstructor == aConstructor) return def.get();
   }
   return nullptr;
@@ -1684,7 +1737,7 @@ static void EnqueueLifecycleCallback(ElementCallbackType aType, uint32_t aCustom
 // registers it as a candidate for a later define; the mini runtime finds those by walking the
 // document when the name is defined (UpgradeCandidates).
 static void TryToUpgradeElement(uint32_t aElement) {
-  if (CustomElementDefinition* definition = LookupCustomElementDefinition(LocalName(aElement))) {
+  if (CustomElementDefinition* definition = LookupCustomElementDefinitionFor(aElement)) {
     EnqueueUpgradeReaction(aElement, definition);
   }
 }
@@ -1692,7 +1745,7 @@ static void TryToUpgradeElement(uint32_t aElement) {
 // Element::BindToTree's custom element step for each element of a subtree that became connected,
 // in tree order: connectedCallback for a custom element, an upgrade try for an undefined one.
 static void EnqueueConnectedReactions(uint32_t aRoot) {
-  if (tJs->ce.mDefinitions.empty()) return;  // no custom element can exist and none can upgrade
+  if (!tJs->ce.mDefinitionCount) return;  // no custom element can exist and none can upgrade
   for (uint32_t n = aRoot; n; n = NextInSubtree(n, aRoot)) {
     int32_t state = mrt_dom_ce_state(tJs->host, n);
     if (state == CE_CUSTOM) {
@@ -1706,7 +1759,7 @@ static void EnqueueConnectedReactions(uint32_t aRoot) {
 // Element::UnbindFromTree's: disconnectedCallback for each custom element of a subtree that was
 // connected, in tree order.
 static void EnqueueDisconnectedReactions(uint32_t aRoot) {
-  if (tJs->ce.mDefinitions.empty()) return;
+  if (!tJs->ce.mDefinitionCount) return;
   for (uint32_t n = aRoot; n; n = NextInSubtree(n, aRoot)) {
     if (mrt_dom_ce_state(tJs->host, n) == CE_CUSTOM) {
       EnqueueLifecycleCallback(ElementCallbackType::eDisconnected, n, {});
@@ -1728,10 +1781,10 @@ static void EnqueueAttributeChanged(uint32_t aElement, const std::string& aNames
 // Elements made by fragment parsing or cloning whose name is defined get an upgrade reaction, as
 // Gecko's non-synchronous element creation gives them (NewXULOrHTMLElement step 5.2).
 static void EnqueueUpgradesForNewSubtree(uint32_t aRoot) {
-  if (tJs->ce.mDefinitions.empty()) return;
+  if (!tJs->ce.mDefinitionCount) return;
   for (uint32_t n = aRoot; n; n = NextInSubtree(n, aRoot)) {
     if (mrt_dom_ce_state(tJs->host, n) != CE_UNDEFINED) continue;
-    if (CustomElementDefinition* definition = LookupCustomElementDefinition(LocalName(n))) {
+    if (CustomElementDefinition* definition = LookupCustomElementDefinitionFor(n)) {
       EnqueueUpgradeReaction(n, definition);
     }
   }
@@ -2992,7 +3045,7 @@ static int32_t InsertInternal(JSContext* cx, uint32_t parent, uint32_t child, ui
     for (uint32_t c = FirstChild(child); c; c = NextSibling(c)) fragChildren.push_back(c);
   }
   // custom element reactions: what gets inserted, and whether it is moved out of the document first
-  bool track = !tJs->ce.mDefinitions.empty();
+  bool track = tJs->ce.mDefinitionCount != 0;
   bool wasConnected = track && !isFragment && IsConnected(child);
 
   if (oldParent) {
@@ -3097,7 +3150,7 @@ static void MoveInternal(JSContext* cx, uint32_t parent, uint32_t node, uint32_t
   LiveRangesInserted(parent, node);
   NotifyChildAdded(parent, node, !before);
   slotWatch.Finish(cx);
-  if (!tJs->ce.mDefinitions.empty() && IsConnected(parent)) {
+  if (tJs->ce.mDefinitionCount != 0 && IsConnected(parent)) {
     for (uint32_t n = node; n; n = NextInSubtree(n, node)) {
       if (mrt_dom_ce_state(tJs->host, n) != CE_CUSTOM) continue;
       CustomElementDefinition* definition = GetCustomElementDefinition(n);
@@ -3176,7 +3229,7 @@ static int32_t ReplaceInternal(JSContext* cx, uint32_t parent, uint32_t node, ui
 // nsINode::RemoveChild after its checks: the removal with its slot, custom element and mutation
 // observer notifications.
 static void RemoveChildInternal(JSContext* cx, uint32_t parent, uint32_t child) {
-  bool wasConnected = !tJs->ce.mDefinitions.empty() && IsConnected(child);
+  bool wasConnected = tJs->ce.mDefinitionCount != 0 && IsConnected(child);
   SlotChangeWatch slotWatch;
   slotWatch.WatchChildren(parent, child);
   RemoveChildNode(parent, child);
@@ -4568,15 +4621,15 @@ static uint32_t OwnedBy(uint32_t doc, uint32_t id) {
 }
 
 static bool CreateHTMLElement(JSContext* cx, const std::string& tag, JS::MutableHandleValue rval, uint32_t doc = 1) {
-  if (doc != 1) return Wrap(cx, OwnedBy(doc, mrt_dom_create_element(tJs->host, tag.data(), tag.size())), rval);
-  if (CustomElementDefinition* definition = LookupCustomElementDefinition(tag)) {
+  // the name defined in the registry of `doc`'s window (none for a document without one)
+  if (CustomElementDefinition* definition = LookupCustomElementDefinition(doc, tag)) {
     if (DoCustomElementCreate(cx, definition, rval)) return true;
     ReportCustomElementException(cx, "constructor");
-    uint32_t id = mrt_dom_create_element(tJs->host, tag.data(), tag.size());
+    uint32_t id = OwnedBy(doc, mrt_dom_create_element(tJs->host, tag.data(), tag.size()));
     mrt_dom_set_ce_state(tJs->host, id, CE_FAILED);
     return Wrap(cx, id, rval);
   }
-  return Wrap(cx, mrt_dom_create_element(tJs->host, tag.data(), tag.size()), rval);
+  return Wrap(cx, OwnedBy(doc, mrt_dom_create_element(tJs->host, tag.data(), tag.size())), rval);
 }
 // nsContentUtils::IsValidElementLocalName and IsValidNamespacePrefix, over UTF-8 (bytes 0x80 and
 // up stand for the non-ASCII characters both accept)
@@ -4909,7 +4962,7 @@ static const JSPropertySpec kHTMLTemplateElementProps[] = {
 
 // ---- shadow DOM: the tree side (dom/base/Element.cpp, ShadowRoot.cpp, HTMLSlotElement.cpp) ----
 
-static CustomElementDefinition* LookupCustomElementDefinition(const std::string& aLocalName);
+static CustomElementDefinition* LookupCustomElementDefinitionFor(uint32_t aElement);
 static CustomElementDefinition* GetCustomElementDefinition(uint32_t aElement);
 
 // Element::AttachShadow: `init.mode` is required ("open" or "closed", a TypeError otherwise, as the
@@ -4959,7 +5012,7 @@ NATIVE(Element_attachShadow) {
   // CanAttachShadowDOM step 3: the definition, or the one the name would get if not yet upgraded
   if (mrt_dom_kind(tJs->host, self) == KIND_ELEMENT && mrt_dom_ce_state(tJs->host, self) != CE_UNCUSTOMIZED) {
     CustomElementDefinition* definition = GetCustomElementDefinition(self);
-    if (!definition) definition = LookupCustomElementDefinition(LocalName(self));
+    if (!definition) definition = LookupCustomElementDefinitionFor(self);
     if (definition && definition->mDisableShadow) {
       ThrowNamedDOMException(cx, "NotSupportedError", "Unable to attach ShadowDOM");
       return false;
@@ -5147,8 +5200,8 @@ static bool HTMLConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
     ThrowTypeError(cx, "Illegal constructor.");
     return false;
   }
-  // 5. The definition whose constructor is NewTarget.
-  CustomElementDefinition* definition = LookupCustomElementDefinition(newTarget);
+  // 4-5. The definition whose constructor is NewTarget, in the current global's registry.
+  CustomElementDefinition* definition = LookupCustomElementDefinition(CurrentRegistry(cx), newTarget);
   if (!definition) {
     ThrowTypeError(cx, "Illegal constructor.");
     return false;
@@ -5161,9 +5214,9 @@ static bool HTMLConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
                                                         : &JS::GetReservedSlot(global, SLOT_HTML_ELEMENT).toObject());
   uint32_t element;
   if (definition->mConstructionStack.empty()) {
-    // 9. Direct construction (`new X()`, or createElement of a defined name): a new element,
-    // custom, with this definition.
-    element = mrt_dom_create_element(tJs->host, definition->mLocalName.data(), definition->mLocalName.size());
+    // 9. Direct construction (`new X()`, or createElement of a defined name): a new element of
+    // the current global's document, custom, with this definition.
+    element = OwnedBy(DocOfWindowGlobal(global), mrt_dom_create_element(tJs->host, definition->mLocalName.data(), definition->mLocalName.size()));
     mrt_dom_set_ce_state(tJs->host, element, CE_CUSTOM);
     ce.mElementDefinition[element] = definition;
   } else {
@@ -5208,7 +5261,7 @@ static bool DoCustomElementCreate(JSContext* cx, CustomElementDefinition* aDefin
   return true;
 }
 
-// The CustomElementRegistry methods take `this` as given: the page has one registry.
+// The CustomElementRegistry methods use the registry of `this`'s window (THIS_REGISTRY).
 
 // The string sequence in property `aProp` of the constructor (JSObjectToAtomArray), for
 // observedAttributes and disabledFeatures.
@@ -5258,6 +5311,12 @@ static bool IsCustomElementRegistry(JS::HandleValue v) {
   if (js::IsCrossCompartmentWrapper(obj) && !(obj = js::CheckedUnwrapStatic(obj))) return false;
   return JS::GetClass(obj) == &kCustomElementRegistryClass;
 }
+// The registry data of window.customElements object `v` (checked by IsCustomElementRegistry): that
+// of the window it was made for, whose global it is in.
+static CustomElementRegistryData* RegistryOf(JS::HandleValue v) {
+  JSObject* obj = js::UncheckedUnwrap(&v.toObject());
+  return RegistryForDoc(DocOfWindowGlobal(JS::GetNonCCWObjectGlobal(obj)));
+}
 #define THIS_REGISTRY \
   if (!IsCustomElementRegistry(args.thisv())) return ThrowNotImplementing(cx, args)
 
@@ -5265,7 +5324,13 @@ NATIVE(CustomElementRegistry_define) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   THIS_REGISTRY;
   AutoCEReaction ceReaction(cx);
-  CustomElements& ce = tJs->ce;
+  CustomElementRegistryData* registry = RegistryOf(args.thisv());
+  if (!registry) {
+    // the registry of a window that is gone from this runtime
+    ThrowNamedDOMException(cx, "NotSupportedError", "Operation is not supported");
+    return false;
+  }
+  CustomElementRegistryData& ce = *registry;
   std::string name;
   if (!ArgUTF8(cx, args.get(0), name)) return false;
   // 1.
@@ -5283,7 +5348,7 @@ NATIVE(CustomElementRegistry_define) {
     ThrowNamedDOMException(cx, "NotSupportedError", "'%s' has already been defined as a custom element", name.c_str());
     return false;
   }
-  if (CustomElementDefinition* other = LookupCustomElementDefinition(constructor)) {
+  if (CustomElementDefinition* other = LookupCustomElementDefinition(registry, constructor)) {
     ThrowNamedDOMException(cx, "NotSupportedError", "'%s' and '%s' have the same constructor", name.c_str(), other->mType.c_str());
     return false;
   }
@@ -5352,8 +5417,10 @@ NATIVE(CustomElementRegistry_define) {
   CustomElementDefinition* def = definition.get();
   ce.mDefinitions.push_back(std::move(definition));
   ce.mCustomDefinitions[name] = def;
-  // 18. UpgradeCandidates: the connected undefined elements of that name, in tree order.
-  for (uint32_t n = 1; n; n = NextInSubtree(n, 1)) {
+  tJs->ce.mDefinitionCount++;
+  // 18. UpgradeCandidates: the connected undefined elements of that name in its window's document,
+  // in tree order.
+  for (uint32_t n = ce.mDoc; n; n = NextInSubtree(n, ce.mDoc)) {
     if (mrt_dom_ce_state(tJs->host, n) == CE_UNDEFINED && LocalName(n) == name) EnqueueUpgradeReaction(n, def);
   }
   // 19. whenDefined's promise.
@@ -5361,8 +5428,9 @@ NATIVE(CustomElementRegistry_define) {
   if (it != ce.mWhenDefinedPromiseMap.end()) {
     JS::RootedObject promise(cx, it->second.get());
     ce.mWhenDefinedPromiseMap.erase(it);
+    // (the promise is of the realm that asked, maybe another compartment's)
     JS::RootedValue ctor(cx, JS::ObjectValue(*constructor));
-    if (!JS::ResolvePromise(cx, promise, ctor)) return false;
+    if (!JS_WrapObject(cx, &promise) || !JS::ResolvePromise(cx, promise, ctor)) return false;
   }
   args.rval().setUndefined();
   return true;
@@ -5373,19 +5441,22 @@ NATIVE(CustomElementRegistry_get) {
   THIS_REGISTRY;
   std::string name;
   if (!ArgUTF8(cx, args.get(0), name)) return false;
-  CustomElementDefinition* definition = LookupCustomElementDefinition(name);
+  CustomElementRegistryData* registry = RegistryOf(args.thisv());
+  CustomElementDefinition* definition = registry ? LookupCustomElementDefinition(registry->mDoc, name) : nullptr;
   if (definition) {
+    // the constructor is of the window that defined it: wrapped for a caller in another compartment
     args.rval().setObject(*definition->mConstructor.get());
-  } else {
-    args.rval().setUndefined();
+    return JS_WrapValue(cx, args.rval());
   }
+  args.rval().setUndefined();
   return true;
 }
 
 NATIVE(CustomElementRegistry_getName) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   THIS_REGISTRY;
-  CustomElementDefinition* definition = args.get(0).isObject() ? LookupCustomElementDefinition(&args.get(0).toObject()) : nullptr;
+  CustomElementDefinition* definition =
+      args.get(0).isObject() ? LookupCustomElementDefinition(RegistryOf(args.thisv()), js::UncheckedUnwrap(&args.get(0).toObject())) : nullptr;
   if (definition) return NewString(cx, definition->mType.data(), definition->mType.size(), args.rval());
   args.rval().setNull();
   return true;
@@ -5406,7 +5477,7 @@ NATIVE(CustomElementRegistry_whenDefined) {
     args.rval().setObject(*rejected);
     return true;
   }
-  CustomElements& ce = tJs->ce;
+  CustomElementRegistryData* registry = RegistryOf(args.thisv());
   std::string name;
   if (!ArgUTF8(cx, args.get(0), name)) return false;
   JS::RootedObject promise(cx);
@@ -5416,19 +5487,24 @@ NATIVE(CustomElementRegistry_whenDefined) {
     if (!JS_GetPendingException(cx, &exn)) return false;
     JS_ClearPendingException(cx);
     promise = JS::CallOriginalPromiseReject(cx, exn);
-  } else if (CustomElementDefinition* definition = LookupCustomElementDefinition(name)) {
+  } else if (CustomElementDefinition* definition = registry ? LookupCustomElementDefinition(registry->mDoc, name) : nullptr) {
     JS::RootedValue ctor(cx, JS::ObjectValue(*definition->mConstructor.get()));
+    if (!JS_WrapValue(cx, &ctor)) return false;
     promise = JS::CallOriginalPromiseResolve(cx, ctor);
+  } else if (!registry) {
+    // the registry of a window that is gone from this runtime: nothing will be defined
+    promise = JS::NewPromiseObject(cx, nullptr);
   } else {
-    auto it = ce.mWhenDefinedPromiseMap.find(name);
-    if (it != ce.mWhenDefinedPromiseMap.end()) {
+    auto it = registry->mWhenDefinedPromiseMap.find(name);
+    if (it != registry->mWhenDefinedPromiseMap.end()) {
       promise = it->second.get();
     } else {
       promise = JS::NewPromiseObject(cx, nullptr);
-      if (promise) ce.mWhenDefinedPromiseMap[name] = promise.get();
+      if (promise) registry->mWhenDefinedPromiseMap[name] = promise.get();
     }
   }
-  if (!promise) return false;
+  // (a promise kept from a caller in another compartment is wrapped for this one)
+  if (!promise || !JS_WrapObject(cx, &promise)) return false;
   args.rval().setObject(*promise);
   return true;
 }
@@ -5444,7 +5520,7 @@ NATIVE(CustomElementRegistry_upgrade) {
   for (uint32_t n = root; n; n = NextInSubtree(n, root)) {
     int32_t state = mrt_dom_ce_state(tJs->host, n);
     if (state <= CE_UNCUSTOMIZED) continue;
-    if (CustomElementDefinition* definition = LookupCustomElementDefinition(LocalName(n))) {
+    if (CustomElementDefinition* definition = LookupCustomElementDefinitionFor(n)) {
       EnqueueUpgradeReaction(n, definition);
     }
   }
@@ -10023,13 +10099,14 @@ extern "C" void mrt_js_parser_inserted(uint32_t aParent, uint32_t aChild) {
   tJs->parserInserted.push_back(aChild);
 }
 
-// The parser's declarative shadow root on an element named `aName` (HTML namespace): 1 when the
-// custom element definition of that name has disabledFeatures: ["shadow"], so the root is refused
-// as attachShadow would refuse it (Gecko's AttachDeclarativeShadowRoot calls Element::AttachShadow;
-// CanAttachShadowDOM step 3).
-extern "C" int32_t mrt_js_shadow_disabled(const char* aName, size_t aLen) {
+// The parser's declarative shadow root on element `aElement`, named `aName` (HTML namespace): 1 when
+// the custom element definition of that name in its document's registry has disabledFeatures:
+// ["shadow"], so the root is refused as attachShadow would refuse it (Gecko's
+// AttachDeclarativeShadowRoot calls Element::AttachShadow; CanAttachShadowDOM step 3).
+extern "C" int32_t mrt_js_shadow_disabled(uint32_t aElement, const char* aName, size_t aLen) {
   if (!tJs) return 0;
-  CustomElementDefinition* definition = LookupCustomElementDefinition(std::string(aName, aLen));
+  CustomElementDefinition* definition =
+      LookupCustomElementDefinition(mrt_dom_node_document(tJs->host, aElement), std::string(aName, aLen));
   return definition && definition->mDisableShadow ? 1 : 0;
 }
 

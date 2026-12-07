@@ -6596,6 +6596,133 @@
   define(global, "MediaSource", MediaSource);
   define(global, "SourceBuffer", SourceBuffer);
   define(global, "SourceBufferList", SourceBufferList);
+  // MediaCapabilities (dom/media/mediacapabilities): decodingInfo checks the configuration as
+  // Gecko's IsValidMediaDecodingConfiguration does and answers each track from the same backend
+  // answers as isTypeSupported ("media-source") and canPlayType ("file"), as
+  // CheckVideoDecodeSupport and CheckAudioDecodeSupport do. A supported track is smooth; a video
+  // track is power efficient at 640 x 480 or less (kLowResolutionPixelCount; the backend's hardware
+  // decoding is not asked, GAPS B375), an audio track always. No webrtc decoding, no encoding and
+  // no key systems: those answer unsupported. hls.js (Dailymotion's player, task 10818) filters
+  // its levels with decodingInfo and stopped at the manifest without it.
+  if (!isWorker) {
+    const MediaCapabilities = function MediaCapabilities() { throw new TypeError("Illegal constructor."); };
+    const isMediaCapabilities = new WeakSet();
+    const brandError = member => new TypeError(`'${member}' called on an object that does not implement interface MediaCapabilities.`);
+    // a MIME type's [type/subtype, {parameter: value}], null when it does not parse (MIME Sniffing
+    // #parse-a-mime-type, as MediaExtendedMIMEType's parser takes it)
+    const parseMime = text => {
+      const m = /^\s*([^\s\/;]+)\/([^\s;]+)\s*((?:;.*)?)$/.exec(String(text));
+      if (!m) return null;
+      const params = new Map();
+      for (const part of m[3].split(";").slice(1)) {
+        const eq = part.indexOf("=");
+        if (eq < 0) continue;
+        let v = part.slice(eq + 1).trim();
+        if (v.length >= 2 && v[0] === '"' && v[v.length - 1] === '"') v = v.slice(1, -1);
+        params.set(part.slice(0, eq).trim().toLowerCase(), v);
+      }
+      return { type: (m[1] + "/" + m[2]).toLowerCase(), major: m[1].toLowerCase(), params };
+    };
+    // MediaCapabilitiesValidation.cpp's kContainerTypes and kSingleWebRTCCodecTypes
+    const CONTAINERS = new Set(["video/mkv", "video/mp4", "video/webm", "video/mpeg", "audio/ogg", "audio/mp4", "audio/webm", "audio/mpeg"]);
+    const SINGLE_CODECS = new Set(["audio/g711-alaw", "audio/g711-mlaw", "audio/g722", "audio/opus", "audio/pcma", "audio/pcmu",
+      "video/av1", "video/h264", "video/vp8", "video/vp9"]);
+    const dictMember = (dict, name, iface) => {
+      const v = dict[name];
+      if (v === undefined) throw new TypeError(`MediaCapabilities.decodingInfo: Missing required '${name}' member of ${iface}.`);
+      return v;
+    };
+    // CheckMIMETypeValidity, for a non-webrtc track of kind `major` ("audio" or "video")
+    const validTrackType = (contentType, major) => {
+      const mime = parseMime(contentType);
+      if (!mime || mime.major !== major) return null;
+      if (SINGLE_CODECS.has(mime.type) && mime.params.size) return null;
+      if (CONTAINERS.has(mime.type)) {
+        const codecs = mime.params.get("codecs");
+        if (mime.params.size !== 1 || !codecs || codecs.includes(",")) return null;
+      }
+      return mime;
+    };
+    const unsupported = () => ({ supported: false, smooth: false, powerEfficient: false, keySystemAccess: null });
+    // MediaCapabilities::DecodingInfo; its exceptions reject the promise
+    const decodingInfo = (self, config) => {
+      if (self === null || typeof self !== "object" || !isMediaCapabilities.has(self)) throw brandError("decodingInfo");
+      if (config === undefined || config === null) config = {};
+      if (typeof config !== "object" && typeof config !== "function") {
+        throw new TypeError("MediaCapabilities.decodingInfo: Argument 1 can't be converted to a dictionary.");
+      }
+      // MediaDecodingConfiguration, members in WebIDL order (audio, video, then the derived keySystemConfiguration and type)
+      const audio = config.audio, video = config.video;
+      let audioConf = null, videoConf = null;
+      if (audio !== undefined) {
+        audioConf = { contentType: String(dictMember(audio, "contentType", "AudioConfiguration")) };
+      }
+      if (video !== undefined) {
+        const bitrate = dictMember(video, "bitrate", "VideoConfiguration");
+        const contentType = String(dictMember(video, "contentType", "VideoConfiguration"));
+        const framerate = +dictMember(video, "framerate", "VideoConfiguration");
+        const height = dictMember(video, "height", "VideoConfiguration") >>> 0;
+        const width = dictMember(video, "width", "VideoConfiguration") >>> 0;
+        videoConf = { bitrate, contentType, framerate, height, width };
+      }
+      const keySystem = config.keySystemConfiguration;
+      const type = String(dictMember(config, "type", "MediaDecodingConfiguration"));
+      if (type !== "file" && type !== "media-source" && type !== "webrtc") {
+        throw new TypeError(`MediaCapabilities.decodingInfo: '${type}' (value of 'type' member of MediaDecodingConfiguration) is not a valid value for enumeration MediaDecodingType.`);
+      }
+      // IsValidMediaConfiguration: a track at least, each a valid one
+      if (!audioConf && !videoConf) throw new TypeError("'audio' or 'video' member of argument of MediaCapabilities.decodingInfo");
+      if (videoConf && (!numberIsFinite(videoConf.framerate) || !(videoConf.framerate > 0) || !videoConf.width || !videoConf.height)) {
+        throw new TypeError("Invalid VideoConfiguration");
+      }
+      const audioMime = audioConf && (type === "webrtc" ? parseMime(audioConf.contentType) : validTrackType(audioConf.contentType, "audio"));
+      if (audioConf && !audioMime) throw new TypeError("Invalid AudioConfiguration");
+      const videoMime = videoConf && (type === "webrtc" ? parseMime(videoConf.contentType) : validTrackType(videoConf.contentType, "video"));
+      if (videoConf && !videoMime) throw new TypeError("Invalid VideoConfiguration");
+      if (keySystem !== undefined && keySystem !== null && type === "webrtc") throw new TypeError("Invalid keySystemConfiguration");
+      // the runtime has no decoder of its own, no WebRTC and no EME
+      if (type === "webrtc" || (keySystem !== undefined && keySystem !== null)) return unsupported();
+      const trackSupported = contentType => (type === "media-source" ? mediaTypeAnswer(contentType)[0] : mediaTypeAnswer(contentType)[1] !== "");
+      if ((videoConf && !trackSupported(videoConf.contentType)) || (audioConf && !trackSupported(audioConf.contentType))) return unsupported();
+      // CreateVideoDecodingInfo; an audio track is power efficient
+      const powerEfficient = !videoConf || videoConf.width * videoConf.height <= 640 * 480;
+      return { supported: true, smooth: true, powerEfficient, keySystemAccess: null };
+    };
+    // the answer comes in a task of its own, as Gecko's comes back from its decoder task queue
+    const settleLater = run => new Promise((resolve, reject) => {
+      let result, error, threw = false;
+      try { result = run(); } catch (e) { threw = true; error = e; }
+      global.__mrt.queueTask(() => (threw ? reject(error) : resolve(result)));
+    });
+    const capabilityMembers = {
+      decodingInfo(configuration) {
+        if (arguments.length < 1) return promiseReject(new TypeError("MediaCapabilities.decodingInfo: At least 1 argument required, but only 0 passed"));
+        return settleLater(() => decodingInfo(this, configuration));
+      },
+      // MediaCapabilities::EncodingInfo: no encoder ("record" is MediaRecorder's, "webrtc" a peer
+      // connection's)
+      encodingInfo(configuration) {
+        if (arguments.length < 1) return promiseReject(new TypeError("MediaCapabilities.encodingInfo: At least 1 argument required, but only 0 passed"));
+        const self = this;
+        return settleLater(() => {
+          if (self === null || typeof self !== "object" || !isMediaCapabilities.has(self)) throw brandError("encodingInfo");
+          const type = String(dictMember(configuration === null || configuration === undefined ? {} : configuration, "type", "MediaEncodingConfiguration"));
+          if (type !== "record" && type !== "webrtc") {
+            throw new TypeError(`MediaCapabilities.encodingInfo: '${type}' (value of 'type' member of MediaEncodingConfiguration) is not a valid value for enumeration MediaEncodingType.`);
+          }
+          return { supported: false, smooth: false, powerEfficient: false };
+        });
+      },
+    };
+    for (const key of ["decodingInfo", "encodingInfo"]) {
+      defineOwn(MediaCapabilities.prototype, key, { value: capabilityMembers[key], writable: true, configurable: true, enumerable: true });
+    }
+    defineOwn(MediaCapabilities.prototype, Symbol.toStringTag, { value: "MediaCapabilities", configurable: true });
+    const mediaCapabilities = objectCreate(MediaCapabilities.prototype);
+    isMediaCapabilities.add(mediaCapabilities);
+    define(global, "MediaCapabilities", MediaCapabilities);
+    getter(navigator, "mediaCapabilities", () => mediaCapabilities);
+  }
   // URL.createObjectURL (URLMainThread and URLWorker; BlobURLProtocolHandler's blob:<origin>/<uuid>).
   // A MediaSource's URL stays in this window: a media element whose src is set to it attaches the
   // source. A Blob's goes in the process's table (__mrtBlobURL, a copy of its bytes), where fetch, XHR
@@ -11087,7 +11214,12 @@
   // has not yet answered (the viewer's own bound on queued live bytes; one flush's 8 MiB, 10.7 MiB
   // as base64, also fits the update journal, task d71f3)
   const MEDIA_PIECE = 4 * 1024 * 1024 - (4 * 1024 * 1024) % 3, MEDIA_IN_FLIGHT = 8 * 1024 * 1024;
-  const mediaLink = {
+  // One link for all the runtime's windows, as the copy (viewerMirror) is one: a same-site frame's
+  // media (Dailymotion's player under www.dailymotion.com, task 10818) is flushed with the page's,
+  // its MediaSource, SourceBuffer and play ids do not collide with the page's, and the tab's answers
+  // and the viewer's state (viewerMedia, given to the page's window) reach it. Its methods are the
+  // first window's, the page's.
+  const mediaLink = share("mediaLink", () => ({
     on: () => mirror.on || !!env.httpViewer,
     // inFlight: the append pieces sent to the viewer and not yet answered, by "sb:n:part" ({bytes,
     // ms}). A flush sends a piece while they total under MEDIA_IN_FLIGHT (or none is out) and
@@ -11316,7 +11448,7 @@
         if (sent === q.length) this.queues.delete(el); else this.queues.set(el, q.slice(sent));
       }
     },
-  };
+  }));
   // HTTP decoder state is ephemeral; bounded source commands reconstruct it.
   global.__mrt.viewerMedia = state => {
     if (!env.httpViewer) return;

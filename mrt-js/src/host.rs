@@ -115,7 +115,7 @@ pub struct Host {
 unsafe extern "C" {
     fn mrt_js_parser_inserted(parent: u32, child: u32);
     fn mrt_js_parser_will_remove(parent: u32, child: u32);
-    fn mrt_js_shadow_disabled(name: *const u8, len: usize) -> i32;
+    fn mrt_js_shadow_disabled(element: u32, name: *const u8, len: usize) -> i32;
 }
 
 /// The document parser's changes to the page's tree (mrt-dom's ParserObserver), told to the page as
@@ -134,7 +134,7 @@ impl mrt_style::mrt_dom::ParserObserver for ParserNotifier {
             return false;
         }
         let name = h.dom.tag(host_el);
-        unsafe { mrt_js_shadow_disabled(name.as_ptr(), name.len()) != 0 }
+        unsafe { mrt_js_shadow_disabled(host_el, name.as_ptr(), name.len()) != 0 }
     }
 
     fn inserted(&mut self, node: NodeId) {

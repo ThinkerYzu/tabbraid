@@ -1527,7 +1527,7 @@ class Runtime(unittest.TestCase):
                     return
                 if self.path.startswith("/ws/"):
                     return self.websocket()
-                if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-same.html", "/xsite-media.html", "/xsite-media-child.html"):
+                if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-same.html", "/xsite-media.html", "/xsite-media-child.html", "/frame-registry-media.html"):
                     # (B201) the page names both servers' ports; the cross-site child sets a cookie
                     runtime.xsite_requests.append(dict({k: self.headers.get(k) for k in ("Cookie", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site")},
                                                        path=self.path, host=self.headers.get("Host")))
@@ -1787,6 +1787,11 @@ class Runtime(unittest.TestCase):
         if self._testMethodName in ("test_cross_origin_frames", "test_browser_cross_origin_frames"):
             page = "xsite.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+            threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+        if self._testMethodName == "test_browser_same_site_frame_registry_media":
+            # (task 10818) a same-site frame of another origin: bench/ on a second localhost port
+            page = "frame-registry-media.html"
+            self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(HERE)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName in ("test_modes", "test_browser_modes"):
             page = "modes-quirks.html"
@@ -4654,6 +4659,39 @@ class Runtime(unittest.TestCase):
             browser.switch_to_frame(browser.find_element("id", "page"))
             self.until(lambda: browser.execute_script('return document.getElementById("log").textContent.includes("TWO_PLAYING")'), timeout=20)
             self.assertNotIn("TWO_ERROR", browser.execute_script('return document.getElementById("log").textContent'))
+            self.until(lambda: browser.execute_script('const v=document.getElementById("mse");'
+                'return v.videoWidth>0&&v.getVideoPlaybackQuality().totalVideoFrames>0&&v.currentTime>0.5'), timeout=20)
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=10)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0, result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_same_site_frame_registry_media(self):
+        # task 10818 (Dailymotion's player): a frame of another origin of the page's site is a window
+        # of the page's runtime. It has a custom element registry of its own (with one registry the
+        # frame's customElements.get returned the page's constructor across compartments and the
+        # runtime crashed), navigator.mediaCapabilities, and its MediaSource video plays in the copy
+        # (its media ops were queued in its window's own link, which no flush sent)
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        page_log = 'return document.getElementById("log").textContent'
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: "FRAME_PLAYING" in browser.execute_script(page_log) or "FRAME_ERROR" in browser.execute_script(page_log), timeout=30)
+            text = browser.execute_script(page_log)
+            self.assertIn("FRAME_REG undefined function true", text)
+            self.assertIn("FRAME_DECODING true true true TypeError", text)
+            self.assertIn("FRAME_PLAYING", text, text)
+            browser.switch_to_frame(browser.find_element("id", "same"))
             self.until(lambda: browser.execute_script('const v=document.getElementById("mse");'
                 'return v.videoWidth>0&&v.getVideoPlaybackQuality().totalVideoFrames>0&&v.currentTime>0.5'), timeout=20)
         finally:

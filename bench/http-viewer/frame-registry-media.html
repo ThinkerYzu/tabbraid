@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>A same-site frame's custom elements and media</title>
+<pre id="log"></pre>
+<iframe id="same" src="http://localhost:@PORT2@/http-viewer/frame-registry-media-child.html" width="360" height="220" allow="autoplay"></iframe>
+<script>
+// Dailymotion's player (task 10818) runs in a frame of another origin of the page's site: a window of
+// the page's runtime, in a compartment of its own. The page defines a name first; the frame's
+// registry must not have it (a shared registry gave the frame the page's constructor, and the
+// runtime crashed on the cross-compartment value), and the frame's MediaSource video must play in
+// the viewer's copy (its media went into a queue nobody flushed). The frame posts what it saw.
+customElements.define("x-same", class extends HTMLElement {});
+const log = s => { document.getElementById("log").textContent += s + "\n"; console.log(s); };
+addEventListener("message", e => log(String(e.data)));
+</script>
