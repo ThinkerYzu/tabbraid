@@ -128,20 +128,21 @@ env -u MRT_DIRECT_FETCH MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py 
 
 The fixture checks concurrent fetches from 16 cross-site frame runtimes, cookie isolation, a CORS failure, decoded image sizes, broken and replaced images, both job types’ cancellation, pending work during a navigation, fetch from the replacement document and socket directory cleanup. It reports the top-level document's fetch call p50 and p95, total time blocked on fetch calls, and task count and wall time at or above 30 ms. Compare alternating runs under the same host load. The native job suite checks that closing a direct connection revokes its handles and removes its queued jobs. Already-running transfers retain their existing fetch deadline.
 
-## Held navigation documents
+## Held documents
 
-`MRT_DIRECT_DOCUMENT=1` selects a pilot route for a viewer navigation's document. The destination's API process keeps the fetched bytes, and the new runtime takes them over its direct channel instead of reading a file the launcher wrote. Run the navigation suites on both routes:
+By default a viewer runtime takes its document from the API process that fetched it, over its direct channel, instead of reading a file the launcher wrote. This covers the first document, a window's first document and each navigation's document. `MRT_DIRECT_DOCUMENT=0` selects the file route, and every viewer test passes the variable on. Run the document suites on both routes:
 
 ```sh
 for route in 1 0; do
   MRT_DIRECT_DOCUMENT=$route python3 bench/test_http_viewer.py Runtime.test_navigation Runtime.test_navigation_startup_redirects \
-    Runtime.test_navigation_forms Runtime.test_navigation_toolbar_commands Runtime.test_navigation_large_document Runtime.test_windows
+    Runtime.test_navigation_forms Runtime.test_navigation_toolbar_commands Runtime.test_navigation_large_document \
+    Runtime.test_first_document_large Runtime.test_first_document_failures Runtime.test_windows
 done
 python3 bench/test_http_viewer.py Runtime.test_navigation_held_document_refused
 (cd mrt-api && cargo test --release direct_fetch)
 ```
 
-`test_navigation` checks that every committed document used the selected route. `test_navigation_large_document` loads a 4 MiB document four times and prints the fetch, hand-off and total navigation times. `test_navigation_held_document_refused` makes the new runtime ask for a wrong id: the navigation fails before commit and the old document keeps its runtime and input. The native tests check that a held document is taken once, only by its own partition, and not after 30 s. With `VIEWER_BROWSER=1`, also run the `test_browser_navigation*` and `test_browser_windows` cases with the pilot on.
+`test_navigation` checks that the first document and every committed document used the selected route, and `test_windows` checks the same for each window's first document. `test_navigation_large_document` loads a 4 MiB document four times and prints the fetch, hand-off and total navigation times. `test_first_document_large` prints the time from the driver's start to a 4 MiB first document shown in an attached viewer. `test_navigation_held_document_refused` makes the new runtime ask for a wrong id: the navigation fails before commit and the old document keeps its runtime and input. `test_first_document_failures` compares an unreachable first document with a first document whose take is refused. Both runs end with the same exit code, no viewer and a `document:` error, and leave no process behind. The native tests check that a held document is taken once, only by its own partition, and not after 30 s. With `VIEWER_BROWSER=1`, also run the `test_browser_navigation*` and `test_browser_windows` cases.
 
 ## Direct WebGL batches
 

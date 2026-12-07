@@ -61,8 +61,9 @@ MRT_DIRECT_FETCH=0  route the standalone viewer’s fetch and image jobs through
 MRT_DIRECT_WEBGL=0  send the standalone viewer runtime's WebGL batches through the launcher, which waits for the
                     viewer's reply. By default they run in the API process over the direct channel (task bd856) and
                     reach the viewer after the answer, to be drawn.
-MRT_DIRECT_DOCUMENT=1  pilot (task b8ab4): a viewer navigation's document stays in its API process and the new
-                    runtime takes it over the direct channel, instead of the driver writing it to a file.
+MRT_DIRECT_DOCUMENT=0  the driver writes each viewer document to a file for its runtime. By default (task 4df38)
+                    the first document, a window's first document and each navigation's document stay in the
+                    API process that fetched them, and the runtime takes them once over the direct channel.
 MRT_DIRECT_ENV=0  a standalone viewer runtime asks env of the driver. By default (task 32cdd) it asks its API
                     process over a connection the driver grants before it starts, with the document's part of
                     the reply (env_context) in the grant. MRT_ENV_TRACE=1 writes each env reply and its route to
@@ -1305,8 +1306,9 @@ def api_routed():
 
 API_ROUTED = api_routed()
 DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH", "1" if VIEWER_HTTP else "0") == "1"
-# The held-document pilot (task b8ab4): viewer navigations only, on the direct channel
-DIRECT_DOCUMENT = DIRECT_FETCH and VIEWER_HTTP and os.environ.get("MRT_DIRECT_DOCUMENT") == "1"
+# Held documents (pilot b8ab4, default since task 4df38): a viewer runtime's document, first or a
+# navigation's, taken from its API process over the direct channel; MRT_DIRECT_DOCUMENT=0 keeps the file
+DIRECT_DOCUMENT = DIRECT_FETCH and bool(VIEWER_HTTP) and "fetch" in API_ROUTED and os.environ.get("MRT_DIRECT_DOCUMENT", "1") == "1"
 # Direct WebGL batches (pilot f6d0a, default since task bd856): viewer runs whose API process has
 # the contexts; MRT_DIRECT_WEBGL=0 keeps the launcher's route
 DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and os.environ.get("MRT_DIRECT_WEBGL", "1") == "1"
@@ -1910,6 +1912,46 @@ def write_document(path, ok):
     if content_type:
         args += ["--content-type", content_type]
     return args
+
+
+def held_document_args(api, site, ok, env, gen):
+    """realsite's arguments for a document its API process holds (MRT_DIRECT_DOCUMENT, tasks b8ab4
+    and 4df38), with a one-time grant for that process's partition added to `env`:
+    (args, None), or (None, why not). `site`: the site and top-level site the fetch was made for."""
+    grant = api.grant_fetch(site, site, None, gen)
+    if "err" in grant:
+        return None, "held document: " + grant["err"]
+    held = ok["held"]
+    refused = os.environ.get("MRT_TEST_HELD_DOCUMENT_REFUSED")
+    if refused and refused in (ok.get("url") or ""):
+        held = "0" * 32     # (bench/test_http_viewer.py: the take is refused)
+    env["MRT_DOCUMENT_GRANT"] = json.dumps(grant)
+    content_type = next((v for k, v in ok.get("headers") or [] if k.lower() == "content-type"), "")
+    return ["--held-document", held] + (["--content-type", content_type] if content_type else []), None
+
+
+def held_document_ready(proc, ready, log_path, limit=60):
+    """Wait until the first document's runtime `proc` has taken its held document (task 4df38): None,
+    or why not. `ready`: the read end of the pipe whose write end realsite got as
+    MRT_DOCUMENT_READY_FD. A runtime that cannot take it exits, closing the pipe empty; the reason is
+    the last line of its log. A runtime that neither answers nor exits in `limit` s is killed."""
+    import select
+    try:
+        if not select.select([ready], [], [], limit)[0]:
+            proc.kill()
+            proc.wait()
+            return f"held document: not taken in {limit} s"
+        if os.read(ready, 16).startswith(b"taken"):
+            return None
+    finally:
+        os.close(ready)
+    code = proc.wait()
+    try:
+        with open(log_path, errors="replace") as f:
+            said = [line.strip() for line in f if line.startswith("realsite: held document:")]
+    except OSError:
+        said = []
+    return said[-1][len("realsite: "):] if said else f"held document: its runtime exited (code {code})"
 
 
 def api_net_env(m, proxy, recorded=None):
@@ -3317,8 +3359,9 @@ class Frames:
         return {"page_steps": self.page.steps, "page_turns": self.page.turns, "finished": self.finishing}
 
 
-def start_realsite(args, log, env=None):
-    """realsite with `args`, its stderr to `log`: here, or on the phone (MRT_ADB)."""
+def start_realsite(args, log, env=None, pass_fds=()):
+    """realsite with `args`, its stderr to `log`: here, or on the phone (MRT_ADB). `pass_fds`: kept
+    open in it (held_document_ready's pipe)."""
     if PHONE:
         extra = {k: v for k, v in (env or {}).items() if k.startswith("MRT_") and k not in os.environ}
         # MRT_PAGEOUT for the page's runtime only (env given): a frame's runtime ends before the page's report
@@ -3331,7 +3374,7 @@ def start_realsite(args, log, env=None):
         env = dict(os.environ if env is None else env, MRT_DIRECT_WEBGL="1" if DIRECT_WEBGL else "0")
     if DIRECT_ENV or "MRT_DIRECT_ENV" in os.environ:
         env = dict(os.environ if env is None else env, MRT_DIRECT_ENV="1" if DIRECT_ENV else "0")
-    return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env)
+    return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env, pass_fds=pass_fds)
 
 
 def run(name, url, app=None):
@@ -3453,6 +3496,8 @@ def run(name, url, app=None):
                        "initiatorSite": WINDOW.get("initiatorSite"), "user": bool(WINDOW.get("user")), "cache": "default", "bytes": True}
             if WINDOW.get("doc"):
                 nav_req["doc"] = WINDOW["doc"]
+            if DIRECT_DOCUMENT:
+                nav_req["hold"] = True
             doc = document_bytes(fetch_reply(api.call(doc_site, doc_site, nav_req)))
             why = doc.get("err")
             if "ok" in doc:
@@ -3468,17 +3513,28 @@ def run(name, url, app=None):
                 return {"url": url, "error": "document: " + why}
         else:
             opening = app.opening_document(api.interrupt) if VIEWER_MCP_STDIO else contextlib.nullcontext()
+            # (MRT_DIRECT_DOCUMENT, task 4df38: the bytes stay in the API process for the runtime)
+            held = {"hold": True} if DIRECT_DOCUMENT else {}
             with opening:
-                doc = document_bytes(doc_fetch(doc_req))
+                doc = document_bytes(doc_fetch(dict(doc_req, **held)))
                 if "err" in doc:
                     # Docs' recording first answers its document with a redirect to the login page and back, which
                     # a fetch of the page's origin cannot follow across origins (task 6da8; a profile without the
                     # login cookies, as Fenix's fresh one, gets it): fetched as a script source is, from the chrome side
-                    doc = doc_fetch({"op": "fetch", "url": final, "method": "GET", "headers": [], "body": None, "script": True})
+                    doc = doc_fetch({"op": "fetch", "url": final, "method": "GET", "headers": [], "body": None, "script": True, **held})
         if "err" in doc:
             return {"url": url, "error": "document: " + doc["err"]}
+        if doc["ok"].get("held"):
+            # (the policy scans read the document's head, which is all the reply carries)
+            doc["ok"]["body"] = doc["ok"].get("head") or ""
         html_file = os.path.join(OUT_DIR, name + ".html")
-        doc_args = write_document(html_file, doc["ok"])
+        doc_env = {}
+        if doc["ok"].get("held"):
+            doc_args, why = held_document_args(api, doc_site, doc["ok"], doc_env, 1)
+            if why:
+                return {"url": url, "error": "document: " + why}
+        else:
+            doc_args = write_document(html_file, doc["ok"])
         log_path = os.path.join(OUT_DIR, name + ".log")
         log = open(log_path, "w")
         # REALSITE_WRAP: a command to run realsite under, e.g. "heaptrack -o FILE" (with
@@ -3532,8 +3588,28 @@ def run(name, url, app=None):
                                "auxiliary": True, "opener": bool(WINDOW.get("opener")), "name": WINDOW.get("name") or ""}
         # (its site as api_site(page) finds it, and the first bridge generation, Frames.gen)
         env_grant(env, api, site_of(origin) or origin, site_of(origin) or origin, page, 1)
+        ready = None
+        if doc_env:
+            # (task 4df38) the runtime says on this pipe when it has taken its held document
+            ready, ready_w = os.pipe()
+            env.update(doc_env, MRT_DOCUMENT_READY_FD=str(ready_w))
         started_at = time.time()
-        proc = start_realsite(args, log, env)
+        try:
+            proc = start_realsite(args, log, env, pass_fds=(ready_w,) if ready is not None else ())
+        except OSError:
+            if ready is not None:
+                os.close(ready)
+                os.close(ready_w)
+            raise
+        if ready is not None:
+            os.close(ready_w)
+            why = held_document_ready(proc, ready, log_path)
+            if why:
+                # as a failed document fetch: no viewer, no runtime left
+                log.close()
+                fetches.close()
+                api.close()
+                return {"url": url, "error": "document: " + why}
         page.proc = proc
         heap = bridge_mem = api_mem = None
         tab_ops = {}            # op kind -> [calls, ms]: the requests the bridge tab served (Marionette round trips)
@@ -4052,16 +4128,11 @@ def run(name, url, app=None):
             t = time.perf_counter()
             if got.get("held"):
                 # The runtime takes its document from the API process that fetched it, once, with a
-                # grant for that process's partition; the file is not written.
-                grant = new_api.grant_fetch(got["heldSite"], got["heldSite"], None, frames.gen)
-                if "err" in grant:
-                    return None, "held document: " + grant["err"]
-                held = got["held"]
-                if os.environ.get("MRT_TEST_HELD_DOCUMENT_REFUSED") and os.environ["MRT_TEST_HELD_DOCUMENT_REFUSED"] in dest:
-                    held = "0" * 32     # (bench/test_http_viewer.py: the take is refused before commit)
-                env["MRT_DOCUMENT_GRANT"] = json.dumps(grant)
-                content_type = next((v for k, v in got.get("headers") or [] if k.lower() == "content-type"), "")
-                doc_args = ["--held-document", held] + (["--content-type", content_type] if content_type else [])
+                # grant for that process's partition; the file is not written. A refused take ends
+                # the runtime before its first wait: load_until_ready fails the navigation.
+                doc_args, why = held_document_args(new_api, got["heldSite"], dict(got, url=dest), env, frames.gen)
+                if why:
+                    return None, why
             else:
                 doc_args = write_document(html, got)
             handoff_ms = (time.perf_counter() - t) * 1000
@@ -4236,7 +4307,9 @@ def run(name, url, app=None):
             pageout.pop("thread").join()
         if PHONE:
             mrt_phone.fetch(env["MRT_DUMP_CONSOLE"])
-        out = {"url": url, "document_url": doc["ok"]["url"], "document_bytes": len(doc["ok"]["body"] or ""), "bridge_tab_js_off": js_off,
+        out = {"url": url, "document_url": doc["ok"]["url"], "bridge_tab_js_off": js_off,
+               "document_bytes": doc["ok"]["length"] if doc["ok"].get("held") else len(doc["ok"]["body"] or ""),
+               "document_route": "held" if doc["ok"].get("held") else "file",
                "exit": rc, "wall_s": round(time.time() - t0), "requests": requests}
         if RENDER:
             out["render"] = {"firefox": reference, "mini": rendered}

@@ -1648,6 +1648,10 @@ class Runtime(unittest.TestCase):
             page = "nav-start"
         if self._testMethodName in ("test_windows", "test_browser_windows"):
             page = "nav-win-start"
+        if self._testMethodName == "test_first_document_failures":
+            page = "nav-start"
+        if self._testMethodName == "test_first_document_large":
+            page = "nav-big"
         if self._testMethodName == "test_browser_images_journey":
             page = "images-journey.html"
         if self._testMethodName in ("test_frames", "test_browser_frames"):
@@ -1740,8 +1744,9 @@ class Runtime(unittest.TestCase):
             (self.root / "env.json").write_text(json.dumps({"viewport": [1000, 700], "entries": {
                 "secure=1,isolated=0": entry, "secure=1,isolated=1": dict(entry, navigator={"userAgent": "explicit-isolated", "languages": ["fr"]})}}))
             env["API_ENV"] = str(self.root / "env.json")
-        # (task b8ab4) the held-document pilot, for the navigation and window tests
-        if self._testMethodName.startswith(("test_navigation", "test_windows")) and "MRT_DIRECT_DOCUMENT" in os.environ:
+        # (task b8ab4) held documents, the default since task 4df38: MRT_DIRECT_DOCUMENT=0 passed to
+        # every test runs the suite on the file route
+        if "MRT_DIRECT_DOCUMENT" in os.environ:
             env["MRT_DIRECT_DOCUMENT"] = os.environ["MRT_DIRECT_DOCUMENT"]
         if self._testMethodName == "test_navigation_held_document_refused":
             env.update(MRT_DIRECT_DOCUMENT="1", MRT_TEST_HELD_DOCUMENT_REFUSED="step=same")
@@ -1766,6 +1771,11 @@ class Runtime(unittest.TestCase):
             if self._testMethodName != "test_frame_flood_raises_descriptor_limit":
                 # (keep the low limit: the driver would raise it as Firefox does, B365)
                 env["MRT_NOFILE_RAISE"] = "0"
+        if self._testMethodName == "test_first_document_failures":
+            # (the test runs the driver itself, to its end: there is no viewer to wait for)
+            self.driver = (command, env)
+            return
+        self.started = time.perf_counter()
         self.proc = subprocess.Popen(command, env=env,
                                      stdout=subprocess.PIPE, stderr=self.stderr, text=True)
         selector = selectors.DefaultSelector()
@@ -4704,8 +4714,10 @@ class Runtime(unittest.TestCase):
         self.assertEqual(kinds, ["error", "error", "error", "push", "push", "push", "traverse", "push", "replace", "reload"])
         self.assertEqual(len({n["pid"] for n in result["navigations"] if "pid" in n}), 7)
         # (task b8ab4) every committed document came by the route MRT_DIRECT_DOCUMENT selects
-        route = "held" if os.environ.get("MRT_DIRECT_DOCUMENT") == "1" else "file"
+        route = "file" if os.environ.get("MRT_DIRECT_DOCUMENT") == "0" else "held"
         self.assertEqual({n["document"]["route"] for n in result["navigations"] if "pid" in n}, {route})
+        # (task 4df38) the first document too
+        self.assertEqual(result["document_route"], route)
 
     # ---- top-level windows (DESIGN "Top-level windows in the HTTP viewer", GAPS B188) ----
 
@@ -4869,6 +4881,14 @@ class Runtime(unittest.TestCase):
         for w in result["windows"]:
             # (a window whose document did not load ends as a failed run does)
             self.assertEqual(w.get("exit"), 1 if w["state"] == "failed" else 0, w)
+        # (task 4df38) each loaded window's first document came by the route MRT_DIRECT_DOCUMENT selects
+        route = "file" if os.environ.get("MRT_DIRECT_DOCUMENT") == "0" else "held"
+        routes = set()
+        for report in (self.root / "logs").glob("window-*/report.json"):
+            for run in json.loads(report.read_text()).values():
+                if "error" not in run:
+                    routes.add(run.get("document_route"))
+        self.assertEqual(routes, {route})
 
     def test_navigation_toolbar_commands(self):
         session,seq,el=self.document()
@@ -4953,6 +4973,49 @@ class Runtime(unittest.TestCase):
         self.assertIn("exited", first["error"])
         self.assertEqual(second["document"]["route"], "held", second)
 
+    def test_first_document_failures(self):
+        """(task 4df38) A first document that its runtime cannot take from the API process ends the
+        run as a first document that cannot be fetched does: no viewer, the document's error in the
+        report, the same exit code, and no runtime or API process left. Run on both routes."""
+        command, env = self.driver
+        route = "file" if os.environ.get("MRT_DIRECT_DOCUMENT") == "0" else "held"
+        cases = {"unreachable": dict(env, EXTRA_SITES=json.dumps({"demo": "http://127.0.0.1:9/nav-start"}))}
+        if route == "held":
+            cases["take refused"] = dict(env, MRT_TEST_HELD_DOCUMENT_REFUSED="/nav-start")
+        outcomes = {}
+        for case, case_env in cases.items():
+            run = subprocess.run(command, env=case_env, stdout=subprocess.PIPE, stderr=self.stderr, text=True, timeout=60)
+            self.assertNotIn("VIEWER_URL", run.stdout, case)
+            result = json.loads((self.root / "result.json").read_text())["demo"]
+            self.assertTrue(result["error"].startswith("document: "), (case, result))
+            outcomes[case] = (run.returncode, tuple(sorted(result)))
+            # (each driver's children are gone with it: none has the run's directory in its environment)
+            left = []
+            for pid in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    if str(self.root).encode() in Path(f"/proc/{pid}/environ").read_bytes():
+                        left.append(Path(f"/proc/{pid}/comm").read_text().strip())
+                except OSError:
+                    pass
+            self.assertEqual(left, [], case)
+        if route == "held":
+            self.assertIn("held document", json.loads((self.root / "result.json").read_text())["demo"]["error"])
+        self.assertEqual(len(set(outcomes.values())), 1, outcomes)
+
+    def test_first_document_large(self):
+        """(task 4df38) A 4 MiB first document on the route MRT_DIRECT_DOCUMENT selects: prints the
+        time from the driver's start to the document shown in an attached viewer."""
+        route = "file" if os.environ.get("MRT_DIRECT_DOCUMENT") == "0" else "held"
+        self.until(lambda: "state" in self.document()[2])
+        shown_ms = (time.perf_counter() - self.started) * 1000
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["document_route"], route)
+        self.assertGreater(result["document_bytes"], 4 << 20)
+        print(f"large-first-document {route} shown={shown_ms:.0f} ms", file=sys.stderr)
+
     def test_navigation_large_document(self):
         """(task b8ab4) A 4 MiB document loaded four times; prints each navigation's fetch, hand-off
         and total time for the route MRT_DIRECT_DOCUMENT selects."""
@@ -4966,7 +5029,7 @@ class Runtime(unittest.TestCase):
         self.proc.wait(timeout=20)
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual(self.proc.returncode, 0, result)
-        route = "held" if os.environ.get("MRT_DIRECT_DOCUMENT") == "1" else "file"
+        route = "file" if os.environ.get("MRT_DIRECT_DOCUMENT") == "0" else "held"
         navs = [n for n in result["navigations"] if "document" in n]
         self.assertEqual(len(navs), 4, result["navigations"])
         for n in navs:

@@ -1183,17 +1183,19 @@ fn main() {
     let content_type = text_opt("--content-type");
     // --bytes: the file holds the response's bytes, decoded here as Gecko decodes a document (BOM,
     // the Content-Type's charset, a <meta>, chardetng's guess; B282); without it, UTF-8 text
-    // --held-document ID: the API process holds the response's bytes (a navigation in the
-    // MRT_DIRECT_DOCUMENT pilot, task b8ab4), taken over the direct channel with the grant in
+    // --held-document ID: the API process holds the response's bytes (a viewer document,
+    // MRT_DIRECT_DOCUMENT, tasks b8ab4 and 4df38), taken over the direct channel with the grant in
     // MRT_DOCUMENT_GRANT instead of read from the file; they are decoded as --bytes are
     let held = text_opt("--held-document");
     let raw = match &held {
         Some(id) => {
             let grant = std::env::var("MRT_DOCUMENT_GRANT").unwrap_or_default();
-            mrt_js::take_held_document(&grant, id).unwrap_or_else(|e| {
+            let bytes = mrt_js::take_held_document(&grant, id).unwrap_or_else(|e| {
                 eprintln!("realsite: held document: {e}");
                 std::process::exit(3);
-            })
+            });
+            report_document_taken();
+            bytes
         }
         None => std::fs::read(&file).unwrap(),
     };
@@ -1207,6 +1209,21 @@ fn main() {
     // a thread with a big stack, as jscount: the page nests deeply, and the JS context belongs to it
     std::thread::Builder::new().stack_size(2 << 30).spawn(move || run(html, encoding, url, content_type, global, echo, timer_limit, max_flushes, render, frame, interactive)).unwrap().join().unwrap();
     mrt_js::shutdown();
+}
+
+/// Tell the launcher that the held document was taken (task 4df38), when it passed a pipe for that.
+///
+/// MRT_DOCUMENT_READY_FD names the pipe's write end. The first document has no old document to keep,
+/// so the launcher waits on this pipe before it starts the viewer: "taken" means the runtime goes on,
+/// and a pipe closed empty (the take failed and this process exited) ends the run as a failed
+/// document fetch does.
+fn report_document_taken() {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    let Some(fd) = std::env::var("MRT_DOCUMENT_READY_FD").ok().and_then(|v| v.parse::<i32>().ok()) else { return };
+    // SAFETY: the launcher passed this descriptor for this one write; nothing else here uses it
+    let mut pipe = unsafe { std::fs::File::from_raw_fd(fd) };
+    let _ = pipe.write_all(b"taken\n");
 }
 
 /// A native crash's report on stderr (the driver's page.log), as Firefox's crash reporter keeps a
