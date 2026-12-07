@@ -116,13 +116,13 @@ The socket carries the same calls with about a fifth of the bytes when idle and 
 
 ## Direct fetch pilot
 
-Set `MRT_DIRECT_FETCH=1` when launching the standalone viewer to route fetch job start, poll and cancel directly from the runtime to its existing API process. The launcher still loads navigation documents, handles other bridge calls and supervises both processes. Run with `MRT_DIRECT_FETCH=0` for the default Python-routed path. The opt-in also works with the standalone MCP launch modes.
+The standalone viewer and its MCP launch modes route fetch job start, poll and cancel directly to the API process by default. The launcher loads navigation documents, handles other bridge calls and supervises both processes. Set `MRT_DIRECT_FETCH=0` to route fetch jobs through Python. Headless-only runs opt in with `MRT_DIRECT_FETCH=1`.
 
 Run both paths against the checked-in frame-load fixture after building both release binaries:
 
 ```sh
 MRT_DIRECT_FETCH=0 MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py Runtime.test_direct_fetch_frame_load
-MRT_DIRECT_FETCH=1 MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py Runtime.test_direct_fetch_frame_load
+env -u MRT_DIRECT_FETCH MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py Runtime.test_direct_fetch_frame_load
 (cd mrt-api && cargo test --release fetch_jobs)
 ```
 

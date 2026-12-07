@@ -1599,8 +1599,9 @@ class Runtime(unittest.TestCase):
                    REALSITES_PROFILE=str(self.root / "empty-profile"), MINI_OUT=str(self.root / "result.json"),
                    MINI_DIR=str(self.root / "logs"), REALSITE_ARGS="--console")
         if self._testMethodName == "test_direct_fetch_frame_load":
-            env.update(MRT_DIRECT_FETCH=os.environ.get("MRT_DIRECT_FETCH", "1"), MRT_FETCH_TRACE="1",
-                       MRT_LOOP_TRACE="1", TMPDIR=str(self.root / "ipc"))
+            env.update(MRT_FETCH_TRACE="1", MRT_LOOP_TRACE="1", TMPDIR=str(self.root / "ipc"))
+            if "MRT_DIRECT_FETCH" in os.environ:
+                env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
         if self._testMethodName == "test_media_replay_unlimited":
             env["VIEWER_MEDIA_REPLAY_UNLIMITED"] = "1"
         elif self._testMethodName == "test_media_replay_quota_with_zero":

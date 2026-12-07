@@ -57,6 +57,7 @@ MRT_ADB=1           the runtime on a phone (task 6da8, bench/mrt_phone.py): real
                     runtime pages its anonymous memory out into zram and stays S seconds, while zram's use is read
 VIEWER_HTTP=127.0.0.1:8765  keep one runtime alive and serve an attachable HTTP viewer (ONLY=name).
                     Implies NO_FIREFOX=1 and API_PROCESS=all; open the printed VIEWER_URL in any browser.
+MRT_DIRECT_FETCH=0  use the Python fetch route for the standalone viewer. Headless-only runs opt in with 1.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
 VIEWER_CONTROL=FILE  with VIEWER_HTTP: runtime control (bench/runtime_control.py). The listener starts
                     before any runtime and outlives it; ONLY/EXTRA_SITES name an optional first page,
@@ -1290,7 +1291,7 @@ def api_routed():
 
 
 API_ROUTED = api_routed()
-DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH") == "1"
+DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH", "1" if VIEWER_HTTP else "0") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
 # keeps the tab of before, so that there is one to ask
 API_ENV_CHECK = os.environ.get("API_ENV_CHECK") == "1"
