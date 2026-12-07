@@ -161,17 +161,17 @@ python3 bench/test_http_viewer.py Protocol.test_webgl_direct_record
 
 ## Direct environment replies
 
-`MRT_DIRECT_ENV=1` selects a pilot route for the runtimes' `env` replies in the viewer. The runtime asks its API process over a connection the driver granted before it started. Run both routes and compare the printed replies:
+The standalone viewer and its MCP modes answer the runtimes' `env` requests in the API process, over a connection the driver granted before the runtime started. `MRT_DIRECT_ENV=0` selects the driver route. Headless-only runs keep the driver route. Run both routes and compare the printed replies:
 
 ```sh
 for route in 0 1; do
   MRT_DIRECT_ENV=$route MRT_ENV_COMPARE=1 python3 bench/test_http_viewer.py \
     Runtime.test_direct_env_replies Runtime.test_direct_env_explicit_profile
 done
-MRT_DIRECT_ENV=1 python3 bench/test_http_viewer.py
+MRT_DIRECT_ENV=0 python3 bench/test_http_viewer.py
 ```
 
-Both tests load `/nav-env`: a document with a Trusted Types CSP, a worker, a frame of another site in its own runtime, and a link to a cross-origin isolated document. They attach a second viewer session at another size and follow the link. `test_direct_env_explicit_profile` uses an `API_ENV` recording written by the test. With `MRT_ENV_TRACE=1` each runtime logs each reply with its route and round trip. The tests check that every reply took the selected route and that the driver counted it. The `ENV_COMPARE` lines of the two routes must have the same `replies`, apart from the test server's port. The last command runs the whole viewer suite with the pilot on.
+Both tests load `/nav-env`: a document with a Trusted Types CSP, a worker, a frame of another site in its own runtime, and a link to a cross-origin isolated document. They attach a second viewer session at another size and follow the link. `test_direct_env_explicit_profile` uses an `API_ENV` recording written by the test. With `MRT_ENV_TRACE=1` each runtime logs each reply with its route and round trip. The tests check that every reply took the selected route and that the driver counted it. The `ENV_COMPARE` lines of the two routes must have the same `replies`, apart from the test server's port. The last command runs the whole viewer suite on the driver route.
 
 ## Direct media loads
 

@@ -1715,9 +1715,9 @@ class Runtime(unittest.TestCase):
             env["MRT_LOOP_TRACE"] = "1"
         if self._testMethodName == "test_direct_webgl_values":
             env["VIEWER_GL_MAX_BATCHES"] = "150"
-        # (task 3ff29) the direct environment pilot, its replies written to the runtimes' logs; the
-        # explicit profile is a comparison recording of a made-up browser
-        # (selected for every test, to run the suite with the pilot on)
+        # (task 3ff29) direct environment replies, the default since task 32cdd: MRT_DIRECT_ENV=0
+        # passed to every test runs the suite on the driver's route; the explicit profile is a
+        # comparison recording of a made-up browser
         if "MRT_DIRECT_ENV" in os.environ:
             env["MRT_DIRECT_ENV"] = os.environ["MRT_DIRECT_ENV"]
         # (task 2b7f7) the direct media pilot, selected for every test; the media tests trace each load
@@ -2044,7 +2044,7 @@ class Runtime(unittest.TestCase):
         navigate to an isolated document; return every env reply from the runtimes' logs, by log,
         after checking each took the route MRT_DIRECT_ENV selects and the driver counted it. With
         MRT_ENV_COMPARE=1 print them, to compare the two routes' runs."""
-        route = "direct" if os.environ.get("MRT_DIRECT_ENV") == "1" else "driver"
+        route = "direct" if os.environ.get("MRT_DIRECT_ENV", "1") == "1" else "driver"
         session, batches = self.snapshot()
         batches, elements = self.collect(session, lambda e: self.text(e.get("state", {"c": []})) == "env-page true", batches, limit=30)
         pid = self.call("runtimes")[0]["pid"]

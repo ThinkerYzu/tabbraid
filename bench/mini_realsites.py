@@ -63,9 +63,10 @@ MRT_DIRECT_WEBGL=0  send the standalone viewer runtime's WebGL batches through t
                     reach the viewer after the answer, to be drawn.
 MRT_DIRECT_DOCUMENT=1  pilot (task b8ab4): a viewer navigation's document stays in its API process and the new
                     runtime takes it over the direct channel, instead of the driver writing it to a file.
-MRT_DIRECT_ENV=1  pilot (task 3ff29): a viewer runtime asks env of its API process over a connection the driver
-                    grants before it starts, with the document's part of the reply (env_context) in the grant.
-                    MRT_ENV_TRACE=1 writes each env reply and its route to the runtime's log.
+MRT_DIRECT_ENV=0  a standalone viewer runtime asks env of the driver. By default (task 32cdd) it asks its API
+                    process over a connection the driver grants before it starts, with the document's part of
+                    the reply (env_context) in the grant. MRT_ENV_TRACE=1 writes each env reply and its route to
+                    the runtime's log.
 MRT_DIRECT_MEDIA=1  pilot (task 2b7f7): the viewer's /media/ loads (media Range chunks, copy images) start and
                     wait on their API-process jobs over a launcher connection of their own instead of the pipe.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
@@ -1308,8 +1309,9 @@ DIRECT_DOCUMENT = DIRECT_FETCH and VIEWER_HTTP and os.environ.get("MRT_DIRECT_DO
 # Direct WebGL batches (pilot f6d0a, default since task bd856): viewer runs whose API process has
 # the contexts; MRT_DIRECT_WEBGL=0 keeps the launcher's route
 DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and os.environ.get("MRT_DIRECT_WEBGL", "1") == "1"
-# The direct environment pilot (task 3ff29): viewer runtimes ask env over a grant made at their start
-DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV") == "1"
+# Direct environment replies (pilot 3ff29, default since task 32cdd): viewer runtimes ask env over a
+# grant made at their start; MRT_DIRECT_ENV=0 keeps the driver's route
+DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV", "1") == "1"
 # The direct media pilot (task 2b7f7): the viewer's /media/ loads over the launcher's own connection
 DIRECT_MEDIA = DIRECT_FETCH and bool(VIEWER_HTTP) and "fetch" in API_ROUTED and os.environ.get("MRT_DIRECT_MEDIA") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
@@ -1377,7 +1379,7 @@ def env_grant(env, api, site, top, rt, gen):
     """MRT_DIRECT_ENV (task 3ff29): before viewer runtime `rt` starts, a grant of a connection to its
     API process with what env's reply needs that the process does not have (env_context, and the
     viewport it starts at), given to it in `env` as MRT_ENV_GRANT. Its first env request then needs
-    no grant from the driver. Without one (the pilot off, or a refused grant) it asks the driver."""
+    no grant from the driver. Without one (MRT_DIRECT_ENV=0, or a refused grant) it asks the driver."""
     if not DIRECT_ENV:
         return
     reply = api.grant_fetch(site, top, rt.doc, gen, env=env_context(rt, True), viewport=rt.viewport)
@@ -2443,6 +2445,18 @@ class Frames:
             gone()
             return
         env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, f"{self.name}-mini-frame{fid}.json"))
+        # The env grant (task 32cdd), made before `serving` is taken.
+        #
+        # It is a round trip to the frame's API process, which may wait for that process's lock;
+        # under `serving` it held up every other frame thread and frame close meanwhile. It carries
+        # the frame's size and bridge generation as of now. If either changed by the time the
+        # runtime starts, the grant is dropped and the runtime asks the driver, whose reply is
+        # always current. An unused grant expires in the API process after 30 s.
+        granted = None
+        if self.env_grant:
+            rt.viewport = list(self.frame_sizes.get(fid, (w, h)))
+            granted = (list(rt.viewport), self.gen)
+            self.env_grant(rt, env)
         with self.serving:
             # (the embedder ended, or closed the frame, while its document loaded)
             if parent.done or self.frame_parent.get(fid) is not parent or self.stopping or self.closing:
@@ -2452,8 +2466,8 @@ class Frames:
                 return
             w, h = self.frame_sizes.pop(fid, (w, h))
             rt.viewport = [w, h]
-            if self.env_grant:
-                self.env_grant(rt, env)
+            if granted != ([w, h], self.gen):
+                env.pop("MRT_ENV_GRANT", None)
             args = [REALSITE, html_file, url, "--origin", origin, "--secure-context", str(int(bool(secure))),
                     "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(w), str(h), "--frame", "0"] + doc_args
             args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"]
