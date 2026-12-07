@@ -54,7 +54,9 @@ def load_class(name, api_bin, out_dir, also=()):
     namespace = {"contextlib": contextlib, "json": json, "os": os, "queue": __import__("queue"), "sys": sys, "shutil": __import__("shutil"),
                  "subprocess": subprocess, "threading": threading, "time": time,
                  "API_BIN": api_bin, "OUT_DIR": out_dir, "PROFILE": out_dir, "VIEWER_STORE": None,
-                 "API_ROUTED": set(), "API_ENV_CHECK": False, "API_SLOW_MS": 0}
+                 "API_ROUTED": set(), "API_ENV_CHECK": False, "API_SLOW_MS": 0,
+                 # (task b89f0's direct channel off: the stand-in mrt-api has no fetch socket)
+                 "DIRECT_FETCH": False, "tempfile": tempfile}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "mini_realsites.py", "exec"), namespace)
     return namespace[name]
 
