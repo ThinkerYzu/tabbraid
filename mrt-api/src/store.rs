@@ -77,6 +77,14 @@ impl Stores {
         }
         Ok(&self.open[&key])
     }
+
+    /// Open the partition's store in `dir`, which `get` then gives (tests: API_STORE is the
+    /// process's environment, shared by tests running at once).
+    #[cfg(test)]
+    pub fn open_in(&mut self, dir: &Path, site: &str, top: &str, ancestor: bool) {
+        let store = Store::open(dir, site, top, ancestor, None).unwrap();
+        self.open.insert((split_site(site).1, top.to_string(), ancestor), store);
+    }
 }
 
 fn file_name(base: &str, top: &str, ancestor: bool) -> String {

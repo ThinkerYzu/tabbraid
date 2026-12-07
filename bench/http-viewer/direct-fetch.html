@@ -47,8 +47,13 @@ if (query.has("frame")) {
     }
     async function start() {
         for (let i = 0; i < 12; i++) {
+            // document.cookie between the bursts (task ba430): eight reads and a write
+            document.cookie = "pilotTick=" + i + "; Path=/";
+            for (let j = 0; j < 8; j++) {
+                if (!document.cookie.includes("pilotTick=" + i)) throw Error("cookie write missing");
+            }
             const values = await burst(8);
-            if (values.some(v => !v.includes("fetchPilot=top"))) throw Error("top cookie missing");
+            if (values.some(v => !v.includes("fetchPilot=top") || !v.includes("pilotTick=" + i))) throw Error("top cookie missing");
         }
         const bad = await fetch(other + "/fast-reply").then(() => false, () => true);
         if (!bad) throw Error("cross-origin fetch should fail");

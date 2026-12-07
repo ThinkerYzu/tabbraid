@@ -271,13 +271,16 @@
       (req.call === "start" || req.call === "poll" || req.call === "cancel");
     // a window's WebGL batch, which the runtime may send over the same channel (MRT_DIRECT_WEBGL, task f6d0a)
     const glBatch = op === "webgl" && !isWorker;
-    if ((liveJob || glBatch) && !fetchDocument) {
+    // a window's document.cookie, which the runtime may ask its API process directly (task ba430)
+    const cookieCall = op === "cookie" && !isWorker;
+    if ((liveJob || glBatch || cookieCall) && !fetchDocument) {
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
     // (env: the runtime may ask its API process first, MRT_DIRECT_ENV, task 3ff29)
     const marker = liveJob ? "!" + (op === "image" ? "image-" : "") + req.call + "/" + fetchDocument + ":" :
-      glBatch ? "!webgl/" + fetchDocument + ":" : op === "env" ? "!env/0:" : "";
+      glBatch ? "!webgl/" + fetchDocument + ":" : op === "env" ? "!env/0:" :
+      cookieCall ? "!cookie-" + (bridgeOwn(args, "value") ? "set" : "get") + "/" + fetchDocument + ":" : "";
     const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);

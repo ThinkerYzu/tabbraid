@@ -15,6 +15,9 @@
 //! `viewerMedia` is for the viewer's loads of the page's media and copy images (op `media`), whose
 //! replies carry bytes the page itself may not read. Such a connection serves only those jobs, and
 //! a runtime's connection never serves them.
+//!
+//! A runtime's synchronous API calls come here too (task ba430): `document.cookie` first, served by
+//! sync_api.rs as the launcher's forwarded call is, in the grant's partition.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -24,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{env, fetch_jobs, store::Stores, surrogates, webgl::GlThread, ws::Sockets};
+use crate::{env, fetch_jobs, store::Stores, surrogates, sync_api, webgl::GlThread, ws::Sockets};
 
 type Grants = Arc<Mutex<HashMap<String, (Instant, Value)>>>;
 
@@ -260,6 +263,9 @@ fn serve(
         let (report, reply) = match parsed {
             Ok(req) if req["op"] == "webgl" => (Value::Null, webgl(req, &scope, gl)),
             Ok(req) if req["op"] == "env" => environment(&req, &scope),
+            Ok(req) if req["op"].as_str().is_some_and(|op| sync_api::OPS.contains(&op)) => {
+                (Value::Null, synchronous(req, &scope, stores, sockets))
+            }
             Ok(req) => dispatch(req, &scope, jobs, stores, sockets, &token),
             Err(e) => (
                 Value::Null,
@@ -321,6 +327,35 @@ fn environment(req: &Value, scope: &Value) -> (Value, Value) {
     (report, reply)
 }
 
+/// A synchronous API call of the connection's runtime (sync_api.rs, task ba430), in the partition
+/// of the grant's site and top-level site; `ancestor` is the request's, as on the launcher's route,
+/// which passes the window's foreign-ancestor bit on. A call made for an older bridge generation
+/// answers `bridgeNew`, as the launcher does. Only the launcher may copy a jar in (`call: sync`).
+/// The stores are locked for the call alone: it never waits on the network. No report: the runtime
+/// counts the calls for the launcher.
+fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>) -> Value {
+    if !req["gen"].is_null() && req["gen"] != scope["gen"] {
+        return json!({"bridgeNew": scope["gen"]});
+    }
+    if !req["call"].is_null() {
+        return json!({"err": "mrt-api: the direct channel does not take this call", "gen": scope["gen"]});
+    }
+    surrogates::make_lossy(&mut req);
+    req["site"] = scope["site"].clone();
+    req["top"] = scope["top"].clone();
+    let mut stores = stores.lock().unwrap();
+    // (the cookies a WebSocket's handshake set since the last request, as the stdin loop takes them)
+    sockets.lock().unwrap().take_cookies(&mut stores);
+    match sync_api::call(&req, &mut stores) {
+        Some(Ok(mut value)) => {
+            value.sort_all_objects();
+            json!({"ok": value, "gen": scope["gen"]})
+        }
+        Some(Err(error)) => json!({"err": error, "gen": scope["gen"]}),
+        None => json!({"err": "mrt-api: no synchronous op", "gen": scope["gen"]}),
+    }
+}
+
 /// A viewer media load's job call on the launcher's `viewerMedia` connection (MRT_DIRECT_MEDIA,
 /// task 2b7f7): start, poll (with `wait`, up to 50 ms) or cancel of an op `media` job, under the
 /// grant's site, top-level site and document. The request's origin, referrer, crossOrigin, kind and
@@ -363,7 +398,7 @@ fn dispatch(
     {
         return (
             Value::Null,
-            json!({"err": "mrt-api: direct channel accepts fetch and image jobs and WebGL batches only"}),
+            json!({"err": "mrt-api: direct channel accepts fetch and image jobs, WebGL batches and synchronous calls only"}),
         );
     }
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
@@ -540,6 +575,48 @@ mod tests {
         // (a refused connection: the network error of a media load, as on the forwarded route)
         assert!(answer.get("err").is_some() || answer["ok"]["status"].is_number(), "{answer}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cookies_are_served_in_the_granted_partition() {
+        // (task ba430) document.cookie over a runtime's connection: the grant's site and top-level
+        // site, whatever the request says; the request's foreign-ancestor bit, as the launcher
+        // passes it on; the same jar the forwarded calls (sync_api::call) and fetches use
+        let dir = std::env::temp_dir().join(format!("mrt-direct-cookie-{:032x}", rand::random::<u128>()));
+        let path = dir.join("socket");
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        for ancestor in [false, true] {
+            stores.lock().unwrap().open_in(&dir, "http://a.test", "http://a.test", ancestor);
+        }
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl).unwrap();
+        let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 2})).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut ask = |req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            assert_eq!(report.trim_end(), "null");
+            serde_json::from_str::<Value>(&reply).unwrap()
+        };
+        let url = "http://a.test/page";
+        assert_eq!(ask(json!({"op": "cookie", "url": url, "value": "a=1; Path=/", "gen": 2})), json!({"ok": null, "gen": 2}));
+        // (another site named in the request: the grant's jar still, and no other store opened,
+        // which would fail here with no API_STORE)
+        let read = json!({"op": "cookie", "url": url, "site": "http://b.test", "top": "http://b.test"});
+        assert_eq!(ask(read.clone()), json!({"ok": "a=1", "gen": 2}));
+        assert_eq!(ask(json!({"op": "cookie", "url": url, "ancestor": true})), json!({"ok": "", "gen": 2}));
+        assert_eq!(ask(json!({"op": "cookie", "url": url, "gen": 1})), json!({"bridgeNew": 2}));
+        assert!(ask(json!({"op": "cookie", "call": "sync", "cookies": []}))["err"].is_string());
+        // the forwarded route's dispatch sees the same jar, and a write there is read here
+        let forwarded = json!({"op": "cookie", "url": url, "site": "http://a.test", "top": "http://a.test", "value": "b=2; Path=/"});
+        assert_eq!(sync_api::call(&forwarded, &mut stores.lock().unwrap()).unwrap().unwrap(), Value::Null);
+        assert_eq!(ask(read), json!({"ok": "a=1; b=2", "gen": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

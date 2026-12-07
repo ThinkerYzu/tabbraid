@@ -128,6 +128,21 @@ env -u MRT_DIRECT_FETCH MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py 
 
 The fixture checks concurrent fetches from 16 cross-site frame runtimes, cookie isolation, a CORS failure, decoded image sizes, broken and replaced images, both job types’ cancellation, pending work during a navigation, fetch from the replacement document and socket directory cleanup. It reports the top-level document's fetch call p50 and p95, total time blocked on fetch calls, and task count and wall time at or above 30 ms. Compare alternating runs under the same host load. The native job suite checks that closing a direct connection revokes its handles and removes its queued jobs. Already-running transfers retain their existing fetch deadline.
 
+### Direct document.cookie
+
+A window's `document.cookie` uses the direct channel by default. `MRT_DIRECT_COOKIE=0` or `MRT_DIRECT_FETCH=0` selects the Python route. Run all three and compare the printed lines:
+
+```sh
+for route in "MRT_DIRECT_COOKIE=1" "MRT_DIRECT_COOKIE=0" "MRT_DIRECT_FETCH=0"; do
+  env $route MRT_COOKIE_COMPARE=1 python3 bench/test_http_viewer.py Runtime.test_direct_cookie
+  env $route MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py Runtime.test_direct_fetch_frame_load
+done
+MRT_DIRECT_COOKIE=0 python3 bench/test_http_viewer.py
+(cd mrt-api && cargo test --release direct_fetch)
+```
+
+`test_direct_cookie` loads `bench/http-viewer/direct-cookie.html`. It checks reads and writes, a write followed at once by a fetch, a deletion, a response's `Set-Cookie` with an `HttpOnly` cookie hidden, and a WebSocket handshake's `Set-Cookie`. It also checks a same-origin frame in both directions, and that another site's frame has its own jar. Under that frame, a frame of the page's site should get the foreign-ancestor partition. It gets the page's jar on both routes (GAPS B371). The test then follows a link and restarts the driver on the same store, and checks the cookies after each. With `MRT_FETCH_TRACE=1`, which the test sets, each runtime logs each call with its route and round trip. The test checks that every call took the selected route. The `COOKIE_COMPARE` lines of the routes must have the same `values`, `next` and `restart`. The frame-load fixture reads `document.cookie` eight times and writes it once between its fetch bursts. Its benchmark line adds the cookie calls' p50, p95 and total time. The native test checks that the grant sets the partition, the foreign-ancestor bit, the bridge generation, the refusal of a jar copy, and that both routes use one jar.
+
 ## Held documents
 
 By default a viewer runtime takes its document from the API process that fetched it, over its direct channel, instead of reading a file the launcher wrote. This covers the first document, a window's first document and each navigation's document. `MRT_DIRECT_DOCUMENT=0` selects the file route, and every viewer test passes the variable on. Run the document suites on both routes:

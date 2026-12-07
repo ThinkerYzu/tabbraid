@@ -34,6 +34,7 @@ mod prtime;
 mod storage;
 mod store;
 mod surrogates;
+mod sync_api;
 mod webgl;
 mod ws;
 
@@ -135,19 +136,49 @@ fn main() {
                     }
                     continue;
                 }
-                let mut stores = shared_stores.lock().unwrap();
                 // the cookies a WebSocket's handshake set since the last request
-                sockets.lock().unwrap().take_cookies(&mut stores);
+                sockets.lock().unwrap().take_cookies(&mut shared_stores.lock().unwrap());
+                // A load that waits on the network takes the stores lock only while it reads or
+                // writes a partition's cookies (task ba430): a document's direct channel serves
+                // document.cookie from the same stores meanwhile.
+                let inline_load = match op {
+                    Some("fetch") if req.get("call").is_none() => Some(if req["hold"] == true {
+                        direct.as_ref().ok_or("mrt-api: direct fetch disabled".to_string())
+                            .and_then(|server| fetch::handle(&req, &mut net, &mut shared_stores.clone())
+                                .and_then(|mut reply| server.hold(&req, &mut reply).map(|_| reply)))
+                    } else {
+                        fetch::handle(&req, &mut net, &mut shared_stores.clone())
+                    }),
+                    Some("media") if req.get("call").is_none() => Some(fetch::media(&req, &mut net, &mut shared_stores.clone())),
+                    _ => None,
+                };
+                if let Some(r) = inline_load {
+                    let reply = match r.map(|mut value| { value.sort_all_objects(); value }) {
+                        Ok(v) => json!({ "ok": v }),
+                        Err(e) => json!({ "err": e }),
+                    };
+                    if writeln!(out, "{}", surrogates::write_line(reply.to_string())).and_then(|_| out.flush()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let mut stores = shared_stores.lock().unwrap();
+                // document.cookie, as the direct channel serves it (sync_api.rs)
+                if let Some(r) = sync_api::call(&req, &mut stores) {
+                    drop(stores);
+                    let reply = match r.map(|mut value| { value.sort_all_objects(); value }) {
+                        Ok(v) => json!({ "ok": v }),
+                        Err(e) => json!({ "err": e }),
+                    };
+                    if writeln!(out, "{}", surrogates::write_line(reply.to_string())).and_then(|_| out.flush()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let r = match req.get("op").and_then(Value::as_str) {
                     Some("crypto") => crypto::handle(&req, keys.entry((site, top)).or_default()),
-                    Some("cookie") => stores.get(&site, &top, ancestor).and_then(|s| cookie::handle(&req, s)),
                     Some("storage") => stores.get(&site, &top, ancestor).and_then(|s| storage::handle(&req, s)),
                     Some("fetch") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
-                    // A navigation's document kept here for its runtime (MRT_DIRECT_DOCUMENT, task b8ab4)
-                    Some("fetch") if req["hold"] == true => direct.as_ref().ok_or("mrt-api: direct fetch disabled".to_string())
-                        .and_then(|server| fetch::handle(&req, &mut net, &mut *stores)
-                            .and_then(|mut reply| server.hold(&req, &mut reply).map(|_| reply))),
-                    Some("fetch") => fetch::handle(&req, &mut net, &mut *stores),
                     Some("ws") => ws::handle(&req, &ws_net, &mut sockets.lock().unwrap(), &mut stores),
                     Some("env") => env::handle(&req),
                     Some("image") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
@@ -155,7 +186,6 @@ fn main() {
                     // the HTTP viewer's load for its copy as a job (B367): a slow image server must
                     // not hold this process, and with it the page's own requests, for seconds
                     Some("media") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
-                    Some("media") => fetch::media(&req, &mut net, &mut *stores),
                     Some("idb") => stores.get(&site, &top, ancestor).and_then(|s| databases.entry((site.clone(),top.clone(),ancestor,field("origin"))).or_default().handle(&req,s)),
                     Some("mediaType") => Ok(media::handle()),
                     Some("permissions") => stores.get(&site, &top, ancestor).and_then(|s| permissions::handle(&req, s)),

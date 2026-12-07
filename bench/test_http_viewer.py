@@ -1558,6 +1558,28 @@ class Runtime(unittest.TestCase):
                     body = b"<!doctype html><title>searched</title><p id=searched>searched</p>"
                     self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body)))
                     self.end_headers(); self.wfile.write(body); return
+                if self.path == "/cookie-pilot-set":
+                    # (task ba430) cookies from a response: one the page may read, one HttpOnly
+                    self.send_response(200); self.send_header("Content-Type", "text/plain")
+                    self.send_header("Set-Cookie", "fromfetch=1; Path=/")
+                    self.send_header("Set-Cookie", "httponly=1; Path=/; HttpOnly")
+                    self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+                    return
+                if self.path == "/cookie-pilot-ws":
+                    # (task ba430) a WebSocket whose handshake sets a cookie; held until the client closes
+                    key = self.headers.get("Sec-WebSocket-Key", "")
+                    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                    self.send_response(101); self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+                    self.send_header("Sec-WebSocket-Accept", accept); self.send_header("Set-Cookie", "fromws=1; Path=/")
+                    self.end_headers(); self.wfile.flush()
+                    self.connection.settimeout(10)
+                    try:
+                        while self.connection.recv(4096):
+                            pass
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                    return
                 if self.path == "/fetch-pilot-echo":
                     data = ("ok " + (self.headers.get("Cookie") or "")).encode()
                     self.send_response(200); self.send_header("Content-Type", "text/plain")
@@ -1661,6 +1683,8 @@ class Runtime(unittest.TestCase):
         if self._testMethodName == "test_direct_fetch_frame_load":
             page = "direct-fetch.html"
             (self.root / "ipc").mkdir()
+        if self._testMethodName == "test_direct_cookie":
+            page = "direct-cookie.html"
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
         if self._testMethodName == "test_browser_webgl_attached_timing":
@@ -1712,6 +1736,14 @@ class Runtime(unittest.TestCase):
                    MINI_DIR=str(self.root / "logs"), REALSITE_ARGS="--console")
         if self._testMethodName == "test_direct_fetch_frame_load":
             env.update(MRT_FETCH_TRACE="1", MRT_LOOP_TRACE="1", TMPDIR=str(self.root / "ipc"))
+            if "MRT_DIRECT_FETCH" in os.environ:
+                env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task ba430) direct document.cookie, the default: MRT_DIRECT_COOKIE=0 passed to every test
+        # runs the suite on the driver's route; the cookie test keeps its store for a restart
+        if "MRT_DIRECT_COOKIE" in os.environ:
+            env["MRT_DIRECT_COOKIE"] = os.environ["MRT_DIRECT_COOKIE"]
+        if self._testMethodName == "test_direct_cookie":
+            env.update(MRT_FETCH_TRACE="1", MRT_VIEWER_STORE=str(self.root / "store"))
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
         # (task f6d0a) the direct WebGL pilot, for the WebGL tests
@@ -1775,6 +1807,12 @@ class Runtime(unittest.TestCase):
             # (the test runs the driver itself, to its end: there is no viewer to wait for)
             self.driver = (command, env)
             return
+        self.launch = (command, env)
+        self.start_driver()
+
+    def start_driver(self):
+        """Start the driver of setUp's command and environment, and wait for its VIEWER_URL."""
+        command, env = self.launch
         self.started = time.perf_counter()
         self.proc = subprocess.Popen(command, env=env,
                                      stdout=subprocess.PIPE, stderr=self.stderr, text=True)
@@ -1979,6 +2017,7 @@ class Runtime(unittest.TestCase):
     def test_direct_fetch_frame_load(self):
         """Replay overlapping fetch and image jobs and check routing, policy and navigation."""
         route = "direct" if os.environ.get("MRT_DIRECT_FETCH", "1") == "1" else "driver"
+        cookie_route = "direct" if route == "direct" and os.environ.get("MRT_DIRECT_COOKIE", "1") == "1" else "driver"
         logs = self.root / "logs"
         def result(elements):
             return self.text(elements.get("result", {"c": []}))
@@ -2014,12 +2053,82 @@ class Runtime(unittest.TestCase):
         self.assertTrue(any(item["ok"] is False for item in images))
         self.assertNotIn("direct fetch:", main)
         stalls = [int(ms) for ms in re.findall(r"trace \d+: task (\d+) ms", main) if int(ms) >= 30]
+        # (task ba430) the top document's document.cookie calls, on the route MRT_DIRECT_COOKIE selects
+        cookies = sorted(float(ms) for ms in re.findall(rf"mrt-cookie-rtt {cookie_route} \w+ ([\d.]+)", main))
+        self.assertGreaterEqual(len(cookies), 109)
+        self.assertEqual(len(cookies), main.count("mrt-cookie-rtt"))
         page.sort()
         if os.environ.get("MRT_FETCH_BENCHMARK") == "1":
             print(json.dumps({"route": route, "calls": len(page), "p50_ms": statistics.median(page),
                               "p95_ms": page[(len(page) * 95 + 99) // 100 - 1],
+                              "cookie_route": cookie_route, "cookie_calls": len(cookies), "cookie_p50_ms": statistics.median(cookies),
+                              "cookie_p95_ms": cookies[(len(cookies) * 95 + 99) // 100 - 1], "cookie_block_ms": round(sum(cookies), 3),
                               "fetch_block_ms": round(sum(page), 3),
                               "tasks_ge_30_ms": len(stalls), "tasks_ge_30_total_ms": sum(stalls)}))
+
+    def test_direct_cookie(self):
+        """Task ba430: document.cookie on the route MRT_DIRECT_FETCH and MRT_DIRECT_COOKIE select:
+        reads and writes, a write then a fetch, cookies set by a fetch and by a WebSocket handshake,
+        a same-origin frame, another site's frame and the page's site under it (the foreign-ancestor
+        partition), a navigation, and a new driver on the same store. Run on both routes and compare
+        the COOKIE_COMPARE lines (printed with MRT_COOKIE_COMPARE=1)."""
+        direct = os.environ.get("MRT_DIRECT_FETCH", "1") == "1" and os.environ.get("MRT_DIRECT_COOKIE", "1") == "1"
+        route = "direct" if direct else "driver"
+        logs = self.root / "logs"
+        def logged(name, tag):
+            text = (logs / name).read_text() if (logs / name).exists() else ""
+            found = re.search(tag + r" (.*)", text)
+            return json.loads(found.group(1)) if found else None
+
+        self.until(lambda: logged("demo.log", "COOKIE_VALUES"), timeout=60)
+        values = logged("demo.log", "COOKIE_VALUES")
+        self.assertEqual(values["readWrite"], ["direct", "persist"])
+        self.assertEqual(values["writeThenFetch"], ["1", "2"])
+        self.assertEqual(values["fromFetch"], ["fromfetch"])
+        self.assertTrue(values["deleted"])
+        self.assertIs(values["fromWebSocket"], True)
+        frames = values["frames"]
+        self.assertEqual(frames["same"], {"seen": True, "names": ["direct", "framed", "fromfetch", "fromws", "persist"]})
+        self.assertEqual(frames["cross"], {"seen": False, "names": ["cross"]})
+        # GAPS B371: the frame runtime under another site's frame has no foreign-ancestor bit, on
+        # both routes, so it shares the page's jar (Firefox: seen False, names ["ancestor"] alone)
+        self.assertIs(frames["ancestor"]["seen"], True)
+        self.assertIn("ancestor", frames["ancestor"]["names"])
+        self.assertEqual([n for n in values["afterFrames"] if n != "ancestor"], ["direct", "framed", "fromfetch", "fromws", "persist"])
+        main = (logs / "demo.log").read_text()
+        times = [float(ms) for ms in re.findall(rf"mrt-cookie-rtt {route} \w+ ([\d.]+)", main)]
+        self.assertGreaterEqual(len(times), 12)
+        self.assertEqual(len(times), main.count("mrt-cookie-rtt"), "every call took the selected route")
+        frame_logs = "".join(f.read_text() for f in logs.glob("demo-frame*.log"))
+        self.assertIn(f"mrt-cookie-rtt {route} set", frame_logs)
+        self.assertEqual(frame_logs.count(f"mrt-cookie-rtt {route}"), frame_logs.count("mrt-cookie-rtt"))
+
+        session, batches = self.snapshot()
+        batches, elements = self.collect(session, lambda e: self.text(e.get("result", {"c": []})) == "cookies done", batches, limit=30)
+        self.assertEqual(self.text(elements["result"]), "cookies done")
+        self.send_input(session, batches[-1]["seq"], elements["next"])
+        self.navigated(session)
+        self.until(lambda: logged("demo-nav1.log", "COOKIE_NEXT"), timeout=30)
+        after_navigation = logged("demo-nav1.log", "COOKIE_NEXT")
+        self.assertEqual([n for n in after_navigation["names"] if n != "ancestor"], ["direct", "framed", "fromfetch", "fromws", "persist"])
+        self.assertIn(f"mrt-cookie-rtt {route} get", (logs / "demo-nav1.log").read_text())
+
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        summary = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertGreaterEqual(summary["requests"]["cookie"], len(times))
+        self.proc.stdout.close()
+        # a new driver on the same store: the persistent cookie is still there
+        self.start_driver()
+        self.until(lambda: logged("demo.log", "COOKIE_RESTART"), timeout=30)
+        restart = logged("demo.log", "COOKIE_RESTART")
+        self.assertIn("persist", restart["names"])
+        self.assertIn(f"mrt-cookie-rtt {route} get", (logs / "demo.log").read_text())
+        if os.environ.get("MRT_COOKIE_COMPARE") == "1":
+            times.sort()
+            print("COOKIE_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
+                                                  "calls": len(times), "rtt_p50_ms": statistics.median(times),
+                                                  "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
 
     def test_direct_webgl_values(self):
         """Task f6d0a: the page's WebGL answers with no viewer attached, on the route MRT_DIRECT_WEBGL

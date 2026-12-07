@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direct document.cookie fixture</title>
+<a id="next" href="?next">Next document</a>
+<output id="result">pending</output>
+<script>
+// Task ba430: document.cookie on the route MRT_DIRECT_COOKIE selects. The page logs what it read
+// (COOKIE_VALUES, then COOKIE_NEXT after the link, COOKIE_RESTART in a new driver with the same
+// store); the test compares the lines of the two routes.
+const query = new URLSearchParams(location.search);
+const result = document.querySelector("#result");
+const here = "http://localhost:" + location.port;
+const other = "http://127.0.0.1:" + location.port;
+const echo = () => fetch("/fetch-pilot-echo").then(r => r.text());
+const names = () => document.cookie.split("; ").filter(Boolean).map(c => c.split("=")[0]).sort();
+if (["same", "cross", "ancestor"].some(mode => query.has(mode))) {
+    // (a frame's document: the viewer test finds the page's #result and #next by id)
+    result.removeAttribute("id");
+    document.querySelector("#next").remove();
+}
+
+if (query.has("same")) {
+    // a same-origin frame: the page's jar both ways
+    const seen = document.cookie.includes("direct=1");
+    document.cookie = "framed=1; Path=/";
+    parent.postMessage({frame: "same", seen, names: names()}, "*");
+} else if (query.has("cross")) {
+    // another site's frame: its own partition under the page's top-level site
+    const seen = document.cookie.includes("direct=1");
+    document.cookie = "cross=1; Path=/";
+    addEventListener("message", e => { if (e.data && e.data.frame === "ancestor") parent.postMessage(e.data, "*"); });
+    const inner = document.createElement("iframe");
+    inner.src = "http://localhost:" + location.port + "/direct-cookie.html?ancestor";
+    document.body.append(inner);
+    parent.postMessage({frame: "cross", seen, names: names()}, "*");
+} else if (query.has("ancestor")) {
+    // the page's site under another site's frame: the foreign-ancestor partition
+    const seen = document.cookie.includes("direct=1");
+    document.cookie = "ancestor=1; Path=/";
+    parent.postMessage({frame: "ancestor", seen, names: names()}, "*");
+} else if (query.has("next")) {
+    console.log("COOKIE_NEXT " + JSON.stringify({names: names()}));
+    result.textContent = "next ok";
+} else if (document.cookie.includes("persist=1")) {
+    // a new driver on the same store (the test's restart)
+    console.log("COOKIE_RESTART " + JSON.stringify({names: names()}));
+    result.textContent = "restart ok";
+} else {
+    const out = {};
+    const frames = {};
+    const framesDone = new Promise(resolve => addEventListener("message", e => {
+        if (!e.data || !e.data.frame) return;
+        frames[e.data.frame] = {seen: e.data.seen, names: e.data.names};
+        if (frames.same && frames.cross && frames.ancestor) resolve();
+    }));
+    async function run() {
+        document.cookie = "direct=1; Path=/";
+        document.cookie = "persist=1; Max-Age=3600; Path=/";
+        out.readWrite = names();
+        // a write, then a fetch at once: the request carries it
+        document.cookie = "order=1; Path=/";
+        const first = echo();
+        document.cookie = "order=2; Path=/";
+        out.writeThenFetch = [await first, await echo()].map(v => /order=(\d)/.exec(v)?.[1] ?? null);
+        // a response's Set-Cookie, HttpOnly hidden
+        await fetch("/cookie-pilot-set");
+        out.fromFetch = names().filter(n => n.startsWith("fromfetch") || n === "httponly");
+        document.cookie = "order=; Max-Age=0; Path=/";
+        out.deleted = !names().includes("order");
+        // a WebSocket handshake's Set-Cookie
+        out.fromWebSocket = await new Promise(resolve => {
+            const ws = new WebSocket("ws://localhost:" + location.port + "/cookie-pilot-ws");
+            ws.onopen = () => { resolve(names().includes("fromws")); ws.close(); };
+            ws.onerror = () => resolve("error");
+        });
+        for (const [id, src] of [["same", "/direct-cookie.html?same"], ["cross", other + "/direct-cookie.html?cross"]]) {
+            const frame = document.createElement("iframe");
+            frame.id = id;
+            frame.src = src;
+            document.body.append(frame);
+        }
+        await framesDone;
+        out.frames = frames;
+        out.afterFrames = names();
+        console.log("COOKIE_VALUES " + JSON.stringify(out));
+        result.textContent = "cookies done";
+    }
+    run().catch(e => { result.textContent = "failed: " + e.message; });
+}
+</script>
