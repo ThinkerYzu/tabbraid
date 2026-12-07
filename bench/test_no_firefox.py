@@ -8,6 +8,7 @@ binary, no environment recording and an empty profile. All traffic goes to a loc
 import functools
 import http.server
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -160,6 +161,31 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
                 self.assertEqual(len(lines), count)
                 self.assertEqual(lines[-1], "done")
                 self.assertGreater(data["api_process"]["calls"].get("storage" if case == "storage" else "crypto", 0), 0)
+
+    def test_crypto_routes(self):
+        """Task 4ea38: the crypto case on the direct channel (MRT_DIRECT_FETCH=1, which headless runs
+        opt in to) logs what it logs through the launcher, keys imported again after forget included;
+        on the direct route no operation reaches the launcher's pipe to the API process."""
+        logs = {}
+        for route, overrides in (("driver", {}), ("direct", {"MRT_DIRECT_FETCH": "1"})):
+            with self.subTest(route=route):
+                result, data = self.run_page("crypto", MRT_FETCH_TRACE="1", **overrides)
+                self.assert_standalone(result, data)
+                text = (self.root / "logs" / "crypto.log").read_text()
+                logs[route] = next(json.loads(line.split("CASELOG ", 1)[1]) for line in text.splitlines() if "CASELOG " in line)
+                self.assertEqual(len(logs[route]), 100)
+                self.assertEqual(logs[route][-1], "done")
+                # (each operation and key reimport, traced with its route)
+                traced = re.findall(r"mrt-crypto-rtt (\w+) ", text)
+                self.assertGreaterEqual(len(traced), 85)
+                self.assertEqual(set(traced), {route})
+                if route == "direct":
+                    self.assertEqual(data["requests"]["crypto"], len(traced))
+                    self.assertEqual(data["api_process"]["calls"].get("crypto", 0), 0)
+                else:
+                    self.assertEqual(data["api_process"]["calls"]["crypto"], len(traced))
+        # (random output is logged by its length or by a round trip: the lines are the same)
+        self.assertEqual(logs["direct"], logs["driver"])
 
     def test_fetch_xhr_script_and_cookie(self):
         result, data = self.run_page("network")

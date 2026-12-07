@@ -92,8 +92,8 @@ pub struct Host {
     fetch_channels: std::collections::HashMap<u32, crate::direct_fetch::FetchChannel>,
     fetch_reports: Vec<String>,
     /// Calls made over the direct channels since the launcher last heard: live fetch jobs, image
-    /// jobs, document.cookie (task ba430)
-    direct_job_calls: [usize; 3],
+    /// jobs, document.cookie (task ba430), Web Crypto (task 4ea38)
+    direct_job_calls: [usize; 4],
     /// Bridge requests sent.
     pub bridge_calls: usize,
     /// The nodes the viewer's copy may need again since bridge.js last took them (`take_mirror_dirty`,
@@ -322,7 +322,7 @@ impl Host {
             bridge: false,
             fetch_channels: std::collections::HashMap::new(),
             fetch_reports: Vec::new(),
-            direct_job_calls: [0; 3],
+            direct_job_calls: [0; 4],
             bridge_calls: 0,
             mirror_dirty: Default::default(),
             mirror_overflow: false,
@@ -2894,7 +2894,8 @@ impl Host {
     /// newline, JSON escapes them): the bridge's channel, for bridge.js and for realsite's own requests
     /// (the steps of a merged event loop, DESIGN "Cross-origin frames in runtimes of their own").
     /// The standalone viewer sends marked live fetch and image jobs over a separate private channel,
-    /// and a window's document.cookie (MRT_DIRECT_COOKIE, task ba430).
+    /// and a window's document.cookie (MRT_DIRECT_COOKIE, task ba430) and Web Crypto operations
+    /// (MRT_DIRECT_CRYPTO, task 4ea38).
     pub fn bridge_request(&mut self, req: &str) -> String {
         let t = std::time::Instant::now();
         let marker = req.strip_prefix('!').and_then(|req| req.split_once(':'))
@@ -2916,9 +2917,11 @@ impl Host {
         let webgl = job == Some("webgl");
         let env = job == Some("env");
         static DIRECT_COOKIE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MRT_DIRECT_COOKIE").as_deref() == Ok("1"));
+        static DIRECT_CRYPTO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MRT_DIRECT_CRYPTO").as_deref() == Ok("1"));
         let cookie = job.is_some_and(|job| job.starts_with("cookie-"));
+        let crypto = job.is_some_and(|job| job.starts_with("crypto-"));
         let mut direct = job.is_some() && !env && *DIRECT && (!webgl || (*DIRECT_WEBGL && req.len() <= GL_DIRECT_LIMIT))
-            && (!cookie || *DIRECT_COOKIE);
+            && (!cookie || *DIRECT_COOKIE) && (!crypto || *DIRECT_CRYPTO);
         let image_job = job.is_some_and(|job| job.starts_with("image-"));
         let reply = if env {
             self.environment(req)
@@ -2941,15 +2944,16 @@ impl Host {
             })();
             match result {
                 Ok((report, reply)) => {
-                    self.direct_job_calls[if cookie { 2 } else { usize::from(image_job) }] += 1;
+                    self.direct_job_calls[if cookie { 2 } else if crypto { 3 } else { usize::from(image_job) }] += 1;
                     if report.trim_end() != "null" {
                         self.fetch_reports.push(report);
                     }
                     reply
                 }
-                Err(_) if cookie => {
+                Err(_) if cookie || crypto => {
                     // No answer: ask the launcher, whose reply (bridgeNew after a drop, or the
-                    // cookie) is the reference. A write that reached the API is made again, the same.
+                    // answer) is the reference. A cookie write that reached the API is made again,
+                    // the same; a key made again replaces the first under the same ids.
                     self.fetch_channels.remove(&document);
                     direct = false;
                     Self::driver_request(req, &mut self.fetch_reports, &mut self.direct_job_calls)
@@ -2970,7 +2974,8 @@ impl Host {
         };
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         if let Some(job) = job.filter(|_| *TRACE && !env) {
-            let (api, operation) = if webgl { ("webgl", "batch") } else if let Some(call) = job.strip_prefix("cookie-") { ("cookie", call) } else {
+            let (api, operation) = if webgl { ("webgl", "batch") } else if let Some(call) = job.strip_prefix("cookie-") { ("cookie", call) }
+                else if let Some(call) = job.strip_prefix("crypto-") { ("crypto", call) } else {
                 job.strip_prefix("image-").map_or(("fetch", job), |call| ("image", call))
             };
             eprintln!("mrt-{api}-rtt {} {operation} {ms:.3}", if direct { "direct" } else { "driver" });
@@ -3065,7 +3070,7 @@ impl Host {
     /// Send the queued direct-channel reports and call counts to the launcher now: a worker's, which
     /// has no wait exchange to carry them (an env reply's report may be all it has, task 3ff29).
     pub(crate) fn flush_direct_fetch_reports(&mut self) {
-        if self.direct_job_calls != [0; 3] || !self.fetch_reports.is_empty() || !ENV_CHANNEL.lock().unwrap().reports.is_empty() {
+        if self.direct_job_calls != [0; 4] || !self.fetch_reports.is_empty() || !ENV_CHANNEL.lock().unwrap().reports.is_empty() {
             let _ = Self::driver_request(r#"{"op":"directFetchReports"}"#, &mut self.fetch_reports, &mut self.direct_job_calls);
         }
     }
@@ -3073,19 +3078,19 @@ impl Host {
     fn driver_request(
         req: &str,
         reports: &mut Vec<String>,
-        calls: &mut [usize; 3],
+        calls: &mut [usize; 4],
     ) -> String {
         use std::io::{BufRead, Write};
         reports.append(&mut ENV_CHANNEL.lock().unwrap().reports);
         let mut stdout = std::io::stdout().lock();
-        let write = if *calls == [0; 3] && reports.is_empty() {
+        let write = if *calls == [0; 4] && reports.is_empty() {
             writeln!(stdout, "{req}")
         } else {
             let prefix = req.strip_suffix('}').expect("bridge request must be a JSON object");
             let reports = std::mem::take(reports);
-            let [fetch_calls, image_calls, cookie_calls] = std::mem::take(calls);
+            let [fetch_calls, image_calls, cookie_calls, crypto_calls] = std::mem::take(calls);
             let reports = reports.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join(",");
-            writeln!(stdout, "{prefix},\"directFetchCalls\":{fetch_calls},\"directImageCalls\":{image_calls},\"directCookieCalls\":{cookie_calls},\"directFetchReports\":[{reports}]}}")
+            writeln!(stdout, "{prefix},\"directFetchCalls\":{fetch_calls},\"directImageCalls\":{image_calls},\"directCookieCalls\":{cookie_calls},\"directCryptoCalls\":{crypto_calls},\"directFetchReports\":[{reports}]}}")
         };
         write.and_then(|_| stdout.flush()).expect("bridge: the driver went away");
         let mut line = String::new();

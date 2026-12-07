@@ -16,8 +16,9 @@
 //! replies carry bytes the page itself may not read. Such a connection serves only those jobs, and
 //! a runtime's connection never serves them.
 //!
-//! A runtime's synchronous API calls come here too (task ba430): `document.cookie` first, served by
-//! sync_api.rs as the launcher's forwarded call is, in the grant's partition.
+//! A runtime's synchronous API calls come here too, served by sync_api.rs as the launcher's
+//! forwarded call is, in the grant's partition: `document.cookie` (task ba430) and Web Crypto, whose
+//! keys the two routes share (task 4ea38).
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{env, fetch_jobs, store::Stores, surrogates, sync_api, webgl::GlThread, ws::Sockets};
+use crate::{env, fetch_jobs, store::Stores, surrogates, sync_api::{self, CryptoKeys}, webgl::GlThread, ws::Sockets};
 
 type Grants = Arc<Mutex<HashMap<String, (Instant, Value)>>>;
 
@@ -55,6 +56,7 @@ impl DirectFetch {
         stores: Arc<Mutex<Stores>>,
         sockets: Arc<Mutex<Sockets>>,
         gl: GlThread,
+        keys: CryptoKeys,
     ) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         let grants = Grants::default();
@@ -66,17 +68,18 @@ impl DirectFetch {
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (grants, held, jobs, stores, sockets, gl) = (
+                    let (grants, held, jobs, stores, sockets, gl, keys) = (
                         shared.clone(),
                         shared_held.clone(),
                         jobs.clone(),
                         stores.clone(),
                         sockets.clone(),
                         gl.clone(),
+                        keys.clone(),
                     );
                     let _ = std::thread::Builder::new()
                         .name("fetch-client".into())
-                        .spawn(move || serve(stream, &grants, &held, &jobs, &stores, &sockets, &gl));
+                        .spawn(move || serve(stream, &grants, &held, &jobs, &stores, &sockets, &gl, &keys));
                 }
             })?;
         Ok(Self(grants, held))
@@ -193,6 +196,7 @@ fn serve(
     stores: &Arc<Mutex<Stores>>,
     sockets: &Mutex<Sockets>,
     gl: &GlThread,
+    keys: &CryptoKeys,
 ) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -264,7 +268,7 @@ fn serve(
             Ok(req) if req["op"] == "webgl" => (Value::Null, webgl(req, &scope, gl)),
             Ok(req) if req["op"] == "env" => environment(&req, &scope),
             Ok(req) if req["op"].as_str().is_some_and(|op| sync_api::OPS.contains(&op)) => {
-                (Value::Null, synchronous(req, &scope, stores, sockets))
+                (Value::Null, synchronous(req, &scope, stores, sockets, keys))
             }
             Ok(req) => dispatch(req, &scope, jobs, stores, sockets, &token),
             Err(e) => (
@@ -327,26 +331,30 @@ fn environment(req: &Value, scope: &Value) -> (Value, Value) {
     (report, reply)
 }
 
-/// A synchronous API call of the connection's runtime (sync_api.rs, task ba430), in the partition
-/// of the grant's site and top-level site; `ancestor` is the request's, as on the launcher's route,
-/// which passes the window's foreign-ancestor bit on. A call made for an older bridge generation
-/// answers `bridgeNew`, as the launcher does. Only the launcher may copy a jar in (`call: sync`).
-/// The stores are locked for the call alone: it never waits on the network. No report: the runtime
-/// counts the calls for the launcher.
-fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>) -> Value {
+/// A synchronous API call of the connection's runtime (sync_api.rs: document.cookie, task ba430;
+/// Web Crypto, task 4ea38), in the partition of the grant's site and top-level site; `ancestor` is
+/// the request's, as on the launcher's route, which passes the window's foreign-ancestor bit on. A
+/// call made for an older bridge generation answers `bridgeNew`, as the launcher does. Only the
+/// launcher may copy a jar in (op cookie with a `call`: sync); a crypto request always names its
+/// `call`. Each op locks only its own state for the call: it never waits on the network. No report:
+/// the runtime counts the calls for the launcher.
+fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, keys: &CryptoKeys) -> Value {
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return json!({"bridgeNew": scope["gen"]});
     }
-    if !req["call"].is_null() {
+    if req["op"] == "cookie" && !req["call"].is_null() {
         return json!({"err": "mrt-api: the direct channel does not take this call", "gen": scope["gen"]});
     }
     surrogates::make_lossy(&mut req);
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
-    let mut stores = stores.lock().unwrap();
-    // (the cookies a WebSocket's handshake set since the last request, as the stdin loop takes them)
-    sockets.lock().unwrap().take_cookies(&mut stores);
-    match sync_api::call(&req, &mut stores) {
+    // (the cookies a WebSocket's handshake set since the last request, as the stdin loop takes them;
+    // the stores locked before the sockets, the order of every thread)
+    {
+        let mut stores = stores.lock().unwrap();
+        sockets.lock().unwrap().take_cookies(&mut stores);
+    }
+    match sync_api::call(&req, stores, keys) {
         Some(Ok(mut value)) => {
             value.sort_all_objects();
             json!({"ok": value, "gen": scope["gen"]})
@@ -537,7 +545,7 @@ mod tests {
         let stores = Arc::new(Mutex::new(Stores::default()));
         let sockets = Arc::new(Mutex::new(Sockets::default()));
         let gl = GlThread::spawn(stores.clone(), sockets.clone());
-        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores, sockets, gl).unwrap();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores, sockets, gl, CryptoKeys::default()).unwrap();
         let connect = |role: Value| {
             let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "role": role})).unwrap();
             let mut stream = UnixStream::connect(&path).unwrap();
@@ -590,7 +598,7 @@ mod tests {
         }
         let sockets = Arc::new(Mutex::new(Sockets::default()));
         let gl = GlThread::spawn(stores.clone(), sockets.clone());
-        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl).unwrap();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, CryptoKeys::default()).unwrap();
         let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 2})).unwrap();
         let mut stream = UnixStream::connect(&path).unwrap();
         writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
@@ -614,8 +622,63 @@ mod tests {
         assert!(ask(json!({"op": "cookie", "call": "sync", "cookies": []}))["err"].is_string());
         // the forwarded route's dispatch sees the same jar, and a write there is read here
         let forwarded = json!({"op": "cookie", "url": url, "site": "http://a.test", "top": "http://a.test", "value": "b=2; Path=/"});
-        assert_eq!(sync_api::call(&forwarded, &mut stores.lock().unwrap()).unwrap().unwrap(), Value::Null);
+        assert_eq!(sync_api::call(&forwarded, &stores, &CryptoKeys::default()).unwrap().unwrap(), Value::Null);
         assert_eq!(ask(read), json!({"ok": "a=1; b=2", "gen": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crypto_keys_are_shared_and_kept_by_the_granted_partition() {
+        // (task 4ea38) Web Crypto over a runtime's connection: the grant's site and top-level site,
+        // whatever the request says; one key table with the forwarded route (sync_api::call), so a
+        // key imported on either is used on the other; another partition does not have it
+        let dir = std::env::temp_dir().join(format!("mrt-direct-crypto-{:032x}", rand::random::<u128>()));
+        let path = dir.join("socket");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let keys = CryptoKeys::default();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, keys.clone()).unwrap();
+        let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 2})).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut ask = |req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            assert_eq!(report.trim_end(), "null");
+            serde_json::from_str::<Value>(&reply).unwrap()
+        };
+        let raw = json!({"$b": "AAECAwQFBgcICQoLDA0ODw==", "$t": "Uint8Array"});
+        let iv = json!({"$o": [["name", "AES-GCM"], ["iv", {"$b": "AAAAAAAAAAAAAAAA", "$t": "Uint8Array"}]]});
+        let data = json!({"$b": "aGk=", "$t": "Uint8Array"});
+        // a non-extractable key imported over the connection, naming another site
+        let import = json!({"op": "crypto", "call": "importKey", "site": "http://b.test", "top": "http://b.test", "gen": 2,
+                            "args": ["raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]], "keys": [], "newIds": ["t-1"]});
+        let imported = ask(import);
+        assert_eq!(imported["gen"], 2);
+        assert_eq!(imported["ok"]["result"]["$key"]["extractable"], false);
+        let encrypt = |site: &str| json!({"op": "crypto", "call": "encrypt", "site": site, "top": site,
+                                          "args": [iv, {"$k": "t-1"}, data], "keys": ["t-1"], "newIds": []});
+        let direct = ask(encrypt("http://b.test"));
+        assert!(direct["ok"]["result"]["$b"].is_string(), "{direct}");
+        // the forwarded route in the grant's partition has the key; in another partition it is missing
+        let forwarded = sync_api::call(&encrypt("http://a.test"), &stores, &keys).unwrap().unwrap();
+        assert_eq!(forwarded, direct["ok"]);
+        assert_eq!(sync_api::call(&encrypt("http://b.test"), &stores, &keys).unwrap().unwrap(), json!({"missing": ["t-1"]}));
+        // a key the forwarded route made is used over the connection
+        let generate = json!({"op": "crypto", "call": "generateKey", "site": "http://a.test", "top": "http://a.test",
+                              "args": [{"$o": [["name", "HMAC"], ["hash", "SHA-256"]]}, false, ["sign"]], "keys": [], "newIds": ["t-2"]});
+        assert!(sync_api::call(&generate, &stores, &keys).unwrap().unwrap()["result"]["$key"]["material"].is_object());
+        let sign = json!({"op": "crypto", "call": "sign", "args": ["HMAC", {"$k": "t-2"}, data], "keys": ["t-2"], "newIds": []});
+        assert_eq!(ask(sign.clone())["ok"]["result"]["$b"].as_str().map(str::len), Some(44));
+        // an older generation, then forget: every key of the partition gone, asked again by its material
+        assert_eq!(ask(json!({"op": "crypto", "call": "token", "gen": 1})), json!({"bridgeNew": 2}));
+        assert_eq!(ask(json!({"op": "crypto", "call": "forget"})), json!({"ok": null, "gen": 2}));
+        assert_eq!(ask(sign), json!({"ok": {"missing": ["t-2"]}, "gen": 2}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

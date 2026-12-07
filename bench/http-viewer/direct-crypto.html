@@ -1,0 +1,128 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direct Web Crypto fixture</title>
+<output id="result">pending</output>
+<script>
+// Task 4ea38: Web Crypto on the route MRT_DIRECT_CRYPTO selects. The page, a worker, a same-origin
+// frame and another site's frame import, generate, use and export keys, non-extractable ones
+// included, and hit the errors; then the page drops its bridge (__mrt.dropBridge: the API processes
+// end, a new generation starts) and every key is used again, imported again from the material the
+// runtime keeps. The page logs CRYPTO_VALUES; the test compares the lines of the routes. Random
+// output is logged by its length or a round trip.
+const query = new URLSearchParams(location.search);
+const result = document.querySelector("#result");
+const S = crypto.subtle;
+const enc = s => new TextEncoder().encode(s);
+const dec = b => new TextDecoder().decode(b);
+const hex = b => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, "0")).join("");
+const iv = new Uint8Array(12).fill(7);
+
+// One global's keys and their uses, before the drop (`first`) and after it (`again`). Kept as source
+// so the worker runs the same code.
+const KEYS = `
+const raw = new Uint8Array(16).map((_, i) => i);
+const outcome = async f => { try { return await f(); } catch (e) { return e.name; } };
+const keys = {};
+async function first() {
+    const out = {};
+    keys.aes = await S.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+    out.aes = [keys.aes.type, keys.aes.extractable, keys.aes.algorithm.name, keys.aes.usages.join()];
+    keys.sealed = await S.encrypt({name: "AES-GCM", iv}, keys.aes, enc("sealed"));
+    out.sealed = hex(keys.sealed);
+    out.exportNonExtractable = await outcome(() => S.exportKey("raw", keys.aes));
+    keys.hmac = await S.generateKey({name: "HMAC", hash: "SHA-256"}, false, ["sign", "verify"]);
+    keys.sig = await S.sign("HMAC", keys.hmac, enc("data"));
+    out.hmac = [keys.hmac.extractable, keys.sig.byteLength, await S.verify("HMAC", keys.hmac, keys.sig, enc("data"))];
+    out.exportGenerated = await outcome(() => S.exportKey("jwk", keys.hmac));
+    keys.open = await S.generateKey({name: "AES-GCM", length: 128}, true, ["encrypt", "decrypt"]);
+    keys.openRaw = hex(await S.exportKey("raw", keys.open));
+    out.open = [keys.openRaw.length, dec(await S.decrypt({name: "AES-GCM", iv}, keys.open, await S.encrypt({name: "AES-GCM", iv}, keys.open, enc("o"))))];
+    keys.ec = await S.generateKey({name: "ECDSA", namedCurve: "P-256"}, false, ["sign", "verify"]);
+    keys.ecSig = await S.sign({name: "ECDSA", hash: "SHA-256"}, keys.ec.privateKey, enc("m"));
+    out.ecdsa = [keys.ec.privateKey.extractable, keys.ec.publicKey.extractable, await S.verify({name: "ECDSA", hash: "SHA-256"}, keys.ec.publicKey, keys.ecSig, enc("m"))];
+    out.badLength = await outcome(() => S.importKey("raw", new Uint8Array(15), "AES-GCM", false, ["encrypt"]));
+    out.badUsage = await outcome(() => S.sign("HMAC", keys.aes, enc("m")));
+    out.digest = hex(await S.digest("SHA-256", enc("abc")));
+    return out;
+}
+async function again() {
+    const out = {};
+    out.decrypt = await outcome(async () => dec(await S.decrypt({name: "AES-GCM", iv}, keys.aes, keys.sealed)));
+    out.exportNonExtractable = await outcome(() => S.exportKey("raw", keys.aes));
+    out.verify = await outcome(() => S.verify("HMAC", keys.hmac, keys.sig, enc("data")));
+    out.sign = await outcome(async () => (await S.sign("HMAC", keys.hmac, enc("data"))).byteLength);
+    out.openSame = await outcome(async () => hex(await S.exportKey("raw", keys.open)) === keys.openRaw);
+    out.ecdsa = await outcome(() => S.verify({name: "ECDSA", hash: "SHA-256"}, keys.ec.publicKey, keys.ecSig, enc("m")));
+    out.ecSign = await outcome(async () => (await S.sign({name: "ECDSA", hash: "SHA-256"}, keys.ec.privateKey, enc("m"))).byteLength);
+    out.newImport = await outcome(async () => hex(await S.encrypt({name: "AES-GCM", iv},
+        await S.importKey("raw", raw, "AES-GCM", false, ["encrypt"]), enc("sealed"))) === hex(keys.sealed));
+    return out;
+}
+`;
+eval(KEYS);
+
+if (query.has("same") || query.has("cross")) {
+    // a frame's document: the viewer test finds the page's #result by id
+    result.removeAttribute("id");
+    const frame = query.has("same") ? "same" : "cross";
+    addEventListener("message", async e => {
+        if (e.data === "again") parent.postMessage({frame, again: await again()}, "*");
+    });
+    first().then(values => parent.postMessage({frame, secure: isSecureContext, first: values}, "*"),
+                 e => parent.postMessage({frame, first: "failed: " + e.message}, "*"));
+} else {
+    const out = {};
+    const frames = {};
+    const answers = {};
+    let wake = () => {};
+    addEventListener("message", e => {
+        if (!e.data || !e.data.frame) return;
+        (answers[e.data.frame] = answers[e.data.frame] || []).push(e.data);
+        wake();
+    });
+    const answer = (who, n) => new Promise(resolve => {
+        const check = () => { if ((answers[who] || []).length >= n) resolve(answers[who][n - 1]); };
+        const previous = wake;
+        wake = () => { previous(); check(); };
+        check();
+    });
+    const workerSource = `const S = crypto.subtle;
+const enc = s => new TextEncoder().encode(s);
+const dec = b => new TextDecoder().decode(b);
+const hex = b => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, "0")).join("");
+const iv = new Uint8Array(12).fill(7);
+${KEYS}
+onmessage = async e => postMessage({frame: "worker", [e.data]: await (e.data === "first" ? first() : again())});`;
+    async function run() {
+        out.first = await first();
+        const worker = new Worker(URL.createObjectURL(new Blob([workerSource], {type: "text/javascript"})));
+        worker.onmessage = e => { (answers.worker = answers.worker || []).push(e.data); wake(); };
+        worker.postMessage("first");
+        const iframes = {};
+        for (const [id, src] of [["same", "/direct-crypto.html?same"], ["cross", "http://127.0.0.1:" + location.port + "/direct-crypto.html?cross"]]) {
+            iframes[id] = document.createElement("iframe");
+            iframes[id].src = src;
+            document.body.append(iframes[id]);
+        }
+        frames.worker = {first: (await answer("worker", 1)).first};
+        for (const id of ["same", "cross"]) {
+            const reply = await answer(id, 1);
+            frames[id] = {secure: reply.secure, first: reply.first};
+        }
+        // the API processes end with the bridge: a new generation, no keys
+        out.dropped = typeof window.__mrt?.dropBridge === "function";
+        if (out.dropped) window.__mrt.dropBridge();
+        out.again = await again();
+        worker.postMessage("again");
+        frames.worker.again = (await answer("worker", 2)).again;
+        for (const id of ["same", "cross"]) {
+            iframes[id].contentWindow.postMessage("again", "*");
+            frames[id].again = (await answer(id, 2)).again;
+        }
+        out.frames = frames;
+        console.log("CRYPTO_VALUES " + JSON.stringify(out));
+        result.textContent = "crypto done";
+    }
+    run().catch(e => { console.log("CRYPTO_FAILED " + e.message); result.textContent = "failed: " + e.message; });
+}
+</script>

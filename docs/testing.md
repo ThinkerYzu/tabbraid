@@ -143,6 +143,21 @@ MRT_DIRECT_COOKIE=0 python3 bench/test_http_viewer.py
 
 `test_direct_cookie` loads `bench/http-viewer/direct-cookie.html`. It checks reads and writes, a write followed at once by a fetch, a deletion, a response's `Set-Cookie` with an `HttpOnly` cookie hidden, and a WebSocket handshake's `Set-Cookie`. It also checks a same-origin frame in both directions, and that another site's frame has its own jar. Under that frame, a frame of the page's site should get the foreign-ancestor partition. It gets the page's jar on both routes (GAPS B371). The test then follows a link and restarts the driver on the same store, and checks the cookies after each. With `MRT_FETCH_TRACE=1`, which the test sets, each runtime logs each call with its route and round trip. The test checks that every call took the selected route. The `COOKIE_COMPARE` lines of the routes must have the same `values`, `next` and `restart`. The frame-load fixture reads `document.cookie` eight times and writes it once between its fetch bursts. Its benchmark line adds the cookie calls' p50, p95 and total time. The native test checks that the grant sets the partition, the foreign-ancestor bit, the bridge generation, the refusal of a jar copy, and that both routes use one jar.
 
+### Direct Web Crypto
+
+Web Crypto uses the direct channel by default in the viewer. `MRT_DIRECT_CRYPTO=0` or `MRT_DIRECT_FETCH=0` selects the Python route. Run all three and compare the printed lines, then the headless crypto case on both routes:
+
+```sh
+for route in "MRT_DIRECT_CRYPTO=1" "MRT_DIRECT_CRYPTO=0" "MRT_DIRECT_FETCH=0"; do
+  env $route MRT_CRYPTO_COMPARE=1 python3 bench/test_http_viewer.py Runtime.test_direct_crypto
+done
+python3 bench/test_no_firefox.py NoFirefox.test_crypto_routes
+MRT_DIRECT_CRYPTO=0 python3 bench/test_http_viewer.py
+(cd mrt-api && cargo test --release direct_fetch)
+```
+
+`test_direct_crypto` loads `bench/http-viewer/direct-crypto.html`. The page, a worker, a same-origin frame and another site's frame each import, generate, use and export keys. This includes non-extractable keys, whose export is refused, and import and usage errors. The page then drops its bridge, which ends the API processes. Each global uses its keys again, which are imported again from the material the runtime kept. Every global must log the same values. With `MRT_FETCH_TRACE=1`, which the test sets, each call is logged with its route. Every call must take the selected route, except one call per runtime after the drop on the direct route: a connection to the ended process fails and that call asks the driver. The `CRYPTO_COMPARE` lines of the routes must have the same `values`. `test_crypto_routes` runs `bridge-cases/crypto.html` (100 lines, keys imported again after the API forgets them) headless through the driver and with `MRT_DIRECT_FETCH=1`, and requires the same lines. The native test checks that the grant sets the partition, that both routes share one key table, that another partition has none of its keys, and the bridge generation and `forget`.
+
 ## Held documents
 
 By default a viewer runtime takes its document from the API process that fetched it, over its direct channel, instead of reading a file the launcher wrote. This covers the first document, a window's first document and each navigation's document. `MRT_DIRECT_DOCUMENT=0` selects the file route, and every viewer test passes the variable on. Run the document suites on both routes:

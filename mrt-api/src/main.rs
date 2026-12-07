@@ -38,7 +38,6 @@ mod sync_api;
 mod webgl;
 mod ws;
 
-use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
@@ -82,16 +81,16 @@ fn main() {
         println!("{}", env::defaults());
         return;
     }
-    // the crypto keys of each partition (a site, under one top-level site); the cookie jars and
-    // localStorage, on disk, are the stores'
-    let mut keys: HashMap<(String, String), crypto::Keys> = HashMap::new();
+    // the crypto keys of each partition (a site, under one top-level site), which the direct channel
+    // uses too (sync_api.rs, task 4ea38); the cookie jars and localStorage, on disk, are the stores'
+    let keys = sync_api::CryptoKeys::default();
     let shared_stores = std::sync::Arc::new(std::sync::Mutex::new(store::Stores::default()));
     let fetch_jobs = Arc::new(Mutex::new(fetch_jobs::Jobs::default()));
     let sockets = Arc::new(Mutex::new(ws::Sockets::default()));
     // the page's WebGL contexts (GAPS B169), on their own thread, made at the first `webgl` request
     let gl = webgl::GlThread::spawn(shared_stores.clone(), sockets.clone());
     let direct = std::env::var_os("API_FETCH_SOCKET").map(|path| {
-        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone(), gl.clone())
+        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone(), gl.clone(), keys.clone())
             .expect("mrt-api: direct fetch socket")
     });
     let mut databases = std::collections::HashMap::<(String, String, bool, String), idb::State>::new();
@@ -136,8 +135,12 @@ fn main() {
                     }
                     continue;
                 }
-                // the cookies a WebSocket's handshake set since the last request
-                sockets.lock().unwrap().take_cookies(&mut shared_stores.lock().unwrap());
+                // the cookies a WebSocket's handshake set since the last request (the stores locked
+                // before the sockets, the order of every thread: ws.rs, direct_fetch.rs)
+                {
+                    let mut stores = shared_stores.lock().unwrap();
+                    sockets.lock().unwrap().take_cookies(&mut stores);
+                }
                 // A load that waits on the network takes the stores lock only while it reads or
                 // writes a partition's cookies (task ba430): a document's direct channel serves
                 // document.cookie from the same stores meanwhile.
@@ -162,10 +165,9 @@ fn main() {
                     }
                     continue;
                 }
-                let mut stores = shared_stores.lock().unwrap();
-                // document.cookie, as the direct channel serves it (sync_api.rs)
-                if let Some(r) = sync_api::call(&req, &mut stores) {
-                    drop(stores);
+                // document.cookie and Web Crypto, as the direct channel serves them (sync_api.rs),
+                // each holding only its own lock
+                if let Some(r) = sync_api::call(&req, &shared_stores, &keys) {
                     let reply = match r.map(|mut value| { value.sort_all_objects(); value }) {
                         Ok(v) => json!({ "ok": v }),
                         Err(e) => json!({ "err": e }),
@@ -175,8 +177,8 @@ fn main() {
                     }
                     continue;
                 }
+                let mut stores = shared_stores.lock().unwrap();
                 let r = match req.get("op").and_then(Value::as_str) {
-                    Some("crypto") => crypto::handle(&req, keys.entry((site, top)).or_default()),
                     Some("storage") => stores.get(&site, &top, ancestor).and_then(|s| storage::handle(&req, s)),
                     Some("fetch") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
                     Some("ws") => ws::handle(&req, &ws_net, &mut sockets.lock().unwrap(), &mut stores),

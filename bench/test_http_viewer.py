@@ -1685,6 +1685,8 @@ class Runtime(unittest.TestCase):
             (self.root / "ipc").mkdir()
         if self._testMethodName == "test_direct_cookie":
             page = "direct-cookie.html"
+        if self._testMethodName == "test_direct_crypto":
+            page = "direct-crypto.html"
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
         if self._testMethodName == "test_browser_webgl_attached_timing":
@@ -1744,6 +1746,13 @@ class Runtime(unittest.TestCase):
             env["MRT_DIRECT_COOKIE"] = os.environ["MRT_DIRECT_COOKIE"]
         if self._testMethodName == "test_direct_cookie":
             env.update(MRT_FETCH_TRACE="1", MRT_VIEWER_STORE=str(self.root / "store"))
+            if "MRT_DIRECT_FETCH" in os.environ:
+                env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task 4ea38) direct Web Crypto, likewise: MRT_DIRECT_CRYPTO=0 runs the suite on the driver's route
+        if "MRT_DIRECT_CRYPTO" in os.environ:
+            env["MRT_DIRECT_CRYPTO"] = os.environ["MRT_DIRECT_CRYPTO"]
+        if self._testMethodName == "test_direct_crypto":
+            env["MRT_FETCH_TRACE"] = "1"
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
         # (task f6d0a) the direct WebGL pilot, for the WebGL tests
@@ -2128,6 +2137,73 @@ class Runtime(unittest.TestCase):
             times.sort()
             print("COOKIE_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
                                                   "calls": len(times), "rtt_p50_ms": statistics.median(times),
+                                                  "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
+
+    def test_direct_crypto(self):
+        """Task 4ea38: Web Crypto on the route MRT_DIRECT_FETCH and MRT_DIRECT_CRYPTO select, in the
+        page, a worker, a same-origin frame and another site's frame (its own runtime and partition):
+        import, generate, use and export, non-extractable keys refused, errors; then the bridge is
+        dropped (a new API generation, no keys) and each global's keys are used again, imported again
+        from their material. Run on the routes and compare the CRYPTO_COMPARE lines (printed with
+        MRT_CRYPTO_COMPARE=1)."""
+        direct = os.environ.get("MRT_DIRECT_FETCH", "1") == "1" and os.environ.get("MRT_DIRECT_CRYPTO", "1") == "1"
+        route = "direct" if direct else "driver"
+        logs = self.root / "logs"
+        def logged(name, tag):
+            text = (logs / name).read_text() if (logs / name).exists() else ""
+            found = re.search(tag + r" (.*)", text)
+            return json.loads(found.group(1)) if found else None
+
+        self.until(lambda: logged("demo.log", "CRYPTO_VALUES") or logged("demo.log", "CRYPTO_FAILED"), timeout=60)
+        self.assertIsNone(logged("demo.log", "CRYPTO_FAILED"))
+        values = logged("demo.log", "CRYPTO_VALUES")
+        self.assertIs(values["dropped"], True)
+        first = values["first"]
+        self.assertEqual(first["aes"], ["secret", False, "AES-GCM", "encrypt,decrypt"])
+        self.assertEqual(first["exportNonExtractable"], "InvalidAccessError")
+        self.assertEqual(first["hmac"], [False, 32, True])
+        self.assertEqual(first["exportGenerated"], "InvalidAccessError")
+        self.assertEqual(first["open"], [32, "o"])
+        self.assertEqual(first["ecdsa"], [False, True, True])
+        self.assertEqual(first["badLength"], "DataError")
+        self.assertEqual(first["badUsage"], "InvalidAccessError")
+        self.assertEqual(first["digest"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        again = {"decrypt": "sealed", "exportNonExtractable": "InvalidAccessError", "verify": True, "sign": 32,
+                 "openSame": True, "ecdsa": True, "ecSign": 64, "newImport": True}
+        self.assertEqual(values["again"], again)
+        frames = values["frames"]
+        for who in ("worker", "same", "cross"):
+            with self.subTest(who=who):
+                # (the same key material everywhere: the same ciphertext)
+                self.assertEqual(frames[who]["first"], first)
+                self.assertEqual(frames[who]["again"], again)
+        self.assertEqual([frames["same"]["secure"], frames["cross"]["secure"]], [True, True])
+        def off_route(text):
+            # A connection to the API process the drop ended fails once: a worker's, and another
+            # runtime's (the page's bridgeDrop clears only its own windows' connections). That call
+            # asks the launcher, which answers bridgeNew; the retry connects again.
+            lines = [line for line in text.splitlines() if "mrt-crypto-rtt" in line and f"rtt {route} " not in line]
+            self.assertLessEqual(len(lines), 1 if direct else 0, lines)
+            return len(lines)
+        main = (logs / "demo.log").read_text()
+        times = [float(ms) for ms in re.findall(rf"mrt-crypto-rtt {route} \w+ ([\d.]+)", main)]
+        # (the page's and its worker's operations and reimports, and the same-origin frame's)
+        self.assertGreaterEqual(len(times), 60)
+        self.assertEqual(len(times) + off_route(main), main.count("mrt-crypto-rtt"))
+        self.assertIn(f"mrt-crypto-rtt {route} token", main)
+        frame_log = "".join(f.read_text() for f in logs.glob("demo-frame*.log"))
+        self.assertIn(f"mrt-crypto-rtt {route} importKey", frame_log)
+        self.assertEqual(frame_log.count(f"mrt-crypto-rtt {route}") + off_route(frame_log), frame_log.count("mrt-crypto-rtt"))
+
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        summary = json.loads((self.root / "result.json").read_text())["demo"]
+        if direct:
+            self.assertGreaterEqual(summary["requests"]["crypto"], len(times))
+        if os.environ.get("MRT_CRYPTO_COMPARE") == "1":
+            times.sort()
+            print("CRYPTO_COMPARE " + json.dumps({"route": route, "values": values, "calls": len(times),
+                                                  "rtt_p50_ms": statistics.median(times),
                                                   "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
 
     def test_direct_webgl_values(self):
