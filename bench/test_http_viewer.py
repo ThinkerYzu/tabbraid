@@ -1721,6 +1721,8 @@ class Runtime(unittest.TestCase):
             page = "media-before-viewer.html"
         if self._testMethodName == "test_browser_media":
             page = "media-demo.html"
+        if self._testMethodName == "test_browser_media_two_buffers":
+            page = "media-two-buffers.html"
         if self._testMethodName == "test_browser_media_large_replay":
             page = "media-large-replay.html"
         if self._testMethodName == "test_browser_media_audible_resume":
@@ -3561,6 +3563,11 @@ class Runtime(unittest.TestCase):
             browser.navigate(self.viewer_url)
             self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
             browser.switch_to_frame(browser.find_element("id", "page"))
+            # the page's own interface checks (SVGElement, SVGSVGElement for task 3caa0), mirrored
+            self.until(lambda: browser.execute_script('return document.getElementById("checks").textContent.endsWith("done")'))
+            checks = browser.execute_script('return document.getElementById("checks").textContent')
+            self.assertNotIn(" false", checks)
+            self.assertIn("svg DOMParser true", checks)
             browser.find_element("id", "fallback").click()
             self.until(lambda: browser.execute_script('return !!document.getElementById("search")'))
             search = browser.find_element("id", "search")
@@ -4630,6 +4637,32 @@ class Runtime(unittest.TestCase):
             print("RUNTIME MEDIA LOG", log.read_text()[-8000:], self.media_requests[-5:]); raise
         finally:
             firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_media_two_buffers(self):
+        # task 3caa0 (TikTok): a SourceBuffer added while another one's first append runs still
+        # gives the copy's element its track; before, Firefox decided the metadata on the audio
+        # buffer alone and the video never had a frame
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: browser.execute_script('return document.getElementById("log").textContent.includes("TWO_PLAYING")'), timeout=20)
+            self.assertNotIn("TWO_ERROR", browser.execute_script('return document.getElementById("log").textContent'))
+            self.until(lambda: browser.execute_script('const v=document.getElementById("mse");'
+                'return v.videoWidth>0&&v.getVideoPlaybackQuality().totalVideoFrames>0&&v.currentTime>0.5'), timeout=20)
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=10)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0, result)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_media(self):

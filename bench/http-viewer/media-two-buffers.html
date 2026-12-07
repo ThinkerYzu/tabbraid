@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8"><title>Second SourceBuffer during the first append</title>
+<video id="mse" muted width="320" height="180"></video><pre id="log"></pre>
+<script>
+// TikTok's player (task 3caa0): the audio SourceBuffer is added and given its first bytes, then
+// the video one is added while that append still runs. Firefox has both buffers before it decides
+// the metadata, so the element gets a video track; the viewer must not hold the second addSourceBuffer
+// back until the first append ends (then the metadata had audio only and no frame was ever decoded).
+const video=document.getElementById('mse');
+function log(s){document.getElementById('log').textContent+=s+'\n';console.log(s);}
+const once=(o,t)=>new Promise(resolve=>o.addEventListener(t,resolve,{once:true}));
+(async()=>{
+ const [a,v]=await Promise.all(['../bridge-cases/media-a.mp4','../bridge-cases/media-v.mp4'].map(f=>fetch(f).then(r=>r.arrayBuffer())));
+ const ms=new MediaSource(); video.src=URL.createObjectURL(ms); await once(ms,'sourceopen');
+ const sa=ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"'), doneA=once(sa,'updateend'); sa.appendBuffer(a);
+ const sv=ms.addSourceBuffer('video/mp4; codecs="avc1.42c01e"'), doneV=once(sv,'updateend'); sv.appendBuffer(v);
+ await Promise.all([doneA,doneV]); log('TWO_APPENDED '+sa.buffered.length+' '+sv.buffered.length);
+ if(video.readyState<3)await once(video,'canplay');
+ await video.play(); log('TWO_PLAYING');
+})().catch(e=>log('TWO_ERROR '+e));
+</script>

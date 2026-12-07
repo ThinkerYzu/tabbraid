@@ -83,10 +83,12 @@ enum ProtoSlot {
   SLOT_ELEMENT,
   SLOT_HTML_ELEMENT,
   SLOT_SVG_ELEMENT,
-  // SVG's <a> (SVGAElement.webidl) and its parent interface; the other per-tag SVG interfaces are not
-  // built, and no other element is an SVGGraphicsElement (GAPS B281)
+  // SVG's <a> (SVGAElement.webidl), <svg> (SVGSVGElement.webidl, members not built) and their parent
+  // interface; the other per-tag SVG interfaces are not built, and no other element is an
+  // SVGGraphicsElement (GAPS B281)
   SLOT_SVG_GRAPHICS_ELEMENT,
   SLOT_SVG_A_ELEMENT,
+  SLOT_SVG_SVG_ELEMENT,
   SLOT_CHARACTER_DATA,
   SLOT_TEXT,
   SLOT_COMMENT,
@@ -955,8 +957,10 @@ static bool ArgUTF8(JSContext* cx, JS::HandleValue v, std::string& out) {
 // element names, HTMLUnknownElement for any other unknown tag. SVG namespace reflectors inherit
 // SVGElement (SVGElement.webidl), enabling namespace checks during Vue mounting; an element in no
 // namespace or another one is an Element. An SVG <a> is an SVGAElement (task 2b4ea: SvelteKit's
-// router tests `instanceof SVGAElement` on every link); the other SVG-specific interfaces and
-// MathMLElement (MathML elements get HTMLElement) remain unimplemented (GAPS B281).
+// router tests `instanceof SVGAElement` on every link), an <svg> an SVGSVGElement (task 3caa0: TikTok's
+// sprite store tests `instanceof SVGSVGElement` while its app starts, and the ReferenceError stopped
+// the app); the other SVG-specific interfaces, SVGSVGElement's own members and MathMLElement (MathML
+// elements get HTMLElement) remain unimplemented (GAPS B281).
 static int ElementProtoSlot(uint32_t id) {
   static const std::unordered_map<std::string, int> tags = [] {
     std::unordered_map<std::string, int> m;
@@ -972,7 +976,11 @@ static int ElementProtoSlot(uint32_t id) {
   const char* s;
   size_t len;
   const int32_t ns = mrt_dom_name(tJs->host, id, &s, &len);
-  if (ns == NS_SVG) return len == 1 && s[0] == 'a' ? SLOT_SVG_A_ELEMENT : SLOT_SVG_ELEMENT;
+  if (ns == NS_SVG) {
+    if (len == 1 && s[0] == 'a') return SLOT_SVG_A_ELEMENT;
+    if (len == 3 && !memcmp(s, "svg", 3)) return SLOT_SVG_SVG_ELEMENT;
+    return SLOT_SVG_ELEMENT;
+  }
   if (ns == NS_MATHML) return SLOT_HTML_ELEMENT;
   // an element in any other namespace (or none) is an Element (NS_NewElement's generic element)
   if (ns != NS_HTML) return SLOT_ELEMENT;
@@ -7749,6 +7757,8 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
                        nullptr, SVGElement_constructor) ||
       !DefineInterface(cx, global, "SVGAElement", SLOT_SVG_A_ELEMENT, SLOT_SVG_GRAPHICS_ELEMENT, nullptr, nullptr, nullptr, nullptr,
                        SVGElement_constructor) ||
+      !DefineInterface(cx, global, "SVGSVGElement", SLOT_SVG_SVG_ELEMENT, SLOT_SVG_GRAPHICS_ELEMENT, nullptr, nullptr, nullptr,
+                       nullptr, SVGElement_constructor) ||
       !DefineInterface(cx, global, "CharacterData", SLOT_CHARACTER_DATA, SLOT_NODE, kCharacterDataProps, nullptr) ||
       !DefineInterface(cx, global, "Text", SLOT_TEXT, SLOT_CHARACTER_DATA, kSlottableProps, nullptr, nullptr, nullptr,
                        Text_constructor) ||
@@ -8866,6 +8876,7 @@ static const char* SlotInterface(int slot, int* aParent) {
     case SLOT_SVG_ELEMENT: *aParent = SLOT_ELEMENT; return "SVGElement";
     case SLOT_SVG_GRAPHICS_ELEMENT: *aParent = SLOT_SVG_ELEMENT; return "SVGGraphicsElement";
     case SLOT_SVG_A_ELEMENT: *aParent = SLOT_SVG_GRAPHICS_ELEMENT; return "SVGAElement";
+    case SLOT_SVG_SVG_ELEMENT: *aParent = SLOT_SVG_GRAPHICS_ELEMENT; return "SVGSVGElement";
     case SLOT_CHARACTER_DATA: *aParent = SLOT_NODE; return "CharacterData";
     case SLOT_TEXT: *aParent = SLOT_CHARACTER_DATA; return "Text";
     case SLOT_COMMENT: *aParent = SLOT_CHARACTER_DATA; return "Comment";

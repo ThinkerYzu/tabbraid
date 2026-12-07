@@ -4,6 +4,7 @@
 <svg id="parsed"><g id="group"></g><foreignObject><input id="inside"></foreignObject></svg>
 <div id="mount"><input id="fallback" type="search" aria-label="Search"></div>
 <output id="echo"></output>
+<pre id="checks"></pre>
 <script>
 window.__log = [];
 function check(name, value) { __log.push(name + ' ' + !!value); }
@@ -23,6 +24,16 @@ if (typeof SVGElement === 'function') {
   check('fragment SVG', holder.firstChild.firstChild instanceof SVGElement);
   check('HTML not SVG', !(document.getElementById('inside') instanceof SVGElement));
   check('HTML interface retained', document.getElementById('inside') instanceof HTMLInputElement);
+  // TikTok's sprite store (task 3caa0) tests the page's and a DOMParser-made root
+  check('SVGSVGElement exposed', typeof SVGSVGElement === 'function');
+  if (typeof SVGSVGElement === 'function') {
+    check('svg parsed', document.getElementById('parsed') instanceof SVGSVGElement);
+    check('svg fragment', holder.firstChild instanceof SVGSVGElement);
+    check('svg created', document.createElementNS('http://www.w3.org/2000/svg', 'svg') instanceof SVGSVGElement);
+    check('svg DOMParser', new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg"/>', 'image/svg+xml').documentElement instanceof SVGSVGElement);
+    check('g not svg', !(document.getElementById('group') instanceof SVGSVGElement));
+    check('svg graphics', Object.getPrototypeOf(SVGSVGElement.prototype) === SVGGraphicsElement.prototype);
+  }
   try { new SVGElement(); check('constructor rejects', false); }
   catch (e) { check('constructor rejects', e instanceof TypeError); }
 }
@@ -38,4 +49,6 @@ document.getElementById('fallback').addEventListener('focus', () => setTimeout((
   mount.appendChild(field);
 }, 0), {once: true});
 __log.push('done');
+// (the viewer copy mirrors this text, test_http_viewer.py test_browser_svg_search reads it)
+document.getElementById('checks').textContent = __log.join('\n');
 </script>

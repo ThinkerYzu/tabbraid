@@ -588,6 +588,30 @@ console.log(cs.opacity, kind(() => { cs.color = "red"; }), kind(() => getCompute
         ],
     ),
     (
+        // An SVG <svg> is an SVGSVGElement under SVGGraphicsElement (task 3caa0: TikTok's sprite
+        // store tests `instanceof SVGSVGElement` on a parsed and a DOMParser-made root while its app
+        // starts; the missing interface threw and the app never mounted). Its own members are GAPS B281;
+        // innerHTML-made ones (bridge.js) are in bench/bridge-cases/svg-element.html.
+        "SVGSVGElement",
+        r##"<svg id=s><rect id=r /></svg><script>
+        const SVG = "http://www.w3.org/2000/svg";
+        const s = document.getElementById("s"), r = document.getElementById("r");
+        console.log(typeof SVGSVGElement, Object.getPrototypeOf(SVGSVGElement.prototype) === SVGGraphicsElement.prototype,
+          SVGSVGElement.prototype.constructor === SVGSVGElement);
+        const parsed = new DOMParser().parseFromString('<svg xmlns="' + SVG + '"></svg>', "image/svg+xml").documentElement;
+        console.log(s instanceof SVGSVGElement, document.createElementNS(SVG, "svg") instanceof SVGSVGElement,
+document.createElementNS(SVG, "x:svg") instanceof SVGSVGElement, parsed instanceof SVGSVGElement);
+        console.log(r instanceof SVGSVGElement, document.createElement("svg") instanceof SVGSVGElement, s instanceof SVGGraphicsElement, s instanceof SVGElement);
+        try { new SVGSVGElement(); console.log("constructed"); } catch (e) { console.log(e.name); }
+        </script>"##,
+        &[
+            "function true true",
+            "true true true true",
+            "false false true true",
+            "TypeError",
+        ],
+    ),
+    (
         // CharacterData's editing methods (GAPS B115): UTF-16 offsets, clamped counts,
         // IndexSizeError past the length, argument conversion and errors, one characterData
         // record per edit with the old value

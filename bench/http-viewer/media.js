@@ -114,8 +114,14 @@ function lose(rec, message) {
   rec.current = null; rec.busy = false;
   queue.push({type:"media", k:"loss", ms:rec.id, message});
 }
+// Ops that leave a busy SourceBuffer alone: they run while another buffer's append or remove is
+// in flight, as the page issued them. TikTok adds its video SourceBuffer during the audio one's
+// first append; held back until that append ended, Firefox had decided the metadata on the audio
+// buffer alone and the video buffer never became a track (task 3caa0).
+const BESIDE = new Set(["addsb", "rmsb", "sbset", "changetype"]);
+const runsBeside = (rec, op) => !!rec.current && BESIDE.has(op.o) && op.sb !== rec.current.sb;
 function pump(rec) {
-  while (active && !rec.lost && rec.open && !rec.busy && rec.queue.length) {
+  while (active && !rec.lost && rec.open && rec.queue.length && (!rec.busy || runsBeside(rec, rec.queue[0]))) {
     const op = rec.queue.shift(); pendingOf(op).ops--;
     try { step(rec, op); } catch (e) {
       if (rec.replaying) lose(rec, e.name + ": " + e.message);
