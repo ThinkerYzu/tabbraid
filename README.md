@@ -27,7 +27,7 @@ Connect a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) clien
 
 ### Run from PyPI with uvx
 
-The PyPI wheel supports Linux x86_64 with glibc 2.39 or newer. It requires Python 3.11 or newer, Fontconfig, and system fonts.
+PyPI has the TabBraid 0.1.2 wheel for Linux x86_64 with glibc 2.39 or newer. Future stable releases built by the release workflow also publish a wheel for Apple Silicon on macOS 15 or later. Both wheels require Python 3.11 or newer, Fontconfig, and system fonts. For 0.1.2 on macOS, use the wheel from the separate GitHub Actions build once it passes. [macOS wheel instructions](docs/build.md#install-the-macos-wheel-from-github-actions)
 
 ```sh
 uvx tabbraid --mcp-stdio

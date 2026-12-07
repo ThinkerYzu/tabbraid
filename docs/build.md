@@ -95,12 +95,17 @@ Keep the engine cache while running source-built binaries. The macOS build links
 
 Run the [macOS Apple Silicon workflow](../.github/workflows/macos.yml) to build on GitHub's arm64 macOS 26 runner with the pinned source's required SDK. The workflow checks MCP stdio with a local fixture, uses Firefox to exercise shared MCP and viewer control across tab closure and reconnection, and audits a `macosx_15_0_arm64` wheel. The macOS 15 runner downloads the artifact and reruns both checks through `uvx` outside the checkout.
 
-To use the extracted wheel, install Fontconfig and run:
+### Install the macOS wheel from GitHub Actions
+
+Use macOS 15 or later on Apple Silicon with Python 3.11 or newer and Fontconfig. Once the workflow run passes, download and extract the `tabbraid-macos-arm64-wheel` artifact from the run page. If you are signed in with GitHub CLI, you can use the command below to download and extract the 0.1.2 wheel. [Apple Silicon build for v0.1.2](https://github.com/ThinkerYzu/tabbraid/actions/runs/47748571612)
 
 ```sh
 brew install fontconfig
-uvx --from ./tabbraid-0.1.1rc1-py3-none-macosx_15_0_arm64.whl tabbraid --mcp-stdio
+gh run download 47748571612 --repo ThinkerYzu/tabbraid --name tabbraid-macos-arm64-wheel
+uvx --from ./tabbraid-0.1.2-py3-none-macosx_15_0_arm64.whl tabbraid --mcp-stdio
 ```
+
+For a different run, use its run ID and the filename of its extracted wheel.
 
 The wheel includes SpiderMonkey and links the remaining native dependencies from macOS. The API process's EGL/GLES WebGL backend and the Linux memory-analysis tools (USS/PSS, glibc arena reports, and forced pageout) are unavailable on macOS. The viewer can use system fonts found by Fontconfig.
 
@@ -213,12 +218,14 @@ The release script remaps build paths, includes the Cargo and Rust toolchain not
 
 In [PyPI account publishing](https://pypi.org/manage/account/publishing/), add a pending GitHub Trusted Publisher with project `tabbraid`, owner `ThinkerYzu`, repository `tabbraid`, workflow `wheel.yml`, and environment `pypi`. Use an existing project publisher after the first release. [PyPI setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
-Choose a stable version, push a matching `vMAJOR.MINOR.PATCH` tag on a reviewed commit from public `master`, then publish its GitHub release. The workflow builds and tests the Linux x86_64 and macOS 15+ Apple Silicon wheels, uploads them to PyPI through Trusted Publishing, and verifies both digests against the public index. After the Linux PyPI install passes the MCP smoke tests, it attaches the same wheels to the GitHub release.
+Choose a stable version, push a matching `vMAJOR.MINOR.PATCH` tag on a reviewed commit from public `master` that includes the release workflow, then publish its GitHub release. The workflow builds and tests the Linux x86_64 and macOS 15+ Apple Silicon wheels, uploads them to PyPI through Trusted Publishing, and verifies both digests against the public index. After the Linux PyPI install passes the MCP smoke tests, it attaches the same wheels to the GitHub release.
 
-To publish both wheels to PyPI directly from a matching tag, dispatch the workflow with `publish` enabled:
+To publish both wheels to PyPI directly from a matching tag, set `version` to the release version and dispatch the workflow with `publish` enabled.
 
 ```sh
-gh workflow run wheel.yml --ref v0.1.0 -f version=0.1.0 -f publish=true
+gh workflow run wheel.yml --ref "v${version}" -f "version=${version}" -f publish=true
 ```
 
-Manual runs default to building and testing candidates. For those runs, both wheels are available as GitHub Actions artifacts.
+Manual runs default to building and testing candidates. Both wheels are available as GitHub Actions artifacts. Release assets are attached when the run starts from a GitHub release publication.
+
+If publishing or attachment fails after the builds passed, rerun the failed jobs in the same workflow run to reuse the tested wheels. The workflow accepts an existing file with the same digest and fails if the same wheel filename has a different digest.

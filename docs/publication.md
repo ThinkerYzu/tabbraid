@@ -40,7 +40,7 @@ For a release candidate, `tools/wheel-notices.py` collects notices and exact Car
 
 The candidate also retains licenses from vendored SpiderMonkey C++ components and Rust crates identified by the engine build's dependency files. The upstream MIT notices for `core_maths` and `wasm-tools` cover notices absent from Mozilla's vendored crate directories. [core_maths notice](https://github.com/robertbastian/core_maths/blob/aebff7f21370a6ce79bd49f4ceaf7c4bdd27849f/LICENSE) · [wasm-tools MIT notice](https://github.com/bytecodealliance/wasm-tools/blob/d4e317f22c3bace76cb3205003bcc34b4929037d/LICENSE-MIT)
 
-Before PyPI upload, review the candidate's dependency inventory and notices, verify that its exact TabBraid commit is publicly reachable, and confirm that the release workflow produced the tested artifact. [Release build instructions](build.md#build-a-linux-release-candidate)
+Before publishing the GitHub release, review the dependency inventories and notices for both wheel candidates and verify that their exact TabBraid commit is publicly reachable. The release workflow publishes the tested wheels to PyPI, verifies their digests there, and attaches the same files to the GitHub release. [Release instructions](build.md#publish-release-wheels)
 
 ## Initial snapshot validation
 
