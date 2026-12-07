@@ -58,8 +58,9 @@ MRT_ADB=1           the runtime on a phone (task 6da8, bench/mrt_phone.py): real
 VIEWER_HTTP=127.0.0.1:8765  keep one runtime alive and serve an attachable HTTP viewer (ONLY=name).
                     Implies NO_FIREFOX=1 and API_PROCESS=all; open the printed VIEWER_URL in any browser.
 MRT_DIRECT_FETCH=0  route the standalone viewer’s fetch and image jobs through Python. Headless-only runs opt in with 1.
-MRT_DIRECT_WEBGL=1  pilot (task f6d0a): the standalone viewer runtime's WebGL batches run in its API process over the
-                    direct channel; the batches still reach the viewer, after the answer, to be drawn.
+MRT_DIRECT_WEBGL=0  send the standalone viewer runtime's WebGL batches through the launcher, which waits for the
+                    viewer's reply. By default they run in the API process over the direct channel (task bd856) and
+                    reach the viewer after the answer, to be drawn.
 MRT_DIRECT_DOCUMENT=1  pilot (task b8ab4): a viewer navigation's document stays in its API process and the new
                     runtime takes it over the direct channel, instead of the driver writing it to a file.
 MRT_DIRECT_ENV=1  pilot (task 3ff29): a viewer runtime asks env of its API process over a connection the driver
@@ -1304,8 +1305,9 @@ API_ROUTED = api_routed()
 DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH", "1" if VIEWER_HTTP else "0") == "1"
 # The held-document pilot (task b8ab4): viewer navigations only, on the direct channel
 DIRECT_DOCUMENT = DIRECT_FETCH and VIEWER_HTTP and os.environ.get("MRT_DIRECT_DOCUMENT") == "1"
-# The direct WebGL pilot (task f6d0a): viewer runs whose API process has the contexts
-DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and os.environ.get("MRT_DIRECT_WEBGL") == "1"
+# Direct WebGL batches (pilot f6d0a, default since task bd856): viewer runs whose API process has
+# the contexts; MRT_DIRECT_WEBGL=0 keeps the launcher's route
+DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and os.environ.get("MRT_DIRECT_WEBGL", "1") == "1"
 # The direct environment pilot (task 3ff29): viewer runtimes ask env over a grant made at their start
 DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV") == "1"
 # The direct media pilot (task 2b7f7): the viewer's /media/ loads over the launcher's own connection

@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>WebGL batches while a viewer is attached</title>
+<canvas id="surface" width="16" height="16"></canvas>
+<button id="start">Start</button><pre id="state">idle</pre>
+<script>
+// Task bd856: a fixed run of frames, one WebGL batch each, drawn after the viewer clicks Start,
+// to time the page's batches with a viewer attached. Every tenth frame also reads a pixel back
+// (a synchronous call, sent in the middle of its task). The last frame is blue.
+const FRAMES = 300;
+const canvas = document.getElementById('surface');
+const gl = canvas.getContext('webgl', {preserveDrawingBuffer:true, antialias:false});
+if (!gl) throw new Error('No context');
+function shader(type, source) {
+ const s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s);
+ return s;
+}
+const p = gl.createProgram();
+gl.attachShader(p, shader(gl.VERTEX_SHADER, 'attribute vec2 position; void main(){gl_Position=vec4(position,0.,1.);}'));
+gl.attachShader(p, shader(gl.FRAGMENT_SHADER, 'precision mediump float; uniform vec4 color; void main(){gl_FragColor=color;}'));
+gl.bindAttribLocation(p, 0, 'position'); gl.linkProgram(p); gl.useProgram(p);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+const color = gl.getUniformLocation(p,'color');
+gl.viewport(0,0,16,16); gl.uniform4f(color,1,0,0,1); gl.drawArrays(gl.TRIANGLES,0,3);
+let frame = 0, t0 = 0;
+const pixel = new Uint8Array(4);
+function step() {
+ const last = ++frame === FRAMES;
+ gl.uniform4f(color, last ? 0 : frame % 2, 0, last ? 1 : 1 - frame % 2, 1);
+ gl.drawArrays(gl.TRIANGLES,0,3);
+ if (frame % 10 === 0) gl.readPixels(8,8,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+ if (!last) { setTimeout(step, 0); return; }
+ const ms = performance.now() - t0;
+ document.getElementById('state').textContent = 'done';
+ console.log('WEBGL_ANIM_DONE ' + FRAMES + ' ' + ms.toFixed(1));
+}
+document.getElementById('start').onclick = () => {
+ if (frame) return;
+ document.getElementById('state').textContent = 'running';
+ console.log('WEBGL_ANIM_START');
+ t0 = performance.now(); step();
+};
+console.log('WEBGL_READY');
+</script>

@@ -1657,6 +1657,8 @@ class Runtime(unittest.TestCase):
             (self.root / "ipc").mkdir()
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
+        if self._testMethodName == "test_browser_webgl_attached_timing":
+            page = "webgl-anim.html"
         if self._testMethodName.startswith("test_direct_env"):
             page = "nav-env"
         if self._testMethodName.startswith("test_frame_flood_"):
@@ -1705,8 +1707,12 @@ class Runtime(unittest.TestCase):
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
         # (task f6d0a) the direct WebGL pilot, for the WebGL tests
-        if "webgl" in self._testMethodName and "MRT_DIRECT_WEBGL" in os.environ:
-            env.update(MRT_DIRECT_WEBGL=os.environ["MRT_DIRECT_WEBGL"], MRT_FETCH_TRACE="1")
+        if "webgl" in self._testMethodName:
+            env["MRT_FETCH_TRACE"] = "1"
+            if "MRT_DIRECT_WEBGL" in os.environ:
+                env["MRT_DIRECT_WEBGL"] = os.environ["MRT_DIRECT_WEBGL"]
+        if self._testMethodName == "test_browser_webgl_attached_timing":
+            env["MRT_LOOP_TRACE"] = "1"
         if self._testMethodName == "test_direct_webgl_values":
             env["VIEWER_GL_MAX_BATCHES"] = "150"
         # (task 3ff29) the direct environment pilot, its replies written to the runtimes' logs; the
@@ -2004,7 +2010,7 @@ class Runtime(unittest.TestCase):
         """Task f6d0a: the page's WebGL answers with no viewer attached, on the route MRT_DIRECT_WEBGL
         selects; the replay journal's overflow loses the context and the page restores it. Run on
         both routes and compare the WEBGL_VALUES lines (printed with MRT_WEBGL_COMPARE=1)."""
-        route = "direct" if os.environ.get("MRT_DIRECT_WEBGL") == "1" else "driver"
+        route = "direct" if os.environ.get("MRT_DIRECT_WEBGL", "1") == "1" else "driver"
         log = self.root / "logs" / "demo.log"
         self.until(lambda: log.exists() and "WEBGL_DONE" in log.read_text(), timeout=60)
         text = log.read_text()
@@ -3510,8 +3516,59 @@ class Runtime(unittest.TestCase):
         self.assertGreater(result["viewer"]["webgl_replays"], 0)
         self.assertFalse(result["unsupported_ops"])
         # (task f6d0a) every batch took the route MRT_DIRECT_WEBGL selects
-        direct = os.environ.get("MRT_DIRECT_WEBGL") == "1"
+        direct = os.environ.get("MRT_DIRECT_WEBGL", "1") == "1"
         self.assertEqual(result["viewer"]["webgl_direct"], result["viewer"]["webgl_native"] if direct else 0)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_webgl_attached_timing(self):
+        """Task bd856: 300 WebGL batches drawn while a Firefox viewer is attached, on the route
+        MRT_DIRECT_WEBGL selects. The viewer must show the last frame. With MRT_WEBGL_BENCHMARK=1,
+        print the batches' round trips and the page's tasks of 30 ms or more during the run."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        route = "direct" if os.environ.get("MRT_DIRECT_WEBGL", "1") == "1" else "driver"
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "WEBGL_READY" in log.read_text())
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "webgl.force-enabled": True, "webgl.disabled": False,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        sample = '''const c=document.getElementById("page").contentDocument.getElementById("surface");
+          if(!c) return null;const gl=c.getContext("webgl"); if(!gl) return null;
+          const p=new Uint8Array(4);gl.readPixels(8,8,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);return Array.from(p);'''
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(sample) == [255,0,0,255])
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            started = time.monotonic()
+            browser.find_element("id", "start").click()
+            browser.switch_to_frame()
+            self.until(lambda: "WEBGL_ANIM_DONE" in log.read_text(), timeout=120)
+            wall = time.monotonic() - started
+            self.until(lambda: browser.execute_script(sample) == [0,0,255,255])
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {}); self.proc.wait(timeout=10)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0)
+        self.assertEqual(result["viewer"]["webgl_direct"], result["viewer"]["webgl_native"] if route == "direct" else 0)
+        text = log.read_text()
+        run = text[text.index("WEBGL_ANIM_START"):text.index("WEBGL_ANIM_DONE")]
+        times = sorted(float(ms) for ms in re.findall(rf"mrt-webgl-rtt {route} batch ([\d.]+)", run))
+        self.assertNotIn("mrt-webgl-rtt " + ("driver" if route == "direct" else "direct"), text)
+        # (each of the 30 pixel reads sends its batch; the frames' draws share the batch sent at
+        # the runtime's next event-loop wait)
+        self.assertGreaterEqual(len(times), 30)
+        stalls = [int(ms) for ms in re.findall(r"trace \d+: task (\d+) ms", run) if int(ms) >= 30]
+        if os.environ.get("MRT_WEBGL_BENCHMARK") == "1":
+            print("WEBGL_ATTACHED " + json.dumps({"route": route, "batches": len(times),
+                  "p50_ms": statistics.median(times), "p95_ms": times[(len(times) * 95 + 99) // 100 - 1],
+                  "max_ms": times[-1], "total_ms": round(sum(times), 1), "wall_s": round(wall, 2),
+                  "page_ms": float(re.search(r"WEBGL_ANIM_DONE \d+ ([\d.]+)", text).group(1)),
+                  "tasks_ge_30_ms": len(stalls), "tasks_ge_30_total_ms": sum(stalls)}))
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_canvas2d(self):

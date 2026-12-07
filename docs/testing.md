@@ -145,18 +145,19 @@ python3 bench/test_http_viewer.py Runtime.test_navigation_held_document_refused
 
 ## Direct WebGL batches
 
-`MRT_DIRECT_WEBGL=1` selects a pilot route for the viewer runtime's WebGL batches. The runtime sends each batch over its direct channel to the API process, which runs it on the same WebGL thread as the launcher's forwarded batches. The runtime then hands the batch to the launcher for the viewer to draw. The pilot needs the direct channel and native WebGL, both the viewer default. Run both routes and compare the printed values:
+The standalone viewer and its MCP modes run the page runtime's WebGL batches in the API process over the direct channel, on the same WebGL thread as batches the launcher forwards. The runtime then hands each batch to the launcher for the viewer to draw. `MRT_DIRECT_WEBGL=0` selects the launcher route, which waits for the viewer's reply to each batch. Headless-only runs keep the launcher route. Run both routes and compare the printed values. The browser cases need Marionette, so run them with `./mach python` from a Firefox source tree:
 
 ```sh
-for route in 0 1; do
+for route in 1 0; do
   MRT_DIRECT_WEBGL=$route MRT_WEBGL_COMPARE=1 python3 bench/test_http_viewer.py Runtime.test_direct_webgl_values
-  MRT_DIRECT_WEBGL=$route VIEWER_BROWSER=1 FIREFOX_BIN=/path/to/firefox xvfb-run -a .venv/bin/python \
-    bench/test_http_viewer.py Runtime.test_browser_webgl
+  (cd /path/to/firefox && MRT_DIRECT_WEBGL=$route MRT_WEBGL_BENCHMARK=1 VIEWER_BROWSER=1 FIREFOX_BIN=/path/to/firefox \
+    xvfb-run -a ./mach python /path/to/tabbraid/bench/test_http_viewer.py \
+    Runtime.test_browser_webgl Runtime.test_browser_webgl_attached_timing)
 done
 python3 bench/test_http_viewer.py Protocol.test_webgl_direct_record
 ```
 
-`test_direct_webgl_values` runs `bench/http-viewer/webgl-direct.html` with no viewer attached. The page reads WebGL 1 and 2 parameters, errors, shader and program state, active uniforms, pixels, a texture, `toDataURL`, a 256 by 256 upload, a lost and restored context, and a journal overflow with `VIEWER_GL_MAX_BATCHES=150`. The `WEBGL_COMPARE` lines of the two routes must have the same `values`. `test_browser_webgl` checks the viewer's pixels before and after attachment, a draw while detached, replay into a new tab and a context lost in the viewer browser. Both tests check that every batch took the selected route. The protocol case checks the journal itself: no wait for a viewer, live jobs versus replays, a journal cleared under a running job, and overflow.
+`test_direct_webgl_values` runs `bench/http-viewer/webgl-direct.html` with no viewer attached. The page reads WebGL 1 and 2 parameters, errors, shader and program state, active uniforms, pixels, a texture, `toDataURL`, a 256 by 256 upload, a lost and restored context, and a journal overflow with `VIEWER_GL_MAX_BATCHES=150`. The `WEBGL_COMPARE` lines of the two routes must have the same `values`. `test_browser_webgl` checks the viewer's pixels before and after attachment, a draw while detached, replay into a new tab and a context lost in the viewer browser. `test_browser_webgl_attached_timing` runs `bench/http-viewer/webgl-anim.html` with the viewer attached: 300 frames and 30 pixel reads after a viewer click, about 90 batches. The viewer must show the last frame. With `MRT_WEBGL_BENCHMARK=1` it prints a `WEBGL_ATTACHED` line with the batches' round trips and the page's tasks of 30 ms or more. The browser tests and `test_direct_webgl_values` check that every batch took the selected route. The protocol case checks the journal itself: no wait for a viewer, live jobs versus replays, a journal cleared under a running job, and overflow.
 
 ## Direct environment replies
 
