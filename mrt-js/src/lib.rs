@@ -5,6 +5,7 @@
 pub mod flushrec;
 // zlib-rs's C API (the MOZ_Z_ symbols the C++ layer's CompressionStream calls), linked in
 extern crate libz_rs_sys;
+mod direct_fetch;
 mod host;
 pub mod procmem;
 mod worker;

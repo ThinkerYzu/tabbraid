@@ -138,6 +138,7 @@
   // ---- the bridge ----
 
   const calls = share("calls", () => ({}));
+  let fetchDocument = 0;
   // The window's own context in the bridge tab, which the driver serves its requests in: a frame
   // window of another origin than the runtime's first window has one of its own (its cookies and
   // storage partition; SPEC decision 19), a frame window of its parent's origin uses its parent's.
@@ -266,7 +267,12 @@
     else if (op === "env") req = { ...req, secure: global.isSecureContext, isolated: global.crossOriginIsolated };
     // the wait for the answer is not the page's time (prelude.js clockNow): Firefox answers in process
     const sent = bridgeWallNow();
-    const answer = __mrtBridge(bridgeEncode(req));
+    const liveFetch = op === "fetch" && (req.call === "start" || req.call === "poll" || req.call === "cancel");
+    if (liveFetch && !fetchDocument) {
+      const documents = share("fetchDocuments", () => ({next: 0}));
+      fetchDocument = ++documents.next;
+    }
+    const answer = __mrtBridge((liveFetch ? "!" + req.call + "/" + fetchDocument + ":" : "") + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);
     if (reply && bridgeOwn(reply, "bridgeNew") && reply.bridgeNew !== undefined) {
@@ -12947,7 +12953,13 @@
     frameRemoved(el) { replaceCrossOriginFrame(el); },
     // (the C++ layer's CloseWindow) this window is gone, a removed frame's or a navigated one's: the
     // cross-origin frames it opened go with it
-    windowClosed() { for (const el of [...crossFrames.values()]) replaceCrossOriginFrame(el); },
+    windowClosed() {
+      if (fetchDocument) {
+        __mrtBridge("!close/" + fetchDocument + ":{}");
+        fetchDocument = 0;
+      }
+      for (const el of [...crossFrames.values()]) replaceCrossOriginFrame(el);
+    },
   });
   function openCrossOriginFrame(el, url, unblock, time) {
     const { width, height } = frameSize(el);

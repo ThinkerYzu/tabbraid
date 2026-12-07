@@ -114,6 +114,20 @@ The socket carries the same calls with about a fifth of the bytes when idle and 
 
 `bench/http_viewer.py` owns transport; `bench/http-viewer/viewer.js` adapts the browser; `mrt-js/glue/bridge.js` and `mrt-js/src/bin/realsite.rs` own runtime mirroring and input. See [viewer operation](viewer.md) for supported behavior and [architecture](architecture.md) for process responsibilities.
 
+## Direct fetch pilot
+
+Set `MRT_DIRECT_FETCH=1` when launching the standalone viewer to route fetch job start, poll and cancel directly from the runtime to its existing API process. The launcher still loads navigation documents, handles other bridge calls and supervises both processes. Run with `MRT_DIRECT_FETCH=0` for the default Python-routed path. The opt-in also works with the standalone MCP launch modes.
+
+Run both paths against the checked-in frame-load fixture after building both release binaries:
+
+```sh
+MRT_DIRECT_FETCH=0 MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py Runtime.test_direct_fetch_frame_load
+MRT_DIRECT_FETCH=1 MRT_FETCH_BENCHMARK=1 python3 bench/test_http_viewer.py Runtime.test_direct_fetch_frame_load
+(cd mrt-api && cargo test --release fetch_jobs)
+```
+
+The fixture checks concurrent fetches from 16 cross-site frame runtimes, cookie isolation, a CORS failure, cancellation, pending work during a navigation, fetch from the replacement document and socket directory cleanup. It reports the top-level document's fetch call p50 and p95, total time blocked on fetch calls, and task count and wall time at or above 30 ms. Compare alternating runs under the same host load. The native job suite checks that closing a direct connection revokes its handles and removes its queued jobs. Already-running transfers retain their existing fetch deadline.
+
 ## Service discovery runs
 
 `tools/discovery_run.py` writes the private records of a service discovery run (a plain-Firefox reference journey, then the same journey in the standalone viewer): run manifest and step results, timestamped events, screenshots, URLs, DOM, consoles, the identity of the runtime and API binaries actually running, and the launcher's logs, copied before cleanup. Runs live in `$XDG_DATA_HOME/mini-runtime/discovery/runs/`, outside the repository. Its module docstring lists the CLI (`recover`, `link-bug`, `report`, `check`).

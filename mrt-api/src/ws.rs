@@ -315,6 +315,8 @@ impl Sockets {
         Ok(json!({ "id": id, "url": url.as_str(), "events": events }))
     }
 
+    pub fn is_empty(&self) -> bool { self.open.is_empty() }
+
     /// Stores the Set-Cookie lines of the handshakes answered since the last call (the cookies a
     /// WebSocket's 101 sets, as Firefox's parent does for any response)
     pub fn take_cookies(&mut self, stores: &mut Stores) {

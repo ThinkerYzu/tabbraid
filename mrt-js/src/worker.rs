@@ -141,6 +141,8 @@ fn worker_main(config: String, global: GlobalOptions, shared: bool, at: f64, ech
     page.eval(&format!("__mrt.workerStart({}, {at}, {missing_log})", crate::js_string(&config)), "worker");
     let mut info = String::new();
     let reply = |page: &mut Page, info: String| {
+        // Workers have no wait exchange to carry their final fetch diagnostics.
+        page.host_mut().flush_direct_fetch_reports();
         let out = std::mem::take(&mut page.host_mut().worker_out);
         let closed = page.eval_number("__mrt.workerClosed() ? 1 : 0", "worker") == 1.0;
         let next = page.eval_number("__mrt.nextTimerTime()", "worker");

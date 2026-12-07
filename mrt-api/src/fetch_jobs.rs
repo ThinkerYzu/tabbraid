@@ -14,10 +14,10 @@ const LIMIT: usize = 16;
 const HOST_LIMIT: usize = 6;
 // Handles a page may hold before a start is refused; only a page that never polls gets here.
 const PENDING_LIMIT: usize = 4096;
-type Owner = (String, String, bool, String);
-fn owner(req: &Value) -> Owner {
+type Owner = (String, String, bool, String, Option<String>);
+fn owner(req: &Value, connection: Option<&str>) -> Owner {
     let text = |k: &str| req[k].as_str().unwrap_or("").to_owned();
-    (text("site"), text("top"), req["ancestor"].as_bool().unwrap_or(false), text("origin"))
+    (text("site"), text("top"), req["ancestor"].as_bool().unwrap_or(false), text("origin"), connection.map(str::to_owned))
 }
 fn host(req: &Value) -> String {
     let url = url::Url::parse(req["url"].as_str().unwrap_or(""));
@@ -28,7 +28,7 @@ struct Job {
     owner: Owner,
     // Set when a worker takes the request; a queued job does not expire.
     started: Arc<OnceLock<Instant>>,
-    answer: mpsc::Receiver<Answer>,
+    answer: Arc<Mutex<mpsc::Receiver<Answer>>>,
 }
 struct Request {
     id: String,
@@ -117,6 +117,19 @@ impl Jobs {
     }
 
     pub fn handle(&mut self, req: &Value, stores: &Arc<Mutex<Stores>>) -> Result<Value, String> {
+        self.handle_owned(req, stores, None)
+    }
+
+    pub fn disconnect(&mut self, connection: &str) {
+        let ids: std::collections::HashSet<_> = self.jobs.iter()
+            .filter(|(_, job)| job.owner.4.as_deref() == Some(connection))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.jobs.retain(|id, _| !ids.contains(id));
+        self.queue.lock().unwrap().waiting.retain(|request| !ids.contains(&request.id));
+    }
+
+    pub fn handle_owned(&mut self, req: &Value, stores: &Arc<Mutex<Stores>>, connection: Option<&str>) -> Answer {
         match req["call"].as_str().unwrap_or("") {
             "start" => {
                 // Abandoned delivery handles expire after the bounded worker deadline.
@@ -150,41 +163,72 @@ impl Jobs {
                     queue.waiting.push_back(request);
                 }
                 drop(queue);
-                self.jobs.insert(id.clone(), Job { owner: owner(req), started, answer });
+                self.jobs.insert(id.clone(), Job { owner: owner(req, connection), started, answer: Arc::new(Mutex::new(answer)) });
                 Ok(json!({"job": id, "pending": true}))
             }
             "poll" | "cancel" => {
                 let id = req["id"].as_str().ok_or("mrt-api: missing fetch id")?;
-                let job = self.jobs.get(id).ok_or("mrt-api: unknown fetch job")?;
-                if job.owner != owner(req) { return Err("mrt-api: wrong fetch owner".into()); }
+                let answer = self.receiver(id, req, connection)?;
                 if req["call"] == "cancel" {
                     self.jobs.remove(id);
                     for queue in [&self.queue, &self.viewer_queue] { queue.lock().unwrap().waiting.retain(|r| r.id != id); }
                     return Ok(Value::Null);
                 }
-                // `wait` (ms, at most 50): how long a poll may block for the answer, for a caller
-                // that blocks on it anyway (bridge.js takeModulePrefetch, task 79471); 0 by default
-                let wait = Duration::from_millis(req["wait"].as_u64().unwrap_or(0).min(50));
-                let answer = if wait.is_zero() {
-                    job.answer.try_recv()
-                } else {
-                    job.answer.recv_timeout(wait).map_err(|e| match e {
-                        mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
-                        mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
-                    })
-                };
-                match answer {
-                    Ok(result) => { self.jobs.remove(id); result }
-                    Err(mpsc::TryRecvError::Empty) => Ok(json!({"job": id, "pending": true})),
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.jobs.remove(id);
-                        Err("mrt-api: fetch worker ended without a response".into())
-                    }
-                }
+                let result = receive(&answer, req);
+                self.finish_poll(id, result)
             }
             _ => Err("mrt-api: unknown fetch job operation".into()),
         }
     }
+
+    fn receiver(&self, id: &str, req: &Value, connection: Option<&str>) -> Result<Receiver, String> {
+        let job = self.jobs.get(id).ok_or("mrt-api: unknown fetch job")?;
+        if job.owner != owner(req, connection) {
+            return Err("mrt-api: wrong fetch owner".into());
+        }
+        Ok(job.answer.clone())
+    }
+
+    fn finish_poll(&mut self, id: &str, result: Poll) -> Answer {
+        match result {
+            Ok(result) => { self.jobs.remove(id); result }
+            Err(mpsc::TryRecvError::Empty) => Ok(json!({"job": id, "pending": true})),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.jobs.remove(id);
+                Err("mrt-api: fetch worker ended without a response".into())
+            }
+        }
+    }
+}
+
+type Receiver = Arc<Mutex<mpsc::Receiver<Answer>>>;
+type Poll = Result<Answer, mpsc::TryRecvError>;
+
+fn receive(answer: &Receiver, req: &Value) -> Poll {
+    let mut wait = Duration::from_millis(req["wait"].as_u64().unwrap_or(0).min(50));
+    if wait.is_zero() {
+        return answer.lock().unwrap().try_recv();
+    }
+    let start = Instant::now();
+    let answer = answer.lock().unwrap();
+    wait = wait.saturating_sub(start.elapsed());
+    answer.recv_timeout(wait).map_err(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
+        mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
+    })
+}
+
+pub fn handle_shared(jobs: &Mutex<Jobs>, req: &Value, stores: &Arc<Mutex<Stores>>, connection: Option<&str>) -> Answer {
+    if req["call"] != "poll" || req["wait"].as_u64().unwrap_or(0) == 0 {
+        return jobs.lock().unwrap().handle_owned(req, stores, connection);
+    }
+    let id = req["id"].as_str().ok_or("mrt-api: missing fetch id")?;
+    let answer = jobs.lock().unwrap().receiver(id, req, connection)?;
+    let result = receive(&answer, req);
+    let mut jobs = jobs.lock().unwrap();
+    jobs.receiver(id, req, connection)?;
+    jobs.finish_poll(id, result)
+
 }
 
 #[cfg(test)]
@@ -195,7 +239,7 @@ mod tests {
     }
     fn pending(jobs: &mut Jobs) -> mpsc::Sender<Result<Value,String>> {
         let (send, answer) = mpsc::channel();
-        jobs.jobs.insert("test".into(), Job { owner: owner(&request("poll")), started: Arc::new(OnceLock::new()), answer });
+        jobs.jobs.insert("test".into(), Job { owner: owner(&request("poll"), None), started: Arc::new(OnceLock::new()), answer: Arc::new(Mutex::new(answer)) });
         send
     }
     #[test]
@@ -270,6 +314,49 @@ mod tests {
         let mut start = request("start");
         start["url"] = json!(url); start["mode"] = json!("no-cors"); start["credentials"] = json!("omit");
         start
+    }
+    #[test]
+    fn direct_connections_own_jobs_and_disconnect_removes_only_their_work() {
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let jobs = Mutex::new(Jobs::default());
+        let (release, held) = mpsc::channel();
+        let url = held_server(held);
+        let start = live_start(&url);
+        let ids: Vec<_> = (0..HOST_LIMIT + 2)
+            .map(|i| handle_shared(&jobs, &start, &stores, Some(if i == HOST_LIMIT + 1 { "next" } else { "old" }))
+                .unwrap()["job"].clone())
+            .collect();
+        let mut poll = request("poll");
+        poll["id"] = ids[0].clone();
+        assert!(handle_shared(&jobs, &poll, &stores, Some("next")).unwrap_err().contains("wrong fetch owner"));
+        assert!(handle_shared(&jobs, &poll, &stores, None).is_err());
+        jobs.lock().unwrap().disconnect("old");
+        assert!(handle_shared(&jobs, &poll, &stores, Some("old")).unwrap_err().contains("unknown fetch job"));
+        {
+            let jobs = jobs.lock().unwrap();
+            let queue = jobs.queue.lock().unwrap();
+            assert_eq!(jobs.jobs.len(), 1);
+            assert_eq!(queue.waiting.len(), 1);
+            assert_eq!(queue.waiting[0].id, ids[HOST_LIMIT + 1].as_str().unwrap());
+        }
+        for _ in 0..HOST_LIMIT + 1 {
+            release.send(()).unwrap();
+        }
+        assert_eq!(poll_until_owned_done(&jobs, &stores, &ids[HOST_LIMIT + 1])["type"], "opaque");
+    }
+
+    fn poll_until_owned_done(jobs: &Mutex<Jobs>, stores: &Arc<Mutex<Stores>>, id: &Value) -> Value {
+        let mut poll = request("poll");
+        poll["id"] = id.clone();
+        poll["wait"] = json!(20);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let value = handle_shared(jobs, &poll, stores, Some("next")).unwrap();
+            if value["pending"] != true {
+                return value;
+            }
+            assert!(Instant::now() < deadline);
+        }
     }
     #[test]
     fn burst_beyond_the_workers_is_queued_not_refused() {

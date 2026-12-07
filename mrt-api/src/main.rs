@@ -18,6 +18,7 @@
 
 mod cookie;
 mod crypto;
+mod direct_fetch;
 mod env;
 mod fetch;
 mod fetch_jobs;
@@ -38,6 +39,7 @@ mod ws;
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -83,11 +85,15 @@ fn main() {
     // localStorage, on disk, are the stores'
     let mut keys: HashMap<(String, String), crypto::Keys> = HashMap::new();
     let shared_stores = std::sync::Arc::new(std::sync::Mutex::new(store::Stores::default()));
-    let mut fetch_jobs = fetch_jobs::Jobs::default();
+    let fetch_jobs = Arc::new(Mutex::new(fetch_jobs::Jobs::default()));
+    let sockets = Arc::new(Mutex::new(ws::Sockets::default()));
+    let direct = std::env::var_os("API_FETCH_SOCKET").map(|path| {
+        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone())
+            .expect("mrt-api: direct fetch socket")
+    });
     let mut databases = std::collections::HashMap::<(String, String, bool, String), idb::State>::new();
     let mut net = fetch::Net::from_env();
     let ws_net = ws::Network::from_env();
-    let mut sockets = ws::Sockets::default();
     // the page's WebGL contexts (GAPS B169), made at the first `webgl` request
     let mut gl = webgl::Gl::default();
     let stdin = std::io::stdin();
@@ -114,7 +120,7 @@ fn main() {
                 // writes the cookies a response set; the page's thread waits on this answer.
                 let op = req.get("op").and_then(Value::as_str);
                 if matches!(op, Some("fetch" | "image" | "media")) && matches!(req.get("call").and_then(Value::as_str), Some("poll" | "cancel")) {
-                    let r = fetch_jobs.handle(&req, &shared_stores).map(|mut value| { value.sort_all_objects(); value });
+                    let r = fetch_jobs::handle_shared(&fetch_jobs, &req, &shared_stores, None).map(|mut value| { value.sort_all_objects(); value });
                     let reply = match r { Ok(v) => json!({ "ok": v }), Err(e) => json!({ "err": e }) };
                     if writeln!(out, "{}", surrogates::write_line(reply.to_string())).and_then(|_| out.flush()).is_err() {
                         break;
@@ -123,26 +129,28 @@ fn main() {
                 }
                 let mut stores = shared_stores.lock().unwrap();
                 // the cookies a WebSocket's handshake set since the last request
-                sockets.take_cookies(&mut stores);
+                sockets.lock().unwrap().take_cookies(&mut stores);
                 let r = match req.get("op").and_then(Value::as_str) {
                     Some("crypto") => crypto::handle(&req, keys.entry((site, top)).or_default()),
                     Some("cookie") => stores.get(&site, &top, ancestor).and_then(|s| cookie::handle(&req, s)),
                     Some("storage") => stores.get(&site, &top, ancestor).and_then(|s| storage::handle(&req, s)),
-                    Some("fetch") if req.get("call").is_some() => fetch_jobs.handle(&req, &shared_stores),
+                    Some("fetch") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
                     Some("fetch") => fetch::handle(&req, &mut net, &mut *stores),
-                    Some("ws") => ws::handle(&req, &ws_net, &mut sockets, &mut stores),
+                    Some("ws") => ws::handle(&req, &ws_net, &mut sockets.lock().unwrap(), &mut stores),
                     Some("env") => env::handle(&req),
-                    Some("image") if req.get("call").is_some() => fetch_jobs.handle(&req, &shared_stores),
+                    Some("image") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
                     Some("image") => image::handle(&req, &mut net, &mut stores),
                     // the HTTP viewer's load for its copy as a job (B367): a slow image server must
                     // not hold this process, and with it the page's own requests, for seconds
-                    Some("media") if req.get("call").is_some() => fetch_jobs.handle(&req, &shared_stores),
+                    Some("media") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
                     Some("media") => fetch::media(&req, &mut net, &mut *stores),
                     Some("idb") => stores.get(&site, &top, ancestor).and_then(|s| databases.entry((site.clone(),top.clone(),ancestor,field("origin"))).or_default().handle(&req,s)),
                     Some("mediaType") => Ok(media::handle()),
                     Some("webgl") => webgl::handle(&req, &mut gl, &mut net, &mut stores),
                     Some("permissions") => stores.get(&site, &top, ancestor).and_then(|s| permissions::handle(&req, s)),
-                    Some("trim") => Ok(trim(&stores, &mut net, &mut fetch_jobs)),
+                    Some("trim") => Ok(trim(&stores, &mut net, &mut fetch_jobs.lock().unwrap())),
+                    Some("directFetchGrant") => direct.as_ref().ok_or("mrt-api: direct fetch disabled".into())
+                        .and_then(|server| server.grant(&req)),
                     op => Err(format!("mrt-api: no op {op:?}")),
                 };
                 // Existing API replies used serde_json's sorted object order.

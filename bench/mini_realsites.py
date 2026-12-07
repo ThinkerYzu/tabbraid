@@ -124,7 +124,7 @@ HEAP_SCAN=1         at the report, the runtime's resident anonymous memory split
 Every request the runtime makes through the bridge is listed in realsites-mini/<site>-requests.jsonl
 (method, URL, status or error), to diff against the proxy's log of a Firefox run.
 """
-import contextlib, errno, functools, json, os, queue, resource, shlex, shutil, subprocess, sys, threading, time
+import contextlib, errno, functools, json, os, queue, resource, shlex, shutil, subprocess, sys, tempfile, threading, time
 
 VIEWER_MCP_STDIO = bool(os.environ.get("VIEWER_HTTP")) and os.environ.get("VIEWER_MCP_STDIO") == "1"
 if VIEWER_MCP_STDIO:
@@ -1290,6 +1290,7 @@ def api_routed():
 
 
 API_ROUTED = api_routed()
+DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
 # keeps the tab of before, so that there is one to ask
 API_ENV_CHECK = os.environ.get("API_ENV_CHECK") == "1"
@@ -1494,6 +1495,7 @@ class ApiProcesses:
         # User-Agent and Accept-Language
         self.net_env = net_env or {}
         self.procs = {}             # site -> its mrt-api
+        self.fetch_socket_dir = None
         self.interrupted = False
         self.started = 0            # processes started, the dropped ones included
         self.sites = []             # the sites they were started for
@@ -1547,8 +1549,17 @@ class ApiProcesses:
             if proc is None:
                 log = open(os.path.join(OUT_DIR, f"{self.logs}-api-{self.started}.log"), "w")
                 try:
-                    proc = subprocess.Popen([API_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                                            text=True, bufsize=1, env=dict(os.environ, API_STORE=self.store, API_PROFILE=PROFILE, **self.net_env))
+                    env = dict(os.environ, API_STORE=self.store, API_PROFILE=PROFILE, **self.net_env)
+                    env.pop("API_FETCH_SOCKET", None)
+                    fetch_socket = None
+                    if DIRECT_FETCH:
+                        if self.fetch_socket_dir is None:
+                            self.fetch_socket_dir = tempfile.TemporaryDirectory(prefix="mrt-fetch-")
+                        fetch_socket = os.path.join(self.fetch_socket_dir.name, str(self.started))
+                        env["API_FETCH_SOCKET"] = fetch_socket
+                    proc = subprocess.Popen([API_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=log, text=True, bufsize=1, env=env)
+                    proc.fetch_socket = fetch_socket
                 except OSError:
                     # (out of descriptors, B365: no process for the site; the next call tries again)
                     log.close()
@@ -1570,6 +1581,13 @@ class ApiProcesses:
             return {"err": f"mrt-api for {site} ended (exit {proc.poll()})"}
         return json.loads(line)
 
+    def grant_fetch(self, site, top, doc, gen):
+        with self.site_lock(site):
+            reply = self._call(site, top, {"op": "directFetchGrant", "doc": doc, "gen": gen})
+            if "ok" in reply:
+                reply["ok"]["socket"] = self.procs[site].fetch_socket
+            return reply
+
     def interrupt(self):
         """Unblock an initial fetch and refuse retries while the driver shuts down."""
         with self.lock:
@@ -1588,6 +1606,12 @@ class ApiProcesses:
             finally:
                 proc.stdout.close()
         self.procs = {}
+        self.close_fetch_sockets()
+
+    def close_fetch_sockets(self):
+        if self.fetch_socket_dir is not None:
+            self.fetch_socket_dir.cleanup()
+            self.fetch_socket_dir = None
 
     def drop(self):
         """The processes ended with the bridge tab (SPEC decision 14: the bridge is dropped before the
@@ -1613,6 +1637,7 @@ class ApiProcesses:
             proc.kill()
             proc.wait()
         self.procs = {}
+        self.close_fetch_sockets()
 
     def memory(self):
         """BRIDGE_MEMORY: each running process's unique and anonymous memory, MB, plain and after its
@@ -2402,6 +2427,14 @@ class Frames:
             self.viewer.wake()
         return {"ok": None}
 
+    def read_request(self, rt, line):
+        req = json.loads(line)
+        calls = req.pop("directFetchCalls", 0)
+        reports = req.pop("directFetchReports", ())
+        if calls or reports:
+            self.report_fetch(rt, calls, reports)
+        return req
+
     def serve_frame(self, rt):
         """A frame runtime on the real clock (open_standalone, or open with REAL_FRAMES): its requests
         served until it exits. Its waits go to its own channel of the viewer, with the messages
@@ -2413,7 +2446,7 @@ class Frames:
                 line = rt.proc.stdout.readline()
                 if not line:
                     break
-                req = json.loads(line)
+                req = self.read_request(rt, line)
                 if req["op"] == "wait":
                     rt.reply(self.wait_of(rt, req) if self.viewer else self.wait_frame_bridge(rt, req))
                 elif req["op"] == "step":
@@ -2590,7 +2623,7 @@ class Frames:
                 if not line:
                     rt.done = True
                     return f"did not load in {limit} s" if late else f"its runtime exited (code {rt.proc.wait()}) while loading"
-                req = json.loads(line)
+                req = self.read_request(rt, line)
                 if req["op"] in ("wait", "navigate"):
                     # Startup redirects belong to this destination. Dispatching
                     # one before commit would reject it as a non-current runtime.
@@ -2648,7 +2681,7 @@ class Frames:
             if not line:
                 rt.done = True
                 return
-            req = json.loads(line)
+            req = self.read_request(rt, line)
             if req["op"] == "step":
                 rt.waiting = req
                 self.seq += 1
@@ -2683,7 +2716,8 @@ class Frames:
     def _handle(self, rt, req):
         """A request other than a step."""
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
-                "site", "report", "bridgeDrop", "frameMessage", "frameLoaded", "frameNavigate", "navigate", "navigateDone",
+                "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
+                "frameMessage", "frameLoaded", "frameNavigate", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource")):
             kind = req["op"]
@@ -2870,7 +2904,7 @@ class Frames:
                 nxt = self.turn() if not self.finishing else "finish"
                 active = (self.next_after_finish() or self.page) if nxt in (None, "finish") else nxt
                 continue
-            req = json.loads(line)
+            req = self.read_request(active, line)
             if req["op"] == "wait":
                 active.reply(self.wait(req))
                 continue
@@ -3126,7 +3160,10 @@ def start_realsite(args, log, env=None):
         extra = {k: v for k, v in (env or {}).items() if k.startswith("MRT_") and k not in os.environ}
         # MRT_PAGEOUT for the page's runtime only (env given): a frame's runtime ends before the page's report
         extra.update({k: v for k, v in os.environ.items() if k.startswith("MRT_") and k != "MRT_ADB" and (env or k != "MRT_PAGEOUT")})
+        extra.pop("MRT_DIRECT_FETCH", None)
         return mrt_phone.popen(args, log, extra)
+    if DIRECT_FETCH or "MRT_DIRECT_FETCH" in os.environ:
+        env = dict(os.environ if env is None else env, MRT_DIRECT_FETCH="1" if DIRECT_FETCH else "0")
     return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env)
 
 
@@ -3500,6 +3537,15 @@ def run(name, url, app=None):
             if observer is not None and (rt is frames.page or rt in frames.runtimes[1:]):
                 observer.request_outcome(rt.id, req["op"], req, reply)
 
+        def report_fetch(rt, calls, reports):
+            requests["fetch"] = requests.get("fetch", 0) + calls
+            for report in reports:
+                req, reply = report["request"], report["reply"]
+                log_fetch(rt, req, reply)
+                request_outcome(rt, req, reply)
+
+        frames.report_fetch = report_fetch
+
         def serve(rt, req):
             """A request of runtime `rt` that is not about the merged event loop: its reply."""
             reply = serve_request(rt, req)
@@ -3515,6 +3561,12 @@ def run(name, url, app=None):
 
         def serve_request(rt, req):
             nonlocal report, heap, bridge_mem, api_mem, rendered, mirrored
+            if req["op"] == "directFetchReports":
+                return {"ok": None}
+            if req["op"] == "directFetchConnect":
+                if not DIRECT_FETCH:
+                    return {"err": "direct fetch is disabled"}
+                return api_of(rt).grant_fetch(api_site(rt), top_of(rt), rt.doc, frames.gen)
             requests[req["op"]] = requests.get(req["op"], 0) + 1
             if frames.viewer and req["op"] == "mediaType":
                 return frames.viewer.media_type(req)

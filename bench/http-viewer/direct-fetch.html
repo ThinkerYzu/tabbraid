@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direct fetch frame-load fixture</title>
+<a id="next" href="?next">Next document</a>
+<output id="result">pending</output>
+<script>
+const query = new URLSearchParams(location.search);
+const result = document.querySelector("#result");
+const other = "http://127.0.0.1:" + location.port;
+const burst = count => Promise.all(Array.from({length: count}, () =>
+    fetch("/fetch-pilot-echo").then(r => r.text())));
+
+if (query.has("frame")) {
+    result.removeAttribute("id");
+    document.querySelector("#next").remove();
+    burst(8).then(values => parent.postMessage({
+        frame: query.get("frame"),
+        isolated: values.every(v => !v.includes("fetchPilot=top"))
+    }, "*"));
+} else if (query.has("next")) {
+    burst(4).then(values => {
+        result.textContent = values.every(v => v.includes("fetchPilot=top")) ? "next ok" : "next cookie mismatch";
+    });
+} else {
+    document.cookie = "fetchPilot=top; Path=/";
+    document.querySelector("#next").addEventListener("click", () => {
+        fetch("/slow?navigate-direct").catch(() => {});
+    });
+    const seen = new Set();
+    let topDone = false;
+    let isolated = true;
+    function complete() {
+        if (topDone && seen.size === 16) {
+            result.textContent = isolated ? "16 frames, top ok" : "frame cookie leak";
+        }
+    }
+    addEventListener("message", e => {
+        if (e.origin !== other || !e.data || !e.data.frame) return;
+        isolated = isolated && e.data.isolated;
+        seen.add(e.data.frame);
+        complete();
+    });
+    for (let i = 1; i <= 16; i++) {
+        const frame = document.createElement("iframe");
+        frame.src = other + "/direct-fetch.html?frame=" + i;
+        document.body.append(frame);
+    }
+    async function start() {
+        for (let i = 0; i < 12; i++) {
+            const values = await burst(8);
+            if (values.some(v => !v.includes("fetchPilot=top"))) throw Error("top cookie missing");
+        }
+        const bad = await fetch(other + "/fast-reply").then(() => false, () => true);
+        if (!bad) throw Error("cross-origin fetch should fail");
+        const aborted = new XMLHttpRequest();
+        aborted.open("GET", "/slow?abort-direct");
+        aborted.send();
+        aborted.abort();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        topDone = true;
+        complete();
+    }
+    start().catch(e => { result.textContent = e.message; });
+}
+</script>

@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import hashlib
 import selectors
@@ -1459,6 +1460,12 @@ class Runtime(unittest.TestCase):
                     body = b"<!doctype html><title>searched</title><p id=searched>searched</p>"
                     self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body)))
                     self.end_headers(); self.wfile.write(body); return
+                if self.path == "/fetch-pilot-echo":
+                    data = ("ok " + (self.headers.get("Cookie") or "")).encode()
+                    self.send_response(200); self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(data))); self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if self.path == "/fast-reply":
                     self.send_response(200); self.send_header("Content-Length", "4"); self.end_headers()
                     self.wfile.write(b"fast"); return
@@ -1549,6 +1556,9 @@ class Runtime(unittest.TestCase):
             page = "frames.html"
         if self._testMethodName == "test_frame_churn_releases_descriptors":
             page = "frame-churn.html"
+        if self._testMethodName == "test_direct_fetch_frame_load":
+            page = "direct-fetch.html"
+            (self.root / "ipc").mkdir()
         if self._testMethodName.startswith("test_frame_flood_"):
             page = "frame-flood.html"
         # (B201) a second server: another origin of the page's site (localhost on its own port)
@@ -1588,6 +1598,9 @@ class Runtime(unittest.TestCase):
                    EXTRA_SITES=json.dumps({"demo": f"http://localhost:{self.server.server_port}/{page}"}),
                    REALSITES_PROFILE=str(self.root / "empty-profile"), MINI_OUT=str(self.root / "result.json"),
                    MINI_DIR=str(self.root / "logs"), REALSITE_ARGS="--console")
+        if self._testMethodName == "test_direct_fetch_frame_load":
+            env.update(MRT_DIRECT_FETCH=os.environ.get("MRT_DIRECT_FETCH", "1"), MRT_FETCH_TRACE="1",
+                       MRT_LOOP_TRACE="1", TMPDIR=str(self.root / "ipc"))
         if self._testMethodName == "test_media_replay_unlimited":
             env["VIEWER_MEDIA_REPLAY_UNLIMITED"] = "1"
         elif self._testMethodName == "test_media_replay_quota_with_zero":
@@ -1807,6 +1820,42 @@ class Runtime(unittest.TestCase):
                 spec = dict(spec, text=text(spec))
                 out[dict(spec.get("a", [])).get("id")] = spec
         return out
+
+    def test_direct_fetch_frame_load(self):
+        """Replay fixed overlapping browser fetches and check routing, policy and navigation."""
+        route = "direct" if os.environ.get("MRT_DIRECT_FETCH", "1") == "1" else "driver"
+        logs = self.root / "logs"
+        def result(elements):
+            return self.text(elements.get("result", {"c": []}))
+
+        session, batches = self.snapshot()
+        batches, elements = self.collect(session, lambda e: result(e) == "16 frames, top ok", batches, limit=30)
+        self.assertEqual(result(elements), "16 frames, top ok")
+        old_pid = self.call("runtimes")[0]["pid"]
+        self.send_input(session, batches[-1]["seq"], elements["next"])
+        session, seq, elements = self.navigated(session)
+        self.until(lambda: result(self.document()[2]) == "next ok")
+        self.assertNotEqual(self.call("runtimes")[0]["pid"], old_pid)
+        self.assertEqual(bool(list((self.root / "ipc").glob("mrt-fetch-*"))), route == "direct")
+
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.assertFalse(list((self.root / "ipc").glob("mrt-fetch-*")))
+        main = (logs / "demo.log").read_text()
+        page = [float(ms) for ms in re.findall(rf"mrt-fetch-rtt {route} \w+ ([\d.]+)", main)]
+        self.assertGreaterEqual(len(page), 190)
+        frames = list(logs.glob("demo-frame*.log"))
+        self.assertGreaterEqual(sum(f"mrt-fetch-rtt {route} start" in f.read_text() for f in frames), 16)
+        self.assertIn(f"mrt-fetch-rtt {route} start", (logs / "demo-nav1.log").read_text())
+        self.assertIn(f"mrt-fetch-rtt {route} cancel", main)
+        self.assertNotIn("direct fetch:", main)
+        stalls = [int(ms) for ms in re.findall(r"trace \d+: task (\d+) ms", main) if int(ms) >= 30]
+        page.sort()
+        if os.environ.get("MRT_FETCH_BENCHMARK") == "1":
+            print(json.dumps({"route": route, "calls": len(page), "p50_ms": statistics.median(page),
+                              "p95_ms": page[(len(page) * 95 + 99) // 100 - 1],
+                              "fetch_block_ms": round(sum(page), 3),
+                              "tasks_ge_30_ms": len(stalls), "tasks_ge_30_total_ms": sum(stalls)}))
 
     def test_frame_churn_releases_descriptors(self):
         """Retiring frames must release pipes/logs even while diagnostic Runtime objects live."""
