@@ -48,4 +48,13 @@ jobs:
           export MRT_TEST_WHEEL="${wheels[0]}"
           export UV_CACHE_DIR="$fixture/uv-cache"
           uvx --from "$MRT_TEST_WHEEL" tabbraid --help > /dev/null
-          mcp/bin/python test_mcp.py Stdio Viewer.test_tab_replacement_and_shared_control -v
+          mkdir -p "$fixture/trace"
+          cat > "$fixture/trace/sitecustomize.py" <<'PYTRACE'
+          import faulthandler
+          import sys
+          if "tabbraid" in sys.argv[0] or sys.argv[0].endswith("mini_realsites.py"):
+              print("Startup trace:", sys.argv[0], file=sys.stderr, flush=True)
+              faulthandler.dump_traceback_later(8, repeat=True)
+          PYTRACE
+          export PYTHONPATH="$fixture/trace"
+          mcp/bin/python test_mcp.py Stdio.test_eof_during_initial_fetch -v
