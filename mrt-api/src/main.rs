@@ -87,15 +87,15 @@ fn main() {
     let shared_stores = std::sync::Arc::new(std::sync::Mutex::new(store::Stores::default()));
     let fetch_jobs = Arc::new(Mutex::new(fetch_jobs::Jobs::default()));
     let sockets = Arc::new(Mutex::new(ws::Sockets::default()));
+    // the page's WebGL contexts (GAPS B169), on their own thread, made at the first `webgl` request
+    let gl = webgl::GlThread::spawn(shared_stores.clone(), sockets.clone());
     let direct = std::env::var_os("API_FETCH_SOCKET").map(|path| {
-        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone())
+        direct_fetch::DirectFetch::listen(path.as_ref(), fetch_jobs.clone(), shared_stores.clone(), sockets.clone(), gl.clone())
             .expect("mrt-api: direct fetch socket")
     });
     let mut databases = std::collections::HashMap::<(String, String, bool, String), idb::State>::new();
     let mut net = fetch::Net::from_env();
     let ws_net = ws::Network::from_env();
-    // the page's WebGL contexts (GAPS B169), made at the first `webgl` request
-    let mut gl = webgl::Gl::default();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -127,6 +127,14 @@ fn main() {
                     }
                     continue;
                 }
+                // A batch runs on the WebGL thread, which takes the stores itself (task f6d0a)
+                if op == Some("webgl") {
+                    let reply = match gl.run(req) { Ok(v) => json!({ "ok": v }), Err(e) => json!({ "err": e }) };
+                    if writeln!(out, "{}", surrogates::write_line(reply.to_string())).and_then(|_| out.flush()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let mut stores = shared_stores.lock().unwrap();
                 // the cookies a WebSocket's handshake set since the last request
                 sockets.lock().unwrap().take_cookies(&mut stores);
@@ -150,7 +158,6 @@ fn main() {
                     Some("media") => fetch::media(&req, &mut net, &mut *stores),
                     Some("idb") => stores.get(&site, &top, ancestor).and_then(|s| databases.entry((site.clone(),top.clone(),ancestor,field("origin"))).or_default().handle(&req,s)),
                     Some("mediaType") => Ok(media::handle()),
-                    Some("webgl") => webgl::handle(&req, &mut gl, &mut net, &mut stores),
                     Some("permissions") => stores.get(&site, &top, ancestor).and_then(|s| permissions::handle(&req, s)),
                     Some("trim") => Ok(trim(&stores, &mut net, &mut fetch_jobs.lock().unwrap())),
                     Some("directFetchGrant") => direct.as_ref().ok_or("mrt-api: direct fetch disabled".into())

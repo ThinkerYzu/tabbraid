@@ -58,6 +58,8 @@ MRT_ADB=1           the runtime on a phone (task 6da8, bench/mrt_phone.py): real
 VIEWER_HTTP=127.0.0.1:8765  keep one runtime alive and serve an attachable HTTP viewer (ONLY=name).
                     Implies NO_FIREFOX=1 and API_PROCESS=all; open the printed VIEWER_URL in any browser.
 MRT_DIRECT_FETCH=0  route the standalone viewer’s fetch and image jobs through Python. Headless-only runs opt in with 1.
+MRT_DIRECT_WEBGL=1  pilot (task f6d0a): the standalone viewer runtime's WebGL batches run in its API process over the
+                    direct channel; the batches still reach the viewer, after the answer, to be drawn.
 MRT_DIRECT_DOCUMENT=1  pilot (task b8ab4): a viewer navigation's document stays in its API process and the new
                     runtime takes it over the direct channel, instead of the driver writing it to a file.
                     Closing/disconnecting the viewer leaves the runtime running. Ctrl+C stops it.
@@ -73,6 +75,7 @@ VIEWER_MCP_STDIO=1  with VIEWER_HTTP: serve MCP over the client's pipes (tools/v
                     The viewer stays on loopback; closing stdin ends the driver and the page.
 VIEWER_FRONTEND=asgi  serve the viewer on the ASGI frontend (bench/viewer_asgi.py) without MCP, for
                     checks; the standard library's serves it otherwise.
+VIEWER_GL_MAX_BATCHES=N  tests: the viewer's WebGL replay journal holds N batches (10000) before it overflows.
 VIEWER_MEDIA_REPLAY_UNLIMITED=1  disable HTTP MSE replay byte/command retention quotas.
                     Retained memory can grow without bound; live transport and decoder limits still apply.
                     Startup option; absent or any value other than 1 keeps the bounded default.
@@ -1296,6 +1299,8 @@ API_ROUTED = api_routed()
 DIRECT_FETCH = NO_FIREFOX and os.environ.get("MRT_DIRECT_FETCH", "1" if VIEWER_HTTP else "0") == "1"
 # The held-document pilot (task b8ab4): viewer navigations only, on the direct channel
 DIRECT_DOCUMENT = DIRECT_FETCH and VIEWER_HTTP and os.environ.get("MRT_DIRECT_DOCUMENT") == "1"
+# The direct WebGL pilot (task f6d0a): viewer runs whose API process has the contexts
+DIRECT_WEBGL = DIRECT_FETCH and bool(VIEWER_HTTP) and "webgl" in API_ROUTED and os.environ.get("MRT_DIRECT_WEBGL") == "1"
 # API_ENV_CHECK=1: each routed env answer compared with the bridge tab's (`api_process.env_check`); it
 # keeps the tab of before, so that there is one to ask
 API_ENV_CHECK = os.environ.get("API_ENV_CHECK") == "1"
@@ -3170,6 +3175,8 @@ def start_realsite(args, log, env=None):
         return mrt_phone.popen(args, log, extra)
     if DIRECT_FETCH or "MRT_DIRECT_FETCH" in os.environ:
         env = dict(os.environ if env is None else env, MRT_DIRECT_FETCH="1" if DIRECT_FETCH else "0")
+    if DIRECT_WEBGL or "MRT_DIRECT_WEBGL" in os.environ:
+        env = dict(os.environ if env is None else env, MRT_DIRECT_WEBGL="1" if DIRECT_WEBGL else "0")
     return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env)
 
 
@@ -3389,7 +3396,8 @@ def run(name, url, app=None):
         if VIEWER_HTTP:
             import http_viewer
             frames.viewer = http_viewer.Viewer(name, document_url(doc["ok"]["url"], final), [view_w, view_h],
-                                               media_cache=os.path.join(VIEWER_STORE, "media-types.json") if VIEWER_STORE else None)
+                                               media_cache=os.path.join(VIEWER_STORE, "media-types.json") if VIEWER_STORE else None,
+                                               **({"gl_max_batches": int(os.environ["VIEWER_GL_MAX_BATCHES"])} if os.environ.get("VIEWER_GL_MAX_BATCHES") else {}))
             frames.viewer.runtime_pid = proc.pid
             if app is not None:
                 app.runtime_started(frames.viewer, frames)
@@ -3556,6 +3564,13 @@ def run(name, url, app=None):
                 if count:
                     requests[op] = requests.get(op, 0) + count
             for report in reports:
+                if "webgl" in report:
+                    # a batch the API process already ran over the direct channel (task f6d0a): the
+                    # viewer journals and draws it
+                    requests["webgl"] = requests.get("webgl", 0) + 1
+                    if frames.viewer:
+                        frames.viewer.webgl_record(report["webgl"])
+                    continue
                 req, reply = report["request"], report["reply"]
                 if req["op"] == "fetch":
                     log_fetch(rt, req, reply)

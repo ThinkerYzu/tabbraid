@@ -22,6 +22,8 @@ flowchart LR
 
 In the standalone viewer and its MCP modes, `realsite` starts, polls and cancels live fetch and image jobs directly in `mrt-api`. The driver grants the document a private Unix socket connection scoped to its site, top-level partition and document policy. When the document disconnects, the API process releases its job handles and removes its queued jobs. Python handles document loads and other API calls. Set `MRT_DIRECT_FETCH=0` to forward those jobs through Python as well.
 
+With the `MRT_DIRECT_WEBGL=1` pilot, the document's WebGL batches use the same connection. The API process keeps every WebGL context on one thread, which runs the batches of both routes in arrival order. The page gets the native answer. The runtime then passes each batch to the launcher, attached to its next request. The viewer journal therefore receives batches in the same order relative to DOM updates. The launcher journals each batch for replay without waiting for the viewer. The attached viewer draws the batches in order. Overflow and context loss reported by the viewer reach the page on its next event-loop wait.
+
 The browser adapter rebuilds a sandboxed document from runtime snapshots and incremental changes. Page scripts do not execute there. The browser supplies painting, user input and media playback. Native WebGL runs in the API process; the viewer replays commands to display graphics. The displayed document still has the service's origin, so browser resource behavior is not identical to loading the original site directly.
 
 ## Attaching, input and reconnect

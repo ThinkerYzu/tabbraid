@@ -2866,6 +2866,12 @@ extern "C" fn mrt_bridge(h: *mut c_void, req: *const c_char, len: usize, out: *m
     1
 }
 
+/// The largest WebGL batch the direct channel takes, as JSON text: below the viewer's 8 MiB limit
+/// on the batch it journals (Python's JSON of it is a little longer)
+const GL_DIRECT_LIMIT: usize = 7 << 20;
+/// Queued reports, WebGL batches included, are sent to the launcher before they pass this size
+const GL_REPORT_BYTES: usize = 8 << 20;
+
 impl Host {
     /// One request to the driver and its reply (one JSON line each way: the request has no raw
     /// newline, JSON escapes them): the bridge's channel, for bridge.js and for realsite's own requests
@@ -2886,9 +2892,15 @@ impl Host {
             return r#"{"ok":null}"#.into();
         }
         self.bridge_calls += 1;
-        let direct = job.is_some() && *DIRECT;
+        // A WebGL batch goes direct only in the pilot, and only below the viewer's batch limit
+        // (http_viewer.py MAX_GL, 8 MiB of its JSON): a larger one keeps the launcher's route and error.
+        static DIRECT_WEBGL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MRT_DIRECT_WEBGL").as_deref() == Ok("1"));
+        let webgl = job == Some("webgl");
+        let direct = job.is_some() && *DIRECT && (!webgl || (*DIRECT_WEBGL && req.len() <= GL_DIRECT_LIMIT));
         let image_job = job.is_some_and(|job| job.starts_with("image-"));
-        let reply = if direct {
+        let reply = if direct && webgl {
+            self.direct_webgl(document, req)
+        } else if direct {
             if self.fetch_reports.len() >= 64 {
                 let _ = Self::driver_request(r#"{"op":"directFetchReports"}"#, &mut self.fetch_reports, &mut self.direct_job_calls);
             }
@@ -2925,7 +2937,7 @@ impl Host {
         };
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         if let Some(job) = job.filter(|_| *TRACE) {
-            let (api, operation) = job.strip_prefix("image-").map_or(("fetch", job), |call| ("image", call));
+            let (api, operation) = if webgl { ("webgl", "batch") } else { job.strip_prefix("image-").map_or(("fetch", job), |call| ("image", call)) };
             eprintln!("mrt-{api}-rtt {} {operation} {ms:.3}", if direct { "direct" } else { "driver" });
         }
         add_task_times(|tt| {
@@ -2933,6 +2945,44 @@ impl Host {
             tt.bridge_ms += ms;
         });
         reply.trim_end_matches('\n').to_string()
+    }
+
+    /// A WebGL batch run by the document's API process over its direct channel (MRT_DIRECT_WEBGL,
+    /// task f6d0a): the native answer is the page's, and the batch itself is queued for the launcher
+    /// as a report, so the viewer still draws it. Reports reach the launcher at the head of the next
+    /// driver request (the event loop's wait at the latest), so the viewer gets batches in the same
+    /// order against the mirror's updates as on the launcher's route. As there, a process that
+    /// cannot answer has lost every context of the batch; the channel is made again for the next.
+    fn direct_webgl(&mut self, document: u32, req: &str) -> String {
+        let pending: usize = self.fetch_reports.iter().map(String::len).sum();
+        if self.fetch_reports.len() >= 64 || pending + req.len() > GL_REPORT_BYTES {
+            let _ = Self::driver_request(r#"{"op":"directFetchReports"}"#, &mut self.fetch_reports, &mut self.direct_job_calls);
+        }
+        let result = (|| {
+            use std::collections::hash_map::Entry;
+            let channel = match self.fetch_channels.entry(document) {
+                Entry::Occupied(channel) => channel.into_mut(),
+                Entry::Vacant(slot) => {
+                    let grant = Self::driver_request(r#"{"op":"directFetchConnect"}"#, &mut self.fetch_reports, &mut self.direct_job_calls);
+                    slot.insert(crate::direct_fetch::FetchChannel::connect(&grant)?)
+                }
+            };
+            channel.request(req)
+        })();
+        self.fetch_reports.push(format!("{{\"webgl\":{req}}}"));
+        match result {
+            Ok((_, reply)) if reply.starts_with(r#"{"ok":"#) => reply,
+            failed => {
+                if failed.is_err() {
+                    self.fetch_channels.remove(&document);
+                }
+                let batch: serde_json::Value = serde_json::from_str(req).unwrap_or_default();
+                let mut lost: Vec<i64> = batch["cmds"].as_array().into_iter().flatten().filter_map(|c| c[0].as_i64()).collect();
+                lost.sort_unstable();
+                lost.dedup();
+                serde_json::json!({"ok": {"result": null, "outs": [], "throws": [], "lost": lost, "lastThrew": null}}).to_string()
+            }
+        }
     }
 
     pub(crate) fn flush_direct_fetch_reports(&mut self) {

@@ -19,6 +19,11 @@
 //! process's network and cookie jar with the page's origin (a cross-origin one without CORS is
 //! tainted: SecurityError), another WebGL canvas's drawing buffer, ImageData.
 //!
+//! All contexts live on one thread (`GlThread`), which owns the EGL contexts and runs the batches
+//! of both routes in the order they arrive: the launcher's forwarded `webgl` requests and a
+//! runtime's batches over its direct channel (MRT_DIRECT_WEBGL pilot, task f6d0a). An EGL context
+//! is current on one thread only, so no context ever moves between threads.
+//!
 //! Not built: GLSL validation and translation (ANGLE's): shaders go to the driver as written, so
 //! info logs are Mesa's and a shader WebGL forbids may compile; SVG images; video frames; OffscreenCanvas
 //! and workers (B130).
@@ -1412,6 +1417,47 @@ fn percent_decode(s: &str) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// A batch and where its answer goes, for the GL thread
+type GlJob = (Value, std::sync::mpsc::Sender<Result<Value, String>>);
+
+/// The thread that owns every WebGL context of this process, and a way to give it batches. Each
+/// batch locks the shared stores while it runs (a texture's image goes through the cookie jar), as
+/// the request loop did when it ran batches itself.
+#[derive(Clone)]
+pub struct GlThread(std::sync::mpsc::Sender<GlJob>);
+
+impl GlThread {
+    pub fn spawn(stores: std::sync::Arc<std::sync::Mutex<Stores>>, sockets: std::sync::Arc<std::sync::Mutex<crate::ws::Sockets>>) -> Self {
+        let (send, jobs) = std::sync::mpsc::channel::<GlJob>();
+        std::thread::Builder::new()
+            .name("webgl".into())
+            .spawn(move || {
+                let mut gl = Gl::default();
+                let mut net = fetch::Net::from_env();
+                for (req, answer) in jobs {
+                    let mut stores = stores.lock().unwrap();
+                    // the cookies a WebSocket's handshake set since the last request
+                    sockets.lock().unwrap().take_cookies(&mut stores);
+                    let reply = handle(&req, &mut gl, &mut net, &mut stores).map(|mut value| {
+                        value.sort_all_objects();
+                        value
+                    });
+                    drop(stores);
+                    let _ = answer.send(reply);
+                }
+            })
+            .expect("mrt-api: webgl thread");
+        GlThread(send)
+    }
+
+    /// Runs one `webgl` request (its site, top and doc already the caller's) and waits for its answer.
+    pub fn run(&self, req: Value) -> Result<Value, String> {
+        let (answer, reply) = std::sync::mpsc::channel();
+        self.0.send((req, answer)).map_err(|_| "mrt-api: webgl thread gone".to_string())?;
+        reply.recv().map_err(|_| "mrt-api: webgl thread gone".to_string())?
+    }
 }
 
 /// The `webgl` op: one batch, with the page's origin, referrer and document (for the images it loads)

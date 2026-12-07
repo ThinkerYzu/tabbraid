@@ -143,6 +143,21 @@ python3 bench/test_http_viewer.py Runtime.test_navigation_held_document_refused
 
 `test_navigation` checks that every committed document used the selected route. `test_navigation_large_document` loads a 4 MiB document four times and prints the fetch, hand-off and total navigation times. `test_navigation_held_document_refused` makes the new runtime ask for a wrong id: the navigation fails before commit and the old document keeps its runtime and input. The native tests check that a held document is taken once, only by its own partition, and not after 30 s. With `VIEWER_BROWSER=1`, also run the `test_browser_navigation*` and `test_browser_windows` cases with the pilot on.
 
+## Direct WebGL batches
+
+`MRT_DIRECT_WEBGL=1` selects a pilot route for the viewer runtime's WebGL batches. The runtime sends each batch over its direct channel to the API process, which runs it on the same WebGL thread as the launcher's forwarded batches. The runtime then hands the batch to the launcher for the viewer to draw. The pilot needs the direct channel and native WebGL, both the viewer default. Run both routes and compare the printed values:
+
+```sh
+for route in 0 1; do
+  MRT_DIRECT_WEBGL=$route MRT_WEBGL_COMPARE=1 python3 bench/test_http_viewer.py Runtime.test_direct_webgl_values
+  MRT_DIRECT_WEBGL=$route VIEWER_BROWSER=1 FIREFOX_BIN=/path/to/firefox xvfb-run -a .venv/bin/python \
+    bench/test_http_viewer.py Runtime.test_browser_webgl
+done
+python3 bench/test_http_viewer.py Protocol.test_webgl_direct_record
+```
+
+`test_direct_webgl_values` runs `bench/http-viewer/webgl-direct.html` with no viewer attached. The page reads WebGL 1 and 2 parameters, errors, shader and program state, active uniforms, pixels, a texture, `toDataURL`, a 256 by 256 upload, a lost and restored context, and a journal overflow with `VIEWER_GL_MAX_BATCHES=150`. The `WEBGL_COMPARE` lines of the two routes must have the same `values`. `test_browser_webgl` checks the viewer's pixels before and after attachment, a draw while detached, replay into a new tab and a context lost in the viewer browser. Both tests check that every batch took the selected route. The protocol case checks the journal itself: no wait for a viewer, live jobs versus replays, a journal cleared under a running job, and overflow.
+
 ## Service discovery runs
 
 `tools/discovery_run.py` writes the private records of a service discovery run (a plain-Firefox reference journey, then the same journey in the standalone viewer): run manifest and step results, timestamped events, screenshots, URLs, DOM, consoles, the identity of the runtime and API binaries actually running, and the launcher's logs, copied before cleanup. Runs live in `$XDG_DATA_HOME/mini-runtime/discovery/runs/`, outside the repository. Its module docstring lists the CLI (`recover`, `link-bug`, `report`, `check`).

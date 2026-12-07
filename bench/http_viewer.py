@@ -153,6 +153,9 @@ class Viewer:
         self.gl_bytes = 0
         self.gl_max_bytes, self.gl_max_batches = gl_max_bytes, gl_max_batches
         self.gl_cursor = 0
+        # the history's length when this viewer attached: batches after it were journaled while it
+        # was attached, and go to it as live batches, not replays (direct WebGL, task f6d0a)
+        self.gl_attach_len = 0
         self.gl_epoch = 0
         self.gl_job = None
         self.gl_next = 0
@@ -194,7 +197,7 @@ class Viewer:
         self.on_windows_changed = None
         self.doc_epoch = 0
         self.dispatch_seq = 0
-        self.stats = {"media_resources": 0, "media_resource_requests": 0, "media_resource_bytes": 0, "media_resource_chunks": 0, "media_resource_cancels": 0, "image_resource_fetches": 0, "image_resource_errors": 0, "media_ops": 0, "media_replays": 0, "media_bytes": 0, "media_events": 0, "media_queries": 0, "media_attach_waits": 0, "media_cache_answers": 0, "media_resets": 0, "media_stale_events": 0, "webgl_jobs": 0, "webgl_timeouts": 0, "webgl_dummy": 0, "webgl_native": 0, "webgl_replays": 0, "webgl_overflows": 0, "attachments": 0, "snapshots": 0, "resyncs": 0, "events": 0,
+        self.stats = {"media_resources": 0, "media_resource_requests": 0, "media_resource_bytes": 0, "media_resource_chunks": 0, "media_resource_cancels": 0, "image_resource_fetches": 0, "image_resource_errors": 0, "media_ops": 0, "media_replays": 0, "media_bytes": 0, "media_events": 0, "media_queries": 0, "media_attach_waits": 0, "media_cache_answers": 0, "media_resets": 0, "media_stale_events": 0, "webgl_jobs": 0, "webgl_timeouts": 0, "webgl_dummy": 0, "webgl_native": 0, "webgl_direct": 0, "webgl_replays": 0, "webgl_overflows": 0, "attachments": 0, "snapshots": 0, "resyncs": 0, "events": 0,
                       "navigations": 0, "navigation_failures": 0, "navigation_refusals": 0, "navigation_input_dropped": 0,
                       "resync_input": 0, "update_peak_bytes": 0, "journal_peak_bytes": 0, "journal_peak_batches": 0, "last_overflow": None,
                       "http_api_calls": 0, "http_api_bytes_in": 0, "http_api_bytes_out": 0,
@@ -341,6 +344,7 @@ class Viewer:
         with self.lock:
             self._detach()
             self.session = secrets.token_urlsafe(24)
+            self.gl_attach_len = len(self.gl_history)
             self.last_seen = time.monotonic()
             self.viewport = viewport
             self.visible = True
@@ -570,8 +574,7 @@ class Viewer:
             self.resource_bytes = 0
             self.gl_dummy = DummyWebGL()
             self.gl_live.clear()
-            self.gl_history.clear()
-            self.gl_bytes = 0
+            self._gl_clear()
             self.gl_lost.clear()
             self.page_url, self.runtime_pid = url, pid
             self.document_attached = False
@@ -801,21 +804,80 @@ class Viewer:
         return {"epoch": self.gl_epoch, "attached": bool(self.session), "lost": list(self.gl_lost)}
 
     def _gl_prepare_replay(self):
+        """The next journaled batch the attached viewer has not run, as its job: a replay of what was
+        journaled before it attached, or a live batch the direct route journaled since (task f6d0a)"""
         if not self.gl_job and self.gl_cursor < len(self.gl_history):
             self.gl_next += 1
+            live = self.gl_cursor >= self.gl_attach_len
             self.gl_job = {"id": self.gl_next, "request": self.gl_history[self.gl_cursor],
-                           "replay": True, "sent": False, "reply": None}
-            self.stats["webgl_replays"] += 1
+                           "replay": not live, "queued": True, "sent": False, "reply": None}
+            self.stats["webgl_jobs" if live else "webgl_replays"] += 1
+
+    def _gl_clear(self):
+        """Empty the journal. A queued batch the viewer is running is from the old journal: its
+        answer moves nothing."""
+        self.gl_history.clear()
+        self.gl_bytes = self.gl_cursor = self.gl_attach_len = 0
+        if self.gl_job and self.gl_job.get("queued"):
+            self.gl_job["stale"] = True
+
+    @staticmethod
+    def _gl_valid(req):
+        cmds = req.get("cmds")
+        return not (not isinstance(cmds, list) or len(cmds) > 100000 or
+                    any(not isinstance(c, list) or len(c) != 5 or type(c[0]) is not int or
+                        not isinstance(c[2], str) or not isinstance(c[3], list) for c in cmds) or
+                    len(json.dumps(req)) > MAX_GL)
+
+    def _gl_journal(self, cmds, req):
+        """Journal a batch for replay, whichever route answered it. Returns the context ids lost to
+        an overflow (the journal emptied; the runtime is told through gl_lost or the reply), or None,
+        and the ids the batch dropped."""
+        for c in cmds:
+            if c[2] == "$create":
+                self.gl_live.add(c[0])
+            elif c[2] == "$drop":
+                self.gl_live.discard(c[0])
+        # Keep cross-canvas texture dependencies in order, including drops:
+        # an earlier upload may have copied a subsequently dropped canvas.
+        dropped = {c[0] for c in cmds if c[2] == "$drop"}
+        record = {"cmds": cmds,
+                  "bin": req.get("bin"), "sync": bool(req.get("sync"))}
+        size = len(json.dumps(record))
+        if self.gl_bytes + size > self.gl_max_bytes or len(self.gl_history) >= self.gl_max_batches:
+            ids = list(self.gl_live | {c[0] for c in cmds})
+            self.gl_lost.update(ids)
+            self.gl_live.clear()
+            self.gl_dummy = DummyWebGL()
+            self._gl_clear()
+            self.stats["webgl_overflows"] += 1
+            return ids, dropped
+        self.gl_history.append(record)
+        self.gl_bytes += size
+        return None, dropped
+
+    def webgl_record(self, req):
+        """A batch the API process already answered over the runtime's direct channel (task f6d0a):
+        journaled as webgl() journals one, and drawn by the attached viewer as its next job, without
+        waiting for it. An overflow reaches the runtime as lost contexts in the next wait."""
+        if not self._gl_valid(req):
+            return
+        with self.lock:
+            self._expire()
+            _, dropped = self._gl_journal(req["cmds"], req)
+            self.stats["webgl_native"] += 1
+            self.stats["webgl_direct"] += 1
+            if dropped and not self.gl_live:
+                self._gl_clear()
+                self.gl_dummy.objects.clear()
+            self.lock.notify_all()
 
     def webgl(self, req, timeout=10, native=None):
         """A runtime's WebGL batch. `native` (the API process's real contexts, GAPS B169) answers
         when given, attached or not; an attached viewer still runs the batch, for its pixels only.
         Without it, an attached viewer answers and the detached dummy stands in."""
         cmds = req.get("cmds")
-        if (not isinstance(cmds, list) or len(cmds) > 100000 or
-                any(not isinstance(c, list) or len(c) != 5 or type(c[0]) is not int or
-                    not isinstance(c[2], str) or not isinstance(c[3], list) for c in cmds) or
-                len(json.dumps(req)) > MAX_GL):
+        if not self._gl_valid(req):
             return {"err": "Invalid or oversized WebGL batch"}
         with self.lock:
             self._expire()
@@ -836,30 +898,10 @@ class Viewer:
                     fallback = self.gl_dummy.execute(req)
                 except (ValueError, KeyError, IndexError, TypeError) as e:
                     return {"err": str(e)}
-            for c in cmds:
-                if c[2] == "$create":
-                    self.gl_live.add(c[0])
-                elif c[2] == "$drop":
-                    self.gl_live.discard(c[0])
-            # Keep cross-canvas texture dependencies in order, including drops:
-            # an earlier upload may have copied a subsequently dropped canvas.
-            dropped = {c[0] for c in cmds if c[2] == "$drop"}
-            record = {"cmds": cmds,
-                      "bin": req.get("bin"), "sync": bool(req.get("sync"))}
-            size = len(json.dumps(record))
-            overflow = (self.gl_bytes + size > self.gl_max_bytes or len(self.gl_history) >= self.gl_max_batches)
+            lost, dropped = self._gl_journal(cmds, req)
+            overflow = lost is not None
             if overflow:
-                ids = list(self.gl_live | {c[0] for c in cmds})
-                self.gl_lost.update(ids)
-                self.gl_live.clear()
-                self.gl_dummy = DummyWebGL()
-                self.gl_history.clear()
-                self.gl_bytes = self.gl_cursor = 0
-                self.stats["webgl_overflows"] += 1
-                fallback.update(result=None, lost=ids, outs=[])
-            else:
-                self.gl_history.append(record)
-                self.gl_bytes += size
+                fallback.update(result=None, lost=lost, outs=[])
             job = None
             session = self.session
             if session and not self.stop_requested and not overflow:
@@ -887,10 +929,12 @@ class Viewer:
             elif reply is fallback:
                 self.stats["webgl_dummy"] += 1
             if dropped and not self.gl_live:
-                self.gl_history.clear()
-                self.gl_bytes = self.gl_cursor = 0
+                self._gl_clear()
                 self.gl_dummy.objects.clear()
             reply["viewer"] = self.gl_state()
+            # (each loss reaches the runtime once, here or in its wait: a context the page restored
+            # before its next wait must not be lost again by a later reply; task f6d0a)
+            self.gl_lost.clear()
             return {"ok": reply}
 
     @staticmethod
@@ -911,7 +955,14 @@ class Viewer:
                     not all(isinstance(reply[k], list) for k in ("outs", "throws", "lost")) or len(json.dumps(reply)) > MAX_GL):
                 raise ValueError("Invalid WebGL reply")
             job["reply"] = reply
-            if job["replay"]:
+            if job.get("stale"):
+                self.gl_job = None
+            elif job.get("queued") and not job["replay"]:
+                # a live batch of the direct route: the API process answered the page; the viewer
+                # only draws (as a live batch with a native answer on the launcher's route)
+                self.gl_cursor += 1
+                self.gl_job = None
+            elif job["replay"]:
                 self.gl_lost.update(reply["lost"])
                 # A real context creation failure cannot be a successful replay.
                 req = job["request"]

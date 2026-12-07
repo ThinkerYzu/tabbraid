@@ -269,11 +269,14 @@
     const sent = bridgeWallNow();
     const liveJob = (op === "fetch" || op === "image") &&
       (req.call === "start" || req.call === "poll" || req.call === "cancel");
-    if (liveJob && !fetchDocument) {
+    // a window's WebGL batch, which the runtime may send over the same channel (MRT_DIRECT_WEBGL, task f6d0a)
+    const glBatch = op === "webgl" && !isWorker;
+    if ((liveJob || glBatch) && !fetchDocument) {
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
-    const marker = liveJob ? "!" + (op === "image" ? "image-" : "") + req.call + "/" + fetchDocument + ":" : "";
+    const marker = liveJob ? "!" + (op === "image" ? "image-" : "") + req.call + "/" + fetchDocument + ":" :
+      glBatch ? "!webgl/" + fetchDocument + ":" : "";
     const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);

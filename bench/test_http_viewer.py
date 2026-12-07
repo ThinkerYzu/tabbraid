@@ -1012,6 +1012,13 @@ setTimeout(() => setTimeout(() => {
         self.assertFalse(v.gl_history)
         v.stop()
         self.assertIsNotNone(v.webgl(create)["ok"]["result"])
+        # an overflow's loss is told once: the context the page makes again is not lost by the next reply
+        v = Viewer("demo", "http://example.test/", [800, 600], gl_max_batches=2)
+        v.webgl(create)
+        v.webgl(create)
+        self.assertEqual(v.webgl(create)["ok"]["lost"], [1])
+        self.assertEqual(v.webgl(create)["ok"]["viewer"]["lost"], [])
+        self.assertEqual(v.wait({"now": 0, "busy": True})["ok"]["webgl"]["lost"], [])
 
 
     def test_webgl_pending_cancel_and_native_loss(self):
@@ -1039,6 +1046,64 @@ setTimeout(() => setTimeout(() => {
         v.webgl_lost(session, [1])
         self.assertEqual(v.wait({"now": 0, "busy": True})["ok"]["webgl"]["lost"], [1])
         self.assertEqual(v.wait({"now": 0, "busy": True})["ok"]["webgl"]["lost"], [])
+
+
+    def test_webgl_direct_record(self):
+        """Task f6d0a: batches the API process answered over the direct channel are journaled without
+        waiting for a viewer, drawn by an attached viewer as live jobs (its loss answer ignored, as
+        with a native answer on the launcher's route), replayed to a new viewer, and an overflow or
+        a cleared journal keeps the replay cursor right."""
+        ok = {"result": None, "outs": [], "throws": [], "lost": [], "lastThrew": None}
+        create = {"cmds": [[1, 0, "$create", ["webgl", {}, 4, 4, 9], 0]], "sync": True}
+        clear = {"cmds": [[1, 0, "clear", [16384], 0]], "sync": False}
+        v = Viewer("demo", "http://example.test/", [800, 600])
+        v.webgl_record(create)                      # detached: journaled, nothing waits
+        self.assertEqual((len(v.gl_history), v.stats["webgl_direct"], v.stats["webgl_dummy"]), (1, 1, 0))
+        session = v.attach([800, 600])["session"]
+        v.webgl_record(clear)                       # while attached: a live batch after the replay
+        job = v.poll(session, 0)["webgl"]
+        self.assertEqual(job["request"]["cmds"], create["cmds"])
+        v.webgl_reply(session, job["id"], dict(ok, result={}))
+        job = v.poll(session, 0)["webgl"]
+        self.assertEqual(job["request"]["cmds"], clear["cmds"])
+        v.webgl_reply(session, job["id"], dict(ok, lost=[1]))
+        self.assertEqual((v.gl_cursor, v.stats["webgl_replays"], v.stats["webgl_jobs"]), (2, 1, 1))
+        self.assertEqual(v.wait({"now": 0, "busy": True})["ok"]["webgl"]["lost"], [])
+        self.assertNotIn("webgl", v.poll(session, 0, timeout=0))
+        # a new viewer gets both again, as replays
+        other = v.attach([800, 600])["session"]
+        for expected in (create, clear):
+            job = v.poll(other, 0)["webgl"]
+            self.assertEqual(job["request"]["cmds"], expected["cmds"])
+            v.webgl_reply(other, job["id"], dict(ok, result={} if expected is create else None))
+        # the launcher's route waits behind the queued direct batches, then goes on in order
+        v.webgl_record(clear)
+        results = []
+        thread = threading.Thread(target=lambda: results.append(v.webgl(clear, timeout=1, native=lambda r: {"ok": dict(ok)})))
+        thread.start()
+        first = v.poll(other, 0)["webgl"]
+        v.webgl_reply(other, first["id"], ok)
+        second = v.poll(other, 0)["webgl"]
+        v.webgl_reply(other, second["id"], ok)
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual((len(v.gl_history), v.gl_cursor), (4, 4))
+        # a drop of the last context empties the journal under a batch the viewer is running
+        v.webgl_record(clear)
+        running = v.poll(other, 0)["webgl"]
+        v.webgl_record({"cmds": [[1, 0, "$drop", [], 0]], "sync": False})
+        self.assertEqual((v.gl_history, v.gl_cursor), ([], 0))
+        v.webgl_reply(other, running["id"], ok)
+        v.webgl_record(create)
+        self.assertEqual(v.poll(other, 0)["webgl"]["request"]["cmds"], create["cmds"])
+        # overflow: the journal empties and the runtime hears of the loss in its next wait
+        v = Viewer("demo", "http://example.test/", [800, 600], gl_max_batches=1)
+        v.webgl_record(create)
+        v.webgl_record(clear)
+        self.assertEqual((v.gl_history, v.stats["webgl_overflows"]), ([], 1))
+        self.assertEqual(v.wait({"now": 0, "busy": True})["ok"]["webgl"]["lost"], [1])
+        v.webgl_record({"cmds": "bad"})
+        self.assertEqual(v.stats["webgl_direct"], 2)
 
 
     def test_media_query_before_first_attachment_waits_for_viewer(self):
@@ -1564,6 +1629,8 @@ class Runtime(unittest.TestCase):
         if self._testMethodName == "test_direct_fetch_frame_load":
             page = "direct-fetch.html"
             (self.root / "ipc").mkdir()
+        if self._testMethodName == "test_direct_webgl_values":
+            page = "webgl-direct.html?overflow=1"
         if self._testMethodName.startswith("test_frame_flood_"):
             page = "frame-flood.html"
         # (B201) a second server: another origin of the page's site (localhost on its own port)
@@ -1607,6 +1674,11 @@ class Runtime(unittest.TestCase):
             env.update(MRT_FETCH_TRACE="1", MRT_LOOP_TRACE="1", TMPDIR=str(self.root / "ipc"))
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task f6d0a) the direct WebGL pilot, for the WebGL tests
+        if "webgl" in self._testMethodName and "MRT_DIRECT_WEBGL" in os.environ:
+            env.update(MRT_DIRECT_WEBGL=os.environ["MRT_DIRECT_WEBGL"], MRT_FETCH_TRACE="1")
+        if self._testMethodName == "test_direct_webgl_values":
+            env["VIEWER_GL_MAX_BATCHES"] = "150"
         # (task b8ab4) the held-document pilot, for the navigation and window tests
         if self._testMethodName.startswith(("test_navigation", "test_windows")) and "MRT_DIRECT_DOCUMENT" in os.environ:
             env["MRT_DIRECT_DOCUMENT"] = os.environ["MRT_DIRECT_DOCUMENT"]
@@ -1876,6 +1948,39 @@ class Runtime(unittest.TestCase):
                               "p95_ms": page[(len(page) * 95 + 99) // 100 - 1],
                               "fetch_block_ms": round(sum(page), 3),
                               "tasks_ge_30_ms": len(stalls), "tasks_ge_30_total_ms": sum(stalls)}))
+
+    def test_direct_webgl_values(self):
+        """Task f6d0a: the page's WebGL answers with no viewer attached, on the route MRT_DIRECT_WEBGL
+        selects; the replay journal's overflow loses the context and the page restores it. Run on
+        both routes and compare the WEBGL_VALUES lines (printed with MRT_WEBGL_COMPARE=1)."""
+        route = "direct" if os.environ.get("MRT_DIRECT_WEBGL") == "1" else "driver"
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "WEBGL_DONE" in log.read_text(), timeout=60)
+        text = log.read_text()
+        values = json.loads(re.search(r"WEBGL_VALUES (.*)", text).group(1))
+        self.assertEqual(values["red"], [255, 0, 0, 255])
+        self.assertEqual(values["texture"][:2], [[0, 0, 255, 255], [0, 255, 0, 255]])
+        self.assertEqual(values["errors"], [1280, 1280, 0])
+        self.assertEqual(values["webgl2"][0], [3, 4, 5, 6])
+        self.assertEqual(values["webgl2Pixel"], [0, 0, 255, 255])
+        self.assertEqual(values["lostNow"], [True, 37442, 0])
+        self.assertEqual(values["restored"][2:], [[0, 255, 0, 255], ["lost", "restored"]])
+        self.assertEqual(values["overflow"], [["lost", "restored", "lost", "restored"], False, [0, 255, 0, 255]])
+        self.assertEqual(text.count("mrt-webgl-rtt direct"), 0 if route == "driver" else text.count("mrt-webgl-rtt"))
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        viewer = result["viewer"]
+        self.assertEqual(result["js_errors"], 0)
+        self.assertEqual(viewer["webgl_overflows"], 1)
+        self.assertEqual(viewer["webgl_dummy"], 0)
+        self.assertEqual(viewer["webgl_direct"] > 0, route == "direct")
+        self.assertEqual(viewer["webgl_direct"], viewer["webgl_native"] if route == "direct" else 0)
+        if os.environ.get("MRT_WEBGL_COMPARE") == "1":
+            times = [float(ms) for ms in re.findall(rf"mrt-webgl-rtt {route} batch ([\d.]+)", text)]
+            times.sort()
+            print("WEBGL_COMPARE " + json.dumps({"route": route, "values": values, "batches": viewer["webgl_native"],
+                                                 "rtt_p50_ms": statistics.median(times) if times else None}, sort_keys=True))
 
     def test_frame_churn_releases_descriptors(self):
         """Retiring frames must release pipes/logs even while diagnostic Runtime objects live."""
@@ -3297,6 +3402,9 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["viewer"]["webgl_dummy"], 0)
         self.assertGreater(result["viewer"]["webgl_replays"], 0)
         self.assertFalse(result["unsupported_ops"])
+        # (task f6d0a) every batch took the route MRT_DIRECT_WEBGL selects
+        direct = os.environ.get("MRT_DIRECT_WEBGL") == "1"
+        self.assertEqual(result["viewer"]["webgl_direct"], result["viewer"]["webgl_native"] if direct else 0)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_canvas2d(self):

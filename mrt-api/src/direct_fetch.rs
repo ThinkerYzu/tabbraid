@@ -3,6 +3,10 @@
 //! The same socket hands a navigation's document to its new runtime: the launcher's fetch with
 //! `hold` leaves the response bytes here, and the runtime takes them once over its granted
 //! connection (MRT_DIRECT_DOCUMENT pilot, task b8ab4).
+//!
+//! With the MRT_DIRECT_WEBGL pilot (task f6d0a) a runtime's WebGL batches come here too and run on
+//! the process's one WebGL thread, the same one the launcher's forwarded batches use. The runtime
+//! sends each batch on to the launcher afterwards, for the viewer to draw.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{fetch_jobs, store::Stores, surrogates, ws::Sockets};
+use crate::{fetch_jobs, store::Stores, surrogates, webgl::GlThread, ws::Sockets};
 
 type Grants = Arc<Mutex<HashMap<String, (Instant, Value)>>>;
 
@@ -39,6 +43,7 @@ impl DirectFetch {
         jobs: Arc<Mutex<fetch_jobs::Jobs>>,
         stores: Arc<Mutex<Stores>>,
         sockets: Arc<Mutex<Sockets>>,
+        gl: GlThread,
     ) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         let grants = Grants::default();
@@ -50,16 +55,17 @@ impl DirectFetch {
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (grants, held, jobs, stores, sockets) = (
+                    let (grants, held, jobs, stores, sockets, gl) = (
                         shared.clone(),
                         shared_held.clone(),
                         jobs.clone(),
                         stores.clone(),
                         sockets.clone(),
+                        gl.clone(),
                     );
                     let _ = std::thread::Builder::new()
                         .name("fetch-client".into())
-                        .spawn(move || serve(stream, &grants, &held, &jobs, &stores, &sockets));
+                        .spawn(move || serve(stream, &grants, &held, &jobs, &stores, &sockets, &gl));
                 }
             })?;
         Ok(Self(grants, held))
@@ -172,6 +178,7 @@ fn serve(
     jobs: &Mutex<fetch_jobs::Jobs>,
     stores: &Arc<Mutex<Stores>>,
     sockets: &Mutex<Sockets>,
+    gl: &GlThread,
 ) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -226,6 +233,7 @@ fn serve(
             continue;
         }
         let (report, reply) = match parsed {
+            Ok(req) if req["op"] == "webgl" => (Value::Null, webgl(req, &scope, gl)),
             Ok(req) => dispatch(req, &scope, jobs, stores, sockets, &token),
             Err(e) => (
                 Value::Null,
@@ -243,6 +251,26 @@ fn serve(
     jobs.lock().unwrap().disconnect(&token);
 }
 
+/// A WebGL batch of the connection's document: run under the grant's site, top-level site and
+/// document (whose policies govern the images its textures load), as the launcher's forwarded
+/// batch is. No report: the runtime has the batch and sends it to the launcher itself. As on the
+/// launcher's viewer route, there is no bridge generation check: a process that ended took its
+/// contexts with it, and the batch answers them lost.
+fn webgl(mut req: Value, scope: &Value, gl: &GlThread) -> Value {
+    surrogates::make_lossy(&mut req);
+    req["site"] = scope["site"].clone();
+    req["top"] = scope["top"].clone();
+    req["doc"] = if req["docless"] == true {
+        Value::Null
+    } else {
+        scope["doc"].clone()
+    };
+    match gl.run(req) {
+        Ok(reply) => json!({"ok": reply}),
+        Err(error) => json!({"err": error}),
+    }
+}
+
 fn dispatch(
     mut req: Value,
     scope: &Value,
@@ -257,7 +285,7 @@ fn dispatch(
     {
         return (
             Value::Null,
-            json!({"err": "mrt-api: direct channel accepts fetch and image jobs only"}),
+            json!({"err": "mrt-api: direct channel accepts fetch and image jobs and WebGL batches only"}),
         );
     }
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {

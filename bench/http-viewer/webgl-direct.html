@@ -1,0 +1,119 @@
+<!doctype html><meta charset="utf-8"><title>WebGL routes</title>
+<canvas id="one" width="16" height="16"></canvas><canvas id="two" width="8" height="8"></canvas>
+<pre id="state">running</pre>
+<script>
+// Task f6d0a: what the page's WebGL calls return, logged as one line, to compare the launcher's
+// route with the direct channel's. ?overflow=1 then makes sync calls until the viewer's replay
+// journal overflows (VIEWER_GL_MAX_BATCHES), and logs the loss and the restored context.
+const values = {};
+const put = (k, v) => { values[k] = v; };
+const pixel = (gl, x, y) => { const p = new Uint8Array(4); gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p); return Array.from(p); };
+function program(gl, vs, fs) {
+  const s = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); return x; };
+  const p = gl.createProgram();
+  gl.attachShader(p, s(gl.VERTEX_SHADER, vs)); gl.attachShader(p, s(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'position'); gl.linkProgram(p); return p;
+}
+const VS = 'attribute vec2 position; varying vec2 uv; void main(){uv=position*.5+.5;gl_Position=vec4(position,0.,1.);}';
+const FS = 'precision mediump float; uniform vec4 color; uniform sampler2D tex; uniform float mixTex; varying vec2 uv; void main(){gl_FragColor=mix(color,texture2D(tex,uv),mixTex);}';
+
+const one = document.getElementById('one');
+const gl = one.getContext('webgl', {preserveDrawingBuffer: true, antialias: false});
+put('attrs', gl.getContextAttributes());
+put('exts', gl.getSupportedExtensions());
+put('ids', [gl.getParameter(gl.VERSION), gl.getParameter(gl.SHADING_LANGUAGE_VERSION), gl.getParameter(gl.VENDOR), gl.getParameter(gl.RENDERER)]);
+put('limits', [gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_VERTEX_ATTRIBS), Array.from(gl.getParameter(gl.MAX_VIEWPORT_DIMS)), Array.from(gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE))]);
+gl.getParameter(0x1234);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.enable(0x9999);
+put('errors', [gl.getError(), gl.getError(), gl.getError()]);
+const bad = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(bad, 'void main(){ nope; }'); gl.compileShader(bad);
+put('badShader', [gl.getShaderParameter(bad, gl.COMPILE_STATUS), gl.getShaderInfoLog(bad).length > 0]);
+const p = program(gl, VS, FS);
+put('link', [gl.getProgramParameter(p, gl.LINK_STATUS), gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS), gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES), gl.getAttribLocation(p, 'position')]);
+gl.useProgram(p);
+const color = gl.getUniformLocation(p, 'color'), mixTex = gl.getUniformLocation(p, 'mixTex');
+put('locations', [color !== null, gl.getUniformLocation(p, 'missing'), gl.getUniform(p, color) ? Array.from(gl.getUniform(p, color)) : null]);
+const infos = [];
+for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) { const a = gl.getActiveUniform(p, i); infos.push([a.name, a.size, a.type]); }
+infos.sort();
+put('uniforms', infos);
+const prec = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.MEDIUM_FLOAT);
+put('precision', [prec.rangeMin, prec.rangeMax, prec.precision]);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+put('bufferSize', gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE));
+gl.viewport(0, 0, 16, 16);
+gl.uniform4f(color, 1, 0, 0, 1); gl.uniform1f(mixTex, 0);
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+put('red', pixel(gl, 8, 8));
+// a texture from bytes, sampled across the canvas: blue on the left, green on the right
+const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0,0,255,255, 0,255,0,255]));
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.uniform1f(mixTex, 1);
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+put('texture', [pixel(gl, 2, 8), pixel(gl, 13, 8), gl.isTexture(tex), gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER)]);
+const url = one.toDataURL();
+put('dataURL', [url.slice(0, 22), url.length > 100]);
+// a big upload in one batch (several flushes' worth of bytes)
+const big = new Uint8Array(256 * 256 * 4).map((_, i) => i & 255);
+const bigTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, bigTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, big);
+put('bigUpload', gl.getError());
+
+const two = document.getElementById('two').getContext('webgl2');
+const buf = two.createBuffer(); two.bindBuffer(two.ARRAY_BUFFER, buf);
+two.bufferData(two.ARRAY_BUFFER, new Uint8Array([1,2,3,4,5,6,7,8]), two.STATIC_READ);
+const back = new Uint8Array(4); two.getBufferSubData(two.ARRAY_BUFFER, 2, back);
+const sync = two.fenceSync(two.SYNC_GPU_COMMANDS_COMPLETE, 0);
+put('webgl2', [Array.from(back), two.clientWaitSync(sync, 0, 0) !== two.WAIT_FAILED, two.getSyncParameter(sync, two.SYNC_STATUS) === two.SIGNALED || two.getSyncParameter(sync, two.SYNC_STATUS) === two.UNSIGNALED]);
+two.clearBufferfv(two.COLOR, 0, [0, 0, 1, 1]);
+put('webgl2Pixel', pixel(two, 4, 4));
+
+const events = [];
+one.addEventListener('webglcontextlost', e => { events.push('lost'); e.preventDefault(); });
+one.addEventListener('webglcontextrestored', () => {
+  events.push('restored');
+  if (phase === 'lose') afterLoss();
+  else if (phase === 'overflow') afterOverflow();
+});
+let phase = 'lose';
+const lose = gl.getExtension('WEBGL_lose_context');
+lose.loseContext();
+put('lostNow', [gl.isContextLost(), gl.getError(), gl.getError()]);
+setTimeout(() => lose.restoreContext(), 0);
+function redraw() {
+  const q = program(gl, VS, FS); gl.useProgram(q);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform4f(gl.getUniformLocation(q, 'color'), 0, 1, 0, 1); gl.uniform1f(gl.getUniformLocation(q, 'mixTex'), 0);
+  gl.viewport(0, 0, 16, 16); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  return pixel(gl, 8, 8);
+}
+function afterLoss() {
+  put('restored', [gl.isContextLost(), pixel(gl, 8, 8), redraw(), events.slice()]);
+  if (!/overflow=1/.test(location.search)) return done();
+  // sync calls, each its own batch, until the journal overflows and the context is lost
+  phase = 'overflow';
+  let calls = 0;
+  const step = () => {
+    for (let i = 0; i < 10 && !gl.isContextLost(); i++, calls++) gl.getError();
+    if (!gl.isContextLost() && calls < 400) setTimeout(step, 0);
+    else if (calls >= 400) { put('overflow', 'no loss'); done(); }
+  };
+  step();
+}
+function afterOverflow() {
+  put('overflow', [events.slice(), gl.isContextLost(), redraw()]);
+  done();
+}
+function done() {
+  console.log('WEBGL_VALUES ' + JSON.stringify(values));
+  document.getElementById('state').textContent = 'done';
+  console.log('WEBGL_DONE');
+}
+</script>
