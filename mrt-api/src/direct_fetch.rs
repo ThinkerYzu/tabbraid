@@ -18,8 +18,9 @@
 //!
 //! A runtime's synchronous API calls come here too, served by sync_api.rs as the launcher's
 //! forwarded call is, in the grant's partition: `document.cookie` (task ba430), Web Crypto, whose
-//! keys the two routes share (task 4ea38), localStorage (task fe183) and IndexedDB, whose
-//! connections and transactions the two routes share (task 9a797).
+//! keys the two routes share (task 4ea38), localStorage (task fe183), IndexedDB, whose
+//! connections and transactions the two routes share (task 9a797), and permissions and
+//! navigator.storage (task 6a3e0).
 //!
 //! So do its WebSocket calls (task 8b043): open, poll, send and close, served by ws.rs from the
 //! same connection table as the launcher's, in the grant's partition. The connections a channel
@@ -344,13 +345,16 @@ fn environment(req: &Value, scope: &Value) -> (Value, Value) {
 }
 
 /// A synchronous API call of the connection's runtime (sync_api.rs: document.cookie, task ba430;
-/// Web Crypto, task 4ea38; localStorage, task fe183; IndexedDB, task 9a797), in the partition of
+/// Web Crypto, task 4ea38; localStorage, task fe183; IndexedDB, task 9a797; permissions and
+/// navigator.storage, task 6a3e0), in the partition of
 /// the grant's site and top-level site; `ancestor` is the request's, as on the launcher's route,
 /// which passes the window's foreign-ancestor bit on. A call made for an older bridge generation
 /// answers `bridgeNew`, as the launcher does. Only the launcher may copy a jar in (op cookie with a
 /// `call`: sync); a crypto request always names its `call`. localStorage and IndexedDB keep a lone
 /// surrogate, as on the launcher's route; their data are the request's origin's, within the
-/// partition, and an IndexedDB call's events are its `client`'s (the global that made it). Each op
+/// partition, and an IndexedDB call's events are its `client`'s (the global that made it). A
+/// permissions call's `origin` must be of the grant's site (permissions.rs answers SecurityError
+/// otherwise), and its `secure` is the global's, as the runtime sends it on either route. Each op
 /// locks only its own state for the call: it never waits on the network. No report: the runtime
 /// counts the calls for the launcher.
 fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, sync: &SyncState) -> Value {
@@ -737,6 +741,89 @@ mod tests {
         assert_eq!(ask("removeItem", r#"["k"]"#, ""), r#"{"ok":null,"gen":2}"#);
         assert_eq!(ask("clear", "[]", ""), r#"{"ok":null,"gen":2}"#);
         assert_eq!(sync_api::call(&forwarded("length", json!([])), &stores, &SyncState::default()).unwrap().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permissions_are_answered_in_the_granted_partition() {
+        // (task 6a3e0) permissions and navigator.storage over a runtime's connection: the grant's
+        // site and top-level site whatever the request says, so an origin of another site is refused
+        // and a third-party partition does not read the profile's first-party decisions; the
+        // request's secure bit; the same store as the forwarded calls (sync_api::call), so a
+        // persist() granted on one route reads persisted on the other; no decision is ever written
+        // for a prompt
+        let dir = std::env::temp_dir().join(format!("mrt-direct-permissions-{:032x}", rand::random::<u128>()));
+        let profile = dir.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        {
+            let db = rusqlite::Connection::open(profile.join("permissions.sqlite")).unwrap();
+            db.execute_batch("CREATE TABLE moz_perms(origin TEXT,type TEXT,permission INT,expireType INT,expireTime INT);
+                INSERT INTO moz_perms VALUES ('https://a.test','desktop-notification',1,0,0), ('https://a.test','geo',2,0,0),
+                ('https://a.test','persistent-storage',1,0,0), ('https://b.test','desktop-notification',1,0,0);").unwrap();
+        }
+        let path = dir.join("socket");
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        for top in ["https://a.test", "https://c.test"] {
+            stores.lock().unwrap().open_in_profile(&dir.join("store"), "https://a.test", top, false, Some(&profile));
+        }
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let sync = SyncState::default();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, sync.clone(), ws::Network::from_env()).unwrap();
+        let connect = |top: &str| {
+            let grant = server.grant(&json!({"site": "https://a.test", "top": top, "doc": null, "gen": 2})).unwrap();
+            let mut stream = UnixStream::connect(&path).unwrap();
+            writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            (stream, reader)
+        };
+        let ask = |(stream, reader): &mut (UnixStream, BufReader<UnixStream>), req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            assert_eq!(report.trim_end(), "null");
+            serde_json::from_str::<Value>(&reply).unwrap()
+        };
+        let req = |call: &str, extra: Value| {
+            let mut req = json!({"op": "permissions", "origin": "https://a.test", "secure": true, "call": call, "gen": 2});
+            req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            req
+        };
+        let mut first = connect("https://a.test");
+        let query = |name: &str| req("query", json!({"desc": {"name": name}}));
+        // the request's site and top are not the partition: the grant's are
+        assert_eq!(ask(&mut first, req("query", json!({"desc": {"name": "notifications"}, "site": "https://b.test", "top": "https://b.test"}))),
+                   json!({"ok": {"value": {"name": "notifications", "state": "granted"}, "ms": 0}, "gen": 2}));
+        assert_eq!(ask(&mut first, query("geolocation"))["ok"]["value"]["state"], "denied");
+        assert_eq!(ask(&mut first, query("camera"))["ok"]["value"]["state"], "prompt");
+        assert_eq!(ask(&mut first, req("notification", json!({}))), json!({"ok": {"value": "granted", "ms": 0}, "gen": 2}));
+        assert_eq!(ask(&mut first, req("geolocation", json!({})))["ok"]["value"], json!({"code": 1}));
+        // another site's origin: refused, whatever the request names as its site
+        assert_eq!(ask(&mut first, req("query", json!({"origin": "https://b.test", "site": "https://b.test", "desc": {"name": "notifications"}})))["ok"]["error"]["name"], "SecurityError");
+        // an insecure context: notifications denied, navigator.storage refused
+        assert_eq!(ask(&mut first, req("notification", json!({"secure": false})))["ok"]["value"], "denied");
+        assert_eq!(ask(&mut first, req("estimate", json!({"secure": false})))["ok"]["error"]["name"], "SecurityError");
+        assert_eq!(ask(&mut first, req("persisted", json!({})))["ok"]["value"], false);
+        assert_eq!(ask(&mut first, req("persist", json!({})))["ok"]["value"], true);
+        assert_eq!(ask(&mut first, req("query", json!({"desc": {"name": "nope"}})))["ok"]["error"]["name"], "TypeError");
+        assert_eq!(ask(&mut first, req("persisted", json!({"gen": 1}))), json!({"bridgeNew": 2}));
+        // the forwarded route reads the persist() the direct one made
+        let forwarded = json!({"op": "permissions", "origin": "https://a.test", "secure": true, "call": "persisted",
+                               "site": "https://a.test", "top": "https://a.test"});
+        assert_eq!(sync_api::call(&forwarded, &stores, &sync).unwrap().unwrap()["value"], true);
+        // a third-party partition: no first-party decision of the profile, so persist() prompts
+        // (pending) and nothing is stored
+        let mut third = connect("https://c.test");
+        assert_eq!(ask(&mut third, query("notifications"))["ok"]["value"]["state"], "prompt");
+        assert_eq!(ask(&mut third, req("requestNotification", json!({})))["ok"]["value"], "default");
+        assert_eq!(ask(&mut third, req("persist", json!({})))["ok"], json!({"pending": true, "ms": 0}));
+        assert_eq!(ask(&mut third, req("persisted", json!({})))["ok"]["value"], false);
+        let mut stores = stores.lock().unwrap();
+        let store = stores.get("https://a.test", "https://c.test", false).unwrap();
+        let saved: i64 = store.conn.query_row("SELECT count(*) FROM permissions", [], |r| r.get(0)).unwrap();
+        assert_eq!(saved, 0);
+        drop(stores);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -73,6 +73,10 @@ MRT_DIRECT_STORAGE=0  send localStorage calls through Python. By default (task f
 MRT_DIRECT_IDB=0    send IndexedDB calls through Python. By default (task 9a797) a viewer runtime's windows and
                     workers make them over the direct channel, on the API process's one table of connections and
                     transactions; headless runs follow MRT_DIRECT_FETCH=1.
+MRT_DIRECT_PERMISSIONS=0  send permissions calls (navigator.permissions, Notification's permission, geolocation's
+                    answer, navigator.storage) through Python. By default (task 6a3e0) a viewer runtime's windows
+                    and workers ask their API process over the direct channel, from the same per-partition store;
+                    headless runs follow MRT_DIRECT_FETCH=1.
 MRT_DIRECT_WEBGL=0  send the standalone viewer runtime's WebGL batches through the launcher, which waits for the
                     viewer's reply. By default they run in the API process over the direct channel (task bd856) and
                     reach the viewer after the answer, to be drawn.
@@ -1346,6 +1350,11 @@ DIRECT_STORAGE = DIRECT_FETCH and "storage" in API_ROUTED and os.environ.get("MR
 # API process's one table of connections and transactions; MRT_DIRECT_IDB=0 keeps the driver's
 # route. Headless runs have it with MRT_DIRECT_FETCH=1, as crypto.
 DIRECT_IDB = DIRECT_FETCH and "idb" in API_ROUTED and os.environ.get("MRT_DIRECT_IDB", "1") == "1"
+# Direct permissions (task 6a3e0): every window's and worker's permissions and navigator.storage calls
+# over its direct channel, from the same per-partition store and saved decisions as the forwarded
+# calls; MRT_DIRECT_PERMISSIONS=0 keeps the driver's route. Headless runs have it with
+# MRT_DIRECT_FETCH=1, as crypto.
+DIRECT_PERMISSIONS = DIRECT_FETCH and "permissions" in API_ROUTED and os.environ.get("MRT_DIRECT_PERMISSIONS", "1") == "1"
 # Direct environment replies (pilot 3ff29, default since task 32cdd): viewer runtimes ask env over a
 # grant made at their start; MRT_DIRECT_ENV=0 keeps the driver's route
 DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV", "1") == "1"
@@ -2674,9 +2683,11 @@ class Frames:
         ws_calls = req.pop("directWsCalls", 0)
         storage_calls = req.pop("directStorageCalls", 0)
         idb_calls = req.pop("directIdbCalls", 0)
+        permissions_calls = req.pop("directPermissionsCalls", 0)
         reports = req.pop("directFetchReports", ())
-        if fetch_calls or image_calls or cookie_calls or crypto_calls or ws_calls or storage_calls or idb_calls or reports:
-            self.report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls, crypto_calls, ws_calls, storage_calls, idb_calls)
+        if fetch_calls or image_calls or cookie_calls or crypto_calls or ws_calls or storage_calls or idb_calls or permissions_calls or reports:
+            self.report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls, crypto_calls, ws_calls, storage_calls, idb_calls,
+                                    permissions_calls)
         return req
 
     def serve_frame(self, rt):
@@ -3421,6 +3432,8 @@ def start_realsite(args, log, env=None, pass_fds=()):
         env = dict(os.environ if env is None else env, MRT_DIRECT_STORAGE="1" if DIRECT_STORAGE else "0")
     if DIRECT_IDB or "MRT_DIRECT_IDB" in os.environ:
         env = dict(os.environ if env is None else env, MRT_DIRECT_IDB="1" if DIRECT_IDB else "0")
+    if DIRECT_PERMISSIONS or "MRT_DIRECT_PERMISSIONS" in os.environ:
+        env = dict(os.environ if env is None else env, MRT_DIRECT_PERMISSIONS="1" if DIRECT_PERMISSIONS else "0")
     if DIRECT_ENV or "MRT_DIRECT_ENV" in os.environ:
         env = dict(os.environ if env is None else env, MRT_DIRECT_ENV="1" if DIRECT_ENV else "0")
     return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env, pass_fds=pass_fds)
@@ -3839,9 +3852,10 @@ def run(name, url, app=None):
                                          "ok": ok.get("ok"), "size": [ok.get("width"), ok.get("height")],
                                          "ms": ok.get("ms"), "err": reply.get("err")}) + "\n")
 
-        def report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls=0, crypto_calls=0, ws_calls=0, storage_calls=0, idb_calls=0):
+        def report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls=0, crypto_calls=0, ws_calls=0, storage_calls=0, idb_calls=0,
+                               permissions_calls=0):
             for op, count in (("fetch", fetch_calls), ("image", image_calls), ("cookie", cookie_calls), ("crypto", crypto_calls), ("ws", ws_calls),
-                              ("storage", storage_calls), ("idb", idb_calls)):
+                              ("storage", storage_calls), ("idb", idb_calls), ("permissions", permissions_calls)):
                 if count:
                     requests[op] = requests.get(op, 0) + count
             for report in reports:

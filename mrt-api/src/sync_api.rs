@@ -4,16 +4,18 @@
 //! A call here answers from the process's own state and never waits on the network, so its caller
 //! holds a lock only for the call: `document.cookie` the stores, Web Crypto its partition's keys
 //! (task 4ea38), localStorage the stores (task fe183), IndexedDB the stores and then the database
-//! table (task 9a797). Permissions are to join them (task 6a3e0).
+//! table (task 9a797), permissions the stores (task 6a3e0): a permissions call may copy the
+//! profile's permissions.sqlite to a temporary file named by the process alone (permissions.rs
+//! seed), so its calls must not run at once, which the stores lock gives.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::{cookie, crypto, idb, storage, store::Stores};
+use crate::{cookie, crypto, idb, permissions, storage, store::Stores};
 
 /// The ops `call` serves.
-pub const OPS: &[&str] = &["cookie", "crypto", "storage", "idb"];
+pub const OPS: &[&str] = &["cookie", "crypto", "storage", "idb", "permissions"];
 
 /// Whether `op`'s requests keep a lone surrogate: localStorage and IndexedDB store strings as the
 /// page gave them; the others see U+FFFD (surrogates::make_lossy), on both transports.
@@ -51,7 +53,8 @@ pub struct SyncState {
 }
 
 /// The answer to `req` for the partition its `site`, `top` and `ancestor` name, or None when its op
-/// is not one of `OPS`. The caller has made the request lossy (unless `keeps_surrogates`) and
+/// is not one of `OPS`. (`ancestor`: a window of the top-level site's site with another site's frame
+/// above it, as the driver passes it on; Gecko's partition key with the foreign-ancestor bit.) The caller has made the request lossy (unless `keeps_surrogates`) and
 /// drained the WebSocket handshake cookies into `stores` (ws.rs take_cookies), as for any request,
 /// and holds no lock. Crypto keys are by site and top-level site alone, as they were before this
 /// table was shared. Objects in the answer are sorted, as serde_json gave them before, but for
@@ -63,6 +66,7 @@ pub fn call(req: &Value, stores: &Mutex<Stores>, state: &SyncState) -> Option<Re
     let reply = match op {
         "cookie" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| cookie::handle(req, s)),
         "storage" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| storage::handle(req, s)),
+        "permissions" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| permissions::handle(req, s)),
         "crypto" => crypto::handle(req, &mut state.keys.of(field("site"), field("top")).lock().unwrap()),
         "idb" => {
             let mut stores = stores.lock().unwrap();

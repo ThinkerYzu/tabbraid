@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direct permissions fixture</title>
+<a id="next" href="?next">Next document</a>
+<output id="result">pending</output>
+<script>
+// Task 6a3e0: permissions and navigator.storage on the route MRT_DIRECT_PERMISSIONS selects. The
+// test's profile saves decisions for the page's origin and for the frames' origins. The page logs
+// what it read (PERMISSIONS_VALUES, then PERMISSIONS_NEXT after the link, PERMISSIONS_RESTART in a
+// new driver with the same store); the test compares the lines of the routes.
+const query = new URLSearchParams(location.search);
+const result = document.querySelector("#result");
+const NAMES = ["geolocation", "notifications", "push", "persistent-storage", "midi", "camera", "microphone",
+               "screen-wake-lock", "storage-access"];
+const pendingAfter = (p, ms) => Promise.race([p, new Promise(resolve => setTimeout(() => resolve("pending"), ms))]);
+// what a global reads: every query, Notification's permission, navigator.storage, geolocation's answer
+async function probe() {
+    const r = {secure: isSecureContext, query: {}};
+    for (const name of NAMES) r.query[name] = await navigator.permissions.query({name}).then(s => s.state, e => e.name);
+    r.notification = typeof Notification === "function" ? Notification.permission : "none";
+    r.storage = typeof navigator.storage;
+    if (navigator.storage) {
+        r.persisted = await navigator.storage.persisted().then(v => v, e => e.name);
+        r.estimate = await navigator.storage.estimate().then(e => [e.quota, typeof e.usage], e => e.name);
+    }
+    r.geolocation = !navigator.geolocation ? "none" : await new Promise(resolve =>
+        navigator.geolocation.getCurrentPosition(() => resolve("position"), e => resolve(e.code), {timeout: 1000}));
+    return r;
+}
+// the requests: Notification.requestPermission and persist() (pending while a prompt would show)
+async function requests() {
+    const r = {};
+    r.requestNotification = typeof Notification === "function" ? await pendingAfter(Notification.requestPermission(), 500) : "none";
+    if (navigator.storage) r.persist = await pendingAfter(navigator.storage.persist().then(v => v, e => e.name), 500);
+    return r;
+}
+for (const mode of ["same", "cross", "insecure"]) {
+    if (query.has(mode)) {
+        // (a frame's document: the viewer test finds the page's #result and #next by id)
+        result.removeAttribute("id");
+        document.querySelector("#next").remove();
+        (async () => {
+            const read = await probe();
+            parent.postMessage({frame: mode, probe: read, requests: await requests()}, "*");
+        })().catch(e => parent.postMessage({frame: mode, error: String(e)}, "*"));
+    }
+}
+if (query.has("next")) {
+    probe().then(read => { console.log("PERMISSIONS_NEXT " + JSON.stringify(read)); result.textContent = "next ok"; });
+} else if (!["same", "cross", "insecure"].some(mode => query.has(mode)) && localStorage.getItem("permissionsRan")) {
+    // a new driver on the same store (the test's restart)
+    probe().then(read => { console.log("PERMISSIONS_RESTART " + JSON.stringify(read)); result.textContent = "restart ok"; });
+} else if (!["same", "cross", "insecure"].some(mode => query.has(mode))) {
+    const out = {};
+    const frames = {};
+    const wanted = query.has("noinsecure") ? ["same", "cross"] : ["same", "cross", "insecure"];
+    const framesDone = new Promise(resolve => addEventListener("message", e => {
+        if (!e.data || !e.data.frame) return;
+        frames[e.data.frame] = e.data;
+        if (wanted.every(f => frames[f])) resolve();
+    }));
+    async function run() {
+        out.page = await probe();
+        out.requests = await requests();
+        out.persistedAfter = await navigator.storage.persisted();
+        const worker = new Worker("direct-permissions-worker.js");
+        out.worker = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = e => reject(new Error("worker: " + e.message)); });
+        const port = location.port;
+        for (const [mode, origin] of [["same", ""], ["cross", "http://127.0.0.1:" + port], ["insecure", "http://0.0.0.0:" + port]]) {
+            if (!wanted.includes(mode)) continue;
+            const frame = document.createElement("iframe");
+            frame.src = origin + "/direct-permissions.html?" + mode;
+            document.body.append(frame);
+        }
+        await framesDone;
+        out.frames = frames;
+        localStorage.setItem("permissionsRan", "1");
+        console.log("PERMISSIONS_VALUES " + JSON.stringify(out));
+        result.textContent = "permissions done";
+    }
+    run().catch(e => { console.log("PERMISSIONS_FAILED " + e.message); result.textContent = "failed: " + e.message; });
+}
+</script>

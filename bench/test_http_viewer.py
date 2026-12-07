@@ -8,6 +8,7 @@ VIEWER_FRONTEND=asgi runs every check on the ASGI frontend (bench/viewer_asgi.py
 """
 import base64
 import collections
+import contextlib
 import functools
 import http.server
 import json
@@ -19,6 +20,7 @@ import hashlib
 import selectors
 import shutil
 import socket
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -1766,6 +1768,8 @@ class Runtime(unittest.TestCase):
             page = "direct-storage.html"
         if self._testMethodName == "test_direct_idb":
             page = "direct-idb.html"
+        if self._testMethodName == "test_direct_permissions":
+            page = "direct-permissions.html"
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
         if self._testMethodName == "test_browser_webgl_attached_timing":
@@ -1857,6 +1861,15 @@ class Runtime(unittest.TestCase):
             env.update(MRT_FETCH_TRACE="1", MRT_VIEWER_STORE=str(self.root / "store"))
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task 6a3e0) direct permissions, likewise: MRT_DIRECT_PERMISSIONS=0 runs the suite on the
+        # driver's route; the permissions test saves decisions in the profile and keeps its store
+        if "MRT_DIRECT_PERMISSIONS" in os.environ:
+            env["MRT_DIRECT_PERMISSIONS"] = os.environ["MRT_DIRECT_PERMISSIONS"]
+        if self._testMethodName == "test_direct_permissions":
+            env.update(MRT_FETCH_TRACE="1", MRT_VIEWER_STORE=str(self.root / "store"))
+            if "MRT_DIRECT_FETCH" in os.environ:
+                env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+            self.write_permission_profile(self.server.server_port)
         # (task f6d0a) the direct WebGL pilot, for the WebGL tests
         if "webgl" in self._testMethodName:
             env["MRT_FETCH_TRACE"] = "1"
@@ -2320,6 +2333,120 @@ class Runtime(unittest.TestCase):
             print("STORAGE_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
                                                    "calls": len(times), "rtt_p50_ms": statistics.median(times),
                                                    "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
+
+    # (task 6a3e0) the decisions test_direct_permissions saves in the profile: the page's origin, and
+    # its frames' origins (another site, and an insecure context), which the page's site never reads
+    def write_permission_profile(self, port):
+        profile = self.root / "empty-profile"
+        profile.mkdir(exist_ok=True)
+        page, cross, insecure = (f"http://{host}:{port}" for host in ("localhost", "127.0.0.1", "0.0.0.0"))
+        expired = int(time.time() * 1000) - 10000
+        rows = [(page, "desktop-notification", 1, 0, 0), (page, "geo", 2, 0, 0), (page, "persistent-storage", 1, 0, 0),
+                (page, "camera", 3, 0, 0), (page, "microphone", 1, 0, 0), (page, "midi", 1, 1, expired),
+                (cross, "desktop-notification", 1, 0, 0), (cross, "persistent-storage", 1, 0, 0),
+                (insecure, "desktop-notification", 1, 0, 0), (insecure, "persistent-storage", 1, 0, 0)]
+        with contextlib.closing(sqlite3.connect(profile / "permissions.sqlite")) as db:
+            db.execute("CREATE TABLE moz_perms(origin TEXT, type TEXT, permission INT, expireType INT, expireTime INT)")
+            db.executemany("INSERT INTO moz_perms VALUES (?,?,?,?,?)", rows)
+            db.commit()
+        self.permission_rows = rows
+
+    def test_direct_permissions(self):
+        """Task 6a3e0: permissions and navigator.storage on the route MRT_DIRECT_FETCH and
+        MRT_DIRECT_PERMISSIONS select: every query against the profile's saved decisions (granted,
+        denied, Always Ask, expired), Notification's permission and request, geolocation's answer,
+        estimate(), persisted() and persist(); the same in a worker, a same-origin frame, another
+        site's frame (a third party: no saved decision of its own, so its persist() stays pending) and
+        an insecure context's frame; a navigation and a new driver on the same store. No route writes
+        the profile or saves a decision it did not read there. Run on the routes and compare the
+        PERMISSIONS_COMPARE lines (printed with MRT_PERMISSIONS_COMPARE=1)."""
+        direct = os.environ.get("MRT_DIRECT_FETCH", "1") == "1" and os.environ.get("MRT_DIRECT_PERMISSIONS", "1") == "1"
+        route = "direct" if direct else "driver"
+        logs = self.root / "logs"
+        profile_db = self.root / "empty-profile" / "permissions.sqlite"
+        profile_bytes = profile_db.read_bytes()
+        def logged(name, tag):
+            text = (logs / name).read_text() if (logs / name).exists() else ""
+            found = re.search(tag + r" (.*)", text)
+            return json.loads(found.group(1)) if found else None
+
+        self.until(lambda: logged("demo.log", "PERMISSIONS_VALUES") or logged("demo.log", "PERMISSIONS_FAILED"), timeout=60)
+        self.assertIsNone(logged("demo.log", "PERMISSIONS_FAILED"))
+        values = logged("demo.log", "PERMISSIONS_VALUES")
+        estimate = [10 * 1024 * 1024, "number"]
+        page = {"secure": True, "notification": "granted", "storage": "object", "persisted": False, "estimate": estimate, "geolocation": 1,
+                "query": {"geolocation": "denied", "notifications": "granted", "push": "granted", "persistent-storage": "granted",
+                          "midi": "prompt", "camera": "granted", "microphone": "granted", "screen-wake-lock": "granted",
+                          "storage-access": "prompt"}}
+        self.assertEqual(values["page"], page)
+        self.assertEqual(values["requests"], {"requestNotification": "granted", "persist": True})
+        self.assertTrue(values["persistedAfter"])
+        self.assertEqual(values["worker"], {"query": {"geolocation": "denied", "notifications": "granted", "persistent-storage": "granted",
+                                                      "camera": "granted"}, "persisted": True, "estimate": estimate})
+        frames = values["frames"]
+        self.assertEqual(frames["same"]["probe"], dict(page, persisted=True))
+        self.assertEqual(frames["same"]["requests"], {"requestNotification": "granted", "persist": True})
+        # another site's frame: a third party, so not its origin's saved decisions
+        self.assertEqual(frames["cross"]["probe"]["query"]["notifications"], "prompt")
+        self.assertEqual(frames["cross"]["probe"]["notification"], "default")
+        self.assertEqual(frames["cross"]["probe"]["persisted"], False)
+        self.assertEqual(frames["cross"]["requests"], {"requestNotification": "default", "persist": "pending"})
+        # an insecure context: no notification, no navigator.storage, geolocation refused
+        insecure = frames["insecure"]["probe"]
+        self.assertEqual([insecure["secure"], insecure["notification"], insecure["geolocation"]], [False, "denied", 1])
+        main = (logs / "demo.log").read_text()
+        times = [float(ms) for ms in re.findall(rf"mrt-permissions-rtt {route} \w+ ([\d.]+)", main)]
+        self.assertGreaterEqual(len(times), 20)
+        self.assertEqual(len(times), main.count("mrt-permissions-rtt"), "every call took the selected route")
+        frame_logs = "".join(f.read_text() for f in logs.glob("demo-frame*.log"))
+        self.assertIn(f"mrt-permissions-rtt {route} query", frame_logs)
+        self.assertEqual(frame_logs.count(f"mrt-permissions-rtt {route}"), frame_logs.count("mrt-permissions-rtt"))
+
+        session, batches = self.snapshot()
+        batches, elements = self.collect(session, lambda e: self.text(e.get("result", {"c": []})) == "permissions done", batches, limit=30)
+        self.assertEqual(self.text(elements["result"]), "permissions done")
+        self.send_input(session, batches[-1]["seq"], elements["next"])
+        self.navigated(session)
+        self.until(lambda: logged("demo-nav1.log", "PERMISSIONS_NEXT"), timeout=30)
+        after_navigation = logged("demo-nav1.log", "PERMISSIONS_NEXT")
+        self.assertEqual(after_navigation, dict(page, persisted=True))
+        self.assertIn(f"mrt-permissions-rtt {route} persisted", (logs / "demo-nav1.log").read_text())
+
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        summary = json.loads((self.root / "result.json").read_text())["demo"]
+        if direct:
+            self.assertGreaterEqual(summary["requests"]["permissions"], len(times))
+        self.proc.stdout.close()
+        # a new driver on the same store: persist() is still granted
+        self.start_driver()
+        self.until(lambda: logged("demo.log", "PERMISSIONS_RESTART"), timeout=30)
+        restart = logged("demo.log", "PERMISSIONS_RESTART")
+        self.assertEqual(restart, dict(page, persisted=True))
+        self.assertIn(f"mrt-permissions-rtt {route} persisted", (logs / "demo.log").read_text())
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        self.proc.stdout.close()
+        self.proc = None
+        # no new grants: the profile is untouched, and the store holds only decisions the profile
+        # saved for an origin read first-party, and the one persist() the page's saved decision granted
+        self.assertEqual(profile_db.read_bytes(), profile_bytes)
+        saved, persistent = set(), set()
+        for path in (self.root / "store").rglob("*.sqlite"):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "permissions" in tables:
+                    saved |= set(db.execute("SELECT origin, kind, action, expires FROM permissions"))
+                if "persistent_origins" in tables:
+                    persistent |= {row[0] for row in db.execute("SELECT origin FROM persistent_origins")}
+        page_origin = f"http://localhost:{self.server.server_port}"
+        self.assertTrue(saved <= {r[:3] + (r[4],) for r in self.permission_rows if r[0] == page_origin}, saved)
+        self.assertEqual(persistent, {page_origin})
+        if os.environ.get("MRT_PERMISSIONS_COMPARE") == "1":
+            times.sort()
+            print("PERMISSIONS_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
+                                                       "saved": sorted(saved), "calls": len(times), "rtt_p50_ms": statistics.median(times),
+                                                       "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
 
     def test_direct_idb(self):
         """Task 9a797: IndexedDB on the route MRT_DIRECT_FETCH and MRT_DIRECT_IDB select: an upgrade,

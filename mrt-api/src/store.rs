@@ -82,7 +82,13 @@ impl Stores {
     /// process's environment, shared by tests running at once).
     #[cfg(test)]
     pub fn open_in(&mut self, dir: &Path, site: &str, top: &str, ancestor: bool) {
-        let store = Store::open(dir, site, top, ancestor, None).unwrap();
+        self.open_in_profile(dir, site, top, ancestor, None);
+    }
+
+    /// `open_in`, seeded from `profile` as API_PROFILE would seed it (tests).
+    #[cfg(test)]
+    pub fn open_in_profile(&mut self, dir: &Path, site: &str, top: &str, ancestor: bool, profile: Option<&Path>) {
+        let store = Store::open(dir, site, top, ancestor, profile).unwrap();
         self.open.insert((split_site(site).1, top.to_string(), ancestor), store);
     }
 }

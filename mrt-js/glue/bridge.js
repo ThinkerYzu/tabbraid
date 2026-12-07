@@ -280,7 +280,10 @@
     const storageCall = op === "storage" && !isWorker && typeof args.call === "string";
     // a window's or a worker's IndexedDB call (task 9a797)
     const idbCall = op === "idb" && typeof args.call === "string";
-    if ((liveJob || glBatch || cookieCall || cryptoCall || wsCall || storageCall || idbCall) && !fetchDocument) {
+    // a window's or a worker's permissions call: navigator.permissions, Notification's permission,
+    // geolocation's answer and navigator.storage (task 6a3e0)
+    const permissionsCall = op === "permissions" && typeof args.call === "string";
+    if ((liveJob || glBatch || cookieCall || cryptoCall || wsCall || storageCall || idbCall || permissionsCall) && !fetchDocument) {
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
@@ -291,7 +294,8 @@
       cryptoCall ? "!crypto-" + args.call + "/" + fetchDocument + ":" :
       wsCall ? "!ws-" + args.call + "/" + fetchDocument + ":" :
       storageCall ? "!storage-" + args.call + "/" + fetchDocument + ":" :
-      idbCall ? "!idb-" + args.call + "/" + fetchDocument + ":" : "";
+      idbCall ? "!idb-" + args.call + "/" + fetchDocument + ":" :
+      permissionsCall ? "!permissions-" + args.call + "/" + fetchDocument + ":" : "";
     const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);

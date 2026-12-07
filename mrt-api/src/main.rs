@@ -110,11 +110,6 @@ fn main() {
                 if !sync_api::keeps_surrogates(&req["op"]) {
                     surrogates::make_lossy(&mut req);
                 }
-                let field = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                let (site, top) = (field("site"), field("top"));
-                // a window whose site is the top-level site's but which has another site's frame
-                // above it (the driver's `ancestor`): Gecko's partition key with the foreign-ancestor bit
-                let ancestor = req.get("ancestor").and_then(Value::as_bool).unwrap_or(false);
                 // A live job's poll or cancel reads only the job table (B222): it does not wait for
                 // the stores, which a fetch worker may hold while it opens a partition's store or
                 // writes the cookies a response set; the page's thread waits on this answer.
@@ -177,7 +172,7 @@ fn main() {
                     }
                     continue;
                 }
-                // document.cookie, Web Crypto, localStorage and IndexedDB, as the direct channel
+                // document.cookie, Web Crypto, localStorage, IndexedDB and permissions, as the direct channel
                 // serves them (sync_api.rs), each holding only its own locks
                 if let Some(r) = sync_api::call(&req, &shared_stores, &sync_state) {
                     let reply = match r {
@@ -199,7 +194,6 @@ fn main() {
                     // not hold this process, and with it the page's own requests, for seconds
                     Some("media") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
                     Some("mediaType") => Ok(media::handle()),
-                    Some("permissions") => stores.get(&site, &top, ancestor).and_then(|s| permissions::handle(&req, s)),
                     Some("trim") => Ok(trim(&stores, &mut net, &mut fetch_jobs.lock().unwrap())),
                     Some("directFetchGrant") => direct.as_ref().ok_or("mrt-api: direct fetch disabled".into())
                         .and_then(|server| server.grant(&req)),

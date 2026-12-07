@@ -93,8 +93,8 @@ pub struct Host {
     fetch_reports: Vec<String>,
     /// Calls made over the direct channels since the launcher last heard: live fetch jobs, image
     /// jobs, document.cookie (task ba430), Web Crypto (task 4ea38), WebSocket calls (task 8b043),
-    /// localStorage (task fe183), IndexedDB (task 9a797)
-    direct_job_calls: [usize; 7],
+    /// localStorage (task fe183), IndexedDB (task 9a797), permissions and navigator.storage (task 6a3e0)
+    direct_job_calls: [usize; 8],
     /// Bridge requests sent.
     pub bridge_calls: usize,
     /// The nodes the viewer's copy may need again since bridge.js last took them (`take_mirror_dirty`,
@@ -323,7 +323,7 @@ impl Host {
             bridge: false,
             fetch_channels: std::collections::HashMap::new(),
             fetch_reports: Vec::new(),
-            direct_job_calls: [0; 7],
+            direct_job_calls: [0; 8],
             bridge_calls: 0,
             mirror_dirty: Default::default(),
             mirror_overflow: false,
@@ -2897,7 +2897,9 @@ impl Host {
     /// The standalone viewer sends marked live fetch and image jobs over a separate private channel,
     /// and a window's document.cookie (MRT_DIRECT_COOKIE, task ba430), Web Crypto operations
     /// (MRT_DIRECT_CRYPTO, task 4ea38), WebSocket calls (MRT_DIRECT_WS, task 8b043), a window's
-    /// localStorage (MRT_DIRECT_STORAGE, task fe183) and IndexedDB calls (MRT_DIRECT_IDB, task 9a797).
+    /// localStorage (MRT_DIRECT_STORAGE, task fe183), IndexedDB calls (MRT_DIRECT_IDB, task 9a797)
+    /// and permissions calls (navigator.permissions, Notification's permission, geolocation's
+    /// answer and navigator.storage: MRT_DIRECT_PERMISSIONS, task 6a3e0).
     pub fn bridge_request(&mut self, req: &str) -> String {
         let t = std::time::Instant::now();
         let marker = req.strip_prefix('!').and_then(|req| req.split_once(':'))
@@ -2928,8 +2930,11 @@ impl Host {
         let storage = job.is_some_and(|job| job.starts_with("storage-"));
         static DIRECT_IDB: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MRT_DIRECT_IDB").as_deref() == Ok("1"));
         let idb = job.is_some_and(|job| job.starts_with("idb-"));
+        static DIRECT_PERMISSIONS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MRT_DIRECT_PERMISSIONS").as_deref() == Ok("1"));
+        let permissions = job.is_some_and(|job| job.starts_with("permissions-"));
         let mut direct = job.is_some() && !env && *DIRECT && (!webgl || (*DIRECT_WEBGL && req.len() <= GL_DIRECT_LIMIT))
-            && (!cookie || *DIRECT_COOKIE) && (!crypto || *DIRECT_CRYPTO) && (!ws || *DIRECT_WS) && (!storage || *DIRECT_STORAGE) && (!idb || *DIRECT_IDB);
+            && (!cookie || *DIRECT_COOKIE) && (!crypto || *DIRECT_CRYPTO) && (!ws || *DIRECT_WS) && (!storage || *DIRECT_STORAGE) && (!idb || *DIRECT_IDB)
+            && (!permissions || *DIRECT_PERMISSIONS);
         let image_job = job.is_some_and(|job| job.starts_with("image-"));
         let reply = if env {
             self.environment(req)
@@ -2952,13 +2957,13 @@ impl Host {
             })();
             match result {
                 Ok((report, reply)) => {
-                    self.direct_job_calls[if cookie { 2 } else if crypto { 3 } else if ws { 4 } else if storage { 5 } else if idb { 6 } else { usize::from(image_job) }] += 1;
+                    self.direct_job_calls[if cookie { 2 } else if crypto { 3 } else if ws { 4 } else if storage { 5 } else if idb { 6 } else if permissions { 7 } else { usize::from(image_job) }] += 1;
                     if report.trim_end() != "null" {
                         self.fetch_reports.push(report);
                     }
                     reply
                 }
-                Err(_) if cookie || crypto || ws || storage || idb => {
+                Err(_) if cookie || crypto || ws || storage || idb || permissions => {
                     // No answer: ask the launcher, whose reply (bridgeNew after a drop, or the
                     // answer) is the reference. A cookie or localStorage write that reached the API
                     // is made again, the same (a setItem of the value the item has answers true and
@@ -2968,7 +2973,8 @@ impl Host {
                     // twice), and so is an IndexedDB call (a request run twice in its transaction,
                     // an open made twice), which only a channel broken with its API process alive
                     // can cause. After a bridge drop the launcher answers bridgeNew, and bridge.js
-                    // aborts the live transactions and opens the databases again.
+                    // aborts the live transactions and opens the databases again. A permissions
+                    // call only reads, but persist(), whose granted answer stores the same row again.
                     self.fetch_channels.remove(&document);
                     direct = false;
                     Self::driver_request(req, &mut self.fetch_reports, &mut self.direct_job_calls)
@@ -2993,7 +2999,8 @@ impl Host {
                 else if let Some(call) = job.strip_prefix("crypto-") { ("crypto", call) }
                 else if let Some(call) = job.strip_prefix("ws-") { ("ws", call) }
                 else if let Some(call) = job.strip_prefix("storage-") { ("storage", call) }
-                else if let Some(call) = job.strip_prefix("idb-") { ("idb", call) } else {
+                else if let Some(call) = job.strip_prefix("idb-") { ("idb", call) }
+                else if let Some(call) = job.strip_prefix("permissions-") { ("permissions", call) } else {
                 job.strip_prefix("image-").map_or(("fetch", job), |call| ("image", call))
             };
             eprintln!("mrt-{api}-rtt {} {operation} {ms:.3}", if direct { "direct" } else { "driver" });
@@ -3088,7 +3095,7 @@ impl Host {
     /// Send the queued direct-channel reports and call counts to the launcher now: a worker's, which
     /// has no wait exchange to carry them (an env reply's report may be all it has, task 3ff29).
     pub(crate) fn flush_direct_fetch_reports(&mut self) {
-        if self.direct_job_calls != [0; 7] || !self.fetch_reports.is_empty() || !ENV_CHANNEL.lock().unwrap().reports.is_empty() {
+        if self.direct_job_calls != [0; 8] || !self.fetch_reports.is_empty() || !ENV_CHANNEL.lock().unwrap().reports.is_empty() {
             let _ = Self::driver_request(r#"{"op":"directFetchReports"}"#, &mut self.fetch_reports, &mut self.direct_job_calls);
         }
     }
@@ -3096,19 +3103,19 @@ impl Host {
     fn driver_request(
         req: &str,
         reports: &mut Vec<String>,
-        calls: &mut [usize; 7],
+        calls: &mut [usize; 8],
     ) -> String {
         use std::io::{BufRead, Write};
         reports.append(&mut ENV_CHANNEL.lock().unwrap().reports);
         let mut stdout = std::io::stdout().lock();
-        let write = if *calls == [0; 7] && reports.is_empty() {
+        let write = if *calls == [0; 8] && reports.is_empty() {
             writeln!(stdout, "{req}")
         } else {
             let prefix = req.strip_suffix('}').expect("bridge request must be a JSON object");
             let reports = std::mem::take(reports);
-            let [fetch_calls, image_calls, cookie_calls, crypto_calls, ws_calls, storage_calls, idb_calls] = std::mem::take(calls);
+            let [fetch_calls, image_calls, cookie_calls, crypto_calls, ws_calls, storage_calls, idb_calls, permissions_calls] = std::mem::take(calls);
             let reports = reports.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join(",");
-            writeln!(stdout, "{prefix},\"directFetchCalls\":{fetch_calls},\"directImageCalls\":{image_calls},\"directCookieCalls\":{cookie_calls},\"directCryptoCalls\":{crypto_calls},\"directWsCalls\":{ws_calls},\"directStorageCalls\":{storage_calls},\"directIdbCalls\":{idb_calls},\"directFetchReports\":[{reports}]}}")
+            writeln!(stdout, "{prefix},\"directFetchCalls\":{fetch_calls},\"directImageCalls\":{image_calls},\"directCookieCalls\":{cookie_calls},\"directCryptoCalls\":{crypto_calls},\"directWsCalls\":{ws_calls},\"directStorageCalls\":{storage_calls},\"directIdbCalls\":{idb_calls},\"directPermissionsCalls\":{permissions_calls},\"directFetchReports\":[{reports}]}}")
         };
         write.and_then(|_| stdout.flush()).expect("bridge: the driver went away");
         let mut line = String::new();

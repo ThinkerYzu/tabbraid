@@ -363,6 +363,30 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         self.assertFalse(any(line.startswith("uncaught") for line in lines), lines)
         self.assertGreater(data["api_process"]["calls"]["permissions"], 0)
 
+    def test_permissions_routes(self):
+        """Task 6a3e0: the permissions-storage case on the direct channel (MRT_DIRECT_FETCH=1, which
+        headless runs opt in to) logs what it logs through the launcher: query() of every name, the
+        descriptor's conversion and errors, Notification's permission, estimate(), persisted() and
+        persist(), the order of the answers against the page's tasks, and the same in a dedicated
+        worker. On the direct route no permissions call reaches the launcher's pipe."""
+        logs = {}
+        for route, overrides in (("driver", {}), ("direct", {"MRT_DIRECT_FETCH": "1"})):
+            with self.subTest(route=route):
+                result, data = self.run_page("permissions-storage", MRT_FETCH_TRACE="1", **overrides)
+                self.assert_standalone(result, data)
+                text = (self.root / "logs" / "permissions-storage.log").read_text()
+                logs[route] = next(json.loads(line.split("CASELOG ", 1)[1]) for line in text.splitlines() if "CASELOG " in line)
+                self.assertEqual(logs[route][-1], "done")
+                traced = re.findall(r"mrt-permissions-rtt (\w+) (\w+) ", text)
+                self.assertGreaterEqual(len(traced), 20)
+                self.assertEqual({r for r, _ in traced}, {route})
+                if route == "direct":
+                    self.assertEqual(data["requests"]["permissions"], len(traced))
+                    self.assertEqual(data["api_process"]["calls"].get("permissions", 0), 0)
+                else:
+                    self.assertEqual(data["api_process"]["calls"]["permissions"], len(traced))
+        self.assertEqual(logs["direct"], logs["driver"])
+
     def test_media_types_without_playback_backend(self):
         result, data = self.run_page("media-types")
         self.assert_standalone(result, data)

@@ -211,6 +211,22 @@ MRT_DIRECT_IDB=0 python3 bench/test_http_viewer.py
 
 Another site's frame sees none of the page's databases. A frame of the page's site under that frame sees them on every route (GAPS B371). The page sees no `blocked` event for the frame's connection (GAPS B178). The next document upgrades the database again, with no blocked event, although the page left its connection open. A new driver on the same store finds the databases. Every call must take the selected route, frames included. The `IDB_COMPARE` lines of the routes must have the same `values`, `next` and `restart`. `test_idb_routes` runs `bridge-cases/idb.html` and `bridge-cases/idb-native.html` (with a worker's connection) headless through the driver and with `MRT_DIRECT_FETCH=1`. It requires the same lines, every call on the selected route, and no IndexedDB call on the launcher's pipe on the direct route. `test_idb_released_with_window` runs `bridge-cases/idb-release.html` on both routes: a removed frame's busy write transaction is aborted and the page's upgrade goes on. The native test checks that the grant sets the partition, origin isolation, the foreign-ancestor partition, the bridge generation, property order and a lone surrogate kept. It also checks that both routes share connections and transactions: an upgrade asked on one route is blocked by a connection on the other, and each client gets its own `versionchange` event.
 
+### Direct permissions
+
+The permissions and `navigator.storage` calls of a window or worker use the direct channel by default in the viewer. `MRT_DIRECT_PERMISSIONS=0` or `MRT_DIRECT_FETCH=0` selects the Python route. Run all three and compare the printed lines, then the headless case on both routes:
+
+```sh
+for route in "MRT_DIRECT_PERMISSIONS=1" "MRT_DIRECT_PERMISSIONS=0" "MRT_DIRECT_FETCH=0"; do
+  env $route MRT_PERMISSIONS_COMPARE=1 python3 bench/test_http_viewer.py Runtime.test_direct_permissions
+done
+python3 bench/test_no_firefox.py NoFirefox.test_permissions_routes
+python3 bench/test_api_permissions.py
+MRT_DIRECT_PERMISSIONS=0 python3 bench/test_http_viewer.py
+(cd mrt-api && cargo test --release direct_fetch)
+```
+
+`test_direct_permissions` writes a profile `permissions.sqlite` with decisions for the page's origin (granted, denied, Always Ask camera, an expired grant) and for its frames' origins, then loads `bench/http-viewer/direct-permissions.html`. The page queries every permission name, reads `Notification.permission`, `estimate()`, `persisted()` and geolocation's answer, and asks `requestPermission()` and `persist()`. A dedicated worker (`direct-permissions-worker.js`) and a same-origin frame read the same. A frame of another site (`127.0.0.1`) is a third party: it does not get its origin's saved decisions, so its notifications read `prompt` and its `persist()` stays pending. A frame from `0.0.0.0`, which reaches the test server but is not a potentially trustworthy origin, is an insecure context: notifications `denied`, no `navigator.storage`, geolocation code 1. The next document and a new driver on the same store read `persisted()` true. Every call must take the selected route, frames included. After the runs the profile's file must be unchanged, and the store must hold only the page origin's seeded decisions and its one persistent origin. The `PERMISSIONS_COMPARE` lines of the routes must have the same `values`, `next`, `restart` and `saved` (their port aside). `test_permissions_routes` runs `bridge-cases/permissions-storage.html` (with its worker) headless through the driver and with `MRT_DIRECT_FETCH=1`. It requires the same lines, every call on the selected route, and no permissions call on the launcher's pipe on the direct route. The native test checks that the grant sets the partition, that an origin of another site is refused, the insecure context, the bridge generation, a third-party partition without the profile's decisions and with nothing saved for its prompts, and that a `persist()` made on the direct route reads `persisted` on the forwarded one.
+
 ## Held documents
 
 By default a viewer runtime takes its document from the API process that fetched it, over its direct channel, instead of reading a file the launcher wrote. This covers the first document, a window's first document and each navigation's document. `MRT_DIRECT_DOCUMENT=0` selects the file route, and every viewer test passes the variable on. Run the document suites on both routes:
