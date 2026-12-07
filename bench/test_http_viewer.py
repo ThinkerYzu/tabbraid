@@ -2222,11 +2222,9 @@ class Runtime(unittest.TestCase):
         frames = values["frames"]
         self.assertEqual(frames["same"], {"seen": True, "names": ["direct", "framed", "fromfetch", "fromws", "persist"]})
         self.assertEqual(frames["cross"], {"seen": False, "names": ["cross"]})
-        # GAPS B371: the frame runtime under another site's frame has no foreign-ancestor bit, on
-        # both routes, so it shares the page's jar (Firefox: seen False, names ["ancestor"] alone)
-        self.assertIs(frames["ancestor"]["seen"], True)
-        self.assertIn("ancestor", frames["ancestor"]["names"])
-        self.assertEqual([n for n in values["afterFrames"] if n != "ancestor"], ["direct", "framed", "fromfetch", "fromws", "persist"])
+        # the page's site under another site's frame: the foreign-ancestor jar, on both routes (task d74f0)
+        self.assertEqual(frames["ancestor"], {"seen": False, "names": ["ancestor"]})
+        self.assertEqual(values["afterFrames"], ["direct", "framed", "fromfetch", "fromws", "persist"])
         main = (logs / "demo.log").read_text()
         times = [float(ms) for ms in re.findall(rf"mrt-cookie-rtt {route} \w+ ([\d.]+)", main)]
         self.assertGreaterEqual(len(times), 12)
@@ -2242,7 +2240,7 @@ class Runtime(unittest.TestCase):
         self.navigated(session)
         self.until(lambda: logged("demo-nav1.log", "COOKIE_NEXT"), timeout=30)
         after_navigation = logged("demo-nav1.log", "COOKIE_NEXT")
-        self.assertEqual([n for n in after_navigation["names"] if n != "ancestor"], ["direct", "framed", "fromfetch", "fromws", "persist"])
+        self.assertEqual(after_navigation["names"], ["direct", "framed", "fromfetch", "fromws", "persist"])
         self.assertIn(f"mrt-cookie-rtt {route} get", (logs / "demo-nav1.log").read_text())
 
         self.call("stop", {})
@@ -2292,12 +2290,10 @@ class Runtime(unittest.TestCase):
         self.assertEqual(values["pageEvents"], [["fromFrame", None, "f", True], ["fromFrame", "f", None, True]])
         frames = values["frames"]
         self.assertEqual(frames["cross"], {"seen": None, "items": [["cross", "c"]]})
-        # GAPS B371: the frame runtime under another site's frame has no foreign-ancestor bit, on
-        # every route, so it shares the page's store (Firefox: seen None, items [["ancestor", "a"]])
-        self.assertEqual(frames["ancestor"]["seen"], "p")
-        self.assertIn(["ancestor", "a"], frames["ancestor"]["items"])
+        # the page's site under another site's frame: the foreign-ancestor store, on every route (task d74f0)
+        self.assertEqual(frames["ancestor"], {"seen": None, "items": [["ancestor", "a"]]})
         expected = [["persist", "p"], ["sync", "s1"]]
-        self.assertEqual([i for i in values["afterFrames"] if i[0] != "ancestor"], expected)
+        self.assertEqual(values["afterFrames"], expected)
         main = (logs / "demo.log").read_text()
         times = [float(ms) for ms in re.findall(rf"mrt-storage-rtt {route} \w+ ([\d.]+)", main)]
         self.assertGreaterEqual(len(times), 20)
@@ -2313,7 +2309,7 @@ class Runtime(unittest.TestCase):
         self.navigated(session)
         self.until(lambda: logged("demo-nav1.log", "STORAGE_NEXT"), timeout=30)
         after_navigation = logged("demo-nav1.log", "STORAGE_NEXT")
-        self.assertEqual([i for i in after_navigation["items"] if i[0] != "ancestor"], expected)
+        self.assertEqual(after_navigation["items"], expected)
         self.assertIn(f"mrt-storage-rtt {route} items", (logs / "demo-nav1.log").read_text())
 
         self.call("stop", {})
@@ -2326,7 +2322,7 @@ class Runtime(unittest.TestCase):
         self.start_driver()
         self.until(lambda: logged("demo.log", "STORAGE_RESTART"), timeout=30)
         restart = logged("demo.log", "STORAGE_RESTART")
-        self.assertEqual([i for i in restart["items"] if i[0] != "ancestor"], expected)
+        self.assertEqual(restart["items"], expected)
         self.assertIn(f"mrt-storage-rtt {route} items", (logs / "demo.log").read_text())
         if os.environ.get("MRT_STORAGE_COMPARE") == "1":
             times.sort()
@@ -2485,9 +2481,9 @@ class Runtime(unittest.TestCase):
         self.assertEqual(values["worker"], [1, "one"])
         self.assertEqual(values["frames"]["same"], 1)
         self.assertEqual(values["frames"]["cross"], [[], ["cross"]])
-        # GAPS B371: the frame runtime under another site's frame has no foreign-ancestor bit, on
-        # every route, so it sees the page's databases (Firefox: [])
-        self.assertEqual(values["frames"]["ancestor"], ["gone", "t"])
+        # the page's site under another site's frame: the foreign-ancestor partition, no databases,
+        # on every route (task d74f0)
+        self.assertEqual(values["frames"]["ancestor"], [])
         # (GAPS B178: Firefox also fires blocked at the page, for the frame's connection)
         self.assertEqual(values["versionchange"], [[["page versionchange", 1, 2], ["upgradeneeded", 1, 2], ["success", 2]],
                                                    [["versionchange", 1, 2], ["closed"]]])

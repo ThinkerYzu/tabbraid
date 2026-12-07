@@ -754,7 +754,7 @@ class Viewer:
     def media_resource(self, req, context):
         """A runtime's `mediaResource` op: register a media element's resource and get the URL the
         viewer loads it from, or release handles. `context` is the driver's {site, top, doc} of the
-        runtime; the request carries the URL, its crossorigin, the element kind, origin and
+        runtime, with its foreign-ancestor bit (`ancestor`) when it has one; the request carries the URL, its crossorigin, the element kind, origin and
         referrer, or a runtime Blob's bytes (`b64`, `type`)."""
         with self.lock:
             for handle in req.get("release") or []:

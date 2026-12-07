@@ -1429,7 +1429,7 @@ def env_grant(env, api, site, top, rt, gen):
     no grant from the driver. Without one (MRT_DIRECT_ENV=0, or a refused grant) it asks the driver."""
     if not DIRECT_ENV:
         return
-    reply = api.grant_fetch(site, top, rt.doc, gen, env=env_context(rt, True), viewport=rt.viewport)
+    reply = api.grant_fetch(site, top, rt.doc, gen, rt.ancestor, env=env_context(rt, True), viewport=rt.viewport)
     if "ok" in reply:
         env["MRT_ENV_GRANT"] = json.dumps(reply)
 
@@ -1689,11 +1689,13 @@ class ApiProcesses:
             return {"err": f"mrt-api for {site} ended (exit {proc.poll()})"}
         return json.loads(line)
 
-    def grant_fetch(self, site, top, doc, gen, **startup):
+    def grant_fetch(self, site, top, doc, gen, ancestor=False, **startup):
         """A one-time grant of a connection to the site's process for a document's fetch and image
-        jobs (with `startup` env and viewport: env too, MRT_DIRECT_ENV): {"ok": {token, socket}}."""
+        jobs (with `startup` env and viewport: env too, MRT_DIRECT_ENV): {"ok": {token, socket}}.
+        `ancestor`: every call on the connection is in the foreign-ancestor partition (task d74f0)."""
         with self.site_lock(site):
-            reply = self._call(site, top, {"op": "directFetchGrant", "doc": doc, "gen": gen, **startup})
+            reply = self._call(site, top, {"op": "directFetchGrant", "doc": doc, "gen": gen,
+                                           **({"ancestor": True} if ancestor else {}), **startup})
             if "ok" in reply:
                 reply["ok"]["socket"] = self.procs[site].fetch_socket
             return reply
@@ -1833,7 +1835,7 @@ def api_job(api, site, top, req):
 def media_job(api, entry, rng):
     """The HTTP viewer's load for its copy (`entry`: a media element's resource or an <img> the copy
     could not load, `rng` its Range or None), as a job (api_job) in the page site's API process."""
-    req = {"op": "media", "range": rng, **{k: v for k, v in entry.items() if k in ("url", "crossOrigin", "kind", "origin", "referrer", "metaReferrer", "referrerPolicy", "doc") and v is not None}}
+    req = {"op": "media", "range": rng, **{k: v for k, v in entry.items() if k in ("url", "crossOrigin", "kind", "origin", "referrer", "metaReferrer", "referrerPolicy", "doc", "ancestor") and v is not None}}
     return api_job(api, entry["site"], entry["top"], req)
 
 
@@ -1872,7 +1874,7 @@ class DirectMediaLoad:
         import socket
         # (MRT_TEST_MEDIA_GRANT_REFUSED=1: as if the grant failed, for the fallback's test)
         grant = ({"err": "refused for the test"} if os.environ.get("MRT_TEST_MEDIA_GRANT_REFUSED") == "1"
-                 else self.api().grant_fetch(entry["site"], entry["top"], entry.get("doc"), None, role="viewerMedia"))
+                 else self.api().grant_fetch(entry["site"], entry["top"], entry.get("doc"), None, bool(entry.get("ancestor")), role="viewerMedia"))
         ok = grant.get("ok")
         if not isinstance(ok, dict) or not ok.get("socket"):
             raise ValueError(f"no direct media grant: {grant.get('err')}")
@@ -2124,6 +2126,10 @@ class Runtime:
         self.navigation = None
         self.first_request = None
         self.log_path = None        # its stderr's file (its MRT_PID line on the phone)
+        # a standalone frame runtime of the top-level site with another site's frame above it (an A
+        # frame in a B frame in an A page): the partition key's foreign-ancestor bit, which the
+        # launcher puts on its forwarded requests and in its direct-channel grants (task d74f0)
+        self.ancestor = False
 
     def next_time(self):
         times = [m["time"] for m in self.queue]
@@ -2424,7 +2430,7 @@ class Frames:
         the window (no bridge tab to switch into)."""
         cid = len(self.contexts)
         self.contexts.append(req["url"])
-        doc = self.standalone_doc(rt, req, None, False)
+        doc = self.standalone_doc(rt, req, None, rt.ancestor)
         if "err" in doc:
             return {"ok": {"loaded": False, "error": doc["err"]}}
         url = document_url(doc["ok"]["url"], req["url"])
@@ -2516,6 +2522,8 @@ class Frames:
         rt = Runtime(None, fid, origin, fetches, parent)
         rt.url = url
         rt.site = frame_site
+        # (the bit for the document's final site: a redirect to another site leaves the top's)
+        rt.ancestor = bool(ancestor) and frame_site == site
         rt.frames.append((fid, url))
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
@@ -3795,6 +3803,12 @@ def run(name, url, app=None):
             """A runtime's top-level site: a navigation's new runtime is its own top-level document"""
             return rt.top or api_site(page)
 
+        def with_ancestor(rt, req):
+            """`req` of runtime `rt` with its foreign-ancestor bit, the launcher's (task d74f0), as its
+            direct-channel grant carries it; a request's own bit is kept (the bridge tab's root
+            windows of the page's runtime, bridge.js becomeRootFrame)."""
+            return dict(req, ancestor=True) if rt.ancestor and not req.get("ancestor") else req
+
         def cookie_beside_tab(rt, req):
             """document.cookie in the API process while fetch is still the tab's (Phase 6.2): the two
             jars kept the same. Firefox's is copied in first if the tab used the network since the
@@ -3900,13 +3914,13 @@ def run(name, url, app=None):
             if req["op"] == "directFetchConnect":
                 if not DIRECT_FETCH:
                     return {"err": "direct fetch is disabled"}
-                return api_of(rt).grant_fetch(api_site(rt), top_of(rt), rt.doc, frames.gen)
+                return api_of(rt).grant_fetch(api_site(rt), top_of(rt), rt.doc, frames.gen, rt.ancestor)
             requests[req["op"]] = requests.get(req["op"], 0) + 1
             if frames.viewer and req["op"] == "mediaType":
                 return frames.viewer.media_type(req)
             if frames.viewer and req["op"] == "webgl":
                 # the API process's contexts answer (GAPS B169); the viewer draws
-                native = (lambda r: api_of(rt).call(api_site(rt), top_of(rt), dict(r, doc=rt.doc) if rt.doc else r)) if "webgl" in API_ROUTED else None
+                native = (lambda r: api_of(rt).call(api_site(rt), top_of(rt), with_ancestor(rt, dict(r, doc=rt.doc) if rt.doc else r))) if "webgl" in API_ROUTED else None
                 return frames.viewer.webgl(req, native=native)
             if frames.viewer and req["op"] == "mirror":
                 frames.viewer.publish(req["ops"], req.get("snapshot"), frame=rt.id)
@@ -3915,7 +3929,8 @@ def run(name, url, app=None):
                 return {"ok": None}
             if frames.viewer and req["op"] == "mediaResource":
                 # a media element's resource, loaded by the viewer through the API process (GAPS B172)
-                return frames.viewer.media_resource(req, {"site": api_site(rt), "top": top_of(rt), "doc": rt.doc})
+                return frames.viewer.media_resource(req, {"site": api_site(rt), "top": top_of(rt), "doc": rt.doc,
+                                                          **({"ancestor": True} if rt.ancestor else {})})
             if req["op"] == "cookie" and "cookie" in API_ROUTED and "fetch" not in API_ROUTED:
                 return cookie_beside_tab(rt, req)
             # Browser-backed mediaType was routed above for HTTP viewers;
@@ -3930,6 +3945,7 @@ def run(name, url, app=None):
                 # a request of the runtime's document (not a worker's from the network) under its policies
                 if (req["op"] in ("fetch", "image", "webgl") or (req["op"] == "ws" and req.get("call") == "open")) and rt.doc and not req.get("docless"):
                     req = dict(req, doc=rt.doc)
+                req = with_ancestor(rt, req)
                 reply = serve_env(rt, req) if req["op"] == "env" else api_of(rt).call(api_site(rt), top_of(rt), req)
                 reply["gen"] = frames.gen
                 if req["op"] == "fetch":

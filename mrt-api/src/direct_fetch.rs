@@ -108,7 +108,10 @@ impl DirectFetch {
         // (env and viewport: only in a grant made before the runtime started, MRT_DIRECT_ENV)
         // (role viewerMedia: the launcher's own connection for the viewer's media loads, task 2b7f7)
         let role = if req["role"] == "viewerMedia" { json!("viewerMedia") } else { Value::Null };
-        let scope = json!({"site": req["site"], "top": req["top"], "doc": req["doc"], "gen": req["gen"],
+        // (ancestor: the launcher's foreign-ancestor bit for the runtime, task d74f0; every call on
+        // the connection is in that partition, whatever the request says)
+        let ancestor = req["ancestor"].as_bool().unwrap_or(false);
+        let scope = json!({"site": req["site"], "top": req["top"], "ancestor": ancestor, "doc": req["doc"], "gen": req["gen"],
                            "env": req["env"], "viewport": req["viewport"], "role": role});
         grants.insert(token.clone(), (Instant::now(), scope));
         Ok(json!({"token": token}))
@@ -309,6 +312,7 @@ fn webgl(mut req: Value, scope: &Value, gl: &GlThread) -> Value {
     }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
+    req["ancestor"] = scope["ancestor"].clone();
     req["doc"] = if req["docless"] == true {
         Value::Null
     } else {
@@ -369,6 +373,7 @@ fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &
     }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
+    req["ancestor"] = scope["ancestor"].clone();
     // (the cookies a WebSocket's handshake set since the last request, as the stdin loop takes them;
     // the stores locked before the sockets, the order of every thread)
     {
@@ -398,6 +403,7 @@ fn websocket(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mu
     }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
+    req["ancestor"] = scope["ancestor"].clone();
     req["doc"] = if req["docless"] == true { Value::Null } else { scope["doc"].clone() };
     {
         let mut stores = stores.lock().unwrap();
@@ -443,6 +449,7 @@ fn viewer_media(
     }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
+    req["ancestor"] = scope["ancestor"].clone();
     req["doc"] = scope["doc"].clone();
     match fetch_jobs::handle_shared(jobs, &req, stores, Some(token)) {
         Ok(mut reply) => {
@@ -478,6 +485,7 @@ fn dispatch(
     }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
+    req["ancestor"] = scope["ancestor"].clone();
     req["doc"] = if req["docless"] == true {
         Value::Null
     } else {
@@ -650,9 +658,9 @@ mod tests {
 
     #[test]
     fn cookies_are_served_in_the_granted_partition() {
-        // (task ba430) document.cookie over a runtime's connection: the grant's site and top-level
-        // site, whatever the request says; the request's foreign-ancestor bit, as the launcher
-        // passes it on; the same jar the forwarded calls (sync_api::call) and fetches use
+        // (task ba430) document.cookie over a runtime's connection: the grant's site, top-level
+        // site and foreign-ancestor bit (task d74f0), whatever the request says; the same jar the
+        // forwarded calls (sync_api::call) and fetches use
         let dir = std::env::temp_dir().join(format!("mrt-direct-cookie-{:032x}", rand::random::<u128>()));
         let path = dir.join("socket");
         let stores = Arc::new(Mutex::new(Stores::default()));
@@ -680,13 +688,33 @@ mod tests {
         // which would fail here with no API_STORE)
         let read = json!({"op": "cookie", "url": url, "site": "http://b.test", "top": "http://b.test"});
         assert_eq!(ask(read.clone()), json!({"ok": "a=1", "gen": 2}));
-        assert_eq!(ask(json!({"op": "cookie", "url": url, "ancestor": true})), json!({"ok": "", "gen": 2}));
+        // (a request's own ancestor bit does not move it to the foreign-ancestor jar)
+        assert_eq!(ask(json!({"op": "cookie", "url": url, "ancestor": true})), json!({"ok": "a=1", "gen": 2}));
         assert_eq!(ask(json!({"op": "cookie", "url": url, "gen": 1})), json!({"bridgeNew": 2}));
         assert!(ask(json!({"op": "cookie", "call": "sync", "cookies": []}))["err"].is_string());
         // the forwarded route's dispatch sees the same jar, and a write there is read here
         let forwarded = json!({"op": "cookie", "url": url, "site": "http://a.test", "top": "http://a.test", "value": "b=2; Path=/"});
         assert_eq!(sync_api::call(&forwarded, &stores, &SyncState::default()).unwrap().unwrap(), Value::Null);
         assert_eq!(ask(read), json!({"ok": "a=1; b=2", "gen": 2}));
+        // an ancestor grant (an A frame under a B frame in an A page): the foreign-ancestor jar,
+        // even for a request that says otherwise, and the forwarded route's ancestor call sees it
+        let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "ancestor": true, "doc": null, "gen": 2})).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut ask = |req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            serde_json::from_str::<Value>(&reply).unwrap()
+        };
+        assert_eq!(ask(json!({"op": "cookie", "url": url, "ancestor": false})), json!({"ok": "", "gen": 2}));
+        assert_eq!(ask(json!({"op": "cookie", "url": url, "value": "f=1; Path=/"})), json!({"ok": null, "gen": 2}));
+        let forwarded = json!({"op": "cookie", "url": url, "site": "http://a.test", "top": "http://a.test", "ancestor": true});
+        assert_eq!(sync_api::call(&forwarded, &stores, &SyncState::default()).unwrap().unwrap(), json!("f=1"));
+        let first_party = json!({"op": "cookie", "url": url, "site": "http://a.test", "top": "http://a.test"});
+        assert_eq!(sync_api::call(&first_party, &stores, &SyncState::default()).unwrap().unwrap(), json!("a=1; b=2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -724,8 +752,9 @@ mod tests {
         assert_eq!(ask("setItem", r#"["s","\ud800x"]"#, ""), r#"{"ok":true,"gen":2}"#);
         assert_eq!(ask("getItem", r#"["s"]"#, ""), r#"{"ok":"\ud800x","gen":2}"#);
         assert_eq!(ask("items", "[16384]", ""), r#"{"ok":[["k","v"],["s","\ud800x"]],"gen":2}"#);
-        // the foreign-ancestor partition is another store; another origin of the site another area
-        assert_eq!(ask("length", "[]", r#","ancestor":true"#), r#"{"ok":0,"gen":2}"#);
+        // the grant's partition whatever ancestor bit the request names (task d74f0); another
+        // origin of the site another area
+        assert_eq!(ask("length", "[]", r#","ancestor":true"#), r#"{"ok":2,"gen":2}"#);
         assert_eq!(ask("length", "[]", r#","origin":"http://x.a.test""#), r#"{"ok":0,"gen":2}"#);
         // over the quota (5 MB of UTF-16 units): false, nothing stored
         let big = "x".repeat(5 * 1024 * 1024);
@@ -911,8 +940,9 @@ mod tests {
         assert_eq!(forwarded("openWait", json!({"req": req}))["value"]["state"]["kind"], "pending");
         direct("close", &format!(r#","db":{db1}"#));
         assert_eq!(forwarded("openWait", json!({"req": req}))["value"]["state"]["kind"], "upgradeneeded");
-        // the foreign-ancestor partition and another origin of the site have no databases
-        assert_eq!(direct("databases", r#","ancestor":true"#).0["ok"]["value"], json!([]));
+        // the grant's partition whatever ancestor bit the request names (task d74f0); another
+        // origin of the site has no databases
+        assert_eq!(direct("databases", r#","ancestor":true"#).0["ok"]["value"], json!([{"name": "db", "version": 1}]));
         assert_eq!(direct("databases", "").0["ok"]["value"], json!([{"name": "db", "version": 1}]));
         let (other, _) = direct("databases", r#","origin":"http://x.a.test""#);
         assert_eq!(other["ok"]["value"], json!([]));
