@@ -202,7 +202,11 @@ def stage_metadata(stage, version, macos):
     baseline = f"macOS {MACOS_TARGET} or newer on Apple Silicon" if macos else "Linux x86_64 with glibc 2.39 or newer"
     (stage / "README.md").write_text(f"""# TabBraid
 
-TabBraid is a standalone web viewer with a Model Context Protocol (MCP) server.
+<!-- mcp-name: io.github.ThinkerYzu/tabbraid -->
+
+TabBraid lets you and an AI agent work on the same live web page. The agent
+opens, inspects, clicks and types through a Model Context Protocol (MCP)
+server while you watch or step in from a browser viewer.
 
 Run the stdio server with `uvx tabbraid --mcp-stdio`. The wheel supports
 {baseline} and Python 3.11 or newer. Install
@@ -220,7 +224,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tabbraid"
 version = {json.dumps(version)}
-description = "TabBraid, the standalone mini-runtime viewer and MCP server"
+description = "Share a live web page with your AI agent: MCP page control plus a browser viewer."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = {json.dumps(dependencies)}

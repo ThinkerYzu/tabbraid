@@ -2,7 +2,7 @@
 
 TabBraid lets you and an AI agent work on the same live web page. The agent can navigate, inspect, click, and type through MCP while you watch or interact in your browser. TabBraid runs the page in a small standalone runtime on your machine, so closing the viewer tab leaves the current page alive.
 
-The TabBraid 0.1.1 Linux x86_64 wheel is about **32 MiB** to download, including the native runtime and SpiderMonkey. [PyPI release files](https://pypi.org/project/tabbraid/0.1.1/#files)
+The TabBraid 0.1.2 Linux x86_64 wheel is about **32 MiB** to download, including the native runtime and SpiderMonkey. [PyPI release files](https://pypi.org/project/tabbraid/0.1.2/#files)
 
 ## Work together on a page
 

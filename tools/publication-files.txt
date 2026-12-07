@@ -4,6 +4,8 @@
 .gitignore
 LICENSE
 README.md
+glama.json
+server.json
 bench/api_summary.py
 bench/background-fixtures/child.html
 bench/background-fixtures/child2.html
