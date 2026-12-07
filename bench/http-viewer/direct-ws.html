@@ -49,6 +49,10 @@ if (query.has("child")) {
             const inner = document.createElement("iframe");
             inner.src = "http://localhost:" + location.port + "/direct-ws.html?held";
             document.body.append(inner);
+        } else if (e.data === "left") {
+            // a connection left open until the page removes this frame, which ends this runtime
+            const left = new WebSocket(base + "/echo?tag=crossleft");
+            left.onopen = () => parent.postMessage({crossLeft: "open"}, "*");
         } else if (e.data && e.data.held) parent.postMessage(e.data, "*");
     });
 } else if (query.has("held")) {
@@ -150,6 +154,14 @@ onmessage = async e => {
         out.cookieDuringHeld = document.cookie.includes("during=1");
         await fetch("/ws/probe?n=2");
         out.held = await message("held");
+        // the frame removed with a connection open: its runtime ends, and the connection closes as
+        // going away (Firefox's 1001) on either route (task a02c9)
+        cross.contentWindow.postMessage("left", "*");
+        await message("crossLeft");
+        cross.remove();
+        const crossRemovedAt = Date.now();
+        while (!(log = await serverLog()).crossleft.end && Date.now() - crossRemovedAt < 3000) await new Promise(r => setTimeout(r, 50));
+        out.crossEnd = log.crossleft.end || null;
 
         // the API process ends with the bridge: an open connection closes as one the network ended
         // (1006), and a new one opens

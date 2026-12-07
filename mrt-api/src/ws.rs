@@ -211,6 +211,17 @@ pub fn handle(req: &Value, net: &Network, sockets: &Mutex<Sockets>, stores: &Mut
             let reason = req.get("reason").and_then(Value::as_str).map(str::to_string);
             tell(Cmd::Close(code, reason))
         }
+        // A window closed (bridge.js windowClosed), or the launcher ended a frame runtime: its
+        // connections close as a discarded window's do in Firefox (WebSocketImpl's
+        // inner-window-destroyed observer: 1001, going away), on any route (task a02c9)
+        "release" => {
+            let sockets = sockets.lock().unwrap();
+            let ids = req.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64);
+            for sock in ids.filter_map(|id| sockets.open.get(&id)).filter(|s| reaches(s)) {
+                let _ = sock.tx.send(Cmd::Close(Some(1001), None));
+            }
+            Ok(Value::Null)
+        }
         c => Err(format!("unknown ws call {c}")),
     }
 }

@@ -304,9 +304,9 @@
       calls["bridge-new"] = (calls["bridge-new"] || 0) + 1;
       for (const hook of bridgeLostHooks) hook();
       calls[op]--;
-      // a WebSocket poll asks the old tab for news: its sockets are closed now, and asking the new
-      // tab would make it for nothing
-      if (op === "ws" && args.call === "poll") return {};
+      // a WebSocket poll asks the old tab for news, and a release (windowClosed) closes its
+      // connections: its sockets are closed now, and asking the new tab would make it for nothing
+      if (op === "ws" && (args.call === "poll" || args.call === "release")) return {};
       return bridge(op, args);
     }
     if (reply && bridgeOwn(reply, "gen") && reply.gen !== undefined) bridgeGen = reply.gen;
@@ -1540,6 +1540,8 @@
   })();
   // (and the C++ layer's, for the natives that throw one: native_xpath.h)
   global.__mrt.geckoException = geckoException;
+  // what this window's WebSockets do when the window goes (set by the piece; windowClosed)
+  const wsRelease = { run: null };
   // the rest is a piece (task 4c904), made when the page first names WebSocket: until then no
   // socket is open, so nothing polls or is lost with the bridge tab
   lazyGlobals(["WebSocket"], () => {
@@ -1613,6 +1615,17 @@
                            mathMax(clockNow(), st.lastAt || 0));
     }
   });
+  // (nsGlobalWindowInner::FreeInnerObjects: WebSocketImpl's inner-window-destroyed observer closes
+  // each connection with 1001, going away) this window is gone, a removed frame's: its live
+  // connections close in the process that holds them, on every route, and are polled no more; no
+  // event reaches the page (task a02c9). On the direct route the channel's end would close them too
+  // (ws.rs disconnect); the launcher's route has no other word of the window's end.
+  wsRelease.run = () => {
+    const ids = [];
+    for (const ws of liveSockets) ids.push(wsStates.get(ws).id);
+    liveSockets.clear();
+    if (ids.length) { try { wsBridge("release", { ids }); } catch (e) {} }
+  };
   function pollWebSockets() {
     wsPolling = false;
     if (!liveSockets.size) return;
@@ -12989,8 +13002,9 @@
     // (the C++ layer's CloseWindow) this window is gone, a removed frame's or a navigated one's: the
     // cross-origin frames it opened go with it
     windowClosed() {
-      // (first: the release may go over the document's direct channel)
+      // (first: the releases may go over the document's direct channel)
       if (idbRelease.run) idbRelease.run();
+      if (wsRelease.run) wsRelease.run();
       if (fetchDocument) {
         __mrtBridge("!close/" + fetchDocument + ":{}");
         fetchDocument = 0;

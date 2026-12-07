@@ -1224,6 +1224,15 @@ const base64 = buf => {
       } catch (e) { return {throws: {name: String(e.name), message: String(e.message)}}; }
       return null;
     }
+    case "release": {
+      // a closed window's connections (bridge.js windowClosed, task a02c9): Firefox closes them with
+      // 1001, which a page cannot send; the nearest a page can is close() with no code
+      for (const id of req.ids || []) {
+        const s = S.socks.get(id);
+        if (s) { try { s.ws.close(); } catch (e) {} }
+      }
+      return null;
+    }
   }
   throw new Error("unknown ws call " + req.call);
 })().then(ok => done({ok: ok === undefined ? null : ok}), e => done({err: String(e)}));"""
@@ -2118,6 +2127,10 @@ class Runtime:
         self.viewport = None        # its first window's inner size, [width, height] (env in the API process)
         self.csp = []               # its document's Trusted Types directives (env in the API process)
         self.doc = None             # its document's policies over its requests (doc_policies, the API process's fetch)
+        # the connections it opened on the launcher's route to an API process, as (bridge generation,
+        # id): closed when the driver ends it as a frame (Frames.close_frame), which nothing else tells
+        # that process (task a02c9)
+        self.ws_ids = set()
         # an HTTP viewer navigation's runtime (Frames.navigate): its own API processes and top-level
         # site, what its env reply adds (`navigation`: referrer, history, sessionStorage, type), and
         # the first wait or startup navigation it sent, answered once it is the page
@@ -2230,6 +2243,8 @@ class Frames:
         self.standalone_doc = None
         # MRT_DIRECT_ENV: set by run(): (runtime, its environment variables) -> env_grant for it
         self.env_grant = None
+        # set by run(): (an ended frame runtime) -> its WebSockets on the launcher's route closed (task a02c9)
+        self.ws_release = None
         # the frame runtimes on the real clock, each served by its own thread (open_standalone); the
         # lock keeps the frame state (ids, hosts, queues) consistent between those threads
         self.serving = threading.RLock()
@@ -2665,6 +2680,9 @@ class Frames:
                 r.done = True
                 if r.proc and r.proc.poll() is None:
                     r.proc.kill()
+        for r in ended:
+            if self.ws_release:
+                self.ws_release(r)
         for f in viewer_only:
             if self.viewer:
                 self.viewer.remove_frame(f)
@@ -3895,6 +3913,23 @@ def run(name, url, app=None):
                 request_outcome(rt, req, reply)
 
         frames.report_direct_jobs = report_direct_jobs
+
+        def ws_release(rt):
+            """A frame runtime the driver ended: the connections it opened on the launcher's route
+            close as a discarded window's (1001, ws.rs release; task a02c9). Those of its direct
+            channel closed with the channel; those of an API process the bridge drop ended went with
+            it (an older generation: a new process's ids would name other connections), and a process
+            not running has none."""
+            ids = sorted(i for g, i in rt.ws_ids if g == frames.gen)
+            rt.ws_ids = set()
+            if not ids or "ws" not in API_ROUTED or api_of(rt).procs.get(api_site(rt)) is None:
+                return
+            try:
+                api_of(rt).call(api_site(rt), top_of(rt), {"op": "ws", "call": "release", "ids": ids, "gen": frames.gen})
+            except Exception as e:
+                print(f"  ws release of frame {rt.id}: {e!r}"[:300], file=sys.stderr, flush=True)
+
+        frames.ws_release = ws_release
         frames.env_grant = lambda rt, env: env_grant(env, api_of(rt), api_site(rt), top_of(rt), rt, frames.gen)
 
         def serve(rt, req):
@@ -3953,6 +3988,8 @@ def run(name, url, app=None):
                     log_fetch(rt, req, reply)
                 elif req["op"] == "ws" and req.get("call") == "open":
                     log_ws(rt, req, reply)
+                    if isinstance(reply.get("ok"), dict) and reply["ok"].get("id") is not None:
+                        rt.ws_ids.add((frames.gen, reply["ok"]["id"]))
                 elif req["op"] == "image":
                     log_image(rt, req, reply)
                 return reply

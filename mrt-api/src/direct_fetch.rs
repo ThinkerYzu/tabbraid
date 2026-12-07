@@ -1134,6 +1134,19 @@ mod tests {
         let types: Vec<&str> = reply["ok"]["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
         assert_eq!(types, ["error", "close"]);
         assert_eq!(report["reply"]["ok"]["events"], json!([{"type": "error"}, {"type": "close"}]));
+        // a closed window's connections, on either route (task a02c9): another partition's release
+        // does not reach them; their own channel's, or the launcher's, closes them as going away
+        let mut third = connect(site);
+        let id = ask(&mut third, open("/direct")).1["ok"]["id"].as_u64().unwrap();
+        assert_eq!(ask(&mut other, json!({"op": "ws", "call": "release", "ids": [id]})).1["ok"], Value::Null);
+        assert!(closes.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(ask(&mut third, json!({"op": "ws", "call": "release", "ids": [id]})).1["ok"], Value::Null);
+        assert_eq!(closes.recv_timeout(Duration::from_secs(5)).unwrap(), ("/direct".to_string(), 1001));
+        let net = ws::Network::from_env();
+        let piped = |req: Value| ws::handle(&json!({"op": "ws", "site": site, "top": site, "origin": site, "secure": false, "url": format!("ws://127.0.0.1:{port}/piped"), "ids": req["ids"], "call": req["call"]}), &net, &sockets, &stores, None).unwrap();
+        let id = piped(json!({"call": "open"}))["id"].as_u64().unwrap();
+        piped(json!({"call": "release", "ids": [id]}));
+        assert_eq!(closes.recv_timeout(Duration::from_secs(5)).unwrap(), ("/piped".to_string(), 1001));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

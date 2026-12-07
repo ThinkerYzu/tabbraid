@@ -2606,7 +2606,7 @@ class Runtime(unittest.TestCase):
         """Task 8b043: WebSockets on the route MRT_DIRECT_FETCH and MRT_DIRECT_WS select: a
         connection's events in order, messages both ways and closes from either side, a refused
         handshake and a close while connecting, the handshake's cookie, a worker's connection,
-        another site's frame, a removed frame's connection, and the bridge dropped (the API process
+        another site's frame, a removed frame's connection and an ended frame runtime's, and the bridge dropped (the API process
         ends). While a worker's handshake is held, the page's fetch and document.cookie answer. Run on
         the routes and compare the WS_COMPARE lines (printed with MRT_WS_COMPARE=1)."""
         fetch_direct = os.environ.get("MRT_DIRECT_FETCH", "1") == "1"
@@ -2651,9 +2651,11 @@ class Runtime(unittest.TestCase):
         self.assertGreater(probes["1"], held["came"])
         if fetch_direct:
             self.assertTrue(during, (held, probes))
-        # a removed frame's connection: closed as going away (Firefox's 1001) by the API process when
-        # the frame's direct channel ends; the launcher's route leaves it open until the process ends
-        self.assertEqual(values["childEnd"], "close 1001" if direct else None)
+        # a removed frame's connection, and one of a frame runtime that ended with its frame: closed
+        # as going away (Firefox's 1001), by the API process when the direct channel ends, by the
+        # window's release (bridge.js windowClosed) or the launcher's (close_frame) on its route (task a02c9)
+        self.assertEqual(values["childEnd"], "close 1001")
+        self.assertEqual(values["crossEnd"], "close 1001")
 
         main = (logs / "demo.log").read_text()
         times = [float(ms) for ms in re.findall(rf"mrt-ws-rtt {route} \w+ ([\d.]+)", main)]
