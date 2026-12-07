@@ -276,7 +276,9 @@
     // a window's or a worker's Web Crypto operation, likewise (task 4ea38), and WebSocket call (task 8b043)
     const cryptoCall = op === "crypto" && typeof args.call === "string";
     const wsCall = op === "ws" && typeof args.call === "string";
-    if ((liveJob || glBatch || cookieCall || cryptoCall || wsCall) && !fetchDocument) {
+    // a window's localStorage call (task fe183; a worker has none)
+    const storageCall = op === "storage" && !isWorker && typeof args.call === "string";
+    if ((liveJob || glBatch || cookieCall || cryptoCall || wsCall || storageCall) && !fetchDocument) {
       const documents = share("fetchDocuments", () => ({next: 0}));
       fetchDocument = ++documents.next;
     }
@@ -285,7 +287,8 @@
       glBatch ? "!webgl/" + fetchDocument + ":" : op === "env" ? "!env/0:" :
       cookieCall ? "!cookie-" + (bridgeOwn(args, "value") ? "set" : "get") + "/" + fetchDocument + ":" :
       cryptoCall ? "!crypto-" + args.call + "/" + fetchDocument + ":" :
-      wsCall ? "!ws-" + args.call + "/" + fetchDocument + ":" : "";
+      wsCall ? "!ws-" + args.call + "/" + fetchDocument + ":" :
+      storageCall ? "!storage-" + args.call + "/" + fetchDocument + ":" : "";
     const answer = __mrtBridge(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);

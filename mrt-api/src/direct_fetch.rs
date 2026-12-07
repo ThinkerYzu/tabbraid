@@ -17,8 +17,8 @@
 //! a runtime's connection never serves them.
 //!
 //! A runtime's synchronous API calls come here too, served by sync_api.rs as the launcher's
-//! forwarded call is, in the grant's partition: `document.cookie` (task ba430) and Web Crypto, whose
-//! keys the two routes share (task 4ea38).
+//! forwarded call is, in the grant's partition: `document.cookie` (task ba430), Web Crypto, whose
+//! keys the two routes share (task 4ea38), and localStorage (task fe183).
 //!
 //! So do its WebSocket calls (task 8b043): open, poll, send and close, served by ws.rs from the
 //! same connection table as the launcher's, in the grant's partition. The connections a channel
@@ -302,7 +302,9 @@ fn serve(
 /// launcher's viewer route, there is no bridge generation check: a process that ended took its
 /// contexts with it, and the batch answers them lost.
 fn webgl(mut req: Value, scope: &Value, gl: &GlThread) -> Value {
-    surrogates::make_lossy(&mut req);
+    if req["op"] != "storage" {
+        surrogates::make_lossy(&mut req);
+    }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
     req["doc"] = if req["docless"] == true {
@@ -341,12 +343,13 @@ fn environment(req: &Value, scope: &Value) -> (Value, Value) {
 }
 
 /// A synchronous API call of the connection's runtime (sync_api.rs: document.cookie, task ba430;
-/// Web Crypto, task 4ea38), in the partition of the grant's site and top-level site; `ancestor` is
+/// Web Crypto, task 4ea38; localStorage, task fe183), in the partition of the grant's site and top-level site; `ancestor` is
 /// the request's, as on the launcher's route, which passes the window's foreign-ancestor bit on. A
 /// call made for an older bridge generation answers `bridgeNew`, as the launcher does. Only the
 /// launcher may copy a jar in (op cookie with a `call`: sync); a crypto request always names its
-/// `call`. Each op locks only its own state for the call: it never waits on the network. No report:
-/// the runtime counts the calls for the launcher.
+/// `call`. localStorage keeps a lone surrogate, as on the launcher's route; its store is the
+/// request's origin's, within the partition. Each op locks only its own state for the call: it
+/// never waits on the network. No report: the runtime counts the calls for the launcher.
 fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, keys: &CryptoKeys) -> Value {
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return json!({"bridgeNew": scope["gen"]});
@@ -354,7 +357,9 @@ fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &
     if req["op"] == "cookie" && !req["call"].is_null() {
         return json!({"err": "mrt-api: the direct channel does not take this call", "gen": scope["gen"]});
     }
-    surrogates::make_lossy(&mut req);
+    if req["op"] != "storage" {
+        surrogates::make_lossy(&mut req);
+    }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
     // (the cookies a WebSocket's handshake set since the last request, as the stdin loop takes them;
@@ -384,7 +389,9 @@ fn websocket(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mu
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return (Value::Null, json!({"bridgeNew": scope["gen"]}));
     }
-    surrogates::make_lossy(&mut req);
+    if req["op"] != "storage" {
+        surrogates::make_lossy(&mut req);
+    }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
     req["doc"] = if req["docless"] == true { Value::Null } else { scope["doc"].clone() };
@@ -427,7 +434,9 @@ fn viewer_media(
     if req["op"] != "media" || !matches!(req["call"].as_str(), Some("start" | "poll" | "cancel")) {
         return json!({"err": "mrt-api: a viewer media connection accepts media jobs only"});
     }
-    surrogates::make_lossy(&mut req);
+    if req["op"] != "storage" {
+        surrogates::make_lossy(&mut req);
+    }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
     req["doc"] = scope["doc"].clone();
@@ -460,7 +469,9 @@ fn dispatch(
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return (Value::Null, json!({"bridgeNew": scope["gen"]}));
     }
-    surrogates::make_lossy(&mut req);
+    if req["op"] != "storage" {
+        surrogates::make_lossy(&mut req);
+    }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
     req["doc"] = if req["docless"] == true {
@@ -672,6 +683,60 @@ mod tests {
         let forwarded = json!({"op": "cookie", "url": url, "site": "http://a.test", "top": "http://a.test", "value": "b=2; Path=/"});
         assert_eq!(sync_api::call(&forwarded, &stores, &CryptoKeys::default()).unwrap().unwrap(), Value::Null);
         assert_eq!(ask(read), json!({"ok": "a=1; b=2", "gen": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_storage_is_served_in_the_granted_partition() {
+        // (task fe183) localStorage over a runtime's connection: the grant's site and top-level site
+        // whatever the request says, the request's foreign-ancestor bit and origin; the same store
+        // the forwarded calls (sync_api::call) use; a lone surrogate kept, as on that route
+        let dir = std::env::temp_dir().join(format!("mrt-direct-storage-{:032x}", rand::random::<u128>()));
+        let path = dir.join("socket");
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        for ancestor in [false, true] {
+            stores.lock().unwrap().open_in(&dir, "http://a.test", "http://a.test", ancestor);
+        }
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, CryptoKeys::default(), ws::Network::from_env()).unwrap();
+        let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 2})).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        // (raw lines: serde_json takes no lone surrogate escape)
+        let mut ask_line = |req: &str| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            assert_eq!(report.trim_end(), "null");
+            reply.trim_end().to_string()
+        };
+        let mut ask_in = |origin: &str, call: &str, args: &str, extra: &str|
+            ask_line(&format!(r#"{{"op":"storage","origin":"{origin}","area":"localStorage","call":"{call}","args":{args}{extra}}}"#));
+        let mut ask = |call: &str, args: &str, extra: &str| ask_in("http://a.test", call, args, extra);
+        assert_eq!(ask("setItem", r#"["k","v"]"#, r#","gen":2,"site":"http://b.test","top":"http://b.test""#), r#"{"ok":true,"gen":2}"#);
+        assert_eq!(ask("setItem", r#"["s","\ud800x"]"#, ""), r#"{"ok":true,"gen":2}"#);
+        assert_eq!(ask("getItem", r#"["s"]"#, ""), r#"{"ok":"\ud800x","gen":2}"#);
+        assert_eq!(ask("items", "[16384]", ""), r#"{"ok":[["k","v"],["s","\ud800x"]],"gen":2}"#);
+        // the foreign-ancestor partition is another store; another origin of the site another area
+        assert_eq!(ask("length", "[]", r#","ancestor":true"#), r#"{"ok":0,"gen":2}"#);
+        assert_eq!(ask("length", "[]", r#","origin":"http://x.a.test""#), r#"{"ok":0,"gen":2}"#);
+        // over the quota (5 MB of UTF-16 units): false, nothing stored
+        let big = "x".repeat(5 * 1024 * 1024);
+        assert_eq!(ask("setItem", &format!(r#"["big","{big}"]"#), ""), r#"{"ok":false,"gen":2}"#);
+        assert_eq!(ask("getItem", r#"["big"]"#, ""), r#"{"ok":null,"gen":2}"#);
+        assert_eq!(ask("getItem", r#"["k"]"#, r#","gen":1"#), r#"{"bridgeNew":2}"#);
+        // the forwarded route's dispatch sees the same store, and its write is read here
+        let forwarded = |call: &str, args: Value| json!({"op": "storage", "origin": "http://a.test", "area": "localStorage",
+            "call": call, "args": args, "site": "http://a.test", "top": "http://a.test"});
+        assert_eq!(sync_api::call(&forwarded("getItem", json!(["k"])), &stores, &CryptoKeys::default()).unwrap().unwrap(), "v");
+        sync_api::call(&forwarded("setItem", json!(["f", "1"])), &stores, &CryptoKeys::default()).unwrap().unwrap();
+        assert_eq!(ask("names", "[]", ""), r#"{"ok":["k","s","f"],"gen":2}"#);
+        assert_eq!(ask("removeItem", r#"["k"]"#, ""), r#"{"ok":null,"gen":2}"#);
+        assert_eq!(ask("clear", "[]", ""), r#"{"ok":null,"gen":2}"#);
+        assert_eq!(sync_api::call(&forwarded("length", json!([])), &stores, &CryptoKeys::default()).unwrap().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -114,12 +114,17 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         cls.ws.shutdown()
         cls.ws.server_close()
         cls.ws_thread.join()
+        if getattr(cls, "server2", None) is not None:
+            cls.server2.shutdown()
+            cls.server2.server_close()
         cls.tmp.cleanup()
 
     def run_page(self, case, **overrides):
         url = f"http://localhost:{self.server.server_port}/{case}.html"
         if case in ("websocket", "images-api", "fetch-bytes"):
             url += f"?ws={self.ws.server_address[1]}"
+        if case == "storage-edges":
+            url += f"?other={self.other_server().server_address[1]}"
         out = self.root / (case + "-result.json")
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
@@ -140,6 +145,20 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
                                 env=env, capture_output=True, text=True, timeout=60)
         data = json.loads(out.read_text())[case] if out.exists() else {}
         return result, data
+
+    def other_server(self):
+        """A second server on another port: another origin of the page's site (localhost), for the
+        storage-edges case's frame of another origin."""
+        cls = type(self)
+        if getattr(cls, "server2", None) is None:
+            for name in ("storage-edges.html", "storage-edges-child.html"):
+                cls.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+            class Quiet(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+            cls.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(cls.root)))
+            threading.Thread(target=cls.server2.serve_forever, daemon=True).start()
+        return cls.server2
 
     def assert_standalone(self, result, data):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -186,6 +205,32 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
                     self.assertEqual(data["api_process"]["calls"]["crypto"], len(traced))
         # (random output is logged by its length or by a round trip: the lines are the same)
         self.assertEqual(logs["direct"], logs["driver"])
+
+    def test_storage_routes(self):
+        """Task fe183: the storage and storage-edges cases on the direct channel (MRT_DIRECT_FETCH=1,
+        which headless runs opt in to) log what they log through the launcher: get, set, remove and
+        clear, key order, the quota, lone surrogates in keys and values, and the storage events
+        between the page and its same-origin frame, in order, none to another origin's frame. On the
+        direct route no localStorage call reaches the launcher's pipe."""
+        for case in ("storage", "storage-edges"):
+            logs = {}
+            for route, overrides in (("driver", {}), ("direct", {"MRT_DIRECT_FETCH": "1"})):
+                with self.subTest(case=case, route=route):
+                    result, data = self.run_page(case, MRT_FETCH_TRACE="1", **overrides)
+                    self.assert_standalone(result, data)
+                    text = (self.root / "logs" / (case + ".log")).read_text()
+                    logs[route] = next(json.loads(line.split("CASELOG ", 1)[1]) for line in text.splitlines() if "CASELOG " in line)
+                    self.assertEqual(logs[route][-1], "done")
+                    traced = re.findall(r"mrt-storage-rtt (\w+) (\w+) ", text)
+                    self.assertGreaterEqual(len(traced), 10)
+                    self.assertEqual({r for r, _ in traced}, {route})
+                    if route == "direct":
+                        self.assertEqual(data["requests"]["storage"], len(traced))
+                        self.assertEqual(data["api_process"]["calls"].get("storage", 0), 0)
+                    else:
+                        self.assertEqual(data["api_process"]["calls"]["storage"], len(traced))
+            with self.subTest(case=case):
+                self.assertEqual(logs["direct"], logs["driver"])
 
     def test_fetch_xhr_script_and_cookie(self):
         result, data = self.run_page("network")

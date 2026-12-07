@@ -1762,6 +1762,8 @@ class Runtime(unittest.TestCase):
             page = "direct-crypto.html"
         if self._testMethodName == "test_direct_ws":
             page = "direct-ws.html"
+        if self._testMethodName == "test_direct_storage":
+            page = "direct-storage.html"
         if self._testMethodName == "test_direct_webgl_values":
             page = "webgl-direct.html?overflow=1"
         if self._testMethodName == "test_browser_webgl_attached_timing":
@@ -1835,6 +1837,14 @@ class Runtime(unittest.TestCase):
             env["MRT_DIRECT_WS"] = os.environ["MRT_DIRECT_WS"]
         if self._testMethodName == "test_direct_ws":
             env["MRT_FETCH_TRACE"] = "1"
+            if "MRT_DIRECT_FETCH" in os.environ:
+                env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
+        # (task fe183) direct localStorage, likewise: MRT_DIRECT_STORAGE=0 runs the suite on the
+        # driver's route; the storage test keeps its store for a restart
+        if "MRT_DIRECT_STORAGE" in os.environ:
+            env["MRT_DIRECT_STORAGE"] = os.environ["MRT_DIRECT_STORAGE"]
+        if self._testMethodName == "test_direct_storage":
+            env.update(MRT_FETCH_TRACE="1", MRT_VIEWER_STORE=str(self.root / "store"))
             if "MRT_DIRECT_FETCH" in os.environ:
                 env["MRT_DIRECT_FETCH"] = os.environ["MRT_DIRECT_FETCH"]
         # (task f6d0a) the direct WebGL pilot, for the WebGL tests
@@ -2109,6 +2119,7 @@ class Runtime(unittest.TestCase):
         """Replay overlapping fetch and image jobs and check routing, policy and navigation."""
         route = "direct" if os.environ.get("MRT_DIRECT_FETCH", "1") == "1" else "driver"
         cookie_route = "direct" if route == "direct" and os.environ.get("MRT_DIRECT_COOKIE", "1") == "1" else "driver"
+        storage_route = "direct" if route == "direct" and os.environ.get("MRT_DIRECT_STORAGE", "1") == "1" else "driver"
         logs = self.root / "logs"
         def result(elements):
             return self.text(elements.get("result", {"c": []}))
@@ -2148,12 +2159,19 @@ class Runtime(unittest.TestCase):
         cookies = sorted(float(ms) for ms in re.findall(rf"mrt-cookie-rtt {cookie_route} \w+ ([\d.]+)", main))
         self.assertGreaterEqual(len(cookies), 109)
         self.assertEqual(len(cookies), main.count("mrt-cookie-rtt"))
+        # (task fe183) and its localStorage calls: a round's snapshot fill and its write (the read after
+        # a burst is in the next round's task), and the last round's fill
+        storage = sorted(float(ms) for ms in re.findall(rf"mrt-storage-rtt {storage_route} \w+ ([\d.]+)", main))
+        self.assertGreaterEqual(len(storage), 25)
+        self.assertEqual(len(storage), main.count("mrt-storage-rtt"))
         page.sort()
         if os.environ.get("MRT_FETCH_BENCHMARK") == "1":
             print(json.dumps({"route": route, "calls": len(page), "p50_ms": statistics.median(page),
                               "p95_ms": page[(len(page) * 95 + 99) // 100 - 1],
                               "cookie_route": cookie_route, "cookie_calls": len(cookies), "cookie_p50_ms": statistics.median(cookies),
                               "cookie_p95_ms": cookies[(len(cookies) * 95 + 99) // 100 - 1], "cookie_block_ms": round(sum(cookies), 3),
+                              "storage_route": storage_route, "storage_calls": len(storage), "storage_p50_ms": statistics.median(storage),
+                              "storage_p95_ms": storage[(len(storage) * 95 + 99) // 100 - 1], "storage_block_ms": round(sum(storage), 3),
                               "fetch_block_ms": round(sum(page), 3),
                               "tasks_ge_30_ms": len(stalls), "tasks_ge_30_total_ms": sum(stalls)}))
 
@@ -2220,6 +2238,78 @@ class Runtime(unittest.TestCase):
             print("COOKIE_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
                                                   "calls": len(times), "rtt_p50_ms": statistics.median(times),
                                                   "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
+
+    def test_direct_storage(self):
+        """Task fe183: localStorage on the route MRT_DIRECT_FETCH and MRT_DIRECT_STORAGE select: get,
+        set, overwrite, remove and clear, key order, the quota, lone surrogates, a write seen at once
+        by a same-origin frame, the storage events between the page and that frame in order, another
+        site's frame and the page's site under it (the foreign-ancestor partition), a navigation, and
+        a new driver on the same store. Run on the routes and compare the STORAGE_COMPARE lines
+        (printed with MRT_STORAGE_COMPARE=1)."""
+        direct = os.environ.get("MRT_DIRECT_FETCH", "1") == "1" and os.environ.get("MRT_DIRECT_STORAGE", "1") == "1"
+        route = "direct" if direct else "driver"
+        logs = self.root / "logs"
+        def logged(name, tag):
+            text = (logs / name).read_text() if (logs / name).exists() else ""
+            found = re.search(tag + r" (.*)", text)
+            return json.loads(found.group(1)) if found else None
+
+        self.until(lambda: logged("demo.log", "STORAGE_VALUES") or logged("demo.log", "STORAGE_FAILED"), timeout=60)
+        self.assertIsNone(logged("demo.log", "STORAGE_FAILED"))
+        values = logged("demo.log", "STORAGE_VALUES")
+        self.assertEqual(values["basic"], [[["a", "one"], ["c", "3"]], None, None, 2])
+        self.assertEqual(values["nextTask"], [["a", "one"], ["c", "3"]])
+        self.assertEqual(values["lone"], [True, True])
+        self.assertEqual(values["loneNextTask"], [True, '"lone\\ud800"'])
+        self.assertEqual([values["quota"], values["afterQuota"]], ["QuotaExceededError", None])
+        self.assertEqual([values["cleared"], values["clearedNextTask"]], [[0, []], 0])
+        self.assertEqual(values["syncRead"], "s1")
+        self.assertEqual(values["frameEvents"], [["sync", None, "s1", True], ["e", None, "1", True], ["e", "1", "2", True], ["e", "2", None, True]])
+        self.assertEqual(values["pageEventsOwn"], [])
+        self.assertEqual(values["pageEvents"], [["fromFrame", None, "f", True], ["fromFrame", "f", None, True]])
+        frames = values["frames"]
+        self.assertEqual(frames["cross"], {"seen": None, "items": [["cross", "c"]]})
+        # GAPS B371: the frame runtime under another site's frame has no foreign-ancestor bit, on
+        # every route, so it shares the page's store (Firefox: seen None, items [["ancestor", "a"]])
+        self.assertEqual(frames["ancestor"]["seen"], "p")
+        self.assertIn(["ancestor", "a"], frames["ancestor"]["items"])
+        expected = [["persist", "p"], ["sync", "s1"]]
+        self.assertEqual([i for i in values["afterFrames"] if i[0] != "ancestor"], expected)
+        main = (logs / "demo.log").read_text()
+        times = [float(ms) for ms in re.findall(rf"mrt-storage-rtt {route} \w+ ([\d.]+)", main)]
+        self.assertGreaterEqual(len(times), 20)
+        self.assertEqual(len(times), main.count("mrt-storage-rtt"), "every call took the selected route")
+        frame_logs = "".join(f.read_text() for f in logs.glob("demo-frame*.log"))
+        self.assertIn(f"mrt-storage-rtt {route} setItem", frame_logs)
+        self.assertEqual(frame_logs.count(f"mrt-storage-rtt {route}"), frame_logs.count("mrt-storage-rtt"))
+
+        session, batches = self.snapshot()
+        batches, elements = self.collect(session, lambda e: self.text(e.get("result", {"c": []})) == "storage done", batches, limit=30)
+        self.assertEqual(self.text(elements["result"]), "storage done")
+        self.send_input(session, batches[-1]["seq"], elements["next"])
+        self.navigated(session)
+        self.until(lambda: logged("demo-nav1.log", "STORAGE_NEXT"), timeout=30)
+        after_navigation = logged("demo-nav1.log", "STORAGE_NEXT")
+        self.assertEqual([i for i in after_navigation["items"] if i[0] != "ancestor"], expected)
+        self.assertIn(f"mrt-storage-rtt {route} items", (logs / "demo-nav1.log").read_text())
+
+        self.call("stop", {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+        summary = json.loads((self.root / "result.json").read_text())["demo"]
+        if direct:
+            self.assertGreaterEqual(summary["requests"]["storage"], len(times))
+        self.proc.stdout.close()
+        # a new driver on the same store: the items are still there
+        self.start_driver()
+        self.until(lambda: logged("demo.log", "STORAGE_RESTART"), timeout=30)
+        restart = logged("demo.log", "STORAGE_RESTART")
+        self.assertEqual([i for i in restart["items"] if i[0] != "ancestor"], expected)
+        self.assertIn(f"mrt-storage-rtt {route} items", (logs / "demo.log").read_text())
+        if os.environ.get("MRT_STORAGE_COMPARE") == "1":
+            times.sort()
+            print("STORAGE_COMPARE " + json.dumps({"route": route, "values": values, "next": after_navigation, "restart": restart,
+                                                   "calls": len(times), "rtt_p50_ms": statistics.median(times),
+                                                   "rtt_p95_ms": times[(len(times) * 95 + 99) // 100 - 1]}, sort_keys=True))
 
     def test_direct_crypto(self):
         """Task 4ea38: Web Crypto on the route MRT_DIRECT_FETCH and MRT_DIRECT_CRYPTO select, in the

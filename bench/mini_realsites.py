@@ -67,6 +67,9 @@ MRT_DIRECT_CRYPTO=0  send Web Crypto operations through Python. By default (task
 MRT_DIRECT_WS=0     send WebSocket calls (open, poll, send, close) through Python. By default (task 8b043) a viewer
                     runtime's windows and workers make them over the direct channel, on the same connection table;
                     headless runs follow MRT_DIRECT_FETCH=1.
+MRT_DIRECT_STORAGE=0  send localStorage calls through Python. By default (task fe183) a viewer runtime's windows
+                    ask their API process over the direct channel, from the same per-partition store;
+                    headless runs follow MRT_DIRECT_FETCH=1.
 MRT_DIRECT_WEBGL=0  send the standalone viewer runtime's WebGL batches through the launcher, which waits for the
                     viewer's reply. By default they run in the API process over the direct channel (task bd856) and
                     reach the viewer after the answer, to be drawn.
@@ -1332,6 +1335,10 @@ DIRECT_CRYPTO = DIRECT_FETCH and "crypto" in API_ROUTED and os.environ.get("MRT_
 # channel, on the API process's one connection table; MRT_DIRECT_WS=0 keeps the driver's route.
 # Headless runs have it with MRT_DIRECT_FETCH=1, as crypto.
 DIRECT_WS = DIRECT_FETCH and "ws" in API_ROUTED and os.environ.get("MRT_DIRECT_WS", "1") == "1"
+# Direct localStorage (task fe183): every window's calls over its direct channel, on the same
+# per-partition store as the forwarded calls; MRT_DIRECT_STORAGE=0 keeps the driver's route.
+# Headless runs have it with MRT_DIRECT_FETCH=1, as crypto.
+DIRECT_STORAGE = DIRECT_FETCH and "storage" in API_ROUTED and os.environ.get("MRT_DIRECT_STORAGE", "1") == "1"
 # Direct environment replies (pilot 3ff29, default since task 32cdd): viewer runtimes ask env over a
 # grant made at their start; MRT_DIRECT_ENV=0 keeps the driver's route
 DIRECT_ENV = DIRECT_FETCH and bool(VIEWER_HTTP) and os.environ.get("MRT_DIRECT_ENV", "1") == "1"
@@ -2658,9 +2665,10 @@ class Frames:
         cookie_calls = req.pop("directCookieCalls", 0)
         crypto_calls = req.pop("directCryptoCalls", 0)
         ws_calls = req.pop("directWsCalls", 0)
+        storage_calls = req.pop("directStorageCalls", 0)
         reports = req.pop("directFetchReports", ())
-        if fetch_calls or image_calls or cookie_calls or crypto_calls or ws_calls or reports:
-            self.report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls, crypto_calls, ws_calls)
+        if fetch_calls or image_calls or cookie_calls or crypto_calls or ws_calls or storage_calls or reports:
+            self.report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls, crypto_calls, ws_calls, storage_calls)
         return req
 
     def serve_frame(self, rt):
@@ -3401,6 +3409,8 @@ def start_realsite(args, log, env=None, pass_fds=()):
         env = dict(os.environ if env is None else env, MRT_DIRECT_CRYPTO="1" if DIRECT_CRYPTO else "0")
     if DIRECT_WS or "MRT_DIRECT_WS" in os.environ:
         env = dict(os.environ if env is None else env, MRT_DIRECT_WS="1" if DIRECT_WS else "0")
+    if DIRECT_STORAGE or "MRT_DIRECT_STORAGE" in os.environ:
+        env = dict(os.environ if env is None else env, MRT_DIRECT_STORAGE="1" if DIRECT_STORAGE else "0")
     if DIRECT_ENV or "MRT_DIRECT_ENV" in os.environ:
         env = dict(os.environ if env is None else env, MRT_DIRECT_ENV="1" if DIRECT_ENV else "0")
     return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env, pass_fds=pass_fds)
@@ -3819,8 +3829,9 @@ def run(name, url, app=None):
                                          "ok": ok.get("ok"), "size": [ok.get("width"), ok.get("height")],
                                          "ms": ok.get("ms"), "err": reply.get("err")}) + "\n")
 
-        def report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls=0, crypto_calls=0, ws_calls=0):
-            for op, count in (("fetch", fetch_calls), ("image", image_calls), ("cookie", cookie_calls), ("crypto", crypto_calls), ("ws", ws_calls)):
+        def report_direct_jobs(rt, fetch_calls, image_calls, reports, cookie_calls=0, crypto_calls=0, ws_calls=0, storage_calls=0):
+            for op, count in (("fetch", fetch_calls), ("image", image_calls), ("cookie", cookie_calls), ("crypto", crypto_calls), ("ws", ws_calls),
+                              ("storage", storage_calls)):
                 if count:
                     requests[op] = requests.get(op, 0) + count
             for report in reports:

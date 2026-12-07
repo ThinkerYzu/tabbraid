@@ -177,8 +177,8 @@ fn main() {
                     }
                     continue;
                 }
-                // document.cookie and Web Crypto, as the direct channel serves them (sync_api.rs),
-                // each holding only its own lock
+                // document.cookie, Web Crypto and localStorage, as the direct channel serves them
+                // (sync_api.rs), each holding only its own lock
                 if let Some(r) = sync_api::call(&req, &shared_stores, &keys) {
                     let reply = match r.map(|mut value| { value.sort_all_objects(); value }) {
                         Ok(v) => json!({ "ok": v }),
@@ -191,7 +191,6 @@ fn main() {
                 }
                 let mut stores = shared_stores.lock().unwrap();
                 let r = match req.get("op").and_then(Value::as_str) {
-                    Some("storage") => stores.get(&site, &top, ancestor).and_then(|s| storage::handle(&req, s)),
                     Some("fetch") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),
                     Some("env") => env::handle(&req),
                     Some("image") if req.get("call").is_some() => fetch_jobs.lock().unwrap().handle(&req, &shared_stores),

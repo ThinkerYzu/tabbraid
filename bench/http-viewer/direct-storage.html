@@ -1,0 +1,119 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direct localStorage fixture</title>
+<a id="next" href="?next">Next document</a>
+<output id="result">pending</output>
+<script>
+// Task fe183: localStorage on the route MRT_DIRECT_STORAGE selects. The page logs what it read
+// (STORAGE_VALUES, then STORAGE_NEXT after the link, STORAGE_RESTART in a new driver with the same
+// store); the test compares the lines of the routes.
+const query = new URLSearchParams(location.search);
+const result = document.querySelector("#result");
+const other = "http://127.0.0.1:" + location.port;
+const items = () => Array.from({length: localStorage.length}, (_, i) => localStorage.key(i)).map(k => [k, localStorage.getItem(k)]);
+const tick = () => new Promise(resolve => setTimeout(resolve, 50));
+if (["same", "cross", "ancestor"].some(mode => query.has(mode))) {
+    // (a frame's document: the viewer test finds the page's #result and #next by id)
+    result.removeAttribute("id");
+    document.querySelector("#next").remove();
+}
+
+if (query.has("same")) {
+    // a same-origin frame: the page's store; its storage events, in order
+    window.events = [];
+    addEventListener("storage", e => window.events.push([e.key, e.oldValue, e.newValue, e.storageArea === localStorage]));
+    // (called by the page in the task of its write: no snapshot of this window's yet)
+    window.read = key => localStorage.getItem(key);
+    window.change = () => { localStorage.setItem("fromFrame", "f"); localStorage.removeItem("fromFrame"); };
+    parent.postMessage({frame: "same"}, "*");
+} else if (query.has("cross")) {
+    // another site's frame: its own partition under the page's top-level site
+    const seen = localStorage.getItem("persist");
+    localStorage.setItem("cross", "c");
+    addEventListener("message", e => { if (e.data && e.data.frame === "ancestor") parent.postMessage(e.data, "*"); });
+    const inner = document.createElement("iframe");
+    inner.src = "http://localhost:" + location.port + "/direct-storage.html?ancestor";
+    document.body.append(inner);
+    parent.postMessage({frame: "cross", seen, items: items()}, "*");
+} else if (query.has("ancestor")) {
+    // the page's site under another site's frame: the foreign-ancestor partition
+    const seen = localStorage.getItem("persist");
+    localStorage.setItem("ancestor", "a");
+    parent.postMessage({frame: "ancestor", seen, items: items()}, "*");
+} else if (query.has("next")) {
+    console.log("STORAGE_NEXT " + JSON.stringify({items: items()}));
+    result.textContent = "next ok";
+} else if (localStorage.getItem("persist") === "p") {
+    // a new driver on the same store (the test's restart)
+    console.log("STORAGE_RESTART " + JSON.stringify({items: items()}));
+    result.textContent = "restart ok";
+} else {
+    const out = {};
+    const frames = {};
+    const framesDone = new Promise(resolve => addEventListener("message", e => {
+        if (!e.data || !e.data.frame) return;
+        frames[e.data.frame] = e.data;
+        if (frames.same && frames.cross && frames.ancestor) resolve();
+    }));
+    const pageEvents = [];
+    addEventListener("storage", e => pageEvents.push([e.key, e.oldValue, e.newValue, e.storageArea === localStorage]));
+    async function run() {
+        localStorage.clear();
+        // get, set, overwrite (keeps its place), remove, missing items, key order
+        localStorage.setItem("a", "1");
+        localStorage.setItem("b", "2");
+        localStorage.setItem("c", "3");
+        localStorage.setItem("a", "one");
+        localStorage.removeItem("b");
+        out.basic = [items(), localStorage.getItem("b"), localStorage.key(5), localStorage.length];
+        await tick();
+        out.nextTask = items();
+        // lone surrogates kept in keys and values
+        localStorage.setItem("lone\ud800", "\udfffv");
+        out.lone = [localStorage.getItem("lone\ud800") === "\udfffv", localStorage.key(2) === "lone\ud800"];
+        await tick();
+        out.loneNextTask = [localStorage.getItem("lone\ud800") === "\udfffv", JSON.stringify(localStorage.key(2))];
+        localStorage.removeItem("lone\ud800");
+        // the quota (5 MB of UTF-16 units an origin): refused, nothing stored
+        try { localStorage.setItem("big", "x".repeat(5 * 1024 * 1024)); out.quota = "stored"; } catch (e) { out.quota = e.name; }
+        out.afterQuota = localStorage.getItem("big");
+        localStorage.clear();
+        out.cleared = [localStorage.length, items()];
+        await tick();
+        out.clearedNextTask = localStorage.length;
+        localStorage.setItem("persist", "p");
+
+        const same = document.createElement("iframe");
+        same.id = "same";
+        same.src = "/direct-storage.html?same";
+        document.body.append(same);
+        const cross = document.createElement("iframe");
+        cross.id = "cross";
+        cross.src = other + "/direct-storage.html?cross";
+        document.body.append(cross);
+        await framesDone;
+        // a write is seen at once by another window, in the same task
+        localStorage.setItem("sync", "s1");
+        out.syncRead = same.contentWindow.read("sync");
+        await tick();
+        // storage events to the same-origin frame, in order; none to the page that made them
+        localStorage.setItem("e", "1");
+        localStorage.setItem("e", "1");
+        localStorage.setItem("e", "2");
+        localStorage.removeItem("e");
+        localStorage.removeItem("e");
+        await tick();
+        out.frameEvents = same.contentWindow.events.splice(0);
+        out.pageEventsOwn = pageEvents.splice(0);
+        same.contentWindow.change();
+        await tick();
+        out.pageEvents = pageEvents.splice(0);
+        out.frames = {cross: {seen: frames.cross.seen, items: frames.cross.items},
+                      ancestor: {seen: frames.ancestor.seen, items: frames.ancestor.items}};
+        out.afterFrames = items();
+        console.log("STORAGE_VALUES " + JSON.stringify(out));
+        result.textContent = "storage done";
+    }
+    run().catch(e => { console.log("STORAGE_FAILED " + e.message); result.textContent = "failed: " + e.message; });
+}
+</script>
