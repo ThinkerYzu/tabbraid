@@ -194,6 +194,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 (GAPS B257): its timers stop with its document, the other frames keep running
   frame-blank   a frame navigated to about:blank (GAPS B258): a cross-origin, a same-origin and an initial
                 about:blank one get a new about:blank document of the page's origin and a load event
+  frame-loading  when frames load (task 9bf5c, the lazy-loading baseline): parser-created frames of this origin,
+                the site and another site, srcdoc, about:blank, a hidden frame the page calls, loading=lazy near
+                and far; script-inserted frames; src and srcdoc changes; WindowProxy identity; frame and page load order
   frame-identity  a frame's WindowProxy across navigations (GAPS B260): a contentWindow saved before a frame
                 moves between a same-origin document and a cross-origin one (its own runtime) is still its
                 contentWindow and frames[i], reaches its current document and has that origin's access rules

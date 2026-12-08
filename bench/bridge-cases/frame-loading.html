@@ -1,0 +1,140 @@
+<!doctype html>
+<!-- When frames load, against release Firefox: bench/compare_bridge.py frame-loading (task 9bf5c,
+     the baseline of the frame lazy-loading plan, DESIGN "Frame lazy-loading policy"). Which frame
+     documents run, the initial window and document a frame has at insertion, whether a navigation
+     keeps the frame's WindowProxy, and when each frame's load fires against the parent's load:
+     parser-created frames of this origin, of another origin of the site (localhost:8771, the
+     second server) and of another site (127.0.0.1:8766), srcdoc, an initial about:blank, a hidden
+     frame whose function the parent calls at its load, loading="lazy" in and far out of the
+     viewport; frames inserted by script; src set as a property and as an attribute, srcdoc set and
+     removed. The ports are compare_bridge.py's PORT and SECOND_PORT, written into the markup so the
+     parser makes these frames. A document that runs is the case's proxy for its request: each
+     child posts "ran <id>". -->
+<html><head><meta charset="utf-8"><title>frame-loading</title>
+<style>iframe { width: 200px; height: 100px; border: 0; } #spacer { height: 12000px; }</style>
+<script>
+(function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  // every child document that ran, and every child window load, by id (messages arrive in an order
+  // that depends on the processes: the case logs them sorted)
+  const ran = window.__ran = [], childLoads = window.__childLoads = [];
+  window.addEventListener("message", e => {
+    if (typeof e.data !== "string") return;
+    if (e.data.startsWith("ran ")) ran.push(e.data.slice(4));
+    else if (e.data.startsWith("childload ")) childLoads.push(e.data.slice(10));
+  });
+  // each parser-created frame's load events: how many, and the parent's readyState and whether its
+  // load had fired at the first
+  let windowLoaded = false;
+  const frameLoads = window.__frameLoads = new Map();
+  document.addEventListener("load", e => {
+    const f = e.target;
+    if (!f || f.localName !== "iframe" || !f.id.startsWith("p-")) return;
+    const entry = frameLoads.get(f.id) || { count: 0, first: "" };
+    entry.count++;
+    if (entry.count === 1) entry.first = `readyState ${document.readyState} afterWindowLoad ${windowLoaded}`;
+    frameLoads.set(f.id, entry);
+  }, true);
+  document.addEventListener("DOMContentLoaded", () => {
+    // what each parser-created frame has before the parent's load: a window, and a document only
+    // while it is of this origin (its initial about:blank, or a same-origin document)
+    for (const f of document.querySelectorAll("iframe")) {
+      let doc;
+      try { doc = f.contentDocument ? "document" : "null"; } catch (e) { doc = "throws " + e.name; }
+      L("dcl", f.id, "window", f.contentWindow !== null, "contentDocument", doc);
+    }
+  });
+  window.addEventListener("load", () => {
+    windowLoaded = true;
+    L("window load");
+    for (const f of document.querySelectorAll("iframe")) {
+      const entry = frameLoads.get(f.id);
+      L("at window load", f.id, entry ? `loads ${entry.count} first ${entry.first}` : "no load");
+    }
+    // the hidden frame the page depends on: reached by name, its function called
+    let value;
+    try { value = window.hidden.childValue(); } catch (e) { value = "throws " + e.name; }
+    L("hidden frame", value);
+    window.__parsed();
+  });
+})();
+</script></head><body><p>frame loading</p>
+<iframe id="p-same" src="frame-loading-child.html?id=p-same"></iframe>
+<iframe id="p-site" src="http://localhost:8771/frame-loading-child.html?id=p-site"></iframe>
+<iframe id="p-cross" src="http://127.0.0.1:8766/frame-loading-child.html?id=p-cross"></iframe>
+<iframe id="p-srcdoc" srcdoc="<script>parent.postMessage('ran p-srcdoc', '*')</script>"></iframe>
+<iframe id="p-blank"></iframe>
+<iframe id="p-hidden" name="hidden" style="display: none" src="frame-loading-child.html?id=p-hidden"></iframe>
+<iframe id="p-lazy-near" loading="lazy" src="frame-loading-child.html?id=p-lazy-near"></iframe>
+<div id="spacer"></div>
+<iframe id="p-lazy-far" loading="lazy" src="frame-loading-child.html?id=p-lazy-far"></iframe>
+<iframe id="p-lazy-far-cross" loading="lazy" src="http://127.0.0.1:8766/frame-loading-child.html?id=p-lazy-far-cross"></iframe>
+<script>
+(async function () {
+  const L = (...a) => window.__log.push(a.join(" "));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  await new Promise(resolve => { window.__parsed = resolve; });
+  const same = "frame-loading-child.html?id=";
+  const site = "http://localhost:8771/frame-loading-child.html?id=";
+  const cross = "http://127.0.0.1:8766/frame-loading-child.html?id=";
+  const loaded = f => new Promise(resolve => {
+    f.addEventListener("load", () => resolve("load"), { once: true });
+    sleep(3000).then(() => resolve("no load"));
+  });
+  const docOf = f => {
+    try { const d = f.contentDocument; return d ? "document " + d.URL : "null"; } catch (e) { return "throws " + e.name; }
+  };
+
+  // frames inserted by script: what the frame has at insertion, and whether its window stays
+  for (const [name, url] of [["s-same", same], ["s-site", site], ["s-cross", cross]]) {
+    const f = document.createElement("iframe");
+    f.id = name;
+    f.src = url + name;
+    document.body.insertBefore(f, document.getElementById("spacer"));
+    const w = f.contentWindow;
+    L(name, "at insertion window", w !== null, docOf(f));
+    L(name, await loaded(f), "saved===contentWindow", w === f.contentWindow, docOf(f));
+  }
+  // inserted without a src: its about:blank's load
+  const blank = document.createElement("iframe");
+  let blankLoads = 0;
+  blank.addEventListener("load", () => blankLoads++);
+  document.body.insertBefore(blank, document.getElementById("spacer"));
+  L("s-blank loads at insertion", blankLoads, docOf(blank));
+  await sleep(100);
+  L("s-blank loads after a task", blankLoads);
+  // a lazy frame inserted far below the viewport
+  const lazy = document.createElement("iframe");
+  lazy.id = "s-lazy-far";
+  lazy.loading = "lazy";
+  lazy.src = same + "s-lazy-far";
+  document.body.appendChild(lazy);
+  L("s-lazy-far", await loaded(lazy));
+
+  // changes to one frame: src as a property and as an attribute, srcdoc set and removed, another
+  // origin of the site, another site; the frame's window stays one object
+  const u = document.createElement("iframe");
+  u.id = "u";
+  document.body.insertBefore(u, document.getElementById("spacer"));
+  const wu = u.contentWindow;
+  const step = async (label, change) => {
+    const done = loaded(u);
+    change();
+    L("u", label, await done, "saved===contentWindow", wu === u.contentWindow, docOf(u));
+  };
+  await step("src property", () => { u.src = same + "u-prop"; });
+  await step("src attribute", () => { u.setAttribute("src", same + "u-attr"); });
+  await step("srcdoc set", () => { u.srcdoc = "<p>srcdoc</p><script>parent.postMessage('ran u-srcdoc', '*')<\/script>"; });
+  await step("srcdoc removed", () => { u.removeAttribute("srcdoc"); });
+  await step("src of the site", () => { u.src = site + "u-site"; });
+  await step("src of another site", () => { u.src = cross + "u-cross"; });
+  await step("src back", () => { u.src = same + "u-back"; });
+
+  // the documents that ran and the child windows that loaded, once the late ones had time
+  await sleep(500);
+  L("ran", window.__ran.slice().sort().join(","));
+  L("child loads", window.__childLoads.slice().sort().join(","));
+  L("done");
+})();
+</script></body></html>

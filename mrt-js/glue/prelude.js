@@ -2922,49 +2922,76 @@
     });
   }
 
-  // A frame element inserted into a document with a window got its window (the C++ layer's
-  // FramesInserted): its initial about:blank's load event at once, as Gecko fires it; a srcdoc or a
-  // src other than about:blank is loaded in a task (bridge.js fetches a src).
+  // ---- frame navigation scheduling (DESIGN "Frame lazy-loading policy") ----
+  //
+  // A frame element's navigations from its attributes all start here: at its insertion into a
+  // document with a window (the C++ layer's FramesInserted, after it made the frame's window and
+  // initial about:blank) and when its src or srcdoc changes while it has a window (LoadSrc from
+  // AfterSetAttr). Each resolves the frame's navigation, asks decideFrameNavigation whether it starts
+  // now, and starts it through __mrt.loadFrame, which bridge.js routes: this origin's document
+  // fetched, a window of this runtime's site, another site's runtime, or a data: window.
+  // Explicit navigation of a frame's window (location, javascript: URLs it runs) does not come here.
+
+  // The navigation a frame element's attributes ask for (HTML's "process the iframe attributes";
+  // Gecko's nsGenericHTMLFrameElement::LoadSrc): srcdoc first, else its src, as one of
+  //   srcdoc      `html` loaded at about:srcdoc
+  //   url         `url` (the attribute as written) fetched, or opened in another window or runtime
+  //   javascript  `url`, a javascript: URL, run in the frame's window (runFrameJavascriptURL)
+  //   blank       `url`, about:blank with or without a query or fragment
+  //   none        no src, or an empty one
+  // `label` names the parent's load blocker.
+  function resolveFrameNavigation(el) {
+    const srcdoc = el.getAttribute("srcdoc");
+    if (srcdoc !== null) return { kind: "srcdoc", html: srcdoc, url: "about:srcdoc", label: "frame srcdoc" };
+    const src = el.getAttribute("src");
+    if (src === null || src.trim() === "") return { kind: "none" };
+    if (!isInitialBlank(src)) return { kind: "url", url: src, label: "frame " + src };
+    if (isJavascriptURL(src)) return { kind: "javascript", url: src };
+    return { kind: "blank", url: src, label: "frame " + src };
+  }
+
+  // Whether a frame's navigation starts now: { load: "now", reason }. `trigger` is what asked:
+  // "insert" or "attribute". Every navigation starts now, as before the lazy-loading plan; the
+  // loading="lazy" and ad-deferral rules come here (tasks 07f02 and ded77).
+  function decideFrameNavigation(el, nav, trigger) {
+    return { load: "now", reason: "eager" };
+  }
+
+  // A frame's navigation, started: srcdoc and URLs in a task (bridge.js fetches a URL); a
+  // javascript: URL's script in a task of the frame's window. At insertion, a frame left at its
+  // initial about:blank fires that document's load at once, as Gecko does. On an attribute change,
+  // about:blank loads a new, empty about:blank document of this window's origin and fires load,
+  // whatever the frame had (a cross-origin document in another runtime, which ends, a same-origin
+  // one, or about:blank itself; GAPS B258), as Firefox navigates to it; nothing for an about:blank
+  // that only changes the fragment of the frame's about:blank (a fragment navigation; GAPS B52),
+  // nor for a removed or empty src.
   // A frame that loads blocks its parent document's load event from now until its own load (the
   // frame's docshell blocks it when its load starts, nsDocShell); loadFrame is handed the unblocking.
-  function frameInserted(el) {
-    const srcdoc = el.getAttribute("srcdoc");
-    const src = el.getAttribute("src");
-    if (srcdoc !== null) {
-      const unblock = global.__mrt.blockOnload("frame " + (srcdoc !== null ? "srcdoc" : src));
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, srcdoc, "about:srcdoc", unblock));
-    } else if (src !== null && src.trim() !== "" && !isInitialBlank(src)) {
-      const unblock = global.__mrt.blockOnload("frame " + (srcdoc !== null ? "srcdoc" : src));
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, null, src, unblock));
-    } else if (src !== null && isJavascriptURL(src)) {
-      runFrameJavascriptURL(el, src, true);
-    } else {
+  function startFrameNavigation(el, nav, trigger) {
+    const initial = trigger === "insert";
+    if (nav.kind === "srcdoc" || nav.kind === "url") {
+      const unblock = global.__mrt.blockOnload(nav.label);
+      const html = nav.kind === "srcdoc" ? nav.html : null;
+      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, html, nav.url, unblock));
+    } else if (nav.kind === "javascript") {
+      runFrameJavascriptURL(el, nav.url, initial);
+    } else if (initial) {
       el.dispatchEvent(trustEvent(new Event("load")));
+    } else if (nav.kind === "blank" && !blankFragmentOnly(el, nav.url.trim())) {
+      const unblock = global.__mrt.blockOnload(nav.label);
+      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, "", nav.url.trim(), unblock));
     }
   }
-  // A frame in the document whose src or srcdoc changed navigates, in a task (LoadSrc from
-  // AfterSetAttr): srcdoc first, else its src. An about:blank src loads a new, empty about:blank
-  // document of this window's origin and fires load, whatever the frame had (a cross-origin document
-  // in another runtime, which ends, a same-origin one, or about:blank itself; GAPS B258), as Firefox
-  // navigates to it. Nothing for an about:blank that only changes the
-  // fragment of the frame's about:blank (a fragment navigation; GAPS B52). A javascript: URL runs
-  // its script (runFrameJavascriptURL).
-  function frameSrcChanged(el) {
-    const srcdoc = el.getAttribute("srcdoc");
-    const src = el.getAttribute("src");
-    if (srcdoc !== null) {
-      const unblock = global.__mrt.blockOnload("frame " + (srcdoc !== null ? "srcdoc" : src));
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, srcdoc, "about:srcdoc", unblock));
-    } else if (src !== null && src.trim() !== "" && !isInitialBlank(src)) {
-      const unblock = global.__mrt.blockOnload("frame " + (srcdoc !== null ? "srcdoc" : src));
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, null, src, unblock));
-    } else if (src !== null && isJavascriptURL(src)) {
-      runFrameJavascriptURL(el, src, false);
-    } else if (src !== null && /^\s*about:blank([?#].*)?\s*$/is.test(src) && !blankFragmentOnly(el, src.trim())) {
-      const unblock = global.__mrt.blockOnload("frame " + src);
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, "", src.trim(), unblock));
-    }
+
+  // The one scheduling point for a frame element's attribute navigations (see above).
+  function scheduleFrameNavigation(el, trigger) {
+    const nav = resolveFrameNavigation(el);
+    const decision = decideFrameNavigation(el, nav, trigger);
+    if (decision.load === "now") startFrameNavigation(el, nav, trigger);
   }
+  // the C++ layer's hooks (FramesInserted and FrameAttributeChanged)
+  const frameInserted = el => scheduleFrameNavigation(el, "insert");
+  const frameSrcChanged = el => scheduleFrameNavigation(el, "attribute");
   // whether an about:blank URL with a fragment differs from the frame's about:blank document's URL
   // only in its fragment (a frame in another runtime has no document here)
   function blankFragmentOnly(el, url) {
