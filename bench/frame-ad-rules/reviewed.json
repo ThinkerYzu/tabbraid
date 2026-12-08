@@ -1,0 +1,20 @@
+{"rules": [
+ {"id": "google-doubleclick", "host": "doubleclick.net"},
+ {"id": "google-syndication", "host": "googlesyndication.com"},
+ {"id": "google-adservices", "host": "googleadservices.com"},
+ {"id": "amazon-adsystem", "host": "amazon-adsystem.com"},
+ {"id": "xandr", "host": "adnxs.com"},
+ {"id": "criteo-com", "host": "criteo.com"},
+ {"id": "criteo-net", "host": "criteo.net"},
+ {"id": "magnite", "host": "rubiconproject.com"},
+ {"id": "pubmatic", "host": "pubmatic.com"},
+ {"id": "openx", "host": "openx.net"},
+ {"id": "index-exchange", "host": "casalemedia.com"},
+ {"id": "triplelift", "host": "3lift.com"},
+ {"id": "trade-desk", "host": "adsrvr.org"},
+ {"id": "media-net", "host": "media.net"},
+ {"id": "smart-adserver", "host": "smartadserver.com"},
+ {"id": "teads", "host": "teads.tv"},
+ {"id": "yahoo-darla", "host": "s.yimg.com", "path": "/rq/darla/"},
+ {"id": "yahoo-ads", "host": "ads.yahoo.com"}
+]}

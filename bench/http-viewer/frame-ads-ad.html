@@ -2,6 +2,8 @@
 <meta charset="utf-8"><title>An ad</title>
 <p id="ad">ad</p>
 <script>
-// (task ded77) served at /ads/ad.html and /widget.html: tells the top it ran, by its query
+// (task ded77) served at /ads/ad.html and /widget.html: tells the top it ran, by its query; (task
+// a9f54) answers a message with an echo, as a widget the page talks to
 top.postMessage({ ran: location.search.slice(1) }, "*");
+addEventListener("message", e => { if (e.data && e.data.ping) e.source.postMessage({ echo: e.data.ping }, "*"); });
 </script>

@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8"><title>Ad frame pilot: compatibility</title>
+<style>body{font:15px system-ui;margin:16px}iframe{display:block;width:300px;height:100px;margin:8px 0;border:1px solid #888}
+.far{height:3000px}#scroller{height:150px;overflow:auto;border:1px solid #888}#scroller>div{height:2000px}#hidden-dep{display:none}</style>
+<p id="state">parent</p>
+<p>Ran <output id="ran"></output></p>
+<p>Loads <output id="loads"></output></p>
+<p>Seen <output id="obs"></output></p>
+<p><button id="step1">Step 1</button><button id="step2">Step 2</button></p>
+<div id="top-slot"></div>
+<iframe id="visible" src="http://127.0.0.1:@PORT@/widget.html?visible"></iframe>
+<iframe id="hidden-dep" src="http://127.0.0.1:@PORT@/widget.html?hidden"></iframe>
+<div id="scroller"><div></div><iframe id="ad-nested" src="http://127.0.0.1:@PORT@/ads/ad.html?nested"></iframe></div>
+<div class="far"></div>
+<iframe id="ad-far" name="adfar" src="http://127.0.0.1:@PORT@/ads/ad.html?far"></iframe>
+<iframe id="ad-never" src="http://127.0.0.1:@PORT@/ads/ad.html?never"></iframe>
+<iframe id="ad-srcdoc" srcdoc="<p>inline</p><script>top.postMessage({ran: 'srcdoc'}, '*')</script>" src="http://127.0.0.1:@PORT@/ads/ad.html?srcdoc-src"></iframe>
+<iframe id="ad-sandbox" sandbox="allow-scripts" src="http://127.0.0.1:@PORT@/ads/ad.html?sandbox"></iframe>
+<iframe id="ad-reinsert" src="http://127.0.0.1:@PORT@/ads/ad.html?reinsert"></iframe>
+<iframe id="ad-swap" src="http://127.0.0.1:@PORT@/ads/ad.html?swap"></iframe>
+<iframe id="offscreen-dep" src="http://127.0.0.1:@PORT@/widget.html?offscreen"></iframe>
+<iframe id="legacy" src="frame-ads-set.html"></iframe>
+<div id="far-slot"></div>
+<script>
+// The ad frame pilot's compatibility fixture (task a9f54, bench/test_http_viewer.py
+// test_frame_ad_policy_compat and _compat_off): the same page with the pilot on and off. "Seen"
+// holds what page script can observe, which must be the same both ways; "Ran" and the server's
+// requests show which frames loaded. Ads are the 127.0.0.1 /ads/ frames; /widget.html frames are
+// non-ads the page depends on (one hidden, one far down, one visible) and must load at once.
+const $ = id => document.getElementById(id);
+const ran = [], loads = [], seen = [];
+const show = (id, list, item) => { list.push(item); list.sort(); $(id).textContent = list.join(","); };
+const obs = line => show("obs", seen, line);
+addEventListener("message", e => {
+  if (e.data && e.data.ran) show("ran", ran, e.data.ran);
+  // a non-ad dependency answers the page (postMessage both ways)
+  if (e.data && e.data.echo) obs("echo " + e.data.echo);
+});
+const saved = new Map();
+const watch = f => {
+  saved.set(f.id, f.contentWindow);
+  f.addEventListener("load", () => {
+    show("loads", loads, f.id);
+    if (!f.src.startsWith("http://127.0.0.1") || f.id === "legacy") return;
+    // a released cross-site frame: the same WindowProxy, no document access, as without the pilot
+    let doc;
+    try { doc = f.contentWindow.document ? "readable" : "none"; } catch (e) { doc = e.name; }
+    obs(`load ${f.id} same=${f.contentWindow === saved.get(f.id)} doc=${f.contentDocument === null ? "null" : "doc"} access=${doc}`);
+    if (f.id.endsWith("-dep") || f.id === "visible") f.contentWindow.postMessage({ ping: f.id }, "*");
+  });
+};
+for (const f of document.querySelectorAll("iframe")) watch(f);
+{
+  // repeated reads of a frame's window (held or not): one WindowProxy, the same by index and name,
+  // and a message to it does not throw
+  const f = $("ad-far"), w = f.contentWindow;
+  obs(`reads same=${w === f.contentWindow && w === f.contentWindow} index=${Array.prototype.indexOf.call(frames, w) >= 0}` +
+      ` named=${window.adfar === w} framesNamed=${frames.adfar === w} doc=${f.contentDocument === f.contentDocument}`);
+  try { w.postMessage("hello", "*"); obs("post ok"); } catch (e) { obs("post " + e.name); }
+}
+document.addEventListener("visibilitychange", () => obs("visibility " + document.visibilityState));
+addEventListener("load", () => {
+  $("state").textContent = "parent loaded";
+  // (the time when the parent's load fired, against the frames: the test reads the request log)
+  console.log("compat parent-load");
+});
+$("step1").onclick = () => {
+  // a held ad removed and put back far down; another's src changed while held; the nested
+  // scroller scrolled to its ad
+  const r = $("ad-reinsert");
+  r.remove();
+  $("far-slot").append(r);
+  $("ad-swap").src = "http://127.0.0.1:@PORT@/ads/ad.html?swap2";
+  $("scroller").scrollTop = 5000;
+  $("state").textContent = "step1";
+};
+$("step2").onclick = () => {
+  // the reinserted ad moved into view; the changed one made eager by property, then given a new
+  // src while its navigation starts
+  $("top-slot").append($("ad-reinsert"));
+  const s = $("ad-swap");
+  s.loading = "eager";
+  s.src = "http://127.0.0.1:@PORT@/ads/ad.html?swap3";
+  $("state").textContent = "step2";
+};
+</script>

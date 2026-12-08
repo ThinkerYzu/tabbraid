@@ -1845,7 +1845,7 @@ class Runtime(unittest.TestCase):
         # (task ded77) the ad frame pilot: a same-site /ads/ frame on a second localhost port
         ad_policy = "frame_ad_policy" in self._testMethodName
         if ad_policy:
-            page = "frame-ads.html"
+            page = "frame-ads-compat.html" if "_compat" in self._testMethodName else "frame-ads.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName in ("test_modes", "test_browser_modes"):
@@ -3035,6 +3035,147 @@ class Runtime(unittest.TestCase):
         self.call("stop", {})
         self.proc.wait(timeout=15)
         self.assertNotIn("frame-policy", (logs / "demo.log").read_text())
+
+    def frame_ad_compat(self, pilot):
+        """Task a9f54: frame-ads-compat.html with the pilot on or off, through one fixed path: load,
+        hibernate and wake (detach, attach), two viewer clicks on the far ad and one on the sandboxed
+        ad, step 1 (a held ad reinserted far down, another's src changed, the nested scroller
+        scrolled), step 2 (the reinserted ad moved into view, the changed one made eager and given a
+        new src), and a reconnect. Returns what each stage saw: ran, seen, the 127.0.0.1 requests
+        and the frame runtime count, and the policy lines of the runtime's log."""
+        logs = self.root / "logs"
+        ads = lambda: sorted(path for host, path in self.ad_requests if host.startswith("127.0.0.1"))
+        runtimes = lambda: len(list(logs.glob("demo-frame*.log")))
+        split = lambda e, k: set(e.get(k, {}).get("text", "").split(",")) - {""}
+        stages = {}
+        def stage(name, elements):
+            stages[name] = {"ran": sorted(split(elements, "ran")), "seen": sorted(split(elements, "obs")),
+                            "requests": ads(), "runtimes": runtimes(), "time": time.monotonic()}
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        deps = {"visible", "hidden", "offscreen", "legacy-same", "srcdoc"}
+        loaded = lambda e: e.get("state", {}).get("text") == "parent loaded" and split(e, "ran") >= deps and \
+            {"echo visible", "echo hidden-dep", "echo offscreen-dep"} <= split(e, "obs")
+        batches, elements = self.collect(a, loaded, limit=20)
+        self.assertTrue(loaded(elements), {k: v.get("text") for k, v in elements.items() if k})
+        time.sleep(1.0)
+        batches, elements = self.collect(a, lambda e: False, batches, limit=0.5)
+        stage("loaded", elements)
+        stages["loaded"]["placeholder"] = "f" in elements["ad-far"] and "rf" not in elements["ad-far"]
+        # hibernate and wake: no viewer, then one again
+        self.call("detach", {"session": a})
+        time.sleep(2.0)
+        b = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        woke = lambda e: "visibility visible" in split(e, "obs")
+        batches, elements = self.collect(b, woke)
+        time.sleep(0.5)
+        batches, elements = self.collect(b, lambda e: False, batches, limit=0.5)
+        stage("woke", elements)
+        stages["woke"]["placeholder"] = "f" in elements["ad-far"] and "rf" not in elements["ad-far"]
+        # the viewer's clicks: twice on the far ad, once on the sandboxed one
+        clicks = [self.frame_ads_click(elements, "ad-far", 1), self.frame_ads_click(elements, "ad-far", 2), self.frame_ads_click(elements, "ad-sandbox", 3)]
+        self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": clicks})
+        clicked = lambda e: {"far", "sandbox"} <= split(e, "ran")
+        batches, elements = self.collect(b, clicked, batches)
+        time.sleep(1.0)
+        batches, elements = self.collect(b, lambda e: False, batches, limit=0.5)
+        stage("clicked", elements)
+        self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "step1", 4)]})
+        batches, elements = self.collect(b, lambda e: "nested" in split(e, "ran"), batches)
+        time.sleep(1.0)
+        batches, elements = self.collect(b, lambda e: False, batches, limit=0.5)
+        stage("step1", elements)
+        self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "step2", 5)]})
+        batches, elements = self.collect(b, lambda e: {"reinsert", "swap3"} <= split(e, "ran"), batches)
+        time.sleep(1.0)
+        batches, elements = self.collect(b, lambda e: False, batches, limit=0.5)
+        stage("step2", elements)
+        # a reconnect: the released far ad is a remote frame of the new copy
+        self.call("detach", {"session": b})
+        time.sleep(0.5)
+        c = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(c, lambda e: "rf" in e.get("ad-far", {}), limit=10)
+        stages["reconnect"] = {"far_remote": "rf" in elements.get("ad-far", {}), "never_remote": "rf" in elements.get("ad-never", {})}
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        stages["js_errors"] = result["js_errors"]
+        # (the page did hibernate while no viewer was attached)
+        stages["hibernated"] = any("hibernated_at" in item for item in result["interactive_hibernations"])
+        text = (logs / "demo.log").read_text()
+        stages["policy"] = [line[line.index("frame-policy"):] for line in text.splitlines() if "frame-policy " in line]
+        if os.environ.get("FRAME_AD_COMPAT_DUMP"):
+            Path(os.environ["FRAME_AD_COMPAT_DUMP"] + ("-on" if pilot else "-off") + ".json").write_text(json.dumps(stages, indent=1))
+        return stages
+
+    # (task a9f54) what frame-ads-compat.html's page script sees by the end, with the pilot on; off,
+    # also the loads of the ad never released and the reinserted ad's first window
+    FRAME_AD_COMPAT_SEEN = ["echo hidden-dep", "echo offscreen-dep", "echo visible"] + [
+        f"load {id} same=true doc=null access=SecurityError" for id in ("ad-far", "ad-nested")] + [
+        "load ad-reinsert same=false doc=null access=SecurityError"] + [
+        f"load {id} same=true doc=null access=SecurityError" for id in ("ad-sandbox",)] + [
+        "load ad-srcdoc same=true doc=doc access=readable"] + [
+        f"load {id} same=true doc=null access=SecurityError" for id in ("ad-swap", "hidden-dep", "offscreen-dep", "visible")] + [
+        "post ok", "reads same=true index=true named=true framesNamed=true doc=true", "visibility hidden", "visibility visible"]
+
+    def test_frame_ad_policy_compat(self):
+        """Task a9f54: with the pilot on, page script sees what it sees without (_compat_off) for
+        every frame it loads, and nothing more: the same WindowProxy across a release, no document
+        access to a released ad, srcdoc winning over an ad src, the non-ad dependencies (hidden, far
+        down, visible) loaded and answering at once. Held ads make no request and start no runtime
+        through hibernation, wake and reconnect; two viewer clicks load an ad once; a removed and
+        reinserted ad waits again; the nested scroller releases its ad; a src changed while held and
+        again while its navigation starts loads only the last one."""
+        port = self.server.server_port
+        st = self.frame_ad_compat(True)
+        widgets = ["/widget.html?hidden", "/widget.html?offscreen", "/widget.html?visible"]
+        deps = ["hidden", "legacy-same", "offscreen", "srcdoc", "visible"]
+        for name in ("loaded", "woke"):
+            self.assertEqual(st[name]["requests"], widgets, name)
+            self.assertEqual(st[name]["runtimes"], 3, name)
+            self.assertTrue(st[name]["placeholder"], name)
+            self.assertEqual(st[name]["ran"], deps, name)
+        self.assertIn("visibility hidden", st["woke"]["seen"])
+        self.assertEqual(st["clicked"]["requests"], sorted(widgets + ["/ads/ad.html?far", "/ads/ad.html?sandbox"]))
+        self.assertEqual(st["clicked"]["runtimes"], 5)
+        self.assertEqual(st["step1"]["requests"], sorted(widgets + ["/ads/ad.html?far", "/ads/ad.html?nested", "/ads/ad.html?sandbox"]))
+        final = sorted(widgets + ["/ads/ad.html?" + q for q in ("far", "nested", "reinsert", "sandbox", "swap3")])
+        self.assertEqual(st["step2"]["requests"], final)
+        self.assertEqual(st["step2"]["runtimes"], 8)
+        # each once: two clicks on one ad, one request
+        hosts = [path for host, path in self.ad_requests if host.startswith("127.0.0.1")]
+        self.assertEqual(sorted(hosts), final, hosts)
+        self.assertEqual(st["step2"]["ran"], sorted(deps + ["far", "nested", "reinsert", "sandbox", "swap3"]))
+        self.assertEqual(st["step2"]["seen"], sorted(self.FRAME_AD_COMPAT_SEEN))
+        self.assertEqual(st["reconnect"], {"far_remote": True, "never_remote": False})
+        self.assertTrue(st["hibernated"])
+        self.assertEqual(st["js_errors"], 0)
+        ad = lambda q: f"url=http://127.0.0.1:{port}/ads/ad.html?{q}"
+        log = st["policy"]
+        for line in [f"eager reason=srcdoc trigger=insert frame=iframe id=ad-srcdoc url=about:srcdoc",
+                     f"eager reason=unmatched trigger=insert frame=iframe id=hidden-dep url=http://127.0.0.1:{port}/widget.html?hidden",
+                     f"release reason=ad rule=test-ads by=request outcome=started frame=iframe id=ad-far {ad('far')}",
+                     f"release reason=ad rule=test-ads by=request outcome=started frame=iframe id=ad-sandbox {ad('sandbox')}",
+                     f"drop reason=ad rule=test-ads by=removed frame=iframe id=ad-reinsert {ad('reinsert')}",
+                     f"release reason=ad rule=test-ads by=viewport outcome=started frame=iframe id=ad-nested {ad('nested')}",
+                     f"release reason=ad rule=test-ads by=viewport outcome=started frame=iframe id=ad-reinsert {ad('reinsert')}",
+                     f"eager reason=loading-eager trigger=attribute frame=iframe id=ad-swap {ad('swap3')}"]:
+            self.assertIn("frame-policy " + line, log, "\n".join(log))
+        self.assertEqual(len([l for l in log if "release" in l and "id=ad-far " in l]), 1, log)
+        self.assertFalse([l for l in log if "release" in l and ("id=ad-never" in l or "id=legacy-ad" in l)], log)
+
+    def test_frame_ad_policy_compat_off(self):
+        """Task a9f54: frame-ads-compat.html without the pilot, the reference for _compat: every
+        frame loads at insertion, and page script sees the same lines plus the never-released ad's
+        load and the reinserted ad's first one."""
+        st = self.frame_ad_compat(False)
+        extra = ["load ad-never same=true doc=null access=SecurityError", "load ad-reinsert same=true doc=null access=SecurityError"]
+        self.assertEqual(st["step2"]["seen"], sorted(self.FRAME_AD_COMPAT_SEEN + extra))
+        self.assertTrue({"far", "never", "nested", "reinsert", "sandbox", "swap", "swap2", "swap3"} <= set(st["step2"]["ran"]), st["step2"]["ran"])
+        self.assertEqual(st["reconnect"], {"far_remote": True, "never_remote": True})
+        self.assertTrue(st["hibernated"])
+        self.assertEqual(st["js_errors"], 0)
+        self.assertEqual(st["policy"], [])
 
     def test_cross_origin_frames(self):
         """B201 (task d0ea9): standalone, a cross-site frame runs in a runtime of its own and its
