@@ -3526,11 +3526,13 @@ static bool MutationObserver_observe(JSContext* cx, unsigned argc, JS::Value* vp
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   nsDOMMutationObserver* o;
   if (!ThisObserver(cx, args, "observe", &o)) return false;
-  uint32_t target;
+  uint32_t target = 0;
   if (!args.get(0).isObject()) {
     return ThrowTypeError(cx, "MutationObserver.observe: Argument 1 is not an object.");
   }
-  if (!ArgNode(cx, args, 0, &target)) {
+  bool targetIsAttr;
+  if (!IsAttrValue(cx, args.get(0), &targetIsAttr)) return false;
+  if (!targetIsAttr && !ArgNode(cx, args, 0, &target)) {
     JS_ClearPendingException(cx);
     return ThrowTypeError(cx, "MutationObserver.observe: Argument 1 does not implement interface Node.");
   }
@@ -3590,6 +3592,16 @@ static bool MutationObserver_observe(JSContext* cx, unsigned argc, JS::Value* vp
   }
   if (characterDataOldValue && *characterDataOldValue && !charData) {
     return ThrowTypeError(cx, "MutationObserver.observe: If 'characterDataOldValue' is true, 'characterData' must not be false.");
+  }
+  // An Attr target is accepted but never gets a record, so it needs no receiver.
+  //
+  // Gecko puts the receiver on the Attr's slots, but it sends attribute, character data and child
+  // list notifications only to the owner element and the element's ancestors. An Attr has no parent
+  // and no children, so nothing ever reaches that receiver; an observer on only Attrs is the same
+  // as one observing nothing (B378: ClarityAutomate observes XPath attribute results).
+  if (targetIsAttr) {
+    args.rval().setUndefined();
+    return true;
   }
   nsMutationReceiver* r = GetReceiverFor(o, target, true);
   r->mChildList = childList;

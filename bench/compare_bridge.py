@@ -56,6 +56,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 the errors, query(), a worker's lock dropped when it is terminated, a data: worker
   compression   CompressionStream and DecompressionStream (Gecko's dom/compression): each format's bytes
                 and chunks, the errors, a Response over a stream (the sites' log pings), a worker
+  mutation-observer-attr  MutationObserver.observe() with an Attr target (GAPS B378): XPath, owned and detached
+                Attrs, the option errors, no records, and an element observer beside it
   window-event  window.event (Gecko's nsPIDOMWindowInner::SetEvent around each listener, GAPS D108): the
                 listener's window, nested dispatch, shadow trees, frames, [Replaceable]
   offsets       offsetParent and offsetLeft/Top/Width/Height (Gecko's Element::GetOffsetRect, GAPS D109):

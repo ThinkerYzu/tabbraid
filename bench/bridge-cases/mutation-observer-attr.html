@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mutation-observer-attr</title>
+<!-- GAPS B378 (task 81cda): MutationObserver.observe() accepts an Attr, as ClarityAutomate passes
+     an XPath attribute result on the AWS developer blog. The observer never gets a record: Gecko
+     notifies the owner element and its ancestors, not the Attr. Covers an XPath Attr, an owned and
+     a detached Attr, the option errors with an Attr target, a non-node, and an element observer
+     next to it. Logged lines are compared with Firefox. -->
+<time id="t" datetime="2026-11-18"></time>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const err = f => { try { f(); return "none"; } catch (e) { return e.name + ": " + e.message; } };
+const t = document.getElementById("t");
+const xp = document.evaluate("//time/@datetime", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+const own = t.getAttributeNode("datetime"), loose = document.createAttribute("x");
+const ma = new MutationObserver(recs => log("attr observer " + recs.length));
+log(`targets: ${xp.nodeType} ${xp.value} ${ma.observe(xp, { subtree: true, characterData: true, childList: true, attributes: true })} ${ma.observe(own, { attributes: true, attributeOldValue: true, attributeFilter: ["datetime"] })} ${ma.observe(loose, { characterData: true, characterDataOldValue: true })}`);
+const me = new MutationObserver(recs => log("element observer " + recs.map(r => r.type + "," + r.attributeName + "," + r.oldValue).join(" | ")));
+me.observe(t, { attributes: true, attributeOldValue: true });
+xp.value = "2026-11-19"; t.setAttribute("datetime", "2026-11-20"); own.value = "x"; loose.value = "y"; t.removeAttribute("datetime"); t.setAttributeNode(loose);
+log(`errors: ${err(() => ma.observe(xp, {}))} | ${err(() => ma.observe(xp, { attributeFilter: ["a"], attributes: false }))} | ${err(() => ma.observe(xp, { attributeOldValue: true, attributes: false, childList: true }))} | ${err(() => ma.observe({}, { childList: true }))}`);
+log(`sync: ${ma.takeRecords().length}`);
+ma.disconnect();
+log(`after disconnect: ${err(() => ma.observe(xp, { attributes: true }))}`);
+Promise.resolve().then(() => log("microtask"));
+</script>
