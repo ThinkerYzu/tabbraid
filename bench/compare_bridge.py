@@ -195,6 +195,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   frame-identity  a frame's WindowProxy across navigations (GAPS B260): a contentWindow saved before a frame
                 moves between a same-origin document and a cross-origin one (its own runtime) is still its
                 contentWindow and frames[i], reaches its current document and has that origin's access rules
+  frame-top-walk  parent walks from a frame of another origin and from an about:blank and a srcdoc frame in it up
+                to top (GAPS B376, task ff3fd: Open Measurement's walkUpWindows), the frame of the page's site
+                and of another site: the top a window sees and its parent's parent are one object
   rejection-frames  unhandledrejection and rejectionhandled at the promise's own window (GAPS B335): a
                 same-origin frame, another origin of the site, another site (with FRAMES_IN_PAGE=1, in
                 the page's runtime)
@@ -232,7 +235,7 @@ def lines(text, tag):
 
 # what some cases are loaded with after their path: a fragment, which the document keeps (location,
 # GAPS D71); the port of the second server (sframes)
-URL_SUFFIXES = {"character-sets": f"?other={SECOND_PORT}", "location": "#inbox", "sframes": f"?other={SECOND_PORT}", "xsite": f"?other={SECOND_PORT}", "rejection-frames": f"?other={SECOND_PORT}", "websocket": f"?ws={WS_PORT}", "worker-apis": f"?ws={WS_PORT}", "bridge-recovery": f"?ws={WS_PORT}", "cookie": f"?ws={WS_PORT}", "fetch": f"?ws={WS_PORT}", "fetch-bytes": f"?ws={WS_PORT}", "images-api": f"?ws={WS_PORT}", "images-formats": f"?ws={WS_PORT}", "storage-edges": f"?other={SECOND_PORT}", "fetch-xframe": f"?ws={WS_PORT}", "webgl-native": f"?other={SECOND_PORT}", "cross-compartment-events": f"?other={SECOND_PORT}"}
+URL_SUFFIXES = {"character-sets": f"?other={SECOND_PORT}", "location": "#inbox", "sframes": f"?other={SECOND_PORT}", "xsite": f"?other={SECOND_PORT}", "rejection-frames": f"?other={SECOND_PORT}", "frame-top-walk": f"?other={SECOND_PORT}", "websocket": f"?ws={WS_PORT}", "worker-apis": f"?ws={WS_PORT}", "bridge-recovery": f"?ws={WS_PORT}", "cookie": f"?ws={WS_PORT}", "fetch": f"?ws={WS_PORT}", "fetch-bytes": f"?ws={WS_PORT}", "images-api": f"?ws={WS_PORT}", "images-formats": f"?ws={WS_PORT}", "storage-edges": f"?other={SECOND_PORT}", "fetch-xframe": f"?ws={WS_PORT}", "webgl-native": f"?other={SECOND_PORT}", "cross-compartment-events": f"?other={SECOND_PORT}"}
 
 
 # a case whose document needs response headers: served by ws_echo.py's /doc/ with <case>.html.headers

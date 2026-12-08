@@ -1,0 +1,41 @@
+<!doctype html>
+<!-- frame-top-walk's frame of another origin: walks from itself, from an about:blank frame it writes a
+     script into and from a srcdoc frame, and posts each walk to top. -->
+<html><head><meta charset="utf-8"><title>frame-top-walk-child</title></head><body>
+<script>
+const WALK = `(function (walk) {
+  const player = location.hash.slice(1) || parent.location.hash.slice(1);
+  const chain = [], seen = new Set();
+  let current = window, result = "limit";
+  for (let step = 0; step < 12; step++) {
+    const top = current === window.top;
+    const repeated = seen.has(current);
+    let parentSelf, access;
+    try { parentSelf = current.parent === current; } catch (e) { parentSelf = e.name; }
+    try { access = String(current.location.href).replace(/:\\d+\\//, ":PORT/").replace(/#.*/, ""); } catch (e) { access = e.name; }
+    chain.push({ step, top, repeated, parentSelf, access });
+    if (top || repeated) { result = top ? "top" : "cycle"; break; }
+    seen.add(current);
+    try { current = current.parent; } catch (e) { result = e.name; break; }
+  }
+  const checks = [];
+  const check = (name, f) => { try { checks.push(name + " " + f()); } catch (e) { checks.push(name + " throws " + e.name); } };
+  check("top===parent.parent", () => window.top === window.parent.parent);
+  check("top===top.top", () => window.top === window.top.top);
+  check("top===top.parent", () => window.top === window.top.parent);
+  check("top===parent.top", () => window.top === window.parent.top);
+  check("top.self===top", () => window.top.self === window.top);
+  check("parent.parent.self===top", () => window.parent.parent.self === window.top);
+  window.top.postMessage({ player, walk, result, chain, checks }, "*");
+})`;
+(new Function("return " + WALK))()("player");
+const blank = document.createElement("iframe");
+document.body.appendChild(blank);
+const s = blank.contentDocument.createElement("script");
+s.textContent = WALK + '("about:blank")';
+blank.contentDocument.body.appendChild(s);
+const srcdoc = document.createElement("iframe");
+srcdoc.srcdoc = "<script>" + WALK + '("about:srcdoc")</' + "script>";
+document.body.appendChild(srcdoc);
+</script>
+</body></html>

@@ -63,6 +63,8 @@ bench/bridge-cases/fragment-context.html
 bench/bridge-cases/frame-layout-child.html
 bench/bridge-cases/frame-layout.html
 bench/bridge-cases/frame-names.html
+bench/bridge-cases/frame-top-walk-child.html
+bench/bridge-cases/frame-top-walk.html
 bench/bridge-cases/geolocation.html
 bench/bridge-cases/history.html
 bench/bridge-cases/hit-test-child.html

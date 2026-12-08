@@ -12864,27 +12864,45 @@
   // C++ layer asks for it): Gecko's cross-origin WindowProxy over a window in the same process. The
   // same properties as crossOriginWindow's; postMessage queues the message as a task of the target
   // window (PostMessageEvent), on the loop the runtime's windows share.
-  const inProcessViews = new WeakMap();
+  //
+  // One view of a window for all the windows of one origin-domain (B376, task ff3fd): Gecko keeps a
+  // compartment per origin, and its cross-origin wrapper of a window per compartment, so a nested
+  // window's top and its same-origin parent's parent are one object. Open Measurement's
+  // walkUpWindows climbs parent until it reaches window.top and never stopped otherwise. The key
+  // is the C++ layer's (__mrtWindows 19); a window of an opaque origin keeps its own views.
+  const ownViews = new WeakMap();
+  const sharedViews = share("crossOriginViews", () => new Map());
+  function viewsHere() {
+    const key = __mrtWindows(19);
+    if (key === null) return ownViews;
+    let views = sharedViews.get(key);
+    if (!views) sharedViews.set(key, views = new WeakMap());
+    return views;
+  }
   // each view's window, for this window's own code (frames by name, the viewer's mirror)
-  const viewTargets = new WeakMap();
+  const viewTargets = share("crossOriginViewTargets", () => new WeakMap());
   function crossOriginView(target) {
+    const inProcessViews = viewsHere();
     let view = inProcessViews.get(target);
     if (view) return view;
     const methods = {
-      postMessage(message, options = "/", transfer = []) {
+      // (the message's source is the window whose script called it, which may be another window of
+      // this origin than the one that made the view)
+      postMessage: __mrtWithIncumbent((caller, message, options = "/", transfer = []) => {
         let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
         const list = windowTransferList(options, transfer);
-        if (targetOrigin === "/") targetOrigin = global.origin;
+        const from = caller && caller !== global && caller.__mrt && typeof caller.__mrt.receiveMessage === "function" ? caller : global;
+        const origin = from.origin;
+        if (targetOrigin === "/") targetOrigin = origin;
         else if (targetOrigin !== "*") {
           try { targetOrigin = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
         }
         const env = encodeMessage(message, list, "local");
         // targetOrigin is checked when the message is dispatched (the target may have navigated)
-        const from = global, origin = global.origin;
         target.__mrt.queueTask(() => {
           if (targetOrigin === "*" || targetOrigin === target.origin) target.__mrt.receiveMessage(env, origin, from);
         });
-      },
+      }, "postMessage", 1),
       close() {}, focus() {}, blur() {},
     };
     const location = crossOriginLocation(() => {});
@@ -13255,6 +13273,9 @@
       foreignAncestor = !shared.frameProcess;
       global.__mrt.becomeFrameRuntime();
     },
+    // a frame runtime's or a root window's embedder, as its own parent and top give it (the C++
+    // layer's walks up the frames of its windows end there, __mrtWindows 2, 7 and 11), or undefined
+    embedderWindow: () => (isFrameRuntime ? crossOriginWindow("parent") : undefined),
     // a frame runtime: its parent and top are its embedder, of another origin
     becomeFrameRuntime() {
       if (rootFrameId === null) shared.frameProcess = true;

@@ -8036,6 +8036,30 @@ static bool ViewOfWindow(JSContext* cx, JSObject* aTarget, JS::MutableHandleValu
   return JS_CallFunctionValue(cx, mrtObj, fn, JS::HandleValueArray(target), rval);
 }
 
+// Window `aGlobal`, where a walk up the current window's frames ends, as the current window sees
+// it. A window with no frame here, whose embedder is in another runtime (a frame runtime's first
+// window, a root window), answers with that embedder's proxy, the object its own parent and top give
+// (bridge.js's __mrt.embedderWindow): every window under it reaches one top, as in Gecko, where a
+// nested window's top is its parent's parent (B376, task ff3fd). Any other window: ViewOfWindow.
+static bool ViewOfWalkEnd(JSContext* cx, JSObject* aGlobal, JS::MutableHandleValue rval) {
+  if (!aGlobal) return ViewOfWindow(cx, aGlobal, rval);
+  JS::RootedObject g(cx, aGlobal);
+  JS::RootedValue embedder(cx);
+  {
+    JSAutoRealm ar(cx, g);
+    JS::RootedValue mrt(cx), fn(cx);
+    if (!JS_GetProperty(cx, g, "__mrt", &mrt)) return false;
+    if (mrt.isObject()) {
+      JS::RootedObject mrtObj(cx, &mrt.toObject());
+      if (!JS_GetProperty(cx, mrtObj, "embedderWindow", &fn)) return false;
+      if (fn.isObject() && !JS_CallFunctionValue(cx, mrtObj, fn, JS::HandleValueArray::empty(), &embedder)) return false;
+    }
+  }
+  if (!embedder.isObject()) return ViewOfWindow(cx, aGlobal, rval);
+  rval.set(embedder);
+  return JS_WrapValue(cx, rval);
+}
+
 static void DestroyPrincipals(JSPrincipals* aPrincipals) { delete static_cast<MrtPrincipals*>(aPrincipals); }
 
 // The JS engine's same-origin check (Gecko's nsJSPrincipals::Subsumes for content principals:
@@ -9467,7 +9491,7 @@ static bool SetGlobal(JSContext* cx, JSObject* aGlobal, JS::MutableHandleValue r
 // is `target` (bridge.js's cross-origin proxy), or no longer (null): the other windows' accesses
 // through the frame's WindowProxy go to `target`; returns whether the frame has a WindowProxy; 17
 // (domain): the current window's origin domain becomes `domain` (document.domain's setter); 18: that
-// origin domain, or null.
+// origin domain, or null; 19: a key of the current window's origin-domain, or null for an opaque origin.
 // Ops 0, 2, 4, 7, 11 and 12 and window[i] give a window of another origin as the current window's
 // cross-origin view of it (ViewOfWindow); op 1 gives null for its document.
 static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -9497,13 +9521,22 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
     case 7: {
       JSObject* g = current;
       // (a root window, whose embedder is in another process, is its own parent and top here;
-      // bridge.js answers them with the embedder's cross-origin view)
-      for (MrtJs::FrameWindow* w = self; w && !w->closed && w->frame; w = FrameWindowOf(g)) {
+      // bridge.js answers them with the embedder's cross-origin view, and so does ViewOfWalkEnd for
+      // the windows under it)
+      bool stepped = false, root = false;
+      for (MrtJs::FrameWindow* w = self;; w = FrameWindowOf(g)) {
+        if (!w || (!w->closed && !w->frame)) {
+          root = true;
+          break;
+        }
+        if (w->closed) break;
         JSObject* parent = WindowGlobalForDoc(mrt_dom_node_document(js->host, w->frame));
         if (!parent) break;
         g = parent;
+        stepped = true;
         if (op == 2) break;
       }
+      if (root && (op == 7 || !stepped)) return ViewOfWalkEnd(cx, g, args.rval());
       return ViewOfWindow(cx, g, args.rval());
     }
     case 3: {
@@ -9624,12 +9657,20 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
         return true;
       }
       JSObject* g = UnwrapWindow(&args.get(1).toObject());
-      for (MrtJs::FrameWindow* w = FrameWindowOf(g); w && !w->closed && w->frame; w = FrameWindowOf(g)) {
+      bool top = JS::ToBoolean(args.get(2)), stepped = false, root = false;
+      for (MrtJs::FrameWindow* w = FrameWindowOf(g);; w = FrameWindowOf(g)) {
+        if (!w || (!w->closed && !w->frame)) {
+          root = true;
+          break;
+        }
+        if (w->closed) break;
         JSObject* parent = WindowGlobalForDoc(mrt_dom_node_document(js->host, w->frame));
         if (!parent) break;
         g = parent;
-        if (!JS::ToBoolean(args.get(2))) break;
+        stepped = true;
+        if (!top) break;
       }
+      if (root && (top || !stepped)) return ViewOfWalkEnd(cx, g, args.rval());
       return ViewOfWindow(cx, g, args.rval());
     }
     case 12:
@@ -9686,6 +9727,20 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       args.rval().setUndefined();
       return true;
     }
+  }
+  if (op == 19) {
+    // the current window's origin-domain as a key: windows with one key are of the same origin-domain
+    // (EqualsConsideringDomain), so bridge.js shares their views of other windows (B376); null for
+    // an opaque origin, which is only itself
+    MrtPrincipals* principal = current ? PrincipalOf(current) : nullptr;
+    if (!principal || principal->origin == "null") {
+      args.rval().setNull();
+      return true;
+    }
+    std::string key = principal->domain.empty()
+        ? "o " + principal->origin
+        : "d " + principal->origin.substr(0, principal->origin.find(':')) + " " + principal->domain;
+    return NewString(cx, key.data(), key.size(), args.rval());
   }
   if (op == 17 || op == 18) {
     // 17 (domain): document.domain's setter, checked by bridge.js, sets the current window's origin

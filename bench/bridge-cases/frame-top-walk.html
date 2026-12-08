@@ -1,0 +1,37 @@
+<!doctype html>
+<!-- Walking up a nested window's parents to top, against release Firefox: bench/compare_bridge.py
+     frame-top-walk (GAPS B376, task ff3fd). An ad SDK (Open Measurement's walkUpWindows) climbs
+     `parent` from its window until the window it reaches is `window.top`, and records each hop. From
+     an about:blank or srcdoc frame inside a frame of another origin, Firefox reaches top on the third
+     window: the top a nested window sees and the parent its same-origin parent sees are one object.
+     The frame of another origin is of the page's site (a window of the page's runtime) on the second
+     port, and of another site (a runtime of its own) on 127.0.0.1. Each walk stops after 12 hops. -->
+<html><head><meta charset="utf-8"><title>frame-top-walk</title></head><body><p>frame top walk</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const other = new URLSearchParams(location.search).get("other");
+  const players = [["same-site", `http://localhost:${other}/frame-top-walk-child.html`],
+                   ["cross-site", `http://127.0.0.1:${location.port}/frame-top-walk-child.html`]];
+  const reports = new Map();
+  window.addEventListener("message", e => {
+    if (e.data && e.data.walk) reports.set(e.data.player + " " + e.data.walk, e.data);
+  });
+  L("top", "self===top", window === window.top, "parent===self", window.parent === window);
+  for (const [label, src] of players) {
+    const f = document.createElement("iframe");
+    f.src = src + "#" + label;
+    document.body.appendChild(f);
+  }
+  for (let i = 0; i < 60 && reports.size < 6; i++) await new Promise(r => setTimeout(r, 100));
+  for (const key of [...reports.keys()].sort()) {
+    const r = reports.get(key);
+    L(key, "result", r.result, "hops", r.chain.length);
+    for (const s of r.chain) L(" ", key, "step", s.step, "top", s.top, "repeated", s.repeated, "parentSelf", s.parentSelf, "access", s.access);
+    for (const c of r.checks) L(" ", key, c);
+  }
+  L("reports", reports.size);
+})();
+</script>
+</body></html>
