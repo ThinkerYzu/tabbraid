@@ -113,9 +113,11 @@ Frames whose documents run in the page's runtime are shown with those documents.
            {"id": "example-ads", "host": "example.com", "path": "/ads/"}]}
 ```
 
-A rule's `host` is a bare lowercase host name and matches that host and its subdomains (`doubleclick.net` matches `ad.doubleclick.net`, not `notdoubleclick.net`). The optional `path` must be a prefix of the URL path. The launcher refuses a file with unknown keys, wildcards, schemes or ports.
+Rules match the destination URL of an embedded frame. Set `host` to a lowercase hostname. It matches the host itself and its subdomains, so `doubleclick.net` matches `ad.doubleclick.net`. Use the optional `path` to limit the rule to a URL path prefix. The launcher refuses a file with unknown keys, wildcards, schemes or ports.
 
 A matching `iframe` (or legacy `frame`) waits when its destination is HTTP(S) and of another site than the page that embeds it. While it waits, nothing is requested and no frame runtime starts. The copy shows its empty `about:blank` placeholder, and the viewer's browser never fetches the source itself, because the copy's frames carry no `src`. The frame loads when it comes within 600 px of the viewport, or when you click it. Page script cannot release it: its own `click()` does nothing, and reading `contentWindow` or `contentDocument` returns the placeholder without loading. These frames load at once as usual: an iframe with `loading="eager"`, a frame of the page's own site, a `srcdoc` frame and any frame no rule matches. `loading="lazy"` keeps its standard behaviour. Each decision is a `frame-policy` line in the runtime's console log, with the rule or the reason it did not apply, what asked, and what happened. The same policy applies to legacy `frame` elements in a `frameset`.
+
+The Google homepage is a quick check that the pilot leaves a page without matching frames alone. Across three fresh-profile runs per mode with the reviewed rules, the policy deferred zero frames. Median runtime memory (PSS) was 99.9 MiB with the pilot off and 100.3 MiB with it on. CPU time was 0.71 s in both modes. The check covered startup on the homepage before entering a search.
 
 ### Wikipedia interactions
 
