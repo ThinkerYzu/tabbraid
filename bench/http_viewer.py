@@ -744,7 +744,9 @@ class Viewer:
                 raise ValueError("Media event queue full; backend reset")
             # (a frame runtime's element, source, buffer or play is its own, by id; B201)
             for ev in events:
-                ch = self.frames.get(runtime_of(ev.get({"el": "el", "play": "p", "sb": "sb"}.get(ev.get("k"), "ms"))))
+                # (a twin's event names its element by `d`, task 4fee0)
+                key = "d" if "d" in ev else {"el": "el", "play": "p", "sb": "sb"}.get(ev.get("k"), "ms")
+                ch = self.frames.get(runtime_of(ev.get(key)))
                 (ch["media"] if ch is not None else self.media_events).append(ev)
             self.media_bytes += size
             self.stats["media_events"] += len(events)

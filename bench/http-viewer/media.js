@@ -10,6 +10,25 @@ const unsendBytes = op => { pendingOf(op).bytes -= op._transportBytes || 0; op._
 const unqueue = op => { unsendBytes(op); pendingOf(op).ops--; };
 const queue = {push: m => { if (active) emit(m); }};
 const elements = new Map(), restored = new Set(), roots = new Set(), urls = new Set();
+// The runtime's media elements out of its document (bridge.js mediaLink `twins`, task 4fee0): each
+// plays in a detached element of the copy's document, so its play() meets this document's autoplay
+// policy and user activation as the copy's do. d -> element, element -> d; `gone`: the runtime's
+// element was collected, so the twin goes once it stops playing. At most MAX_TWINS at once.
+const twins = new Map(), twinIds = new WeakMap(), gone = new WeakSet(), MAX_TWINS = 64;
+const TWIN_ATTRS = new Set(["src", "crossorigin", "preload", "loop", "muted", "playsinline", "type", "media"]);
+// a twin's (or its <source>'s) attributes as the runtime sent them, of those that bear on loading
+const twinAttrs = (node, list) => {
+  const want = new Map(list.filter(([name, value]) => TWIN_ATTRS.has(name) &&
+    !(name === "src" && /^\s*(blob|javascript|vbscript):/i.test(value))));
+  for (const name of node.getAttributeNames()) if (!want.has(name)) node.removeAttribute(name);
+  for (const [name, value] of want) if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+};
+const dropTwin = d => {
+  const el = twins.get(d);
+  if (!el) return;
+  twins.delete(d); twinIds.delete(el);
+  el.pause(); el.removeAttribute("src"); el.replaceChildren(); el.load();
+};
 const num = v => (typeof v === "number" && !Number.isFinite(v) ? String(v) : v);
 const dec = v => (typeof v === "string" ? Number(v) : v);
 const ranges = r => { const out = []; for (let i = 0; i < r.length; i++) out.push([num(r.start(i)), num(r.end(i))]); return out; };
@@ -61,6 +80,12 @@ const listener = e => {
   taken.add(e);
   if (e.type === "volumechange" && quiet.get(el)) { quiet.set(el, quiet.get(el) - 1); return; }
   if ([...sources.values()].some(rec => rec.el === el && rec.replaying)) return;
+  if (twinIds.has(el)) {
+    const d = twinIds.get(el);
+    queue.push({ type: "media", k: "el", d, ev: e.type, s: state(el), seq: lastSeq.get(el) || 0 });
+    if (gone.has(el) && (el.paused || el.ended || el.error)) dropTwin(d);
+    return;
+  }
   const ids = getIds();
   if (!ids || !ids.has(el)) return;
   queue.push({ type: "media", k: "el", el: ids.get(el), ev: e.type, s: state(el), seq: lastSeq.get(el) || 0 });
@@ -189,9 +214,37 @@ function step(rec, op) {
 }
 const apply = op => {
   if (!active) return;
-  const el = getNodes().get(op.el) || null;
+  const el = (op.d !== undefined ? twins.get(op.d) : getNodes().get(op.el)) || null;
   if (el) lastSeq.set(el, op.seq);
   switch (op.o) {
+    case "twin": {
+      let twin = el;
+      if (!twin) {
+        if (twins.size >= MAX_TWINS) return;
+        twin = W.document.createElement(op.kind === "audio" ? "audio" : "video");
+        twins.set(op.d, twin); twinIds.set(twin, op.d); watchElement(twin);
+        lastSeq.set(twin, op.seq);
+        // (the element's sound as the page left it: no volumechange for the twin's own start)
+        setQuietly(twin, !!op.muted);
+        if (twin.volume !== op.volume) { quiet.set(twin, (quiet.get(twin) || 0) + 1); twin.volume = op.volume; }
+        twin.defaultPlaybackRate = op.defaultPlaybackRate; twin.playbackRate = op.playbackRate;
+        if (op.currentTime > 0) {
+          const seek = () => { if (active && twinIds.has(twin)) try { twin.currentTime = op.currentTime; } catch (_) {} };
+          twin.addEventListener("loadedmetadata", seek, {once: true});
+        }
+      }
+      // (<source> children first: a src set then, with none, would select nothing)
+      const list = op.sources || [];
+      if (twin.children.length !== list.length) twin.replaceChildren(...list.map(() => W.document.createElement("source")));
+      list.forEach((a, i) => twinAttrs(twin.children[i], a));
+      twinAttrs(twin, op.attrs || []);
+      return;
+    }
+    case "untwin":
+      if (!el) return;
+      if (op.gone && !el.paused && !el.ended && !el.error) { gone.add(el); return; }
+      dropTwin(op.d);
+      return;
     case "restore": {
       if (!el || restored.has(op.el)) return;
       restored.add(op.el); watchElement(el); if (op.takeover) reattached = true;
@@ -230,7 +283,8 @@ const apply = op => {
       // the page's muted value first (its set op may not have come yet, task 1335f), then the page's
       // own play(), held muted if a new viewer refuses it (Instagram's reel when the page is visible again)
       if (el && typeof op.muted === "boolean" && !held.has(el)) setQuietly(el, op.muted);
-      if (el) el.play().catch(e => playHeld(el, e)).then(() => queue.push({ type: "media", k: "play", p: op.p, ok: true }),
+      // (a twin's answer is the browser's own: Dailymotion's probe tries an audible play() first)
+      if (el) el.play().catch(e => (twinIds.has(el) ? Promise.reject(e) : playHeld(el, e))).then(() => queue.push({ type: "media", k: "play", p: op.p, ok: true }),
                              e => queue.push({ type: "media", k: "play", p: op.p, ok: false, name: e.name, message: e.message }));
       return;
     case "pause": if (el) el.pause(); return;
@@ -295,6 +349,7 @@ return {
     for (const root of roots) for (const t of TYPES) root.removeEventListener(t, listener, true);
     for (const t of GESTURES) W.removeEventListener(t, restoreSound, true);
     held.clear();
+    for (const d of [...twins.keys()]) dropTwin(d);
     for (const el of elements.values()) { el.pause(); if (ownURL.has(el)) { el.removeAttribute("src"); el.load(); } }
     for (const rec of sources.values()) { W.clearTimeout(rec.timer); rec.queue = []; rec.current = null; }
     for (const url of urls) W.URL.revokeObjectURL(url);

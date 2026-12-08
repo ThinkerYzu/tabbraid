@@ -1715,6 +1715,8 @@ class Runtime(unittest.TestCase):
             page = "media-stale-events.html"
         if self._testMethodName == "test_media_out_of_copy_bytes":
             page = "media-out-of-copy.html"
+        if self._testMethodName in ("test_media_detached_twin", "test_browser_media_detached_probe"):
+            page = "media-detached-probe.html"
         if self._testMethodName == "test_media_replay_after_queued_input":
             page = "media-reattach-input.html"
         if self._testMethodName == "test_media_play_before_viewer_and_large_appends":
@@ -3125,6 +3127,73 @@ class Runtime(unittest.TestCase):
         self.assertIn("IN_COPY_APPENDED", text)
         # the four in-copy appends, then the put-back video's; the other two removed ones never left
         self.assertEqual(sum(1 for m in sent if m["o"] == "append"), 5, [m["o"] for m in sent])
+        self.call("stop", {})
+
+    def test_media_detached_twin(self):
+        # Task 4fee0 (Dailymotion shorts): a media element out of the document plays in a twin in the
+        # viewer, named by `d` (its ops and events): its play() is settled by the viewer's answer, a
+        # data: source goes as it is, and a changed source is sent again. Here a fake viewer refuses
+        # the audible play(), allows the muted one and fails the bad source.
+        log = self.root / "logs" / "demo.log"
+        session = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        sent, twins, after = [], {}, 0
+        end = time.monotonic() + 45
+        state = {"readyState": 4, "networkState": 1, "currentTime": 1.0, "duration": 3, "paused": False, "ended": False,
+                 "seeking": False, "volume": 1, "muted": True, "playbackRate": 1, "defaultPlaybackRate": 1, "buffered": [[0, 3]],
+                 "seekable": [[0, 3]], "played": [[0, 1]], "videoWidth": 64, "videoHeight": 64, "error": None}
+        while time.monotonic() < end:
+            reply = self.call("poll?session=" + session + "&after=" + str(after))
+            if reply.get("mediaType"):
+                self.call("media-type", {"session": session, "id": reply["mediaType"]["id"], "reply": [True, "probably"]})
+            events = []
+            for batch in reply["batches"]:
+                after = batch["seq"]
+                for op in batch["ops"]:
+                    if op[0] != "m":
+                        continue
+                    m = op[1]
+                    sent.append(m)
+                    if m["o"] == "twin":
+                        twins[m["d"]] = dict(m["attrs"]).get("src")
+                    elif m["o"] == "play" and "d" in m:
+                        src = twins.get(m["d"]) or ""
+                        if src.endswith("AAAAAAAA"):
+                            events.append({"k": "el", "d": m["d"], "ev": "error", "seq": m["seq"],
+                                           "s": dict(state, readyState=0, currentTime=0, paused=True, error=[4, "bad"])})
+                            events.append({"k": "play", "p": m["p"], "ok": False, "name": "NotSupportedError", "message": "bad"})
+                        elif not m["muted"]:
+                            events.append({"k": "play", "p": m["p"], "ok": False, "name": "NotAllowedError", "message": "refused"})
+                        else:
+                            events.append({"k": "el", "d": m["d"], "ev": "playing", "seq": m["seq"], "s": state})
+                            events.append({"k": "play", "p": m["p"], "ok": True})
+            if events:
+                self.call("media-events", {"session": session, "epoch": reply["mediaEpoch"], "events": events})
+            if after:
+                self.call("input", {"session": session, "ack": after, "events": []})
+            text = log.read_text() if log.exists() else ""
+            self.assertNotIn("PROBE_ERROR", text)
+            if "PROBE_DONE" in text:
+                break
+        else:
+            self.fail("fixture did not finish: " + (log.read_text() if log.exists() else ""))
+        self.assertIn("PROBE_AUDIBLE NotAllowedError paused true", text)
+        self.assertIn("PROBE_MUTED ok paused false connected false", text)
+        self.assertIn("PROBE_TIME true 64x64", text)
+        self.assertIn("PROBE_EVENTS playing", text)
+        self.assertIn("BAD_SOURCE NotSupportedError error 4", text)
+        mine = [m for m in sent if "d" in m]
+        self.assertTrue(mine and not any("el" in m for m in mine), mine)
+        made = [m for m in mine if m["o"] == "twin"]
+        # the probe's twin (with its data: source as it is, muted as the page last set it), the same
+        # without its src after the cleanup, and the bad source's
+        self.assertTrue(made[0]["attrs"] and dict(made[0]["attrs"])["src"].startswith("data:video/mp4;base64,AAAA"), made[0])
+        self.assertEqual(made[0]["kind"], "video")
+        self.assertIn(["playsinline", ""], made[0]["attrs"])
+        self.assertIn("src", dict(made[0]["attrs"]))
+        self.assertTrue(any(m["d"] == made[0]["d"] and "src" not in dict(m["attrs"]) for m in made[1:]), made)
+        self.assertEqual(len({m["d"] for m in made}), 2, made)
+        ops = [m["o"] for m in mine if m["d"] == made[0]["d"]]
+        self.assertEqual([o for o in ops if o in ("play", "pause", "load")], ["play", "pause", "play", "pause", "load"], ops)
         self.call("stop", {})
 
     def test_media_play_before_viewer_and_large_appends(self):
@@ -4986,6 +5055,48 @@ class Runtime(unittest.TestCase):
             print("VIEWER STATUS", browser.execute_script(status), browser.execute_script(
                 f'const v={video};return v&&[v.paused,v.muted,v.currentTime,v.readyState,v.error&&v.error.message]'),
                 "RUNTIME MEDIA LOG", log.read_text()[-8000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_media_detached_probe(self):
+        # Task 4fee0 (Dailymotion shorts): under Firefox's default policy (audible autoplay blocked,
+        # muted allowed) the probe's detached clone is refused audibly and plays muted in its twin,
+        # its time moving on; a bad data: source fails its play(); a click then plays the page's video
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False,
+            "media.autoplay.default": 1, "media.autoplay.blocking_policy": 0})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: "PROBE_DONE" in log.read_text() or "PROBE_ERROR" in log.read_text(), timeout=40)
+            text = log.read_text()
+            self.assertIn("PROBE_AUDIBLE NotAllowedError paused true", text)
+            self.assertIn("PROBE_MUTED ok paused false connected false", text)
+            self.assertIn("PROBE_TIME true 64x64", text)
+            # (the lines plain Firefox 157 logs for the fixture, with the same policy)
+            self.assertIn("PROBE_EVENTS loadedmetadata,playing,volumechange\n", text)
+            self.assertIn("BAD_SOURCE NotSupportedError error 4", text)
+            self.assertNotIn("click", browser.execute_script(status))
+            # the twins are gone from the copy's document: none of them is in it
+            self.assertEqual(browser.execute_script('return document.getElementById("page").contentDocument.querySelectorAll("video").length'), 1)
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            browser.find_element("id", "play").click()
+            self.until(lambda: "CLICK_PLAY_" in log.read_text())
+            self.assertIn("CLICK_PLAY_OK", log.read_text())
+            self.until(lambda: browser.execute_script('const v=document.getElementById("player");return !v.paused&&v.currentTime>0.3'))
+            browser.switch_to_frame()
+        except Exception:
+            browser.switch_to_frame()
+            print("VIEWER STATUS", browser.execute_script(status), "RUNTIME LOG", log.read_text()[-8000:]); raise
         finally:
             firefox_exit.close(browser)
         self.call("stop", {})

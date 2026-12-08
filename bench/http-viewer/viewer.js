@@ -264,7 +264,7 @@ function newMedia(epoch) {
   media?.dispose(); mediaEvents = []; mediaEpoch = epoch; soundHeld = 0;
   media = createMrtMedia(frame.contentWindow, () => nodes, () => ids, event => {
     if (event.k === "el" && ["timeupdate", "progress"].includes(event.ev)) {
-      const at = mediaEvents.findIndex(e => e.k === "el" && e.el === event.el && e.ev === event.ev);
+      const at = mediaEvents.findIndex(e => e.k === "el" && e.el === event.el && e.d === event.d && e.ev === event.ev);
       if (at >= 0) { mediaEvents[at] = event; return; }
     }
     if (mediaEvents.length >= 1024) { disconnected("Playback event queue full. Click Connect to reattach."); return; }

@@ -10672,6 +10672,9 @@
       if (!/\S/.test(value) || (el._mediaSource && /^\s*blob:/i.test(value))) return value;
       const crossOrigin = media.getAttribute("crossorigin"), kind = image ? "image" : media.localName;
       const held = this.held.get(el);
+      // a data: URL loads in the copy as it is (the /frame policy allows data: media; it needs no
+      // origin or cookie jar). Dailymotion's autoplay probe plays a data: MP4 (task 4fee0)
+      if (/^\s*data:/i.test(value)) { if (held) this.drop(el); return value; }
       if (held && held.value === value && held.crossOrigin === crossOrigin && held.kind === kind) return held.url;
       let url;
       try { url = new URL(value, document.baseURI).href; } catch (e) { return value; }
@@ -11283,7 +11286,51 @@
     // each element sent ops by its copy id, held weakly: the tab's events still find one the page took
     // out of the document (Firefox pauses its copy then)
     els: new Map(),
-    stats: { ops: 0, bytes: 0, events: 0, plays: 0 },
+    stats: { ops: 0, bytes: 0, events: 0, plays: 0, twins: 0 },
+    // Viewer twins (HTTP viewer, task 4fee0). A media element out of the document plays in Firefox
+    // (an Audio() object, a probe's clone), but it is not in the copy, so its ops had no element to
+    // run on and its play() never settled: Dailymotion's player probes the autoplay policy with
+    // play() on a detached clone holding a data: MP4, waits 10 s and shows its play button. Such an
+    // element (no MediaSource: that one waits for the copy, GAPS B158) gets a twin in the viewer, a
+    // detached element of the copy's document, so Firefox's autoplay policy and the viewer's user
+    // activation decide its play() as they decide the copy's. Its ops and the tab's events name it by
+    // `d`, an id from `next` (a frame runtime's from its base, so the viewer routes its events). The
+    // twin gets the element's attributes as the copy would (`twin` op), again when they change (a
+    // new src reloads, as in Firefox); it is dropped (`untwin`) when the element comes into the
+    // document, and once it stops playing after the element is collected (`gone`: an Audio() played
+    // and forgotten still plays to its end). d -> {ref, attrs (as sent), epoch (the viewer's that has it)}
+    twins: new Map(), twinsGone: [],
+    twinFinalizer: typeof FinalizationRegistry === "undefined" ? null : new FinalizationRegistry(d => mediaLink.twinsGone.push(d)),
+    // the ops that make or update `el`'s twin for this viewer, pushed to `ops`; its id
+    twinOps(el, ops) {
+      let d = el._mediaTwin, t = d && this.twins.get(d);
+      if (!t) {
+        d = el._mediaTwin = this.next++;
+        t = { ref: new WeakRef(el), attrs: null, epoch: -1 };
+        this.twins.set(d, t);
+        if (this.twinFinalizer) this.twinFinalizer.register(el, d, el);
+        this.stats.twins++;
+      }
+      const win = el.ownerDocument && el.ownerDocument.defaultView;
+      const attrsOf = node => (win && win !== global && win.__mrt ? win.__mrt.mirrorAttrsOf(node) : mirrorAttrs(node));
+      // (its <source> children too, when it has no src)
+      const attrs = [attrsOf(el), arrayFrom(el.children, c => (c.localName === "source" ? attrsOf(c) : null)).filter(a => a)];
+      const text = jsonStringify(attrs), fresh = t.epoch !== this.epoch;
+      if (fresh || t.attrs !== text) {
+        const op = { o: "twin", d, kind: el.localName, attrs: attrs[0], sources: attrs[1], seq: el._mediaSeq || 0 };
+        // (a new twin starts with the element's sound and rates; later changes are `set` ops)
+        // (and its position: an element the page took out of the document plays on from there)
+        if (fresh) objectAssign(op, { muted: el.muted, volume: el.volume, playbackRate: el.playbackRate,
+          defaultPlaybackRate: el.defaultPlaybackRate, currentTime: this.currentTime(el) });
+        ops.push(["m", op]);
+        t.epoch = this.epoch; t.attrs = text;
+      }
+      return d;
+    },
+    untwin(d, el) {
+      this.twins.delete(d);
+      if (el) { el._mediaTwin = 0; if (this.twinFinalizer) this.twinFinalizer.unregister(el); }
+    },
     // a MediaSource's or SourceBuffer's id, which the tab's object has too
     id(obj) {
       if (!obj._mediaId) { obj._mediaId = this.next++; this.objs.set(obj._mediaId, obj); }
@@ -11389,6 +11436,18 @@
     // the queued ops of the elements now in the copy
     flush(ops) {
       if (env.httpViewer && this.available) {
+        // twins the viewer has: dropped when their element came into the document or was collected,
+        // given their element's attributes when these changed
+        for (const d of this.twinsGone.splice(0)) {
+          if (this.twins.get(d)?.epoch === this.epoch) ops.push(["m", { o: "untwin", d, gone: true }]);
+          this.twins.delete(d);
+        }
+        for (const [d, t] of this.twins) {
+          const el = t.ref.deref();
+          if (!el || t.epoch !== this.epoch) continue;
+          if (el.isConnected || el._mediaSource) { ops.push(["m", { o: "untwin", d }]); this.untwin(d, el); }
+          else if (!this.queues.has(el)) this.twinOps(el, ops);
+        }
         for (const [ms, entry] of this.history) {
           const rec = mirror.sent.get(entry.el);
           if (entry.epoch === this.epoch || !rec || mirror.byId.get(rec.i) !== entry.el) continue;
@@ -11429,6 +11488,16 @@
       for (const [el, q] of this.queues) {
         const rec = mirror.sent.get(el);
         if (!rec || mirror.byId.get(rec.i) !== el) {
+          // an element out of the document plays in its twin (see `twins`), made for a play() or a
+          // load() (a removed element's mute or pause alone loads nothing in the viewer)
+          if (env.httpViewer && this.available && !el.isConnected && !el._mediaSource &&
+              (this.twins.has(el._mediaTwin) || q.some(op => op.o === "play" || op.o === "load"))) {
+            const d = this.twinOps(el, ops);
+            for (const op of q) { op.d = d; ops.push(["m", op]); }
+            this.stats.ops += q.length;
+            this.queues.delete(el);
+            continue;
+          }
           // a source the viewer has not had in this epoch is rebuilt from its history when its
           // element comes into the copy (above), so its queued ops are not kept twice
           const entry = env.httpViewer && [...this.history.values()].find(e => e.el === el);
@@ -11467,6 +11536,13 @@
           if (el._mediaSource) { el._mediaSuspended = true; queueEvent(el, "waiting"); }
           else if (el._paused === false) { el._paused = true; queueEvent(el, "pause"); }
         }
+        // (a new viewer has no twins: each is made again with its element's next op)
+        for (const t of mediaLink.twins.values()) {
+          const el = t.ref.deref();
+          if (!el || el._paused !== false) continue;
+          el._currentTime = mediaLink.currentTime(el); el._mediaAt = clockNow();
+          el._paused = true; queueEvent(el, "pause");
+        }
       }
     }
     // a new viewer answers none of the pieces sent to the last
@@ -11496,7 +11572,7 @@
       if (m.k === "el") {
         mediaLink.stats.events++;
         queueMedia(() => {
-          const el = mirror.byId.get(m.el) || mediaLink.els.get(m.el)?.deref();
+          const el = m.d !== undefined ? mediaLink.twins.get(m.d)?.ref.deref() : mirror.byId.get(m.el) || mediaLink.els.get(m.el)?.deref();
           if (!el || !isMedia(el)) return;
           // fired for a load the page has since replaced: Gecko cancels such events (mCurrentLoadID),
           // and a page that already moved on would take an old resource's ended for the new one's
