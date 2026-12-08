@@ -597,6 +597,7 @@ impl nsIFrame {
                         LayoutFrameType::ListControl => return nsListControlFrame::from_frame(*self).Reflow(aPresContext, aDesiredSize, aReflowInput, aStatus),
                         LayoutFrameType::HTMLVideo => return nsVideoFrame::from_frame(*self).Reflow(aPresContext, aDesiredSize, aReflowInput, aStatus),
                         LayoutFrameType::SubDocument => return nsSubDocumentFrame::from_frame(*self).Reflow(aPresContext, aDesiredSize, aReflowInput, aStatus),
+                        LayoutFrameType::FrameSet => return nsHTMLFramesetFrame::from_frame(*self).Reflow(aPresContext, aDesiredSize, aReflowInput, aStatus),
                         LayoutFrameType::Viewport => return ViewportFrame::from_frame(*self).Reflow(aPresContext, aDesiredSize, aReflowInput, aStatus),
                         LayoutFrameType::Canvas => return nsCanvasFrame::from_frame(*self).Reflow(aPresContext, aDesiredSize, aReflowInput, aStatus),
                         _ => {}

@@ -188,6 +188,9 @@ pub use nsVideoFrame_rs::*;
 #[path = "layout/generic/nsSubDocumentFrame.rs"]
 mod nsSubDocumentFrame_rs;
 pub use nsSubDocumentFrame_rs::*;
+#[path = "layout/generic/nsFrameSetFrame.rs"]
+mod nsFrameSetFrame_rs;
+pub use nsFrameSetFrame_rs::*;
 #[path = "layout/painting/nsDisplayList.rs"]
 mod nsDisplayList_rs;
 pub use nsDisplayList_rs::*;

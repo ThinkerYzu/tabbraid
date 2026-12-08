@@ -4531,24 +4531,32 @@ NATIVE(CharacterData_length) {
 
 // ---- Document ----
 
-static bool DocumentChild(JSContext* cx, unsigned argc, JS::Value* vp, const char* tag) {
+// The document's element, or the first HTML child element named `tag` (or `alt`, when given: the
+// body is a <body> or a <frameset>, Document::GetBody) of the document element when that is an HTML
+// <html> (Document::GetHtmlElement; null under any other root).
+static bool DocumentChild(JSContext* cx, unsigned argc, JS::Value* vp, const char* tag, const char* alt = nullptr) {
   THIS_NODE;
   uint32_t html = mrt_dom_link(tJs->host, self, 1);
   while (html && mrt_dom_kind(tJs->host, html) != KIND_ELEMENT) html = mrt_dom_link(tJs->host, html, 3);
   if (!tag) return Wrap(cx, html, args.rval());
+  if (html) {
+    const char* s;
+    size_t len;
+    if (mrt_dom_name(tJs->host, html, &s, &len) != NS_HTML || std::string_view(s, len) != "html") html = 0;
+  }
   uint32_t c = html ? mrt_dom_link(tJs->host, html, 1) : 0;
   for (; c; c = mrt_dom_link(tJs->host, c, 3)) {
     const char* s;
     size_t len;
     if (mrt_dom_kind(tJs->host, c) == KIND_ELEMENT && mrt_dom_name(tJs->host, c, &s, &len) == NS_HTML &&
-        len == strlen(tag) && !memcmp(s, tag, len)) {
+        ((len == strlen(tag) && !memcmp(s, tag, len)) || (alt && len == strlen(alt) && !memcmp(s, alt, len)))) {
       break;
     }
   }
   return Wrap(cx, c, args.rval());
 }
 NATIVE(Document_documentElement) { return DocumentChild(cx, argc, vp, nullptr); }
-NATIVE(Document_body) { return DocumentChild(cx, argc, vp, "body"); }
+NATIVE(Document_body) { return DocumentChild(cx, argc, vp, "body", "frameset"); }
 NATIVE(Document_head) { return DocumentChild(cx, argc, vp, "head"); }
 // Document::GetDoctype: the first child that is a DocumentType, or null.
 NATIVE(Document_doctype) {
@@ -9270,11 +9278,24 @@ static void CallWindowHook(JSContext* cx, JS::HandleObject global, const char* n
   }
 }
 
+// Whether `aNode` is an HTML iframe or legacy frame: the elements that get a browsing context of
+// their own (nsGenericHTMLFrameElement, the base of HTMLIFrameElement and HTMLFrameElement).
 static bool IsFrameElement(uint32_t aNode) {
   if (mrt_dom_kind(tJs->host, aNode) != KIND_ELEMENT) return false;
   const char* s;
   size_t len;
-  return mrt_dom_name(tJs->host, aNode, &s, &len) == NS_HTML && std::string_view(s, len) == "iframe";
+  if (mrt_dom_name(tJs->host, aNode, &s, &len) != NS_HTML) return false;
+  std::string_view name(s, len);
+  return name == "iframe" || name == "frame";
+}
+
+// Whether `aNode` is an HTML iframe: the frame element with srcdoc and loading (HTMLIFrameElement's
+// AfterMaybeChangeAttr); a legacy frame navigates on src only.
+static bool IsIFrameElement(uint32_t aNode) {
+  const char* s;
+  size_t len;
+  return mrt_dom_kind(tJs->host, aNode) == KIND_ELEMENT && mrt_dom_name(tJs->host, aNode, &s, &len) == NS_HTML &&
+         std::string_view(s, len) == "iframe";
 }
 
 // The window of frame element `aFrame`, open, or null.
@@ -9405,6 +9426,7 @@ static void FramesInserted(JSContext* cx, uint32_t aRoot) {
 // the parent window's __mrt.frameLoadingChanged.
 static void FrameAttributeChanged(uint32_t aElement, const std::string& aName) {
   if (!IsFrameElement(aElement) || !OpenWindowOfFrame(aElement)) return;
+  if ((aName == "srcdoc" || aName == "loading") && !IsIFrameElement(aElement)) return;
   JSContext* cx = tJs->cx;
   JS::RootedObject parent(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aElement)));
   JS::RootedValue el(cx);

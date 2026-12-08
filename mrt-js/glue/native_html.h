@@ -153,6 +153,7 @@ struct ReflectSpec {
   ReflectKind kind = RK_STRING;
   std::string attr;
   bool encode = false;                  // (url)
+  bool nullToEmpty = false;             // (string: [LegacyNullToEmptyString], null sets "")
   std::vector<std::string> keywords;    // (enum, lowercase; tokens: the supported tokens)
   bool hasSupported = false;            // (tokens: whether the attribute has supported tokens)
   std::string missing;                  // (enum)
@@ -328,6 +329,10 @@ static bool Reflected_set(JSContext* cx, unsigned argc, JS::Value* vp) {
     case RK_URL:
     case RK_ENUM: {
       std::string s;
+      if (spec->nullToEmpty && v.isNull()) {
+        ReflectWrite(cx, el, spec->attr, s);
+        return true;
+      }
       if (!ArgDOMString(cx, v, s)) return false;
       ReflectWrite(cx, el, spec->attr, s);
       return true;
@@ -397,7 +402,7 @@ static int InternReflectSpec(JSContext* cx, JS::HandleObject arr) {
   ReflectSpec s;
   const std::string kind = part(0);
   s.attr = part(1);
-  if (kind == "string") s.kind = RK_STRING;
+  if (kind == "string") s.kind = RK_STRING, s.nullToEmpty = part(2) == "null-empty";
   else if (kind == "nullable") s.kind = RK_NULLABLE;
   else if (kind == "url") s.kind = RK_URL, s.encode = part(2) == "true";
   else if (kind == "bool") s.kind = RK_BOOL;

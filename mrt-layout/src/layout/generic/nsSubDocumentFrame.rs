@@ -141,17 +141,17 @@ impl nsSubDocumentFrame {
         rect
     }
 
-    // Gecko: layout/generic/nsSubDocumentFrame.cpp nsSubDocumentFrame::Reflow's size of the docshell:
-    // the dest rect in device pixels, rounded to inside (LayoutDeviceIntRect::FromAppUnitsToInside),
-    // at one device pixel per CSS pixel.
+    // Gecko: layout/generic/nsSubDocumentFrame.cpp nsSubDocumentFrame::GetSubdocumentSize: the dest
+    // rect's size in device pixels, each rounded (nsPresContext::AppUnitsToDevPixels), at one device
+    // pixel per CSS pixel. It is what the frame's document keeps: Reflow sizes the docshell to the dest
+    // rect rounded to inside (LayoutDeviceIntRect::FromAppUnitsToInside), then the reflow callback
+    // (ReflowFinished, nsFrameLoader::UpdatePositionAndSize) sets this size, as it does for a frame of
+    // another process (UpdateDimensions). A <frame> 674.6 px wide gets 675 (GAPS B387).
     pub fn GetSubdocumentSize(&self) -> (i32, i32) {
-        let destRect = self.GetDestRect();
-        let perPixel = AppUnitsPerCSSPixel();
-        let inside = |start: nscoord, size: nscoord| {
-            let first = (start as f64 / perPixel as f64).ceil() as i32;
-            let last = ((start + size) as f64 / perPixel as f64).floor() as i32;
-            (last - first).max(0)
-        };
-        (inside(destRect.x, destRect.width), inside(destRect.y, destRect.height))
+        let size = self.GetDestRect().Size();
+        let perPixel = AppUnitsPerCSSPixel() as f32;
+        // NSAppUnitsToIntPixels: NSToIntRound(float(aAppUnits) / aAppUnitsPerPixel)
+        let round = |appUnits: nscoord| ((appUnits as f32 / perPixel) + 0.5).floor() as i32;
+        (round(size.width).max(0), round(size.height).max(0))
     }
 }

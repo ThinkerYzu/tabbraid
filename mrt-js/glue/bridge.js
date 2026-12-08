@@ -2211,6 +2211,18 @@
     loading: "loading", dir: "dir", slot: "slot", srcdoc: "srcdoc" };
   // (crossOrigin: null without the attribute, removed when set to null)
   if (!isWorker) for (const [prop, attr] of objectEntries(STRING_ATTRS)) reflectAs(prop, [prop === "crossOrigin" ? "nullable" : "string", attr]);
+  // The frames' legacy attributes (HTMLFrameSetElement.webidl, HTMLFrameElement.webidl,
+  // HTMLIFrameElement.webidl; GAPS B387): a frameset's rows and cols (only its own: textarea's are
+  // numbers), frameBorder and scrolling, marginHeight and marginWidth ([LegacyNullToEmptyString]),
+  // and a frame's noResize.
+  if (!isWorker) {
+    onHTMLInterface("HTMLFrameSetElement", ({ prototype: proto }) => {
+      for (const name of ["cols", "rows"]) if (!Object.prototype.hasOwnProperty.call(proto, name)) nativeReflect(proto, name, ["string", name]);
+    });
+    for (const [prop, attr] of objectEntries({ frameBorder: "frameborder", scrolling: "scrolling" })) reflectAs(prop, ["string", attr]);
+    for (const [prop, attr] of objectEntries({ marginHeight: "marginheight", marginWidth: "marginwidth" })) reflectAs(prop, ["string", attr, "null-empty"]);
+    reflectAs("noResize", ["bool", "noresize"]);
+  }
   // Numeric reflected attributes (GAPS B11), as Gecko's getters read the attribute its element's
   // ParseAttribute stored: an integer (nsContentUtils::ParseHTMLInteger: whitespace, a sign, digits,
   // anything after them ignored), a non-negative or positive one, a clamped one, a dimension (the
@@ -13313,12 +13325,14 @@
     shared.crossFrames = (shared.crossFrames || 0) + 1;
   }
   if (!isWorker) {
-  const frameProto = global.HTMLIFrameElement.prototype;
-  frameContent.window = objectGetOwnPropertyDescriptor(frameProto, "contentWindow");
-  frameContent.document = objectGetOwnPropertyDescriptor(frameProto, "contentDocument");
+  // (prelude.js's accessors are the same on HTMLIFrameElement and HTMLFrameElement)
+  frameContent.window = objectGetOwnPropertyDescriptor(global.HTMLIFrameElement.prototype, "contentWindow");
+  frameContent.document = objectGetOwnPropertyDescriptor(global.HTMLIFrameElement.prototype, "contentDocument");
   // (native stand-ins over the piece "html-misc")
-  lazyMember(frameProto, "contentWindow", "getter", 0, LAZY_MISC);
-  lazyMember(frameProto, "contentDocument", "getter", 0, LAZY_MISC);
+  for (const frameProto of [global.HTMLIFrameElement.prototype, global.HTMLFrameElement.prototype]) {
+    lazyMember(frameProto, "contentWindow", "getter", 0, LAZY_MISC);
+    lazyMember(frameProto, "contentDocument", "getter", 0, LAZY_MISC);
+  }
   }
   // A message the driver hands over: dispatched at the window as a MessageEvent, its source the
   // sender's WindowProxy; a frame runtime's load fires its frame element's load event
@@ -14099,13 +14113,15 @@
     for (const iface of HTML_ATTRIBUTE_OWNERS.sheet || ["Element"]) {
       lazyDef(iface, "sheet", function () { return isSheetOwner(this) ? ownerSheet(this) : undefined; });
     }
-    lazyDef("HTMLIFrameElement", "contentWindow", function () {
-      const id = crossFrameOf.get(this);
-      return id !== undefined && this.isConnected ? faceOf(crossOriginWindow(id)) : frameContent.window.get.call(this);
-    });
-    lazyDef("HTMLIFrameElement", "contentDocument", function () {
-      return crossFrameOf.has(this) ? null : frameContent.document.get.call(this);
-    });
+    for (const iface of ["HTMLIFrameElement", "HTMLFrameElement"]) {
+      lazyDef(iface, "contentWindow", function () {
+        const id = crossFrameOf.get(this);
+        return id !== undefined && this.isConnected ? faceOf(crossOriginWindow(id)) : frameContent.window.get.call(this);
+      });
+      lazyDef(iface, "contentDocument", function () {
+        return crossFrameOf.has(this) ? null : frameContent.document.get.call(this);
+      });
+    }
     lazyDef("HTMLScriptElement", "async", scriptAsync.get, function (v) { global.__mrt.scriptAsyncSet(this); scriptAsync.set.call(this, v); });
     // @END html-misc
   };

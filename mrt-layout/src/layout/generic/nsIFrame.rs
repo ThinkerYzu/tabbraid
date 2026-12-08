@@ -2457,6 +2457,8 @@ impl nsIFrame {
             LayoutFrameType::HTMLVideo => nsVideoFrame::from_frame(*self).IntrinsicISize(aInput, aType),
             // SubDocument => nsSubDocumentFrame::IntrinsicISize
             LayoutFrameType::SubDocument => nsSubDocumentFrame::from_frame(*self).IntrinsicISize(aInput, aType),
+            // (FrameSet has no override: the base class answers 0)
+            LayoutFrameType::FrameSet => 0,
             _ => unimplemented!("NOT PORTED: intrinsic inline-sizes of the other frame classes (flex, grid, table, replaced and form control frames, scroll containers, ...)"),
         }
     }
@@ -3194,7 +3196,8 @@ impl nsIFrame {
             // the text control (a ScrollContainerFrame), the combobox (a ButtonControlFrame, an nsBlockFrame) and
             // the list control (a ScrollContainerFrame) have no override (nsContainerFrame::ComputeAutoSize)
             // (nsVideoFrame and nsSubDocumentFrame have none either)
-            LayoutFrameType::TextInput | LayoutFrameType::ComboboxControl | LayoutFrameType::ListControl | LayoutFrameType::HTMLVideo | LayoutFrameType::SubDocument => self.nsContainerFrame_ComputeAutoSize(aSizingInput, aWM, aCBSize, aAvailableISize, aMargin, aBorderPadding, aSizeOverrides, aFlags),
+            // (and nsHTMLFramesetFrame)
+            LayoutFrameType::TextInput | LayoutFrameType::ComboboxControl | LayoutFrameType::ListControl | LayoutFrameType::HTMLVideo | LayoutFrameType::SubDocument | LayoutFrameType::FrameSet => self.nsContainerFrame_ComputeAutoSize(aSizingInput, aWM, aCBSize, aAvailableISize, aMargin, aBorderPadding, aSizeOverrides, aFlags),
             LayoutFrameType::None | LayoutFrameType::Br | LayoutFrameType::Wbr | LayoutFrameType::Placeholder | LayoutFrameType::Text | LayoutFrameType::TableCol => self.nsIFrame_ComputeAutoSize(aSizingInput, aWM, aCBSize, aAvailableISize, aMargin, aBorderPadding, aSizeOverrides, aFlags),
             _ => unimplemented!("NOT PORTED: ComputeAutoSize of leaf, table and form control frames"),
         }

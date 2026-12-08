@@ -670,6 +670,7 @@ pub fn ReleaseFrameSlots(aFrames: &[nsIFrame]) {
     nsTextFrame::ReleaseTextFrameData(aFrames);
     crate::nsLineLayoutAdapter::ReleaseLineLayoutStubs(aFrames);
     ReleaseFormControlData(aFrames);
+    ReleaseFramesetData(aFrames);
     WithFrameTree(|t| t.FreeSlots(aFrames));
 }
 
@@ -689,6 +690,7 @@ pub fn DestroyFrameTree(aLayout: PageLayout) {
     nsIContent::ResetContentContext();
     crate::nsLineLayoutAdapter::ResetLineLayoutStubs();
     ResetFormControlData();
+    ResetFramesetData();
     SetTableAnonBoxStyleResolver(None);
     nsPresContext::ResetBidiEnabled();
 }

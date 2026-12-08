@@ -1556,7 +1556,10 @@ fn attribute_reframes(dom: &Dom, node: NodeId, name: &str) -> Option<NodeId> {
         "alt" | "src" | "width" | "height" => matches!(tag, "img" | "video" | "audio" | "iframe" | "canvas" | "embed" | "object" | "svg" | "input"),
         "viewBox" | "viewbox" => tag == "svg",
         "type" | "value" | "size" | "placeholder" | "checked" => matches!(tag, "input" | "button"),
-        "cols" | "rows" => tag == "textarea",
+        // (a frameset's: nsFrameSetFrame.rs keeps what it read of them; Gecko reframes for a new count
+        // of rows or columns and reflows otherwise. Its border and frameborder ask for neither in
+        // Gecko, which uses the new values only at a later reflow: the frames stay as they are here.)
+        "cols" | "rows" => matches!(tag, "textarea" | "frameset"),
         "multiple" => tag == "select",
         "open" => tag == "details",
         "lang" => true,

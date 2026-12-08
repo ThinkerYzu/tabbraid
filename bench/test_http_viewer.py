@@ -2942,8 +2942,9 @@ class Runtime(unittest.TestCase):
         ads = lambda: sorted(path for host, path in self.ad_requests if host.startswith("127.0.0.1"))
         frame_runtimes = lambda: sorted(p.name for p in logs.glob("demo-frame*.log"))
         a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        # (the legacy frameset's same-site frame loads too, GAPS B387)
         loaded = lambda e: e.get("state", {}).get("text") == "parent loaded" and \
-            "same" in e.get("ran", {}).get("text", "").split(",") and "same" in e.get("loads", {}).get("text", "").split(",")
+            {"same", "legacy-same"} <= set(e.get("ran", {}).get("text", "").split(",")) and "same" in e.get("loads", {}).get("text", "").split(",")
         batches, elements = self.collect(a, loaded)
         self.assertTrue(loaded(elements), {k: v.get("text") for k, v in elements.items() if k})
         time.sleep(1.0)  # (ticks and tasks that would release a held frame)
@@ -2952,7 +2953,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(ads(), [])
         self.assertEqual(frame_runtimes(), [])
         self.assertEqual(sorted(path for host, path in self.ad_requests if host == f"localhost:{port2}"), ["/ads/ad.html?same"])
-        self.assertEqual(elements["ran"]["text"], "same")
+        self.assertEqual(elements["ran"]["text"], "legacy-same,same")
         self.assertEqual(elements["access"]["text"], "window about:blank")
         # the copy: the held frame is its about:blank placeholder, of this runtime, not a remote frame
         self.assertIn("f", elements["ad-far"])
@@ -2972,7 +2973,7 @@ class Runtime(unittest.TestCase):
         self.assertTrue(more(elements), elements["ran"]["text"])
         time.sleep(1.0)
         self.assertEqual(ads(), ["/ads/ad.html?eager", "/ads/ad.html?far", "/ads/ad.html?near", "/ads/ad.html?switch2", "/widget.html?widget"])
-        self.assertEqual(elements["ran"]["text"], "eager,far,near,same,switch2,widget")
+        self.assertEqual(elements["ran"]["text"], "eager,far,legacy-same,near,same,switch2,widget")
         self.call("stop", {})
         self.proc.wait(timeout=15)
         result = json.loads((self.root / "result.json").read_text())["demo"]
@@ -2986,6 +2987,7 @@ class Runtime(unittest.TestCase):
             f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=iframe id=ad-far {ad('far')}",
             f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=iframe id=ad-far2 {ad('far2')}",
             f"frame-policy eager reason=unmatched trigger=insert frame=iframe id=legacy url=frame-ads-set.html",
+            f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=frame id=legacy-ad {ad('legacy')}",
             f"frame-policy access reason=ad rule=test-ads via=contentWindow frame=iframe id=ad-far {ad('far')}",
             f"frame-policy release reason=ad rule=test-ads by=request outcome=started frame=iframe id=ad-far {ad('far')}",
             f"frame-policy defer reason=ad rule=test-ads trigger=attribute frame=iframe id=ad-switch {ad('switch2')}",
@@ -3002,11 +3004,9 @@ class Runtime(unittest.TestCase):
         self.assertFalse([l for l in log if "id=ad-lazy" in l and "reason=ad" in l], log)
         self.assertFalse([l for l in log if "release" in l and ("id=ad-far2" in l or "id=ad-lazy" in l)], log)
 
-    @unittest.expectedFailure
     def test_frame_ad_policy_legacy_frame(self):
         """Task ded77: a legacy <frame> of a held ad waits like an iframe, and one of the page's own
-        site loads. Expected to fail until legacy frames load at all (GAPS B387, b4bef): the runtime
-        makes no window for a <frame>, so neither document is requested."""
+        site loads (legacy frames load since GAPS B387, task b4bef)."""
         port = self.server.server_port
         a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
         loaded = lambda e: "legacy-same" in e.get("ran", {}).get("text", "").split(",")
@@ -3024,8 +3024,9 @@ class Runtime(unittest.TestCase):
         lazy one, and the runtime writes no frame-policy line."""
         logs = self.root / "logs"
         a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
-        # (and the legacy frames' "legacy" and "legacy-same" once <frame> loads: GAPS B387)
-        everything = {"far", "far2", "gone", "same", "switch"}
+        # (the legacy frames' too since GAPS B387; the cross-site one, "legacy", runs but its
+        # top.postMessage from inside the same-origin frame-ads-set.html does not reach this page: B389)
+        everything = {"far", "far2", "gone", "legacy-same", "same", "switch"}
         loaded = lambda e: set(e.get("ran", {}).get("text", "").split(",")) >= everything and e.get("state", {}).get("text") == "parent loaded"
         batches, elements = self.collect(a, loaded, limit=20)
         self.assertTrue(loaded(elements), elements.get("ran", {}).get("text"))

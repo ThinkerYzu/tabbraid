@@ -2258,9 +2258,9 @@ impl nsCSSFrameConstructor {
         // ADAPTER: the replaced elements and form controls, each of which has a frame class in Gecko
         // (NS_NewImageFrame, NS_NewInputButtonControlFrame, NS_NewSubDocumentFrame, ...) that is not
         // ported. They get a leaf block frame (ConstructReplacedFrameStub).
-        // The entries not listed here (object, embed, fieldset, canvas, details, frameset) are
+        // The entries not listed here (object, embed, fieldset, canvas, details) are
         // constructed by their display, see below.
-        static sHTMLData: [FrameConstructionDataByTag; 13] = [
+        static sHTMLData: [FrameConstructionDataByTag; 14] = [
             // SIMPLE_TAG_CHAIN(img, nsCSSFrameConstructor::FindImgData)
             FrameConstructionDataByTag { mTag: "img", mData: FrameConstructionData::new__FrameConstructionDataGetter(nsCSSFrameConstructor::FindImgData, 0) },
             FrameConstructionDataByTag { mTag: "br", mData: FrameConstructionData::new(Some(ToCreationFunc_NS_NewBRFrame), FCDATA_IS_LINE_PARTICIPANT | FCDATA_IS_LINE_BREAK) },
@@ -2274,6 +2274,8 @@ impl nsCSSFrameConstructor {
             FrameConstructionDataByTag { mTag: "textarea", mData: FrameConstructionData::new__FrameFullConstructor(nsCSSFrameConstructor::ConstructTextControl, 0) },
             // SIMPLE_TAG_CHAIN(select, nsCSSFrameConstructor::FindSelectData)
             FrameConstructionDataByTag { mTag: "select", mData: FrameConstructionData::new__FrameConstructionDataGetter(nsCSSFrameConstructor::FindSelectData, 0) },
+            // SIMPLE_TAG_CREATE(frameset, NS_NewHTMLFramesetFrame)
+            FrameConstructionDataByTag { mTag: "frameset", mData: FrameConstructionData::new__FrameFullConstructor(nsCSSFrameConstructor::ConstructFrameset, 0) },
             // SIMPLE_TAG_CREATE(iframe, NS_NewSubDocumentFrame)
             FrameConstructionDataByTag { mTag: "iframe", mData: FrameConstructionData::new__FrameFullConstructor(nsCSSFrameConstructor::ConstructSubDocument, FCDATA_ADAPTER_LEAF) },
             // SIMPLE_TAG_CREATE(video, NS_NewHTMLVideoFrame) and (audio, NS_NewHTMLVideoFrame)
@@ -4928,7 +4930,9 @@ impl nsCSSFrameConstructor {
 
         let parentFrame = insertion.mParentFrame.unwrap();
         let frameType = parentFrame.Type();
-        // MaybeRecreateForFrameset: NOT PORTED, framesets.
+        if self.MaybeRecreateForFrameset(parentFrame, aStartChild, aEndChild) {
+            return;
+        }
 
         // Don't construct kids of leaves
         if parentFrame.IsLeaf() {
@@ -5245,7 +5249,15 @@ impl nsCSSFrameConstructor {
 
         // Get the childFrame's parent frame
         let mut parentFrame = childFrame.GetParent().unwrap();
-        // (the frameset and MathML parents: NOT PORTED)
+        let parentType = parentFrame.Type();
+
+        if parentType == LayoutFrameType::FrameSet && self.IsSpecialFramesetChild(aChild) {
+            // Just reframe the parent, since framesets are weird like that.
+            let parentContent = self.ContentIdOf(parentFrame);
+            self.RecreateFramesForContent(parentContent, InsertionKind::Async);
+            return true;
+        }
+        // (the MathML parents: NOT PORTED)
 
         // Examine the containing-block for the removed content and see if
         // :first-letter style applies.
@@ -6692,6 +6704,118 @@ impl nsCSSFrameConstructor {
             NS_NewSubDocumentFrame(aFrame).0
         }
         self.ConstructFormControlFrame(aState, aItem, aParentFrame, aDisplay, aFrameList, create, FormControlData::default(), false)
+    }
+
+    // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::FindHTMLData
+    // (SIMPLE_TAG_CREATE(frameset, NS_NewHTMLFramesetFrame)), with nsHTMLFramesetFrame::Init, which makes
+    // the frameset's children (InitFrameset). ADAPTER: a full constructor, as the children are made
+    // here and not by ProcessChildren. A frameset is never positioned or floated (html.css).
+    fn ConstructFrameset(&mut self, aState: &mut nsFrameConstructorState, aItem: &mut FrameConstructionItem, aParentFrame: Option<nsIFrame>, aDisplay: &nsStyleDisplay, aFrameList: &mut nsFrameList) -> nsIFrame {
+        let content = aItem.mContent;
+        let newFrame = NS_NewHTMLFramesetFrame(self.AllocFrame(aItem.mComputedStyle.clone())).0;
+        let geometricParent = aState.GetGeometricParent(aDisplay, aParentFrame);
+        self.InitAndRestoreFrame(aState, content, geometricParent, newFrame);
+        // (mParentFrameborder's and mParentBorderWidth's defaults: yes, and not set)
+        self.InitFrameset(aState, newFrame, content, nsFrameborder::eFrameborder_Yes, -1);
+        aState.AddChild(self, newFrame, aFrameList, content, aParentFrame, false, false, false, None);
+        newFrame
+    }
+
+    // Gecko: layout/generic/nsFrameSetFrame.cpp nsHTMLFramesetFrame::Init, after nsContainerFrame::Init:
+    // the frames of frameset `aFrame`'s cells, one per <frame> or <frameset> child of `aContent` in
+    // order until each cell has one, with what Reflow reads (nsFrameSetFrame.rs FramesetData).
+    // `aParentFrameborder` and `aParentBorderWidth` are the parent frameset's (SetParentFrameborder,
+    // SetParentBorderWidth). NOT PORTED: the blank frames of the cells left over and the border
+    // colors (see nsFrameSetFrame.rs).
+    fn InitFrameset(&mut self, aState: &mut nsFrameConstructorState, aFrame: nsIFrame, aContent: ContentId, aParentFrameborder: nsFrameborder, aParentBorderWidth: nscoord) {
+        // GetFrameBorder: the frameborder attribute, else the parent's
+        let frameborder = match GetFrameBorderHelper(self.GetAttr(aContent, "frameborder")) {
+            nsFrameborder::eFrameborder_Notset => aParentFrameborder,
+            f => f,
+        };
+        let borderWidth = GetBorderWidth(frameborder, self.GetAttr(aContent, "border"), aParentBorderWidth);
+
+        // Get the rows= cols= data
+        let isInQuirks = aFrame.PresContext().CompatibilityMode() == eCompatibility_NavQuirks;
+        let rowSpecs = ParseRowCol(self.GetAttr(aContent, "rows"), isInQuirks);
+        let colSpecs = ParseRowCol(self.GetAttr(aContent, "cols"), isInQuirks);
+        let numCells = rowSpecs.len() * colSpecs.len();
+
+        // create the children frames; skip content which isn't <frameset> or <frame>
+        let mut childCount = 0; // number of <frame> or <frameset> children
+        let mut childList = nsFrameList::default();
+        let mut child = self.GetFirstChild(aContent);
+        while child != NONE {
+            let next = self.GetNextSibling(child);
+            if childCount == numCells {
+                // we have more <frame> or <frameset> than cells
+                break;
+            }
+            // IMPORTANT: This must match the conditions in
+            // nsCSSFrameConstructor::ContentAppended/Inserted/Removed
+            // (IsSpecialFramesetChild)
+            if !self.IsSpecialFramesetChild(child) {
+                child = next;
+                continue;
+            }
+
+            // FIXME(emilio): This doesn't even respect display: none, but that matches
+            // other browsers ;_;
+            let Some(kidStyle) = self.ResolveComputedStyle(child) else {
+                child = next;
+                continue;
+            };
+            let frame = if self.IsHTMLElement(child, "frameset") {
+                let frame = NS_NewHTMLFramesetFrame(self.AllocFrame(kidStyle)).0;
+                self.InitAndRestoreFrame(aState, child, Some(aFrame), frame);
+                self.InitFrameset(aState, frame, child, frameborder, borderWidth);
+                frame
+            } else {
+                // frame
+                let frame = NS_NewSubDocumentFrame(self.AllocFrame(kidStyle)).0;
+                self.InitAndRestoreFrame(aState, child, Some(aFrame), frame);
+                frame
+            };
+            if self.GetPrimaryFrame(child).is_none() {
+                self.SetPrimaryFrame(child, frame);
+            }
+            childList.AppendFrame(None, frame);
+            childCount += 1;
+            child = next;
+        }
+
+        nsHTMLFramesetFrame::from_frame(aFrame).SetFramesetData(FramesetData {
+            mRowSpecs: rowSpecs,
+            mColSpecs: colSpecs,
+            mBorderWidth: borderWidth,
+            mNonBlankChildCount: childCount,
+            ..Default::default()
+        });
+        nsContainerFrame::from_frame(aFrame).SetInitialChildList(FrameChildListID::Principal, childList);
+    }
+
+    // Gecko: layout/base/nsCSSFrameConstructor.cpp IsSpecialFramesetChild
+    fn IsSpecialFramesetChild(&self, aContent: ContentId) -> bool {
+        // IMPORTANT: This must match the conditions in nsHTMLFramesetFrame::Init.
+        self.IsHTMLElement(aContent, "frameset") || self.IsHTMLElement(aContent, "frame")
+    }
+
+    // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::MaybeRecreateForFrameset
+    fn MaybeRecreateForFrameset(&mut self, aParentFrame: nsIFrame, aStartChild: ContentId, aEndChild: ContentId) -> bool {
+        if aParentFrame.Type() == LayoutFrameType::FrameSet {
+            // Check whether we have any kids we care about.
+            let mut cur = aStartChild;
+            while cur != aEndChild && cur != NONE {
+                if self.IsSpecialFramesetChild(cur) {
+                    // Just reframe the parent, since framesets are weird like that.
+                    let parentContent = self.ContentIdOf(aParentFrame);
+                    self.RecreateFramesForContent(parentContent, InsertionKind::Async);
+                    return true;
+                }
+                cur = self.GetNextSibling(cur);
+            }
+        }
+        false
     }
 
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::ConstructTextControl

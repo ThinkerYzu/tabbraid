@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- Legacy frames in a frameset against release Firefox: bench/compare_bridge.py frameset (GAPS B387,
+     task b4bef). Rows and columns of fixed, percent and relative sizes, a nested frameset, the
+     borders (frameborder, border), a frame with no src, one more frame than cells; each frame's
+     box, window, document and viewport, window.frames and names, then a src change, a removed
+     frame and new rows. -->
+<html><head><title>frameset</title><meta charset="utf-8">
+<script>
+  window.__log = [];
+  const log = (...a) => window.__log.push(a.join(" "));
+  const box = el => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(v => Math.round(v * 100) / 100).join(","); };
+  const loads = [];
+  addEventListener("DOMContentLoaded", () => {
+    for (const f of document.querySelectorAll("frame")) f.addEventListener("load", () => loads.push(f.id));
+  });
+  function inside(f) {
+    const w = f.contentWindow;
+    if (!w) return "no window";
+    const d = f.contentDocument, p = d && d.getElementById("p");
+    return ["inner", w.innerWidth, w.innerHeight, "url", d ? d.URL.replace(/^.*\//, "") : "null",
+            "p", p ? box(p) : "none", "parent", w.parent === window, "frameElement", w.frameElement === f].join(" ");
+  }
+  addEventListener("load", () => {
+    log("viewport", innerWidth, innerHeight, "body", document.body && document.body.localName);
+    log("frames", frames.length, [...Array(frames.length).keys()].map(i => frames[i].name).join(","));
+    for (const f of document.querySelectorAll("frameset, frame")) log(f.localName, f.id, box(f), f.localName === "frame" ? inside(f) : "");
+    log("loads", loads.sort().join(","));
+    log("named", frames.b === document.getElementById("b").contentWindow, typeof window.c);
+    const a = document.getElementById("a");
+    a.addEventListener("load", () => {
+      log("a after src change", inside(a));
+      // a removed frame: its window goes
+      const c = document.getElementById("c"), cw = c.contentWindow;
+      c.remove();
+      log("removed", c.contentWindow, cw.closed, frames.length);
+      // new rows: the frames move and resize, each viewport with them
+      const outer = document.getElementById("outer");
+      outer.rows = "50%,*,100";
+      for (const id of ["a", "d", "f"]) { const f = document.getElementById(id); log("rows changed", id, box(f), inside(f)); }
+      log("done");
+    });
+    a.src = "frameset-child.html?a2";
+  });
+</script></head>
+<frameset rows="100,*,20%" border="4" id="outer">
+  <frame id="a" name="a" src="frameset-child.html?a">
+  <frameset cols="30%,*,2*,50" id="inner">
+    <frame id="b" name="b" src="frameset-child.html?b">
+    <frame id="c" name="c" src="frameset-child.html?c" frameborder="0">
+    <frame id="d" name="d">
+    <frame id="e" name="e" src="frameset-child.html?e" scrolling="no">
+  </frameset>
+  <frame id="f" name="f" src="frameset-child.html?f" noresize>
+  <frame id="g" name="g" src="frameset-child.html?g">
+</frameset>
+</html>

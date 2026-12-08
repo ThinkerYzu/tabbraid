@@ -2858,7 +2858,8 @@
   winGetter("length", () => __mrtWindows(WINDOWS.frames).length);
   winGetter("closed", () => __mrtWindows(WINDOWS.closed, global));
   define(global, "opener", null);
-  onHTMLInterface("HTMLIFrameElement", ({ prototype: frameProto }) => {
+  // (an iframe's and a legacy frame's: both have a browsing context, nsGenericHTMLFrameElement)
+  for (const iface of ["HTMLIFrameElement", "HTMLFrameElement"]) onHTMLInterface(iface, ({ prototype: frameProto }) => {
     defineOwn(frameProto, "contentWindow", { get() { if (adFramesPending > 0) noteFrameAccess(this, "contentWindow"); return __mrtWindows(WINDOWS.contentWindow, this); }, configurable: true, enumerable: true });
     defineOwn(frameProto, "contentDocument", { get() { if (adFramesPending > 0) noteFrameAccess(this, "contentDocument"); return __mrtWindows(WINDOWS.contentDocument, this); }, configurable: true, enumerable: true });
   });
@@ -2941,7 +2942,8 @@
   //   none        no src, or an empty one
   // `label` names the parent's load blocker.
   function resolveFrameNavigation(el) {
-    const srcdoc = el.getAttribute("srcdoc");
+    // (srcdoc is an iframe's: a legacy frame has none, HTMLFrameElement)
+    const srcdoc = el.localName === "iframe" ? el.getAttribute("srcdoc") : null;
     if (srcdoc !== null) return { kind: "srcdoc", html: srcdoc, url: "about:srcdoc", label: "frame srcdoc" };
     const src = el.getAttribute("src");
     if (src === null || src.trim() === "") return { kind: "none" };
