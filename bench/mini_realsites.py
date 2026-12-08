@@ -104,6 +104,9 @@ VIEWER_MCP_STDIO=1  with VIEWER_HTTP: serve MCP over the client's pipes (tools/v
 VIEWER_FRONTEND=asgi  serve the viewer on the ASGI frontend (bench/viewer_asgi.py) without MCP, for
                     checks; the standard library's serves it otherwise.
 VIEWER_GL_MAX_BATCHES=N  tests: the viewer's WebGL replay journal holds N batches (10000) before it overflows.
+VIEWER_FRAME_AD_RULES=FILE  with VIEWER_HTTP: the opt-in ad frame pilot (task ded77, bench/frame_ad_rules.py):
+                    a cross-site HTTP(S) frame matching a rule of FILE waits until it nears the viewport
+                    or the viewer asks for it (tools/view.py --frame-ad-rules). Off without it.
 VIEWER_MEDIA_REPLAY_UNLIMITED=1  disable HTTP MSE replay byte/command retention quotas.
                     Retained memory can grow without bound; live transport and decoder limits still apply.
                     Startup option; absent or any value other than 1 keeps the bounded default.
@@ -312,6 +315,16 @@ NAMES = os.environ.get("ONLY", "cnn,amazon").split(",")
 if "gdocs" in NAMES and not os.environ.get("GDOC_URL") and "gdocs" not in json.loads(os.environ.get("EXTRA_SITES", "{}")):
     sys.exit("Set GDOC_URL to your own document, or override gdocs in EXTRA_SITES.")
 VIEWER_MCP = os.environ.get("VIEWER_MCP") if VIEWER_HTTP else None
+# (task ded77) the ad frame pilot's rules, read once at the start: a standalone viewer launch only
+FRAME_AD_RULES = None
+if os.environ.get("VIEWER_FRAME_AD_RULES"):
+    import frame_ad_rules
+    if not VIEWER_HTTP:
+        sys.exit("VIEWER_FRAME_AD_RULES needs VIEWER_HTTP (the standalone viewer)")
+    try:
+        FRAME_AD_RULES = frame_ad_rules.load(os.environ["VIEWER_FRAME_AD_RULES"])
+    except ValueError as e:
+        sys.exit(f"VIEWER_FRAME_AD_RULES: {e}")
 # a top-level window another page opened (DESIGN "Top-level windows in the HTTP viewer", GAPS B188):
 # the request that opened it and the link to its opener's driver (bench/viewer_windows.py)
 WINDOW = json.loads(os.environ["MRT_WINDOW"]) if VIEWER_HTTP and os.environ.get("MRT_WINDOW") else None
@@ -1422,6 +1435,9 @@ def env_context(rt, viewer):
         # (B218) images load in live jobs of the API process, as the page's fetches do
         ctx["imageAsync"] = "image" in API_ROUTED and "fetch" in API_ROUTED
         ctx["mediaReplayUnlimited"] = os.environ.get("VIEWER_MEDIA_REPLAY_UNLIMITED") == "1"
+        # (task ded77) the ad frame pilot's rules, for every runtime (a frame runtime's frames too)
+        if FRAME_AD_RULES:
+            ctx["frameAdRules"] = FRAME_AD_RULES
     if BACKGROUND:
         # the background driver's control records run in the page (bridge.js runControl)
         ctx["driverControl"] = True

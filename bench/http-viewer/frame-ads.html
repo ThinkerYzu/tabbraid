@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8"><title>Ad frame pilot</title>
+<style>body{font:15px system-ui;margin:16px}iframe{display:block;width:300px;height:100px;margin:8px 0;border:1px solid #888}.far{height:3000px}</style>
+<p id="state">parent</p>
+<p>Ran <output id="ran"></output></p>
+<p>Loads <output id="loads"></output></p>
+<p>Access <output id="access"></output></p>
+<p><button id="more">More</button></p>
+<div id="top-slot"></div>
+<iframe id="srcdoc" srcdoc="<p>inline</p>"></iframe>
+<iframe id="same" src="http://localhost:@PORT2@/ads/ad.html?same"></iframe>
+<div class="far"></div>
+<iframe id="ad-far" src="http://127.0.0.1:@PORT@/ads/ad.html?far"></iframe>
+<iframe id="ad-far2" src="http://127.0.0.1:@PORT@/ads/ad.html?far2"></iframe>
+<iframe id="ad-switch" src="http://127.0.0.1:@PORT@/ads/ad.html?switch"></iframe>
+<iframe id="ad-gone" src="http://127.0.0.1:@PORT@/ads/ad.html?gone"></iframe>
+<iframe id="ad-lazy" loading="lazy" src="http://127.0.0.1:@PORT@/ads/ad.html?lazy"></iframe>
+<iframe id="legacy" src="frame-ads-set.html"></iframe>
+<div id="far-slot"></div>
+<script>
+// The opt-in ad frame pilot (task ded77, bench/test_http_viewer.py test_frame_ad_policy*): with the
+// rules, the 127.0.0.1 /ads/ frames below the fold wait; the same-site /ads/ frame and srcdoc load.
+// Each ad document posts {ran} to the top; More clicks a held ad from page script (no request),
+// changes a held ad's src and makes it eager, removes another, and inserts an eager ad, an
+// unmatched widget and an ad in view.
+const $ = id => document.getElementById(id);
+const ran = [], loads = [];
+const show = (id, list, item) => { list.push(item); list.sort(); $(id).textContent = list.join(","); };
+addEventListener("message", e => { if (e.data && e.data.ran) show("ran", ran, e.data.ran); });
+const watch = f => f.addEventListener("load", () => show("loads", loads, f.id));
+for (const f of document.querySelectorAll("iframe")) watch(f);
+addEventListener("load", () => {
+  // content access to a held ad: the initial about:blank, and it stays held
+  const far = $("ad-far"), w = far.contentWindow, d = far.contentDocument;
+  $("access").textContent = (w ? "window" : "null") + " " + (d ? d.URL : "null");
+  $("state").textContent = "parent loaded";
+});
+function add(id, slot, src, loading) {
+  const f = document.createElement("iframe");
+  f.id = id;
+  if (loading) f.setAttribute("loading", loading);
+  f.src = src;
+  watch(f);
+  $(slot).append(f);
+}
+$("more").onclick = () => {
+  $("ad-far2").click();
+  $("ad-far2").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  // a held ad's src changed, then made eager: the latest src loads, once; a held ad removed: never
+  $("ad-switch").src = "http://127.0.0.1:@PORT@/ads/ad.html?switch2";
+  $("ad-switch").setAttribute("loading", "eager");
+  $("ad-gone").remove();
+  add("ad-eager", "far-slot", "http://127.0.0.1:@PORT@/ads/ad.html?eager", "eager");
+  add("widget", "far-slot", "http://127.0.0.1:@PORT@/widget.html?widget");
+  add("ad-near", "top-slot", "http://127.0.0.1:@PORT@/ads/ad.html?near");
+  $("state").textContent = "more";
+};
+</script>

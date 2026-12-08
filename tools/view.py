@@ -65,6 +65,9 @@ def main():
                         help='native profile directory (default: %(default)s)')
     parser.add_argument('--port', type=port_number, default=0, help='loopback viewer port; 0 chooses a free port (default)')
     parser.add_argument('--environment', type=Path, help='optional comparison environment recording instead of built-in defaults')
+    parser.add_argument('--frame-ad-rules', type=Path, metavar='FILE',
+                        help='opt-in ad frame pilot: cross-site frames matching a reviewed host/path rule of FILE '
+                             '(JSON, docs/viewer.md) load only near the viewport or when clicked; off by default')
     mcp = parser.add_mutually_exclusive_group()
     mcp.add_argument('--mcp', dest='mcp', action='store_const', const='--mcp',
                         help='serve MCP at /mcp on the viewer origin (docs/mcp.md): the service starts first and stays when '
@@ -85,6 +88,15 @@ def main():
             parser.exit(1, f'Missing executable: {binary}\nBuild first: python3 {ROOT / "tools/build.py"}\n')
     try:
         environment = args.environment.resolve(strict=True) if args.environment is not None else None
+        ad_rules = None
+        if args.frame_ad_rules is not None:
+            ad_rules = args.frame_ad_rules.resolve(strict=True)
+            sys.path.insert(0, str(ROOT / 'bench'))
+            import frame_ad_rules
+            try:
+                frame_ad_rules.load(ad_rules)
+            except ValueError as error:
+                parser.exit(1, f'Invalid --frame-ad-rules: {error}\n')
         profile = args.profile.resolve()
         profile.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_fd = os.open(profile / '.viewer.lock', os.O_CREAT | os.O_RDWR, 0o600)
@@ -118,6 +130,8 @@ def main():
                 env['VIEWER_MCP_STDIO'] = '1'
             if environment is not None:
                 env['API_ENV'] = str(environment)
+            if ad_rules is not None:
+                env['VIEWER_FRAME_AD_RULES'] = str(ad_rules)
             output = sys.stderr if args.mcp == '--mcp-stdio' else sys.stdout
             print(f'Profile: {profile}', file=output, flush=True)
             print(f'Session files: {session}', file=output, flush=True)

@@ -971,7 +971,7 @@
   // observer (__mrt.observeReports, one for all its windows: the driver's helper) is given each,
   // with its kind ("uncaught" or "console"), level, arguments and window (the one whose script it
   // was, when the runtime knows: a timer's, a listener's); it keeps nothing here.
-  const nativeConsole = { error: global.console.error, warn: global.console.warn }, applyNative = reflectApply;
+  const nativeConsole = { error: global.console.error, warn: global.console.warn, log: global.console.log }, applyNative = reflectApply;
   function report(kind, level, args, win = global) {
     applyNative(nativeConsole[level], undefined, args);
     notifyReport(kind, level, args, win);
@@ -2859,8 +2859,8 @@
   winGetter("closed", () => __mrtWindows(WINDOWS.closed, global));
   define(global, "opener", null);
   onHTMLInterface("HTMLIFrameElement", ({ prototype: frameProto }) => {
-    defineOwn(frameProto, "contentWindow", { get() { return __mrtWindows(WINDOWS.contentWindow, this); }, configurable: true, enumerable: true });
-    defineOwn(frameProto, "contentDocument", { get() { return __mrtWindows(WINDOWS.contentDocument, this); }, configurable: true, enumerable: true });
+    defineOwn(frameProto, "contentWindow", { get() { if (adFramesPending > 0) noteFrameAccess(this, "contentWindow"); return __mrtWindows(WINDOWS.contentWindow, this); }, configurable: true, enumerable: true });
+    defineOwn(frameProto, "contentDocument", { get() { if (adFramesPending > 0) noteFrameAccess(this, "contentDocument"); return __mrtWindows(WINDOWS.contentDocument, this); }, configurable: true, enumerable: true });
   });
 
   // document.open, write and close (HTML #dynamic-markup-insertion; Gecko's Document::Open,
@@ -2955,7 +2955,12 @@
   // loading attribute is lazy waits for the viewport (Gecko's HTMLIFrameElement::SetLazyLoading, then
   // nsGenericHTMLFrameElement::LoadSrc doing nothing while mLazyLoading): every navigation of its
   // attributes, srcdoc and no src included, as Gecko; not in a document whose scripting is disabled
-  // (Element::MaybeStartLazyLoading). The ad-deferral rule comes here too (task ded77).
+  // (Element::MaybeStartLazyLoading). Then the standalone viewer's opt-in ad pilot (task ded77):
+  // with the launch's rules (bridge.js's __mrt.frameAdRule, absent when the pilot is off), a URL
+  // navigation of an iframe or legacy frame to another site's HTTP(S) URL that a rule matches waits
+  // for the viewport too, or for a trusted load request (frameLoadRequest); an iframe whose loading
+  // attribute is eager is left out. Everything else loads now. With the pilot on, a decision also
+  // carries the rule (`rule`) or why none applied (`fallback`), for the frame-policy log lines.
   const isLazyFrame = el => el.localName === "iframe" && el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
     (el.getAttribute("loading") || "").trim().toLowerCase() === "lazy" && !scriptingDisabled();
   // Whether this window's document has scripting disabled (Document::IsScriptEnabled): a frame
@@ -2977,7 +2982,38 @@
   }
   function decideFrameNavigation(el, nav, trigger) {
     if (isLazyFrame(el)) return { load: "defer", reason: "lazy" };
-    return { load: "now", reason: "eager" };
+    const adRule = global.__mrt.frameAdRule;
+    if (!adRule || nav.kind === "none") return { load: "now", reason: "eager" };
+    if (el.namespaceURI !== "http://www.w3.org/1999/xhtml" || (el.localName !== "iframe" && el.localName !== "frame"))
+      return { load: "now", reason: "eager", fallback: "not-frame" };
+    if (nav.kind !== "url") return { load: "now", reason: "eager", fallback: nav.kind };
+    if (el.localName === "iframe" && (el.getAttribute("loading") || "").trim().toLowerCase() === "eager")
+      return { load: "now", reason: "eager", fallback: "loading-eager" };
+    let url;
+    try { url = new URL(nav.url, frameStates.get(el)?.base || frameBaseURL()).href; } catch (e) { return { load: "now", reason: "eager", fallback: "bad-url" }; }
+    const match = adRule(url);
+    if (match.rule) return { load: "defer", reason: "ad", rule: match.rule };
+    return { load: "now", reason: "eager", fallback: match.fallback };
+  }
+  // the ad pilot's diagnostics (task ded77): one line per decision, release, drop and first content
+  // read while pending, with the frame's kind and destination, in the runtime's log (the native
+  // console.log, not the page's console object); only with the pilot on
+  function logFramePolicy(what, el, fields) {
+    if (!global.__mrt.frameAdRule) return;
+    const nav = resolveFrameNavigation(el);
+    const parts = ["frame-policy", what];
+    for (const k in fields) if (fields[k] !== undefined && fields[k] !== null) parts.push(`${k}=${fields[k]}`);
+    parts.push(`frame=${el.localName}`, `id=${el.id || "-"}`, `url=${nav.url || nav.kind}`);
+    applyNative(nativeConsole.log, undefined, [parts.join(" ")]);
+  }
+  // how many frames the ad pilot holds in this window: the content getters look only while some are
+  let adFramesPending = 0;
+  // a read of a pending ad frame's contentWindow or contentDocument: recorded (counted and logged
+  // the first time), never a reason to load; the reader gets the initial about:blank as before
+  function noteFrameAccess(el, via) {
+    const state = frameStates.get(el);
+    if (!state || !state.pending || state.reason !== "ad") return;
+    if (state.accesses++ === 0) logFramePolicy("access", el, { reason: "ad", rule: state.rule, via });
   }
 
   // A frame's navigation, started: srcdoc and URLs in a task (bridge.js fetches a URL), a URL resolved
@@ -3030,17 +3066,24 @@
   // prefs (600 px on each side) as the scroll margin (dom.lazy-loading.margin.is-scroll), which the
   // implicit root takes too; __mrtIntersections's margins: the root margin, then the scroll margin
   const LAZY_MARGINS = [0, 0, 0, 0, 0, 0, 0, 0, 600, 0, 600, 0, 600, 0, 600, 0];
-  function deferFrameNavigation(el, state) {
+  function deferFrameNavigation(el, state, decision) {
     if (!state.pending) state.base = frameBaseURL();
     const token = {};
     state.pending = token;
+    if (decision.reason === "ad" && state.reason !== "ad") adFramesPending++;
+    else if (decision.reason !== "ad" && state.reason === "ad") adFramesPending--;
+    state.reason = decision.reason;
+    state.rule = decision.rule || null;
     if (!lazyFrames.includes(el)) lazyFrames.push(el);
     if (!isWorker && !intersectionObservers.docs.includes(lazyEntry)) intersectionObservers.docs.push(lazyEntry);
     intersectionObservers.scheduled = true;
   }
   // a frame's pending navigation dropped (released, removed, or no longer deferred)
   function dropPendingFrame(el, state) {
-    if (state) { state.pending = null; state.base = null; }
+    if (state) {
+      if (state.pending && state.reason === "ad") adFramesPending--;
+      state.pending = null; state.base = null; state.reason = null; state.rule = null; state.accesses = 0;
+    }
     const i = lazyFrames.indexOf(el);
     if (i >= 0) lazyFrames.splice(i, 1);
   }
@@ -3061,17 +3104,21 @@
     });
     if (near.length === 0) return;
     global.__mrt.queueTask(() => {
-      for (const [el, token] of near) releaseFrameNavigation(el, token);
+      for (const [el, token] of near) releaseFrameNavigation(el, token, "viewport");
     });
   }
   // A deferred navigation starts: the frame's attributes resolved again, so the latest source is the
   // one that loads, once; nothing if the frame left the document or a newer decision replaced it.
-  function releaseFrameNavigation(el, token) {
+  // `by` says what released it (the ad pilot's log): "viewport", "loading" (the attribute changed),
+  // or "request" (frameLoadRequest).
+  function releaseFrameNavigation(el, token, by) {
     const state = frameStates.get(el);
     if (!state || state.pending !== token) return;
-    const base = state.base;
+    const base = state.base, reason = state.reason, rule = state.rule;
     dropPendingFrame(el, state);
-    if (!el.isConnected || el.ownerDocument !== global.document || el.contentWindow === null) return;
+    const live = el.isConnected && el.ownerDocument === global.document && el.contentWindow !== null;
+    logFramePolicy("release", el, { reason, rule, by, outcome: live ? "started" : "dropped" });
+    if (!live) return;
     const trigger = state.started ? "attribute" : "insert";
     state.started = true;
     startFrameNavigation(el, resolveFrameNavigation(el), trigger, base);
@@ -3082,13 +3129,18 @@
   // The one scheduling point for a frame element's attribute navigations (see above).
   function scheduleFrameNavigation(el, trigger) {
     let state = frameStates.get(el);
-    if (trigger === "insert" || !state) frameStates.set(el, state = { started: false, pending: null, base: null });
+    if (trigger === "insert" || !state) {
+      if (state) dropPendingFrame(el, state);
+      frameStates.set(el, state = { started: false, pending: null, base: null, reason: null, rule: null, accesses: 0 });
+    }
     const nav = resolveFrameNavigation(el);
     const decision = decideFrameNavigation(el, nav, trigger);
     if (decision.load === "defer") {
-      deferFrameNavigation(el, state);
+      deferFrameNavigation(el, state, decision);
+      if (decision.reason === "ad") logFramePolicy("defer", el, { reason: "ad", rule: decision.rule, trigger });
       return;
     }
+    if (decision.fallback) logFramePolicy("eager", el, { reason: decision.fallback, trigger });
     dropPendingFrame(el, state);
     state.started = true;
     startFrameNavigation(el, nav, trigger);
@@ -3097,23 +3149,47 @@
   const frameInserted = el => scheduleFrameNavigation(el, "insert");
   const frameSrcChanged = el => scheduleFrameNavigation(el, "attribute");
   // An iframe's loading attribute changed while it has a window. Leaving lazy releases its pending
-  // navigation now (HTMLIFrameElement::AfterSetAttr's StopLazyLoading(TriggerLoad::Yes)). Becoming
-  // lazy only defers its next navigation: Gecko also marks the loaded frame lazy and loads its src
-  // again when it nears the viewport, which is not done here.
+  // navigation now (HTMLIFrameElement::AfterSetAttr's StopLazyLoading(TriggerLoad::Yes)), unless
+  // the ad pilot still holds it (it then waits as an ad frame); an ad frame made eager starts now.
+  // Becoming lazy only defers its next navigation: Gecko also marks the loaded frame lazy and loads
+  // its src again when it nears the viewport, which is not done here.
   function frameLoadingChanged(el) {
     const state = frameStates.get(el);
-    if (state && state.pending && !isLazyFrame(el)) releaseFrameNavigation(el, state.pending);
+    if (!state || !state.pending) return;
+    const decision = decideFrameNavigation(el, resolveFrameNavigation(el), "attribute");
+    if (decision.load !== "defer") { releaseFrameNavigation(el, state.pending, "loading"); return; }
+    if (decision.reason !== state.reason) {
+      const pending = state.pending;
+      deferFrameNavigation(el, state, decision);
+      // (the same navigation, held for another reason: its queued release stays good)
+      state.pending = pending;
+      if (decision.reason === "ad") logFramePolicy("defer", el, { reason: "ad", rule: decision.rule, trigger: "loading" });
+    }
+  }
+  // (bridge.js: the viewer's click on the frame or its placeholder, the control service's click)
+  // A trusted request to load a frame the ad pilot holds: it starts now. Nothing for any other
+  // frame: a lazy one keeps waiting for the viewport or its loading attribute, as in Firefox.
+  // Returns whether it started one.
+  function frameLoadRequest(el) {
+    const state = frameStates.get(el);
+    if (!state || !state.pending || state.reason !== "ad") return false;
+    releaseFrameNavigation(el, state.pending, "request");
+    return true;
   }
   // (bridge.js's navigateTo, in the frame's window) the frame's own window navigates, other than a
   // reload: a pending navigation of its attributes is dropped, not started (nsDocShell::InternalLoad's
   // StopLazyLoading(TriggerLoad::No), before its same-document navigations too)
   function frameWindowNavigates(el) {
-    dropPendingFrame(el, frameStates.get(el));
+    const state = frameStates.get(el);
+    if (state && state.pending && state.reason === "ad") logFramePolicy("drop", el, { reason: "ad", rule: state.rule, by: "navigated" });
+    dropPendingFrame(el, state);
   }
   // (bridge.js's frameRemoved) the frame left this window's document: its pending navigation goes
   // with it (UnbindFromTree's LazyLoadingElementUnbindFromTree); an insertion decides again
   function frameDetached(el) {
-    dropPendingFrame(el, frameStates.get(el));
+    const state = frameStates.get(el);
+    if (state && state.pending && state.reason === "ad") logFramePolicy("drop", el, { reason: "ad", rule: state.rule, by: "removed" });
+    dropPendingFrame(el, state);
     frameStates.delete(el);
   }
   // the page woke (show): the frames still pending are looked at by the next tick, as the viewport
@@ -3654,6 +3730,7 @@
     frameInserted,
     frameSrcChanged,
     frameLoadingChanged,
+    frameLoadRequest,
     frameDetached,
     frameWindowNavigates,
     loadFrame,

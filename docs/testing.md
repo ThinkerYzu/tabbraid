@@ -243,6 +243,20 @@ python3 bench/test_http_viewer.py Runtime.test_navigation_held_document_refused
 
 `test_navigation` checks that the first document and every committed document used the selected route, and `test_windows` checks the same for each window's first document. `test_navigation_large_document` loads a 4 MiB document four times and prints the fetch, hand-off and total navigation times. `test_first_document_large` prints the time from the driver's start to a 4 MiB first document shown in an attached viewer. `test_navigation_held_document_refused` makes the new runtime ask for a wrong id: the navigation fails before commit and the old document keeps its runtime and input. `test_first_document_failures` compares an unreachable first document with a first document whose take is refused. Both runs end with the same exit code, no viewer and a `document:` error, and leave no process behind. The native tests check that a held document is taken once, only by its own partition, and not after 30 s. With `VIEWER_BROWSER=1`, also run the `test_browser_navigation*` and `test_browser_windows` cases.
 
+## Ad frame pilot
+
+The opt-in ad frame pilot ([viewer guide](viewer.md#ad-frame-pilot-opt-in)) is checked on `bench/http-viewer/frame-ads.html`, on both document routes and on the driver's environment route:
+
+```sh
+for v in MRT_DIRECT_DOCUMENT=1 MRT_DIRECT_DOCUMENT=0 MRT_DIRECT_ENV=0; do
+  env $v python3 bench/test_http_viewer.py FrameAdRules Runtime.test_frame_ad_policy \
+    Runtime.test_frame_ad_policy_off Runtime.test_frame_ad_policy_legacy_frame
+done
+VIEWER_BROWSER=1 FIREFOX_BIN=... ./mach python bench/test_http_viewer.py Runtime.test_browser_frame_ad_policy
+```
+
+The page is on `localhost`; its ads are `127.0.0.1` `/ads/` documents, which another site's rule matches. `test_frame_ad_policy` launches with two rules: one for `127.0.0.1` `/ads/` and one for `localhost` `/ads/`, which matches the page's own site and so never holds a frame. It checks that the held ads below the fold make no request and start no frame runtime, and that the copy shows their `about:blank`. Page script's `contentWindow` read and its own clicks leave them held. The viewer's click on one loads it once, in one frame runtime. A held frame whose `src` changes and is then made `loading="eager"` loads its latest `src` once; a held frame removed never loads. An ad inserted in view loads at the next tick. An eager ad, an unmatched `127.0.0.1` frame, the same-site `/ads/` frame and a `srcdoc` frame load at once, and the lazy ad stays lazy. Each of these decisions must appear as a `frame-policy` line in the runtime's log. `test_frame_ad_policy_off` runs the same page without rules: every frame loads at once except the lazy one, and there is no `frame-policy` line. `test_frame_ad_policy_legacy_frame` is an expected failure until legacy `frame` elements load. `FrameAdRules` checks the rule file's validation and that the launcher and driver refuse a bad file. In Firefox, `test_browser_frame_ad_policy` checks that the copy's held frame has no `src` and that nothing requests the ad until the copy is scrolled to it, after which it is requested once.
+
 ## Direct WebGL batches
 
 The standalone viewer and its MCP modes run the page runtime's WebGL batches in the API process over the direct channel, on the same WebGL thread as batches the launcher forwards. The runtime then hands each batch to the launcher for the viewer to draw. `MRT_DIRECT_WEBGL=0` selects the launcher route, which waits for the viewer's reply to each batch. Headless-only runs keep the launcher route. Run both routes and compare the printed values. The browser cases need Marionette, so run them with `./mach python` from a Firefox source tree:

@@ -11768,6 +11768,8 @@
     const target = node(ev.target);
     if (!target) { input.missed++; return; }
     input.events++;
+    // (task ded77) the owner's click on a frame the ad pilot holds asks for it
+    if (ev.type === "click") frameLoadByInput(target);
     // a node of a frame's document: its window dispatches the event, with its own focus, selection
     // and default actions (the frame element is focused here); not the page's scroll
     const owner = mirror.windows.get(target);
@@ -12489,7 +12491,10 @@
     // for event `e` a driver helper dispatched at `target` as basic input
     // (bench/runtime_control.js). Not the owner's input: its navigation is not a user one.
     controlDefault(target, e) {
-      if (!env.httpViewer || e.defaultPrevented) return;
+      if (!env.httpViewer) return;
+      // (task ded77) a click on a frame the ad pilot holds asks for it, whatever the page did
+      if (e.type === "click") frameLoadByInput(target);
+      if (e.defaultPrevented) return;
       if (e.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: false });
       else if (e.type === "click") activate(target, e, false, true);
       else if (e.type === "keypress") implicitSubmit(target, e, false);
@@ -12582,6 +12587,40 @@
   if (isFrameWindow) {
     pageURL = new URL("about:blank");
     readyState = "complete";
+  }
+  // ---- the standalone viewer's opt-in ad frame pilot (task ded77, DESIGN "Frame lazy-loading policy") ----
+  //
+  // The launch's reviewed rules (env.frameAdRules, from bench/frame_ad_rules.py; absent when the
+  // pilot is off): prelude.js's decideFrameNavigation asks frameAdRule about a frame's resolved
+  // destination, which gives { rule } for an HTTP(S) URL of another site than this window's whose
+  // host is a rule's host or under it (on a label boundary) and whose path starts with the rule's
+  // path, if it has one; else { fallback }: why it loads now ("not-http", "same-site", "unmatched").
+  if (!isWorker && env.httpViewer && arrayIsArray(env.frameAdRules) && env.frameAdRules.length > 0) {
+    const adRules = env.frameAdRules;
+    global.__mrt.frameAdRule = url => {
+      let u;
+      try { u = new URL(url); } catch (e) { return { fallback: "bad-url" }; }
+      if (u.protocol !== "http:" && u.protocol !== "https:") return { fallback: "not-http" };
+      const host = u.hostname.toLowerCase();
+      const hit = adRules.find(r => (host === r.host || host.endsWith("." + r.host)) && (r.path === null || u.pathname.startsWith(r.path)));
+      if (!hit) return { fallback: "unmatched" };
+      // (an opaque embedder has no site: every destination is of another)
+      const own = global.origin === "null" ? null : siteOf(global.origin + "/");
+      if (own !== null && siteOf(u.href) === own) return { fallback: "same-site" };
+      return { rule: hit.id };
+    };
+  }
+  // A trusted request to load the frame of `target`, which the ad pilot may hold: the frame element
+  // itself, or a node of its placeholder document (this window being that frame's). From the
+  // viewer's click (fireInput) and the control service's (controlDefault), never from page script.
+  function frameLoadByInput(target) {
+    if (!env.frameAdRules || !target) return;
+    let el = null;
+    if (target.nodeType === 1 && isFrameElement(target)) el = target;
+    else if (isFrameWindow && target.ownerDocument === document) { try { el = __mrtWindows(3); } catch (e) {} }
+    if (!el) return;
+    const win = el.ownerDocument && el.ownerDocument.defaultView;
+    if (win && win.__mrt && win.__mrt.frameLoadRequest) win.__mrt.frameLoadRequest(el);
   }
   const loadFrameDocument = global.__mrt.loadFrame;
   global.__mrt.loadFrame = (el, html, url, unblock = () => {}) => {

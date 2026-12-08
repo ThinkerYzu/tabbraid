@@ -104,6 +104,19 @@ Page scripts execute in the runtime. The viewer renders a sandboxed copy with pa
 
 Frames whose documents run in the page's runtime are shown with those documents. This covers same-origin frames, frames of another origin of the same site, `srcdoc` frames, `about:blank` frames and frames nested inside them. Each one is a frame of the sandboxed copy, so page scripts stay disabled there too. Clicks, typing and other input inside a frame reach the frame's own window in the runtime, and its audio and video play in the copy as the page's do (Dailymotion's player is such a frame). A frame whose document runs elsewhere (another site, in a separate runtime) shows an empty box. Scrolling inside a frame, WebGL in frames, and frame navigation from the viewer are not supported.
 
+### Ad frame pilot (opt-in)
+
+`--frame-ad-rules FILE` holds back ad frames until they are needed. It is off unless the launch names a file of reviewed rules:
+
+```json
+{"rules": [{"id": "doubleclick", "host": "doubleclick.net"},
+           {"id": "example-ads", "host": "example.com", "path": "/ads/"}]}
+```
+
+A rule's `host` is a bare lowercase host name and matches that host and its subdomains (`doubleclick.net` matches `ad.doubleclick.net`, not `notdoubleclick.net`). The optional `path` must be a prefix of the URL path. The launcher refuses a file with unknown keys, wildcards, schemes or ports.
+
+A matching `iframe` (or legacy `frame`) waits when its destination is HTTP(S) and of another site than the page that embeds it. While it waits, nothing is requested and no frame runtime starts. The copy shows its empty `about:blank` placeholder, and the viewer's browser never fetches the source itself, because the copy's frames carry no `src`. The frame loads when it comes within 600 px of the viewport, or when you click it. Page script cannot release it: its own `click()` does nothing, and reading `contentWindow` or `contentDocument` returns the placeholder without loading. These frames load at once as usual: an iframe with `loading="eager"`, a frame of the page's own site, a `srcdoc` frame and any frame no rule matches. `loading="lazy"` keeps its standard behaviour. Each decision is a `frame-policy` line in the runtime's console log, with the rule or the reason it did not apply, what asked, and what happened. Legacy `frame` elements do not load at all yet, so the rule has no effect on them for now.
+
 ### Wikipedia interactions
 
 Watch the [Wikipedia session demo](assets/README.md#wikipedia-session-demo) for browsing and search, closing the viewer tab, and reopening the same viewer URL with the unfinished search preserved. Keep the service running while the tab is closed; stopping it ends the live session.

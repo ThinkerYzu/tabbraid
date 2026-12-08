@@ -1326,6 +1326,42 @@ class WindowOpenFailure(unittest.TestCase):
         self.assertEqual(windows.children, {})
 
 
+class FrameAdRules(unittest.TestCase):
+    """Task ded77: the ad pilot's rule file (bench/frame_ad_rules.py) and its launch checks."""
+
+    def test_parse(self):
+        import frame_ad_rules
+        rules = frame_ad_rules.parse(json.dumps({"rules": [{"id": "a", "host": "ads.example"},
+                                                           {"id": "b", "host": "127.0.0.1", "path": "/ads/"}]}))
+        self.assertEqual(rules, [{"id": "a", "host": "ads.example", "path": None}, {"id": "b", "host": "127.0.0.1", "path": "/ads/"}])
+        bad = [None, [], {"rules": []}, {"rules": [{}]}, {"rules": [{"id": "a"}]}, {"rules": [], "x": 1},
+               {"rules": [{"id": "a", "host": "Ads.example"}]}, {"rules": [{"id": "a", "host": "*.ads.example"}]},
+               {"rules": [{"id": "a", "host": "https://ads.example"}]}, {"rules": [{"id": "a", "host": "ads.example:443"}]},
+               {"rules": [{"id": "a", "host": "ads.example."}]}, {"rules": [{"id": "a", "host": "ads.example", "path": "ads"}]},
+               {"rules": [{"id": "a", "host": "ads.example", "path": "/a?b"}]}, {"rules": [{"id": "a", "host": "ads.example", "x": 1}]},
+               {"rules": [{"id": "a", "host": "x.example"}, {"id": "a", "host": "y.example"}]}, {"rules": [{"id": "", "host": "x.example"}]}]
+        for data in bad:
+            with self.assertRaises(ValueError, msg=data):
+                frame_ad_rules.parse(json.dumps(data))
+        with self.assertRaises(ValueError):
+            frame_ad_rules.parse("{")
+
+    def test_launch_refuses_a_bad_file(self):
+        with tempfile.TemporaryDirectory(prefix="mrt-ad-rules-") as tmp:
+            path = Path(tmp) / "rules.json"
+            path.write_text(json.dumps({"rules": [{"id": "a", "host": "*.ads.example"}]}))
+            view = subprocess.run([sys.executable, str(HERE.parent / "tools/view.py"), "--frame-ad-rules", str(path), "https://example.com/"],
+                                  capture_output=True, text=True, timeout=30, env=dict(os.environ, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp))
+            self.assertEqual(view.returncode, 1, view.stdout + view.stderr)
+            self.assertIn("Invalid --frame-ad-rules", view.stderr)
+            # the driver: only with the standalone viewer, and the file must be good
+            env = {k: v for k, v in os.environ.items() if k not in ("VIEWER_HTTP",)}
+            driver = subprocess.run([sys.executable, "-S", str(HERE / "mini_realsites.py")], capture_output=True, text=True, timeout=30,
+                                    env=dict(env, VIEWER_FRAME_AD_RULES=str(path), NO_FIREFOX="1", ONLY="none"))
+            self.assertNotEqual(driver.returncode, 0)
+            self.assertIn("VIEWER_FRAME_AD_RULES needs VIEWER_HTTP", driver.stderr)
+
+
 class Runtime(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="mrt-http-viewer-")
@@ -1359,6 +1395,8 @@ class Runtime(unittest.TestCase):
         self.corp_requests = []
         # (B201) the cross-origin frame fixtures' document requests: path, host and the headers that matter
         self.xsite_requests = []
+        # (task ded77) frame-ads.html's frame documents, as (host, path) in the order they came
+        self.ad_requests = []
         # (task 8b043) direct-ws.html's connections by tag: when the request came, when its 101 went,
         # how it ended ("close CODE" from the client, "server close", "eof"), the Cookie it sent; and
         # /ws/probe's request times (monotonic seconds)
@@ -1527,6 +1565,15 @@ class Runtime(unittest.TestCase):
                     return
                 if self.path.startswith("/ws/"):
                     return self.websocket()
+                if self.path.startswith(("/ads/", "/widget.html", "/frame-ads")):
+                    # (task ded77) the ad pilot's fixtures: every frame document request is recorded
+                    runtime.ad_requests.append((self.headers.get("Host"), self.path))
+                    name = self.path[1:].split("?")[0] if self.path.startswith("/frame-ads") else "frame-ads-ad.html"
+                    data = (HERE / "http-viewer" / name).read_text().replace("@PORT@", str(runtime.server.server_port))
+                    data = data.replace("@PORT2@", str(runtime.server2.server_port if runtime.server2 else 0)).encode()
+                    self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                    return
                 if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-same.html", "/xsite-media.html", "/xsite-media-child.html", "/frame-registry-media.html"):
                     # (B201) the page names both servers' ports; the cross-site child sets a cookie
                     runtime.xsite_requests.append(dict({k: self.headers.get(k) for k in ("Cookie", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site")},
@@ -1795,6 +1842,12 @@ class Runtime(unittest.TestCase):
             page = "frame-registry-media.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(HERE)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+        # (task ded77) the ad frame pilot: a same-site /ads/ frame on a second localhost port
+        ad_policy = "frame_ad_policy" in self._testMethodName
+        if ad_policy:
+            page = "frame-ads.html"
+            self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+            threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName in ("test_modes", "test_browser_modes"):
             page = "modes-quirks.html"
         if self._testMethodName in ("test_modes_standards", "test_browser_modes_standards"):
@@ -1819,7 +1872,7 @@ class Runtime(unittest.TestCase):
         self.thread.start()
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
-               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
+               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "VIEWER_FRAME_AD_RULES", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
         # Acceptance can select SDK-built/relocated binaries while all page/profile state stays isolated.
         for key in ("REALSITE_BIN", "API_BIN"):
             if os.environ.get(key):
@@ -1915,6 +1968,12 @@ class Runtime(unittest.TestCase):
             env["MRT_DIRECT_DOCUMENT"] = os.environ["MRT_DIRECT_DOCUMENT"]
         if self._testMethodName == "test_navigation_held_document_refused":
             env.update(MRT_DIRECT_DOCUMENT="1", MRT_TEST_HELD_DOCUMENT_REFUSED="step=same")
+        if ad_policy and not self._testMethodName.endswith("_off"):
+            # (task ded77) the launch's reviewed rules: 127.0.0.1's /ads/ (another site than the
+            # page's) and localhost's /ads/ (the page's site: never held)
+            (self.root / "ad-rules.json").write_text(json.dumps({"rules": [
+                {"id": "test-ads", "host": "127.0.0.1", "path": "/ads/"}, {"id": "local-ads", "host": "localhost", "path": "/ads/"}]}))
+            env["VIEWER_FRAME_AD_RULES"] = str(self.root / "ad-rules.json")
         if self._testMethodName == "test_media_replay_unlimited":
             env["VIEWER_MEDIA_REPLAY_UNLIMITED"] = "1"
         elif self._testMethodName == "test_media_replay_quota_with_zero":
@@ -2865,6 +2924,116 @@ class Runtime(unittest.TestCase):
                 if time.monotonic() > end:
                     raise
                 time.sleep(1)
+
+    def frame_ads_click(self, elements, name, task):
+        el = elements[name]["i"]
+        return {"type": "click", "iface": "MouseEvent", "target": el, "active": el, "task": task,
+                "bubbles": True, "cancelable": True, "composed": True, "fields": {"button": 0}}
+
+    def test_frame_ad_policy(self):
+        """Task ded77: with the launch's rules, a cross-site /ads/ frame below the fold waits: no
+        request, no frame runtime, its about:blank in the copy, content reads leave it waiting, page
+        script's clicks do not load it; the viewer's click loads it once. The same-site /ads/ frame,
+        srcdoc, an ad with loading=eager and an unmatched cross-site frame load at once; an ad in
+        view loads at the next tick; a lazy ad keeps the standard rule; a legacy <frame> ad waits.
+        Each decision is a frame-policy line of the runtime's log."""
+        port, port2 = self.server.server_port, self.server2.server_port
+        logs = self.root / "logs"
+        ads = lambda: sorted(path for host, path in self.ad_requests if host.startswith("127.0.0.1"))
+        frame_runtimes = lambda: sorted(p.name for p in logs.glob("demo-frame*.log"))
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        loaded = lambda e: e.get("state", {}).get("text") == "parent loaded" and \
+            "same" in e.get("ran", {}).get("text", "").split(",") and "same" in e.get("loads", {}).get("text", "").split(",")
+        batches, elements = self.collect(a, loaded)
+        self.assertTrue(loaded(elements), {k: v.get("text") for k, v in elements.items() if k})
+        time.sleep(1.0)  # (ticks and tasks that would release a held frame)
+        batches, elements = self.collect(a, lambda e: False, batches, limit=0.5)
+        # held: no 127.0.0.1 request at all (each ad, the legacy frame's, the lazy one), no frame runtime
+        self.assertEqual(ads(), [])
+        self.assertEqual(frame_runtimes(), [])
+        self.assertEqual(sorted(path for host, path in self.ad_requests if host == f"localhost:{port2}"), ["/ads/ad.html?same"])
+        self.assertEqual(elements["ran"]["text"], "same")
+        self.assertEqual(elements["access"]["text"], "window about:blank")
+        # the copy: the held frame is its about:blank placeholder, of this runtime, not a remote frame
+        self.assertIn("f", elements["ad-far"])
+        self.assertNotIn("rf", elements["ad-far"])
+        # the viewer's click on the held frame: one request, one frame runtime, its load
+        self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "ad-far", 1)]})
+        released = lambda e: "far" in e.get("ran", {}).get("text", "").split(",") and "ad-far" in e.get("loads", {}).get("text", "").split(",")
+        batches, elements = self.collect(a, released, batches)
+        self.assertTrue(released(elements), (elements["ran"]["text"], elements["loads"]["text"]))
+        self.assertEqual(ads(), ["/ads/ad.html?far"])
+        self.assertEqual(len(frame_runtimes()), 1, frame_runtimes())
+        # More: page script clicks a held ad (nothing), then an eager ad and an unmatched widget far
+        # down (both at once) and an ad in view (at the next tick)
+        self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "more", 2)]})
+        more = lambda e: set(e.get("ran", {}).get("text", "").split(",")) >= {"eager", "widget", "near", "switch2"}
+        batches, elements = self.collect(a, more, batches)
+        self.assertTrue(more(elements), elements["ran"]["text"])
+        time.sleep(1.0)
+        self.assertEqual(ads(), ["/ads/ad.html?eager", "/ads/ad.html?far", "/ads/ad.html?near", "/ads/ad.html?switch2", "/widget.html?widget"])
+        self.assertEqual(elements["ran"]["text"], "eager,far,near,same,switch2,widget")
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0)
+        log = [line[line.index("frame-policy"):] for line in (logs / "demo.log").read_text().splitlines() if "frame-policy " in line]
+        ad = lambda q: f"url=http://127.0.0.1:{port}/ads/ad.html?{q}"
+        expect = [
+            f"frame-policy eager reason=srcdoc trigger=insert frame=iframe id=srcdoc url=about:srcdoc",
+            f"frame-policy eager reason=same-site trigger=insert frame=iframe id=same url=http://localhost:{port2}/ads/ad.html?same",
+            f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=iframe id=ad-far {ad('far')}",
+            f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=iframe id=ad-far2 {ad('far2')}",
+            f"frame-policy eager reason=unmatched trigger=insert frame=iframe id=legacy url=frame-ads-set.html",
+            f"frame-policy access reason=ad rule=test-ads via=contentWindow frame=iframe id=ad-far {ad('far')}",
+            f"frame-policy release reason=ad rule=test-ads by=request outcome=started frame=iframe id=ad-far {ad('far')}",
+            f"frame-policy defer reason=ad rule=test-ads trigger=attribute frame=iframe id=ad-switch {ad('switch2')}",
+            f"frame-policy release reason=ad rule=test-ads by=loading outcome=started frame=iframe id=ad-switch {ad('switch2')}",
+            f"frame-policy drop reason=ad rule=test-ads by=removed frame=iframe id=ad-gone {ad('gone')}",
+            f"frame-policy eager reason=loading-eager trigger=insert frame=iframe id=ad-eager {ad('eager')}",
+            f"frame-policy eager reason=unmatched trigger=insert frame=iframe id=widget url=http://127.0.0.1:{port}/widget.html?widget",
+            f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=iframe id=ad-near {ad('near')}",
+            f"frame-policy release reason=ad rule=test-ads by=viewport outcome=started frame=iframe id=ad-near {ad('near')}",
+        ]
+        for line in expect:
+            self.assertIn(line, log, "\n".join(log))
+        # the lazy frame keeps the standard rule: deferred as lazy, never as an ad, not released
+        self.assertFalse([l for l in log if "id=ad-lazy" in l and "reason=ad" in l], log)
+        self.assertFalse([l for l in log if "release" in l and ("id=ad-far2" in l or "id=ad-lazy" in l)], log)
+
+    @unittest.expectedFailure
+    def test_frame_ad_policy_legacy_frame(self):
+        """Task ded77: a legacy <frame> of a held ad waits like an iframe, and one of the page's own
+        site loads. Expected to fail until legacy frames load at all (GAPS B387, b4bef): the runtime
+        makes no window for a <frame>, so neither document is requested."""
+        port = self.server.server_port
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        loaded = lambda e: "legacy-same" in e.get("ran", {}).get("text", "").split(",")
+        batches, elements = self.collect(a, loaded)
+        self.assertTrue(loaded(elements), elements.get("ran", {}).get("text"))
+        self.assertNotIn((f"127.0.0.1:{port}", "/ads/ad.html?legacy"), self.ad_requests)
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        log = (self.root / "logs" / "demo.log").read_text()
+        self.assertIn(f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=frame id=legacy-ad url=http://127.0.0.1:{port}/ads/ad.html?legacy", log)
+        self.assertIn("frame-policy eager reason=same-site trigger=insert frame=frame id=legacy-same url=/ads/ad.html?legacy-same", log)
+
+    def test_frame_ad_policy_off(self):
+        """Task ded77: without rules (the default) the same page loads every frame at once but the
+        lazy one, and the runtime writes no frame-policy line."""
+        logs = self.root / "logs"
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        # (and the legacy frames' "legacy" and "legacy-same" once <frame> loads: GAPS B387)
+        everything = {"far", "far2", "gone", "same", "switch"}
+        loaded = lambda e: set(e.get("ran", {}).get("text", "").split(",")) >= everything and e.get("state", {}).get("text") == "parent loaded"
+        batches, elements = self.collect(a, loaded, limit=20)
+        self.assertTrue(loaded(elements), elements.get("ran", {}).get("text"))
+        self.assertEqual(elements["ran"]["text"], ",".join(sorted(everything)))
+        self.assertNotIn("/ads/ad.html?lazy", [path for host, path in self.ad_requests])
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        self.assertNotIn("frame-policy", (logs / "demo.log").read_text())
 
     def test_cross_origin_frames(self):
         """B201 (task d0ea9): standalone, a cross-site frame runs in a runtime of its own and its
@@ -3828,6 +3997,54 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.proc.returncode, 0, result)
         self.assertEqual(result["exit"], 0, result)
         self.assertEqual(result["js_errors"], 0, result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_frame_ad_policy(self):
+        """Task ded77 in Firefox: the copy's held ad frame has no src (the viewer's browser never
+        fetches it; only the runtime does, on release), shows its empty placeholder, and scrolling
+        the copy to it releases it: its document is requested once."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        port = self.server.server_port
+        far = (f"127.0.0.1:{port}", "/ads/ad.html?far")
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        text = lambda id: browser.execute_script("return document.getElementById(arguments[0])?.textContent ?? null", script_args=(id,))
+        connected = lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")')
+        def page():
+            browser.switch_to_frame()
+            browser.switch_to_frame(browser.find_element("id", "page"))
+        def state(value):
+            def check():
+                try:
+                    page()
+                    return text("state") == value
+                except Exception:
+                    return False
+            return check
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(connected)
+            self.until(state("parent loaded"))
+            time.sleep(1.5)
+            page()
+            copy = browser.execute_script('const f = document.getElementById("ad-far"); '
+                                          'return [f.getAttribute("src"), f.contentDocument ? f.contentDocument.body?.textContent ?? "" : null]')
+            self.assertEqual(copy, [None, ""])
+            self.assertNotIn(far, self.ad_requests)
+            self.assertFalse([r for r in self.ad_requests if r[0].startswith("127.0.0.1")], self.ad_requests)
+            browser.execute_script('document.getElementById("ad-far").scrollIntoView()')
+            self.until(lambda: far in self.ad_requests)
+            time.sleep(1.0)
+            self.assertEqual(self.ad_requests.count(far), 1)
+            page()
+            self.assertIsNone(browser.execute_script('return document.getElementById("ad-far").getAttribute("src")'))
+        finally:
+            firefox_exit.close(browser)
+        log = (self.root / "logs" / "demo.log").read_text()
+        self.assertIn(f"frame-policy release reason=ad rule=test-ads by=viewport outcome=started frame=iframe id=ad-far url=http://127.0.0.1:{port}/ads/ad.html?far", log)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
     def test_browser_cross_origin_frames(self):

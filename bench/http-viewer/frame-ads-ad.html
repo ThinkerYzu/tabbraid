@@ -1,0 +1,7 @@
+<!doctype html>
+<meta charset="utf-8"><title>An ad</title>
+<p id="ad">ad</p>
+<script>
+// (task ded77) served at /ads/ad.html and /widget.html: tells the top it ran, by its query
+top.postMessage({ ran: location.search.slice(1) }, "*");
+</script>
