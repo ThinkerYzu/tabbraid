@@ -9,9 +9,14 @@
      viewport; frames inserted by script; src set as a property and as an attribute, srcdoc set and
      removed. The ports are compare_bridge.py's PORT and SECOND_PORT, written into the markup so the
      parser makes these frames. A document that runs is the case's proxy for its request: each
-     child posts "ran <id>". -->
+     child posts "ran <id>".
+     Lazy frames (task 07f02): far ones of each kind (URL, another site, no src, srcdoc) never load;
+     a pending one's window and document; a src changed twice while pending, then made eager (only
+     the last runs, once); a pending one removed and inserted again near the viewport; one released
+     by a scroll after the parent's load. Their loads are counted and reported at the end, so no
+     step waits for a load that does not come. -->
 <html><head><meta charset="utf-8"><title>frame-loading</title>
-<style>iframe { width: 200px; height: 100px; border: 0; } #spacer { height: 12000px; }</style>
+<style>iframe { width: 200px; height: 100px; border: 0; } #spacer, #spacer2 { height: 12000px; }</style>
 <script>
 (function () {
   const log = window.__log = [];
@@ -28,6 +33,12 @@
   // load had fired at the first
   let windowLoaded = false;
   const frameLoads = window.__frameLoads = new Map();
+  // every lazy frame's load events, by id, whenever they come
+  const lazyLoads = window.__lazyLoads = new Map();
+  document.addEventListener("load", e => {
+    const f = e.target;
+    if (f && f.localName === "iframe" && f.id.includes("lazy")) lazyLoads.set(f.id, (lazyLoads.get(f.id) || 0) + 1);
+  }, true);
   document.addEventListener("load", e => {
     const f = e.target;
     if (!f || f.localName !== "iframe" || !f.id.startsWith("p-")) return;
@@ -70,6 +81,10 @@
 <div id="spacer"></div>
 <iframe id="p-lazy-far" loading="lazy" src="frame-loading-child.html?id=p-lazy-far"></iframe>
 <iframe id="p-lazy-far-cross" loading="lazy" src="http://127.0.0.1:8766/frame-loading-child.html?id=p-lazy-far-cross"></iframe>
+<iframe id="p-lazy-far-blank" loading="lazy"></iframe>
+<iframe id="p-lazy-far-srcdoc" loading="lazy" srcdoc="<script>parent.postMessage('ran p-lazy-far-srcdoc', '*')</script>"></iframe>
+<div id="far"></div>
+<div id="spacer2"></div>
 <script>
 (async function () {
   const L = (...a) => window.__log.push(a.join(" "));
@@ -104,13 +119,40 @@
   L("s-blank loads at insertion", blankLoads, docOf(blank));
   await sleep(100);
   L("s-blank loads after a task", blankLoads);
-  // a lazy frame inserted far below the viewport
+  // a lazy frame inserted far below the viewport: its window and initial document while it waits
+  const far = document.getElementById("far");
+  const lazyLoadsOf = id => window.__lazyLoads.get(id) || 0;
   const lazy = document.createElement("iframe");
   lazy.id = "s-lazy-far";
   lazy.loading = "lazy";
   lazy.src = same + "s-lazy-far";
-  document.body.appendChild(lazy);
-  L("s-lazy-far", await loaded(lazy));
+  far.appendChild(lazy);
+  L("s-lazy-far at insertion window", lazy.contentWindow !== null, docOf(lazy), "src", lazy.getAttribute("src"));
+  // a pending one's src changed twice, then made eager: the last src runs, once
+  const swap = document.createElement("iframe");
+  swap.id = "s-lazy-swap";
+  swap.loading = "lazy";
+  swap.src = same + "s-lazy-swap-1";
+  far.appendChild(swap);
+  swap.src = same + "s-lazy-swap-2";
+  swap.setAttribute("src", same + "s-lazy-swap-3");
+  await sleep(100);
+  L("s-lazy-swap loads while lazy", lazyLoadsOf("s-lazy-swap"));
+  const swapDone = loaded(swap);
+  swap.loading = "eager";
+  L("s-lazy-swap eager", await swapDone, docOf(swap));
+  // a pending one removed, then inserted near the viewport: it loads there, once
+  const moved = document.createElement("iframe");
+  moved.id = "s-lazy-moved";
+  moved.loading = "lazy";
+  moved.src = same + "s-lazy-moved";
+  far.appendChild(moved);
+  moved.remove();
+  await sleep(100);
+  L("s-lazy-moved loads while removed", lazyLoadsOf("s-lazy-moved"));
+  const movedDone = loaded(moved);
+  document.body.insertBefore(moved, document.getElementById("spacer"));
+  L("s-lazy-moved near", await movedDone, docOf(moved));
 
   // changes to one frame: src as a property and as an attribute, srcdoc set and removed, another
   // origin of the site, another site; the frame's window stays one object
@@ -131,8 +173,21 @@
   await step("src of another site", () => { u.src = cross + "u-cross"; });
   await step("src back", () => { u.src = same + "u-back"; });
 
+  // a lazy frame at the end of the page, released by scrolling there after the parent's load
+  const scrolled = document.createElement("iframe");
+  scrolled.id = "s-lazy-scroll";
+  scrolled.loading = "lazy";
+  scrolled.src = same + "s-lazy-scroll";
+  document.body.appendChild(scrolled);
+  await sleep(100);
+  L("s-lazy-scroll loads before the scroll", lazyLoadsOf("s-lazy-scroll"));
+  const scrolledDone = loaded(scrolled);
+  window.scrollTo(0, document.documentElement.scrollHeight);
+  L("s-lazy-scroll after the scroll", await scrolledDone, docOf(scrolled));
+
   // the documents that ran and the child windows that loaded, once the late ones had time
   await sleep(500);
+  L("lazy loads", [...window.__lazyLoads].map(([id, n]) => id + " " + n).sort().join(","));
   L("ran", window.__ran.slice().sort().join(","));
   L("child loads", window.__childLoads.slice().sort().join(","));
   L("done");

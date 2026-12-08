@@ -2950,16 +2950,41 @@
     return { kind: "blank", url: src, label: "frame " + src };
   }
 
-  // Whether a frame's navigation starts now: { load: "now", reason }. `trigger` is what asked:
-  // "insert" or "attribute". Every navigation starts now, as before the lazy-loading plan; the
-  // loading="lazy" and ad-deferral rules come here (tasks 07f02 and ded77).
+  // Whether a frame's navigation starts now or waits: { load: "now" | "defer", reason }. `trigger` is
+  // what asked: "insert" or "attribute". An iframe whose
+  // loading attribute is lazy waits for the viewport (Gecko's HTMLIFrameElement::SetLazyLoading, then
+  // nsGenericHTMLFrameElement::LoadSrc doing nothing while mLazyLoading): every navigation of its
+  // attributes, srcdoc and no src included, as Gecko; not in a document whose scripting is disabled
+  // (Element::MaybeStartLazyLoading). The ad-deferral rule comes here too (task ded77).
+  const isLazyFrame = el => el.localName === "iframe" && el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+    (el.getAttribute("loading") || "").trim().toLowerCase() === "lazy" && !scriptingDisabled();
+  // Whether this window's document has scripting disabled (Document::IsScriptEnabled): a frame
+  // sandboxed without allow-scripts, or inside one, as the sandboxing flags are inherited. The
+  // runtime does not enforce sandboxing (its scripts still run); this is only the lazy-loading
+  // rule's input. The attribute is read now, where Gecko took the flags at the navigation. A frame
+  // whose embedder is in another runtime has no frameElement here: not disabled.
+  function scriptingDisabled() {
+    try {
+      for (let w = global, depth = 0; w && depth < 64; depth++) {
+        const frame = w.frameElement;
+        if (!frame) return false;
+        const sandbox = frame.getAttribute("sandbox");
+        if (sandbox !== null && !/(^|[\t\n\f\r ])allow-scripts([\t\n\f\r ]|$)/i.test(sandbox)) return true;
+        w = frame.ownerDocument.defaultView;
+      }
+    } catch (e) {}
+    return false;
+  }
   function decideFrameNavigation(el, nav, trigger) {
+    if (isLazyFrame(el)) return { load: "defer", reason: "lazy" };
     return { load: "now", reason: "eager" };
   }
 
-  // A frame's navigation, started: srcdoc and URLs in a task (bridge.js fetches a URL); a
-  // javascript: URL's script in a task of the frame's window. At insertion, a frame left at its
-  // initial about:blank fires that document's load at once, as Gecko does. On an attribute change,
+  // A frame's navigation, started: srcdoc and URLs in a task (bridge.js fetches a URL), a URL resolved
+  // against `base`, else the document's base URL now (nsFrameLoader::LoadFrame: the lazy-load
+  // state's base URI first, then the element's; one that does not parse is left to bridge.js, which
+  // drops it); a javascript: URL's script in a task of the frame's window. At insertion, a frame left
+  // at its initial about:blank fires that document's load at once, as Gecko does. On an attribute change,
   // about:blank loads a new, empty about:blank document of this window's origin and fires load,
   // whatever the frame had (a cross-origin document in another runtime, which ends, a same-origin
   // one, or about:blank itself; GAPS B258), as Firefox navigates to it; nothing for an about:blank
@@ -2967,12 +2992,16 @@
   // nor for a removed or empty src.
   // A frame that loads blocks its parent document's load event from now until its own load (the
   // frame's docshell blocks it when its load starts, nsDocShell); loadFrame is handed the unblocking.
-  function startFrameNavigation(el, nav, trigger) {
+  function startFrameNavigation(el, nav, trigger, base) {
     const initial = trigger === "insert";
     if (nav.kind === "srcdoc" || nav.kind === "url") {
       const unblock = global.__mrt.blockOnload(nav.label);
       const html = nav.kind === "srcdoc" ? nav.html : null;
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, html, nav.url, unblock));
+      let url = nav.url;
+      if (nav.kind === "url") {
+        try { url = new URL(url, base || frameBaseURL()).href; } catch (e) {}
+      }
+      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, html, url, unblock));
     } else if (nav.kind === "javascript") {
       runFrameJavascriptURL(el, nav.url, initial);
     } else if (initial) {
@@ -2983,15 +3012,113 @@
     }
   }
 
+  // Each frame element's scheduling state in this window, from its insertion until its removal:
+  // `started`, whether a navigation started since the insertion (a deferred one then starts as an
+  // attribute change, else as the insertion's, with its initial about:blank load event), and
+  // `pending`, the token of its deferred navigation or null, and `base`, the base URL when it was
+  // deferred (HTMLIFrameElement::UpdateLazyLoadState, at SetLazyLoading and BindToTree: a src
+  // changed while pending keeps it), which its URL resolves against when released. A frame has at
+  // most one pending navigation: a new decision replaces it, and the release checks the token.
+  const frameStates = new WeakMap();
+  // The frames whose navigation waits for the viewport, in deferral order: this document's lazy-load
+  // observer (Document::EnsureLazyLoadObserver), registered with the refresh tick as an
+  // IntersectionObserver's document is, so a DOM change, a scroll of the document or of an element,
+  // and a new pending frame make the next tick look at them.
+  const lazyFrames = [];
+  const lazyEntry = { win: global, observers: lazyFrames, update: () => updateLazyFrames() };
+  // DOMIntersectionObserver::CreateLazyLoadObserver: threshold 0, the dom.lazy-loading.margin.*
+  // prefs (600 px on each side) as the scroll margin (dom.lazy-loading.margin.is-scroll), which the
+  // implicit root takes too; __mrtIntersections's margins: the root margin, then the scroll margin
+  const LAZY_MARGINS = [0, 0, 0, 0, 0, 0, 0, 0, 600, 0, 600, 0, 600, 0, 600, 0];
+  function deferFrameNavigation(el, state) {
+    if (!state.pending) state.base = frameBaseURL();
+    const token = {};
+    state.pending = token;
+    if (!lazyFrames.includes(el)) lazyFrames.push(el);
+    if (!isWorker && !intersectionObservers.docs.includes(lazyEntry)) intersectionObservers.docs.push(lazyEntry);
+    intersectionObservers.scheduled = true;
+  }
+  // a frame's pending navigation dropped (released, removed, or no longer deferred)
+  function dropPendingFrame(el, state) {
+    if (state) { state.pending = null; state.base = null; }
+    const i = lazyFrames.indexOf(el);
+    if (i >= 0) lazyFrames.splice(i, 1);
+  }
+  // The lazy-load observer's update, at a refresh tick (Document::UpdateIntersections): the pending
+  // frames near the viewport, through the frames' viewports and clips up to the top document as an
+  // IntersectionObserver with the implicit root sees them; a frame with no box (display: none) is
+  // not near. Each is released in a task (NotifyIntersectionObservers, then LazyLoadCallback's
+  // StopLazyLoading(TriggerLoad::Yes)) if it is still the same pending navigation then.
+  function updateLazyFrames() {
+    if (lazyFrames.length === 0) return;
+    const frames = lazyFrames.slice();
+    const g = __mrtIntersections(global.document, null, LAZY_MARGINS, frames);
+    const near = [];
+    frames.forEach((el, i) => {
+      if (g[i * 14 + 9] !== 1) return;
+      const state = frameStates.get(el);
+      if (state && state.pending) near.push([el, state.pending]);
+    });
+    if (near.length === 0) return;
+    global.__mrt.queueTask(() => {
+      for (const [el, token] of near) releaseFrameNavigation(el, token);
+    });
+  }
+  // A deferred navigation starts: the frame's attributes resolved again, so the latest source is the
+  // one that loads, once; nothing if the frame left the document or a newer decision replaced it.
+  function releaseFrameNavigation(el, token) {
+    const state = frameStates.get(el);
+    if (!state || state.pending !== token) return;
+    const base = state.base;
+    dropPendingFrame(el, state);
+    if (!el.isConnected || el.ownerDocument !== global.document || el.contentWindow === null) return;
+    const trigger = state.started ? "attribute" : "insert";
+    state.started = true;
+    startFrameNavigation(el, resolveFrameNavigation(el), trigger, base);
+  }
+  // the base URL of this window's document, which its frames' src resolve against (bridge.js's
+  // documentBase: its first <base href>, else its URL)
+  const frameBaseURL = () => (global.__mrt.documentBase ? global.__mrt.documentBase() : global.document.URL);
   // The one scheduling point for a frame element's attribute navigations (see above).
   function scheduleFrameNavigation(el, trigger) {
+    let state = frameStates.get(el);
+    if (trigger === "insert" || !state) frameStates.set(el, state = { started: false, pending: null, base: null });
     const nav = resolveFrameNavigation(el);
     const decision = decideFrameNavigation(el, nav, trigger);
-    if (decision.load === "now") startFrameNavigation(el, nav, trigger);
+    if (decision.load === "defer") {
+      deferFrameNavigation(el, state);
+      return;
+    }
+    dropPendingFrame(el, state);
+    state.started = true;
+    startFrameNavigation(el, nav, trigger);
   }
   // the C++ layer's hooks (FramesInserted and FrameAttributeChanged)
   const frameInserted = el => scheduleFrameNavigation(el, "insert");
   const frameSrcChanged = el => scheduleFrameNavigation(el, "attribute");
+  // An iframe's loading attribute changed while it has a window. Leaving lazy releases its pending
+  // navigation now (HTMLIFrameElement::AfterSetAttr's StopLazyLoading(TriggerLoad::Yes)). Becoming
+  // lazy only defers its next navigation: Gecko also marks the loaded frame lazy and loads its src
+  // again when it nears the viewport, which is not done here.
+  function frameLoadingChanged(el) {
+    const state = frameStates.get(el);
+    if (state && state.pending && !isLazyFrame(el)) releaseFrameNavigation(el, state.pending);
+  }
+  // (bridge.js's navigateTo, in the frame's window) the frame's own window navigates, other than a
+  // reload: a pending navigation of its attributes is dropped, not started (nsDocShell::InternalLoad's
+  // StopLazyLoading(TriggerLoad::No), before its same-document navigations too)
+  function frameWindowNavigates(el) {
+    dropPendingFrame(el, frameStates.get(el));
+  }
+  // (bridge.js's frameRemoved) the frame left this window's document: its pending navigation goes
+  // with it (UnbindFromTree's LazyLoadingElementUnbindFromTree); an insertion decides again
+  function frameDetached(el) {
+    dropPendingFrame(el, frameStates.get(el));
+    frameStates.delete(el);
+  }
+  // the page woke (show): the frames still pending are looked at by the next tick, as the viewport
+  // or the layout may have changed while the page had no tick
+  const lazyFramesWake = () => { if (lazyFrames.length > 0) intersectionObservers.scheduled = true; };
   // whether an about:blank URL with a fragment differs from the frame's about:blank document's URL
   // only in its fragment (a frame in another runtime has no document here)
   function blankFragmentOnly(el, url) {
@@ -3526,6 +3653,9 @@
     preventExecution,
     frameInserted,
     frameSrcChanged,
+    frameLoadingChanged,
+    frameDetached,
+    frameWindowNavigates,
     loadFrame,
     // a frame's window, after its document changed: its URL (bridge.js knows URLs)
     frameNavigated(url) {},
@@ -3555,6 +3685,7 @@
       __mrtEachWindow("windowShown");
     },
     windowShown() {
+      lazyFramesWake();
       visibility.batches.delete(global);
       visibility.gates.delete(global);
       addTimer(() => {

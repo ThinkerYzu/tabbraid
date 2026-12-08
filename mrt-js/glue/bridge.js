@@ -7120,6 +7120,8 @@
     if (base) { try { return new URL(resolve(base.getAttribute("href"), pageURL.href)).href; } catch (e) {} }
     return pageURL.href;
   }
+  // (prelude.js resolves a frame's src against it: Node.baseURI here is the document's URL alone)
+  global.__mrt.documentBase = documentBase;
   // Trusted Types' pre-navigation check of a javascript: URL in the window that starts the navigation
   // (nsDocShell::PerformTrustedTypesPreNavigationCheck, sink "Location href"): the URL, its script
   // converted by the default policy where the document requires Trusted objects, or null when an
@@ -7178,6 +7180,16 @@
     const rawTarget = opts.target || "";
     const target = rawTarget.toLowerCase();
     const newWindow = target && target !== "_self" && target !== "_top" && target !== "_parent" && rawTarget !== contextNames.byWindow.get(global);
+    // a frame's window navigating itself (not a reload) cancels its element's pending lazy
+    // navigation (prelude.js's frameWindowNavigates)
+    // (a parent this window cannot reach has no frameElement here, or throws: nothing to cancel)
+    if (isFrameWindow && !newWindow && target !== "_top" && target !== "_parent" && !opts.reload) {
+      try {
+        const el = global.frameElement;
+        const parentMrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
+        if (parentMrt && parentMrt.frameWindowNavigates) parentMrt.frameWindowNavigates(el);
+      } catch (e) {}
+    }
     // a javascript: URL: its script runs in a task, in this window (DESIGN "javascript: URLs", B296)
     if (url.protocol === "javascript:") {
       if (newWindow) return refuseNavigation(url.href, "a new javascript: window is not supported");
@@ -13223,8 +13235,9 @@
   objectAssign(global.__mrt, {
     // (the C++ layer's RemoveChildNode, B249) a frame element left its document: its browsing
     // context is discarded (nsFrameLoader::Destroy from UnbindFromTree), so the runtime of its
-    // cross-origin document ends as a replaced one does, and an open still queued is dropped
-    frameRemoved(el) { replaceCrossOriginFrame(el); },
+    // cross-origin document ends as a replaced one does, an open still queued is dropped, and a
+    // deferred navigation (prelude.js's frameDetached) is discarded
+    frameRemoved(el) { global.__mrt.frameDetached(el); replaceCrossOriginFrame(el); },
     // (the C++ layer's CloseWindow) this window is gone, a removed frame's or a navigated one's: the
     // cross-origin frames it opened go with it
     windowClosed() {

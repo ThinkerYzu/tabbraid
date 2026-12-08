@@ -3883,7 +3883,7 @@ static void EventAttrChanged(JSContext* cx, uint32_t self, const std::string& ns
 
 // The hooks of a change of an attribute in no namespace: the frame's and image's loads.
 static void AttrChangedHooks(uint32_t self, const std::string& name) {
-  if ((name == "src" || name == "srcdoc" || name == "name") && !tJs->windows.empty()) FrameAttributeChanged(self, name);
+  if ((name == "src" || name == "srcdoc" || name == "name" || name == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, name);
   if (name == "src") ImageSrcChanged(self);
 }
 
@@ -4128,7 +4128,7 @@ static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   if (old) EnqueueAttributeChanged(self, ns, local, std::move(old), std::nullopt);
   if (old && ns.empty() && local == "src") ImageSrcChanged(self);
   // (a removed srcdoc loads the frame's src: HTMLIFrameElement::AfterMaybeChangeAttr's LoadSrc)
-  if (old && ns.empty() && (local == "name" || local == "srcdoc") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
+  if (old && ns.empty() && (local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
   if (old) EventAttrChanged(cx, self, ns, local, std::nullopt);
 }
 NATIVE(Element_removeAttribute) {
@@ -9400,14 +9400,17 @@ static void FramesInserted(JSContext* cx, uint32_t aRoot) {
 // A frame element's src or srcdoc changed while it has a window: it navigates (Gecko's
 // nsGenericHTMLFrameElement::AfterSetAttr calls LoadSrc): the parent window's __mrt.frameSrcChanged.
 // Its name, set or removed: the frame's browsing-context name becomes it (AfterSetAttr's
-// BrowsingContext::SetName): the parent window's __mrt.frameNameChanged.
+// BrowsingContext::SetName): the parent window's __mrt.frameNameChanged. Its loading attribute, set
+// or removed: a lazy navigation may be released (HTMLIFrameElement::AfterSetAttr's StopLazyLoading):
+// the parent window's __mrt.frameLoadingChanged.
 static void FrameAttributeChanged(uint32_t aElement, const std::string& aName) {
   if (!IsFrameElement(aElement) || !OpenWindowOfFrame(aElement)) return;
   JSContext* cx = tJs->cx;
   JS::RootedObject parent(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aElement)));
   JS::RootedValue el(cx);
   if (!parent || !Wrap(cx, aElement, &el)) return;
-  CallWindowHook(cx, parent, aName == "name" ? "frameNameChanged" : "frameSrcChanged", JS::HandleValueArray(el));
+  const char* hook = aName == "name" ? "frameNameChanged" : aName == "loading" ? "frameLoadingChanged" : "frameSrcChanged";
+  CallWindowHook(cx, parent, hook, JS::HandleValueArray(el));
 }
 
 // Frame element `aFrame` left its document: its embedding window's __mrt.frameRemoved (bridge.js
