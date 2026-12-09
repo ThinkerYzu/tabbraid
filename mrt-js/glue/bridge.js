@@ -1318,7 +1318,7 @@
             resolve(null); return;
           }
           const response = id ? bridge(op, {call: "poll", id}) : initial;
-          if (response?.job) { due = nextPoll(started, due); global.__mrt.queueDue(poll, due); return; }
+          if (response?.job) { due = nextPoll(started, due); global.__mrt.queueNetworkPoll(poll, due); return; }
           // Legacy measuring/privileged bridge long polls still have no late delivery.
           if (response?.pending) return;
           // A live job's answer settles the request in the task that saw it, as Firefox's response
@@ -1329,7 +1329,7 @@
           else afterNetwork(response, () => resolve(response));
         } catch (error) { reject(error); }
       };
-      if (id) global.__mrt.queueAt(poll, clockNow()); else poll();
+      if (id) global.__mrt.queueNetworkPoll(poll, clockNow()); else poll();
     });
   }
   function fetch(input, init = {}) {
@@ -7027,17 +7027,58 @@
     clearMeasures(name) { clearUserEntries(name === undefined ? undefined : String(name), "measure"); },
     clearResourceTimings() {}, setResourceTimingBufferSize() {}, toJSON() { return {}; },
   });
-  // Gecko's IdleDeadline::TimeRemaining: what is left of an idle period of at most 50 ms that began
-  // when the callback was called, counted down while the callback works. Pages loop on it to cut
-  // their idle work into slices (Google Search's diagnostics walk every rule of every sheet while
-  // timeRemaining() > 5); a deadline that stayed at 50 ran all of it in one task and held the page
-  // for minutes (B225). Counted on the wall clock, bridge waits included.
+  // IdleDeadline counts down on the wall clock, including bridge waits (B225).
+  // A timeout runs the same request with no idle budget, through the normal timer queue.
   const idleWallNow = Date.now;
-  define(global, "requestIdleCallback", cb => setTimeout(() => {
-    const deadline = idleWallNow() + 50;
-    cb({ didTimeout: false, timeRemaining: () => mathMin(50, mathMax(0, deadline - idleWallNow())) });
-  }, 1));
-  define(global, "cancelIdleCallback", id => clearTimeout(id));
+  const idleDeadlines = share("idleDeadlines", () => new WeakMap());
+  const idleDeadlineState = deadline => {
+    const state = idleDeadlines.get(deadline);
+    if (!state) throw new TypeError("Object does not implement interface IdleDeadline.");
+    return state;
+  };
+  const IdleDeadline = function IdleDeadline() { throw new TypeError("Illegal constructor."); };
+  const idleDeadlineMembers = {
+    get didTimeout() { return idleDeadlineState(this).didTimeout; },
+    timeRemaining() { return mathMax(0, idleDeadlineState(this).end - idleWallNow()); },
+  };
+  for (const [key, descriptor] of objectEntries(objectGetOwnPropertyDescriptors(idleDeadlineMembers))) {
+    defineOwn(IdleDeadline.prototype, key, descriptor);
+  }
+  defineOwn(IdleDeadline.prototype, Symbol.toStringTag, { value: "IdleDeadline", configurable: true });
+  define(global, "IdleDeadline", IdleDeadline);
+  const idleRequests = new Map();
+  let idleHandle = 0;
+  let idlePeriodEnd = 0;
+  const cancelIdleRequest = handle => {
+    const request = idleRequests.get(handle);
+    if (!request) return;
+    idleRequests.delete(handle);
+    global.__mrt.cancelTask(request.idle);
+    global.__mrt.cancelTask(request.timeout);
+  };
+  define(global, "requestIdleCallback", (callback, options = null) => {
+    if (typeof callback !== "function") throw new TypeError("Window.requestIdleCallback: Argument 1 is not callable.");
+    if (options != null && typeof options !== "object" && typeof options !== "function") {
+      throw new TypeError("Window.requestIdleCallback: Argument 2 is not an object.");
+    }
+    const timeout = options?.timeout;
+    const delay = timeout === undefined ? undefined : mathMin(timeout >>> 0, 2147483647);
+    const handle = ++idleHandle;
+    const run = (budget, didTimeout) => {
+      cancelIdleRequest(handle);
+      const deadline = brand(objectCreate(IdleDeadline.prototype));
+      const end = idleWallNow() + budget;
+      idleDeadlines.set(deadline, { end, didTimeout });
+      if (!didTimeout) idlePeriodEnd = end;
+      try { global.__mrt.callPage(callback, undefined, [deadline]); }
+      finally { idlePeriodEnd = 0; }
+    };
+    const idle = global.__mrt.queueIdleTask(budget => run(budget, false), mathMax(0, idlePeriodEnd - idleWallNow()));
+    const timer = delay === undefined ? undefined : global.__mrt.queueTimeout(() => run(0, true), delay, true);
+    idleRequests.set(handle, { idle, timeout: timer });
+    return handle;
+  });
+  define(global, "cancelIdleCallback", handle => cancelIdleRequest(handle >>> 0));
 
   // custom elements: window.customElements is native (glue/mrt_js.cpp, Gecko's CustomElementRegistry)
 

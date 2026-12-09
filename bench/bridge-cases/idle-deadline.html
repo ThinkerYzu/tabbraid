@@ -8,13 +8,28 @@
 // task and held the page.
 window.__log = [];
 function check(name, ok) { __log.push(name + ' ' + !!ok); }
+let timedOut = false;
+const canceled = requestIdleCallback(() => __log.push('canceled callback ran'), {timeout: 0});
+cancelIdleCallback(canceled);
+let timerRan = false;
+setTimeout(() => {
+  timerRan = true;
+  const end = Date.now() + 12;
+  while (Date.now() < end);
+}, 0);
+requestIdleCallback(d => {
+  timedOut = true;
+  check('timeout after runnable timer', timerRan);
+  check('expired deadline', d instanceof IdleDeadline && d.didTimeout && d.timeRemaining() === 0);
+}, {timeout: 1});
 requestIdleCallback(d => {
   const first = d.timeRemaining();
-  check('starts at most 50 ms', first > 40 && first <= 50);
+  check('timed request ran first', timedOut);
+  check('starts at most 50 ms', first > 0 && first <= 50);
   check('not timed out', d.didTimeout === false);
   const t0 = Date.now();
   while (Date.now() - t0 < 20);
-  check('counts down while the callback works', d.timeRemaining() <= first - 15);
+  check('counts down while the callback works', d.timeRemaining() <= Math.max(first - 15, 0));
   while (d.timeRemaining() > 5);
   const t1 = Date.now();
   while (Date.now() - t1 < 10);

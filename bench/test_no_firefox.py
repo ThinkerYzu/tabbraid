@@ -309,7 +309,7 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         self.assert_standalone(result, data)
         log = (self.root / "logs" / "idle-deadline.log").read_text()
         lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
-        self.assertEqual(len(lines), 7, lines)
+        self.assertEqual(len(lines), 10, lines)
         self.assertEqual(lines[-1], "done")
         self.assertTrue(all(line.endswith(" true") for line in lines[:-1]), lines)
 

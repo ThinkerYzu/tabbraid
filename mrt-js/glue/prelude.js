@@ -1286,15 +1286,29 @@
     }
     // a timeout that waits goes behind the others once (twice, the count is wrong: it runs)
     let next = null;
+    let idle = null;
     const waited = new Set();
     for (;;) {
       next = null;
+      idle = null;
+      let nextNonPoll = null;
+      let idleTimeoutDue = false;
       for (const [id, t] of timers) {
         if (windowClosed(t.win)) { timers.delete(id); continue; }
         if (t.frame && visibility.background) continue;
         const at = dueAt(id, t);
+        if (t.idle) {
+          if (!idle || at < idle[2]) idle = [id, t, at];
+          continue;
+        }
         if (!next || runsBefore(at, t, next[2], next[1])) next = [id, t, at];
+        if (!t.networkPoll && (!nextNonPoll || runsBefore(at, t, nextNonPoll[2], nextNonPoll[1]))) nextNonPoll = [id, t, at];
+        if (t.idleTimeout && at <= clock.now) idleTimeoutDue = true;
       }
+      // Poll deadlines say when to check a job, before we know if a response
+      // task exists. Let expired idle timeouts and earlier ready work run
+      // through the normal queue before catching up these speculative polls.
+      if (idleTimeoutDue && next?.[1].networkPoll) next = nextNonPoll;
       if (!next || !timeoutWaits(next[1]) || waited.has(next[0])) break;
       waited.add(next[0]);
       next[1].order = clock.next++;
@@ -1305,7 +1319,16 @@
       for (const [id, t] of timers) if (t.ahead !== undefined && next[1].order < t.ahead) { next = [id, t, t.at]; break; }
     }
     const w = workerTask();
-    if (w && (!next || w.at < next[2])) return [0, w, w.at];
+    if (w && (!next || w.at < next[2])) next = [0, w, w.at];
+    // Idle work uses the gap before the next task. An expired idle timeout
+    // is an ordinary timer and has already been considered above.
+    if (idle) {
+      const at = mathMax(idle[2], clockNow());
+      if (!next || at < next[2]) {
+        idle[1].args[0] = next ? mathMin(50, next[2] - at) : 50;
+        return idle;
+      }
+    }
     return next;
   }
   // A handler that is not a function is a string (or a TrustedScript), compiled when the timer runs
@@ -1334,10 +1357,14 @@
     timers.get(id).page = true;
     return id;
   };
+  const clearTimer = id => {
+    const timer = timers.get(id);
+    if (timer && !timer.idle && !timer.idleTimeout) timers.delete(id);
+  };
   define(global, "setTimeout", (callback, ms, ...args) => pageTimer(addTimer(timerHandler(callback, "setTimeout"), ms, args, false, true)));
   define(global, "setInterval", (callback, ms, ...args) => pageTimer(addTimer(timerHandler(callback, "setInterval"), ms, args, true, true)));
-  define(global, "clearTimeout", id => { timers.delete(id); });
-  define(global, "clearInterval", id => { timers.delete(id); });
+  define(global, "clearTimeout", id => clearTimer(id));
+  define(global, "clearInterval", id => clearTimer(id));
   // an animation frame callback: a timer 16 ms on, marked as a frame's (the refresh tick follows it)
   define(global, "requestAnimationFrame", callback => {
     const id = pageTimer(addTimer(() => callback(clock.now), 16, [], false));
@@ -1345,7 +1372,7 @@
     if (callback !== null && (typeof callback === "object" || typeof callback === "function")) timers.get(id).reportAt = callback;
     return id;
   });
-  define(global, "cancelAnimationFrame", id => { timers.delete(id); });
+  define(global, "cancelAnimationFrame", id => clearTimer(id));
   define(global, "queueMicrotask", callback => { promiseResolve().then(callback); });
   define(global, "performance", { now: clockNow });
 
@@ -3620,9 +3647,10 @@
     queueAt(fn, at) { addTimer(fn, mathMax(0, (Number(at) || 0) - clock.now), [], false); },
     // as queueAt, but a time already past is kept: the task runs among those due by now in its
     // place by due time, not after them (bridge.js receiveResponse's polls, task 79471)
-    queueDue(fn, at) {
+    queueNetworkPoll(fn, at) {
       const id = addTimer(fn, mathMax(0, (Number(at) || 0) - clock.now), [], false), t = timers.get(id);
       if (Number(at) < t.at) t.at = Number(at);
+      t.networkPoll = true;
     },
     // the same, a task of the runtime's own (runtimeTask)
     queueRuntimeAt(fn, at) { runtimeTask(addTimer(fn, mathMax(0, (Number(at) || 0) - clock.now), [], false)); },
@@ -3659,7 +3687,17 @@
     queuePriorityTask(fn, priority, ms = 0) { addTimer(fn, ms, [], false, false, priority); },
     // a timeout of the browser's own (Timeout::Reason::eAbortSignalTimeout): in the window's
     // timeouts, so it waits for the scheduler's tasks as they do, but at nesting level 0, unclamped
-    queueTimeout(fn, ms) { addTimer(fn, ms, [], false, true, PRIORITY_NORMAL, false); },
+    queueTimeout(fn, ms, idleTimeout = false) {
+      const id = addTimer(fn, ms, [], false, true, PRIORITY_NORMAL, false);
+      if (idleTimeout) timers.get(id).idleTimeout = true;
+      return id;
+    },
+    queueIdleTask(fn, ms) {
+      const id = addTimer(fn, ms, [0], false, true, PRIORITY_NORMAL, false);
+      timers.get(id).idle = true;
+      return id;
+    },
+    cancelTask(id) { timers.delete(id); },
     // The JS adapters of the C++ layer's AbortSignal (native_abort.h, task c925a) until dispatch and
     // listener storage are native: its trusted abort event, through this window's dispatch; an event
     // handler attribute of a native interface (onabort), as defineEventHandlers' accessors on a
