@@ -24,7 +24,7 @@ Without a URL the service starts with no page; with one, it opens that page as u
 MCP http://127.0.0.1:41235/mcp token file /home/me/.cache/mini-runtime/sessions/viewer-x1y2/mcp-token
 ```
 
-The service runs until Ctrl+C; closing a page keeps the endpoint, the viewer URL and the profile lock. Pick a fixed port with `--port 8765` when a client configuration should keep working across restarts (the token changes on every launch). Run with a Python that lacks the packages, and `--mcp` stops with the install commands above.
+Press Ctrl+C in the service terminal to stop it. Closing a page keeps the endpoint, the viewer URL and the profile lock. Pick a fixed port with `--port 8765` when a client configuration should keep working across restarts (the token changes on every launch). Run with a Python that lacks the packages, and `--mcp` stops with the install commands above. [Profile lock troubleshooting](viewer.md#profile-already-in-use)
 
 ## Connect over stdio
 

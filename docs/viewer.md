@@ -12,11 +12,19 @@ python3 tools/view.py --port 8765 https://example.com/
 python3 tools/view.py --profile /path/to/another-native-profile https://example.com/
 ```
 
-The default native profile is `${XDG_DATA_HOME:-$HOME/.local/share}/mini-runtime/profiles/default`. It starts empty and does not import a personal Firefox profile. Native cookies, localStorage, IndexedDB and saved permissions persist in its `store/` directory across launches. Live page/JavaScript state, history and sessionStorage last only for the running service. One launcher can use a profile at a time; choose another `--profile` for a concurrent independent session. This directory is a mini-runtime profile, not a Firefox profile.
+The default native profile is `${XDG_DATA_HOME:-$HOME/.local/share}/mini-runtime/profiles/default`. It starts empty and does not import a personal Firefox profile. Native cookies, localStorage, IndexedDB and saved permissions persist in its `store/` directory across launches. Live page/JavaScript state, history and sessionStorage last only for the running service.
 
 Each run writes captures, console/request logs and `report.json` under a new `${XDG_CACHE_HOME:-$HOME/.cache}/mini-runtime/sessions/viewer-*/` directory. The launcher prints the location; no generated state needs to be written into the repository. It ignores inherited benchmark mode/site/evaluator settings. `VIEWER_MEDIA_REPLAY_UNLIMITED` remains available as described below.
 
 For an explicit comparison environment, use `--environment /path/to/recording.json`. Otherwise the built-in environment is used regardless of an inherited `API_ENV`. See [optional environment recording](build.md#recording-the-browser-environment). The sections below also show direct driver commands for benchmark and developer workflows.
+
+### Profile already in use
+
+`view.py` allows one running service per profile. If it reports `Profile already in use`, another service still holds the lock for that profile. Closing the browser tab, clicking **Disconnect**, or closing a page over MCP can leave that service running.
+
+- To reconnect, open the full `VIEWER_URL` printed by the running service, including its token.
+- To relaunch with the same profile, stop the existing service first. Press Ctrl+C in its terminal, or stop it through its service manager if it runs in the background. For a systemd user service named `tabbraid-viewer.service`, run `systemctl --user stop tabbraid-viewer.service`. Then run the launcher again and open the new `VIEWER_URL`. Your stored cookies and site data survive the restart.
+- To run both services at once, launch the second one with `--profile /path/to/another-native-profile`. Each profile has its own cookies and site data.
 
 ### Runtime control
 

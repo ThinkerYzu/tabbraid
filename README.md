@@ -120,7 +120,7 @@ Open the complete printed **`VIEWER_URL`**, including its access token, in your 
 
 Try searching for **Quicksort**, opening its animated sorting image, and closing it with the top-right **X** to return to the article. See [Wikipedia interactions](docs/viewer.md#wikipedia-interactions) for the remaining focus limitation.
 
-The launcher uses the built-in desktop environment and a dedicated native profile. Native cookies and persistent storage survive service restarts. It prints the profile and session-file locations, followed by a **`VIEWER_URL`** with an automatically selected loopback port. Press Ctrl+C in the service terminal to stop it.
+The launcher uses the built-in desktop environment and a dedicated native profile. Native cookies and persistent storage survive service restarts. It prints the profile and session-file locations, followed by a **`VIEWER_URL`** with an automatically selected loopback port. Press Ctrl+C in the service terminal to stop it. If a second launch reports `Profile already in use`, see [how to reconnect or relaunch](docs/viewer.md#profile-already-in-use).
 
 ## Open another page
 
