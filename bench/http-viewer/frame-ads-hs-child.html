@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8"><title>A helper</title>
+<p>helper</p>
+<script>
+// (task a22d1) a hidden helper of frame-ads-handshake.html. ?parent-first: answers the port the
+// parent offers. ?child-first=ID: offers its parent a port with its ID and answers the id it is sent.
+if (location.search.startsWith("?child-first=")) {
+  const ch = new MessageChannel();
+  ch.port1.onmessage = e => ch.port1.postMessage("ack " + e.data);
+  parent.postMessage({ hello: location.search.split("=")[1] }, "*", [ch.port2]);
+} else {
+  addEventListener("message", e => {
+    if (e.data && e.data.offer && e.ports[0]) e.ports[0].postMessage("ack " + e.data.offer);
+  });
+}
+</script>

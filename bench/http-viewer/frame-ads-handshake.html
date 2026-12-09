@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8"><title>Expanded ad frame pilot: hidden helpers</title>
+<style>body{font:15px system-ui;margin:16px}iframe{display:block;width:300px;height:100px;margin:8px 0;border:1px solid #888}
+.far{height:3000px}iframe.none{display:none}iframe.tiny{width:1px;height:1px;border:0;margin:0}</style>
+<p id="state">parent</p>
+<p>Done <output id="done"></output></p>
+<p><button id="show">Show</button></p>
+<iframe id="hs-read" class="none" src="http://127.0.0.1:@PORT@/frame-ads-hs-child.html?parent-first=hs-read"></iframe>
+<iframe id="hs-onload" class="none" src="http://127.0.0.1:@PORT@/frame-ads-hs-child.html?parent-first=hs-onload"></iframe>
+<iframe id="hs-child" class="none" src="http://127.0.0.1:@PORT@/frame-ads-hs-child.html?child-first=hs-child"></iframe>
+<iframe id="hs-show" class="none" src="http://127.0.0.1:@PORT@/frame-ads-hs-child.html?child-first=hs-show"></iframe>
+<div class="far"></div>
+<iframe id="hs-tiny" class="tiny" src="http://127.0.0.1:@PORT@/frame-ads-hs-child.html?child-first=hs-tiny"></iframe>
+<script>
+// Hidden functional frames for the expanded ad frame pilot (task a22d1, bench/test_http_viewer.py
+// test_frame_ad_policy_handshake_expanded and _handshake_off). Each 127.0.0.1 frame is another site
+// than the page's and is display:none or 1x1 far down, as a sign-in, payment or storage helper is;
+// each sets up a MessageChannel with the page. "Done" lists the handshakes that completed.
+//   hs-read    the page reads contentWindow at its load, and posts a port at the frame's load
+//   hs-onload  the page posts a port from the frame's load handler only (no earlier read)
+//   hs-child   the frame posts a port to its parent first (the page never reads the frame)
+//   hs-show    as hs-child, and the Show button makes it visible
+//   hs-tiny    as hs-child, 1x1 far below the viewport
+const $ = id => document.getElementById(id);
+const done = [];
+const finish = id => { done.push(id); done.sort(); $("done").textContent = done.join(","); };
+const offer = f => {
+  const ch = new MessageChannel();
+  ch.port1.onmessage = e => { if (e.data === "ack " + f.id) finish(f.id); };
+  f.contentWindow.postMessage({ offer: f.id }, "*", [ch.port2]);
+};
+addEventListener("message", e => {
+  // a child that speaks first: its port, answered with the frame's id
+  if (e.data && e.data.hello && e.ports[0]) {
+    // (by the id it was given in its URL: reading the frames' windows would release held ones)
+    const port = e.ports[0], id = e.data.hello;
+    port.onmessage = m => { if (m.data === "ack " + id) finish(id); };
+    port.postMessage(id);
+  }
+});
+$("hs-onload").addEventListener("load", e => offer(e.target));
+$("hs-read").addEventListener("load", e => offer(e.target));
+addEventListener("load", () => {
+  $("hs-read").contentWindow;
+  $("state").textContent = "parent loaded";
+});
+$("show").onclick = () => { $("hs-show").style.display = "block"; $("state").textContent = "shown"; };
+</script>

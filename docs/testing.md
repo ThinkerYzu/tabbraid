@@ -266,11 +266,14 @@ The compatibility pair, `test_frame_ad_policy_compat` and `test_frame_ad_policy_
 python3 bench/frame_ad_measure.py --runs 3 --settle 10 --out heavy.json heavy
 python3 bench/frame_ad_measure.py --runs 3 --settle 10 --modes on blank:40 none:40
 python3 bench/frame_ad_measure.py --runs 3 --settle 15 https://www.yahoo.com/
+python3 bench/frame_ad_measure.py --runs 3 --settle 10 --modes off,on,expanded heavy sync
 ```
 
-`python3 bench/test_http_viewer.py -k frame_ad_policy` runs the pilot's fixture checks, including `test_frame_ad_policy_expanded` for `--frame-ad-expanded` (`VIEWER_FRAME_AD_EXPANDED=1`).
+`python3 bench/test_http_viewer.py -k frame_ad_policy` runs the pilot's fixture checks, including `test_frame_ad_policy_expanded` for `--frame-ad-expanded` (`VIEWER_FRAME_AD_EXPANDED=1`). `test_frame_ad_policy_compat_expanded` runs the compatibility path with the expansion. `test_frame_ad_policy_handshake_off` and `_handshake_expanded` cover hidden helper frames that exchange a `MessagePort` with the page. The expanded test records which helpers stay held today, so a fix changes its expected lists.
 
-`heavy` is a local article with 12 ad documents, each with a working script, an image and a nested frame. `blank:N` holds N ad frames far down the page and `none:N` puts N boxes in their place; the page runtime's PSS difference is what the held frames' initial windows cost. A URL case uses `bench/frame-ad-rules/reviewed.json`.
+Mode `expanded` adds `VIEWER_FRAME_AD_EXPANDED` to the rules. Each sample counts decisions by reason and condition (`reasons`) and releases by trigger (`releases`), across the page's runtime and every frame runtime. It also records the ad responses, SafeFrame containers, creative files and interactive embed documents fetched (`ads`). `gpt.rendered` lists the GPT slots the viewer's copy shows resized to a creative. Check it in the `off` runs before comparing ad savings on a GPT page.
+
+`heavy` is a local article with 12 ad documents, each with a working script, an image and a nested frame. `sync` is `heavy` plus 6 cookie-sync frames that no rule matches, 3 `display: none` and 3 1 × 1 at the end of the page, and two sync frames in each ad. `blank:N` holds N ad frames far down the page and `none:N` puts N boxes in their place; the page runtime's PSS difference is what the held frames' initial windows cost. A URL case uses `bench/frame-ad-rules/reviewed.json`.
 
 ## Direct WebGL batches
 

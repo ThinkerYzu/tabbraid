@@ -1852,6 +1852,7 @@ class Runtime(unittest.TestCase):
         ad_policy = "frame_ad_policy" in self._testMethodName
         if ad_policy:
             page = "frame-ads-compat.html" if "_compat" in self._testMethodName else \
+                "frame-ads-handshake.html" if "_handshake" in self._testMethodName else \
                 "frame-ads-expanded.html" if "_expanded" in self._testMethodName else "frame-ads.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
@@ -3084,6 +3085,67 @@ class Runtime(unittest.TestCase):
             self.assertIn(line, nested, "\n".join(nested))
         self.assertFalse([l for l in nested if "release" in l and "id=child-far " in l], nested)
 
+    def frame_ad_handshake(self):
+        """Task a22d1: frame-ads-handshake.html through one path: load, 3 s for the ticks and tasks
+        that would release a held frame, then the Show button. Returns the completed handshakes and
+        the 127.0.0.1 frame requests at each stage, and the policy lines of the runtime's log."""
+        logs = self.root / "logs"
+        got = lambda: sorted(path.split("?")[1] for h, path in self.ad_requests if h.startswith("127.0.0.1") and "?" in path)
+        split = lambda e: sorted(set(e.get("done", {}).get("text", "").split(",")) - {""})
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        loaded = lambda e: e.get("state", {}).get("text") == "parent loaded"
+        batches, elements = self.collect(a, loaded, limit=20)
+        self.assertTrue(loaded(elements), {k: v.get("text") for k, v in elements.items() if k in ("state", "done")})
+        time.sleep(3.0)
+        batches, elements = self.collect(a, lambda e: False, batches, limit=0.5)
+        st = {"loaded": {"done": split(elements), "requests": got()}}
+        self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "show", 1)]})
+        batches, elements = self.collect(a, lambda e: "hs-show" in split(e), batches, limit=10)
+        time.sleep(1.0)
+        batches, elements = self.collect(a, lambda e: False, batches, limit=0.5)
+        st["shown"] = {"done": split(elements), "requests": got()}
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        st["js_errors"] = result["js_errors"]
+        st["policy"] = [l[l.index("frame-policy"):] for l in (logs / "demo.log").read_text().splitlines() if "frame-policy " in l]
+        return st
+
+    def test_frame_ad_policy_handshake_expanded(self):
+        """Task a22d1: frame-ads-handshake.html with the expanded pilot, against _off. Only the helper
+        whose contentWindow the page reads, and the one made visible, load and complete their
+        handshakes. A helper the page waits for through its load handler, or that speaks first, is
+        held for its geometry for good: the expansion's compatibility regression (task a22d1's
+        result; this test pins it, so a fix changes these lists)."""
+        port = self.server.server_port
+        st = self.frame_ad_handshake()
+        self.assertEqual(st["loaded"]["done"], ["hs-read"])
+        self.assertEqual(st["loaded"]["requests"], ["parent-first=hs-read"])
+        self.assertEqual(st["shown"]["done"], ["hs-read", "hs-show"])
+        self.assertEqual(st["shown"]["requests"], ["child-first=hs-show", "parent-first=hs-read"])
+        self.assertEqual(st["js_errors"], 0)
+        u = lambda q: f"url=http://127.0.0.1:{port}/frame-ads-hs-child.html?{q}"
+        log = st["policy"]
+        for line in [f"defer reason=hidden cond=display-none trigger=geometry frame=iframe id=hs-onload {u('parent-first=hs-onload')}",
+                     f"defer reason=hidden cond=display-none trigger=geometry frame=iframe id=hs-child {u('child-first=hs-child')}",
+                     f"defer reason=hidden cond=tiny trigger=geometry frame=iframe id=hs-tiny {u('child-first=hs-tiny')}",
+                     f"release reason=hidden cond=display-none by=access outcome=started frame=iframe id=hs-read {u('parent-first=hs-read')}",
+                     f"release reason=hidden cond=display-none by=visible outcome=started frame=iframe id=hs-show {u('child-first=hs-show')}"]:
+            self.assertIn("frame-policy " + line, log, "\n".join(log))
+        self.assertFalse([l for l in log if "release" in l and ("id=hs-onload " in l or "id=hs-child " in l or "id=hs-tiny " in l)], log)
+
+    def test_frame_ad_policy_handshake_off(self):
+        """Task a22d1: frame-ads-handshake.html without the pilot, the reference for _expanded: every
+        hidden helper loads at insertion and completes its port handshake with the page, whoever
+        speaks first."""
+        st = self.frame_ad_handshake()
+        every = ["hs-child", "hs-onload", "hs-read", "hs-show", "hs-tiny"]
+        self.assertEqual(st["loaded"]["done"], every)
+        self.assertEqual(st["shown"]["done"], every)
+        self.assertEqual(st["js_errors"], 0)
+        self.assertEqual(st["policy"], [])
+
     def test_frame_ad_policy_legacy_frame(self):
         """Task ded77: a legacy <frame> of a held ad waits like an iframe, and one of the page's own
         site loads (legacy frames load since GAPS B387, task b4bef)."""
@@ -3243,6 +3305,24 @@ class Runtime(unittest.TestCase):
             self.assertIn("frame-policy " + line, log, "\n".join(log))
         self.assertEqual(len([l for l in log if "release" in l and "id=ad-far " in l]), 1, log)
         self.assertFalse([l for l in log if "release" in l and ("id=ad-never" in l or "id=legacy-ad" in l)], log)
+
+    def test_frame_ad_policy_compat_expanded(self):
+        """Task a22d1: the a9f54 compatibility path with the expanded pilot. Every frame of the fixture
+        is read by page script at insertion or matches a rule, so the expansion adds no hold: the
+        stages, requests and runtimes are those of _compat (the rules alone), with no hidden or
+        ad-runtime line in the page runtime's log."""
+        st = self.frame_ad_compat(True)
+        widgets = ["/widget.html?hidden", "/widget.html?offscreen", "/widget.html?visible"]
+        for name in ("loaded", "woke"):
+            self.assertEqual(st[name]["requests"], widgets, name)
+            self.assertEqual(st[name]["runtimes"], 3, name)
+        final = sorted(widgets + ["/ads/ad.html?" + q for q in ("far", "nested", "reinsert", "sandbox", "swap3")])
+        self.assertEqual(st["step2"]["requests"], final)
+        self.assertEqual(st["step2"]["seen"], sorted(self.FRAME_AD_COMPAT_SEEN))
+        self.assertEqual(st["reconnect"], {"far_remote": True, "never_remote": False})
+        self.assertTrue(st["hibernated"])
+        self.assertEqual(st["js_errors"], 0)
+        self.assertFalse([l for l in st["policy"] if "reason=hidden" in l or "reason=ad-runtime" in l], st["policy"])
 
     def test_frame_ad_policy_compat_off(self):
         """Task a9f54: frame-ads-compat.html without the pilot, the reference for _compat: every

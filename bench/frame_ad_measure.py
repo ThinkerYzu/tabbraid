@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Measure the opt-in ad frame pilot (task a9f54): the same page with the pilot off and on.
+"""Measure the opt-in ad frame pilot (task a9f54): the same page with the pilot off and on, and
+(task a22d1) with its expansion (mode `expanded`: the rules plus VIEWER_FRAME_AD_EXPANDED).
 
 Each run starts the standalone viewer driver (mini_realsites.py, no Firefox) with a fresh profile
 (a cold cache), attaches one viewer at a fixed viewport, and samples twice:
@@ -10,14 +11,20 @@ Each run starts the standalone viewer driver (mini_realsites.py, no Firefox) wit
 Each sample has the requests and bytes the API processes fetched (MRT_NET_TRACE; bytes are
 response bodies as received), the frame runtimes started so far, the live processes, their CPU
 time (the driver's reaped children included) and their PSS, the page runtime's PSS alone, and the
-pilot's decisions (frame-policy lines). Each run also has the time from launch until the viewer has
+pilot's decisions (frame-policy lines of every runtime: `policy` by decision, `reasons` by decision,
+reason and condition, `releases` by trigger), and for live pages the ad server's responses, SafeFrame
+containers, creative files and the interactive embeds' frame documents fetched (`ads`), and the GPT slots
+the viewer's copy shows resized to a creative (`gpt`: Yahoo's masthead and right-side ads). Each run also has the time from launch until the viewer has
 the page's first snapshot (time to usable content) and, for the local fixtures, the time from the
-first scroll to the first ad that had been held running (time to the first usable frame).
+first scroll to the first ad that had been held running (time to the first usable frame), and for
+every page the time from the first scroll to the first frame-policy release (any reason).
 
   python3 bench/frame_ad_measure.py [--runs N] [--rules FILE] [--out FILE] CASE...
 
 A CASE is a URL, or one of the local fixtures: `heavy` (an article with 12 ad slots, each an ad
 document with a script that keeps working, an image and a nested sync frame) and
+`sync` (task a22d1: `heavy` plus what the rules miss: 6 hidden and 1x1 cross-site
+cookie-sync frames of the page, and 2 of each ad's own, one far down and one in view), and
 `blank:N` / `none:N` (N ad frames held far down, against N divs: the residual cost of a held
 frame's initial window). Local fixtures use the test rules (127.0.0.1's /ads/); URLs use --rules
 (default bench/frame-ad-rules/reviewed.json).
@@ -42,6 +49,15 @@ HERE = Path(__file__).resolve().parent
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 VIEWPORT = [1280, 800]
+# (task a22d1) what a live page's ads fetched, by URL: Google Ad Manager's ad responses, SafeFrame
+# containers, and creative files (Google's image and HTML5 creatives, and DoubleClick's media host)
+ADS = {"ad_responses": r"//securepubads\.g\.doubleclick\.net/gampad/ads\b",
+       "safeframes": r"\.safeframe\.googlesyndication\.com/",
+       "creatives": r"//(tpc\.googlesyndication\.com/(simgad|sadbundle|pimgad)|s0\.2mdn\.net/)",
+       # the interactive embeds' frame documents: a YouTube player, Google sign-in, Stripe's fields
+       "youtube_embed": r"//www\.youtube(-nocookie)?\.com/embed/",
+       "google_signin": r"//accounts\.google\.com/gsi/(iframe|button)",
+       "stripe_fields": r"//js\.stripe\.com/v3/elements-inner"}
 
 AD_SCRIPT = "\n".join(["// filler: an ad library's bytes", "/*" + "x" * 120_000 + "*/",
     "let n = 0; const box = document.getElementById('ad');",
@@ -63,9 +79,30 @@ def heavy_page(port):
 
 
 def heavy_ad(port, query):
-    return (f"<!doctype html><meta charset=utf-8><body style=margin:0><p id=ad>ad</p><img src=/ads/pixel.gif?{query}>"
+    # (task a22d1, `sync`) an ad's own cookie-sync frames, to another site than its own: one in view
+    # (1x1) and one below its fold, which the expanded pilot holds as frames of an ad's runtime
+    syncs = "" if not query.startswith("sync-") else (
+        f"<iframe src=http://localhost:{port}/sync/frame.html?{query}-a width=1 height=1 style=border:0></iframe>"
+        f"<div style=height:2000px></div><iframe src=http://localhost:{port}/sync/frame.html?{query}-b width=1 height=1 style=border:0></iframe>")
+    return (syncs + f"<!doctype html><meta charset=utf-8><body style=margin:0><p id=ad>ad</p><img src=/ads/pixel.gif?{query}>"
             f"<iframe src=http://127.0.0.1:{port}/ads/sync.html?{query} width=1 height=1 style=border:0></iframe>"
             f"<script src=/ads/lib.js?{query}></script><script>top.postMessage({{ran: '{query}'}}, '*')</script>")
+
+
+def sync_page(port):
+    """`heavy` plus the cookie-sync frames that match no rule (task a22d1): 3 display:none and 3 1x1
+    frames of another site (127.0.0.1's /sync/), each with a script, an image and a pixel"""
+    sync = lambda n, style: f'<iframe src="http://127.0.0.1:{port}/sync/frame.html?page-{n}" style="{style}"></iframe>'
+    hidden = "".join(sync(n, "display:none") for n in range(3))
+    tiny = "".join(sync(n, "width:1px;height:1px;border:0") for n in range(3, 6))
+    # hidden ones at the top, 1x1 ones appended at the end of the body, as sync scripts do
+    return (heavy_page(port).replace("<h1 id=state>article</h1>", "<h1 id=state>article</h1>" + hidden) + tiny) \
+        .replace("/ads/heavy.html?", "/ads/heavy.html?sync-")
+
+
+def sync_frame(port, query):
+    return (f"<!doctype html><meta charset=utf-8><img src=/ads/pixel.gif?sync-{query}>"
+            f"<script src=/ads/lib.js?sync-{query}></script>")
 
 
 def blank_page(port, count, frames):
@@ -90,6 +127,10 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
         elif url.path == "/blank.html":
             q = parse_qs(query)
             data = blank_page(port, int(q["n"][0]), q["kind"][0] == "blank")
+        elif url.path == "/sync.html":
+            data = sync_page(port)
+        elif url.path == "/sync/frame.html":
+            data = sync_frame(port, query)
         elif url.path == "/ads/heavy.html":
             data = heavy_ad(port, query)
         elif url.path == "/ads/sync.html":
@@ -144,7 +185,7 @@ def proc_info(pid):
 
 
 class Run:
-    def __init__(self, url, rules, tmp, label):
+    def __init__(self, url, rules, tmp, label, expanded=False):
         self.root = Path(tmp)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
@@ -155,6 +196,8 @@ class Run:
                    REALSITE_ARGS="--console", MRT_NET_TRACE="1")
         if rules:
             env["VIEWER_FRAME_AD_RULES"] = str(rules)
+        if expanded:
+            env["VIEWER_FRAME_AD_EXPANDED"] = "1"
         self.label = label
         self.stderr = open(self.root / "driver.log", "w")
         self.t0 = time.monotonic()
@@ -225,19 +268,62 @@ class Run:
     def idle(self, seconds):
         self.wait(lambda: False, seconds)
 
+    def gpt_slots(self):
+        """(task a22d1) Google Ad Manager's slot frames in the viewer's copy (id google_ads_iframe_*):
+        how many there are, and which GPT resized from its 1x1 placeholder to a creative's size (its
+        style's width and height, set when the creative rendered), by slot name"""
+        attrs = {}
+        def walk(spec):
+            if isinstance(spec, dict):
+                if spec.get("n") == "iframe":
+                    attrs[spec["i"]] = dict(a[:2] for a in spec.get("a", []) if len(a) > 1)
+                for c in spec.get("c", []) + [spec.get("r"), spec.get("f")]:
+                    walk(c)
+        for b in self.batches:
+            for op in b["ops"]:
+                if op[0] == "c":
+                    for spec in op[2]:
+                        walk(spec)
+                elif op[0] == "rf":
+                    walk(op[2])
+                elif op[0] == "a" and op[1] in attrs:
+                    attrs[op[1]] = dict(a[:2] for a in op[2] if len(a) > 1)
+        slots = {a["id"].rsplit("/", 1)[-1]: a.get("style", "") for a in attrs.values() if a.get("id", "").startswith("google_ads_iframe_")}
+        sized = {}
+        for name, style in slots.items():
+            m = re.search(r"width: (\d+)px; height: (\d+)px", style)
+            if m and int(m.group(1)) > 1:
+                sized[name] = f"{m.group(1)}x{m.group(2)}"
+        return {"slots": len(slots), "rendered": sized}
+
+    def policy_lines(self):
+        """The frame-policy lines of the page's runtime and of every frame runtime (ad-runtime holds)"""
+        logs = self.root / "logs"
+        return [l[l.index("frame-policy ") + 13:] for p in [logs / "demo.log", *sorted(logs.glob("demo-frame*.log"))] if p.exists()
+                for l in p.read_text(errors="replace").splitlines() if "frame-policy " in l]
+
     def sample(self):
         logs = self.root / "logs"
         requests = bytes_ = 0
+        ads = {k: [0, 0] for k in ADS}
         for api in logs.glob("*-api-*.log"):
-            for m in re.finditer(r"^net-trace \S+ .* bytes (\d+)$", api.read_text(errors="replace"), re.M):
+            for m in re.finditer(r"^net-trace \S+ (\S+) .* bytes (\d+)$", api.read_text(errors="replace"), re.M):
                 requests += 1
-                bytes_ += int(m.group(1))
+                bytes_ += int(m.group(2))
+                for k, pattern in ADS.items():
+                    if re.search(pattern, m.group(1)):
+                        ads[k][0] += 1
+                        ads[k][1] += int(m.group(2))
         procs = {pid: proc_info(pid) for pid in children(self.proc.pid)}
         procs = {pid: p for pid, p in procs.items() if p}
         driver = proc_info(self.proc.pid)
         pids = self.call("runtimes")
         page_pid = pids[0]["pid"] if pids else None
-        policy = [l[l.index("frame-policy") + 13:].split()[0] for l in self.log().splitlines() if "frame-policy " in l]
+        lines = self.policy_lines()
+        policy = [l.split()[0] for l in lines]
+        field = lambda l, k: next((w[len(k) + 1:] for w in l.split() if w.startswith(k + "=")), None)
+        reasons = [" ".join(x for x in (l.split()[0], field(l, "reason"), field(l, "cond")) if x) for l in lines if l.split()[0] != "access"]
+        releases = [field(l, "by") for l in lines if l.split()[0] == "release"]
         return {"t": round(time.monotonic() - self.t0, 2), "requests": requests, "bytes": bytes_,
                 "frame_runtimes": len(list(logs.glob("demo-frame*.log"))),
                 "live_runtimes": sum(1 for p in procs.values() if p["name"].startswith("realsite")),
@@ -245,7 +331,11 @@ class Run:
                 "driver_cpu_s": round(driver["cpu"], 2) if driver else None,
                 "pss_mb": round(sum(p["pss_kb"] for p in procs.values()) / 1024, 1),
                 "page_pss_mb": round(procs[page_pid]["pss_kb"] / 1024, 1) if page_pid in procs else None,
-                "policy": {k: policy.count(k) for k in sorted(set(policy))}}
+                "policy": {k: policy.count(k) for k in sorted(set(policy))},
+                "reasons": {k: reasons.count(k) for k in sorted(set(reasons))},
+                "releases": {k: releases.count(k) for k in sorted(set(releases))},
+                "ads": {k: {"requests": n, "kb": round(b / 1024)} for k, (n, b) in ads.items()},
+                "gpt": self.gpt_slots()}
 
     def scroll(self, y, task):
         """Scroll the page's copy to `y`, as the viewer does (after the page's last scroll)."""
@@ -282,10 +372,10 @@ class Run:
         self.stderr.close()
 
 
-def measure(url, rules, label, settle, steps, step_s, height):
+def measure(url, rules, label, settle, steps, step_s, height, expanded=False):
     with tempfile.TemporaryDirectory(prefix="mrt-ad-measure-", dir=os.environ.get("TMPDIR"),
                                      delete=not os.environ.get("FRAME_AD_MEASURE_KEEP")) as tmp:
-        run = Run(url, rules, tmp, label)
+        run = Run(url, rules, tmp, label, expanded)
         try:
             run.attach()
             # usable content: the viewer has the page's copy (its first snapshot with elements)
@@ -295,7 +385,8 @@ def measure(url, rules, label, settle, steps, step_s, height):
             before = run.sample()
             ran_before = run.log().count("ad-ran ")
             t_scroll = time.monotonic()
-            first_release = None
+            first_release = first_policy_release = None
+            releases_before = sum(1 for l in run.policy_lines() if l.startswith("release "))
             for i in range(1, steps + 1):
                 run.scroll(int(height * i / steps), i)
                 end = time.monotonic() + step_s
@@ -303,6 +394,8 @@ def measure(url, rules, label, settle, steps, step_s, height):
                     run.poll()
                     if first_release is None and run.log().count("ad-ran ") > ran_before:
                         first_release = round(time.monotonic() - t_scroll, 2)
+                    if first_policy_release is None and sum(1 for l in run.policy_lines() if l.startswith("release ")) > releases_before:
+                        first_policy_release = round(time.monotonic() - t_scroll, 2)
                     time.sleep(0.1)
             run.idle(settle)
             after = run.sample()
@@ -310,7 +403,7 @@ def measure(url, rules, label, settle, steps, step_s, height):
             run.stop()
         result = json.loads((run.root / "result.json").read_text()).get("demo", {}) if (run.root / "result.json").exists() else {}
         return {"label": label, "load_seen": loaded, "t_load_s": t_load, "before": before, "after": after,
-                "first_ad_after_scroll_s": first_release, "js_errors": result.get("js_errors"), "reattached": run.navigations, "reattached_at": run.reattached_at, "media_queries": run.media_queries, "webgl_jobs": run.webgl_jobs,
+                "first_ad_after_scroll_s": first_release, "first_release_after_scroll_s": first_policy_release, "js_errors": result.get("js_errors"), "reattached": run.navigations, "reattached_at": run.reattached_at, "media_queries": run.media_queries, "webgl_jobs": run.webgl_jobs,
                 "hibernations": len(result.get("interactive_hibernations") or []), "navigations": result.get("navigations"), "exit": run.proc.returncode}
 
 
@@ -323,7 +416,7 @@ def main():
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--step-s", type=float, default=1.5)
     ap.add_argument("--height", type=int, default=12000, help="the scroll path's end (px)")
-    ap.add_argument("--modes", default="off,on")
+    ap.add_argument("--modes", default="off,on", help="off, on (the rules) and expanded, comma-separated")
     ap.add_argument("--out")
     args = ap.parse_args()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixtures)
@@ -336,6 +429,8 @@ def main():
         for case in args.cases:
             if case == "heavy":
                 url, rules = f"http://localhost:{port}/heavy.html", test_rules
+            elif case == "sync":
+                url, rules = f"http://localhost:{port}/sync.html", test_rules
             elif case.startswith(("blank:", "none:")):
                 kind, n = case.split(":")
                 url, rules = f"http://localhost:{port}/blank.html?n={n}&kind={kind}", test_rules
@@ -343,8 +438,8 @@ def main():
                 url, rules = case, Path(args.rules)
             for run in range(args.runs):
                 for mode in args.modes.split(","):
-                    r = measure(url, rules if mode == "on" else None, f"{case} {mode} #{run + 1}",
-                                args.settle, args.steps, args.step_s, args.height)
+                    r = measure(url, rules if mode in ("on", "expanded") else None, f"{case} {mode} #{run + 1}",
+                                args.settle, args.steps, args.step_s, args.height, mode == "expanded")
                     r.update(case=case, mode=mode, run=run + 1)
                     print(json.dumps(r), flush=True)
                     out.append(r)
