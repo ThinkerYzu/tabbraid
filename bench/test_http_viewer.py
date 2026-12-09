@@ -1851,7 +1851,8 @@ class Runtime(unittest.TestCase):
         # (task ded77) the ad frame pilot: a same-site /ads/ frame on a second localhost port
         ad_policy = "frame_ad_policy" in self._testMethodName
         if ad_policy:
-            page = "frame-ads-compat.html" if "_compat" in self._testMethodName else "frame-ads.html"
+            page = "frame-ads-compat.html" if "_compat" in self._testMethodName else \
+                "frame-ads-expanded.html" if "_expanded" in self._testMethodName else "frame-ads.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName in ("test_modes", "test_browser_modes"):
@@ -1878,7 +1879,7 @@ class Runtime(unittest.TestCase):
         self.thread.start()
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
-               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "VIEWER_FRAME_AD_RULES", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
+               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
         # Acceptance can select SDK-built/relocated binaries while all page/profile state stays isolated.
         for key in ("REALSITE_BIN", "API_BIN"):
             if os.environ.get(key):
@@ -1980,6 +1981,8 @@ class Runtime(unittest.TestCase):
             (self.root / "ad-rules.json").write_text(json.dumps({"rules": [
                 {"id": "test-ads", "host": "127.0.0.1", "path": "/ads/"}, {"id": "local-ads", "host": "localhost", "path": "/ads/"}]}))
             env["VIEWER_FRAME_AD_RULES"] = str(self.root / "ad-rules.json")
+            if "_expanded" in self._testMethodName:
+                env["VIEWER_FRAME_AD_EXPANDED"] = "1"
         if self._testMethodName == "test_media_replay_unlimited":
             env["VIEWER_MEDIA_REPLAY_UNLIMITED"] = "1"
         elif self._testMethodName == "test_media_replay_quota_with_zero":
@@ -3009,6 +3012,77 @@ class Runtime(unittest.TestCase):
         # the lazy frame keeps the standard rule: deferred as lazy, never as an ad, not released
         self.assertFalse([l for l in log if "id=ad-lazy" in l and "reason=ad" in l], log)
         self.assertFalse([l for l in log if "release" in l and ("id=ad-far2" in l or "id=ad-lazy" in l)], log)
+
+    def test_frame_ad_policy_expanded(self):
+        """Task f07c5: the expanded pilot (VIEWER_FRAME_AD_EXPANDED) on frame-ads-expanded.html. A
+        cross-site frame that is display:none or 1x1 out of view waits ("hidden", decided at the tick
+        that would open its runtime) and loads when it becomes visible, or when the page reads its
+        content (a helper it talks to), its latest src once; the visible, in-view 1x1, eager and
+        same-site ones load at once, and one read before the first layout is never held. An ad's
+        runtime holds its own frames ("ad-runtime", the rule inherited across two runtimes) until
+        they near its viewport."""
+        port, port2 = self.server.server_port, self.server2.server_port
+        logs = self.root / "logs"
+        got = lambda host: sorted(path.split("?")[1] for h, path in self.ad_requests if h.startswith(host) and "?" in path)
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        loaded = lambda e: e.get("state", {}).get("text") == "parent loaded" and \
+            {"helper", "helper-early"} <= set(e.get("echo", {}).get("text", "").split(","))
+        batches, elements = self.collect(a, loaded, limit=20)
+        self.assertTrue(loaded(elements), {k: v.get("text") for k, v in elements.items() if k in ("state", "ran", "echo")})
+        time.sleep(2.0)  # (ticks and tasks that would release a held frame; the nested runtimes)
+        batches, elements = self.collect(a, lambda e: False, batches, limit=0.5)
+        self.assertEqual(got("127.0.0.1"), ["grandchild", "helper", "helper-early", "nest", "none-eager", "tiny-near", "visible"])
+        self.assertEqual(got("localhost"), ["child-near", "none-same"])
+        self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "more", 1)]})
+        more = lambda e: {"none-show", "none-switch3", "tiny-far"} <= set(e.get("ran", {}).get("text", "").split(","))
+        batches, elements = self.collect(a, more, batches)
+        self.assertTrue(more(elements), elements["ran"]["text"])
+        time.sleep(1.0)
+        self.assertEqual(got("127.0.0.1"), ["grandchild", "helper", "helper-early", "nest", "none-eager", "none-show",
+                                            "none-switch3", "tiny-far", "tiny-near", "visible"])
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0)
+        policy = lambda path: [line[line.index("frame-policy"):] for line in path.read_text().splitlines() if "frame-policy " in line]
+        log = policy(logs / "demo.log")
+        w = lambda q: f"url=http://127.0.0.1:{port}/widget.html?{q}"
+        expect = [
+            f"frame-policy eager reason=unmatched trigger=insert frame=iframe id=visible {w('visible')}",
+            f"frame-policy eager reason=loading-eager trigger=insert frame=iframe id=none-eager {w('none-eager')}",
+            f"frame-policy defer reason=hidden cond=display-none trigger=geometry frame=iframe id=none {w('none')}",
+            f"frame-policy defer reason=hidden cond=display-none trigger=geometry frame=iframe id=helper {w('helper')}",
+            f"frame-policy access reason=hidden cond=display-none via=contentWindow frame=iframe id=helper {w('helper')}",
+            f"frame-policy release reason=hidden cond=display-none by=access outcome=started frame=iframe id=helper {w('helper')}",
+            f"frame-policy defer reason=hidden cond=tiny trigger=geometry frame=iframe id=tiny-far {w('tiny-far')}",
+            f"frame-policy release reason=hidden cond=display-none by=visible outcome=started frame=iframe id=none-show {w('none-show')}",
+            f"frame-policy defer reason=hidden cond=display-none trigger=geometry frame=iframe id=none-switch {w('none-switch3')}",
+            f"frame-policy release reason=hidden cond=display-none by=visible outcome=started frame=iframe id=none-switch {w('none-switch3')}",
+            f"frame-policy release reason=hidden cond=tiny by=visible outcome=started frame=iframe id=tiny-far {w('tiny-far')}",
+            f"frame-policy drop reason=hidden cond=tiny by=removed frame=iframe id=tiny-gone {w('tiny-gone')}",
+            f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=iframe id=ad-nest url=http://127.0.0.1:{port}/ads/ad.html?nest",
+            f"frame-policy release reason=ad rule=test-ads by=viewport outcome=started frame=iframe id=ad-nest url=http://127.0.0.1:{port}/ads/ad.html?nest",
+        ]
+        for line in expect:
+            self.assertIn(line, log, "\n".join(log))
+        # held for geometry only where it applies: never the visible, in-view, eager, same-site or early-read ones
+        for name in ("visible", "tiny-near", "none-eager", "none-same", "helper-early"):
+            self.assertFalse([l for l in log if f"id={name} " in l and "reason=hidden" in l], log)
+        # the switched frame: its held navigation replaced, the latest one released once
+        self.assertEqual(len([l for l in log if "release" in l and "id=none-switch " in l]), 1, log)
+        self.assertFalse([l for l in log if "release" in l and "id=none " in l], log)
+        # the ad's runtime and its child's: each frame held as ad-runtime with the inherited rule
+        nested = [l for p in sorted(logs.glob("demo-frame*.log")) for l in policy(p)]
+        for line in [
+            f"frame-policy defer reason=ad-runtime rule=test-ads trigger=insert frame=iframe id=child-near url=http://localhost:{port2}/widget.html?child-near",
+            f"frame-policy release reason=ad-runtime rule=test-ads by=viewport outcome=started frame=iframe id=child-near url=http://localhost:{port2}/widget.html?child-near",
+            f"frame-policy defer reason=ad-runtime rule=test-ads trigger=insert frame=iframe id=child-far {w('child-far')}",
+            f"frame-policy defer reason=ad-runtime rule=test-ads trigger=insert frame=iframe id=grandchild {w('grandchild')}",
+            f"frame-policy release reason=ad-runtime rule=test-ads by=viewport outcome=started frame=iframe id=grandchild {w('grandchild')}",
+        ]:
+            self.assertIn(line, nested, "\n".join(nested))
+        self.assertFalse([l for l in nested if "release" in l and "id=child-far " in l], nested)
 
     def test_frame_ad_policy_legacy_frame(self):
         """Task ded77: a legacy <frame> of a held ad waits like an iframe, and one of the page's own

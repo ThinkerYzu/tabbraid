@@ -107,6 +107,9 @@ VIEWER_GL_MAX_BATCHES=N  tests: the viewer's WebGL replay journal holds N batche
 VIEWER_FRAME_AD_RULES=FILE  with VIEWER_HTTP: the opt-in ad frame pilot (task ded77, bench/frame_ad_rules.py):
                     a cross-site HTTP(S) frame matching a rule of FILE waits until it nears the viewport
                     or the viewer asks for it (tools/view.py --frame-ad-rules). Off without it.
+VIEWER_FRAME_AD_EXPANDED=1  with VIEWER_FRAME_AD_RULES: the expanded pilot (task f07c5): also holds a
+                    cross-site frame that is display: none or 1 x 1 out of view, and the frames of an
+                    ad's runtime (tools/view.py --frame-ad-expanded).
 VIEWER_MEDIA_REPLAY_UNLIMITED=1  disable HTTP MSE replay byte/command retention quotas.
                     Retained memory can grow without bound; live transport and decoder limits still apply.
                     Startup option; absent or any value other than 1 keeps the bounded default.
@@ -325,6 +328,10 @@ if os.environ.get("VIEWER_FRAME_AD_RULES"):
         FRAME_AD_RULES = frame_ad_rules.load(os.environ["VIEWER_FRAME_AD_RULES"])
     except ValueError as e:
         sys.exit(f"VIEWER_FRAME_AD_RULES: {e}")
+# (task f07c5) the expanded ad frame pilot, on top of the rules
+FRAME_AD_EXPANDED = os.environ.get("VIEWER_FRAME_AD_EXPANDED") == "1"
+if FRAME_AD_EXPANDED and not FRAME_AD_RULES:
+    sys.exit("VIEWER_FRAME_AD_EXPANDED needs VIEWER_FRAME_AD_RULES")
 # a top-level window another page opened (DESIGN "Top-level windows in the HTTP viewer", GAPS B188):
 # the request that opened it and the link to its opener's driver (bench/viewer_windows.py)
 WINDOW = json.loads(os.environ["MRT_WINDOW"]) if VIEWER_HTTP and os.environ.get("MRT_WINDOW") else None
@@ -1438,6 +1445,8 @@ def env_context(rt, viewer):
         # (task ded77) the ad frame pilot's rules, for every runtime (a frame runtime's frames too)
         if FRAME_AD_RULES:
             ctx["frameAdRules"] = FRAME_AD_RULES
+            if FRAME_AD_EXPANDED:
+                ctx["frameAdExpanded"] = True
     if BACKGROUND:
         # the background driver's control records run in the page (bridge.js runControl)
         ctx["driverControl"] = True
@@ -2564,6 +2573,9 @@ class Frames:
         rt.frames.append((fid, url))
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or "")}
+        # (task f07c5) the frame is an ad's, by its embedder's rule: its own frames are held too
+        if FRAME_AD_EXPANDED and isinstance(req.get("adFrame"), str) and req["adFrame"]:
+            rt.navigation["adFrame"] = req["adFrame"]
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
         html_file = os.path.join(OUT_DIR, f"{self.name}-frame{fid}.html")

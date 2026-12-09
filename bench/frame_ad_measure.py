@@ -148,7 +148,7 @@ class Run:
         self.root = Path(tmp)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
-               and k not in ("VIEWER_HTTP", "VIEWER_FRAME_AD_RULES", "NO_FIREFOX", "INTERACTIVE", "DISPLAY", "WAYLAND_DISPLAY")}
+               and k not in ("VIEWER_HTTP", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "NO_FIREFOX", "INTERACTIVE", "DISPLAY", "WAYLAND_DISPLAY")}
         env.update(VIEWER_HTTP="127.0.0.1:0", FIREFOX_BIN="/nonexistent/firefox", ONLY="demo",
                    EXTRA_SITES=json.dumps({"demo": url}), REALSITES_PROFILE=str(self.root / "profile"),
                    MINI_OUT=str(self.root / "result.json"), MINI_DIR=str(self.root / "logs"),

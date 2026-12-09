@@ -6,4 +6,21 @@
 // a9f54) answers a message with an echo, as a widget the page talks to
 top.postMessage({ ran: location.search.slice(1) }, "*");
 addEventListener("message", e => { if (e.data && e.data.ping) e.source.postMessage({ echo: e.data.ping }, "*"); });
+// (task f07c5) in the expanded pilot's fixture an ad makes frames of its own: "nest" one in view of
+// another site and one far down of its own site, "child-near" one in view (frame-ads-expanded.html)
+const nested = (id, src, far) => {
+  if (far) document.body.append(Object.assign(document.createElement("div"), { style: "height:3000px" }));
+  const f = document.createElement("iframe");
+  f.id = id;
+  f.src = src;
+  f.style.cssText = "width:120px;height:40px";
+  document.body.append(f);
+};
+const query = location.search.slice(1);
+if (query === "nest") {
+  nested("child-near", "http://localhost:@PORT2@/widget.html?child-near");
+  nested("child-far", "http://127.0.0.1:@PORT@/widget.html?child-far", true);
+} else if (query === "child-near") {
+  nested("grandchild", "http://127.0.0.1:@PORT@/widget.html?grandchild");
+}
 </script>

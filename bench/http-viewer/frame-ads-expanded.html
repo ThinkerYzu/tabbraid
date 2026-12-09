@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8"><title>Expanded ad frame pilot</title>
+<style>body{font:15px system-ui;margin:16px}iframe{display:block;width:300px;height:100px;margin:8px 0;border:1px solid #888}.far{height:3000px}iframe.none{display:none}iframe.tiny{width:1px;height:1px;border:0;margin:0}</style>
+<p id="state">parent</p>
+<p>Ran <output id="ran"></output></p>
+<p>Echo <output id="echo"></output></p>
+<p><button id="more">More</button></p>
+<div id="top-slot"></div>
+<iframe id="visible" src="http://127.0.0.1:@PORT@/widget.html?visible"></iframe>
+<iframe id="tiny-near" class="tiny" src="http://127.0.0.1:@PORT@/widget.html?tiny-near"></iframe>
+<iframe id="none-same" class="none" src="http://localhost:@PORT2@/widget.html?none-same"></iframe>
+<iframe id="none-eager" class="none" loading="eager" src="http://127.0.0.1:@PORT@/widget.html?none-eager"></iframe>
+<iframe id="helper" class="none" src="http://127.0.0.1:@PORT@/widget.html?helper"></iframe>
+<iframe id="none" class="none" src="http://127.0.0.1:@PORT@/widget.html?none"></iframe>
+<iframe id="none-show" class="none" src="http://127.0.0.1:@PORT@/widget.html?none-show"></iframe>
+<iframe id="none-switch" class="none" src="http://127.0.0.1:@PORT@/widget.html?none-switch"></iframe>
+<iframe id="ad-nest" src="http://127.0.0.1:@PORT@/ads/ad.html?nest"></iframe>
+<div class="far"></div>
+<iframe id="tiny-far" class="tiny" src="http://127.0.0.1:@PORT@/widget.html?tiny-far"></iframe>
+<iframe id="tiny-gone" class="tiny" src="http://127.0.0.1:@PORT@/widget.html?tiny-gone"></iframe>
+<script>
+// The expanded ad frame pilot (task f07c5, bench/test_http_viewer.py test_frame_ad_policy_expanded).
+// 127.0.0.1 is another site than the page's: its display:none and 1x1 frames out of view wait;
+// the visible one, the 1x1 one in view, the eager one and the page's own site's load. "helper" is
+// a hidden frame the page talks to: its contentWindow read at load releases it, and it answers a
+// ping. "helper-early" is read before the first layout: it is never held. The ad "nest" is held by
+// the rule and released in view; its runtime holds its own frames (frame-ads-ad.html). More shows
+// one hidden frame, changes a held one's src twice and then shows it (the latest loads once),
+// moves the far 1x1 frame into view and removes another.
+const $ = id => document.getElementById(id);
+const ran = [], echo = [];
+const show = (id, list, item) => { list.push(item); list.sort(); $(id).textContent = list.join(","); };
+addEventListener("message", e => {
+  if (e.data && e.data.ran) show("ran", ran, e.data.ran);
+  if (e.data && e.data.echo) show("echo", echo, e.data.echo);
+});
+const early = document.createElement("iframe");
+early.id = "helper-early";
+early.className = "none";
+early.src = "http://127.0.0.1:@PORT@/widget.html?helper-early";
+document.body.append(early);
+const earlyWindow = early.contentWindow;
+early.addEventListener("load", () => early.contentWindow.postMessage({ ping: "helper-early" }, "*"));
+addEventListener("load", () => {
+  const helper = $("helper");
+  helper.addEventListener("load", () => helper.contentWindow.postMessage({ ping: "helper" }, "*"));
+  helper.contentWindow;
+  $("state").textContent = "parent loaded";
+});
+$("more").onclick = () => {
+  $("none-show").style.display = "block";
+  $("none-switch").src = "http://127.0.0.1:@PORT@/widget.html?none-switch2";
+  $("none-switch").src = "http://127.0.0.1:@PORT@/widget.html?none-switch3";
+  requestAnimationFrame(() => requestAnimationFrame(() => { $("none-switch").style.display = "block"; }));
+  Object.assign($("tiny-far").style, { position: "absolute", top: "0px", left: "0px" });
+  $("tiny-gone").remove();
+  $("state").textContent = "more";
+};
+</script>

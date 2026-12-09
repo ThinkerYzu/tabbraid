@@ -268,6 +268,8 @@ python3 bench/frame_ad_measure.py --runs 3 --settle 10 --modes on blank:40 none:
 python3 bench/frame_ad_measure.py --runs 3 --settle 15 https://www.yahoo.com/
 ```
 
+`python3 bench/test_http_viewer.py -k frame_ad_policy` runs the pilot's fixture checks, including `test_frame_ad_policy_expanded` for `--frame-ad-expanded` (`VIEWER_FRAME_AD_EXPANDED=1`).
+
 `heavy` is a local article with 12 ad documents, each with a working script, an image and a nested frame. `blank:N` holds N ad frames far down the page and `none:N` puts N boxes in their place; the page runtime's PSS difference is what the held frames' initial windows cost. A URL case uses `bench/frame-ad-rules/reviewed.json`.
 
 ## Direct WebGL batches

@@ -68,6 +68,9 @@ def main():
     parser.add_argument('--frame-ad-rules', type=Path, metavar='FILE',
                         help='opt-in ad frame pilot: cross-site frames matching a reviewed host/path rule of FILE '
                              '(JSON, docs/viewer.md) load only near the viewport or when clicked; off by default')
+    parser.add_argument('--frame-ad-expanded', action='store_true',
+                        help='with --frame-ad-rules: also hold cross-site frames that are display:none or 1x1 out of view, '
+                             'and the frames of an ad frame\'s runtime (expanded pilot, docs/viewer.md)')
     mcp = parser.add_mutually_exclusive_group()
     mcp.add_argument('--mcp', dest='mcp', action='store_const', const='--mcp',
                         help='serve MCP at /mcp on the viewer origin (docs/mcp.md): the service starts first and stays when '
@@ -77,6 +80,8 @@ def main():
                      help='serve MCP on stdin/stdout until the client disconnects; the URL is optional. '
                           'Needs Python 3.11+ and the packages in tools/requirements-mcp.txt')
     args = parser.parse_args()
+    if args.frame_ad_expanded and args.frame_ad_rules is None:
+        parser.error('--frame-ad-expanded needs --frame-ad-rules')
     if args.url is None and not args.mcp:
         parser.error('a site URL is required (or --mcp / --mcp-stdio to start with no page)')
     if args.mcp:
@@ -132,6 +137,8 @@ def main():
                 env['API_ENV'] = str(environment)
             if ad_rules is not None:
                 env['VIEWER_FRAME_AD_RULES'] = str(ad_rules)
+                if args.frame_ad_expanded:
+                    env['VIEWER_FRAME_AD_EXPANDED'] = '1'
             output = sys.stderr if args.mcp == '--mcp-stdio' else sys.stdout
             print(f'Profile: {profile}', file=output, flush=True)
             print(f'Session files: {session}', file=output, flush=True)

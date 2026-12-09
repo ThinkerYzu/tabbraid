@@ -12688,6 +12688,15 @@
       if (own !== null && siteOf(u.href) === own) return { fallback: "same-site" };
       return { rule: hit.id };
     };
+    // The expanded pilot (task f07c5, env.frameAdExpanded): prelude.js also holds frames of other
+    // sites that are hidden or 1 x 1 out of view (frameHiddenHold, at the tick that would open their
+    // runtime) and the frames of an ad's runtime. This runtime is an ad's when its embedder said so
+    // in frameOpen (`adFrame`, the identifying rule, which the driver puts in env.navigation).
+    if (env.frameAdExpanded) {
+      global.__mrt.frameAdExpanded = true;
+      const adFrame = !isFrameWindow && env.navigation ? env.navigation.adFrame : null;
+      if (typeof adFrame === "string" && adFrame !== "") global.__mrt.adRuntimeRule = adFrame;
+    }
   }
   // A trusted request to load the frame of `target`, which the ad pilot may hold: the frame element
   // itself, or a node of its placeholder document (this window being that frame's). From the
@@ -12726,6 +12735,9 @@
             // the element loaded another document, or left its document, before this one opened: it
             // never runs (B249)
             if (crossFrameLoads.get(el) !== load || !el.isConnected) { unblock(); return; }
+            // (the expanded ad pilot, task f07c5: a hidden or 1 x 1 frame out of view waits in
+            // prelude.js's scheduler instead, and the parent's load no longer waits for it)
+            if (global.__mrt.frameAdExpanded && global.__mrt.frameHiddenHold(el, abs)) { unblock(); return; }
             openCrossOriginFrame(el, abs, unblock, time);
           });
         }
@@ -13380,8 +13392,11 @@
     const view = __mrtWindows(0, el), blank = view ? viewTargets.get(view) || view : null;
     const initial = blank && !crossOriginWindowsHeld.has(blank) ? contextNames.byWindow.get(blank) : undefined;
     const name = initial ?? reflectApply(attrOwn, el, ["name"]) ?? "";
+    // (the expanded ad pilot, task f07c5) the ad rule its runtime inherits: the one this frame was
+    // identified by, or the one this window inherits
+    const adFrame = global.__mrt.frameAdExpanded ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
-    try { r = bridge("frameOpen", { url, width, height, origin: global.origin, referrer: document.URL, time, name }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
     if (r.loaded === false) { unblock(); return; }
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);
