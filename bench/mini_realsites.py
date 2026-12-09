@@ -110,6 +110,10 @@ VIEWER_FRAME_AD_RULES=FILE  with VIEWER_HTTP: the opt-in ad frame pilot (task de
 VIEWER_FRAME_AD_EXPANDED=1  with VIEWER_FRAME_AD_RULES: the expanded pilot (task f07c5): also holds a
                     cross-site frame that is display: none or 1 x 1 out of view, and the frames of an
                     ad's runtime (tools/view.py --frame-ad-expanded).
+VIEWER_FRAME_POLICY_SCRIPT=FILE  with VIEWER_HTTP: the opt-in scripted frame policy (task 85de4,
+                    bench/frame_policy_script.py): FILE's decide(facts) says load, defer or pass for
+                    a frame's HTTP(S) navigation; pass and failures leave it to the ad rules, if any
+                    (tools/view.py --frame-policy-script).
 VIEWER_MEDIA_REPLAY_UNLIMITED=1  disable HTTP MSE replay byte/command retention quotas.
                     Retained memory can grow without bound; live transport and decoder limits still apply.
                     Startup option; absent or any value other than 1 keeps the bounded default.
@@ -332,6 +336,16 @@ if os.environ.get("VIEWER_FRAME_AD_RULES"):
 FRAME_AD_EXPANDED = os.environ.get("VIEWER_FRAME_AD_EXPANDED") == "1"
 if FRAME_AD_EXPANDED and not FRAME_AD_RULES:
     sys.exit("VIEWER_FRAME_AD_EXPANDED needs VIEWER_FRAME_AD_RULES")
+# (task 85de4) the scripted frame policy, read once at the start: a standalone viewer launch only
+FRAME_POLICY_SCRIPT = None
+if os.environ.get("VIEWER_FRAME_POLICY_SCRIPT"):
+    import frame_policy_script
+    if not VIEWER_HTTP:
+        sys.exit("VIEWER_FRAME_POLICY_SCRIPT needs VIEWER_HTTP (the standalone viewer)")
+    try:
+        FRAME_POLICY_SCRIPT = frame_policy_script.load(os.environ["VIEWER_FRAME_POLICY_SCRIPT"])
+    except ValueError as e:
+        sys.exit(f"VIEWER_FRAME_POLICY_SCRIPT: {e}")
 # a top-level window another page opened (DESIGN "Top-level windows in the HTTP viewer", GAPS B188):
 # the request that opened it and the link to its opener's driver (bench/viewer_windows.py)
 WINDOW = json.loads(os.environ["MRT_WINDOW"]) if VIEWER_HTTP and os.environ.get("MRT_WINDOW") else None
@@ -1447,6 +1461,10 @@ def env_context(rt, viewer):
             ctx["frameAdRules"] = FRAME_AD_RULES
             if FRAME_AD_EXPANDED:
                 ctx["frameAdExpanded"] = True
+        # (task 85de4) the scripted frame policy, for every runtime too
+        if FRAME_POLICY_SCRIPT:
+            ctx["framePolicyScript"] = FRAME_POLICY_SCRIPT["source"]
+            ctx["framePolicyName"] = FRAME_POLICY_SCRIPT["name"]
     if BACKGROUND:
         # the background driver's control records run in the page (bridge.js runControl)
         ctx["driverControl"] = True
@@ -2574,7 +2592,8 @@ class Frames:
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or "")}
         # (task f07c5) the frame is an ad's, by its embedder's rule: its own frames are held too
-        if FRAME_AD_EXPANDED and isinstance(req.get("adFrame"), str) and req["adFrame"]:
+        # (task 85de4: and the scripted policy's facts say so)
+        if (FRAME_AD_EXPANDED or FRAME_POLICY_SCRIPT) and isinstance(req.get("adFrame"), str) and req["adFrame"]:
             rt.navigation["adFrame"] = req["adFrame"]
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)

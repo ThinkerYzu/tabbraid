@@ -59,6 +59,7 @@
 #include <optional>
 #include <map>
 #include <mutex>
+#include <condition_variable>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -7666,6 +7667,7 @@ static bool Global_mrtWorker(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtBlobURL(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtCompression(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtDebuggerEval(JSContext* cx, unsigned argc, JS::Value* vp);
+static bool Global_mrtFramePolicy(JSContext* cx, unsigned argc, JS::Value* vp);
 
 static bool Global_mrtImplements(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtRealmOf(JSContext* cx, unsigned argc, JS::Value* vp);
@@ -7917,6 +7919,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtLinkSheet", Global_mrtLinkSheet, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCssom", Global_mrtCssom, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtDebuggerEval", Global_mrtDebuggerEval, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtFramePolicy", Global_mrtFramePolicy, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtModuleScript", Global_mrtModuleScript, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtClassicScript", Global_mrtClassicScript, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtScriptPosition", Global_mrtScriptPosition, 1, 0) ||
@@ -8974,6 +8977,194 @@ NATIVE(Global_mrtDebuggerEval) {
   }
   if (!JS_WrapValue(cx, &result)) return false;
   args.rval().set(result);
+  return true;
+}
+
+// ---- the standalone viewer's opt-in scripted frame policy (task 85de4, docs/viewer.md) ----
+//
+// An operator's policy script runs in a global of its own (its own compartment and zone) with only
+// the ECMAScript standard classes: no DOM, no __mrt natives, no bridge, so no network, files,
+// profile or page state. One per runtime process, made by the first install; the window globals of
+// the process share it. Nothing but strings crosses: the facts go in as JSON parsed in its realm,
+// the result comes out as JSON stringified there. Every run in it has a time budget, enforced by a
+// watchdog thread that requests an interrupt at the deadline; the interrupt callback then ends the
+// run uncatchably (returns false), so neither try/finally in the script nor a getter outlives it.
+struct FramePolicyWatchdog {
+  std::mutex lock;
+  std::condition_variable wake;
+  JSContext* cx = nullptr;
+  bool armed = false;
+  uint64_t generation = 0;
+  std::chrono::steady_clock::time_point deadline;
+  std::atomic<bool> expired{false};
+};
+// (never destroyed: its thread may still wait on it while the process exits)
+static FramePolicyWatchdog* sPolicyWatchdog = nullptr;
+struct FramePolicy {
+  std::unique_ptr<JS::PersistentRootedObject> global, decide;
+  std::string error;     // why the script could not be installed ("" once it is)
+  int overruns = 0;      // runs that hit the budget; at kFramePolicyMaxOverruns the script is off
+};
+static FramePolicy* sFramePolicy = nullptr;
+static const int kFramePolicyMaxOverruns = 3;
+static const JSClass kFramePolicyGlobalClass = {"MrtFramePolicyGlobal", JSCLASS_GLOBAL_FLAGS, &JS::DefaultGlobalClassOps};
+
+static bool FramePolicyInterrupt(JSContext* cx) {
+  return !(sPolicyWatchdog && sPolicyWatchdog->cx == cx && sPolicyWatchdog->expired.load());
+}
+static void FramePolicyWatchdogLoop(FramePolicyWatchdog* w) {
+  std::unique_lock<std::mutex> guard(w->lock);
+  for (;;) {
+    w->wake.wait(guard, [w] { return w->armed; });
+    const uint64_t generation = w->generation;
+    if (w->wake.wait_until(guard, w->deadline, [w, generation] { return !w->armed || w->generation != generation; })) continue;
+    w->expired.store(true);
+    JS_RequestInterruptCallback(w->cx);
+    // (disarmed by the run's end, which clears `expired`)
+    w->wake.wait(guard, [w, generation] { return !w->armed || w->generation != generation; });
+  }
+}
+// Arms the watchdog for the run about to start: its deadline is `ms` from now. The first call
+// starts the watchdog thread and adds the interrupt callback to `cx`.
+static void FramePolicyArm(JSContext* cx, int ms) {
+  if (!sPolicyWatchdog) {
+    sPolicyWatchdog = new FramePolicyWatchdog();
+    sPolicyWatchdog->cx = cx;
+    JS_AddInterruptCallback(cx, FramePolicyInterrupt);
+    std::thread(FramePolicyWatchdogLoop, sPolicyWatchdog).detach();
+  }
+  std::lock_guard<std::mutex> guard(sPolicyWatchdog->lock);
+  sPolicyWatchdog->expired.store(false);
+  sPolicyWatchdog->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  sPolicyWatchdog->generation++;
+  sPolicyWatchdog->armed = true;
+  sPolicyWatchdog->wake.notify_all();
+}
+// Disarms it at the run's end; returns whether the deadline passed during the run.
+static bool FramePolicyDisarm() {
+  std::lock_guard<std::mutex> guard(sPolicyWatchdog->lock);
+  sPolicyWatchdog->armed = false;
+  sPolicyWatchdog->generation++;
+  sPolicyWatchdog->wake.notify_all();
+  return sPolicyWatchdog->expired.exchange(false);
+}
+// After a failed run in the policy realm: "budget" when the watchdog ended it (no exception is
+// pending then), else the exception's text, cleared.
+static std::string FramePolicyFailure(JSContext* cx, bool expired) {
+  if (expired && !JS_IsExceptionPending(cx)) return "budget";
+  JS::RootedValue error(cx);
+  if (!JS_GetPendingException(cx, &error)) return expired ? "budget" : "error";
+  JS_ClearPendingException(cx);
+  std::string text;
+  if (!ArgUTF8(cx, error, text)) { JS_ClearPendingException(cx); text = "error"; }
+  return text.substr(0, 200);
+}
+
+// __mrtFramePolicy(0, source, filename, budgetMs): installs the process's policy script, once (later
+// calls return the first one's outcome): runs `source` in the policy global within budgetMs and
+// looks up its decide function. Returns "" when it is installed, else why not.
+// __mrtFramePolicy(1, factsJSON, budgetMs): decide(JSON.parse(factsJSON)), its result as
+// JSON.stringify gives it, within budgetMs. Returns [kind, text]: ["ok", json] (json "undefined"
+// for a result JSON cannot express), ["error", message], ["budget", ""] or ["off", why] (no script
+// installed, or it overran its budget kFramePolicyMaxOverruns times).
+NATIVE(Global_mrtFramePolicy) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  int32_t op = 0;
+  if (!JS::ToInt32(cx, args.get(0), &op)) return false;
+  std::string text;
+  if (!ArgUTF8(cx, args.get(1), text)) return false;
+  if (op == 0) {
+    if (!sFramePolicy) {
+      std::string filename;
+      int32_t budget = 100;
+      if (!ArgUTF8(cx, args.get(2), filename) || !JS::ToInt32(cx, args.get(3), &budget)) return false;
+      sFramePolicy = new FramePolicy();
+      JS::RealmOptions options;
+      options.creationOptions().setNewCompartmentAndZone();
+      JS::RootedObject global(cx, JS_NewGlobalObject(cx, &kFramePolicyGlobalClass, nullptr, JS::DontFireOnNewGlobalHook, options));
+      if (!global) return false;
+      JSAutoRealm ar(cx, global);
+      if (!JS::InitRealmStandardClasses(cx)) return false;
+      JS::CompileOptions copts(cx);
+      copts.setFileAndLine(filename.c_str(), 1);
+      JS::SourceText<mozilla::Utf8Unit> source;
+      if (!source.init(cx, text.data(), text.size(), JS::SourceOwnership::Borrowed)) return false;
+      JS::RootedValue ignored(cx);
+      FramePolicyArm(cx, budget);
+      const bool ran = JS::Evaluate(cx, copts, source, &ignored);
+      const bool expired = FramePolicyDisarm();
+      JS::RootedValue decide(cx);
+      if (!ran) {
+        sFramePolicy->error = "setup: " + FramePolicyFailure(cx, expired);
+      } else if (!JS_GetProperty(cx, global, "decide", &decide)) {
+        sFramePolicy->error = "setup: " + FramePolicyFailure(cx, false);
+      } else if (!decide.isObject() || !JS::IsCallable(&decide.toObject())) {
+        sFramePolicy->error = "setup: no decide function";
+      } else {
+        sFramePolicy->global = std::make_unique<JS::PersistentRootedObject>(cx, global);
+        sFramePolicy->decide = std::make_unique<JS::PersistentRootedObject>(cx, &decide.toObject());
+      }
+    }
+    JSString* s = JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(sFramePolicy->error.data(), sFramePolicy->error.size()));
+    if (!s) return false;
+    args.rval().setString(s);
+    return true;
+  }
+  int32_t budget = 5;
+  if (!JS::ToInt32(cx, args.get(2), &budget)) return false;
+  std::string kind = "ok", out;
+  if (!sFramePolicy || !sFramePolicy->decide) {
+    kind = "off";
+    out = sFramePolicy ? sFramePolicy->error : "not installed";
+  } else if (sFramePolicy->overruns >= kFramePolicyMaxOverruns) {
+    kind = "off";
+    out = "budget";
+  } else {
+    JSAutoRealm ar(cx, *sFramePolicy->global);
+    JS::RootedValue fn(cx, JS::ObjectValue(**sFramePolicy->decide));
+    JS::RootedString factsString(cx, JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(text.data(), text.size())));
+    if (!factsString) return false;
+    FramePolicyArm(cx, budget);
+    JS::RootedValue facts(cx), result(cx), json(cx);
+    bool ok = JS_ParseJSON(cx, factsString, &facts);
+    if (ok) {
+      JS::RootedValueArray<1> argv(cx);
+      argv[0].set(facts);
+      ok = JS::Call(cx, JS::UndefinedHandleValue, fn, argv, &result);
+    }
+    std::u16string stringified;
+    auto append = [](const char16_t* buf, uint32_t len, void* data) {
+      static_cast<std::u16string*>(data)->append(buf, len);
+      return true;
+    };
+    bool defined = false;
+    if (ok) {
+      JS::RootedObject replacer(cx);
+      ok = JS_Stringify(cx, &result, replacer, JS::NullHandleValue, append, &stringified);
+      defined = ok && !stringified.empty();
+    }
+    const bool expired = FramePolicyDisarm();
+    if (!ok) {
+      out = FramePolicyFailure(cx, expired);
+      if (out == "budget") { kind = "budget"; out = ""; sFramePolicy->overruns++; }
+      else kind = "error";
+    } else if (!defined) {
+      out = "undefined";
+    } else {
+      JS::RootedString s(cx, JS_NewUCStringCopyN(cx, stringified.data(), stringified.size()));
+      JS::RootedValue v(cx, s ? JS::StringValue(s) : JS::UndefinedValue());
+      if (!s || !ArgUTF8(cx, v, out)) return false;
+    }
+  }
+  JS::RootedValueArray<2> pair(cx);
+  JSString* k = JS_NewStringCopyZ(cx, kind.c_str());
+  JSString* o = JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(out.data(), out.size()));
+  if (!k || !o) return false;
+  pair[0].setString(k);
+  pair[1].setString(o);
+  JSObject* array = JS::NewArrayObject(cx, pair);
+  if (!array) return false;
+  args.rval().setObject(*array);
   return true;
 }
 

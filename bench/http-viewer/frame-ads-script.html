@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8"><title>Scripted frame policy</title>
+<style>body{font:15px system-ui;margin:16px}iframe{display:block;width:300px;height:100px;margin:8px 0;border:1px solid #888}.far{height:3000px}iframe.none{display:none}iframe.tiny{width:1px;height:1px;border:0;margin:0}</style>
+<p id="state">parent</p>
+<p>Ran <output id="ran"></output></p>
+<p><button id="read">Read</button></p>
+<iframe id="s-near" src="http://127.0.0.1:@PORT@/widget.html?s-near"></iframe>
+<iframe id="g-visible" src="http://127.0.0.1:@PORT@/widget.html?g-visible"></iframe>
+<iframe id="g-hide" class="none" src="http://127.0.0.1:@PORT@/widget.html?g-hide"></iframe>
+<iframe id="ad-nest" src="http://127.0.0.1:@PORT@/ads/ad.html?nest"></iframe>
+<div class="far"></div>
+<iframe id="s-defer" src="http://127.0.0.1:@PORT@/widget.html?s-defer"></iframe>
+<iframe id="s-load" src="http://127.0.0.1:@PORT@/ads/ad.html?s-load"></iframe>
+<iframe id="s-pass" src="http://127.0.0.1:@PORT@/ads/ad.html?s-pass"></iframe>
+<iframe id="s-throw" src="http://127.0.0.1:@PORT@/ads/ad.html?s-throw"></iframe>
+<iframe id="s-invalid" src="http://127.0.0.1:@PORT@/ads/ad.html?s-invalid"></iframe>
+<iframe id="s-badlabel" src="http://127.0.0.1:@PORT@/ads/ad.html?s-badlabel"></iframe>
+<iframe id="s-loop" src="http://127.0.0.1:@PORT@/ads/ad.html?s-loop"></iframe>
+<iframe id="s-eager" loading="eager" src="http://127.0.0.1:@PORT@/widget.html?s-eager"></iframe>
+<iframe id="s-lazy" loading="lazy" src="http://127.0.0.1:@PORT@/widget.html?s-lazy"></iframe>
+<iframe id="s-srcdoc" srcdoc="<p>srcdoc</p>"></iframe>
+<iframe id="s-same" src="http://localhost:@PORT2@/widget.html?s-same"></iframe>
+<iframe id="s-facts" src="http://127.0.0.1:@PORT@/widget.html/x/y?s-facts"></iframe>
+<iframe id="s-probe" src="http://127.0.0.1:@PORT@/widget.html?s-probe"></iframe>
+<iframe id="g-tiny" class="tiny" src="http://127.0.0.1:@PORT@/widget.html?g-tiny"></iframe>
+<script>
+// The scripted frame policy (task 85de4, bench/test_http_viewer.py test_frame_ad_policy_script*,
+// with the policy bench/http-viewer/frame-ads-script.js). 127.0.0.1 is another site than the
+// page's (localhost). Read reads the hidden g-hide frame's content, which releases its hold.
+const $ = id => document.getElementById(id);
+const ran = [];
+addEventListener("message", e => {
+  if (e.data && e.data.ran) { ran.push(e.data.ran); ran.sort(); $("ran").textContent = ran.join(","); }
+});
+addEventListener("load", () => { $("state").textContent = "parent loaded"; });
+$("read").onclick = () => { $("g-hide").contentWindow; $("state").textContent = "read"; };
+</script>

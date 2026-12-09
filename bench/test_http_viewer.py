@@ -1851,7 +1851,8 @@ class Runtime(unittest.TestCase):
         # (task ded77) the ad frame pilot: a same-site /ads/ frame on a second localhost port
         ad_policy = "frame_ad_policy" in self._testMethodName
         if ad_policy:
-            page = "frame-ads-compat.html" if "_compat" in self._testMethodName else \
+            page = "frame-ads-script.html" if "_script" in self._testMethodName else \
+                "frame-ads-compat.html" if "_compat" in self._testMethodName else \
                 "frame-ads-handshake.html" if "_handshake" in self._testMethodName else \
                 "frame-ads-expanded.html" if "_expanded" in self._testMethodName else "frame-ads.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
@@ -1880,7 +1881,7 @@ class Runtime(unittest.TestCase):
         self.thread.start()
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
-               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
+               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "VIEWER_FRAME_POLICY_SCRIPT", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
         # Acceptance can select SDK-built/relocated binaries while all page/profile state stays isolated.
         for key in ("REALSITE_BIN", "API_BIN"):
             if os.environ.get(key):
@@ -1976,7 +1977,7 @@ class Runtime(unittest.TestCase):
             env["MRT_DIRECT_DOCUMENT"] = os.environ["MRT_DIRECT_DOCUMENT"]
         if self._testMethodName == "test_navigation_held_document_refused":
             env.update(MRT_DIRECT_DOCUMENT="1", MRT_TEST_HELD_DOCUMENT_REFUSED="step=same")
-        if ad_policy and not self._testMethodName.endswith("_off"):
+        if ad_policy and not self._testMethodName.endswith(("_off", "_script_only")):
             # (task ded77) the launch's reviewed rules: 127.0.0.1's /ads/ (another site than the
             # page's) and localhost's /ads/ (the page's site: never held)
             (self.root / "ad-rules.json").write_text(json.dumps({"rules": [
@@ -1984,6 +1985,13 @@ class Runtime(unittest.TestCase):
             env["VIEWER_FRAME_AD_RULES"] = str(self.root / "ad-rules.json")
             if "_expanded" in self._testMethodName:
                 env["VIEWER_FRAME_AD_EXPANDED"] = "1"
+        if ad_policy and "_script" in self._testMethodName:
+            # (task 85de4) the scripted frame policy: the fixture's, or one that does not compile
+            script = HERE / "http-viewer" / "frame-ads-script.js"
+            if self._testMethodName.endswith("_broken"):
+                script = self.root / "broken.js"
+                script.write_text("function decide(f) {\n")
+            env["VIEWER_FRAME_POLICY_SCRIPT"] = str(script)
         if self._testMethodName == "test_media_replay_unlimited":
             env["VIEWER_MEDIA_REPLAY_UNLIMITED"] = "1"
         elif self._testMethodName == "test_media_replay_quota_with_zero":
@@ -3145,6 +3153,134 @@ class Runtime(unittest.TestCase):
         self.assertEqual(st["shown"]["done"], every)
         self.assertEqual(st["js_errors"], 0)
         self.assertEqual(st["policy"], [])
+
+    def frame_ad_script(self):
+        """Task 85de4: frame-ads-script.html through one path: load, 2 s for the ticks and tasks that
+        would release a held frame and for the ad's nested runtimes, then the viewer's click on the
+        held s-defer frame, then the page's Read button (reads the hidden g-hide frame's content).
+        Returns the 127.0.0.1 and localhost frame queries requested at each stage, the policy lines
+        of the page's runtime and of the nested ones, and the run's js_errors."""
+        logs = self.root / "logs"
+        got = lambda: sorted(path.split("?")[1] for h, path in self.ad_requests if "?" in path)
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        loaded = lambda e: e.get("state", {}).get("text") == "parent loaded"
+        start = time.monotonic()
+        batches, elements = self.collect(a, loaded, limit=20)
+        self.assertTrue(loaded(elements), {k: v.get("text") for k, v in elements.items() if k in ("state", "ran")})
+        st = {"load_s": time.monotonic() - start}
+        time.sleep(2.0)
+        batches, elements = self.collect(a, lambda e: False, batches, limit=0.5)
+        st["loaded"] = got()
+        self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "s-defer", 1)]})
+        batches, elements = self.collect(a, lambda e: "s-defer" in got(), batches, limit=10)
+        self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [self.frame_ads_click(elements, "read", 2)]})
+        batches, elements = self.collect(a, lambda e: "g-hide" in got(), batches, limit=10)
+        time.sleep(1.0)
+        st["end"] = got()
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        st["js_errors"] = result["js_errors"]
+        policy = lambda path: [l[l.index("frame-policy"):] for l in path.read_text().splitlines() if "frame-policy " in l]
+        st["policy"] = policy(logs / "demo.log")
+        st["nested"] = [l for p in sorted(logs.glob("demo-frame*.log")) for l in policy(p)]
+        return st
+
+    def test_frame_ad_policy_script(self):
+        """Task 85de4: the scripted frame policy with the rules. The script's defer holds a frame
+        (reason=script, its label), released in view or by the viewer's click; its load beats a rule;
+        pass, a throw, an invalid answer or label and a busy loop fall back to the rule, logged with
+        script=<why>. loading=eager, loading=lazy and srcdoc are never asked. It is asked about a
+        same-site frame too, and may hold it. Its facts are as documented; it sees no DOM, network or
+        runtime natives. At the geometry check it holds a hidden frame (released by a content read)
+        and lets a visible one load. An ad's runtime gives its frames' facts the inherited rule."""
+        port, port2 = self.server.server_port, self.server2.server_port
+        st = self.frame_ad_script()
+        # (the busy loop costs its 5 ms budget, nothing more)
+        self.assertLess(st["load_s"], 15)
+        self.assertEqual(st["loaded"], ["child-far", "child-near", "g-visible", "grandchild", "nest", "s-eager", "s-facts", "s-load", "s-near"])
+        self.assertEqual(st["end"], ["child-far", "child-near", "g-hide", "g-visible", "grandchild", "nest", "s-defer", "s-eager",
+                                     "s-facts", "s-load", "s-near"])
+        self.assertEqual(st["js_errors"], 0)
+        w = lambda q: f"url=http://127.0.0.1:{port}/widget.html?{q}"
+        ad = lambda q: f"url=http://127.0.0.1:{port}/ads/ad.html?{q}"
+        log = st["policy"]
+        for line in [
+            f"defer reason=script rule=test-script trigger=insert frame=iframe id=s-near {w('s-near')}",
+            f"release reason=script rule=test-script by=viewport outcome=started frame=iframe id=s-near {w('s-near')}",
+            f"defer reason=script rule=test-script trigger=insert frame=iframe id=s-defer {w('s-defer')}",
+            f"release reason=script rule=test-script by=request outcome=started frame=iframe id=s-defer {w('s-defer')}",
+            f"eager reason=script trigger=insert frame=iframe id=s-load {ad('s-load')}",
+            f"defer reason=ad rule=test-ads script=pass trigger=insert frame=iframe id=s-pass {ad('s-pass')}",
+            f"defer reason=ad rule=test-ads script=error trigger=insert frame=iframe id=s-throw {ad('s-throw')}",
+            f"defer reason=ad rule=test-ads script=invalid trigger=insert frame=iframe id=s-invalid {ad('s-invalid')}",
+            f"defer reason=ad rule=test-ads script=invalid trigger=insert frame=iframe id=s-badlabel {ad('s-badlabel')}",
+            f"defer reason=ad rule=test-ads script=budget trigger=insert frame=iframe id=s-loop {ad('s-loop')}",
+            f"eager reason=loading-eager trigger=insert frame=iframe id=s-eager {w('s-eager')}",
+            f"defer reason=script rule=same-site-held trigger=insert frame=iframe id=s-same url=http://localhost:{port2}/widget.html?s-same",
+            f"eager reason=script rule=facts-ok trigger=insert frame=iframe id=s-facts url=http://127.0.0.1:{port}/widget.html/x/y?s-facts",
+            f"defer reason=script rule=isolated trigger=insert frame=iframe id=s-probe {w('s-probe')}",
+            f"eager reason=unmatched script=pass trigger=insert frame=iframe id=g-hide {w('g-hide')}",
+            f"defer reason=script cond=display-none rule=geo-none trigger=geometry frame=iframe id=g-hide {w('g-hide')}",
+            f"release reason=script cond=display-none rule=geo-none by=access outcome=started frame=iframe id=g-hide {w('g-hide')}",
+            f"defer reason=script cond=tiny rule=geo-tiny trigger=geometry frame=iframe id=g-tiny {w('g-tiny')}",
+            f"eager reason=script rule=geo-visible trigger=geometry frame=iframe id=g-visible {w('g-visible')}",
+            f"defer reason=ad rule=test-ads script=pass trigger=insert frame=iframe id=ad-nest {ad('nest')}",
+            f"release reason=ad rule=test-ads by=viewport outcome=started frame=iframe id=ad-nest {ad('nest')}",
+        ]:
+            self.assertIn("frame-policy " + line, log, "\n".join(log))
+        self.assertIn('frame-policy script-error message="Error: thrown for s-throw"', [l[:l.index(" frame=")] for l in log], log)
+        # never asked: eager, lazy and srcdoc frames
+        self.assertFalse([l for l in log if "never-asked" in l or ("id=s-lazy " in l and "reason=lazy" not in l) or "id=s-srcdoc" in l and "script=" in l], log)
+        # the ad's runtime: its in-view frame's facts carry the rule it inherits
+        nested = st["nested"]
+        self.assertIn(f"frame-policy defer reason=script rule=prov-test-ads trigger=insert frame=iframe id=child-near url=http://localhost:{port2}/widget.html?child-near", nested, nested)
+        self.assertIn(f"frame-policy release reason=script rule=prov-test-ads by=viewport outcome=started frame=iframe id=child-near url=http://localhost:{port2}/widget.html?child-near", nested, nested)
+
+    def test_frame_ad_policy_script_only(self):
+        """Task 85de4: the scripted frame policy with no rules: the built-in policy it falls back to
+        loads every frame at once, so a pass or a failure loads; the script's own holds stay."""
+        port = self.server.server_port
+        st = self.frame_ad_script()
+        for q in ("s-pass", "s-throw", "s-invalid", "s-loop", "nest"):
+            self.assertIn(q, st["loaded"])
+        for q in ("s-defer", "s-probe", "s-same", "g-hide", "g-tiny"):
+            self.assertNotIn(q, st["loaded"])
+        self.assertIn("s-defer", st["end"])
+        self.assertIn("g-hide", st["end"])
+        self.assertEqual(st["js_errors"], 0)
+        log = st["policy"]
+        ad = lambda q: f"url=http://127.0.0.1:{port}/ads/ad.html?{q}"
+        for line in [f"eager reason=unmatched script=pass trigger=insert frame=iframe id=s-pass {ad('s-pass')}",
+                     f"eager reason=unmatched script=budget trigger=insert frame=iframe id=s-loop {ad('s-loop')}",
+                     f"defer reason=script cond=display-none rule=geo-none trigger=geometry frame=iframe id=g-hide url=http://127.0.0.1:{port}/widget.html?g-hide"]:
+            self.assertIn("frame-policy " + line, log, "\n".join(log))
+
+    def test_frame_ad_policy_script_broken(self):
+        """Task 85de4: a policy script that does not compile is left out: one script-off line, and
+        every decision is the rules' alone (script=off)."""
+        port = self.server.server_port
+        st = self.frame_ad_script_broken()
+        log = st
+        off = [l for l in log if l.startswith("frame-policy script-off ")]
+        self.assertEqual(len(off), 1, log)
+        self.assertIn("setup: SyntaxError", off[0])
+        ad = lambda q: f"url=http://127.0.0.1:{port}/ads/ad.html?{q}"
+        for line in [f"defer reason=ad rule=test-ads script=off trigger=insert frame=iframe id=s-load {ad('s-load')}",
+                     f"eager reason=unmatched script=off trigger=insert frame=iframe id=s-defer url=http://127.0.0.1:{port}/widget.html?s-defer"]:
+            self.assertIn("frame-policy " + line, log, "\n".join(log))
+        self.assertFalse([l for l in log if "reason=script" in l], log)
+
+    def frame_ad_script_broken(self):
+        """the policy lines of frame-ads-script.html's runtime once the page has loaded"""
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, lambda e: e.get("state", {}).get("text") == "parent loaded", limit=20)
+        time.sleep(1.0)
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        self.assertEqual(self.proc.returncode, 0)
+        return [l[l.index("frame-policy"):] for l in (self.root / "logs" / "demo.log").read_text().splitlines() if "frame-policy " in l]
 
     def test_frame_ad_policy_legacy_frame(self):
         """Task ded77: a legacy <frame> of a held ad waits like an iframe, and one of the page's own

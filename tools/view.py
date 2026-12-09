@@ -71,6 +71,10 @@ def main():
     parser.add_argument('--frame-ad-expanded', action='store_true',
                         help='with --frame-ad-rules: also hold cross-site frames that are display:none or 1x1 out of view, '
                              'and the frames of an ad frame\'s runtime (expanded pilot, docs/viewer.md)')
+    parser.add_argument('--frame-policy-script', type=Path, metavar='FILE',
+                        help='opt-in scripted frame policy: FILE (JavaScript defining decide(facts), docs/viewer.md) '
+                             'says load, defer or pass for each HTTP(S) frame navigation; pass and failures '
+                             'fall back to the ad rules above, if any; off by default')
     mcp = parser.add_mutually_exclusive_group()
     mcp.add_argument('--mcp', dest='mcp', action='store_const', const='--mcp',
                         help='serve MCP at /mcp on the viewer origin (docs/mcp.md): the service starts first and stays when '
@@ -102,6 +106,15 @@ def main():
                 frame_ad_rules.load(ad_rules)
             except ValueError as error:
                 parser.exit(1, f'Invalid --frame-ad-rules: {error}\n')
+        policy_script = None
+        if args.frame_policy_script is not None:
+            policy_script = args.frame_policy_script.resolve(strict=True)
+            sys.path.insert(0, str(ROOT / 'bench'))
+            import frame_policy_script
+            try:
+                frame_policy_script.load(policy_script)
+            except ValueError as error:
+                parser.exit(1, f'Invalid --frame-policy-script: {error}\n')
         profile = args.profile.resolve()
         profile.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_fd = os.open(profile / '.viewer.lock', os.O_CREAT | os.O_RDWR, 0o600)
@@ -139,6 +152,8 @@ def main():
                 env['VIEWER_FRAME_AD_RULES'] = str(ad_rules)
                 if args.frame_ad_expanded:
                     env['VIEWER_FRAME_AD_EXPANDED'] = '1'
+            if policy_script is not None:
+                env['VIEWER_FRAME_POLICY_SCRIPT'] = str(policy_script)
             output = sys.stderr if args.mcp == '--mcp-stdio' else sys.stdout
             print(f'Profile: {profile}', file=output, flush=True)
             print(f'Session files: {session}', file=output, flush=True)

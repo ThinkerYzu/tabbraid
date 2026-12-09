@@ -2887,8 +2887,8 @@
   define(global, "opener", null);
   // (an iframe's and a legacy frame's: both have a browsing context, nsGenericHTMLFrameElement)
   for (const iface of ["HTMLIFrameElement", "HTMLFrameElement"]) onHTMLInterface(iface, ({ prototype: frameProto }) => {
-    defineOwn(frameProto, "contentWindow", { get() { if (policyFramesPending > 0 || global.__mrt.frameAdExpanded) noteFrameAccess(this, "contentWindow"); return __mrtWindows(WINDOWS.contentWindow, this); }, configurable: true, enumerable: true });
-    defineOwn(frameProto, "contentDocument", { get() { if (policyFramesPending > 0 || global.__mrt.frameAdExpanded) noteFrameAccess(this, "contentDocument"); return __mrtWindows(WINDOWS.contentDocument, this); }, configurable: true, enumerable: true });
+    defineOwn(frameProto, "contentWindow", { get() { if (policyFramesPending > 0 || global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) noteFrameAccess(this, "contentWindow"); return __mrtWindows(WINDOWS.contentWindow, this); }, configurable: true, enumerable: true });
+    defineOwn(frameProto, "contentDocument", { get() { if (policyFramesPending > 0 || global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) noteFrameAccess(this, "contentDocument"); return __mrtWindows(WINDOWS.contentDocument, this); }, configurable: true, enumerable: true });
   });
 
   // document.open, write and close (HTML #dynamic-markup-insertion; Gecko's Document::Open,
@@ -3013,7 +3013,19 @@
   // frames' HTTP(S) URL navigations too (reason "ad-runtime", carrying the inherited rule), and a
   // decision records the rule that identified the frame as an ad (`adRule`, held or not), which its
   // runtime inherits (frameAdIdentity, bridge.js's frameOpen).
+  //
+  // The scripted policy (task 85de4, bridge.js's __mrt.framePolicyDecide, absent without a script)
+  // decides next, after lazy loading and loading=eager, for HTTP(S) URL navigations only: its
+  // "defer" holds the frame as "script" (released as an ad is), its "load" starts it now and keeps
+  // it from the geometry check (`scriptLoad`); for "pass" and every failure the built-in decision
+  // stands, with `script` saying why, for the log.
   const isEagerFrame = el => el.localName === "iframe" && (el.getAttribute("loading") || "").trim().toLowerCase() === "eager";
+  // the author's loading mode of a frame, as the script's facts give it
+  const loadingMode = el => {
+    if (el.localName !== "iframe") return "auto";
+    const v = (el.getAttribute("loading") || "").trim().toLowerCase();
+    return v === "lazy" || v === "eager" ? v : "auto";
+  };
   function decideFrameNavigation(el, nav, trigger) {
     if (isLazyFrame(el)) return { load: "defer", reason: "lazy" };
     const adRule = global.__mrt.frameAdRule;
@@ -3025,12 +3037,35 @@
     let url;
     try { url = new URL(nav.url, frameStates.get(el)?.base || frameBaseURL()).href; } catch (e) { return { load: "now", reason: "eager", fallback: eager ? "loading-eager" : "bad-url" }; }
     const match = adRule(url);
-    const inherited = !match.rule && global.__mrt.frameAdExpanded && /^https?:/i.test(url) ? inheritedAdRule() : null;
+    const http = /^https?:/i.test(url);
+    const inherited = !match.rule && global.__mrt.frameAdProvenance && http ? inheritedAdRule() : null;
     const identity = match.rule || inherited;
     if (eager) return { load: "now", reason: "eager", fallback: "loading-eager", adRule: identity };
-    if (match.rule) return { load: "defer", reason: "ad", rule: match.rule, adRule: identity };
-    if (inherited) return { load: "defer", reason: "ad-runtime", rule: inherited, adRule: identity };
-    return { load: "now", reason: "eager", fallback: match.fallback };
+    const builtin = match.rule ? { load: "defer", reason: "ad", rule: match.rule, adRule: identity }
+      : inherited && global.__mrt.frameAdExpanded ? { load: "defer", reason: "ad-runtime", rule: inherited, adRule: identity }
+      : { load: "now", reason: "eager", fallback: match.fallback, adRule: identity };
+    if (!global.__mrt.framePolicyDecide || !http) return builtin;
+    const asked = askFramePolicy(el, {
+      phase: "navigate", trigger, url, element: el.localName, loading: loadingMode(el), geometry: null,
+      contentRead: !!frameStates.get(el)?.used,
+      adRule: match.rule || null, adRuntime: inherited,
+      builtin: builtin.load === "defer" ? { decision: "defer", reason: builtin.reason } : { decision: "load", reason: builtin.fallback },
+    });
+    if (asked.decision === "defer") return { load: "defer", reason: "script", rule: asked.label, adRule: identity };
+    if (asked.decision === "load") return { load: "now", reason: "eager", fallback: "script", rule: asked.label, adRule: identity, scriptLoad: true };
+    builtin.script = asked.fallback;
+    return builtin;
+  }
+  // The scripted policy's answer for `facts` (bridge.js's framePolicyDecide). Its failures are
+  // logged once per kind and runtime with the script's message: "error", and "off" with why.
+  const framePolicyFailures = new Set();
+  function askFramePolicy(el, facts) {
+    const asked = global.__mrt.framePolicyDecide(facts);
+    if ((asked.fallback === "error" || asked.fallback === "off") && !framePolicyFailures.has(asked.fallback)) {
+      framePolicyFailures.add(asked.fallback);
+      logFramePolicy("script-" + asked.fallback, el, { message: `"${String(asked.message || "").replace(/\s+/g, " ")}"` });
+    }
+    return asked;
   }
   // The ad rule this window's frames inherit (expanded pilot), or null: the rule its runtime was
   // opened for (bridge.js's __mrt.adRuntimeRule, from the embedder's frameOpen across runtimes),
@@ -3059,7 +3094,10 @@
   }
   // the reasons the ad pilot holds a frame for: a rule ("ad"), the ad runtime it is in
   // ("ad-runtime") and its geometry ("hidden"), the latter two with the expanded pilot (task f07c5)
-  const POLICY_REASONS = ["ad", "ad-runtime", "hidden"];
+  const POLICY_REASONS = ["ad", "ad-runtime", "hidden", "script"];
+  // whether a held frame waits for its geometry, as "hidden" does: one the script held at the
+  // geometry check while it was hidden (`cond`); a script hold of any other frame waits as an ad
+  const heldForGeometry = state => state.reason === "hidden" || (state.reason === "script" && !!state.cond);
   const isPolicyReason = reason => POLICY_REASONS.includes(reason);
   // how many frames the ad pilot holds in this window: the content getters look only while some are
   let policyFramesPending = 0;
@@ -3071,10 +3109,10 @@
   // never holds it (a page that reads it at once and waits for its load).
   function noteFrameAccess(el, via) {
     const state = frameStates.get(el);
-    if (state && !state.pending && global.__mrt.frameAdExpanded) state.used = true;
+    if (state && !state.pending && (global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide)) state.used = true;
     if (!state || !state.pending || !isPolicyReason(state.reason)) return;
     if (state.accesses++ === 0) logFramePolicy("access", el, { reason: state.reason, cond: state.cond, rule: state.rule, via });
-    if (state.reason === "hidden") releaseFrameNavigation(el, state.pending, "access");
+    if (heldForGeometry(state)) releaseFrameNavigation(el, state.pending, "access");
   }
 
   // A frame's navigation, started: srcdoc and URLs in a task (bridge.js fetches a URL), a URL resolved
@@ -3171,7 +3209,7 @@
     frames.forEach((el, i) => {
       const state = frameStates.get(el);
       if (!state || !state.pending) return;
-      if (state.reason === "hidden") {
+      if (heldForGeometry(state)) {
         if (hiddenCondition(g, i * 14) === null) near.push([el, state.pending, "visible"]);
       } else if (g[i * 14 + 9] === 1) near.push([el, state.pending, "viewport"]);
     });
@@ -3194,15 +3232,49 @@
   // says so; returns whether it did. Only the navigation of the frame's attributes, to the HTTP(S)
   // `url`, is held, and not again after a release, nor an iframe whose loading is eager, nor in a
   // hibernated page (no layout: it loads as before).
+  //
+  // The scripted policy (task 85de4) is asked here too, with the geometry ("geometry" phase), for a
+  // frame whose navigation it passed on: its "defer" holds the frame as "script" (with `cond`
+  // when it is hidden: then it is released as a hidden one is, else as an ad), its "load" lets it
+  // open; on "pass" or a failure the expansion's rule stands, if it is on.
   function frameHiddenHold(el, url) {
-    if (!global.__mrt.frameAdExpanded || visibility.background || !/^https?:/i.test(url)) return false;
+    const expanded = !!global.__mrt.frameAdExpanded, scripted = !!global.__mrt.framePolicyDecide;
+    if ((!expanded && !scripted) || visibility.background || !/^https?:/i.test(url)) return false;
     const state = frameStates.get(el);
-    if (!state || state.pending || state.released || state.used || state.attrURL !== url) return false;
+    if (!state || state.pending || state.released || state.scriptLoad || state.attrURL !== url) return false;
+    // (a frame whose content page script read: the expansion never holds it; the script is told)
+    if (state.used && !scripted) return false;
     if (el.ownerDocument !== global.document || isEagerFrame(el)) return false;
-    const cond = hiddenCondition(__mrtIntersections(global.document, null, LAZY_MARGINS, [el]), 0);
-    if (cond === null) return false;
+    const g = __mrtIntersections(global.document, null, LAZY_MARGINS, [el]);
+    const cond = hiddenCondition(g, 0);
+    let script;
+    if (scripted) {
+      const hold = expanded && cond !== null && !state.used;
+      const asked = askFramePolicy(el, {
+        phase: "geometry", trigger: "geometry", url, element: el.localName, loading: loadingMode(el),
+        geometry: { box: g[0] !== 0, width: g[0] !== 0 ? g[7] / 60 : 0, height: g[0] !== 0 ? g[8] / 60 : 0, nearViewport: g[9] === 1 },
+        contentRead: state.used,
+        adRule: null, adRuntime: state.adRule,
+        builtin: hold ? { decision: "defer", reason: "hidden", cond } : { decision: "load", reason: expanded ? "visible" : "eager" },
+      });
+      if (asked.decision === "defer") {
+        deferFrameNavigation(el, state, { reason: "script", rule: asked.label, cond });
+        logFramePolicy("defer", el, { reason: "script", cond, rule: asked.label, trigger: "geometry" });
+        return true;
+      }
+      if (asked.decision === "load") {
+        logFramePolicy("eager", el, { reason: "script", rule: asked.label, trigger: "geometry" });
+        return false;
+      }
+      script = asked.fallback;
+      if (!hold) {
+        logFramePolicy("eager", el, { reason: expanded ? "visible" : "eager", script, trigger: "geometry" });
+        return false;
+      }
+    }
+    if (cond === null || state.used) return false;
     deferFrameNavigation(el, state, { reason: "hidden", cond });
-    logFramePolicy("defer", el, { reason: "hidden", cond, trigger: "geometry" });
+    logFramePolicy("defer", el, { reason: "hidden", cond, script, trigger: "geometry" });
     return true;
   }
   // A deferred navigation starts: the frame's attributes resolved again, so the latest source is the
@@ -3231,19 +3303,20 @@
     if (trigger === "insert" || !state) {
       if (state) dropPendingFrame(el, state);
       frameStates.set(el, state = { started: false, pending: null, base: null, reason: null, rule: null, cond: null, accesses: 0,
-                                    adRule: null, released: false, attrURL: null, used: false });
+                                    adRule: null, released: false, attrURL: null, used: false, scriptLoad: false });
     }
     const nav = resolveFrameNavigation(el);
     const decision = decideFrameNavigation(el, nav, trigger);
     state.adRule = decision.adRule || null;
     state.released = false;
     state.attrURL = null;
+    state.scriptLoad = !!decision.scriptLoad;
     if (decision.load === "defer") {
       deferFrameNavigation(el, state, decision);
-      if (isPolicyReason(decision.reason)) logFramePolicy("defer", el, { reason: decision.reason, rule: decision.rule, trigger });
+      if (isPolicyReason(decision.reason)) logFramePolicy("defer", el, { reason: decision.reason, rule: decision.rule, script: decision.script, trigger });
       return;
     }
-    if (decision.fallback) logFramePolicy("eager", el, { reason: decision.fallback, trigger });
+    if (decision.fallback) logFramePolicy("eager", el, { reason: decision.fallback, rule: decision.rule, script: decision.script, trigger });
     dropPendingFrame(el, state);
     state.started = true;
     startFrameNavigation(el, nav, trigger);
@@ -3261,7 +3334,7 @@
     if (!state || !state.pending) return;
     const decision = decideFrameNavigation(el, resolveFrameNavigation(el), "attribute");
     // (a frame held for its geometry stays held unless it is made eager; its geometry decides)
-    if (state.reason === "hidden" && decision.load !== "defer" && decision.fallback !== "loading-eager") return;
+    if (heldForGeometry(state) && decision.load !== "defer" && decision.fallback !== "loading-eager") return;
     if (decision.load !== "defer") { releaseFrameNavigation(el, state.pending, "loading"); return; }
     if (decision.reason !== state.reason) {
       const pending = state.pending;

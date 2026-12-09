@@ -12674,8 +12674,15 @@
   // destination, which gives { rule } for an HTTP(S) URL of another site than this window's whose
   // host is a rule's host or under it (on a label boundary) and whose path starts with the rule's
   // path, if it has one; else { fallback }: why it loads now ("not-http", "same-site", "unmatched").
-  if (!isWorker && env.httpViewer && arrayIsArray(env.frameAdRules) && env.frameAdRules.length > 0) {
-    const adRules = env.frameAdRules;
+  // The scripted frame policy (task 85de4, env.framePolicyScript, from bench/frame_policy_script.py)
+  // turns the pilot's matching on too, with no rules when the launch has none, so the decisions,
+  // releases and frame-policy lines below serve it as well. Its native leaves page script's reach.
+  const framePolicyNative = typeof global.__mrtFramePolicy === "function" ? global.__mrtFramePolicy : null;
+  delete global.__mrtFramePolicy;
+  const framePolicyScript = !isWorker && env.httpViewer && framePolicyNative && typeof env.framePolicyScript === "string" ? env.framePolicyScript : null;
+  const frameAdRulesOn = arrayIsArray(env.frameAdRules) && env.frameAdRules.length > 0;
+  if (!isWorker && env.httpViewer && (frameAdRulesOn || framePolicyScript !== null)) {
+    const adRules = frameAdRulesOn ? env.frameAdRules : [];
     global.__mrt.frameAdRule = url => {
       let u;
       try { u = new URL(url); } catch (e) { return { fallback: "bad-url" }; }
@@ -12692,17 +12699,67 @@
     // sites that are hidden or 1 x 1 out of view (frameHiddenHold, at the tick that would open their
     // runtime) and the frames of an ad's runtime. This runtime is an ad's when its embedder said so
     // in frameOpen (`adFrame`, the identifying rule, which the driver puts in env.navigation).
-    if (env.frameAdExpanded) {
-      global.__mrt.frameAdExpanded = true;
+    // The script's facts carry that provenance too (frameAdProvenance), with or without the expansion.
+    if (env.frameAdExpanded) global.__mrt.frameAdExpanded = true;
+    if (env.frameAdExpanded || framePolicyScript !== null) {
+      global.__mrt.frameAdProvenance = true;
       const adFrame = !isFrameWindow && env.navigation ? env.navigation.adFrame : null;
       if (typeof adFrame === "string" && adFrame !== "") global.__mrt.adRuntimeRule = adFrame;
     }
+    if (framePolicyScript !== null) setUpFramePolicyScript();
+  }
+  // The scripted frame policy (task 85de4, docs/viewer.md "Scripted frame policy"). The operator's
+  // script runs in a global of its own with only the ECMAScript builtins (mrt_js.cpp's
+  // __mrtFramePolicy), installed here before any page script runs, once per runtime process.
+  // prelude.js's decideFrameNavigation and frameHiddenHold hand __mrt.framePolicyDecide the facts
+  // they know; this adds the destination's and the embedder's sites. It returns { decision: "load"
+  // | "defer", label } or { fallback }: "pass" (the script's answer), "invalid" (an answer other
+  // than the contract's), "error" (it threw; `message`), "budget" (it ran out of time) or "off" (it
+  // is not installed, `message` says why, or ran out of time 3 times: kFramePolicyMaxOverruns).
+  function setUpFramePolicyScript() {
+    const BUDGET_SETUP_MS = 100, BUDGET_DECIDE_MS = 5;
+    const name = typeof env.framePolicyName === "string" ? env.framePolicyName : "frame-policy.js";
+    const setupError = framePolicyNative(0, framePolicyScript, name, BUDGET_SETUP_MS);
+    global.__mrt.framePolicySetupError = setupError;
+    const LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+    const DECISIONS = ["load", "defer", "pass"];
+    const own = () => (global.origin === "null" ? null : siteOf(global.origin + "/"));
+    global.__mrt.framePolicyDecide = facts => {
+      const embedderSite = own();
+      let site = null, host = "", path = "";
+      try { const u = new URL(facts.url); host = u.hostname; path = u.pathname; site = siteOf(u.href); } catch (e) {}
+      const full = {
+        version: 1, phase: facts.phase, trigger: facts.trigger, url: facts.url, host, path, site,
+        embedder: { origin: global.origin, site: embedderSite },
+        crossSite: embedderSite === null || site !== embedderSite,
+        element: facts.element, loading: facts.loading, geometry: facts.geometry, contentRead: facts.contentRead,
+        adRule: facts.adRule || null, adRuntime: facts.adRuntime || null, builtin: facts.builtin,
+      };
+      const answer = framePolicyNative(1, jsonStringify(full), BUDGET_DECIDE_MS);
+      const kind = answer[0], text = answer[1];
+      if (kind !== "ok") return { fallback: kind, message: text };
+      let out;
+      try { out = text === "undefined" ? undefined : jsonParse(text); } catch (e) { return { fallback: "invalid" }; }
+      let decision = out, label = null;
+      if (out !== null && typeof out === "object" && !arrayIsArray(out)) {
+        const keys = objectKeys(out);
+        if (!keys.every(k => k === "decision" || k === "label")) return { fallback: "invalid" };
+        decision = out.decision;
+        if (out.label !== undefined) {
+          if (typeof out.label !== "string" || !LABEL.test(out.label)) return { fallback: "invalid" };
+          label = out.label;
+        }
+      }
+      if (typeof decision !== "string" || !DECISIONS.includes(decision)) return { fallback: "invalid" };
+      if (decision === "pass") return { fallback: "pass" };
+      return { decision, label };
+    };
   }
   // A trusted request to load the frame of `target`, which the ad pilot may hold: the frame element
   // itself, or a node of its placeholder document (this window being that frame's). From the
   // viewer's click (fireInput) and the control service's (controlDefault), never from page script.
   function frameLoadByInput(target) {
-    if (!env.frameAdRules || !target) return;
+    if (!global.__mrt.frameAdRule || !target) return;
     let el = null;
     if (target.nodeType === 1 && isFrameElement(target)) el = target;
     else if (isFrameWindow && target.ownerDocument === document) { try { el = __mrtWindows(3); } catch (e) {} }
@@ -12737,7 +12794,8 @@
             if (crossFrameLoads.get(el) !== load || !el.isConnected) { unblock(); return; }
             // (the expanded ad pilot, task f07c5: a hidden or 1 x 1 frame out of view waits in
             // prelude.js's scheduler instead, and the parent's load no longer waits for it)
-            if (global.__mrt.frameAdExpanded && global.__mrt.frameHiddenHold(el, abs)) { unblock(); return; }
+            // (the scripted policy, task 85de4, decides here too, with the frame's geometry)
+            if ((global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) && global.__mrt.frameHiddenHold(el, abs)) { unblock(); return; }
             openCrossOriginFrame(el, abs, unblock, time);
           });
         }
@@ -13392,9 +13450,9 @@
     const view = __mrtWindows(0, el), blank = view ? viewTargets.get(view) || view : null;
     const initial = blank && !crossOriginWindowsHeld.has(blank) ? contextNames.byWindow.get(blank) : undefined;
     const name = initial ?? reflectApply(attrOwn, el, ["name"]) ?? "";
-    // (the expanded ad pilot, task f07c5) the ad rule its runtime inherits: the one this frame was
-    // identified by, or the one this window inherits
-    const adFrame = global.__mrt.frameAdExpanded ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
+    // (the expanded ad pilot, task f07c5, and the scripted policy's facts, task 85de4) the ad rule
+    // its runtime inherits: the one this frame was identified by, or the one this window inherits
+    const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
     try { r = bridge("frameOpen", { url, width, height, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
     if (r.loaded === false) { unblock(); return; }

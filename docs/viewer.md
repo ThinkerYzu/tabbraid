@@ -139,6 +139,54 @@ Known problems, both opt-in only:
 
 The Google homepage is a quick check that the pilot leaves a page without matching frames alone. Across three fresh-profile runs per mode with the reviewed rules, the policy deferred zero frames. Median runtime memory (PSS) was 99.9 MiB with the pilot off and 100.3 MiB with it on. CPU time was 0.71 s in both modes. The check covered startup on the homepage before entering a search.
 
+### Scripted frame policy (opt-in)
+
+`--frame-policy-script FILE` lets you decide frame loading with your own JavaScript. It is off unless the launch names a file. It works alone or with `--frame-ad-rules` and `--frame-ad-expanded`; those built-in rules decide whenever the script does not. The file must be UTF-8 and at most 64 KiB, and it must define a function `decide(facts)`. [`bench/frame-policy/reviewed-rules.js`](../bench/frame-policy/reviewed-rules.js) is an example: it holds the same frames as `bench/frame-ad-rules/reviewed.json`.
+
+```js
+function decide(facts) {
+  if (facts.phase === "navigate" && facts.crossSite && facts.host.endsWith(".doubleclick.net"))
+    return { decision: "defer", label: "doubleclick" };
+  if (facts.phase === "geometry" && !facts.geometry.box && !facts.contentRead) return "defer";
+  return "pass";
+}
+```
+
+**Where it runs.** Each runtime process runs the script once at startup in a JavaScript global of its own. That global has only the standard ECMAScript objects (`JSON`, `Math`, `Date`, `RegExp`, `Map` and so on). It has no DOM, `URL`, `fetch`, timers, console, files, profile or access to the page's script, and it is set up before any page script runs. Values cross in both directions only as JSON text, so the script cannot hold a reference to anything of the page. It may keep its own state between calls in one process; each frame runtime has its own copy.
+
+**When it is asked.** For each HTTP(S) navigation of an `iframe` or legacy `frame` that comes from the element's attributes, at two points:
+
+| Phase | When | What the script can do |
+|---|---|---|
+| `navigate` | The frame is inserted, or its `src` changes (`trigger` is `insert` or `attribute`). No layout yet, so `geometry` is `null` | `defer`: hold it until it nears the viewport or you click it, as a rule-matched ad. `load`: start it now; the geometry check is skipped |
+| `geometry` | Only for a frame of another site that the script neither loaded nor held in the navigate phase, at the refresh tick that would start its runtime, after layout | `defer`: hold it. A frame without a box or at most 1 × 1 px out of view waits as a hidden frame does: it loads when it gets a larger box or nears the viewport, when page script reads its content, or on a click. Any other frame waits for the viewport or a click. `load`: start it |
+
+It is not asked about frames that standard rules or the page already decide: `loading="lazy"` iframes keep the HTML lazy-loading behaviour, `loading="eager"` iframes load at once, and `srcdoc`, `about:blank`, `javascript:` and `data:` frames load as usual. It is also not asked again about a navigation that a release started, or about frames inserted while the page is hibernated (at the geometry check). It is asked about frames of the page's own site, which the built-in rules never hold, so a script can hold those too.
+
+**Facts.** One plain object per call:
+
+| Field | Value |
+|---|---|
+| `version` | `1` |
+| `phase`, `trigger` | as in the table above; `trigger` is `geometry` in the geometry phase |
+| `url`, `host`, `path`, `site` | the resolved destination, its host name, its path, and its site (scheme and registrable domain) |
+| `embedder` | `{ origin, site }` of the window that embeds the frame |
+| `crossSite` | whether the destination's site differs from the embedder's (always `true` for an opaque embedder) |
+| `element`, `loading` | `iframe` or `frame`; the author's `loading` value: `auto` or `lazy`/`eager` (only `auto` reaches the script) |
+| `geometry` | `null` in the navigate phase; else `{ box, width, height, nearViewport }`: whether it has a layout box, its border-box size in CSS px, and whether it is within 600 px of the viewport |
+| `contentRead` | whether page script has read its `contentWindow` or `contentDocument` |
+| `adRule` | the `--frame-ad-rules` rule that matches the destination, or `null` |
+| `adRuntime` | the rule inherited from an ad frame this window is inside, possibly in another runtime, or `null` |
+| `builtin` | what the built-in policy would decide: `{ decision: "load" \| "defer", reason }` |
+
+**Answers.** `"load"`, `"defer"` or `"pass"`, or `{ decision, label }`, where `label` (1 to 64 letters, digits, `.`, `_` or `-`) names the decision in the log. `pass` leaves the decision to the built-in policy. So does any failure: another value or key, a thrown exception, or a run over the time budget. Without `--frame-ad-rules`, the built-in policy loads every frame at once.
+
+**Budgets.** Each call may run for 5 ms and the script's top level for 100 ms. At the deadline the run is stopped, which the script cannot catch. After three overruns in a process, the script is off there for the rest of the session. A script that fails to compile or defines no `decide` is off from the start. Memory is limited only by the runtime's JavaScript heap.
+
+**Log.** The `frame-policy` lines of the [ad pilot](#ad-frame-pilot-opt-in) record each decision. A script decision has `reason=script` and the label as `rule=`, for example `frame-policy defer reason=script rule=doubleclick trigger=insert frame=iframe id=ad url=...`. When the built-in policy decided instead, the line carries `script=pass`, `invalid`, `error`, `budget` or `off`. The first exception message and the reason the script is off each appear once per window as `frame-policy script-error message="..."` and `frame-policy script-off message="..."`.
+
+Precedence, highest first: standard lazy loading; `loading="eager"`; the script's `load` or `defer`; the built-in rules (`--frame-ad-rules`, then `--frame-ad-expanded`). Without `--frame-policy-script` nothing changes.
+
 ### Wikipedia interactions
 
 Watch the [Wikipedia session demo](assets/README.md#wikipedia-session-demo) for browsing and search, closing the viewer tab, and reopening the same viewer URL with the unfinished search preserved. Keep the service running while the tab is closed; stopping it ends the live session.
