@@ -1454,7 +1454,8 @@ def env_grant(env, api, site, top, rt, gen):
     no grant from the driver. Without one (MRT_DIRECT_ENV=0, or a refused grant) it asks the driver."""
     if not DIRECT_ENV:
         return
-    reply = api.grant_fetch(site, top, rt.doc, gen, rt.ancestor, env=env_context(rt, True), viewport=rt.viewport)
+    env_reply = dict(env_context(rt, True), portScope=rt.port_scope)
+    reply = api.grant_fetch(site, top, rt.doc, gen, rt.ancestor, env=env_reply, viewport=rt.viewport)
     if "ok" in reply:
         env["MRT_ENV_GRANT"] = json.dumps(reply)
 
@@ -2129,6 +2130,8 @@ class Runtime:
         self.parent = parent
         self.waiting = None         # its last step request, while it waits for its turn
         self.queue = []             # messages for it: tasks at their senders' times
+        self.port_scope = os.urandom(16).hex() + "/"
+        self.frame_ports = set()    # exported or imported MessagePort endpoints owned here
         self.time = 0.0             # its virtual time at its last turn
         self.report = None
         self.url = None
@@ -2217,6 +2220,7 @@ class Frames:
         self.frame_origin = {}
         self.frame_opener_origin = {}
         self.frame_loaded = set()
+        self.frame_ports = {}       # exported endpoint id -> (owning runtime, entangled id)
         self.context = None
         self.contexts = []          # the frame windows of another origin in a runtime: their URLs
         self.refused = []           # frames Firefox did not load (tracking protection)
@@ -2698,6 +2702,7 @@ class Frames:
                 r.error = r.error or "closed: its frame element took another document"
                 r.waiting = None
                 r.done = True
+                self.close_runtime_ports(r)
                 if r.proc and r.proc.poll() is None:
                     r.proc.kill()
         for r in ended:
@@ -2772,6 +2777,7 @@ class Frames:
         finally:
             with self.serving:
                 rt.done = True
+                self.close_runtime_ports(rt)
                 # the frames it ran that had not loaded no longer block their embedders' loads
                 for fid, _ in rt.frames:
                     parent = self.frame_parent.get(fid)
@@ -2951,11 +2957,13 @@ class Frames:
 
         with self.serving:
             old.done = True
+            self.close_runtime_ports(old)
             # A destination can open its own frames while it loads. Retire only the old
             # document's runtimes; their serving threads release their pipes/logs in finally.
             for r in self.runtimes[1:]:
                 if not belongs_to_new(r):
                     r.done = True
+                    self.close_runtime_ports(r)
                     if r.proc and r.proc.poll() is None:
                         r.proc.kill()
             self.runtimes = [new] + [r for r in self.runtimes[1:] if belongs_to_new(r)]
@@ -2981,6 +2989,7 @@ class Frames:
             line = rt.proc.stdout.readline()
             if not line:
                 rt.done = True
+                self.close_runtime_ports(rt)
                 return
             req = self.read_request(rt, line)
             if req["op"] == "step":
@@ -3018,7 +3027,7 @@ class Frames:
         """A request other than a step."""
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "frameLoaded", "frameNavigate", "navigate", "navigateDone",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource")):
             kind = req["op"]
@@ -3060,7 +3069,7 @@ class Frames:
                     # (its runtime starts once its document loaded, at this size)
                     self.frame_sizes[req.get("to")] = [max(1, int(req["width"])), max(1, int(req["height"]))]
             return {"ok": None}
-        if req["op"] in ("frameMessage", "frameLoaded"):
+        if req["op"] in ("frameMessage", "framePort", "frameLoaded"):
             # (a frame runtime's thread and the page's loop share the frame state; a message for a
             # runtime on the real clock wakes its wait)
             with self.serving:
@@ -3070,8 +3079,53 @@ class Frames:
             return reply
         return self.handle_rest(rt, req)
 
+    def move_frame_ports(self, sender, target, envelope):
+        """Update ownership before queueing an envelope, including ports in its queued messages."""
+        moves = {}
+        pending = [envelope]
+        while pending:
+            for port in pending.pop().get("t", ()):
+                ident, peer = port["id"], port["other"]
+                known = self.frame_ports.get(ident)
+                if known and known != (sender, peer):
+                    return False
+                if not known and not ident.startswith(sender.port_scope):
+                    return False
+                partner = self.frame_ports.get(peer)
+                if partner and partner[1] != ident:
+                    return False
+                if not partner and not peer.startswith(sender.port_scope):
+                    return False
+                moves[ident] = peer
+                pending.extend(port["held"])
+        for ident, peer in moves.items():
+            if peer not in self.frame_ports:
+                self.frame_ports[peer] = sender, ident
+                sender.frame_ports.add(peer)
+        for ident, peer in moves.items():
+            sender.frame_ports.discard(ident)
+            target.frame_ports.add(ident)
+            self.frame_ports[ident] = target, peer
+        return True
+
+    def forget_frame_port(self, ident):
+        entry = self.frame_ports.pop(ident, None)
+        if entry:
+            entry[0].frame_ports.discard(ident)
+        return entry
+
+    def close_runtime_ports(self, rt):
+        for ident in list(rt.frame_ports):
+            entry = self.forget_frame_port(ident)
+            if not entry:
+                continue
+            peer = entry[1]
+            entangled = self.forget_frame_port(peer)
+            if entangled and not entangled[0].done:
+                entangled[0].queue.append({"kind": "framePort", "id": peer, "message": {"c": 1}, "time": rt.time})
+
     def frame_event(self, rt, req):
-        """frameMessage and frameLoaded: a message or a frame's load, queued for its runtime."""
+        """Queue a window message, a port message, or a frame load for its receiving runtime."""
         if req["op"] == "frameMessage":
             sender = req.get("frame") if req.get("frame") is not None else rt.id
             origin = req.get("origin") or rt.origin
@@ -3085,8 +3139,22 @@ class Frames:
                 target, target_origin = self.frame_host.get(req["to"]), self.frame_origin.get(req["to"])
                 message = {"kind": "message", "from": "parent", "to": req["to"], "origin": origin, "data": req["data"], "time": time_}
             # postMessage's targetOrigin: "*", or the target's origin; else dropped (Window::PostMessage)
-            if target and not target.done and req.get("targetOrigin") in ("*", target_origin):
+            if (target and not target.done and req.get("targetOrigin") in ("*", target_origin)
+                    and self.move_frame_ports(rt, target, req["data"])):
                 target.queue.append(message)
+            return {"ok": None}
+        if req["op"] == "framePort":
+            ident, envelope = req["id"], req["message"]
+            destination = self.frame_ports.get(ident)
+            if destination:
+                target, peer = destination
+                if (not target.done and self.frame_ports.get(peer) == (rt, ident)
+                        and self.move_frame_ports(rt, target, envelope)):
+                    target.queue.append({"kind": "framePort", "id": ident, "message": envelope,
+                                         "time": float(req.get("time") or rt.time)})
+                    if envelope.get("c"):
+                        self.forget_frame_port(ident)
+                        self.forget_frame_port(peer)
             return {"ok": None}
         if req["op"] == "frameLoaded":
             fid = req.get("frame") if req.get("frame") is not None else rt.id
@@ -3189,6 +3257,7 @@ class Frames:
             line = active.proc.stdout.readline()
             if not line:
                 active.done = True
+                self.close_runtime_ports(active)
                 if active is self.page and self.pending_page is not None:
                     # the old page ended while unloading: the navigation commits all the same
                     active = self.switch_page()
@@ -3959,6 +4028,7 @@ def run(name, url, app=None):
                 request_outcome(rt, req, reply)
             if req["op"] == "env" and isinstance(reply, dict) and isinstance(reply.get("ok"), dict):
                 # (env_context's driver part: also for env from the bridge tab, which serve_env does not answer)
+                reply["ok"]["portScope"] = rt.port_scope
                 reply["ok"].update({k: True for k, on in (("driverControl", BACKGROUND), ("testDriver", TESTDRIVER)) if on})
             return reply
 

@@ -16,5 +16,14 @@ size();
 addEventListener("resize", size);
 let clicks = 0;
 document.getElementById("child-send").addEventListener("click", e => parent.postMessage({clicks: ++clicks, trusted: e.isTrusted, own: e.view === window}, "*"));
-addEventListener("message", e => { document.getElementById("child-got").textContent = e.origin + " " + JSON.stringify(e.data); });
+addEventListener("message", e => {
+  document.getElementById("child-got").textContent = e.origin + " " + JSON.stringify(e.data);
+  if (e.data.ping !== 1) return;
+  const channel = new MessageChannel();
+  channel.port1.onmessage = request => {
+    if (request.data === "show") channel.port1.postMessage("creative ready");
+    channel.port1.close();
+  };
+  parent.postMessage({portOffer: true}, e.origin, [channel.port2]);
+});
 </script>

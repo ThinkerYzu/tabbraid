@@ -4527,12 +4527,13 @@
   // - close() ends both ends: nothing posted after it is delivered, what was queued still is.
   // A message for a port on its way to this thread (sent, not yet received) waits in `portPending`
   // until the port is made. Every window of the runtime is on the page's thread, so they share the
-  // tables; each port's state keeps its own realm's functions. A port sent to a window in another
-  // runtime is still dropped (B61).
+  // tables; each port's state keeps its own realm's functions. The frame driver routes ports that
+  // cross runtime boundaries. Workers still take those messages through their runtime's page hub.
   const portStates = share("portStates", () => new WeakMap());
   const portRegistry = share("ports", () => new Map());
   const portPending = share("portPending", () => new Map());
   const portWhere = share("portWhere", () => new Map());
+  const remotePorts = share("remotePorts", () => new Set());
   const workerOfTag = share("workerOfTag", () => new Map());
   // the page's: the worker port `id` is in, or undefined (it is here, or on its way here)
   const portWorker = id => {
@@ -4547,17 +4548,18 @@
   let portOut = null;
   // the page's way to a worker's thread (worker.rs's Post)
   const postToWorker = (workerId, item) => __mrtWorker(1, workerId, jsonStringify(item), clockNow());
-  let portPrefix = isWorker ? null : "p";
+  const portScope = env.portScope || "";
+  let portPrefix = isWorker ? null : portScope + "p";
   const newPortId = () => {
     if (isWorker) return portPrefix + "." + (shared.nextPortId = (shared.nextPortId || 0) + 1);
-    return "p" + (shared.nextPortId = (shared.nextPortId || 0) + 1);
+    return portPrefix + (shared.nextPortId = (shared.nextPortId || 0) + 1);
   };
   const isPort = v => v !== null && typeof v === "object" && portStates.has(v);
   const livePort = id => { const st = portRegistry.get(id); return st && !st.shipped ? st : null; };
   // the ports an envelope ({d, t}) carries, also inside the messages those ports held
   const forEachCarriedPort = (env, fn) => {
     for (const rec of (env && env.t) || []) {
-      fn(rec.id);
+      fn(rec.id, rec.other);
       for (const held of rec.held) forEachCarriedPort(held, fn);
     }
   };
@@ -4572,6 +4574,7 @@
                         deliver: msg => deliverPortMessage(port, msg) });
     portStates.set(port, st);
     portRegistry.set(st.id, st);
+    remotePorts.delete(st.id);
     // what came for it before it was here
     const waiting = portPending.get(st.id);
     if (waiting) { portPending.delete(st.id); for (const msg of waiting) enqueuePort(st, msg); }
@@ -4616,10 +4619,24 @@
   // the page receives an envelope (from a worker, or from a window or port of its own): its ports
   // are on their way here
   const portsArrived = env => forEachCarriedPort(env, id => portWhere.set(id, "page"));
+  const portsSentToRuntime = env => forEachCarriedPort(env, id => {
+    remotePorts.add(id);
+    portWhere.set(id, "page");
+    const waiting = portPending.get(id);
+    if (waiting) {
+      portPending.delete(id);
+      for (const msg of waiting) routePort(id, msg, false, clockNow());
+    }
+  });
+  const portsFromRuntime = env => forEachCarriedPort(env, (id, other) => {
+    remotePorts.delete(id);
+    remotePorts.add(other);
+    portWhere.set(id, "page");
+  });
   // A message for port `id` from this thread (`incoming`: one that came here from another thread,
   // at `at`): to the port if it is here, else to the worker that has it (the page) or to the hub (a
   // worker); one for a port on its way here waits for it.
-  function routePort(id, msg, incoming, at) {
+  function routePort(id, msg, incoming, at, fromRuntime = false) {
     const st = livePort(id);
     if (st) {
       if (incoming) st.queueAt(() => enqueuePort(st, msg), at);
@@ -4631,6 +4648,11 @@
       if (workerId !== undefined) {
         portsToWorker(workerId, msg);
         postToWorker(workerId, { port: id, m: msg });
+        return;
+      }
+      if (!fromRuntime && remotePorts.has(id)) {
+        bridge("framePort", { id, message: msg, time: at ?? clockNow() });
+        portsSentToRuntime(msg);
         return;
       }
     } else if (!incoming) {
@@ -12747,7 +12769,7 @@
   function crossOriginWindow(target) {
     if (crossOriginWindows.has(target)) return crossOriginWindows.get(target);
     const methods = {
-      postMessage(message, options = "/") {
+      postMessage(message, options = "/", transfer) {
         // targetOrigin parsed as a URL and compared by origin (Window::GetPrincipalForPostMessage), so
         // "https://www.reddit.com:443" is "https://www.reddit.com"
         let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
@@ -12755,13 +12777,11 @@
         else if (targetOrigin !== "*") {
           try { targetOrigin = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
         }
-        let data;
-        try { data = CODEC.encode(message, cloneOptions); } catch (e) {
-          if (e === CLONE_FAIL) throw new DOMException("The object could not be cloned.", "DataCloneError");
-          throw e;
-        }
+        const list = transferList("Window.postMessage", typeof options === "string" ? transfer : options);
+        const data = encodeMessage(message, list, "local");
         bridge("frameMessage", { to: target, frame: rootFrameId, origin: global.origin, data,
           targetOrigin, time: performance.now() });
+        portsSentToRuntime(data);
       },
       close() {}, focus() {}, blur() {},
     };
@@ -13359,8 +13379,15 @@
       return;
     }
     const source = m.from === "parent" ? crossOriginWindow("parent") : faceOf(crossOriginWindow(m.from));
-    const data = CODEC.decode(m.data, global);
-    global.dispatchEvent(trustEvent(new global.MessageEvent("message", { data, origin: m.origin, source, ports: [] })));
+    portsFromRuntime(m.data);
+    let message;
+    try { message = decodeEnvelope(m.data); } catch (e) {
+      global.dispatchEvent(trustEvent(new global.MessageEvent("messageerror", { origin: m.origin, source })));
+      return;
+    }
+    global.dispatchEvent(trustEvent(new global.MessageEvent("message", {
+      data: message.value, origin: m.origin, source, ports: message.ports
+    })));
   }
   objectAssign(global.__mrt, {
     // the driver's answer to a step (realsite's take_turn): its messages queued as tasks at their
@@ -13368,6 +13395,13 @@
     takeStep(reply) {
       const r = (reply && reply.ok) || {};
       for (const m of r.messages || []) {
+        if (m.kind === "framePort") {
+          global.__mrt.queueAt(() => {
+            portsFromRuntime(m.message);
+            routePort(m.id, m.message, false, m.time, true);
+          }, m.time);
+          continue;
+        }
         // (the runtime's own tasks, which stay when this window closes, GAPS B257)
         if (m.kind === "open") {
           global.__mrt.queueRuntimeAt(() => openRootWindow(m), m.time);
@@ -13495,7 +13529,7 @@
     // per Worker: its id in worker.rs, and whether terminate() was called
     const workerStates = new WeakMap();
     // the prefix of the port ids a worker makes (newPortId)
-    const workerPortTag = () => "w" + (shared.nextWorkerTag = (shared.nextWorkerTag || 0) + 1);
+    const workerPortTag = () => portScope + "w" + (shared.nextWorkerTag = (shared.nextWorkerTag || 0) + 1);
     // An item a worker handed over that is for the hub, done at once: a message for a port, routed
     // on (routePort); a message for this side, whose ports are on their way here. True when done.
     // A worker's nested workers (GAPS B82) are workers of this list too, the hub between them and

@@ -16,14 +16,34 @@
   // the frame's "hello", posted while it loads, races its load event in Firefox (two processes on
   // real time), so it is logged at the end
   let hello = null;
+  let pong = false;
+  let portReply = null;
+  const finish = () => {
+    if (!pong || !portReply) return;
+    log(hello);
+    log(portReply);
+    log("done");
+  };
   window.addEventListener("message", e => {
     const d = e.data;
+    if (d.offer) {
+      const port = e.ports[0];
+      if (!port) { portReply = "port missing"; finish(); return; }
+      const reply = new MessageChannel();
+      reply.port1.onmessage = event => {
+        portReply = ["port", event.data, e.data.port === port, e.source === f.contentWindow].join(" ");
+        reply.port1.close();
+        finish();
+      };
+      port.postMessage({ reply: reply.port2 }, [reply.port2]);
+      return;
+    }
     const line = ["message", JSON.stringify(d), e.origin.split(":")[1].replace("//", ""), e.source === f.contentWindow].join(" ");
     if (d.hello) hello = line;
     else log(line);
     if (d.pong === "ping 2") {
-      log(hello);
-      log("done");
+      pong = true;
+      finish();
     }
   });
   f.onload = () => {

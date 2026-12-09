@@ -4,6 +4,14 @@
   let parentDoc;
   try { parentDoc = typeof parent.document; } catch (e) { parentDoc = e.name; }
   window.addEventListener("message", e => {
+    if (e.data === "ping 2") {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = event => {
+        event.ports[0].postMessage("round trip");
+        channel.port1.close();
+      };
+      parent.postMessage({ offer: true, port: channel.port2 }, { targetOrigin: "*", transfer: [channel.port2] });
+    }
     parent.postMessage({ pong: e.data, from: location.host.split(":")[0], sawOrigin: e.origin.split(":")[1], sourceIsParent: e.source === parent }, "*");
   });
   parent.postMessage({ hello: true, parentDoc, top: top === parent, frames: window.frames === window, name: window.name }, "*");

@@ -3,6 +3,7 @@
 <style>body{font:15px system-ui;margin:16px}iframe{display:block;width:420px;height:150px;margin:8px 0;border:1px solid #888}</style>
 <p id="state">parent</p>
 <p>Got <output id="got">none</output> <button id="ping">Ping</button> <button id="grow">Grow</button></p>
+<output id="port-result" hidden>none</output>
 <iframe id="remote" name="1-0-46;5;hello{}" src="http://127.0.0.1:@PORT@/xsite-child.html"></iframe>
 <iframe id="same" src="http://localhost:@PORT2@/xsite-same.html"></iframe>
 <script>
@@ -14,6 +15,17 @@ let loads = 0;
 for (const f of [remote, same]) f.addEventListener("load", () => { document.getElementById("state").textContent = "parent loads " + ++loads; });
 addEventListener("message", e => {
   const from = e.source === remote.contentWindow ? "remote" : e.source === same.contentWindow ? "same" : "other";
+  if (from === "remote" && e.data.portOffer) {
+    const [port] = e.ports;
+    if (!port) return;
+    port.onmessage = reply => {
+      const result = document.getElementById("port-result");
+      result.textContent = reply.data;
+      result.hidden = false;
+    };
+    port.postMessage("show");
+    return;
+  }
   document.getElementById("got").textContent = from + " " + e.origin + " " + JSON.stringify(e.data);
 });
 document.getElementById("grow").onclick = () => { remote.style.width = "500px"; remote.style.height = "180px"; };
