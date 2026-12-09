@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Nested frame writer</title>
+<iframe id="writer"></iframe>
+<script>
+const doc = document.getElementById("writer").contentDocument;
+doc.open();
+doc.write('<iframe id="creative" src="http://localhost:@PORT@/xsite-relative-image-creative.html"></iframe>');
+doc.close();
+</script>

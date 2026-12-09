@@ -539,7 +539,14 @@ function attrs(node, list) {
   // (a frame's srcdoc is the viewer's, frameDocument)
   // (a canvas's data-mrt-c2d is the viewer's, canvas2d.js show)
   for (const name of node.getAttributeNames()) if (!want.has(name) && !(frameEl && name === "srcdoc") && name !== "data-mrt-c2d") node.removeAttribute(name);
-  for (const [name, value] of allowed) {
+  for (const [name, raw] of allowed) {
+    let value = raw;
+    if (name === "src" && node.namespaceURI === XHTML && node.localName === "img" && raw.trim()) {
+      // Firefox can start an adopted image's request before the new frame's
+      // base element is active. Use the mirrored document's base at assignment.
+      const base = docBases.get(node.ownerDocument) ?? pageURL;
+      try { value = new URL(raw, base).href; } catch (_) {}
+    }
     if (name === "src" && value.startsWith("blob:") && ["video", "audio"].includes(node.localName)) continue;
     if (["href", "src", "action", "formaction", "xlink:href"].includes(name.toLowerCase()) && /^\s*(javascript|vbscript):/i.test(value)) continue;
     try { if (node.getAttribute(name) !== value) node.setAttribute(name, value); } catch (_) {}

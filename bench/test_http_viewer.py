@@ -1574,7 +1574,9 @@ class Runtime(unittest.TestCase):
                     self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
                     return
-                if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-same.html", "/xsite-media.html", "/xsite-media-child.html", "/frame-registry-media.html"):
+                if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-same.html", "/xsite-media.html",
+                                 "/xsite-media-child.html", "/frame-registry-media.html",
+                                 "/xsite-relative-image.html", "/xsite-relative-image-embed.html"):
                     # (B201) the page names both servers' ports; the cross-site child sets a cookie
                     runtime.xsite_requests.append(dict({k: self.headers.get(k) for k in ("Cookie", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site")},
                                                        path=self.path, host=self.headers.get("Host")))
@@ -1837,6 +1839,8 @@ class Runtime(unittest.TestCase):
             page = "xsite.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+        if self._testMethodName == "test_browser_nested_relative_image":
+            page = "xsite-relative-image.html"
         if self._testMethodName == "test_browser_same_site_frame_registry_media":
             # (task 10818) a same-site frame of another origin: bench/ on a second localhost port
             page = "frame-registry-media.html"
@@ -4990,6 +4994,29 @@ class Runtime(unittest.TestCase):
     def test_browser_image_resources_quirks(self):
         """The same in a quirks page, whose copy the viewer reloads in quirks mode (task 32304)"""
         self.test_browser_image_resources()
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_nested_relative_image(self):
+        """A nested remote frame's relative image loads from its own site in the viewer."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            probe = """const remote = document.getElementById("remote")?.contentDocument;
+              const writer = remote?.getElementById("writer")?.contentDocument;
+              const creative = writer?.getElementById("creative")?.contentDocument;
+              const image = creative?.getElementById("relative");
+              return image ? [image.complete, image.naturalWidth, image.currentSrc] : null;"""
+            expected = [True, 60, f"http://localhost:{self.server.server_port}/corp-image.png?plain"]
+            self.until(lambda: browser.execute_script(probe) == expected)
+        finally:
+            firefox_exit.close(browser)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_image_resources(self):
