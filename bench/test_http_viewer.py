@@ -1977,20 +1977,36 @@ class Runtime(unittest.TestCase):
             env["MRT_DIRECT_DOCUMENT"] = os.environ["MRT_DIRECT_DOCUMENT"]
         if self._testMethodName == "test_navigation_held_document_refused":
             env.update(MRT_DIRECT_DOCUMENT="1", MRT_TEST_HELD_DOCUMENT_REFUSED="step=same")
-        if ad_policy and not self._testMethodName.endswith(("_off", "_script_only")):
+        # (task dd9cd) the *_equiv tests: the pilot's policy written as a script; the rules alone are
+        # replaced by test-rules.js alone, the expansion by the rules plus test-expanded.js
+        equiv = ad_policy and self._testMethodName.endswith("_equiv")
+        rules_alone_equiv = equiv and "_expanded" not in self._testMethodName
+        if ad_policy and not self._testMethodName.endswith(("_off", "_script_only")) and not rules_alone_equiv:
             # (task ded77) the launch's reviewed rules: 127.0.0.1's /ads/ (another site than the
             # page's) and localhost's /ads/ (the page's site: never held)
             (self.root / "ad-rules.json").write_text(json.dumps({"rules": [
                 {"id": "test-ads", "host": "127.0.0.1", "path": "/ads/"}, {"id": "local-ads", "host": "localhost", "path": "/ads/"}]}))
             env["VIEWER_FRAME_AD_RULES"] = str(self.root / "ad-rules.json")
-            if "_expanded" in self._testMethodName:
+            if "_expanded" in self._testMethodName and not equiv:
                 env["VIEWER_FRAME_AD_EXPANDED"] = "1"
+        if equiv:
+            name = "test-rules.js" if rules_alone_equiv else "test-expanded.js"
+            env["VIEWER_FRAME_POLICY_SCRIPT"] = str(HERE / "frame-policy" / name)
         if ad_policy and "_script" in self._testMethodName:
             # (task 85de4) the scripted frame policy: the fixture's, or one that does not compile
             script = HERE / "http-viewer" / "frame-ads-script.js"
             if self._testMethodName.endswith("_broken"):
                 script = self.root / "broken.js"
                 script.write_text("function decide(f) {\n")
+            # (task dd9cd) the bounds: a decide that always runs over its budget, a top level that
+            # runs over its own, and a script that defines no decide
+            bounds = {"_overrun": "function decide(f) { for (;;) {} }\n",
+                      "_setup_loop": "for (;;) {}\nfunction decide(f) { return 'load'; }\n",
+                      "_nodecide": "var decided = 'no';\n"}
+            for suffix, text in bounds.items():
+                if self._testMethodName.endswith(suffix):
+                    script = self.root / "bounds.js"
+                    script.write_text(text)
             env["VIEWER_FRAME_POLICY_SCRIPT"] = str(script)
         if self._testMethodName == "test_media_replay_unlimited":
             env["VIEWER_MEDIA_REPLAY_UNLIMITED"] = "1"
@@ -2943,6 +2959,29 @@ class Runtime(unittest.TestCase):
                     raise
                 time.sleep(1)
 
+    def policy_log(self, path):
+        """The frame-policy lines of a runtime's log, from "frame-policy" on. In the *_equiv tests
+        (task dd9cd) a script decision is written back as the built-in decision it stands for, so
+        the pilot tests' expected lines apply unchanged: `reason=script rule=X` is `reason=ad rule=X`,
+        the labels `same-site`, `hidden` and `ad-runtime.X` are those reasons, and `script=pass` and
+        the geometry phase's own eager lines (which only a script adds) are left out."""
+        lines = [l[l.index("frame-policy"):] for l in path.read_text().splitlines() if "frame-policy " in l]
+        if not self._testMethodName.endswith("_equiv"):
+            return lines
+        # (the script did decide: it answered, and was never off or failing)
+        self.assertTrue(not lines or [l for l in lines if "reason=script" in l or "script=pass" in l], lines)
+        self.assertFalse([l for l in lines if re.search(r"script(-|=)(off|error|invalid|budget)", l)], lines)
+        out = []
+        for l in lines:
+            if " trigger=geometry " in l and l.startswith("frame-policy eager "):
+                continue
+            l = l.replace(" script=pass", "")
+            l = re.sub(r"reason=script cond=(\S+) rule=hidden\b", r"reason=hidden cond=\1", l)
+            l = re.sub(r"reason=script rule=ad-runtime\.(\S+)", r"reason=ad-runtime rule=\1", l)
+            l = l.replace("eager reason=script rule=same-site ", "eager reason=same-site ")
+            out.append(l.replace("reason=script rule=", "reason=ad rule="))
+        return out
+
     def frame_ads_click(self, elements, name, task):
         el = elements[name]["i"]
         return {"type": "click", "iface": "MouseEvent", "target": el, "active": el, "task": task,
@@ -2997,7 +3036,7 @@ class Runtime(unittest.TestCase):
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual(self.proc.returncode, 0, result)
         self.assertEqual(result["js_errors"], 0)
-        log = [line[line.index("frame-policy"):] for line in (logs / "demo.log").read_text().splitlines() if "frame-policy " in line]
+        log = self.policy_log(logs / "demo.log")
         ad = lambda q: f"url=http://127.0.0.1:{port}/ads/ad.html?{q}"
         expect = [
             f"frame-policy eager reason=srcdoc trigger=insert frame=iframe id=srcdoc url=about:srcdoc",
@@ -3054,7 +3093,7 @@ class Runtime(unittest.TestCase):
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual(self.proc.returncode, 0, result)
         self.assertEqual(result["js_errors"], 0)
-        policy = lambda path: [line[line.index("frame-policy"):] for line in path.read_text().splitlines() if "frame-policy " in line]
+        policy = self.policy_log
         log = policy(logs / "demo.log")
         w = lambda q: f"url=http://127.0.0.1:{port}/widget.html?{q}"
         expect = [
@@ -3117,7 +3156,7 @@ class Runtime(unittest.TestCase):
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual(self.proc.returncode, 0, result)
         st["js_errors"] = result["js_errors"]
-        st["policy"] = [l[l.index("frame-policy"):] for l in (logs / "demo.log").read_text().splitlines() if "frame-policy " in l]
+        st["policy"] = self.policy_log(logs / "demo.log")
         return st
 
     def test_frame_ad_policy_handshake_expanded(self):
@@ -3272,6 +3311,70 @@ class Runtime(unittest.TestCase):
             self.assertIn("frame-policy " + line, log, "\n".join(log))
         self.assertFalse([l for l in log if "reason=script" in l], log)
 
+    def test_frame_ad_policy_script_overrun(self):
+        """Task dd9cd: a decide that never returns. Each call is stopped at its 5 ms budget and the
+        rules decide (script=budget); after the third overrun the script is off in that runtime
+        (one script-off line, then script=off), and the page loads in about the time it takes with no
+        script."""
+        port = self.server.server_port
+        start = time.monotonic()
+        log = self.frame_ad_script_broken()
+        self.assertLess(time.monotonic() - start, 15)
+        asked = [l for l in log if " script=" in l and l.split()[1] in ("defer", "eager")]
+        self.assertEqual([l for l in asked if "script=budget" in l], asked[:3], log)
+        self.assertEqual(len(asked[:3]), 3, log)
+        self.assertTrue(asked[3:] and all("script=off" in l for l in asked[3:]), log)
+        off = [l for l in log if l.startswith("frame-policy script-off ")]
+        self.assertEqual(len(off), 1, log)
+        self.assertFalse([l for l in log if "reason=script" in l], log)
+        self.assertIn(f"frame-policy defer reason=ad rule=test-ads script=off trigger=insert frame=iframe id=s-loop url=http://127.0.0.1:{port}/ads/ad.html?s-loop", log)
+
+    def test_frame_ad_policy_script_setup_loop(self):
+        """Task dd9cd: a script whose top level never ends is stopped at its 100 ms setup budget and
+        is off from the start: one script-off line and every decision the rules' (script=off)."""
+        start = time.monotonic()
+        log = self.frame_ad_script_broken()
+        self.assertLess(time.monotonic() - start, 15)
+        off = [l for l in log if l.startswith("frame-policy script-off ")]
+        self.assertEqual(len(off), 1, log)
+        asked = [l for l in log if " script=" in l and l.split()[1] in ("defer", "eager")]
+        self.assertTrue(asked and all("script=off" in l for l in asked), log)
+
+    def test_frame_ad_policy_script_nodecide(self):
+        """Task dd9cd: a script that defines no decide function is off from the start."""
+        log = self.frame_ad_script_broken()
+        off = [l for l in log if l.startswith("frame-policy script-off ")]
+        self.assertEqual(len(off), 1, log)
+        self.assertFalse([l for l in log if "reason=script" in l], log)
+
+    # (task dd9cd) The pilot's tests again, with the policy written as a script (bench/frame-policy/):
+    # the same behaviour and, read back through policy_log, the same frame-policy lines.
+    def test_frame_ad_policy_equiv(self):
+        """test_frame_ad_policy with test-rules.js alone, no rules"""
+        self.test_frame_ad_policy()
+
+    def test_frame_ad_policy_legacy_frame_equiv(self):
+        """test_frame_ad_policy_legacy_frame with test-rules.js alone, no rules"""
+        self.test_frame_ad_policy_legacy_frame()
+
+    def test_frame_ad_policy_compat_equiv(self):
+        """test_frame_ad_policy_compat with test-rules.js alone, no rules: hibernation and wake,
+        reconnect, reinsertion, src changes while held and while loading, srcdoc, sandbox, eager"""
+        self.test_frame_ad_policy_compat()
+
+    def test_frame_ad_policy_expanded_equiv(self):
+        """test_frame_ad_policy_expanded with the rules and test-expanded.js, no expansion"""
+        self.test_frame_ad_policy_expanded()
+
+    def test_frame_ad_policy_compat_expanded_equiv(self):
+        """test_frame_ad_policy_compat_expanded with the rules and test-expanded.js, no expansion"""
+        self.test_frame_ad_policy_compat_expanded()
+
+    def test_frame_ad_policy_handshake_expanded_equiv(self):
+        """test_frame_ad_policy_handshake_expanded with the rules and test-expanded.js: the script
+        reproduces the expansion's regression (B397) too"""
+        self.test_frame_ad_policy_handshake_expanded()
+
     def frame_ad_script_broken(self):
         """the policy lines of frame-ads-script.html's runtime once the page has loaded"""
         a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
@@ -3293,7 +3396,7 @@ class Runtime(unittest.TestCase):
         self.assertNotIn((f"127.0.0.1:{port}", "/ads/ad.html?legacy"), self.ad_requests)
         self.call("stop", {})
         self.proc.wait(timeout=15)
-        log = (self.root / "logs" / "demo.log").read_text()
+        log = "\n".join(self.policy_log(self.root / "logs" / "demo.log"))
         self.assertIn(f"frame-policy defer reason=ad rule=test-ads trigger=insert frame=frame id=legacy-ad url=http://127.0.0.1:{port}/ads/ad.html?legacy", log)
         self.assertIn("frame-policy eager reason=same-site trigger=insert frame=frame id=legacy-same url=/ads/ad.html?legacy-same", log)
 
@@ -3380,8 +3483,7 @@ class Runtime(unittest.TestCase):
         stages["js_errors"] = result["js_errors"]
         # (the page did hibernate while no viewer was attached)
         stages["hibernated"] = any("hibernated_at" in item for item in result["interactive_hibernations"])
-        text = (logs / "demo.log").read_text()
-        stages["policy"] = [line[line.index("frame-policy"):] for line in text.splitlines() if "frame-policy " in line]
+        stages["policy"] = self.policy_log(logs / "demo.log")
         if os.environ.get("FRAME_AD_COMPAT_DUMP"):
             Path(os.environ["FRAME_AD_COMPAT_DUMP"] + ("-on" if pilot else "-off") + ".json").write_text(json.dumps(stages, indent=1))
         return stages

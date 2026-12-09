@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Measure the opt-in ad frame pilot (task a9f54): the same page with the pilot off and on, and
-(task a22d1) with its expansion (mode `expanded`: the rules plus VIEWER_FRAME_AD_EXPANDED).
+(task a22d1) with its expansion (mode `expanded`: the rules plus VIEWER_FRAME_AD_EXPANDED), and
+(task dd9cd) with the rules written as a scripted policy: mode `script` (the script alone,
+VIEWER_FRAME_POLICY_SCRIPT, no rules) and mode `check` (the rules plus a script that answers as
+they do and labels each decision agree.* or differ.*, from its facts' built-in decision).
 
 Each run starts the standalone viewer driver (mini_realsites.py, no Firefox) with a fresh profile
 (a cold cache), attaches one viewer at a fixed viewport, and samples twice:
@@ -26,8 +29,11 @@ document with a script that keeps working, an image and a nested sync frame) and
 `sync` (task a22d1: `heavy` plus what the rules miss: 6 hidden and 1x1 cross-site
 cookie-sync frames of the page, and 2 of each ad's own, one far down and one in view), and
 `blank:N` / `none:N` (N ad frames held far down, against N divs: the residual cost of a held
-frame's initial window). Local fixtures use the test rules (127.0.0.1's /ads/); URLs use --rules
-(default bench/frame-ad-rules/reviewed.json).
+frame's initial window), and (task dd9cd) `many:N` (page script inserts N ad frames far down in
+one loop, timed with performance.now, `insert_ms`, then changes the first one's src 2000 times,
+`swap_ms`: a decision each without a new window, the decision cost alone). Local fixtures use
+the test rules (127.0.0.1's /ads/) and bench/frame-policy/test-rules.js; URLs use --rules (default
+bench/frame-ad-rules/reviewed.json) and --script (default bench/frame-policy/reviewed-rules.js).
 """
 import argparse
 import http.server
@@ -105,6 +111,21 @@ def sync_frame(port, query):
             f"<script src=/ads/lib.js?sync-{query}></script>")
 
 
+def many_page(port, count):
+    """(task dd9cd) N ad frames inserted far down by page script in one loop, then the loop's time"""
+    return ("<!doctype html><meta charset=utf-8><title>Many frames</title><h1 id=state>many</h1>"
+            "<div style=height:4000px></div><div id=box></div><script>"
+            f"const box = document.getElementById('box'); const t0 = performance.now();"
+            f"for (let n = 0; n < {count}; n++) {{ const f = document.createElement('iframe'); f.width = 300; f.height = 250;"
+            f"  f.src = 'http://127.0.0.1:{port}/ads/heavy.html?many-' + n; box.appendChild(f); }}"
+            f"console.log('insert-ms {count} ' + (performance.now() - t0).toFixed(2));"
+            # then 2000 src changes of the first held frame: a decision each, no new window
+            f"const f0 = box.firstChild; const t1 = performance.now();"
+            f"for (let n = 0; n < 2000; n++) f0.src = 'http://127.0.0.1:{port}/ads/heavy.html?swap-' + n;"
+            f"console.log('swap-ms 2000 ' + (performance.now() - t1).toFixed(2));"
+            "addEventListener('load', () => { document.getElementById('state').textContent = 'many loaded'; });</script>")
+
+
 def blank_page(port, count, frames):
     body = "".join(f'<iframe src="http://127.0.0.1:{port}/ads/heavy.html?{n}" width=300 height=250></iframe>' if frames
                    else '<div style="width:300px;height:250px"></div>' for n in range(count))
@@ -127,6 +148,8 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
         elif url.path == "/blank.html":
             q = parse_qs(query)
             data = blank_page(port, int(q["n"][0]), q["kind"][0] == "blank")
+        elif url.path == "/many.html":
+            data = many_page(port, int(parse_qs(query)["n"][0]))
         elif url.path == "/sync.html":
             data = sync_page(port)
         elif url.path == "/sync/frame.html":
@@ -185,11 +208,11 @@ def proc_info(pid):
 
 
 class Run:
-    def __init__(self, url, rules, tmp, label, expanded=False):
+    def __init__(self, url, rules, tmp, label, expanded=False, script=None):
         self.root = Path(tmp)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
-               and k not in ("VIEWER_HTTP", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "NO_FIREFOX", "INTERACTIVE", "DISPLAY", "WAYLAND_DISPLAY")}
+               and k not in ("VIEWER_HTTP", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "VIEWER_FRAME_POLICY_SCRIPT", "NO_FIREFOX", "INTERACTIVE", "DISPLAY", "WAYLAND_DISPLAY")}
         env.update(VIEWER_HTTP="127.0.0.1:0", FIREFOX_BIN="/nonexistent/firefox", ONLY="demo",
                    EXTRA_SITES=json.dumps({"demo": url}), REALSITES_PROFILE=str(self.root / "profile"),
                    MINI_OUT=str(self.root / "result.json"), MINI_DIR=str(self.root / "logs"),
@@ -198,6 +221,8 @@ class Run:
             env["VIEWER_FRAME_AD_RULES"] = str(rules)
         if expanded:
             env["VIEWER_FRAME_AD_EXPANDED"] = "1"
+        if script:
+            env["VIEWER_FRAME_POLICY_SCRIPT"] = str(script)
         self.label = label
         self.stderr = open(self.root / "driver.log", "w")
         self.t0 = time.monotonic()
@@ -324,6 +349,16 @@ class Run:
         field = lambda l, k: next((w[len(k) + 1:] for w in l.split() if w.startswith(k + "=")), None)
         reasons = [" ".join(x for x in (l.split()[0], field(l, "reason"), field(l, "cond")) if x) for l in lines if l.split()[0] != "access"]
         releases = [field(l, "by") for l in lines if l.split()[0] == "release"]
+        # (task dd9cd) the scripted policy: its decisions by label (agree.*/differ.* in mode check),
+        # its fallbacks by why (script=pass, budget, ...), and its error and off lines
+        decided = [l for l in lines if l.split()[0] in ("defer", "eager")]
+        script = {"labels": {}, "fallbacks": {}, "failures": sum(1 for l in lines if l.startswith("script-"))}
+        for l in decided:
+            if field(l, "reason") == "script":
+                k = (field(l, "rule") or "-") + (" geometry" if field(l, "trigger") == "geometry" else "")
+                script["labels"][k] = script["labels"].get(k, 0) + 1
+            elif field(l, "script"):
+                script["fallbacks"][field(l, "script")] = script["fallbacks"].get(field(l, "script"), 0) + 1
         return {"t": round(time.monotonic() - self.t0, 2), "requests": requests, "bytes": bytes_,
                 "frame_runtimes": len(list(logs.glob("demo-frame*.log"))),
                 "live_runtimes": sum(1 for p in procs.values() if p["name"].startswith("realsite")),
@@ -334,6 +369,7 @@ class Run:
                 "policy": {k: policy.count(k) for k in sorted(set(policy))},
                 "reasons": {k: reasons.count(k) for k in sorted(set(reasons))},
                 "releases": {k: releases.count(k) for k in sorted(set(releases))},
+                "script": script,
                 "ads": {k: {"requests": n, "kb": round(b / 1024)} for k, (n, b) in ads.items()},
                 "gpt": self.gpt_slots()}
 
@@ -372,10 +408,10 @@ class Run:
         self.stderr.close()
 
 
-def measure(url, rules, label, settle, steps, step_s, height, expanded=False):
+def measure(url, rules, label, settle, steps, step_s, height, expanded=False, script=None):
     with tempfile.TemporaryDirectory(prefix="mrt-ad-measure-", dir=os.environ.get("TMPDIR"),
                                      delete=not os.environ.get("FRAME_AD_MEASURE_KEEP")) as tmp:
-        run = Run(url, rules, tmp, label, expanded)
+        run = Run(url, rules, tmp, label, expanded, script)
         try:
             run.attach()
             # usable content: the viewer has the page's copy (its first snapshot with elements)
@@ -383,6 +419,9 @@ def measure(url, rules, label, settle, steps, step_s, height, expanded=False):
             t_load = round(time.monotonic() - run.t0, 2)
             run.idle(settle)
             before = run.sample()
+            # (many:N) the insertion loop's time, from the page's console
+            insert_ms = [float(m) for m in re.findall(r"insert-ms \d+ ([\d.]+)", run.log())]
+            swap_ms = [float(m) for m in re.findall(r"swap-ms \d+ ([\d.]+)", run.log())]
             ran_before = run.log().count("ad-ran ")
             t_scroll = time.monotonic()
             first_release = first_policy_release = None
@@ -402,7 +441,7 @@ def measure(url, rules, label, settle, steps, step_s, height, expanded=False):
         finally:
             run.stop()
         result = json.loads((run.root / "result.json").read_text()).get("demo", {}) if (run.root / "result.json").exists() else {}
-        return {"label": label, "load_seen": loaded, "t_load_s": t_load, "before": before, "after": after,
+        return {"label": label, "load_seen": loaded, "insert_ms": insert_ms, "swap_ms": swap_ms, "t_load_s": t_load, "before": before, "after": after,
                 "first_ad_after_scroll_s": first_release, "first_release_after_scroll_s": first_policy_release, "js_errors": result.get("js_errors"), "reattached": run.navigations, "reattached_at": run.reattached_at, "media_queries": run.media_queries, "webgl_jobs": run.webgl_jobs,
                 "hibernations": len(result.get("interactive_hibernations") or []), "navigations": result.get("navigations"), "exit": run.proc.returncode}
 
@@ -416,7 +455,8 @@ def main():
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--step-s", type=float, default=1.5)
     ap.add_argument("--height", type=int, default=12000, help="the scroll path's end (px)")
-    ap.add_argument("--modes", default="off,on", help="off, on (the rules) and expanded, comma-separated")
+    ap.add_argument("--script", help="mode script's policy (default: reviewed-rules.js for URLs, test-rules.js for the fixtures)")
+    ap.add_argument("--modes", default="off,on", help="off, on (the rules), expanded, script and check, comma-separated")
     ap.add_argument("--out")
     args = ap.parse_args()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixtures)
@@ -425,21 +465,30 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mrt-ad-rules-") as rules_dir:
         test_rules = Path(rules_dir) / "rules.json"
         test_rules.write_text(json.dumps({"rules": [{"id": "test-ads", "host": "127.0.0.1", "path": "/ads/"}]}))
+        # (task dd9cd) mode check's script: check-reviewed.js, with the test rule for the fixtures
+        check = HERE / "frame-policy" / "check-reviewed.js"
+        test_check = Path(rules_dir) / "check-test.js"
+        test_check.write_text(re.sub(r"(?ms)^const RULES = \[.*?^\];", 'const RULES = [["test-ads", "127.0.0.1", "/ads/"]];', check.read_text()))
         out = []
         for case in args.cases:
             if case == "heavy":
                 url, rules = f"http://localhost:{port}/heavy.html", test_rules
             elif case == "sync":
                 url, rules = f"http://localhost:{port}/sync.html", test_rules
+            elif case.startswith("many:"):
+                url, rules = f"http://localhost:{port}/many.html?n={case.split(':')[1]}", test_rules
             elif case.startswith(("blank:", "none:")):
                 kind, n = case.split(":")
                 url, rules = f"http://localhost:{port}/blank.html?n={n}&kind={kind}", test_rules
             else:
                 url, rules = case, Path(args.rules)
+            local = rules == test_rules
+            scripts = {"script": Path(args.script) if args.script else HERE / "frame-policy" / ("test-rules.js" if local else "reviewed-rules.js"),
+                       "check": test_check if local else check}
             for run in range(args.runs):
                 for mode in args.modes.split(","):
-                    r = measure(url, rules if mode in ("on", "expanded") else None, f"{case} {mode} #{run + 1}",
-                                args.settle, args.steps, args.step_s, args.height, mode == "expanded")
+                    r = measure(url, rules if mode in ("on", "expanded", "check") else None, f"{case} {mode} #{run + 1}",
+                                args.settle, args.steps, args.step_s, args.height, mode == "expanded", scripts.get(mode))
                     r.update(case=case, mode=mode, run=run + 1)
                     print(json.dumps(r), flush=True)
                     out.append(r)

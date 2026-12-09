@@ -141,7 +141,7 @@ The Google homepage is a quick check that the pilot leaves a page without matchi
 
 ### Scripted frame policy (opt-in)
 
-`--frame-policy-script FILE` lets you decide frame loading with your own JavaScript. It is off unless the launch names a file. It works alone or with `--frame-ad-rules` and `--frame-ad-expanded`; those built-in rules decide whenever the script does not. The file must be UTF-8 and at most 64 KiB, and it must define a function `decide(facts)`. [`bench/frame-policy/reviewed-rules.js`](../bench/frame-policy/reviewed-rules.js) is an example: it holds the same frames as `bench/frame-ad-rules/reviewed.json`.
+`--frame-policy-script FILE` lets you decide frame loading with your own JavaScript. It is off unless the launch names a file. It works alone or with `--frame-ad-rules` and `--frame-ad-expanded`; those built-in rules decide whenever the script does not. The file must be UTF-8 and at most 64 KiB, and it must define a function `decide(facts)`. [`bench/frame-policy/reviewed-rules.js`](../bench/frame-policy/reviewed-rules.js) is an example: it holds the same frames as `bench/frame-ad-rules/reviewed.json`. Measured with that file, a script decision costs about 12 µs, and each runtime process spends about 0.3 MB on the script's global.
 
 ```js
 function decide(facts) {
@@ -176,12 +176,12 @@ It is not asked about frames that standard rules or the page already decide: `lo
 | `geometry` | `null` in the navigate phase; else `{ box, width, height, nearViewport }`: whether it has a layout box, its border-box size in CSS px, and whether it is within 600 px of the viewport |
 | `contentRead` | whether page script has read its `contentWindow` or `contentDocument` |
 | `adRule` | the `--frame-ad-rules` rule that matches the destination, or `null` |
-| `adRuntime` | the rule inherited from an ad frame this window is inside, possibly in another runtime, or `null` |
+| `adRuntime` | the rule inherited from an ad frame this window is inside, possibly in another runtime, or `null`. Only a `--frame-ad-rules` match marks a frame as an ad: a frame the script held is not, so without rules this is always `null` |
 | `builtin` | what the built-in policy would decide: `{ decision: "load" \| "defer", reason }` |
 
 **Answers.** `"load"`, `"defer"` or `"pass"`, or `{ decision, label }`, where `label` (1 to 64 letters, digits, `.`, `_` or `-`) names the decision in the log. `pass` leaves the decision to the built-in policy. So does any failure: another value or key, a thrown exception, or a run over the time budget. Without `--frame-ad-rules`, the built-in policy loads every frame at once.
 
-**Budgets.** Each call may run for 5 ms and the script's top level for 100 ms. At the deadline the run is stopped, which the script cannot catch. After three overruns in a process, the script is off there for the rest of the session. A script that fails to compile or defines no `decide` is off from the start. Memory is limited only by the runtime's JavaScript heap.
+**Budgets.** Each call may run for 5 ms and the script's top level for 100 ms. At the deadline the run is stopped, which the script cannot catch. After three overruns in a process, the script is off there for the rest of the session. A script that fails to compile or defines no `decide` is off from the start. Memory is limited only by the runtime's JavaScript heap. What the script keeps between calls stays allocated, even after the script is off.
 
 **Log.** The `frame-policy` lines of the [ad pilot](#ad-frame-pilot-opt-in) record each decision. A script decision has `reason=script` and the label as `rule=`, for example `frame-policy defer reason=script rule=doubleclick trigger=insert frame=iframe id=ad url=...`. When the built-in policy decided instead, the line carries `script=pass`, `invalid`, `error`, `budget` or `off`. The first exception message and the reason the script is off each appear once per window as `frame-policy script-error message="..."` and `frame-policy script-off message="..."`.
 
