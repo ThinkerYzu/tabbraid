@@ -1,0 +1,11 @@
+<!doctype html>
+<title>Template names in different namespaces</title>
+<template id="html-template"><p>inert</p></template>
+<svg id="canvas" width="60" height="40"></svg>
+<script>
+const svg = "http://www.w3.org/2000/svg";
+const template = document.createElementNS(svg, "template");
+template.id = "svg-template";
+template.appendChild(document.createElementNS(svg, "rect"));
+document.getElementById("canvas").appendChild(template);
+</script>

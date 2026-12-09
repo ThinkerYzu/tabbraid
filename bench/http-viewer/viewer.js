@@ -351,7 +351,7 @@ async function send() {
   }
 }
 const XHTML = "http://www.w3.org/1999/xhtml";
-const childrenOf = n => n.localName === "template" ? n.content : n;
+const childrenOf = n => n.namespaceURI === XHTML && n.localName === "template" ? n.content : n;
 // (a frame document's own base URL, from its spec; the page's is pageURL)
 const docBases = new WeakMap();
 function resourceBase(head) {

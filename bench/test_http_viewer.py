@@ -1744,6 +1744,8 @@ class Runtime(unittest.TestCase):
             page = "canceled-keys.html"
         if self._testMethodName == "test_browser_shadow_adopted":
             page = "shadow-adopted.html"
+        if self._testMethodName == "test_browser_template_namespaces":
+            page = "template-namespaces.html"
         if self._testMethodName == "test_browser_slow_fetch":
             page = "slow-fetch.html"
         if self._testMethodName in ("test_browser_slow_image", "test_browser_detached_image"):
@@ -5015,6 +5017,27 @@ class Runtime(unittest.TestCase):
               return image ? [image.complete, image.naturalWidth, image.currentSrc] : null;"""
             expected = [True, 60, f"http://localhost:{self.server.server_port}/corp-image.png?plain"]
             self.until(lambda: browser.execute_script(probe) == expected)
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_template_namespaces(self):
+        """Only an HTML template sends its mirrored children to a content fragment."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            probe = """const html = document.getElementById("html-template");
+              const foreign = document.getElementById("svg-template");
+              return [html?.content?.firstElementChild?.textContent,
+                      foreign?.namespaceURI, foreign?.firstElementChild?.localName];"""
+            self.until(lambda: browser.execute_script(probe) == ["inert", "http://www.w3.org/2000/svg", "rect"])
         finally:
             firefox_exit.close(browser)
 
