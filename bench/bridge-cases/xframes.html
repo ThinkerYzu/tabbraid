@@ -2,7 +2,7 @@
 <!-- A cross-origin frame against release Firefox: bench/compare_bridge.py xframes (SPEC decisions 15 and
      16: the frame in a mini runtime of its own). The page is on localhost, the frame on 127.0.0.1 (another
      origin, the same server): the frame element's contentWindow and contentDocument, what a cross-origin
-     WindowProxy allows, postMessage both ways with origin and source, targetOrigin. The order of the
+     WindowProxy allows, postMessage both ways with origin and source, targetOrigin, the frame's name. The order of the
      frame's first message and its load event varies in Firefox, so it is not checked. -->
 <html><head><title>xframes</title><meta charset="utf-8"></head>
 <body>
@@ -11,6 +11,8 @@
   const log = (...a) => window.__log.push(a.join(" "));
   const f = document.createElement("iframe");
   f.src = location.href.replace("localhost", "127.0.0.1").replace("xframes.html", "xframes-child.html");
+  // its browsing context's name, set before it loads, as Google's SafeFrame passes its ad (B390)
+  f.name = "1-0-46;5;hello{}";
   // the frame's "hello", posted while it loads, races its load event in Firefox (two processes on
   // real time), so it is logged at the end
   let hello = null;

@@ -6,5 +6,5 @@
   window.addEventListener("message", e => {
     parent.postMessage({ pong: e.data, from: location.host.split(":")[0], sawOrigin: e.origin.split(":")[1], sourceIsParent: e.source === parent }, "*");
   });
-  parent.postMessage({ hello: true, parentDoc, top: top === parent, frames: window.frames === window }, "*");
+  parent.postMessage({ hello: true, parentDoc, top: top === parent, frames: window.frames === window, name: window.name }, "*");
 </script></body></html>

@@ -2,11 +2,15 @@
 <meta charset="utf-8"><title>Cross-site child</title>
 <link rel="stylesheet" href="xsite-child.css">
 <p id="child-state">child</p>
+<p id="child-name"></p>
 <button id="child-send">Send</button> <output id="child-got">none</output> <output id="child-size"></output>
 <script>
 document.getElementById("child-state").textContent = "child " + location.origin + " top " + (window.top === window.parent) + " " + (function () {
   try { parent.document; return "open"; } catch (e) { return e.name; }
 })();
+// (B390) the name its embedder gave the frame, read and cleared as Google's SafeFrame does
+document.getElementById("child-name").textContent = "name " + JSON.stringify(window.name);
+window.name = "";
 const size = () => { document.getElementById("child-size").textContent = innerWidth + "x" + innerHeight; };
 size();
 addEventListener("resize", size);

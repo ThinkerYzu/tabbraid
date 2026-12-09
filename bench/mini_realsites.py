@@ -2393,7 +2393,7 @@ class Frames:
             self.frame_host[fid] = host
             host.queue.append({"kind": "open", "frame": fid, "url": url, "html": doc["ok"]["body"] or "", **document_fields(doc["ok"]), "origin": origin,
                                "secure": bool(secure), "isolated": bool(isolated), "width": w, "height": h,
-                               "time": float(req.get("time") or parent.time)})
+                               "time": float(req.get("time") or parent.time), "name": str(req.get("name") or "")})
             return {"ok": {"id": fid}}
         fetches = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}-requests.jsonl"), "w")
         rt = Runtime(None, fid, origin, fetches, parent)
@@ -2401,6 +2401,8 @@ class Frames:
         rt.site = site
         rt.frames.append((fid, url))
         rt.viewport = [w, h]
+        # its browsing context's name, from its embedder (B390)
+        rt.navigation = {"name": str(req.get("name") or "")}
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
         self.runtimes.append(rt)
@@ -2556,6 +2558,8 @@ class Frames:
         # (the bit for the document's final site: a redirect to another site leaves the top's)
         rt.ancestor = bool(ancestor) and frame_site == site
         rt.frames.append((fid, url))
+        # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
+        rt.navigation = {"name": str(req.get("name") or "")}
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
         html_file = os.path.join(OUT_DIR, f"{self.name}-frame{fid}.html")
@@ -4167,6 +4171,10 @@ def run(name, url, app=None):
             if req["op"] == "env" and "ok" in reply:
                 # the document's Trusted Types directives, as Firefox parsed its CSP (GAPS B91)
                 reply["ok"]["csp"] = trusted_types_policies(m)
+                # its navigation state, as env_context gives it on the API route (a cross-site frame's
+                # name, B390)
+                if rt.navigation and "navigation" not in reply["ok"]:
+                    reply["ok"]["navigation"] = rt.navigation
                 # VIEWPORTS (task 32794): the page's top window has Firefox's innerWidth/innerHeight, not the
                 # bridge tab's own; a frame window's stays its frame element's size
                 if forced_viewport and rt is page and not req.get("ctx"):

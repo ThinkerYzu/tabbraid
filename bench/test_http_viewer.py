@@ -3190,6 +3190,8 @@ class Runtime(unittest.TestCase):
         self.assertTrue(loaded(elements), {k: v.get("text") for k, v in elements.items() if k})
         self.assertEqual(elements["child-state"]["text"], f"child http://127.0.0.1:{port} top true SecurityError")
         self.assertEqual(elements["same-state"]["text"], f"same http://localhost:{port2} SecurityError")
+        # (B390) its runtime's window has the name of its element, as SafeFrame's ads need
+        self.assertEqual(elements["child-name"]["text"], 'name "1-0-46;5;hello{}"')
         # the cross-site frame's document: a remote frame of the page's element, ids from its base
         fid = elements["remote"].get("rf")
         rf = [op for b in batches for op in b["ops"] if op[0] == "rf"]

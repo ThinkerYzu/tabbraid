@@ -997,6 +997,10 @@
       // (the initial about:blank is of its parent's origin, so its frame element is visible here)
       const frame = __mrtWindows(3);
       if (frame) setContextName(global, Element.prototype.getAttribute.call(frame, "name") ?? "");
+    } else if (env.navigation && typeof env.navigation.name === "string") {
+      // A frame of another site runs as this runtime's main window: its name is the one its
+      // embedder's runtime gave with frameOpen (B390). Google's SafeFrame reads its ad from it.
+      setContextName(global, env.navigation.name);
     }
     getter(global, "name", () => contextNames.byWindow.get(global) ?? "", v => setContextName(global, v));
   }
@@ -13223,6 +13227,8 @@
     const win = __mrtWindows(14, body, m.origin, m.secure, m.isolated, m.width, m.height, m.type || "", m.url);
     if (!win) return;
     share("rootWindows", () => new Map()).set(m.frame, win);
+    // its browsing context's name, from its embedder (B390)
+    if (typeof m.name === "string") setContextName(win, m.name);
     win.__mrt.becomeRootFrame(m.frame, `mrt-frame-${m.frame}`);
     win.__mrt.frameNavigated(m.url);
     win.__mrt.runDocument(() => {});
@@ -13307,8 +13313,14 @@
     // the driver could not fetch its document (Firefox would show an error page; GAPS B57), or
     // Firefox did not load it (tracking protection refused it): the frame keeps its initial
     // about:blank, of this window's origin, and its element gets no load event
+    // The frame's browsing-context name goes with it (B390): the name its initial about:blank
+    // window has here (its element's name attribute, or what a script of this origin set), as
+    // Gecko's BrowsingContext keeps the name for the document it loads.
+    const view = __mrtWindows(0, el), blank = view ? viewTargets.get(view) || view : null;
+    const initial = blank && !crossOriginWindowsHeld.has(blank) ? contextNames.byWindow.get(blank) : undefined;
+    const name = initial ?? reflectApply(attrOwn, el, ["name"]) ?? "";
     let r;
-    try { r = bridge("frameOpen", { url, width, height, origin: global.origin, referrer: document.URL, time }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, origin: global.origin, referrer: document.URL, time, name }); } catch (e) { unblock(); return; }
     if (r.loaded === false) { unblock(); return; }
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);
