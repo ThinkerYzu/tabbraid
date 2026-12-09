@@ -10221,7 +10221,9 @@ static void ParserStopped(MrtJs* js, JS::HandleObject global, bool checkpoint) {
   for (uint32_t n : nodes) {
     bool under = false;
     for (uint32_t p = ParentNode(n); p && !under; p = ParentNode(p)) under = inserted.count(p) != 0;
-    if (!under && IsConnected(n)) roots.push_back(n);
+    // A script-created parser can be writing into a frame's document, whose
+    // shadow-including root is not the runtime's initial document.
+    if (!under && WindowDocumentOfTree(n)) roots.push_back(n);
   }
   {
     AutoCEReaction ceReaction(cx);
@@ -10239,7 +10241,7 @@ static void ParserStopped(MrtJs* js, JS::HandleObject global, bool checkpoint) {
       if (!pi && (mrt_dom_kind(js->host, n) != KIND_ELEMENT || mrt_dom_name(js->host, n, &name, &len) != NS_HTML ||
                   std::string_view(name, len) != "link"))
         continue;
-      if (!IsConnected(n)) continue;
+      if (!WindowDocumentOfTree(n)) continue;
       if (Wrap(cx, n, &el)) CallWindowHook(cx, global, "parsedLink", JS::HandleValueArray(el));
     }
   }

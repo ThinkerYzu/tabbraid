@@ -466,10 +466,19 @@ console.log(h.childNodes.length, h.getElementById("a").textContent, h.body.child
 const dp = new DOMParser(), d = dp.parseFromString("<p>q</p>", "text/html"), x = dp.parseFromString("<r/>", "text/xml");
 const bad = function () {}; bad.prototype = 7;
 console.log(d.querySelector("p").textContent, Object.prototype.toString.call(x), kind(() => dp.parseFromString("x", "text/plain")), kind(() => dp.parseFromString("x")), kind(() => DOMParser()), Object.getPrototypeOf(Reflect.construct(DOMParser, [], bad)) === DOMParser.prototype);
+const outer = document.createElement("iframe");
+document.body.appendChild(outer);
+const frameDoc = outer.contentDocument;
+frameDoc.open();
+frameDoc.write('<iframe id="written"></iframe>');
+const written = frameDoc.getElementById("written");
+console.log(written.isConnected, written.contentWindow === outer.contentWindow.frames[0], !!written.contentDocument);
+frameDoc.close();
 </script>"##,
         &[
             "1 x 2 TypeError:can't convert symbol to string InvalidStateError:The operation is not supported on an XML document",
             "q [object XMLDocument] TypeError:DOMParser.parseFromString: 'text/plain' (value of argument 2) is not a valid value for enumeration SupportedType. TypeError:DOMParser.parseFromString: At least 2 arguments required, but only 1 passed TypeError:DOMParser constructor: 'new' is required true",
+            "true true true",
         ],
     ),
     (
