@@ -4,7 +4,7 @@
 
 TabBraid lets you and an AI agent work on the same live web page. The agent can navigate, inspect, click, and type through MCP while you watch or interact in your browser. TabBraid runs the page in a small standalone runtime on your machine, so closing the viewer tab leaves the current page alive.
 
-The TabBraid 0.1.2 Linux x86_64 wheel is about **32 MiB** to download, including the native runtime and SpiderMonkey. [PyPI release files](https://pypi.org/project/tabbraid/0.1.2/#files)
+The Linux x86_64 wheel is about **32 MiB** to download, including the native runtime and SpiderMonkey. [PyPI release files](https://pypi.org/project/tabbraid/#files)
 
 ## Work together on a page
 
@@ -27,7 +27,7 @@ Connect a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) clien
 
 ### Run from PyPI with uvx
 
-PyPI has the TabBraid 0.1.2 wheel for Linux x86_64 with glibc 2.39 or newer. Future stable releases built by the release workflow also publish a wheel for Apple Silicon on macOS 15 or later. Both wheels require Python 3.11 or newer, Fontconfig, and system fonts. For 0.1.2 on macOS, use the wheel from the separate GitHub Actions build once it passes. [macOS wheel instructions](docs/build.md#install-the-macos-wheel-from-github-actions)
+PyPI has wheels for Linux x86_64 with glibc 2.39 or newer and Apple Silicon on macOS 15 or later. Both wheels require Python 3.11 or newer, Fontconfig, and system fonts. [macOS wheel instructions](docs/build.md#install-the-macos-wheel-from-github-actions)
 
 ```sh
 uvx tabbraid --mcp-stdio

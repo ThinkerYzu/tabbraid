@@ -97,12 +97,14 @@ Run the [macOS Apple Silicon workflow](../.github/workflows/macos.yml) to build 
 
 ### Install the macOS wheel from GitHub Actions
 
-Use macOS 15 or later on Apple Silicon with Python 3.11 or newer and Fontconfig. Once the workflow run passes, download and extract the `tabbraid-macos-arm64-wheel` artifact from the run page. If you are signed in with GitHub CLI, you can use the command below to download and extract the 0.1.2 wheel. [Apple Silicon build for v0.1.2](https://github.com/ThinkerYzu/tabbraid/actions/runs/47748571612)
+Use macOS 15 or later on Apple Silicon with Python 3.11 or newer and Fontconfig. Install the stable wheel with `uvx tabbraid --mcp-stdio`. The release workflow also attaches the wheel to the GitHub release and provides a `tabbraid-macos-arm64-wheel` build artifact. To install from the GitHub release, download the wheel for the version you want. [GitHub releases](https://github.com/ThinkerYzu/tabbraid/releases)
 
 ```sh
 brew install fontconfig
-gh run download 47748571612 --repo ThinkerYzu/tabbraid --name tabbraid-macos-arm64-wheel
-uvx --from ./tabbraid-0.1.2-py3-none-macosx_15_0_arm64.whl tabbraid --mcp-stdio
+version=0.1.3
+wheel="tabbraid-${version}-py3-none-macosx_15_0_arm64.whl"
+gh release download "v${version}" --repo ThinkerYzu/tabbraid --pattern "$wheel"
+uvx --from "./$wheel" tabbraid --mcp-stdio
 ```
 
 For a different run, use its run ID and the filename of its extracted wheel.
