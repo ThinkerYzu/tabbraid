@@ -80,6 +80,9 @@ jobs:
           key: macos-arm64-engine-${{ steps.tools.outputs.xcode }}-${{ hashFiles('tools/engine/source.json', 'tools/build.py') }}
       - name: Build the pinned SpiderMonkey engine
         if: steps.engine-cache.outputs.cache-hit != 'true'
+        env:
+          # The desktop notifier can hang after mach finishes on the headless runner.
+          MOZ_NOSPAM: "1"
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig"
           export CC=/usr/bin/clang CXX=/usr/bin/clang++
