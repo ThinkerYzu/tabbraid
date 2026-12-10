@@ -41,7 +41,14 @@ VIEWER_BROWSER=1 FIREFOX_BIN=/path/to/firefox PYTHONPATH=~/.local/share/mini-run
 
 `bench/test_mcp.py Stdio` runs the stdio cases without a browser. It checks both protocol versions, page control, the loopback viewer, and cleanup on stdin EOF. The two tab subscription tests drive a delayed `window.open()` through the renderer input path, read the ready child's viewer URL over MCP and verify an update when the child closes.
 
-Set `MRT_TEST_WHEEL=/absolute/path/to/viewer.whl` when running `bench/test_mcp.py Stdio` to launch the installed command through `uvx` from a temporary directory. [Create a wheel](build.md#build-a-viewer-wheel-for-uvx)
+Set `MRT_TEST_WHEEL=/absolute/path/to/viewer.whl` when running `bench/test_mcp.py Stdio` to launch the installed command through `uvx` from a temporary directory. `Stdio.test_frame_policy_flags` opens a page with both `--frame-ad-rules` and `--frame-policy-script` enabled, so it also checks that the wheel includes both policy loaders. [Create a wheel](build.md#build-a-viewer-wheel-for-uvx) · [Release test suite](build.md#release-test-suite)
+
+For a focused source check after building both binaries, run the launcher and the scripted-policy viewer cases from the repository root:
+
+```sh
+python3 tools/test_view.py
+python3 bench/test_http_viewer.py -k test_frame_ad_policy_script
+```
 
 ```sh
 ~/.local/share/mini-runtime/mcp-venv/bin/python bench/test_mcp.py Stdio.test_window_subscription Headless.test_window_subscription

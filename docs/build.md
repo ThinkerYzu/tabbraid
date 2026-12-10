@@ -216,11 +216,30 @@ bash tools/release-wheel.sh 0.1.0rc1 /path/to/candidate-wheel
 
 The release script remaps build paths, includes the Cargo and Rust toolchain notices, and uses `auditwheel` to bundle Brotli and verify the `manylinux_2_39_x86_64` tag. The first supported baseline is Ubuntu 24.04 x86_64 with Python 3.11 or newer, Fontconfig and installed fonts. WebGL uses the host's EGL and GLES libraries and a compatible driver. Core viewer and MCP features work without a graphics driver. On Ubuntu, install `libegl1`, `libgles2` and `libegl-mesa0` for the Mesa backend.
 
+### Release test suite
+
+A published GitHub release starts the [Release wheels workflow](../.github/workflows/wheel.yml). Both wheel jobs must pass before the workflow uploads either wheel to PyPI. To run both jobs without publishing, dispatch the workflow with `publish` off and download the candidate artifacts.
+
+| Platform | Required checks before PyPI publication |
+|---|---|
+| Linux x86_64 | Build and audit the wheel on Ubuntu 24.04, check distribution metadata with `twine check --strict`, and run the MCP stdio suite against the installed wheel in a separate Ubuntu 24.04 container. |
+| Apple Silicon | Build on macOS 26 and check the WebGL fallback, MCP stdio, and Firefox viewer reconnect. Audit the wheel and check its distribution metadata, then install it through `uvx` on macOS 15 and repeat the stdio and reconnect checks outside the checkout. |
+
+On both platforms, the stdio suite covers modern and legacy MCP sessions, opening and controlling a page, launching with both frame-policy flags, and cleanup when stdin closes. The [broader runtime regression suites](testing.md) run separately.
+
+With Docker and `uv` installed, run the Linux installed-wheel checks locally from the repository root:
+
+```sh
+bash tools/smoke-wheel.sh --wheel /absolute/path/to/candidate.whl
+```
+
+After upload, CI checks that PyPI serves both tested wheel digests and reruns the Linux MCP stdio suite against the published version. A GitHub release run then attaches those same wheels to the release. [TabBraid 0.1.3 workflow run](https://github.com/ThinkerYzu/tabbraid/actions/runs/48482504599)
+
 ## Publish release wheels
 
 In [PyPI account publishing](https://pypi.org/manage/account/publishing/), add a pending GitHub Trusted Publisher with project `tabbraid`, owner `ThinkerYzu`, repository `tabbraid`, workflow `wheel.yml`, and environment `pypi`. Use an existing project publisher after the first release. [PyPI setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
-Choose a stable version, push a matching `vMAJOR.MINOR.PATCH` tag on a reviewed commit from public `master` that includes the release workflow, then publish its GitHub release. The workflow builds and tests the Linux x86_64 and macOS 15+ Apple Silicon wheels, uploads them to PyPI through Trusted Publishing, and verifies both digests against the public index. After the Linux PyPI install passes the MCP smoke tests, it attaches the same wheels to the GitHub release.
+Choose a stable version, push a matching `vMAJOR.MINOR.PATCH` tag on a reviewed commit from public `master` that includes the release workflow, then publish its GitHub release. After the [release checks](#release-test-suite) pass on both platforms, the workflow uploads the wheels through PyPI Trusted Publishing.
 
 To publish both wheels to PyPI directly from a matching tag, set `version` to the release version and dispatch the workflow with `publish` enabled.
 
