@@ -331,9 +331,9 @@ class Stdio(Service):
         self.assertTrue(engine)
         self.assertTrue(all(str(binary.parent / "lib") in mapping for mapping in engine), engine)
 
-    async def flow(self, mode):
+    async def flow(self, mode, *args):
         with (self.root / "stderr.log").open("w+") as stderr:
-            async with Client(stdio_client(self.parameters(), errlog=stderr), mode=mode, raise_exceptions=True) as client:
+            async with Client(stdio_client(self.parameters(*args), errlog=stderr), mode=mode, raise_exceptions=True) as client:
                 self.assertIn("page.evaluate", {tool.name for tool in (await client.list_tools()).tools})
                 resource = await client.read_resource(WINDOWS_URI)
                 self.assertEqual(json.loads(resource.contents[0].text), {"windows": []})
@@ -370,6 +370,14 @@ class Stdio(Service):
 
     def test_legacy(self):
         self.run_async(self.flow("legacy"), timeout=60)
+
+    def test_frame_policy_flags(self):
+        rules = self.root / "rules.json"
+        rules.write_text(json.dumps({"rules": [{"id": "test", "host": "example.org"}]}))
+        script = self.root / "policy.js"
+        script.write_text('function decide(facts) { return "pass"; }')
+        self.run_async(self.flow("2026-07-28", "--frame-ad-rules", str(rules),
+                                 "--frame-policy-script", str(script)), timeout=60)
 
     def test_window_subscription(self):
         async def flow():

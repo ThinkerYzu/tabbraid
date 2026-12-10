@@ -28,6 +28,8 @@ FILES = (
     "bench/crypto_bridge.js",
     "bench/firefox_exit.py",
     "bench/firefox_process_files.py",
+    "bench/frame_ad_rules.py",
+    "bench/frame_policy_script.py",
     "bench/heap_compress.py",
     "bench/http_viewer.py",
     "bench/idb_bridge.js",
