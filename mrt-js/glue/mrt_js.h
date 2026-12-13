@@ -66,8 +66,9 @@ int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]);
 typedef struct MrtCheckpointFixtureListener {
   uint32_t node, flags, id, next_id;
 } MrtCheckpointFixtureListener;
-// Capture the single click listener from checkpointRoot, or attach it to checkpointStaging.
-int mrt_js_checkpoint_fixture_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record);
+// The checkpoint's one native click listener: read it from the preserved reflector that holds it and
+// stage its callback as checkpointListener, or attach it with the staged callback (restore != 0).
+int mrt_js_checkpoint_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record);
 // Checkpoint writer only. Preserved reflectors' node IDs: writes up to cap, returns the total.
 size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap);
 // Checkpoint writer only. Define checkpointReflectors: [node ID, reflector] for each live cached one.

@@ -8952,6 +8952,49 @@ NATIVE(WorkerScope_runScript) {
 // debugger global is one: `source` runs in a new global of its own compartment and zone, with
 // `Debugger` defined and this global as `target`; its result as a string, or the exception's text.
 static const JSClass kDebuggerGlobalClass = {"MrtDebuggerGlobal", JSCLASS_GLOBAL_FLAGS, &JS::DefaultGlobalClassOps};
+
+// weakKeys(collection) in the debugger global: the keys of a WeakMap or WeakSet of another
+// compartment, wrapped into this one, in no defined order; null for any other object. The checkpoint
+// writer (src/checkpoint/capture.js) reads a page's weak collections with it; no page code runs.
+NATIVE(DebuggerGlobal_weakKeys) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (!args.get(0).isObject()) {
+    JS_ReportErrorASCII(cx, "weakKeys: not an object");
+    return false;
+  }
+  JS::RootedObject collection(cx, &args[0].toObject());
+  JS::RootedObject keys(cx);
+  if (!JS_NondeterministicGetWeakMapKeys(cx, collection, &keys)) return false;
+  if (!keys && !JS_NondeterministicGetWeakSetKeys(cx, collection, &keys)) return false;
+  args.rval().setObjectOrNull(keys);
+  return true;
+}
+
+// isDefined(object, name) in the debugger global: whether `object` (of another compartment) already
+// has an own property `name`, without calling its resolve hook. The checkpoint's bootstrap table
+// walks only the globals that exist, so it never makes a lazily created one.
+NATIVE(DebuggerGlobal_isDefined) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* object = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (!object || !args.get(1).isString()) {
+    JS_ReportErrorASCII(cx, "isDefined: not an object and a name");
+    return false;
+  }
+  JS::RootedObject target(cx, object);
+  JS::RootedValue name(cx, args[1]);
+  bool found = false;
+  {
+    JSAutoRealm ar(cx, target);
+    JS::RootedId id(cx);
+    if (!JS_WrapValue(cx, &name) || !JS_ValueToId(cx, name, &id) ||
+        !JS_AlreadyHasOwnPropertyById(cx, target, id, &found)) {
+      return false;
+    }
+  }
+  args.rval().setBoolean(found);
+  return true;
+}
+
 NATIVE(Global_mrtDebuggerEval) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   std::string src;
@@ -8965,7 +9008,11 @@ NATIVE(Global_mrtDebuggerEval) {
   {
     JSAutoRealm ar(cx, dbgGlobal);
     JS::RootedValue targetValue(cx, JS::ObjectValue(*target));
-    if (!JS::InitRealmStandardClasses(cx) || !JS_DefineDebuggerObject(cx, dbgGlobal) || !JS_WrapValue(cx, &targetValue) ||
+    // Reflect.parse and weakKeys serve the checkpoint writer and loader (src/checkpoint/).
+    if (!JS::InitRealmStandardClasses(cx) || !JS_DefineDebuggerObject(cx, dbgGlobal) ||
+        !JS_InitReflectParse(cx, dbgGlobal) ||
+        !JS_DefineFunction(cx, dbgGlobal, "weakKeys", DebuggerGlobal_weakKeys, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;
     }
@@ -10664,48 +10711,79 @@ int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]) {
   return 1;
 }
 
-int mrt_js_checkpoint_fixture_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record) {
+// The checkpoint's native listener record: the one listener list a preserved node reflector holds,
+// with one click entry registered by the page window, no signal and no flags but capture, once and
+// passive.
+//
+// Save (`restore` 0): fills `record` and defines `checkpointListener` on the page global, the
+// entry's callback, for the writer to reference; the writer deletes it. Returns 0 when no preserved
+// reflector holds a list, or the one found is not of that form (the census then refuses the page).
+// Restore (`restore` 1): attaches the entry to node `record->node`'s reflector, an element's, with the
+// callback the loader left in `checkpointListener`, which it deletes. The node's list must be empty.
+int mrt_js_checkpoint_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record) {
   JSContext* cx = js->cx;
   if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth ||
       js->performingCheckpoint || !tListenerDispatches.empty()) {
     return 0;
   }
   JSAutoRealm realm(cx, *js->global);
-  JS::RootedValue value(cx), callback(cx);
-  const char* rootName = restore ? "checkpointStaging" : "checkpointRoot";
-  if (!JS_GetProperty(cx, *js->global, rootName, &value) || !value.isObject()) return 0;
-  JS::RootedObject graph(cx, &value.toObject());
-  if (!JS_GetProperty(cx, graph, "node", &value) || !value.isObject() ||
-      !JS_GetProperty(cx, graph, "update", &callback) || !callback.isObject() ||
-      !JS::IsCallable(&callback.toObject())) {
-    return 0;
-  }
-  JS::RootedObject target(cx, &value.toObject());
-  uint32_t node = ReflectorNode(target);
-  if (!node || mrt_dom_kind(js->host, node) != KIND_ELEMENT) return 0;
   JS::RootedObject incumbent(cx, js::ToWindowProxyIfWindow(js->global->get()));
-  JS::RootedObject listObj(cx);
+  JS::RootedObject listObj(cx), target(cx);
+  JS::RootedValue value(cx);
   constexpr uint32_t flagsMask = LF_CAPTURE | LF_ONCE | LF_PASSIVE;
   if (!restore) {
-    if (!ListObjectOf(cx, target, false, &listObj) || !listObj) return 0;
+    uint32_t node = 0;
+    for (size_t i = 0; i < js->cache.size(); i++) {
+      JSObject* reflector = js->preserved[i] ? js->cache[i].get() : nullptr;
+      if (!reflector) continue;
+      JS::RootedObject candidate(cx, reflector);
+      JS::RootedObject found(cx);
+      if (!ListObjectOf(cx, candidate, false, &found)) {
+        JS_ClearPendingException(cx);
+        return 0;
+      }
+      if (!found) continue;
+      if (listObj) return 0;  // a second list: not one record
+      listObj = found;
+      target = candidate;
+      node = uint32_t(i);
+    }
+    if (!listObj || mrt_dom_kind(js->host, node) != KIND_ELEMENT) return 0;
     const ListenerList* list = ListOf(listObj);
     if (list->entries.size() != 1) return 0;
     const ListenerEntry& entry = list->entries[0];
     if (!entry.type.get().isString() || !JS_LinearStringEqualsAscii(entry.type.get().toLinearString(), "click") ||
-        !SameCallback(entry.callback, callback) || entry.incumbent.get() != incumbent ||
-        entry.signal || entry.follower || (entry.flags & ~flagsMask)) {
+        !entry.callback.get().isObject() || entry.incumbent.get() != incumbent || entry.signal ||
+        entry.follower || (entry.flags & ~flagsMask)) {
+      return 0;
+    }
+    value = entry.callback.get();
+    if (!JS_DefineProperty(cx, *js->global, "checkpointListener", value, JSPROP_ENUMERATE)) {
+      JS_ClearPendingException(cx);
       return 0;
     }
     *record = {node, entry.flags, entry.id, list->nextId};
     return 1;
   }
 
-  if (record->node != node || !record->id || record->id > record->next_id || (record->flags & ~flagsMask)) {
+  JS::RootedValue callback(cx);
+  bool ok = JS_GetProperty(cx, *js->global, "checkpointListener", &callback) &&
+            JS_DeleteProperty(cx, *js->global, "checkpointListener");
+  if (!ok) JS_ClearPendingException(cx);
+  if (!ok || !callback.isObject() || !JS::IsCallable(&callback.toObject())) return 0;
+  if (!record->node || mrt_dom_kind(js->host, record->node) != KIND_ELEMENT || !Wrap(cx, record->node, &value) ||
+      !value.isObject()) {
+    JS_ClearPendingException(cx);
     return 0;
   }
+  target = &value.toObject();
+  if (!record->id || record->id > record->next_id || (record->flags & ~flagsMask)) return 0;
   JS::RootedString name(cx, JS_NewStringCopyZ(cx, "click"));
   JS::RootedId type(cx);
-  if (!name || !JS_StringToId(cx, name, &type) || !ListObjectOf(cx, target, true, &listObj)) return 0;
+  if (!name || !JS_StringToId(cx, name, &type) || !ListObjectOf(cx, target, true, &listObj)) {
+    JS_ClearPendingException(cx);
+    return 0;
+  }
   ListenerList* list = ListOf(listObj);
   if (!list->entries.empty()) return 0;
   ListenerEntry entry;

@@ -1,0 +1,119 @@
+// The checkpoint's table of bootstrap objects (src/checkpoint/mod.rs), shared by the baseline, the
+// writer and the loader's check. Runs in the debugger realm and reads the page only through
+// Debugger descriptors, so it calls no page code.
+//
+// Built-in objects are not saved: a saved value that is one is written as its path from a seed
+// (a native function ID such as ["Array", "prototype", "push"]), and the destination's bootstrap
+// resolves it again. A seed is a global the bootstrap defines, or a hidden intrinsic. The table
+// holds each seed, its own property values, and the own property values of its `prototype`.
+//
+// Each seed also gets a hash of its table entries' own properties: key, attributes, and a tag of
+// the value (primitives as text, objects by class, functions also as native or script and by
+// name). A page that changes a built-in changes its seed's hash.
+//
+// A seed global that does not exist yet (a standard class the global makes on first use) is left
+// out, so building the table makes nothing; the names in `force` are made and added.
+//
+// dbg, global: a Debugger and its Debugger.Object for the page global
+// seeds: the global names to use as seeds, in order; force: names among them to make if missing
+// Returns {table: Map(Debugger.Object -> path), hashes: {seed: hash}}.
+(function bootstrapTable(dbg, global, seeds, force) {
+  // Globals whose value is page state, the window itself, or runtime-internal and mutable.
+  const skipped = new Set(["window", "self", "globalThis", "parent", "top", "frames", "document",
+    "event", "opener", "frameElement", "length", "closed", "name", "status", "customElements"]);
+  const table = new Map();
+  const hashes = {};
+
+  function hash(text) {
+    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193);
+      b = Math.imul(b ^ c, 0x5bd1e995) ^ (b >>> 15);
+    }
+    return (a >>> 0).toString(16).padStart(8, "0") + (b >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function tag(value) {
+    if (!(value instanceof Debugger.Object)) {
+      return typeof value === "symbol" ? "symbol:" + String(value.description) : typeof value + ":" + String(value);
+    }
+    if (!value.callable) return "object:" + value.class;
+    return "function:" + (value.script ? "script:" : "native:") + value.name;
+  }
+
+  function keyText(key) {
+    return typeof key === "symbol" ? "@@" + String(key.description) : JSON.stringify(key);
+  }
+
+  // Fingerprint lines for `object`'s own properties. Returns its object values with their paths,
+  // each marked for expansion when it is a seed's `prototype`.
+  function walk(object, path, lines) {
+    if (object.isProxy) {
+      lines.push(JSON.stringify(path) + " proxy");
+      return [];
+    }
+    const found = [];
+    lines.push(JSON.stringify(path) + " " + object.class + " " + object.isExtensible() + " " + tag(object.proto));
+    const keys = object.getOwnPropertyNames().concat(object.getOwnPropertySymbols());
+    for (const key of keys) {
+      const desc = object.getOwnPropertyDescriptor(key);
+      const flags = (desc.writable ? "w" : "") + (desc.enumerable ? "e" : "") + (desc.configurable ? "c" : "");
+      if ("value" in desc) {
+        lines.push(" " + keyText(key) + " " + flags + " " + tag(desc.value));
+        if (typeof key === "string" && desc.value instanceof Debugger.Object) {
+          found.push([path.concat([key]), desc.value, path.length === 1 && key === "prototype"]);
+        }
+      } else {
+        lines.push(" " + keyText(key) + " " + flags + " get " + tag(desc.get) + " set " + tag(desc.set));
+        if (typeof key === "string") {
+          if (desc.get) found.push([path.concat([["get", key]]), desc.get, false]);
+          if (desc.set) found.push([path.concat([["set", key]]), desc.set, false]);
+        }
+      }
+    }
+    return found;
+  }
+
+  // Add the seed `object` as `name`: it, its own property values, and its prototype's.
+  function addSeed(name, object) {
+    const lines = [];
+    const queue = [[[name], object, true]];
+    while (queue.length) {
+      const [path, value, expand] = queue.shift();
+      if (table.has(value)) continue;
+      table.set(value, path);
+      const children = walk(value, path, lines);
+      if (expand) queue.push(...children);
+    }
+    hashes[name] = hash(lines.join("\n"));
+  }
+
+  const raw = global.unsafeDereference();
+  for (const name of seeds) {
+    if (skipped.has(name) || name.startsWith("__mrt")) continue;
+    if (!force.includes(name) && !isDefined(raw, name)) continue;
+    const desc = global.getOwnPropertyDescriptor(name);
+    if (!desc) {
+      hashes[name] = "missing";
+    } else if (desc.value instanceof Debugger.Object) {
+      addSeed(name, desc.value);
+    } else {
+      hashes[name] = hash(tag(desc.value) + " " + !!desc.writable + " " + !!desc.get);
+    }
+  }
+  // Intrinsics no global names: the prototypes of generator and async functions, and the
+  // constructors' own prototypes (%TypedArray% for Uint8Array, for example).
+  const hidden = {
+    "%GeneratorFunction.prototype%": "(function* () {})",
+    "%AsyncFunction.prototype%": "(async function () {})",
+    "%AsyncGeneratorFunction.prototype%": "(async function* () {})",
+  };
+  for (const [name, source] of Object.entries(hidden)) {
+    const made = global.executeInGlobal(source);
+    if (made && made.return instanceof Debugger.Object && made.return.proto) addSeed(name, made.return.proto);
+  }
+  const typed = isDefined(raw, "Uint8Array") && global.getOwnPropertyDescriptor("Uint8Array");
+  if (typed && typed.value instanceof Debugger.Object && typed.value.proto) addSeed("%TypedArray%", typed.value.proto);
+  return { table, hashes };
+})

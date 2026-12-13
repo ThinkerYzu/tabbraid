@@ -149,7 +149,7 @@ unsafe extern "C" {
     fn mrt_js_errors(js: *mut MrtJs) -> usize;
     fn mrt_js_checkpoint_fixture_census(js: *mut MrtJs, out: *mut *const c_char) -> i32;
     fn mrt_js_checkpoint_fixture_addresses(js: *mut MrtJs, out: *mut usize) -> i32;
-    fn mrt_js_checkpoint_fixture_listener(js: *mut MrtJs, restore: i32, record: *mut CheckpointFixtureListener) -> i32;
+    fn mrt_js_checkpoint_listener(js: *mut MrtJs, restore: i32, record: *mut CheckpointFixtureListener) -> i32;
     fn mrt_js_checkpoint_preserved_nodes(js: *mut MrtJs, out: *mut u32, cap: usize) -> usize;
     fn mrt_js_checkpoint_stage_reflectors(js: *mut MrtJs) -> i32;
     fn mrt_js_checkpoint_stage_nodes(js: *mut MrtJs, ids: *const u32, n: usize) -> i32;
@@ -329,6 +329,8 @@ pub struct ScriptRun {
 pub struct Page {
     host: Box<Host>,
     js: *mut MrtJs,
+    /// The bootstrap state `checkpoint::prepare` recorded before page code ran; None until then.
+    pub(crate) checkpoint_baseline: Option<checkpoint::Baseline>,
 }
 
 impl Page {
@@ -344,7 +346,7 @@ impl Page {
         let raw = global.raw();
         let js = unsafe { mrt_js_new(&mut *host as *mut Host as *mut c_void, &raw) };
         assert!(!js.is_null(), "SpiderMonkey failed to start");
-        let mut page = Page { host, js };
+        let mut page = Page { host, js, checkpoint_baseline: None };
         assert!(page.eval(&PRELUDE_PARTS.0, "prelude.js"), "the prelude threw");
         // every frame's window evaluates it too (DESIGN, "Same-origin frames: the build plan", S3)
         unsafe { mrt_js_set_window_script(page.js, 0, PRELUDE_PARTS.0.as_ptr() as *const c_char, PRELUDE_PARTS.0.len()) };
@@ -359,7 +361,7 @@ impl Page {
         let raw = global.raw();
         let js = unsafe { mrt_js_new_worker(&mut *host as *mut Host as *mut c_void, &raw, shared as i32) };
         assert!(!js.is_null(), "SpiderMonkey failed to start a worker");
-        Page { host, js }
+        Page { host, js, checkpoint_baseline: None }
     }
 
     /// A worker's JS half: prelude.js and bridge.js, which leave out what is [Exposed=Window] only.
@@ -430,19 +432,30 @@ impl Page {
         ok.then_some(out)
     }
 
-    /// Read the native listener corresponding to the checkpoint fixture's JS callback.
+    /// The checkpoint's native listener record: the one click listener list that a preserved node
+    /// reflector holds, if it has the form the record supports.
     #[doc(hidden)]
     pub fn checkpoint_fixture_listener(&mut self) -> Option<CheckpointFixtureListener> {
+        let record = self.checkpoint_stage_listener();
+        if record.is_some() {
+            self.eval("delete globalThis.checkpointListener;", "checkpoint-listener");
+        }
+        record
+    }
+
+    /// As [`Page::checkpoint_fixture_listener`], leaving the callback in `checkpointListener` for
+    /// the checkpoint writer, which deletes it.
+    pub(crate) fn checkpoint_stage_listener(&mut self) -> Option<CheckpointFixtureListener> {
         let mut record = CheckpointFixtureListener::default();
-        let ok = !self.host.bridge
-            && unsafe { mrt_js_checkpoint_fixture_listener(self.js, 0, &mut record) != 0 };
+        let ok = !self.host.bridge && unsafe { mrt_js_checkpoint_listener(self.js, 0, &mut record) != 0 };
         ok.then_some(record)
     }
 
-    /// Attach a saved fixture listener to the staged JS graph.
+    /// Attach a saved listener to node `record.node` with the callback the checkpoint loader left in
+    /// `checkpointListener`.
     #[doc(hidden)]
     pub fn checkpoint_fixture_restore_listener(&mut self, mut record: CheckpointFixtureListener) -> bool {
-        !self.host.bridge && unsafe { mrt_js_checkpoint_fixture_listener(self.js, 1, &mut record) != 0 }
+        !self.host.bridge && unsafe { mrt_js_checkpoint_listener(self.js, 1, &mut record) != 0 }
     }
 
     /// Node IDs of the preserved reflectors (those carrying expandos or native state), in order.

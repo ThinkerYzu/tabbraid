@@ -1,10 +1,11 @@
 //! The persistent checkpoint through the runtime entry point (mrt_js::checkpoint): the fixture
 //! saved by one process and restored by fresh ones, admission refusals, publication faults and
-//! rejected images. Linux only; tasks 3b5d3, c4a7e, 7669b and 797f5.
+//! rejected images, and a page script's closures, scopes and weak collections (the realm walk).
+//! Linux only; tasks 3b5d3, c4a7e, 7669b, 797f5 and ed86e.
 #[cfg(target_os = "linux")]
 mod linux {
     use mrt_js::Page;
-    use mrt_js::checkpoint::{self, Binding, Code, Config, Error, Fault};
+    use mrt_js::checkpoint::{self, Config, Error, Fault};
     use mrt_js::mrt_style::mrt_dom::Dom;
     use serde_json::{Value, json};
     use std::ffi::OsStr;
@@ -12,19 +13,19 @@ mod linux {
     use std::process::Command;
 
     const FACTORY: &str = include_str!("checkpoint/factory.js");
+    const SCRIPT: &str = include_str!("checkpoint/script.js");
     const PROFILE: &str = "checkpoint-test-profile";
 
-    /// The embedder's side of the entry point: this test's profile and its one registered closure.
+    /// The embedder's side of the entry point: this test's profile.
     fn config(fault: Fault) -> Config {
-        Config {
-            profile: PROFILE.into(),
-            codes: vec![Code {
-                id: "increment-v1".into(),
-                factory: FACTORY.into(),
-                bindings: vec![("count".into(), Binding::Integer), ("payload".into(), Binding::Reference)],
-            }],
-            fault,
-        }
+        Config { profile: PROFILE.into(), fault }
+    }
+
+    /// A page opted in to checkpoints: its bootstrap recorded before its scripts run.
+    fn prepared(dom: Dom) -> Page {
+        let mut page = Page::new(dom);
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        page
     }
 
     fn capture(path: &Path, with_dom: bool) -> [usize; 4] {
@@ -34,6 +35,12 @@ mod linux {
 
     /// The source page of the fixture after its setup, ready to save.
     fn fixture(with_dom: bool) -> Page {
+        fixture_page(with_dom, true)
+    }
+
+    /// The fixture page, opted in to checkpoints or not (in-process hibernation and a cold reload
+    /// need no baseline).
+    fn fixture_page(with_dom: bool, opted_in: bool) -> Page {
         let (dom, setup) = if with_dom {
             (
                 Dom::parse("<!doctype html><button id='checkpoint-target'>Click</button>"),
@@ -52,7 +59,8 @@ mod linux {
         } else {
             (Dom::new(), "")
         };
-        let mut page = Page::new(dom);
+        let mut page = if opted_in { prepared(dom) } else { Page::new(dom) };
+        // factory.js is ordinary page code: its closure is saved from its source and scopes.
         assert!(page.eval(
             &format!(
                 r#"{{
@@ -73,6 +81,53 @@ mod linux {
         page
     }
 
+    /// The script fixture: a page whose script makes closures over shared scopes, aliases and
+    /// weak and strong collections (script.js), saved after it ran.
+    fn script_fixture() -> Page {
+        let mut page = prepared(Dom::parse("<!doctype html><body><p>script fixture</p></body>"));
+        assert!(page.eval(SCRIPT, "script.js"));
+        page
+    }
+
+    /// Check the script fixture's state on a restored page and advance it. `counters.expected` is
+    /// the count the page saved; each call increments it, so a recapture carries on from there.
+    fn verify_script(page: &mut Page) {
+        assert!(page.eval(
+            r#"{
+              const { a, b } = counters;
+              const fail = what => { throw Error("script fixture: " + what); };
+              if (counters.alias !== a || document.body.counters !== counters) fail("aliases");
+              if (a.get() !== counters.expected) fail("saved count " + a.get());
+              const before = total, hits = a.shared.hits;
+              if (a.inc() !== counters.expected + 2 || a.get() !== counters.expected + 2) fail("shared binding");
+              if (total !== before + 1 || a.shared.hits !== hits + 1) fail("global lexical or object state");
+              if (counters.doubled !== a.get() * 2) fail("accessor");
+              const entry = registry.get(a);
+              if (!entry || entry.label !== "a" || entry.buffer !== checkpointRoot.buffer) fail("WeakMap entry");
+              if (registry.get(b.shared) !== "b-shared" || registry.has({})) fail("WeakMap keys");
+              if (lookup.get(a) !== "first" || lookup.get("key") !== b || [...lookup.keys()][0] !== a) fail("Map");
+              if (!seen.has(b) || seen.has(a) || !tags.has(a.inc) || !tags.has(7)) fail("Set or WeakSet");
+              const list = counters.list;
+              if (list[0] !== a.inc || list[1] !== b.inc || list.length !== 13 || 9 in list || list[12] !== "sparse" ||
+                  !Object.is(list[6], -0) || !Number.isNaN(list[7]) || list[5] !== undefined || !(5 in list)) fail("array");
+              if (push !== Array.prototype.push || Button !== HTMLButtonElement || Format !== Intl.NumberFormat) {
+                fail("built-in references");
+              }
+              if (!Object.isFrozen(frozen) || frozen.inner.deep[1] !== 2) fail("frozen object");
+              const hidden = Object.getOwnPropertyDescriptor(counters, "hidden");
+              if (hidden.enumerable || hidden.writable || hidden.value !== "not enumerable") fail("attributes");
+              if (checkpointRoot.update !== a.inc) fail("closure identity");
+              // A scope made by the restored function is a fresh one; it still reads the global lexical.
+              const fresh = makeCounter(1);
+              if (fresh.inc() !== 1 || fresh.get() !== 1 || total !== before + 2) fail("restored function");
+              (function () { "use strict"; })();
+              if (Object.getOwnPropertyDescriptor(globalThis, "makeCounter").configurable) fail("global attributes");
+              counters.expected = a.get();
+            }"#,
+            "checkpoint-script-verify",
+        ));
+    }
+
     /// The published image at `path` and no temporary image beside it.
     fn assert_published(path: &Path, published: &Option<Vec<u8>>, what: &str) {
         assert_eq!(&std::fs::read(path).ok(), published, "{what} changed the published image");
@@ -91,7 +146,9 @@ mod linux {
                   if (node !== graph.node || node.checkpoint !== graph || data[1] !== {before}) {{
                     throw Error("source state after a failed save");
                   }}
-                  if (typeof checkpointReflectors !== "undefined") throw Error("writer state left");
+                  if (typeof checkpointReflectors !== "undefined" || typeof checkpointListener !== "undefined") {{
+                    throw Error("writer state left");
+                  }}
                   node.dispatchEvent(new Event("click"));
                   if (data[1] === {before}) throw Error("source listener after a failed save");
                 }}"#
@@ -129,20 +186,27 @@ mod linux {
             ("globalThis.held = document.querySelectorAll('button');", "unsupported native state: NodeList (task 0f662)"),
             ("globalThis.held = document.implementation;", "unsupported native state: DOMImplementation (task 4d3d8)"),
             ("globalThis.held = new Event('x');", "unsupported native state: Event (task 4d3d8)"),
-            ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task ed86e)"),
+            ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
             ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
-            // A second listener list, on the window: the codec saves the root node's only.
+            // A second listener list, on the window: the codec saves one on a node reflector.
             (
                 "globalThis.held = () => {}; addEventListener('click', held);",
                 "unsupported native state: 2 ListenerList objects, 1 saved or rebuilt",
             ),
-            // A listener on the body also preserves the body's reflector.
-            ("document.body.addEventListener('click', () => {});", "outside the saved graph"),
-            // An expando preserves the body's reflector, which the saved graph does not reach.
-            ("document.body.held = 1;", "outside the saved graph"),
-            // JS state the graph writer cannot save, reached from the root.
-            ("checkpointRoot.held = new Map();", "unsupported JS state: unsupported object class: Map"),
-            ("checkpointRoot.held = () => {};", "unsupported JS state: unregistered function code"),
+            // Two lists on preserved reflectors: the native record holds one.
+            ("document.body.addEventListener('click', () => {});", "ListenerList objects, 0 saved or rebuilt"),
+            // JS state the realm walk cannot save yet, reached from a global.
+            ("checkpointRoot.held = new Date();", "unsupported JS state: Date (task a6bb2)"),
+            ("checkpointRoot.held = function () {}.bind(null);", "unsupported JS state: bound function (task a6bb2)"),
+            ("checkpointRoot.held = class {};", "unsupported JS state: class (task a6bb2)"),
+            ("checkpointRoot.held = { m() {} }.m;", "unsupported JS state: method or accessor function m"),
+            ("checkpointRoot.held = Symbol('held');", "unsupported JS state: unsupported value: symbol"),
+            ("checkpointRoot.held = (function () { return () => this; })();", "arrow function using this or arguments"),
+            ("checkpointRoot.held = (() => { const f = () => late; return f; let late; })();", "uninitialized binding late"),
+            ("var held = { m() { return () => 1; } }.m();", "closure of a method or class"),
+            // A changed built-in is page state the bootstrap does not hold.
+            ("Array.prototype.held = 1;", "unsupported JS state: modified built-in: Array"),
+            ("Math.max = Math.min;", "unsupported JS state: modified built-in: Math"),
         ];
         for (setup, expected) in cases {
             let mut page = fixture(true);
@@ -154,6 +218,11 @@ mod linux {
             assert_source_usable(&mut page, 24);
             println!("refused: {}", error.reason());
         }
+        // A page that was not prepared when it was made has no baseline to compare built-ins with.
+        let mut page = Page::new(Dom::new());
+        let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
+        assert_eq!(error, Error::Ineligible("no bootstrap baseline".into()));
+        assert_published(path, &published, "an unprepared page");
     }
 
     fn save(page: &mut Page, path: &Path) -> [usize; 4] {
@@ -173,6 +242,19 @@ mod linux {
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
     /// restored page there after one click.
     fn verify_restored(page: &mut Page, recapture: Option<&Path>) -> [usize; 4] {
+        if page.eval_number("typeof counters === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            let addresses = page.checkpoint_fixture_addresses().expect("restored script addresses");
+            verify_script(page);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_script(page);
+            page.shrink_gc();
+            verify_script(page);
+            if let Some(path) = recapture {
+                save(page, path);
+            }
+            return addresses;
+        }
         if page.checkpoint_fixture_listener().is_some() {
             let record = page.checkpoint_fixture_listener();
             page.checkpoint_fixture_census().expect("minor GC census");
@@ -346,16 +428,25 @@ mod linux {
         rejects(&changed("/format", json!("other")), "incompatible format");
         rejects(&changed("/registry", json!(0)), "incompatible type registry");
         rejects(&changed("/profile", json!("another-profile")), "other profile");
-        rejects(&changed("/graph/records/0/edges/0/1", json!(64)), "invalid graph");
         let records = image["graph"]["records"].as_array().unwrap();
         let typed = |kind: u16| records.iter().position(|record| record["type"] == kind).unwrap();
-        // A typed reference: the root must be a plain object record.
-        rejects(&changed("/graph/root", json!(typed(checkpoint::types::ARRAY_BUFFER))), "invalid graph");
+        let object = typed(checkpoint::types::OBJECT);
+        rejects(&changed(&format!("/graph/records/{object}/props/0/2"), json!(["r", 99999])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{object}/props/0/2"), json!(["q", 1])), "invalid graph");
         rejects(&changed(&format!("/graph/records/{}/type", typed(checkpoint::types::ARRAY_BUFFER)), json!(99)), "unknown record type");
-        let closure = typed(checkpoint::types::CLOSURE);
-        rejects(&changed(&format!("/graph/records/{closure}/code"), json!("eval-v1")), "unknown code ID");
-        rejects(&changed(&format!("/graph/records/{closure}/bindings/0/0"), json!("reference")), "invalid graph");
-        let many = vec![json!({"type": 1, "edges": []}); checkpoint::MAX_RECORDS + 1];
+        // Typed references: a function's scope must be an environment record.
+        let function = typed(checkpoint::types::FUNCTION);
+        let scope = typed(checkpoint::types::ENVIRONMENT);
+        rejects(&changed(&format!("/graph/records/{function}/env"), json!(object)), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{scope}/parent"), json!(scope)), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{scope}/bindings/0/0"), json!("let")), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{scope}/bindings/0/0"), json!("a b")), "invalid graph");
+        // Saved code is only ever a function expression: anything that would run is refused.
+        let source = format!("/graph/records/{function}/source");
+        rejects(&changed(&source, json!("(globalThis.ran = 1, function () {})")), "invalid function source");
+        rejects(&changed(&source, json!("function () {}\n), globalThis.ran = (1")), "invalid function source");
+        rejects(&changed("/bootstrap/base", json!("0000000000000000")), "incompatible bootstrap");
+        let many = vec![json!({"type": 1, "proto": ["z"], "extensible": true, "props": []}); checkpoint::MAX_RECORDS + 1];
         rejects(&changed("/graph/records", json!(many)), "invalid graph");
         let buffer = typed(checkpoint::types::ARRAY_BUFFER);
         let big = vec![0; checkpoint::MAX_BUFFER_BYTES + 1];
@@ -422,6 +513,27 @@ mod linux {
         assert!(!checkpoint::temporary(&checkpoint).exists());
         run("restore", &checkpoint, None);
         println!("failed saves left the source usable and its next save restored");
+
+        // A page script's closures, scopes, aliases and collections across two fresh-process
+        // restores, the second from the restored page's own save.
+        let script = dir.0.join("script.json");
+        let script_next = dir.0.join("script-next.json");
+        let script_source: [usize; 4] = serde_json::from_str(&run("capture-script", &script, None)).unwrap();
+        let middle: [usize; 4] = serde_json::from_str(&run("restore", &script, Some(&script_next))).unwrap();
+        let last: [usize; 4] = serde_json::from_str(&run("restore", &script_next, None)).unwrap();
+        assert!(script_source.iter().zip(middle).all(|(a, b)| *a != b));
+        assert!(middle.iter().zip(last).all(|(a, b)| *a != b));
+        let image: Value = serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap();
+        let lazy = image["bootstrap"]["lazy"].as_array().unwrap();
+        assert!(lazy.iter().any(|name| name == "HTMLButtonElement") && lazy.iter().any(|name| name == "Intl"), "{lazy:?}");
+        let mut changed = image.clone();
+        changed["bootstrap"]["hashes"]["HTMLButtonElement"] = json!("0000000000000000");
+        rejects(&changed, "incompatible bootstrap");
+        println!(
+            "fresh-process script checkpoint passed two restore cycles ({} records, {} bytes)",
+            image["graph"]["records"].as_array().unwrap().len(),
+            std::fs::metadata(&script).unwrap().len()
+        );
     }
 
     /// Timing and memory of the DOM fixture's three wake paths (task 7669b): in-process
@@ -485,8 +597,8 @@ mod linux {
         }
 
         /// The fixture as a shown tab before it goes to the background: its layout built.
-        fn visible() -> Page {
-            let mut page = fixture(true);
+        fn visible(opted_in: bool) -> Page {
+            let mut page = fixture_page(true, opted_in);
             assert!(page.eval(
                 r#"if (!(document.getElementById("checkpoint-target").getBoundingClientRect().width > 0)) {
                     throw Error("no layout");
@@ -500,7 +612,7 @@ mod linux {
         /// malloc_trim), and the wake to the first input in the same process.
         pub fn hibernate() -> Value {
             production_malloc();
-            let mut page = visible();
+            let mut page = visible(false);
             let (visible_rss, _, visible_private) = memory();
             let start = Instant::now();
             page.hibernate();
@@ -532,7 +644,7 @@ mod linux {
             production_malloc();
             // A source knows its build before it is asked to save.
             checkpoint::build_id().unwrap();
-            let mut page = visible();
+            let mut page = visible(true);
             let (visible_rss, _, visible_private) = memory();
             let start = Instant::now();
             checkpoint::save(&mut page, path, &config(Fault::None)).unwrap();
@@ -581,7 +693,7 @@ mod linux {
             let main = Instant::now();
             production_malloc();
             let start = Instant::now();
-            let mut page = fixture(true);
+            let mut page = fixture_page(true, false);
             let load = ms(start);
             let start = Instant::now();
             first_input(&mut page);
@@ -695,6 +807,13 @@ mod linux {
             Some("refuse") => {
                 refuse_unsupported(&PathBuf::from(args.next().unwrap()));
                 mrt_js::shutdown();
+            }
+            Some("capture-script") => {
+                let mut page = script_fixture();
+                let addresses = save(&mut page, &PathBuf::from(args.next().unwrap()));
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!(addresses));
             }
             Some(mode @ ("capture" | "capture-dom")) => {
                 let addresses =
