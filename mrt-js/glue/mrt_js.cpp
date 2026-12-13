@@ -8336,10 +8336,15 @@ static bool DefineWindowSecurityProperties(JSContext* aCx, JS::HandleObject aGlo
          JS_DefineProperty(aCx, aGlobal, "crossOriginIsolated", isolated, JSPROP_ENUMERATE);
 }
 
+// Whether JS_Init ran: a process that made no page (a checkpoint restore that rejected its image
+// before making one) has no engine to shut down, and JS_ShutDown would crash.
+static std::atomic<bool> sEngineStarted{false};
+
 MrtJs* mrt_js_new(void* host, const MrtGlobalOptions* page) {
   // once per process, from whichever thread comes first (a function-local static is thread-safe)
   static const bool sInitialized = JS_Init();
   if (!sInitialized) return nullptr;
+  sEngineStarted.store(true);
   auto js = std::make_unique<MrtJs>();
   js->host = host;
   js->cx = JS_NewContext(JS::DefaultHeapMaxBytes);
@@ -10288,7 +10293,9 @@ static bool Global_mrtSetLegacyHook(JSContext* cx, unsigned argc, JS::Value* vp)
   return true;
 }
 
-void mrt_js_shutdown(void) { JS_ShutDown(); }
+void mrt_js_shutdown(void) {
+  if (sEngineStarted.load()) JS_ShutDown();
+}
 
 static void ReportPending(MrtJs* js) {
   JSContext* cx = js->cx;
@@ -10539,6 +10546,9 @@ namespace {
 struct FixtureCensus {
   struct NodeData {};
   std::map<std::string, size_t> counts;
+  // The page's compartment. Objects of other compartments (the checkpoint writer's debugger realm;
+  // the census refuses frames and workers) are counted under "other-compartment/<class>".
+  JS::Compartment* page = nullptr;
 
   bool operator()(JS::ubi::BreadthFirst<FixtureCensus>&, JS::ubi::Node,
                   const JS::ubi::Edge& edge, NodeData*, bool first) {
@@ -10546,8 +10556,18 @@ struct FixtureCensus {
       const char16_t* type = edge.referent.typeName();
       std::string key(type, type + std::char_traits<char16_t>::length(type));
       if (const char* clasp = edge.referent.jsObjectClassName()) {
+        JSObject* obj = edge.referent.is<JSObject>() ? edge.referent.as<JSObject>() : nullptr;
+        if (obj && page && JS::GetCompartment(obj) != page) key = "other-compartment";
         key += '/';
-        key += clasp;
+        // The WindowProxy's class and cross-compartment wrappers are named "Proxy", as a page's
+        // scripted proxies are: name them apart, so the checkpoint registry can tell them apart.
+        if (obj && js::IsWindowProxy(obj)) {
+          key += "WindowProxy";
+        } else if (obj && js::IsCrossCompartmentWrapper(obj)) {
+          key += "CrossCompartmentWrapper";
+        } else {
+          key += clasp;
+        }
       }
       ++counts[key];
     }
@@ -10574,6 +10594,8 @@ int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
   }
   if (js->errors || JS_IsExceptionPending(cx)) return reject("script-error");
   if (!js->mo.mObservers.empty() || !js->signalSlots.empty()) return reject("observers");
+  // Definitions, their constructors and per-element reactions have no checkpoint record yet.
+  if (js->ce.mDefinitionCount) return reject("custom-elements");
 
   // The test owns the page scripts and invokes this after Page::eval has drained microtasks.
   // Read the prelude's queue without evaluating JavaScript or running its timer scheduler.
@@ -10599,6 +10621,7 @@ int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
   // RootList evicts the nursery for observation. The census is diagnostic and does not account
   // for every off-heap buffer, weak entry or native pointer field that a checkpoint must handle.
   FixtureCensus census;
+  census.page = JS::GetCompartment(*js->global);
   {
     JS::ubi::RootList roots(cx);
     auto [ok, nogc] = roots.init();
@@ -10696,6 +10719,78 @@ int mrt_js_checkpoint_fixture_listener(MrtJs* js, int restore, MrtCheckpointFixt
   list->entries.push_back(std::move(entry));
   list->nextId = record->next_id;
   AccountListenerList(list);
+  return 1;
+}
+
+// The node IDs whose cached reflector is preserved (strong: it carries expandos or native state),
+// in ID order. Writes at most `cap` and returns the total, so a caller can retry with more room.
+size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap) {
+  size_t n = 0;
+  for (size_t i = 0; i < js->cache.size(); i++) {
+    if (js->preserved[i] && js->cache[i].unbarrieredGet()) {
+      if (n < cap) out[n] = uint32_t(i);
+      n++;
+    }
+  }
+  return n;
+}
+
+// Define `checkpointReflectors` on the page global: an [id, reflector] pair for each node whose
+// reflector is cached and alive, so the checkpoint writer can name a reflector it reaches by node ID.
+// Makes no reflector. The writer deletes the property before page code runs again.
+int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
+  JSContext* cx = js->cx;
+  if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth) return 0;
+  JSAutoRealm realm(cx, *js->global);
+  JS::RootedObject pairs(cx, JS::NewArrayObject(cx, 0));
+  if (!pairs) return 0;
+  JS::RootedValue value(cx);
+  uint32_t n = 0;
+  for (size_t i = 0; i < js->cache.size(); i++) {
+    JSObject* reflector = js->cache[i].get();
+    if (!reflector) continue;
+    JS::RootedValueArray<2> pair(cx);
+    pair[0].setNumber(uint32_t(i));
+    pair[1].setObject(*reflector);
+    JS::RootedObject entry(cx, JS::NewArrayObject(cx, pair));
+    value.setObjectOrNull(entry);
+    if (!entry || !JS_SetElement(cx, pairs, n++, value)) {
+      JS_ClearPendingException(cx);
+      return 0;
+    }
+  }
+  value.setObject(*pairs);
+  if (!JS_DefineProperty(cx, *js->global, "checkpointReflectors", value, 0)) {
+    JS_ClearPendingException(cx);
+    return 0;
+  }
+  return 1;
+}
+
+// Define `checkpointNodes` on the page global: the ordinary reflectors of nodes `ids[0..n]` of the
+// restored arena, in order, so the checkpoint loader can resolve saved node records by node ID.
+// Fails, defining nothing, if an ID is not an element or its reflector is not the ordinary class
+// (a legacy proxy reflector has no checkpoint record). Lookup goes through the wrapper cache, so a
+// reflector made here is the one later DOM lookups return.
+int mrt_js_checkpoint_stage_nodes(MrtJs* js, const uint32_t* ids, size_t n) {
+  JSContext* cx = js->cx;
+  if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth) return 0;
+  JSAutoRealm realm(cx, *js->global);
+  JS::RootedObject nodes(cx, JS::NewArrayObject(cx, n));
+  if (!nodes) return 0;
+  JS::RootedValue value(cx);
+  for (size_t i = 0; i < n; i++) {
+    if (mrt_dom_kind(js->host, ids[i]) != KIND_ELEMENT || !Wrap(cx, ids[i], &value) || !value.isObject() ||
+        JS::GetClass(&value.toObject()) != &kReflectorClass || !JS_SetElement(cx, nodes, uint32_t(i), value)) {
+      JS_ClearPendingException(cx);
+      return 0;
+    }
+  }
+  value.setObject(*nodes);
+  if (!JS_DefineProperty(cx, *js->global, "checkpointNodes", value, 0)) {
+    JS_ClearPendingException(cx);
+    return 0;
+  }
   return 1;
 }
 

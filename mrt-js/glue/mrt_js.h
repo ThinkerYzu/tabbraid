@@ -58,8 +58,8 @@ int mrt_js_eval_number(MrtJs* js, const char* src, size_t len, const char* filen
 // A driver script's value as UTF-8 text, valid until the next call.
 const char* mrt_js_eval_string(MrtJs* js, const char* src, size_t len, const char* filename, size_t* out_len);
 size_t mrt_js_errors(MrtJs* js);
-// Test fixture only. Returns a census on success or an eligibility reason on failure.
-// The returned text is valid until the next call on the same thread.
+// Checkpoint admission (src/checkpoint): a census of the page compartment's reachable objects by
+// class on success, or the first eligibility reason. Valid until the next call on the same thread.
 int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out);
 // Test fixture only. Record the root, closure, buffer cell and buffer storage addresses.
 int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]);
@@ -68,6 +68,12 @@ typedef struct MrtCheckpointFixtureListener {
 } MrtCheckpointFixtureListener;
 // Capture the single click listener from checkpointRoot, or attach it to checkpointStaging.
 int mrt_js_checkpoint_fixture_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record);
+// Checkpoint writer only. Preserved reflectors' node IDs: writes up to cap, returns the total.
+size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap);
+// Checkpoint writer only. Define checkpointReflectors: [node ID, reflector] for each live cached one.
+int mrt_js_checkpoint_stage_reflectors(MrtJs* js);
+// Checkpoint loader only. Define checkpointNodes: the reflectors of element `ids` in order.
+int mrt_js_checkpoint_stage_nodes(MrtJs* js, const uint32_t* ids, size_t n);
 void mrt_js_gc(MrtJs* js);
 // The page going idle: Firefox's shrinking GC when the user is inactive (the nursery shrunk, script
 // sources compressed). Returns the milliseconds spent waiting for the compressions.

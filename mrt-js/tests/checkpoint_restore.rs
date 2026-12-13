@@ -1,56 +1,35 @@
+//! The persistent checkpoint through the runtime entry point (mrt_js::checkpoint): the fixture
+//! saved by one process and restored by fresh ones, admission refusals, publication faults and
+//! rejected images. Linux only; tasks 3b5d3, c4a7e, 7669b and 797f5.
 #[cfg(target_os = "linux")]
 mod linux {
+    use mrt_js::Page;
+    use mrt_js::checkpoint::{self, Binding, Code, Config, Error, Fault};
     use mrt_js::mrt_style::mrt_dom::Dom;
-    use mrt_js::{CheckpointFixtureListener, Page};
     use serde_json::{Value, json};
     use std::ffi::OsStr;
-    use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
     const FACTORY: &str = include_str!("checkpoint/factory.js");
-    const CAPTURE: &str = include_str!("checkpoint/capture.js");
-    const RESTORE: &str = include_str!("checkpoint/restore.js");
-    const VERSION: u64 = 2;
-    const MAX_IMAGE_BYTES: u64 = 96 * 1024;
+    const PROFILE: &str = "checkpoint-test-profile";
 
-    /// SHA-256 digests of the test executable and the loaded SpiderMonkey library, computed once.
-    fn build_id() -> String {
-        static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        ID.get_or_init(compute_build_id).clone()
-    }
-
-    fn compute_build_id() -> String {
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        let engine = maps
-            .lines()
-            .filter_map(|line| line.find('/').map(|start| &line[start..]))
-            .find(|path| {
-                Path::new(path)
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|name| name.starts_with("libmozjs-") && name.ends_with(".so"))
-            })
-            .expect("mapped SpiderMonkey library");
-        let output = Command::new("sha256sum")
-            .arg("--")
-            .arg(std::env::current_exe().unwrap())
-            .arg(engine)
-            .output()
-            .expect("sha256sum");
-        assert!(output.status.success(), "{:?}", output);
-        let output = String::from_utf8(output.stdout).unwrap();
-        let digests: Vec<&str> = output
-            .lines()
-            .map(|line| line.split_whitespace().next().unwrap())
-            .collect();
-        assert_eq!(digests.len(), 2);
-        digests.join(":")
+    /// The embedder's side of the entry point: this test's profile and its one registered closure.
+    fn config(fault: Fault) -> Config {
+        Config {
+            profile: PROFILE.into(),
+            codes: vec![Code {
+                id: "increment-v1".into(),
+                factory: FACTORY.into(),
+                bindings: vec![("count".into(), Binding::Integer), ("payload".into(), Binding::Reference)],
+            }],
+            fault,
+        }
     }
 
     fn capture(path: &Path, with_dom: bool) -> [usize; 4] {
         let mut page = fixture(with_dom);
-        save(&mut page, path, with_dom)
+        save(&mut page, path)
     }
 
     /// The source page of the fixture after its setup, ready to save.
@@ -82,7 +61,7 @@ mod linux {
                   for (let i = 0; i < data.length; i++) data[i] = (7 + i * 17) & 255;
                   const buffer = data.buffer;
                   fixture.bind(40, buffer);
-                  const graph = {{buffer, alias: buffer, update: fixture.update, aliasUpdate: fixture.update}};
+                  const graph = {{buffer, alias: buffer, update: fixture.function, aliasUpdate: fixture.function}};
                   graph.self = graph;
                   globalThis.checkpointRoot = graph;
                   if (graph.update() !== 48 || graph.update() !== 49) throw Error("setup");
@@ -94,243 +73,115 @@ mod linux {
         page
     }
 
+    /// The published image at `path` and no temporary image beside it.
+    fn assert_published(path: &Path, published: &Option<Vec<u8>>, what: &str) {
+        assert_eq!(&std::fs::read(path).ok(), published, "{what} changed the published image");
+        assert!(!checkpoint::temporary(path).exists(), "{what} left a temporary image");
+    }
+
+    /// Click the fixture node in a source page whose save failed: its closure, buffer, node and
+    /// listener still work, and the click advances the saved state.
+    fn assert_source_usable(page: &mut Page, before: u32) {
+        assert!(page.eval(
+            &format!(
+                r#"{{
+                  const graph = checkpointRoot;
+                  const node = document.getElementById("checkpoint-target");
+                  const data = new Uint8Array(graph.buffer);
+                  if (node !== graph.node || node.checkpoint !== graph || data[1] !== {before}) {{
+                    throw Error("source state after a failed save");
+                  }}
+                  if (typeof checkpointReflectors !== "undefined") throw Error("writer state left");
+                  node.dispatchEvent(new Event("click"));
+                  if (data[1] === {before}) throw Error("source listener after a failed save");
+                }}"#
+            ),
+            "checkpoint-source-reuse",
+        ));
+    }
+
     /// Failed saves of the DOM fixture, each followed by use of the same source page, then a save
     /// that publishes. The first failure is an unsupported live resource (a pending timer), the
     /// second a failure after the temporary image is written. Neither changes what `path` holds.
     fn capture_after_failed_saves(path: &Path) -> [usize; 4] {
         let published = std::fs::read(path).ok();
-        let unchanged = |what: &str| {
-            assert_eq!(
-                std::fs::read(path).ok(),
-                published,
-                "{what} changed the published image"
-            );
-            assert!(!temporary(path).exists(), "{what} left a temporary image");
-        };
         let mut page = fixture(true);
-        assert!(page.eval(
-            "globalThis.checkpointTimer = setTimeout(() => {}, 60000);",
-            "driver"
-        ));
-        let error = try_save(&mut page, path, true, Fault::None).unwrap_err();
-        assert_eq!(error, "pending-tasks");
-        unchanged("an ineligible save");
-        assert!(page.eval(
-            "clearTimeout(checkpointTimer); delete globalThis.checkpointTimer;",
-            "driver"
-        ));
-        let error = try_save(&mut page, path, true, Fault::FailBeforePublish).unwrap_err();
-        assert_eq!(error, "save failed before publication");
-        unchanged("a failed save");
+        assert!(page.eval("globalThis.checkpointTimer = setTimeout(() => {}, 60000);", "driver"));
+        let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
+        assert_eq!(error, Error::Ineligible("pending-tasks".into()));
+        assert_published(path, &published, "an ineligible save");
+        assert!(page.eval("clearTimeout(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
+        let error = checkpoint::save(&mut page, path, &config(Fault::FailBeforePublish)).unwrap_err();
+        assert_eq!(error.reason(), "save failed before publication");
+        assert_published(path, &published, "a failed save");
         // The source keeps running: its closure, buffer, node and listener still work.
-        assert!(page.eval(
-            r#"{
-              const graph = checkpointRoot;
-              const node = document.getElementById("checkpoint-target");
-              const data = new Uint8Array(graph.buffer);
-              if (node !== graph.node || node.checkpoint !== graph || data[1] !== 24) {
-                throw Error("source state after a failed save");
-              }
-              node.dispatchEvent(new Event("click"));
-              if (data[1] !== 50) throw Error("source listener after a failed save");
-            }"#,
-            "checkpoint-source-reuse",
-        ));
-        save(&mut page, path, true)
+        assert_source_usable(&mut page, 24);
+        save(&mut page, path)
     }
 
-    /// Where a save stops early, for the lifecycle checks.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Fault {
-        None,
-        /// The save fails after writing the temporary image, before publication.
-        FailBeforePublish,
-        /// The process ends without cleanup after writing the temporary image, before publication.
-        ExitBeforePublish,
-    }
-
-    /// The temporary image a save writes before publishing it at `path`.
-    fn temporary(path: &Path) -> PathBuf {
-        let mut name = path.file_name().unwrap().to_os_string();
-        name.push(".tmp");
-        path.with_file_name(name)
-    }
-
-    /// Publish a complete image at `path`, or leave whatever was published there unchanged.
-    ///
-    /// The image is written and synced under a temporary name in the same directory, then renamed
-    /// over `path`, and the directory is synced. A reader of `path` sees the old image or the new
-    /// one, never a partial one. On a failed save the temporary file is removed.
-    fn publish(path: &Path, bytes: &[u8], fault: Fault) -> Result<(), String> {
-        use std::io::Write;
-        let tmp = temporary(path);
-        let mut file = std::fs::File::create(&tmp).map_err(|err| err.to_string())?;
-        file.write_all(bytes).map_err(|err| err.to_string())?;
-        file.sync_all().map_err(|err| err.to_string())?;
-        drop(file);
-        match fault {
-            Fault::None => {}
-            Fault::FailBeforePublish => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err("save failed before publication".into());
-            }
-            // No destructors, no engine shutdown, no atexit handlers: as if the process were killed.
-            Fault::ExitBeforePublish => unsafe { libc::_exit(86) },
+    /// Native state the registry cannot save, each set up in its own fixture page. Every save is
+    /// refused before anything is written, the published image stays, and the source page keeps
+    /// working. Run in a child process; prints the reasons.
+    fn refuse_unsupported(path: &Path) {
+        let published = std::fs::read(path).ok();
+        let cases = [
+            ("globalThis.held = new AbortController();", "unsupported native state: AbortController (task e39c6)"),
+            ("globalThis.held = document.querySelectorAll('button');", "unsupported native state: NodeList (task 0f662)"),
+            ("globalThis.held = document.implementation;", "unsupported native state: DOMImplementation (task 4d3d8)"),
+            ("globalThis.held = new Event('x');", "unsupported native state: Event (task 4d3d8)"),
+            ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task ed86e)"),
+            ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
+            // A second listener list, on the window: the codec saves the root node's only.
+            (
+                "globalThis.held = () => {}; addEventListener('click', held);",
+                "unsupported native state: 2 ListenerList objects, 1 saved or rebuilt",
+            ),
+            // A listener on the body also preserves the body's reflector.
+            ("document.body.addEventListener('click', () => {});", "outside the saved graph"),
+            // An expando preserves the body's reflector, which the saved graph does not reach.
+            ("document.body.held = 1;", "outside the saved graph"),
+            // JS state the graph writer cannot save, reached from the root.
+            ("checkpointRoot.held = new Map();", "unsupported JS state: unsupported object class: Map"),
+            ("checkpointRoot.held = () => {};", "unsupported JS state: unregistered function code"),
+        ];
+        for (setup, expected) in cases {
+            let mut page = fixture(true);
+            assert!(page.eval(setup, "checkpoint-unsupported"), "{setup}");
+            let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
+            assert!(matches!(error, Error::Ineligible(_)), "{setup}: {error:?}");
+            assert!(error.reason().contains(expected), "{setup}: {}", error.reason());
+            assert_published(path, &published, setup);
+            assert_source_usable(&mut page, 24);
+            println!("refused: {}", error.reason());
         }
-        std::fs::rename(&tmp, path).map_err(|err| err.to_string())?;
-        std::fs::File::open(path.parent().unwrap())
-            .and_then(|dir| dir.sync_all())
-            .map_err(|err| err.to_string())
     }
 
-    fn save(page: &mut Page, path: &Path, with_dom: bool) -> [usize; 4] {
-        try_save(page, path, with_dom, Fault::None).expect("checkpoint save")
+    fn save(page: &mut Page, path: &Path) -> [usize; 4] {
+        checkpoint::save(page, path, &config(Fault::None)).expect("checkpoint save");
+        page.checkpoint_fixture_addresses().expect("source addresses")
     }
 
-    /// Save the fixture to `path`. An error leaves the source page running and `path` unchanged.
-    fn try_save(
-        page: &mut Page,
-        path: &Path,
-        with_dom: bool,
-        fault: Fault,
-    ) -> Result<[usize; 4], String> {
-        // A temporary image is never read. One left by an interrupted save is discarded.
-        let _ = std::fs::remove_file(temporary(path));
-        // Evict the nursery before sampling source addresses.
-        page.checkpoint_fixture_census()?;
-        let listener = with_dom.then(|| {
-            let entry = page
-                .checkpoint_fixture_listener()
-                .expect("single native click listener");
-            json!({
-                "node": entry.node,
-                "flags": entry.flags,
-                "id": entry.id,
-                "nextId": entry.next_id,
-            })
-        });
-        let listener = serde_json::to_string(&listener).unwrap();
-        let capture_source =
-            serde_json::to_string(&format!("{CAPTURE}({FACTORY}, {listener})")).unwrap();
-        let graph = page.eval_string(&format!("__mrtDebuggerEval({capture_source})"), "driver");
-        let graph: Value =
-            serde_json::from_str(&graph).unwrap_or_else(|err| panic!("{err}: {graph}"));
-        let addresses = page
-            .checkpoint_fixture_addresses()
-            .expect("source addresses");
-        let arena = with_dom.then(|| page.dom().to_bytes());
-        let image =
-            json!({ "version": VERSION, "build": build_id(), "graph": graph, "arena": arena });
-        publish(path, &serde_json::to_vec(&image).unwrap(), fault)?;
-        Ok(addresses)
-    }
-
-    fn restore(path: &Path, recapture: Option<&Path>) -> Result<[usize; 4], &'static str> {
-        let (dom, record, literal) = open_image(path, recapture.is_some())?;
-        let result = {
-            let mut page = Page::new(dom);
-            restore_graph(&mut page, &literal, record, recapture)
+    fn restore(path: &Path, recapture: Option<&Path>) -> Result<[usize; 4], String> {
+        let result = match checkpoint::restore(path, &config(Fault::None)) {
+            Ok(mut page) => Ok(verify_restored(&mut page, recapture)),
+            Err(error) => Err(error.reason()),
         };
         mrt_js::shutdown();
         result
     }
 
-    /// The validated parts of the image at `path`: its DOM arena, its native listener record and
-    /// its JS graph as a JS string literal. No page exists yet when this fails.
-    fn open_image(
-        path: &Path,
-        recapture: bool,
-    ) -> Result<(Dom, Option<CheckpointFixtureListener>, String), &'static str> {
-        let mut input = Vec::new();
-        std::fs::File::open(path)
-            .map_err(|_| "open failed")?
-            .take(MAX_IMAGE_BYTES + 1)
-            .read_to_end(&mut input)
-            .map_err(|_| "read failed")?;
-        if input.len() as u64 > MAX_IMAGE_BYTES {
-            return Err("image too large");
-        }
-        let image: Value = serde_json::from_slice(&input).map_err(|_| "invalid image")?;
-        if image["version"].as_u64() != Some(VERSION)
-            || image["build"].as_str() != Some(build_id().as_str())
-        {
-            return Err("incompatible build or format");
-        }
-        let listener = &image["graph"]["listener"];
-        let (dom, record) = if listener.is_null() {
-            if !image["arena"].is_null() || recapture {
-                return Err("unexpected DOM state");
-            }
-            (Dom::new(), None)
-        } else {
-            let field = |name: &str| {
-                listener[name]
-                    .as_u64()
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or("invalid native listener")
-            };
-            let record = CheckpointFixtureListener {
-                node: field("node")?,
-                flags: field("flags")?,
-                id: field("id")?,
-                next_id: field("nextId")?,
-            };
-            let bytes: Vec<u8> =
-                serde_json::from_value(image["arena"].clone()).map_err(|_| "invalid DOM arena")?;
-            // Cap the arena headers before handing this small fixture to the shared decoder.
-            let counts = bytes.get(8..32).ok_or("invalid DOM arena")?;
-            if counts
-                .chunks_exact(4)
-                .any(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize > bytes.len())
-            {
-                return Err("invalid DOM arena");
-            }
-            let dom = Dom::from_bytes(&bytes).ok_or("invalid DOM arena")?;
-            (dom, Some(record))
-        };
-        let graph = serde_json::to_string(&image["graph"]).unwrap();
-        Ok((dom, record, serde_json::to_string(&graph).unwrap()))
-    }
-
-    fn restore_graph(
-        page: &mut Page,
-        literal: &str,
-        record: Option<CheckpointFixtureListener>,
-        recapture: Option<&Path>,
-    ) -> Result<[usize; 4], &'static str> {
-        if !page.eval(
-            &format!("{RESTORE}(JSON.parse({literal}), {FACTORY});"),
-            "checkpoint-restore",
-        ) {
-            assert_eq!(
-                page.eval_number("typeof checkpointRoot === 'undefined' ? 1 : 0", "driver"),
-                1.0
-            );
-            return Err("invalid graph");
-        }
-        if let Some(record) = record {
-            if !page.checkpoint_fixture_restore_listener(record) {
-                assert_eq!(
-                    page.eval_number("typeof checkpointRoot === 'undefined' ? 1 : 0", "driver"),
-                    1.0
-                );
-                return Err("invalid native listener");
-            }
-        }
-        assert!(page.eval(
-            "globalThis.checkpointRoot = checkpointStaging; delete globalThis.checkpointStaging;",
-            "driver",
-        ));
-        if let Some(record) = record {
+    /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
+    /// restored page there after one click.
+    fn verify_restored(page: &mut Page, recapture: Option<&Path>) -> [usize; 4] {
+        if page.checkpoint_fixture_listener().is_some() {
+            let record = page.checkpoint_fixture_listener();
             page.checkpoint_fixture_census().expect("minor GC census");
             page.shrink_gc();
-            assert_eq!(page.checkpoint_fixture_listener(), Some(record));
-            let addresses = page
-                .checkpoint_fixture_addresses()
-                .expect("restored DOM addresses");
+            assert_eq!(page.checkpoint_fixture_listener(), record);
+            let addresses = page.checkpoint_fixture_addresses().expect("restored DOM addresses");
             verify_dom(page, recapture.is_some());
             if let Some(path) = recapture {
-                save(page, path, true);
+                save(page, path);
             } else {
                 assert!(page.checkpoint_fixture_listener().is_none());
                 assert!(page.eval("delete checkpointRoot.node;", "checkpoint-drop-node"));
@@ -342,18 +193,16 @@ mod linux {
                     "checkpoint-preserved-wrapper",
                 ));
             }
-            return Ok(addresses);
+            return addresses;
         }
         verify(page, 50);
         // The root census runs a minor collection. The shrinking full GC enables compaction.
         page.checkpoint_fixture_census().expect("minor GC census");
-        let addresses = page
-            .checkpoint_fixture_addresses()
-            .expect("restored addresses");
+        let addresses = page.checkpoint_fixture_addresses().expect("restored addresses");
         verify(page, 51);
         page.shrink_gc();
         verify(page, 52);
-        Ok(addresses)
+        addresses
     }
 
     fn verify_dom(page: &mut Page, recapture: bool) {
@@ -407,6 +256,42 @@ mod linux {
         ));
     }
 
+    /// Every embedding class in glue/ has a native registry entry: the registry refuses unknown
+    /// state only for the classes it names, so a new JSClass must be classified before it ships.
+    fn registry_covers_glue() {
+        let glue = Path::new(env!("CARGO_MANIFEST_DIR")).join("glue");
+        let mut descriptors = 0;
+        let mut names = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&glue).unwrap() {
+            let path = entry.unwrap().path();
+            if !matches!(path.extension().and_then(OsStr::to_str), Some("cpp" | "h")) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("JSClass ") {
+                let rest = &text[at + "JSClass ".len()..];
+                let ident = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap();
+                let Some(value) = rest[ident..].trim_start().strip_prefix('=') else { continue };
+                let value = value.trim_start();
+                let value = value.strip_prefix("PROXY_CLASS_DEF(").unwrap_or(value).trim_start();
+                let value = value.strip_prefix('{').unwrap_or(value).trim_start();
+                let Some(value) = value.strip_prefix('"') else { continue };
+                descriptors += 1;
+                names.insert(value[..value.find('"').unwrap()].to_string());
+            }
+        }
+        assert_eq!(descriptors, 45, "the native state audit's descriptor count changed");
+        for name in &names {
+            let entry = checkpoint::registry_entry(name).unwrap_or_else(|| panic!("{name} has no registry entry"));
+            assert!(entry.native, "{name}");
+        }
+        let mut ids: Vec<u16> = checkpoint::REGISTRY.iter().map(|entry| entry.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), checkpoint::REGISTRY.len(), "duplicate type IDs");
+        println!("registry covers {} glue classes ({descriptors} descriptors)", names.len());
+    }
+
     struct TestDir(PathBuf);
 
     impl Drop for TestDir {
@@ -416,6 +301,7 @@ mod linux {
     }
 
     fn parent() {
+        registry_covers_glue();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -442,21 +328,43 @@ mod linux {
         assert!(source.iter().zip(destination).all(|(a, b)| *a != b));
         println!("source addresses: {source:x?}; restored addresses: {destination:x?}");
 
+        // Each changed image is refused with the given reason, before the page exists or before
+        // the restored root is published.
         let invalid = dir.0.join("invalid.json");
-        let mut image: Value =
-            serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        let wrong_build = image["build"].take();
-        std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
-        assert_eq!(
-            run("restore", &invalid, None).trim(),
-            "incompatible build or format"
-        );
-        image["build"] = wrong_build;
-        image["graph"]["records"][0]["edges"][0][1] = json!(64);
-        std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
-        assert_eq!(run("restore", &invalid, None).trim(), "invalid graph");
+        let image: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+        let rejects = |image: &Value, expected: &str| {
+            std::fs::write(&invalid, serde_json::to_vec(image).unwrap()).unwrap();
+            assert_eq!(run("restore", &invalid, None).trim(), expected, "{image}");
+        };
+        let changed = |pointer: &str, value: Value| {
+            let mut image = image.clone();
+            *image.pointer_mut(pointer).unwrap() = value;
+            image
+        };
+        rejects(&changed("/build", json!("exe:00;mozjs:00")), "incompatible build");
+        rejects(&changed("/version", json!(2)), "incompatible format");
+        rejects(&changed("/format", json!("other")), "incompatible format");
+        rejects(&changed("/registry", json!(0)), "incompatible type registry");
+        rejects(&changed("/profile", json!("another-profile")), "other profile");
+        rejects(&changed("/graph/records/0/edges/0/1", json!(64)), "invalid graph");
+        let records = image["graph"]["records"].as_array().unwrap();
+        let typed = |kind: u16| records.iter().position(|record| record["type"] == kind).unwrap();
+        // A typed reference: the root must be a plain object record.
+        rejects(&changed("/graph/root", json!(typed(checkpoint::types::ARRAY_BUFFER))), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{}/type", typed(checkpoint::types::ARRAY_BUFFER)), json!(99)), "unknown record type");
+        let closure = typed(checkpoint::types::CLOSURE);
+        rejects(&changed(&format!("/graph/records/{closure}/code"), json!("eval-v1")), "unknown code ID");
+        rejects(&changed(&format!("/graph/records/{closure}/bindings/0/0"), json!("reference")), "invalid graph");
+        let many = vec![json!({"type": 1, "edges": []}); checkpoint::MAX_RECORDS + 1];
+        rejects(&changed("/graph/records", json!(many)), "invalid graph");
+        let buffer = typed(checkpoint::types::ARRAY_BUFFER);
+        let big = vec![0; checkpoint::MAX_BUFFER_BYTES + 1];
+        rejects(&changed(&format!("/graph/records/{buffer}/bytes"), json!(big)), "invalid graph");
+        rejects(&changed("/arena", json!(vec![0; 64])), "invalid DOM arena");
         std::fs::write(&invalid, b"{").unwrap();
         assert_eq!(run("restore", &invalid, None).trim(), "invalid image");
+        std::fs::write(&invalid, vec![b' '; checkpoint::MAX_IMAGE_BYTES as usize + 1]).unwrap();
+        assert_eq!(run("restore", &invalid, None).trim(), "image too large");
         println!("fresh-process checkpoint fixture passed");
 
         let next = dir.0.join("next.json");
@@ -469,32 +377,27 @@ mod linux {
         assert!(middle.iter().zip(last).all(|(a, b)| *a != b));
         println!("fresh-process DOM checkpoint fixture passed two restore cycles");
 
-        let mut image: Value =
-            serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        let callback = image["graph"]["listener"]["callback"].take();
-        image["graph"]["listener"]["callback"] = image["graph"]["listener"]["target"].clone();
-        std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
-        assert_eq!(run("restore", &invalid, None).trim(), "invalid graph");
-        image["graph"]["listener"]["callback"] = callback;
-        let flags = image["graph"]["listener"]["flags"].clone();
-        image["graph"]["listener"]["flags"] = json!(255);
-        std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
-        assert_eq!(
-            run("restore", &invalid, None).trim(),
-            "invalid native listener"
-        );
-        image["graph"]["listener"]["flags"] = flags;
-        let node_record = image["graph"]["listener"]["target"].as_u64().unwrap() as usize;
-        image["graph"]["listener"]["node"] = json!(0);
-        image["graph"]["records"][node_record]["node"] = json!(0);
-        std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
-        assert_eq!(
-            run("restore", &invalid, None).trim(),
-            "invalid native listener"
-        );
-        image["arena"][0] = json!(0);
-        std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
-        assert_eq!(run("restore", &invalid, None).trim(), "invalid DOM arena");
+        let image: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+        let changed = |pointer: &str, value: Value| {
+            let mut image = image.clone();
+            *image.pointer_mut(pointer).unwrap() = value;
+            image
+        };
+        let listener = &image["graph"]["listener"];
+        rejects(&changed("/graph/listener/callback", listener["target"].clone()), "invalid graph");
+        rejects(&changed("/graph/listener/flags", json!(255)), "invalid native listener");
+        rejects(&changed("/graph/listener/type", json!(checkpoint::types::OBJECT)), "invalid native listener");
+        let node = listener["node"].as_u64().unwrap();
+        rejects(&changed("/graph/listener/node", json!(node + 1)), "invalid native listener");
+        // The same node ID in the listener and the node record, but the document, not an element.
+        let target = listener["target"].as_u64().unwrap();
+        let mut moved = changed("/graph/listener/node", json!(1));
+        moved["graph"]["records"][target as usize]["node"] = json!(1);
+        rejects(&moved, "invalid node record");
+        rejects(&changed("/arena", json!(null)), "invalid DOM arena");
+        let mut arena = image.clone();
+        arena["arena"][0] = json!(0);
+        rejects(&arena, "invalid DOM arena");
 
         // A source process that ends after writing the temporary image leaves the published one.
         let published = std::fs::read(&checkpoint).unwrap();
@@ -504,14 +407,19 @@ mod linux {
             .unwrap();
         assert_eq!(status.code(), Some(86));
         assert_eq!(std::fs::read(&checkpoint).unwrap(), published);
-        assert!(temporary(&checkpoint).exists());
+        assert!(checkpoint::temporary(&checkpoint).exists());
         run("restore", &checkpoint, Some(&next));
         println!("an interrupted save left the published checkpoint restorable");
+
+        // Unsupported native and JS state is refused before anything is written.
+        print!("{}", run("refuse", &checkpoint, None));
+        assert_eq!(std::fs::read(&checkpoint).unwrap(), published);
+        println!("unsupported state was refused and left the published checkpoint");
 
         // Failed saves leave the source usable; its next save publishes the state it reached.
         run("capture-dom-retry", &checkpoint, None);
         assert_ne!(std::fs::read(&checkpoint).unwrap(), published);
-        assert!(!temporary(&checkpoint).exists());
+        assert!(!checkpoint::temporary(&checkpoint).exists());
         run("restore", &checkpoint, None);
         println!("failed saves left the source usable and its next save restored");
     }
@@ -623,11 +531,11 @@ mod linux {
         pub fn save(path: &Path) -> Value {
             production_malloc();
             // A source knows its build before it is asked to save.
-            build_id();
+            checkpoint::build_id().unwrap();
             let mut page = visible();
             let (visible_rss, _, visible_private) = memory();
             let start = Instant::now();
-            try_save(&mut page, path, true, Fault::None).unwrap();
+            checkpoint::save(&mut page, path, &config(Fault::None)).unwrap();
             let pause = ms(start);
             let (exit_rss, peak, exit_private) = memory();
             json!({
@@ -647,25 +555,11 @@ mod linux {
             let main = Instant::now();
             production_malloc();
             let start = Instant::now();
-            build_id();
+            checkpoint::build_id().unwrap();
             let build = ms(start);
             let start = Instant::now();
-            let (dom, record, literal) = open_image(path, false).unwrap();
-            let open = ms(start);
-            let start = Instant::now();
-            let mut page = Page::new(dom);
-            let runtime = ms(start);
-            let start = Instant::now();
-            assert!(page.eval(
-                &format!("{RESTORE}(JSON.parse({literal}), {FACTORY});"),
-                "checkpoint-restore"
-            ));
-            assert!(page.checkpoint_fixture_restore_listener(record.unwrap()));
-            assert!(page.eval(
-                "globalThis.checkpointRoot = checkpointStaging; delete globalThis.checkpointStaging;",
-                "driver",
-            ));
-            let graph = ms(start);
+            let mut page = checkpoint::restore(path, &config(Fault::None)).unwrap();
+            let restore = ms(start);
             let start = Instant::now();
             first_input(&mut page);
             let input = ms(start);
@@ -673,9 +567,7 @@ mod linux {
             let (rss, peak, private) = memory();
             json!({
                 "build_id_ms": build,
-                "read_validate_ms": open,
-                "runtime_ms": runtime,
-                "graph_listener_ms": graph,
+                "restore_ms": restore,
                 "first_input_ms": input,
                 "main_to_input_ms": total,
                 "rss_kib": rss,
@@ -792,13 +684,17 @@ mod linux {
             Some("capture-dom-exit") => {
                 let mut page = fixture(true);
                 let path = PathBuf::from(args.next().unwrap());
-                let _ = try_save(&mut page, &path, true, Fault::ExitBeforePublish);
+                let _ = checkpoint::save(&mut page, &path, &config(Fault::ExitBeforePublish));
                 unreachable!("the save exits before publication");
             }
             Some("capture-dom-retry") => {
                 let addresses = capture_after_failed_saves(&PathBuf::from(args.next().unwrap()));
                 mrt_js::shutdown();
                 println!("{}", json!(addresses));
+            }
+            Some("refuse") => {
+                refuse_unsupported(&PathBuf::from(args.next().unwrap()));
+                mrt_js::shutdown();
             }
             Some(mode @ ("capture" | "capture-dom")) => {
                 let addresses =
@@ -809,8 +705,7 @@ mod linux {
             Some("restore") => {
                 let path = PathBuf::from(args.next().unwrap());
                 let recapture = args.next().map(PathBuf::from);
-                let result = restore(&path, recapture.as_deref());
-                match result {
+                match restore(&path, recapture.as_deref()) {
                     Ok(addresses) => println!("{}", json!(addresses)),
                     Err(error) => println!("{error}"),
                 }

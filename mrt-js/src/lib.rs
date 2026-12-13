@@ -5,6 +5,8 @@
 pub mod flushrec;
 // zlib-rs's C API (the MOZ_Z_ symbols the C++ layer's CompressionStream calls), linked in
 extern crate libz_rs_sys;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod checkpoint;
 mod direct_fetch;
 pub use direct_fetch::take_held_document;
 mod host;
@@ -148,6 +150,9 @@ unsafe extern "C" {
     fn mrt_js_checkpoint_fixture_census(js: *mut MrtJs, out: *mut *const c_char) -> i32;
     fn mrt_js_checkpoint_fixture_addresses(js: *mut MrtJs, out: *mut usize) -> i32;
     fn mrt_js_checkpoint_fixture_listener(js: *mut MrtJs, restore: i32, record: *mut CheckpointFixtureListener) -> i32;
+    fn mrt_js_checkpoint_preserved_nodes(js: *mut MrtJs, out: *mut u32, cap: usize) -> usize;
+    fn mrt_js_checkpoint_stage_reflectors(js: *mut MrtJs) -> i32;
+    fn mrt_js_checkpoint_stage_nodes(js: *mut MrtJs, ids: *const u32, n: usize) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
     fn mrt_js_gc(js: *mut MrtJs);
@@ -390,10 +395,11 @@ impl Page {
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p as *const u8, len) }).into_owned()
     }
 
-    /// Inspect the controlled checkpoint fixture after its last top-level evaluation.
+    /// The checkpoint admission census, after the page's last top-level evaluation: per-class
+    /// counts of the page compartment's reachable objects, or the first eligibility reason.
     ///
-    /// This probe assumes trusted fixture scripts and supports only a local page without the
-    /// bridge. A successful census provides inventory evidence for the checkpoint prototype.
+    /// Supports only a local page without the bridge. `checkpoint::save` checks the counts
+    /// against the type registry.
     #[doc(hidden)]
     pub fn checkpoint_fixture_census(&mut self) -> Result<String, String> {
         if self.host.bridge {
@@ -437,6 +443,29 @@ impl Page {
     #[doc(hidden)]
     pub fn checkpoint_fixture_restore_listener(&mut self, mut record: CheckpointFixtureListener) -> bool {
         !self.host.bridge && unsafe { mrt_js_checkpoint_fixture_listener(self.js, 1, &mut record) != 0 }
+    }
+
+    /// Node IDs of the preserved reflectors (those carrying expandos or native state), in order.
+    pub(crate) fn checkpoint_preserved_nodes(&mut self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        loop {
+            let total = unsafe { mrt_js_checkpoint_preserved_nodes(self.js, ids.as_mut_ptr(), ids.capacity()) };
+            if total <= ids.capacity() {
+                unsafe { ids.set_len(total) };
+                return ids;
+            }
+            ids.reserve_exact(total);
+        }
+    }
+
+    /// Define `checkpointReflectors`, [node ID, reflector] pairs of the live cached reflectors.
+    pub(crate) fn checkpoint_stage_reflectors(&mut self) -> bool {
+        !self.host.bridge && unsafe { mrt_js_checkpoint_stage_reflectors(self.js) != 0 }
+    }
+
+    /// Define `checkpointNodes`, the ordinary reflectors of element `ids` in order.
+    pub(crate) fn checkpoint_stage_nodes(&mut self, ids: &[u32]) -> bool {
+        !self.host.bridge && unsafe { mrt_js_checkpoint_stage_nodes(self.js, ids.as_ptr(), ids.len()) != 0 }
     }
 
     /// Run the timers due before `limit_ms` on the clock one per evaluation, so that the promise
