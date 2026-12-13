@@ -5,7 +5,8 @@
 //   paragraph and a long timeout, and renames its window
 // - #blank: an about:blank frame the page holds by its WindowProxy, with a function and an array made
 //   in its realm and an object of the page's put on its window
-// The page adds a listener to the frame's paragraph from its own realm.
+// The page adds a listener to the frame's paragraph from its own realm, and sends the frame a port of a
+// MessageChannel (`post()` then queues messages on it and on another channel's port not started).
 globalThis.framesFixture = (() => {
   const log = [];
   const inner = document.createElement("iframe");
@@ -13,7 +14,9 @@ globalThis.framesFixture = (() => {
   inner.srcdoc = "<p id=p>in frame</p><script>var count = 1; function next() { return count++; }" +
     " let state = { seen: [] };" +
     " document.getElementById('p').addEventListener('click', e => state.seen.push('frame:' + e.type));" +
-    " setTimeout(() => parent.framesFixture.log.push('frame timer'), 2000); window.name = 'renamed';<\/script>";
+    " setTimeout(() => parent.framesFixture.log.push('frame timer'), 2000); window.name = 'renamed';" +
+    " addEventListener('message', e => { if (e.ports.length) { window.port = e.ports[0];" +
+    " port.onmessage = m => state.seen.push('port:' + m.data); } });<\/script>";
   document.body.append(inner);
   const blank = document.createElement("iframe");
   blank.id = "blank";
@@ -26,6 +29,19 @@ globalThis.framesFixture = (() => {
     fixture.frameArray = blank.contentWindow.eval("[1, 2, 3]");
     blank.contentWindow.data = fixture.data;
     win.document.getElementById("p").addEventListener("click", () => log.push("top listener"));
+    // a channel whose second port goes to the frame (a window message, delivered by the next task),
+    // and one whose first port is not started, so its messages wait
+    fixture.channel = new MessageChannel();
+    fixture.channel.port1.onmessage = e => log.push("p1:" + e.data);
+    win.postMessage("take", "*", [fixture.channel.port2]);
+    fixture.waiting = new MessageChannel();
+  };
+  // (once the frame has its port) a message to the started port, whose delivery task is queued at the
+  // save, and two to the port not started
+  fixture.post = () => {
+    inner.contentWindow.port.postMessage("hello");
+    fixture.waiting.port2.postMessage("w1");
+    fixture.waiting.port2.postMessage({ n: 2 });
   };
   return fixture;
 })();

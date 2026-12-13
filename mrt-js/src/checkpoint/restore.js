@@ -79,7 +79,8 @@
     // (made in the record's window, task 5da5c)
     const g = realmOf(entry);
     switch (entry.type) {
-    case types.object: return new g.Object();
+    // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
+    case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : new g.Object();
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: return g.Uint8Array.from(entry.bytes).buffer;
@@ -344,6 +345,8 @@
       setPrototypeOf(cell, branded);
       brand(cell);
     }
+    // a MessageChannel's ports (task 5da5c), kept by its window's bridge.js
+    if (entry.channel) realmOf(entry).__mrt.makeChannel(cell, value(entry.channel[0]), value(entry.channel[1]));
     if ("proto" in entry && entry.proto[0] !== "d") {
       const proto = value(entry.proto);
       if (getPrototypeOf(cell) !== proto) setPrototypeOf(cell, proto);
@@ -421,6 +424,11 @@
       nesting: saved.nesting, timeout: saved.timeout, priority: saved.priority, order: saved.order,
       callback: saved.kind === "native" ? realmNatives[realm].abortTimeout(cells[saved.signal]) : value(saved.callback),
     }]));
+  });
+  // The ports' deliveries (task 5da5c): a started port with messages queued gets its next delivery task
+  // again, after the saved timers.
+  records.forEach((entry, id) => {
+    if (entry.port && entry.port[3] && !entry.port[4]) realmOf(entry).__mrt.resumePort(cells[id]);
   });
   // The window's blob: URLs (task e39c6), in the process's table.
   for (const [url, bytes, type, origin] of graph.blobURLs) natives.blobURL(url, bytes, type, origin);

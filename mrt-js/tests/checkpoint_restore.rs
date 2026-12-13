@@ -390,6 +390,10 @@ mod linux {
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 300, 50);
         assert!(page.eval("framesFixture.arm();", "frames.js"));
+        // (the window message with the port, then the messages: their delivery waits for the save)
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert!(page.eval("framesFixture.post();", "frames.js"));
         page
     }
 
@@ -402,9 +406,23 @@ mod linux {
         if !last {
             return;
         }
+        // the started port's message, delivered once (its task was queued at the save), then the frame's
+        // timeout
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 2500, 100);
-        assert_eq!(page.eval_string("framesFixture.log.join()", "checkpoint-frames-verify"), "frame timer");
+        assert_eq!(page.eval_string("framesFixture.log.join()", "checkpoint-frames-verify"), "p1:hello,frame timer");
+        // the waiting port started gets its two messages in order; a message back reaches the frame's port
+        assert!(page.eval(
+            "{ const fx = framesFixture; fx.log.length = 0; frames[0].eval('state.seen.length = 0');\
+             fx.waiting.port1.onmessage = e => fx.log.push('w:' + JSON.stringify(e.data)); fx.channel.port1.postMessage('back'); }",
+            "checkpoint-frames-verify"
+        ));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert_eq!(
+            page.eval_string("framesFixture.log.join() + '|' + frames[0].eval('state.seen.join()')", "checkpoint-frames-verify"),
+            r#"w:"w1",w:{"n":2}|port:back"#
+        );
         assert!(page.eval(
             "framesFixture.before = frames[0]; document.getElementById('inner').srcdoc = '<p id=q>second</p>';",
             "checkpoint-frames-verify"
@@ -412,9 +430,9 @@ mod linux {
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 300, 50);
         let after = page.eval_string(
-            "const fx = framesFixture, inner = document.getElementById('inner');\
+            "{ const fx = framesFixture, inner = document.getElementById('inner');\
              JSON.stringify([frames[0] === fx.before, inner.contentDocument.getElementById('q').textContent, fx.next() === fx.expected++,\
-               (document.getElementById('blank').remove(), fx.held.closed), frames.length, inner.contentWindow.document.URL])",
+               (document.getElementById('blank').remove(), fx.held.closed), frames.length, inner.contentWindow.document.URL]) }",
             "checkpoint-frames-verify",
         );
         assert_eq!(after, r#"[true,"second",true,true,1,"about:srcdoc"]"#);
@@ -835,6 +853,8 @@ mod linux {
                 "RadioNodeList over a runtime query (task b7da4)",
             ),
             ("history.pushState({ n: 1 }, '', '#pushed');", "document URL changed by history or location (task 0f663)"),
+            // a port sent to a window, its message not delivered yet (task 5da5c)
+            ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "pending runtime task (task b7da4)"),
             // a frame removed: its window is closed, and stays (task 5da5c)
             ("const f = document.createElement('iframe'); document.body.append(f); f.remove();", "closed-window"),
             // an XSLT stylesheet whose next compile would load another (task 67c73)
@@ -1503,6 +1523,14 @@ mod linux {
             assert!(in_realm(1) > 0 && in_realm(2) > 0, "records of the frames' realms");
             let timers = image["graph"]["timers"]["list"].as_array().unwrap();
             assert_eq!(timers.iter().filter(|t| t[1]["realm"] == 1).count(), 1, "the frame's timer");
+            // four live ports, one in the frame's realm, and the page's port2 shipped to the frame (its
+            // channel keeps the dead object); two channels; the started port's message queued
+            let ports: Vec<&Value> = records.iter().filter(|r| r.get("port").is_some()).collect();
+            assert_eq!(ports.len(), 5, "ports");
+            assert_eq!(ports.iter().filter(|r| r["port"][4] == true).count(), 1, "shipped port");
+            assert_eq!(ports.iter().filter(|r| r["realm"] == 1).count(), 1, "the frame's port");
+            assert_eq!(records.iter().filter(|r| r.get("channel").is_some()).count(), 2, "channels");
+            assert!(ports.iter().any(|r| r["port"][3] == true && r["port"][2].as_str().unwrap().contains("hello")), "queued message");
             println!("fresh-process frames checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // Changed frame windows and realms are refused.
             let changed = |pointer: &str, value: Value| {
@@ -1539,6 +1567,14 @@ mod linux {
             let doc = windows[0]["doc"].clone();
             assert_eq!(changed("/windows/0/frame", doc.clone()), "invalid frame window");
             assert_eq!(changed("/windows/1/initialDoc", windows[0]["frame"].clone()), "invalid frame window");
+            // ports: two live ports with one id, a port state on an unbranded object, messages that are not
+            // a JSON array, a channel end that is no port
+            let live: Vec<usize> = records.iter().enumerate().filter(|(_, r)| r.get("port").is_some() && r["port"][4] == false).map(|(i, _)| i).collect();
+            let channel = records.iter().position(|r| r.get("channel").is_some()).unwrap();
+            assert_eq!(changed(&format!("/graph/records/{}/port/0", live[1]), records[live[0]]["port"][0].clone()), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{page_object}/port"), records[live[0]]["port"].clone()), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{}/port/2", live[0]), json!("{}")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{channel}/channel/0"), json!(["r", page_object])), "invalid graph");
             // the frames swapped: each window's bootstrap hash is checked against the window made
             assert_eq!(changed("/windows/0/base", json!("0000000000000000")), "incompatible bootstrap");
         }

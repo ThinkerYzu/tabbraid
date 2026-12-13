@@ -93,6 +93,8 @@
       if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "handlers" || rule === "timers") continue;
       // (a frame window's document URL, read below; the windows' names, read by their getters)
       if ((rule === "frameURL" || rule === "windowNames") && !holdsPage) continue;
+      // (the ports' state, saved with their records: task 5da5c)
+      if (rule === "ports") continue;
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -262,6 +264,18 @@
       return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
     })();
     const ifaceRaw = brandEnv.getVariable("interfaceOfPrototype").unsafeDereference();
+    // bridge.js's port and channel hooks (task 5da5c), each window's own (a channel is its window's);
+    // none on a page without the bridge
+    for (const realm of realms) {
+      const mrt = own(realm.global, "__mrt");
+      const hook = name => {
+        const fn = mrt instanceof Debugger.Object ? own(mrt, name) : undefined;
+        return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
+      };
+      realm.ports = { state: hook("portState"), live: hook("livePorts"), channel: hook("channelState"), busy: hook("portsBusy") };
+    }
+    const portHooks = realms[0].ports;
+    const portStateObjects = new Set();
     // The prototype `object` was branded with, or undefined.
     const brandOf = object => {
       const raw = object.unsafeDereference();
@@ -466,7 +480,12 @@
       const native = object.getOwnPropertySymbols().length ? nativeOf(object) : null;
       if (brand === undefined) {
         if (native && native.listeners) throw later("listener list of an object no EventTarget made");
-        return common(object, types.object);
+        const result = common(object, types.object);
+        // a MessageChannel (task 5da5c): its two ports, which its window's bridge.js keeps for it
+        const hooks = realmOf(object).ports;
+        const ports = hooks.channel ? hooks.channel(object.unsafeDereference()) : null;
+        if (ports) result.channel = [value(debuggee(ports[0])), value(debuggee(ports[1]))];
+        return result;
       }
       const iface = interfaceOf(brand) || "an unnamed interface";
       const rule = spec.runtime.interfaces[iface];
@@ -478,6 +497,19 @@
       const omitted = rule.startsWith("save; omit ") ? rule.slice(11).split(",") : [];
       const result = common(object, types.object, native, (o, name) => omitted.includes(name));
       result.brand = value(brand);
+      // a MessagePort (task 5da5c): its id, its other end's, its queued messages (JSON), its flags
+      if (iface === "MessagePort") {
+        const state = portHooks.state ? portHooks.state(object.unsafeDereference()) : null;
+        if (!state) throw new Error("MessagePort without its state");
+        const [id, other, messages, enabled, , shipped, closed, st] = Array.from(state);
+        // (its state object is saved with it: the runtime's slots may hold it, as a page object)
+        portStateObjects.add(debuggee(st));
+        if (typeof id !== "string" || typeof other !== "string" || id.length > limits.name || other.length > limits.name ||
+            typeof messages !== "string" || messages.length > limits.string) {
+          throw new Error("MessagePort state");
+        }
+        result.port = [id, other, messages, !!enabled, !!shipped, !!closed];
+      }
       if (native && native.listeners) listRecord(["r", ids.get(object)], native);
       return result;
     }
@@ -986,6 +1018,16 @@
     // refresh driver's tick is the runtime's, made again when a frame is wanted. A request in flight
     // refuses the page as its busy rule; any other task of the runtime's is returned in `runtimeTasks`
     // and refuses the page after the runtime check (which names live connections first).
+    // A port's delivery task (bridge.js dispatchPort's), queued while a started port has messages: its
+    // closure's `st` is a port's state, whose port is saved with them.
+    function isPortDelivery(callback) {
+      if (!(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) || !callback.environment) return false;
+      const scope = callback.environment.find("portSt");
+      const st = scope && scope.getVariable("portSt");
+      const port = st instanceof Debugger.Object ? own(st, "port") : undefined;
+      return port instanceof Debugger.Object && own(st, "running") === true && !!portHooks.state && portHooks.state(port.unsafeDereference()) !== null &&
+        ids.has(port);
+    }
     function captureTimers() {
       const mrt = own(global, "__mrt");
       const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
@@ -1034,6 +1076,9 @@
         } else if (!field("page") && native && native.kind === "abortTimeout" && field("timeout") === true && !field("idleTimeout")) {
           saved.kind = "native";
           saved.signal = signalRef(native.signal, "AbortSignal.timeout signal");
+        } else if (isPortDelivery(callback)) {
+          // a started port's next delivery (task 5da5c): its port record queues it again
+          continue;
         } else {
           runtimeTasks.push(id);
           continue;
@@ -1199,6 +1244,14 @@
     if (blobURLs.length > limits.entries) throw new Error("too many entries");
     // The mutation observers the runtime holds (they observe a node), which the page may not reach.
     for (const observer of Array.from(mutationObservers())) reference(debuggee(observer));
+    // The live ports (task 5da5c), which the runtime's registry keeps whether the page holds them or not
+    // (their listeners and queued messages are the page's); none may wait on a port on its way or
+    // belong to another runtime or a worker.
+    if (portHooks.busy) {
+      const busy = portHooks.busy();
+      if (busy) throw new Error(busy + " (task " + tasks.frames + ")");
+      for (const port of Array.from(portHooks.live())) reference(debuggee(port));
+    }
     // Each window's roots (task 5da5c: the frames' too): its listeners, the globals and global lexical
     // bindings its page added, and its runtime's tables keyed by nodes.
     for (const realm of realms) {
@@ -1338,7 +1391,7 @@
     const observers = observerOrder.sort((a, b) => a[1] - b[1]).map(([id]) => id);
     if (strings > limits.strings) throw new Error("too much string data");
     // The page's objects, which the runtime's slots may hold only where a rule allows.
-    const isPage = object => ids.has(object) || nodeIds.has(object) ||
+    const isPage = object => ids.has(object) || nodeIds.has(object) || portStateObjects.has(object) ||
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     for (const realm of realms) {
       Object.assign(realm, checkRuntime(realm, isPage, object => table.has(object), realm.lazy, spec.runtime.rules, tasks));

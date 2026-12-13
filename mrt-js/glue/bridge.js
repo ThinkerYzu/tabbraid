@@ -4548,6 +4548,8 @@
   let portOut = null;
   // the page's way to a worker's thread (worker.rs's Post)
   const postToWorker = (workerId, item) => __mrtWorker(1, workerId, jsonStringify(item), clockNow());
+  // (made here, so a persistent checkpoint's loader finds the property to set: task 5da5c)
+  if (!Object.prototype.hasOwnProperty.call(shared, "nextPortId")) shared.nextPortId = 0;
   const portScope = env.portScope || "";
   let portPrefix = isWorker ? null : portScope + "p";
   const newPortId = () => {
@@ -4566,33 +4568,35 @@
 
   const MessagePort = function MessagePort() { throw new TypeError("Illegal constructor."); };
   objectSetPrototypeOf(MessagePort.prototype, EventTarget.prototype);
-  // a port object of this realm for state `st` (its id and its other end's), registered
-  const makePort = st => {
-    const port = brand(objectCreate(MessagePort.prototype));
-    objectAssign(st, { port, messages: st.messages || [], enabled: false, running: false, shipped: false, closed: false,
+  // a port object of this realm for state `portSt` (its id and its other end's), registered. (The
+  // names portSt and madePort are the persistent checkpoint's: its rules name the bindings the port's
+  // closures keep, task 5da5c.)
+  const makePort = portSt => {
+    const madePort = brand(objectCreate(MessagePort.prototype));
+    objectAssign(portSt, { port: madePort, messages: portSt.messages || [], enabled: false, running: false, shipped: false, closed: false,
                         queueTask: fn => global.__mrt.queueTask(fn), queueAt: (fn, at) => global.__mrt.queueAt(fn, at),
-                        deliver: msg => deliverPortMessage(port, msg) });
-    portStates.set(port, st);
-    portRegistry.set(st.id, st);
-    remotePorts.delete(st.id);
+                        deliver: msg => deliverPortMessage(madePort, msg) });
+    portStates.set(madePort, portSt);
+    portRegistry.set(portSt.id, portSt);
+    remotePorts.delete(portSt.id);
     // what came for it before it was here
-    const waiting = portPending.get(st.id);
-    if (waiting) { portPending.delete(st.id); for (const msg of waiting) enqueuePort(st, msg); }
-    portShippedOut.delete(st.id);
-    if (!isWorker) portWhere.set(st.id, "page");
-    return port;
+    const waiting = portPending.get(portSt.id);
+    if (waiting) { portPending.delete(portSt.id); for (const msg of waiting) enqueuePort(portSt, msg); }
+    portShippedOut.delete(portSt.id);
+    if (!isWorker) portWhere.set(portSt.id, "page");
+    return madePort;
   };
   // the ports of a received envelope, made in this realm
   const receivePorts = env => ((env && env.t) || []).map(rec => makePort({ id: rec.id, other: rec.other, messages: rec.held.slice() }));
   // MessagePort::Dispatch: one message a task, once enabled
-  const dispatchPort = st => {
-    if (!st.enabled || st.running || st.shipped || st.messages.length === 0) return;
-    st.running = true;
-    st.queueTask(() => {
-      st.running = false;
-      if (st.shipped || st.messages.length === 0) return;
-      st.deliver(st.messages.shift());
-      dispatchPort(st);
+  const dispatchPort = portSt => {
+    if (!portSt.enabled || portSt.running || portSt.shipped || portSt.messages.length === 0) return;
+    portSt.running = true;
+    portSt.queueTask(() => {
+      portSt.running = false;
+      if (portSt.shipped || portSt.messages.length === 0) return;
+      portSt.deliver(portSt.messages.shift());
+      dispatchPort(portSt);
     });
   };
   // a message or a close ({c}) for a port of this thread; one for a port sent on meanwhile follows it
@@ -4807,6 +4811,57 @@
       configurable: true, enumerable: true,
     });
   }
+  // A persistent checkpoint's ports and channels (task 5da5c, src/checkpoint): for the writer, a
+  // port's state ([id, its other end's id, its queued messages as JSON, enabled, a delivery task
+  // queued, shipped, closed, the state object]; null for anything that is no port), the live ports, a channel's two
+  // ports (null for anything that is no channel of this window's), and why the ports cannot be saved
+  // (a message waiting for a port on its way, a port of another runtime or of a worker; null when
+  // none); for the loader, a port made again with its state (one that was shipped is dead and not
+  // registered), its delivery resumed, and a channel's ports. Run no page code.
+  objectAssign(global.__mrt, {
+    portState(v) {
+      const st = isPort(v) ? portStates.get(v) : undefined;
+      return st ? [st.id, st.other, jsonStringify(st.messages), st.enabled, st.running, st.shipped, st.closed, st] : null;
+    },
+    livePorts: () => arrayFrom(portRegistry.values(), st => st.port),
+    channelState: v => (v !== null && typeof v === "object" && channelPorts.get(v)) || null,
+    portsBusy() {
+      if (portPending.size) return "message for a port on its way";
+      if (remotePorts.size || workerOfTag.size) return "port of another runtime or a worker";
+      for (const where of portWhere.values()) if (where !== "page") return "port of a worker";
+      return null;
+    },
+    makePort(id, other, messages, enabled, shipped, closed) {
+      if (typeof id !== "string" || typeof other !== "string" || (!shipped && portRegistry.has(id))) throw new TypeError("checkpoint port");
+      const queued = jsonParse(messages);
+      if (!arrayIsArray(queued)) throw new TypeError("checkpoint port");
+      if (shipped) {
+        // (its id now names the port it went to, which is saved apart)
+        const madePort = brand(objectCreate(MessagePort.prototype));
+        portStates.set(madePort, { id, other, port: madePort, messages: [], enabled, running: false, shipped: true, closed,
+          queueTask: fn => global.__mrt.queueTask(fn), queueAt: (fn, at) => global.__mrt.queueAt(fn, at),
+          deliver: msg => deliverPortMessage(madePort, msg) });
+        return madePort;
+      }
+      const port = makePort({ id, other, messages: queued });
+      const st = portStates.get(port);
+      st.closed = closed;
+      st.enabled = enabled;
+      return port;
+    },
+    // (after the saved timers are queued again: a started port with messages queued had its delivery
+    // task queued, which is queued again now)
+    resumePort(v) {
+      const st = isPort(v) ? portStates.get(v) : undefined;
+      if (st) dispatchPort(st);
+    },
+    makeChannel(channel, port1, port2) {
+      if (channel === null || typeof channel !== "object" || channelPorts.has(channel) || !isPort(port1) || !isPort(port2)) {
+        throw new TypeError("checkpoint channel");
+      }
+      channelPorts.set(channel, [port1, port2]);
+    },
+  });
   defineOwn(MessagePort.prototype, Symbol.toStringTag, { value: "MessagePort", configurable: true });
   defineOwn(MessageChannel.prototype, Symbol.toStringTag, { value: "MessageChannel", configurable: true });
   define(global, "MessagePort", MessagePort);

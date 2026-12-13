@@ -25,6 +25,15 @@
   assert(Array.isArray(fx.frameArray) && fx.frameArray instanceof frames[1].Array && !(fx.frameArray instanceof Array) &&
     fx.frameArray.join() === "1,2,3", "array realm");
   assert(frames[1].data === fx.data && fx.data.fromTop === 1 && fx.data instanceof Object, "page object on a frame window");
+  // ports (task 5da5c): each of its window's realm; the channels keep them; nothing delivered yet
+  assert(fx.channel.port1 instanceof MessagePort && frames[0].port instanceof frames[0].MessagePort &&
+    !(frames[0].port instanceof MessagePort) && fx.waiting.port1 instanceof MessagePort, "port realms");
+  assert(fx.channel.port1 === fx.channel.port1 && fx.waiting.port2 === fx.waiting.port2 && typeof fx.channel.port1.onmessage === "function",
+    "channel ports");
+  assert(!fx.log.includes("p1:hello"), "port message delivered early");
+  // the port shipped to the frame is dead here: a message on it goes nowhere, start() does nothing
+  fx.channel.port2.postMessage("lost");
+  fx.channel.port2.start();
   // the frame's listener and the page's, in order
   fx.log.length = 0;
   frames[0].eval("state.seen.length = 0");

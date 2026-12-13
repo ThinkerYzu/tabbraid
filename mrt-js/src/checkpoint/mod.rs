@@ -159,6 +159,27 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.schedulerGlobals", "rebuild"),
     // the frames by name, a cache made again from the document
     ("bridge.js namedFrames", "rebuild"),
+    // MessagePorts (task 5da5c): each port's state, the registry by id, where each port is and each
+    // channel's ports are saved with the port and channel records (capture.js) and made again by
+    // bridge.js's makePort and makeChannel; the next port id continues. A message waiting for a port on
+    // its way, a port of another runtime and a worker's refuse the page.
+    ("bridge.js portStates", "ports"),
+    ("bridge.js shared.portStates", "ports"),
+    ("bridge.js portRegistry", "ports"),
+    ("bridge.js shared.ports", "ports"),
+    ("bridge.js portWhere", "ports"),
+    ("bridge.js shared.portWhere", "ports"),
+    ("bridge.js channelPorts", "ports"),
+    // (a port's state and object, which its closures keep: its delivery task's, its makePort's)
+    ("bridge.js portSt", "ports"),
+    ("bridge.js madePort", "ports"),
+    ("bridge.js portPending", "busy:message for a port on its way (task 5da5c)"),
+    ("bridge.js shared.portPending", "busy:message for a port on its way (task 5da5c)"),
+    ("bridge.js remotePorts", "busy:port of another runtime (task 5da5c)"),
+    ("bridge.js shared.remotePorts", "busy:port of another runtime (task 5da5c)"),
+    ("bridge.js workerOfTag", "busy:port of a worker (task 5da5c)"),
+    ("bridge.js shared.workerOfTag", "busy:port of a worker (task 5da5c)"),
+    ("bridge.js shared.nextPortId", "save"),
     // The windows' names (window.name, the browsing context's): saved per window as the graph's
     // `name` through the window's own name getter, set again through its setter.
     ("bridge.js contextNames", "windowNames"),
@@ -252,6 +273,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // a sheet (its rules are in the arena), kept for its owner (task 0f662); its rule objects are a
     // cache read again from the arena (a page that holds one is refused: CSSStyleRule, task b7da4)
     ("CSSStyleSheet", "save; omit _rules"),
+    // a port (task 5da5c), with its state: made again by bridge.js's makePort for its id
+    ("MessagePort", "save"),
     ("XMLHttpRequest", "XMLHttpRequest (task 7cf87)"),
     ("WebSocket", "WebSocket (task 7cf87)"),
     ("EventSource", "EventSource (task 7cf87)"),
@@ -1659,6 +1682,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         if ok { Ok(()) } else { Err(invalid()) }
     };
     let mut seen_nodes = HashSet::new();
+    // (task 5da5c) the ids of the live ports, each once
+    let mut port_ids = HashSet::new();
     let mut listener_targets = HashSet::new();
     let mut event_records = HashSet::new();
     let mut attr_lists = HashSet::new();
@@ -1703,6 +1728,31 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         return Err(invalid());
                     }
                     value(brand, true)?;
+                }
+                // (task 5da5c) a MessagePort's state: [id, other end's id, queued messages as JSON,
+                // enabled, shipped, closed], on a branded object; a MessageChannel's two ports
+                if let Some(port) = record.get("port") {
+                    let p = port.as_array().filter(|p| p.len() == 6).ok_or_else(invalid)?;
+                    let ids_ok = p[0].as_str().is_some_and(|i| !i.is_empty() && i.len() <= MAX_NAME_BYTES)
+                        && p[1].as_str().is_some_and(|i| !i.is_empty() && i.len() <= MAX_NAME_BYTES)
+                        && p[0] != p[1];
+                    let messages = p[2].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
+                    if record.get("brand").is_none() || !ids_ok || !messages.is_some_and(|m| m.is_array()) || !p[3..].iter().all(Value::is_boolean) {
+                        return Err(invalid());
+                    }
+                    if p[4] == false && !port_ids.insert(p[0].as_str().unwrap().to_string()) {
+                        return Err(invalid());
+                    }
+                }
+                if let Some(channel) = record.get("channel") {
+                    let c = channel.as_array().filter(|c| c.len() == 2 && record.get("brand").is_none()).ok_or_else(invalid)?;
+                    for end in c {
+                        let end = end.as_array().filter(|e| e.len() == 2 && e[0] == "r").ok_or_else(invalid)?;
+                        let id = reference(&end[1], &|t| t == types::OBJECT)?;
+                        if records[id].get("port").is_none() {
+                            return Err(invalid());
+                        }
+                    }
                 }
             }
             types::NODE => {
