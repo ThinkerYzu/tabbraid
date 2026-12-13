@@ -134,6 +134,7 @@ unsafe extern "C" {
     fn mrt_js_eval_number(js: *mut MrtJs, src: *const c_char, len: usize, filename: *const c_char, out: *mut f64) -> i32;
     fn mrt_js_eval_string(js: *mut MrtJs, src: *const c_char, len: usize, filename: *const c_char, out_len: *mut usize) -> *const c_char;
     fn mrt_js_errors(js: *mut MrtJs) -> usize;
+    fn mrt_js_checkpoint_fixture_census(js: *mut MrtJs, out: *mut *const c_char) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
     fn mrt_js_gc(js: *mut MrtJs);
@@ -374,6 +375,29 @@ impl Page {
         let mut len = 0;
         let p = unsafe { mrt_js_eval_string(self.js, src.as_ptr() as *const c_char, src.len(), name.as_ptr(), &mut len) };
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p as *const u8, len) }).into_owned()
+    }
+
+    /// Inspect the controlled checkpoint fixture after its last top-level evaluation.
+    ///
+    /// This probe assumes trusted fixture scripts and supports only a local page without the
+    /// bridge. A successful census provides inventory evidence for the checkpoint prototype.
+    #[doc(hidden)]
+    pub fn checkpoint_fixture_census(&mut self) -> Result<String, String> {
+        if self.host.bridge {
+            return Err("bridge-enabled".into());
+        }
+        if self.host.workers.count() != 0 {
+            return Err("worker-created".into());
+        }
+        if !self.host.parsers.is_empty() {
+            return Err("parser-active".into());
+        }
+        let mut out = std::ptr::null();
+        // The page owns this context on the calling thread. Copy the native report before
+        // returning, since the glue can reuse its buffer on the next call.
+        let ok = unsafe { mrt_js_checkpoint_fixture_census(self.js, &mut out) != 0 };
+        let report = unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        if ok { Ok(report) } else { Err(report) }
     }
 
     /// Run the timers due before `limit_ms` on the clock one per evaluation, so that the promise

@@ -58,6 +58,9 @@ int mrt_js_eval_number(MrtJs* js, const char* src, size_t len, const char* filen
 // A driver script's value as UTF-8 text, valid until the next call.
 const char* mrt_js_eval_string(MrtJs* js, const char* src, size_t len, const char* filename, size_t* out_len);
 size_t mrt_js_errors(MrtJs* js);
+// Test fixture only. Returns a census on success or an eligibility reason on failure.
+// The returned text is valid until the next call on the same thread.
+int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out);
 void mrt_js_gc(MrtJs* js);
 // The page going idle: Firefox's shrinking GC when the user is inactive (the nursery shrunk, script
 // sources compressed). Returns the milliseconds spent waiting for the compressions.

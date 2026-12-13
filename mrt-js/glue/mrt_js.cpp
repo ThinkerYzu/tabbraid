@@ -21,6 +21,7 @@
 #include <js/GCAPI.h>
 #include <js/Initialization.h>
 #include <js/JSON.h>
+#include <js/MapAndSet.h>
 #include <js/MemoryMetrics.h>
 #include <js/Modules.h>
 #include <js/Principals.h>
@@ -36,6 +37,8 @@
 #include <js/StableStringChars.h>
 #include <js/String.h>
 #include <js/TracingAPI.h>
+#include <js/UbiNode.h>
+#include <js/UbiNodeBreadthFirst.h>
 #include <js/experimental/TypedData.h>
 #include <js/experimental/JSStencil.h>
 
@@ -10531,6 +10534,89 @@ const char* mrt_js_eval_string(MrtJs* js, const char* src, size_t len, const cha
 }
 
 size_t mrt_js_errors(MrtJs* js) { return js->errors; }
+
+namespace {
+struct FixtureCensus {
+  struct NodeData {};
+  std::map<std::string, size_t> counts;
+
+  bool operator()(JS::ubi::BreadthFirst<FixtureCensus>&, JS::ubi::Node,
+                  const JS::ubi::Edge& edge, NodeData*, bool first) {
+    if (first) {
+      const char16_t* type = edge.referent.typeName();
+      std::string key(type, type + std::char_traits<char16_t>::length(type));
+      if (const char* clasp = edge.referent.jsObjectClassName()) {
+        key += '/';
+        key += clasp;
+      }
+      ++counts[key];
+    }
+    return true;
+  }
+};
+}  // namespace
+
+int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
+  JSContext* cx = js->cx;
+  auto reject = [out](const char* reason) {
+    *out = reason;
+    return 0;
+  };
+  if (js->callbackDepth || js->performingCheckpoint || !tListenerDispatches.empty() ||
+      !js->writeStates.empty() || !js->parserInserted.empty()) {
+    return reject("task-active");
+  }
+  if (JS::IsIncrementalGCInProgress(cx) || JS::IsGCScheduled(cx)) {
+    return reject("gc-active-or-scheduled");
+  }
+  if (js->worker || !js->frames.empty() || !js->windows.empty()) {
+    return reject("multiple-realms-or-worker");
+  }
+  if (js->errors || JS_IsExceptionPending(cx)) return reject("script-error");
+  if (!js->mo.mObservers.empty() || !js->signalSlots.empty()) return reject("observers");
+
+  // The test owns the page scripts and invokes this after Page::eval has drained microtasks.
+  // Read the prelude's queue without evaluating JavaScript or running its timer scheduler.
+  {
+    JSAutoRealm realm(cx, *js->global);
+    JS::RootedValue value(cx);
+    for (const char* name : {"__mrt", "shared", "timers"}) {
+      JS::RootedObject holder(cx, value.isObject() ? &value.toObject() : js->global->get());
+      if (!JS_GetProperty(cx, holder, name, &value) || !value.isObject()) {
+        JS_ClearPendingException(cx);
+        return reject("fixture-queue-unavailable");
+      }
+    }
+    JS::RootedObject timers(cx, &value.toObject());
+    js::ESClass clasp;
+    if (!JS::GetBuiltinClass(cx, timers, &clasp) || clasp != js::ESClass::Map) {
+      JS_ClearPendingException(cx);
+      return reject("fixture-queue-unavailable");
+    }
+    if (JS::MapSize(cx, timers)) return reject("pending-tasks");
+  }
+
+  // RootList evicts the nursery for observation. The census is diagnostic and does not account
+  // for every off-heap buffer, weak entry or native pointer field that a checkpoint must handle.
+  FixtureCensus census;
+  {
+    JS::ubi::RootList roots(cx);
+    auto [ok, nogc] = roots.init();
+    if (!ok) return reject("census-failed");
+    JS::ubi::BreadthFirst<FixtureCensus> walk(cx, census, nogc);
+    walk.wantNames = false;
+    if (!walk.addStart(JS::ubi::Node(&roots)) || !walk.traverse()) {
+      return reject("census-failed");
+    }
+  }
+  static thread_local std::string report;
+  report.clear();
+  for (const auto& [name, count] : census.counts) {
+    report += name + '\t' + std::to_string(count) + '\n';
+  }
+  *out = report.c_str();
+  return 1;
+}
 
 // Two GCs, as Firefox's harness does: the first one purges the zone's cached code pools before it
 // finalizes the JIT code in them, so an emptied pool (64 KB) is freed only by the next one.
