@@ -2,9 +2,10 @@
 //! saved by one process and restored by fresh ones, admission refusals, publication faults and
 //! rejected images, a page script's closures, scopes and weak collections (the realm walk), and
 //! native reflectors, Attrs, factories, events, exceptions and listener lists, and collections,
-//! declarations, form, scroll, sheet and sessionStorage state, and event handlers, on a page without
-//! the bridge and on one with it (this process acting as the bridge's driver). Linux only; tasks
-//! 3b5d3, c4a7e, 7669b, 797f5, ed86e, 4d3d8, c280b, 0f662 and 994bc.
+//! declarations, form, scroll, sheet and sessionStorage state, event handlers, and ranges,
+//! traversal, selection and XML queries, on a page without the bridge and on one with it (this
+//! process acting as the bridge's driver). Linux only; tasks 3b5d3, c4a7e, 7669b, 797f5, ed86e,
+//! 4d3d8, c280b, 0f662, 994bc and 67c73.
 #[cfg(target_os = "linux")]
 mod linux {
     use mrt_js::Page;
@@ -40,6 +41,10 @@ mod linux {
          <input type='checkbox' id='check'><textarea id='area'>default text</textarea>\
          <select id='pick'><option>one</option><option>two</option><option>three</option></select></form>\
          <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'></body></html>";
+    const QUERIES: &str = include_str!("checkpoint/queries.js");
+    /// The queries fixture's document: a list of three items with an attribute.
+    const QUERIES_HTML: &str = "<!doctype html><body><ul id='list' title='the list'><li id='a'>alpha</li><li id='b'>beta</li>\
+         <li id='c'>gamma</li></ul></body>";
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
     /// entry, with live fetch jobs).
     const ENV: &str = include_str!("checkpoint/env.json");
@@ -217,6 +222,129 @@ mod linux {
             }}"#
             ),
             "checkpoint-handlers-verify",
+        ));
+    }
+
+    /// The queries fixture (task 67c73), on a page without the bridge or with it (`run_driven`), its
+    /// document loaded as an embedder finishes a load.
+    fn queries_fixture(bridge: bool) -> Page {
+        let mut page = Page::new(Dom::parse(QUERIES_HTML));
+        if bridge {
+            page.enable_bridge();
+            assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        }
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(bridge || page.checkpoint_fixture_members());
+        assert!(page.eval(QUERIES, "queries.js"));
+        if bridge {
+            assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+            let now = page.eval_number("performance.now()", "driver") as u32;
+            page.run_timers_stepwise(now + 100, 100);
+        }
+        page
+    }
+
+    /// Check the queries fixture on a page: range boundaries (one in a detached text node, one at an
+    /// Attr), the static range, the iterator's and walkers' positions and filters, XPath expressions
+    /// (their resolver not called again), results and their invalidation state, and with the bridge
+    /// the window's Selection and the XSLTProcessor's parameters and transform. Read only: a DOM change
+    /// invalidates an iterator result. With `last` (the last check of a page), also change the DOM and
+    /// check that the ranges, the iterator and the iterator result follow.
+    fn verify_queries(page: &mut Page, last: bool) {
+        let bridged = page.eval_number("queries.bridged ? 1 : 0", "checkpoint-kind") == 1.0;
+        assert!(bridged || page.checkpoint_fixture_members());
+        assert!(page.eval(
+            &format!(
+                r#"{{
+              const fail = what => {{ throw Error("queries fixture: " + what); }};
+              const q = queries;
+              const aid = q.bridged ? null : checkpointFixtureMember;
+              delete globalThis.checkpointFixtureMember;
+              const member = (object, iface, name) => aid && !(name in object) ? aid(iface, name)[0] : null;
+              const call = (object, iface, name, ...args) => {{ const f = member(object, iface, name); return f ? f.apply(object, args) : object[name](...args); }};
+              const [a, b, c] = ["a", "b", "c"].map(id => document.getElementById(id));
+              const list = document.getElementById("list");
+              // ranges
+              const r = q.range;
+              if (r.startContainer !== a.firstChild || r.startOffset !== 2 || r.endContainer !== c.firstChild || r.endOffset !== 3 ||
+                  r.note !== "range expando" || r.commonAncestorContainer !== list) fail("range boundaries");
+              if (String(r) !== "phabetagam") fail("range text " + r);
+              const d = q.detached, text = d.startContainer;
+              if (String(d) !== "etached" || text !== d.endContainer || text.nodeType !== 3 || text.parentNode.localName !== "p" ||
+                  text.isConnected) fail("detached range");
+              if (q.attrRange.startContainer !== q.attr || !q.attrRange.collapsed || q.attr.ownerElement !== list ||
+                  call(list, "Element", "getAttributeNode", "title") !== q.attr) fail("Attr range");
+              const s = q.staticRange;
+              if (s.startContainer !== b.firstChild || s.startOffset !== 1 || s.endContainer !== list || s.endOffset !== 3 ||
+                  s.note !== "static expando" || s.collapsed) fail("static range");
+              // traversal (moved and moved back)
+              const it = q.iterator;
+              if (it.root !== list || it.referenceNode !== c || it.pointerBeforeReferenceNode || it.filter !== q.filter ||
+                  it.whatToShow !== 1) fail("iterator state");
+              if (it.previousNode() !== c || it.previousNode() !== a || it.nextNode() !== a || it.nextNode() !== c ||
+                  it.referenceNode !== c || it.pointerBeforeReferenceNode) fail("iterator traversal");
+              const w = q.walker;
+              if (w.currentNode !== b || w.root !== list || w.note !== "walker expando" || w.filter !== null || w.whatToShow !== 1) fail("walker state");
+              if (w.nextSibling() !== c || w.previousSibling() !== b) fail("walker traversal");
+              const tw = q.textWalker;
+              if (tw.currentNode !== a.firstChild || typeof tw.filter !== "function" || tw.nextNode() !== b.firstChild) fail("text walker");
+              tw.currentNode = a.firstChild;
+              // XPath
+              if (q.expression.evaluate(document, 1).numberValue !== 4) fail("expression");
+              if (q.asked.length !== q.askedBefore || q.askedBefore < 1) fail("resolver called again");
+              if (q.evaluatorExpression.evaluate(document, 2).stringValue !== "alpha" || q.evaluator.note !== "evaluator expando" ||
+                  q.evaluator.evaluate("count(//li)", document, null, 1, null).numberValue !== 3) fail("evaluator");
+              if (q.invalidated.invalidIteratorState !== true) fail("invalidated result");
+              try {{
+                q.invalidated.iterateNext();
+                fail("iterateNext of an invalid result");
+              }} catch (e) {{
+                if (e.name !== "InvalidStateError") throw e;
+              }}
+              if (q.iterating.invalidIteratorState || q.iterating.note !== "result expando" || q.iterating.resultType !== 5) fail("iterator result");
+              if (q.snapshot.snapshotLength !== 3 || q.snapshot.snapshotItem(1) !== b) fail("snapshot");
+              const id = q.attrSnapshot.snapshotItem(0);
+              if (q.attrSnapshot.snapshotLength !== 3 || id.value !== "a" || id.ownerElement !== a ||
+                  call(a, "Element", "getAttributeNode", "id") !== id) fail("Attr snapshot");
+              if (q.number.numberValue !== 3 || q.string.stringValue !== "gamma" || q.boolean.booleanValue !== true) fail("value results");
+              if (q.bridged) {{
+                const sel = getSelection();
+                if (sel !== q.selection || sel.type !== "Range" || sel.anchorNode !== a.firstChild || sel.anchorOffset !== 1 ||
+                    sel.focusNode !== c.firstChild || sel.focusOffset !== 2 || sel.rangeCount !== 1) fail("selection");
+                if (sel.getRangeAt(0) !== q.selectionRange || q.selectionRange.startOffset !== 1 || q.selectionRange.endContainer !== c.firstChild) fail("selection range");
+                const p = q.processor;
+                if (p.note !== "processor expando" || p.getParameter(null, "greeting") !== "hello") fail("XSLT parameter");
+                const items = p.getParameter("", "items");
+                if (items.length !== 2 || items[0] !== a || items[1] !== b) fail("XSLT sequence parameter");
+                if (p.getParameter("", "snap").snapshotLength !== 3) fail("XSLT result parameter");
+                const out = p.transformToDocument(q.stylesheet).documentElement.textContent;
+                if (out !== q.transformed || out !== "hello:2:3") fail("XSLT transform " + out);
+              }}
+              if ({last}) {{
+                // (before any change, which invalidates the iterator result)
+                if (q.iterating.iterateNext() !== b) fail("iterator result position");
+                // live boundaries follow the DOM
+                a.firstChild.insertData(0, "xx");
+                if (r.startOffset !== 4 || String(r) !== "phabetagam") fail("live range after insertData");
+                if (q.bridged && q.selectionRange.startOffset !== 3) fail("selection range after insertData");
+                a.firstChild.deleteData(0, 2);
+                text.insertData(0, "X");
+                if (d.startOffset !== 2 || d.endOffset !== 9 || String(d) !== "etached") fail("detached range after insertData");
+                text.deleteData(0, 1);
+                // the iterator result is invalidated, and the iterator's reference moves on removal
+                const li = document.createElement("li");
+                list.appendChild(li);
+                if (!q.iterating.invalidIteratorState || q.expression.evaluate(document, 1).numberValue !== 5) fail("XPath after a change");
+                li.remove();
+                list.removeChild(c);
+                if (it.referenceNode !== b.firstChild || it.pointerBeforeReferenceNode || r.endContainer !== list || r.endOffset !== 2) {{
+                  fail("iterator and range after a removal");
+                }}
+                list.appendChild(c);
+              }}
+            }}"#
+            ),
+            "checkpoint-queries-verify",
         ));
     }
 
@@ -561,7 +689,6 @@ mod linux {
         let published = std::fs::read(path).ok();
         let cases = [
             ("globalThis.held = new AbortController();", "unsupported native state: AbortController (task e39c6)"),
-            ("globalThis.held = new (__mrt.nativeInterface('Range'))();", "unsupported native state: Range (task 67c73)"),
             ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
             ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
             // A listener entry the list record does not save: one with a signal.
@@ -599,8 +726,8 @@ mod linux {
     }
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
-    /// connections (task 7cf87), objects of interfaces written in JS and the runtime's state no rule
-    /// covers (task b7da4), session history (task 0f663). Each save is refused by name before anything
+    /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
+    /// no rule covers (task b7da4), session history (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -619,6 +746,14 @@ mod linux {
                 "RadioNodeList over a runtime query (task b7da4)",
             ),
             ("history.pushState({ n: 1 }, '', '#pushed');", "document URL changed by history or location (task 0f663)"),
+            // an XSLT stylesheet whose next compile would load another (task 67c73)
+            (
+                "const ns = 'http://www.w3.org/1999/XSL/Transform'; const xsl = new DOMParser().parseFromString(\
+                 \"<xsl:stylesheet version='1.0' xmlns:xsl='\" + ns + \"'><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>\", \
+                 'application/xml'); natives.held = new XSLTProcessor(); natives.held.importStylesheet(xsl); \
+                 xsl.documentElement.prepend(xsl.createElementNS(ns, 'xsl:import'));",
+                "XSLTProcessor whose stylesheet imports or includes another (task 7cf87)",
+            ),
         ];
         for (setup, expected) in cases {
             let mut page = bridge_natives_fixture();
@@ -657,6 +792,18 @@ mod linux {
             verify_handlers(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("handlers recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof queries === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_queries(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_queries(page, false);
+            page.shrink_gc();
+            verify_queries(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("queries recapture");
             }
             return [0; 4];
         }
@@ -1220,6 +1367,80 @@ mod linux {
             }
         }
 
+        // Ranges, traversal, selection and XML queries (task 67c73) across two fresh-process restores,
+        // on a page without the bridge and on one with it (the window's Selection and XSLT).
+        for bridged in [false, true] {
+            let first = dir.0.join(format!("queries-{bridged}.json"));
+            let next = dir.0.join(format!("queries-{bridged}-next.json"));
+            let child = |mode: &str, path: &Path, recapture: Option<&Path>| {
+                if bridged { run_driven(mode, path, recapture) } else { run(mode, path, recapture) }
+            };
+            let line = child(if bridged { "capture-bridge-queries" } else { "capture-queries" }, &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            assert!(child("restore", &first, Some(&next)).trim().starts_with('['));
+            assert!(child("restore", &next, None).trim().starts_with('['));
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let records = image["graph"]["records"].as_array().unwrap();
+            let count = |kind: u16| records.iter().filter(|r| r["type"] == kind).count();
+            use checkpoint::types::*;
+            assert_eq!(
+                [RANGE, STATIC_RANGE, NODE_ITERATOR, TREE_WALKER, XPATH_EVALUATOR, XPATH_EXPRESSION, XPATH_RESULT, XSLT_PROCESSOR].map(count),
+                if bridged { [4, 1, 1, 2, 1, 2, 8, 1] } else { [3, 1, 1, 2, 1, 2, 7, 0] },
+                "records"
+            );
+            // the detached text node is a node ID only: no reflector kept it
+            assert!(records.iter().any(|r| r["type"] == RANGE && r["start"][0] == "n" && r["end"] == r["start"]), "detached range");
+            assert_eq!(image["graph"]["selection"].is_object(), bridged);
+            println!("fresh-process queries checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
+            if bridged {
+                continue;
+            }
+            // Changed range, traversal and query records are refused.
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                image
+            };
+            let first_of = |kind: u16| records.iter().position(|r| r["type"] == kind).unwrap();
+            let object = records.iter().position(|r| r["type"] == OBJECT).unwrap();
+            let node = first_of(NODE);
+            let at = |id: usize, field: &str| format!("/graph/records/{id}/{field}");
+            let range = records.iter().position(|r| r["type"] == RANGE && r["start"][0] == "n" && r["end"] != r["start"]).unwrap();
+            rejects(&changed(&at(range, "start"), json!(["n", 999999])), "invalid graph");
+            rejects(&changed(&at(range, "start"), json!(["r", object])), "invalid graph");
+            rejects(&changed(&at(range, "start"), json!(["s", "x"])), "invalid graph");
+            // an offset past the node's length, and a start after the end
+            rejects(&changed(&at(range, "startOffset"), json!(99)), "invalid graph");
+            let mut swapped = image.clone();
+            let record = &mut swapped["graph"]["records"][range];
+            let (start, start_offset) = (record["start"].clone(), record["startOffset"].clone());
+            record["start"] = record["end"].clone();
+            record["startOffset"] = record["endOffset"].clone();
+            record["end"] = start;
+            record["endOffset"] = start_offset;
+            rejects(&swapped, "invalid graph");
+            rejects(&changed(&at(first_of(STATIC_RANGE), "start"), json!(object)), "invalid graph");
+            let iterator = first_of(NODE_ITERATOR);
+            rejects(&changed(&at(iterator, "reference"), json!(999999)), "invalid graph");
+            // a reference outside the root
+            rejects(&changed(&at(iterator, "reference"), json!(1)), "invalid graph");
+            rejects(&changed(&at(iterator, "filter"), json!(["s", "x"])), "invalid graph");
+            rejects(&changed(&at(first_of(TREE_WALKER), "current"), json!(["r", object])), "invalid graph");
+            let expression = records.iter().position(|r| r["type"] == XPATH_EXPRESSION && r["namespaces"].is_array()).unwrap();
+            // a source that does not compile, an answer the compile does not ask for, a missing answer
+            rejects(&changed(&at(expression, "source"), json!("count(")), "invalid graph");
+            rejects(&changed(&at(expression, "namespaces"), json!([["x", "urn:x"]])), "invalid graph");
+            rejects(&changed(&at(expression, "namespaces"), json!([])), "invalid graph");
+            rejects(&changed(&at(expression, "document"), json!(node)), "invalid graph");
+            let result = records.iter().position(|r| r["type"] == XPATH_RESULT && r["watch"].is_array()).unwrap();
+            rejects(&changed(&at(result, "resultType"), json!(1)), "invalid graph");
+            rejects(&changed(&at(result, "watch"), json!([999999, 0, false])), "invalid graph");
+            rejects(&changed(&at(result, "nodes"), json!([["r", object]])), "invalid graph");
+            rejects(&changed("/graph/selection", json!({ "type": ["s", "Range"] })), "invalid graph");
+            rejects(&changed("/graph/selection", json!({ "type": ["s", "None"], "text": ["s", ""], "anchor": ["z"], "anchorOffset": ["n", 0],
+                "focus": ["z"], "focusOffset": ["n", 0], "range": ["z"] })), "invalid graph");
+        }
+
         print!("{}", run_driven("refuse-bridge", &bridge, None));
         println!("unsupported bridge state was refused");
     }
@@ -1519,6 +1740,16 @@ mod linux {
                 let mut page = handlers_fixture(mode == "capture-bridge-handlers");
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("handlers save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some(mode @ ("capture-queries" | "capture-bridge-queries")) => {
+                // (not checked before the save, which would leave the XSLT processor compiled: the
+                // save of a page whose processor compiled is covered by the recapture)
+                let mut page = queries_fixture(mode == "capture-bridge-queries");
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("queries save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

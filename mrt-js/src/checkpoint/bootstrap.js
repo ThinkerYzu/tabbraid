@@ -12,7 +12,8 @@
 // name). A page that changes a built-in changes its seed's hash.
 //
 // A seed global that does not exist yet (a standard class the global makes on first use) is left
-// out, so building the table makes nothing; the names in `force` are made and added.
+// out, so building the table makes nothing; the names in `force` are made and added. A seed that is
+// an accessor (a name made on first read) gets a hash marked "lazy:".
 //
 // dbg, global: a Debugger and its Debugger.Object for the page global
 // seeds: the global names to use as seeds, in order; force: names among them to make if missing
@@ -98,6 +99,10 @@
       hashes[name] = "missing";
     } else if (desc.value instanceof Debugger.Object) {
       addSeed(name, desc.value);
+    } else if (desc.get) {
+      // an accessor: a name made on first read (an interface's lazy name, task 67c73), marked so a
+      // save can tell it from a changed built-in once it is resolved
+      hashes[name] = "lazy:" + hash(tag(desc.get) + " " + tag(desc.set));
     } else {
       hashes[name] = hash(tag(desc.value) + " " + !!desc.writable + " " + !!desc.get);
     }

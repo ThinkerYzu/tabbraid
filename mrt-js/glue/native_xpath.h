@@ -14,7 +14,10 @@
 
 // ---- the objects ----
 
-enum XPathExpressionSlot { XE_EXPRESSION, XE_DOCUMENT, XE_SLOTS };
+// XE_SOURCE and XE_NAMESPACES are what a persistent checkpoint saves (task 67c73): the expression's
+// text, and the resolver's answers in the order the parser asked, [[prefix, uri or null]...]
+// (undefined without a resolver), so a restore compiles it again without calling the page's resolver.
+enum XPathExpressionSlot { XE_EXPRESSION, XE_DOCUMENT, XE_SOURCE, XE_NAMESPACES, XE_SLOTS };
 enum XPathResultSlot { XR_TYPE, XR_VALUE, XR_NODES, XR_POSITION, XR_WATCH, XR_SLOTS };
 
 static void DeleteXPathResultWatch(XPathResultWatch* w) {
@@ -100,7 +103,21 @@ struct NativeXPathResolverCall {
   JSContext* cx;
   JS::HandleObject resolver;
   bool failed;  // (out of memory only: an exception the resolver throws is reported)
+  JS::HandleObject answers;  // each answer appended as [prefix, uri or null] (XE_NAMESPACES)
 };
+// Appends the answer for `prefix` (null: unknown) to the call's answers; false only on OOM.
+static bool RecordXPathAnswer(NativeXPathResolverCall* call, JS::HandleValue prefix, const std::u16string* uri) {
+  JSContext* cx = call->cx;
+  JS::RootedValueArray<2> pair(cx);
+  pair[0].set(prefix);
+  if (!uri) pair[1].setNull();
+  else if (!NewUTF16(cx, *uri, pair[1])) return false;
+  JS::RootedObject entry(cx, JS::NewArrayObject(cx, pair));
+  uint32_t length;
+  if (!entry || !JS::GetArrayLength(cx, call->answers, &length)) return false;
+  JS::RootedValue v(cx, JS::ObjectValue(*entry));
+  return JS_DefineElement(cx, call->answers, length, v, JSPROP_ENUMERATE);
+}
 static bool NativeXPathResolve(void* aClosure, const std::u16string* aPrefix, std::u16string& aURI) {
   auto* call = static_cast<NativeXPathResolverCall*>(aClosure);
   if (call->failed) return false;
@@ -117,12 +134,21 @@ static bool NativeXPathResolve(void* aClosure, const std::u16string* aPrefix, st
     if (ok && (!f.isObject() || !JS::IsCallable(&f.toObject()))) ok = ThrowTypeError(cx, "'lookupNamespaceURI' member of XPathNSResolver is not callable.");
   }
   ok = ok && JS::Call(cx, thisv, f, JS::HandleValueArray(prefix), &rval);
-  if (ok && rval.isNullOrUndefined()) return false;
+  if (ok && rval.isNullOrUndefined()) {
+    if (!RecordXPathAnswer(call, prefix, nullptr)) call->failed = true;
+    return false;
+  }
   if (ok) {
     JS::RootedString s(cx, JS::ToString(cx, rval));
     if (s) {
       rval.setString(s);
-      if (ArgUTF16(cx, rval, aURI)) return true;
+      if (ArgUTF16(cx, rval, aURI)) {
+        if (!RecordXPathAnswer(call, prefix, &aURI)) {
+          call->failed = true;
+          return false;
+        }
+        return true;
+      }
     }
   }
   JS::RootedValue exn(cx);
@@ -132,7 +158,27 @@ static bool NativeXPathResolve(void* aClosure, const std::u16string* aPrefix, st
   }
   JS_ClearPendingException(cx);
   ReportExceptionAt(cx, call->resolver, exn, nullptr, "uncaught exception in an XPathNSResolver:");
+  if (!RecordXPathAnswer(call, prefix, nullptr)) call->failed = true;
   return false;
+}
+
+// The resolver a restored expression is compiled with (task 67c73): the saved answers, in the order
+// the source's parser asked; a prefix asked out of that order fails the compile (`failed`).
+struct XPathReplay {
+  std::vector<std::pair<std::u16string, std::optional<std::u16string>>> answers;
+  size_t next = 0;
+  bool failed = false;
+};
+static bool XPathReplayResolve(void* aClosure, const std::u16string* aPrefix, std::u16string& aURI) {
+  auto* replay = static_cast<XPathReplay*>(aClosure);
+  if (replay->failed || replay->next >= replay->answers.size() || replay->answers[replay->next].first != *aPrefix) {
+    replay->failed = true;
+    return false;
+  }
+  const auto& answer = replay->answers[replay->next++].second;
+  if (!answer) return false;
+  aURI = *answer;
+  return true;
 }
 
 // ---- making and evaluating ----
@@ -144,7 +190,9 @@ static bool CreateXPathExpression(JSContext* cx, JS::HandleObject global, JS::Ha
   std::u16string text;
   JS::RootedValue ev(cx, JS::StringValue(expression));
   if (!ArgUTF16(cx, ev, text)) return false;
-  NativeXPathResolverCall call{cx, resolver, false};
+  JS::RootedObject answers(cx, resolver ? JS::NewArrayObject(cx, 0) : nullptr);
+  if (resolver && !answers) return false;
+  NativeXPathResolverCall call{cx, resolver, false, answers};
   bool caseSensitive = !document || (mrt_dom_node_flags(tJs->host, document) & 1);
   mrt_xpath::SetHost(tJs->host);
   mrt_xpath::CompileError error;
@@ -173,6 +221,8 @@ static bool CreateXPathExpression(JSContext* cx, JS::HandleObject global, JS::Ha
   }
   JS::SetReservedSlot(rval, XE_EXPRESSION, JS::PrivateValue(compiled));
   JS::SetReservedSlot(rval, XE_DOCUMENT, JS::Int32Value(int32_t(document)));
+  JS::SetReservedSlot(rval, XE_SOURCE, JS::StringValue(expression));
+  JS::SetReservedSlot(rval, XE_NAMESPACES, answers ? JS::ObjectValue(*answers) : JS::UndefinedValue());
   return true;
 }
 

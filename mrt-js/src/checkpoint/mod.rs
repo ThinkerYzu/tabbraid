@@ -1,4 +1,5 @@
-//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8, c280b and 0f662).
+//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8, c280b, 0f662, 994bc
+//! and 67c73).
 //!
 //! [`save`] writes a paused page to a disk image and [`restore`] makes a page from one in a fresh
 //! process. Nothing in the runtime calls them: an embedder opts in per page by calling [`prepare`]
@@ -15,7 +16,7 @@
 //! the window's listeners. It saves the JS objects, script functions (their source text) and the
 //! scopes they close over as typed records, built-in objects as paths into the bootstrap (native
 //! function IDs), and the native objects the registry saves (reflectors, Attrs, events, listener
-//! lists, collections and declarations...) as records of their native state. The registry decides, for every embedding class a
+//! lists, collections and declarations, ranges, traversal and XML queries...) as records of their native state. The registry decides, for every embedding class a
 //! page can reach, whether a save keeps it, rebuilds it, or refuses the page; a refusal names the
 //! class and the task that adds it.
 //!
@@ -38,17 +39,19 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 8;
+pub const FORMAT_VERSION: u64 = 9;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 6;
+pub const REGISTRY_VERSION: u64 = 7;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
 /// The tasks the writer names when it refuses native state it reaches: listeners with an
-/// AbortSignal, listeners of another window, and the runtime's JS-written objects and private state.
+/// AbortSignal, listeners of another window, the runtime's JS-written objects and private state, and
+/// loads (an XSLT stylesheet that imports another).
 const NATIVE_TASKS: &[(&str, &str)] = &[
     ("abort", "e39c6"),
     ("frames", "5da5c"),
     ("runtime", RUNTIME_TASK),
+    ("external", "7cf87"),
 ];
 /// The task that saves the runtime's JS-written interface objects and the runtime state no rule
 /// covers.
@@ -151,6 +154,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js cssomEdits", "rebuild"),
     ("bridge.js cssomTouched", "rebuild"),
     ("bridge.js constructedEdits", "rebuild"),
+    // the XSLT engine's host (task 67c73), made on a window's first compile: its collator cache and
+    // the last EXSLT error, which each compile and transform clears first
+    ("bridge.js xsltHostBox.host", "rebuild"),
     // the document's URL, which history.pushState and a fragment navigation move: session history,
     // which the bridge shares with its driver (task 0f663); the bridge is loaded again at the URL it
     // was loaded at
@@ -319,6 +325,29 @@ pub mod types {
     pub fn is_list(t: u16) -> bool {
         LISTS.iter().any(|&(id, _)| id == t)
     }
+    /// Ranges, traversal and XML queries (task 67c73). A live Range: its boundaries, each ["n", node
+    /// ID] or ["r", Attr record], and offsets.
+    pub const RANGE: u16 = 44;
+    /// A StaticRange: its boundary node records and offsets.
+    pub const STATIC_RANGE: u16 = 45;
+    /// (46, Selection: the window's is the path ["%Selection%"], its state the graph's `selection`)
+    /// A NodeIterator: root, whatToShow, filter, its reference (a node ID; null for an Attr root) and
+    /// pointerBeforeReference.
+    pub const NODE_ITERATOR: u16 = 47;
+    /// A TreeWalker: root, whatToShow, filter and current node.
+    pub const TREE_WALKER: u16 = 48;
+    pub const XPATH_EVALUATOR: u16 = 49;
+    /// An XPathExpression: its source, its evaluator's document (a node ID or 0) and its resolver's
+    /// answers, compiled again by the loader.
+    pub const XPATH_EXPRESSION: u16 = 50;
+    /// An XPathResult: its type, value, nodes, iterator position and document watch.
+    pub const XPATH_RESULT: u16 = 51;
+    /// An XSLTProcessor: its stylesheet's document and element, and its parameters.
+    pub const XSLT_PROCESSOR: u16 = 52;
+    /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
+    pub fn is_native(t: u16) -> bool {
+        t == NODE || (ATTR..=DOM_EXCEPTION).contains(&t) || is_list(t) || ((RANGE..=XSLT_PROCESSOR).contains(&t) && t != 46)
+    }
 }
 
 const fn entry(id: u16, class: &'static str, native: bool, policy: Policy) -> TypeEntry {
@@ -394,16 +423,18 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::HTML_ALL_COLLECTION, "HTMLAllCollection", true, Policy::Save),
     entry(types::NAMED_NODE_MAP, "NamedNodeMap", true, Policy::Save),
     entry(types::CSS_STYLE_PROPERTIES, "CSSStyleProperties", true, Policy::Save),
-    // Ranges, traversal, selection and XML queries (task 67c73)
-    reject(44, "Range", "Range (task 67c73)"),
-    reject(45, "StaticRange", "StaticRange (task 67c73)"),
-    reject(46, "Selection", "Selection (task 67c73)"),
-    reject(47, "NodeIterator", "NodeIterator (task 67c73)"),
-    reject(48, "TreeWalker", "TreeWalker (task 67c73)"),
-    reject(49, "XPathEvaluator", "XPathEvaluator (task 67c73)"),
-    reject(50, "XPathExpression", "XPathExpression (task 67c73)"),
-    reject(51, "XPathResult", "XPathResult (task 67c73)"),
-    reject(52, "XSLTProcessor", "XSLTProcessor (task 67c73)"),
+    // Ranges, traversal, selection and XML queries (task 67c73): registered again for the restored
+    // arena (live boundaries, an iterator result's document watch). The window's Selection is
+    // bridge.js's, made again by loading it, its state saved apart; a page makes no other.
+    entry(types::RANGE, "Range", true, Policy::Save),
+    entry(types::STATIC_RANGE, "StaticRange", true, Policy::Save),
+    rebuild(46, "Selection", Some(0)),
+    entry(types::NODE_ITERATOR, "NodeIterator", true, Policy::Save),
+    entry(types::TREE_WALKER, "TreeWalker", true, Policy::Save),
+    entry(types::XPATH_EVALUATOR, "XPathEvaluator", true, Policy::Save),
+    entry(types::XPATH_EXPRESSION, "XPathExpression", true, Policy::Save),
+    entry(types::XPATH_RESULT, "XPathResult", true, Policy::Save),
+    entry(types::XSLT_PROCESSOR, "XSLTProcessor", true, Policy::Save),
     // Scheduled work, observers, abort graphs and codecs (task e39c6)
     reject(53, "MutationObserver", "MutationObserver (task e39c6)"),
     reject(54, "MutationRecord", "MutationRecord (task e39c6)"),
@@ -638,6 +669,14 @@ fn record_types() -> Value {
         "NodeList": types::NODE_LIST,
         "lists": types::LISTS.iter().map(|&(id, name)| (name.to_string(), json!(id))).collect::<serde_json::Map<_, _>>(),
         "listNames": types::LISTS.iter().map(|&(id, name)| (id.to_string(), json!(name))).collect::<serde_json::Map<_, _>>(),
+        "Range": types::RANGE,
+        "StaticRange": types::STATIC_RANGE,
+        "NodeIterator": types::NODE_ITERATOR,
+        "TreeWalker": types::TREE_WALKER,
+        "XPathEvaluator": types::XPATH_EVALUATOR,
+        "XPathExpression": types::XPATH_EXPRESSION,
+        "XPathResult": types::XPATH_RESULT,
+        "XSLTProcessor": types::XSLT_PROCESSOR,
     })
 }
 
@@ -1141,6 +1180,138 @@ fn validate_list(
     Ok(())
 }
 
+/// Check a range, traversal or XML query record's fields (task 67c73), beside its object fields. A
+/// node or Attr is a record reference ["r", id]; a range boundary may also be ["n", node ID]. The
+/// makers check node IDs against the arena, offsets against node lengths, and compile expressions.
+fn validate_query(
+    record: &Value,
+    kind: u16,
+    reference: &dyn Fn(&Value, &dyn Fn(u16) -> bool) -> Result<usize, Error>,
+    value: &dyn Fn(&Value, bool) -> Result<(), Error>,
+    text: &dyn Fn(&Value, usize, bool) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let invalid = || Error::Rejected("invalid graph");
+    let u32_field = |v: &Value| v.as_u64().filter(|&n| n <= u64::from(u32::MAX)).ok_or_else(invalid);
+    let node_id = |v: &Value| u32_field(v).and_then(|n| if n == 0 { Err(invalid()) } else { Ok(n) });
+    // ["r", a node or Attr record]
+    let node_or_attr = |v: &Value| -> Result<(), Error> {
+        let v = v.as_array().filter(|v| v.len() == 2 && v[0] == "r").ok_or_else(invalid)?;
+        reference(&v[1], &|t| t == types::NODE || t == types::ATTR).map(|_| ())
+    };
+    let nodes = |v: &Value| -> Result<(), Error> {
+        let items = v.as_array().filter(|i| i.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        items.iter().try_for_each(node_or_attr)
+    };
+    let node_record = |v: &Value, nullable: bool| -> Result<(), Error> {
+        if nullable && v.is_null() { Ok(()) } else { reference(v, &|t| t == types::NODE).map(|_| ()) }
+    };
+    match kind {
+        types::RANGE => {
+            for (point, offset) in [("start", "startOffset"), ("end", "endOffset")] {
+                let p = record[point].as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+                match p[0].as_str() {
+                    Some("n") => node_id(&p[1]).map(|_| ())?,
+                    Some("r") => reference(&p[1], &|t| t == types::ATTR).map(|_| ())?,
+                    _ => return Err(invalid()),
+                }
+                u32_field(&record[offset])?;
+            }
+        }
+        types::STATIC_RANGE => {
+            node_record(&record["start"], false)?;
+            node_record(&record["end"], false)?;
+            u32_field(&record["startOffset"])?;
+            u32_field(&record["endOffset"])?;
+        }
+        types::NODE_ITERATOR | types::TREE_WALKER => {
+            node_or_attr(&record["root"])?;
+            u32_field(&record["whatToShow"])?;
+            if record["filter"] != json!(["z"]) {
+                value(&record["filter"], true)?;
+            }
+            if kind == types::TREE_WALKER {
+                node_or_attr(&record["current"])?;
+            } else {
+                if !record["reference"].is_null() {
+                    node_id(&record["reference"])?;
+                }
+                if !record["before"].is_boolean() {
+                    return Err(invalid());
+                }
+            }
+        }
+        types::XPATH_EVALUATOR => {}
+        types::XPATH_EXPRESSION => {
+            text(&record["source"], MAX_SOURCE_BYTES, false)?;
+            u32_field(&record["document"])?;
+            if !record["namespaces"].is_null() {
+                let answers = record["namespaces"].as_array().filter(|a| a.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                for answer in answers {
+                    let pair = answer.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+                    text(&pair[0], MAX_NAME_BYTES, false)?;
+                    text(&pair[1], MAX_STRING_BYTES, true)?;
+                }
+            }
+        }
+        types::XPATH_RESULT => {
+            let result_type = record["resultType"].as_u64().filter(|t| (1..=9).contains(t)).ok_or_else(invalid)?;
+            value(&record["value"], false)?;
+            if record["value"].get(0) == Some(&json!("r")) || record["value"].get(0) == Some(&json!("i")) {
+                return Err(invalid());
+            }
+            if result_type >= 4 { nodes(&record["nodes"])? } else if !record["nodes"].is_null() { return Err(invalid()) }
+            u32_field(&record["position"])?;
+            if !record["watch"].is_null() {
+                let watch = record["watch"].as_array().filter(|w| w.len() == 3).ok_or_else(invalid)?;
+                u32_field(&watch[0])?;
+                u32_field(&watch[1])?;
+                if !watch[2].is_boolean() || !(4..=5).contains(&result_type) {
+                    return Err(invalid());
+                }
+            }
+        }
+        types::XSLT_PROCESSOR => {
+            node_record(&record["document"], true)?;
+            node_record(&record["root"], true)?;
+            if record["document"].is_null() && !record["root"].is_null() {
+                return Err(invalid());
+            }
+            let params = record["params"].as_array().filter(|p| p.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+            let mut names = HashSet::new();
+            for param in params {
+                let param = param.as_array().filter(|p| p.len() == 4).ok_or_else(invalid)?;
+                text(&param[0], MAX_NAME_BYTES, false)?;
+                text(&param[1], MAX_NAME_BYTES, false)?;
+                if !names.insert((param[0].as_str(), param[1].as_str())) {
+                    return Err(invalid());
+                }
+                let tag = param[3].get(0).and_then(Value::as_str);
+                // the kinds of native_xslt.h: number, boolean, string, node, sequence, XPathResult
+                let ok = match param[2].as_u64() {
+                    Some(0) => tag == Some("n"),
+                    Some(1) => tag == Some("b"),
+                    Some(2) => tag == Some("s"),
+                    Some(3) => tag == Some("r"),
+                    Some(4) => true,
+                    Some(5) => tag == Some("r"),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(invalid());
+                }
+                match param[2].as_u64() {
+                    Some(3) => node_or_attr(&param[3])?,
+                    Some(4) => nodes(&param[3])?,
+                    Some(5) => reference(&param[3][1], &|t| t == types::XPATH_RESULT).map(|_| ())?,
+                    _ => value(&param[3], false)?,
+                }
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
 /// Check every record's type, fields, bounds and typed references, the scope tree, and the
 /// globals, lexical bindings and listener. The JS loader relies on these checks.
 fn validate_graph(graph: &Value) -> Result<Checked, Error> {
@@ -1241,7 +1412,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut strict_of = HashMap::new();
     for (id, record) in records.iter().enumerate() {
         let kind = types_of[id];
-        let native = kind == types::NODE || (types::ATTR..=types::DOM_EXCEPTION).contains(&kind) || types::is_list(kind);
+        let native = types::is_native(kind);
         let with_object = |record: &Value| -> Result<(), Error> {
             prototype(&record["proto"], native)?;
             if !record["extensible"].is_boolean() {
@@ -1387,6 +1558,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     (Some(q), Some(r)) if number_or_null(q) && number_or_null(r) => {}
                     _ => return Err(invalid()),
                 }
+            }
+            types::RANGE..=types::XSLT_PROCESSOR if kind != 46 => {
+                with_object(record)?;
+                validate_query(record, kind, &reference, &value, &text)?;
             }
             types::ARRAY_BUFFER => {
                 let bytes = record["bytes"].as_array().ok_or_else(invalid)?;
@@ -1624,6 +1799,21 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 return Err(invalid());
             }
         }
+    }
+
+    // The window's Selection (task 67c73): null, or its slots as values.
+    match &graph["selection"] {
+        Value::Null => {}
+        Value::Object(selection) => {
+            let fields = ["type", "text", "anchor", "anchorOffset", "focus", "focusOffset", "range"];
+            if selection.len() != fields.len() {
+                return Err(invalid());
+            }
+            for field in fields {
+                value(selection.get(field).ok_or_else(invalid)?, false)?;
+            }
+        }
+        _ => return Err(invalid()),
     }
 
     Ok(Checked { lexicals: lexical_names, sources, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })

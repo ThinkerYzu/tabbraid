@@ -15,7 +15,8 @@
   try {
     const global = dbg.addDebuggee(target);
     if (lazy.length) {
-      const seeds = baseline.names.filter(name => name in baseline.hashes);
+      // (a name that was an accessor at the baseline, its lazy name, is made by the loader: task 67c73)
+      const seeds = baseline.names.filter(name => name in baseline.hashes && !String(baseline.hashes[name]).startsWith("lazy:"));
       if (lazy.some(name => seeds.includes(name))) return "bootstrap";
       const fresh = bootstrapTable(dbg, global, seeds.concat(lazy), lazy).hashes;
       if (lazy.some(name => fresh[name] !== hashes[name])) return "bootstrap";

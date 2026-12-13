@@ -10,12 +10,13 @@
 // saved scopes were, holding the function expressions whose environment it is; then the native
 // objects, whose makers take reflectors, records and prototypes made before; then the lists and
 // declarations, made again for their node and key (task 0f662); a compiled event handler is compiled
-// again from its body (task 994bc). Pass two assigns
+// again from its body (task 994bc); then ranges, traversal and XML queries (task 67c73). Pass two assigns
 // bindings, properties, prototypes and collection entries, then defines the page's globals and
 // global lexical bindings (declared by the Rust loader before this runs). An object a JS-written
 // interface made is branded again (prelude.js's brand, with the prototype it had when it was made).
 // Last, the listener lists are attached (an event handler's place among them too) and the wrapper
-// cache keeps what the source's kept; the event handler tables are staged for tables.js.
+// cache keeps what the source's kept; the window's Selection gets its saved slots; the event handler
+// tables are staged for tables.js.
 //
 // Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program.
 //
@@ -36,6 +37,12 @@
     "%AsyncGeneratorFunction.prototype%": () => getPrototypeOf(async function* () {}),
     "%TypedArray%": () => getPrototypeOf(Uint8Array),
     "%Window%": () => globalThis,
+    // the window's Selection (task 67c73), as bridge.js's getSelection returns it
+    "%Selection%": () => {
+      const selection = getOwnPropertyDescriptor(globalThis, "getSelection").value.call(globalThis);
+      if (selection === null || typeof selection !== "object") throw new Error("bad path");
+      return selection;
+    },
   };
   function intrinsic(path) {
     let object = path[0] in hidden ? hidden[path[0]]() : getOwnPropertyDescriptor(globalThis, path[0]).value;
@@ -185,6 +192,40 @@
   records.forEach((entry, id) => {
     if (entry.type === types.attr && entry.childNodes !== null) natives.attrChildNodes(cells[id], cells[entry.childNodes]);
   });
+  // Ranges, traversal and XML queries (task 67c73), now that the nodes, Attrs and filters exist: a
+  // range boundary is a node ID or an Attr; an expression is compiled again from its source with the
+  // saved namespace answers; an XSLTProcessor last, since a parameter may be an XPathResult.
+  const point = v => v[0] === "n" ? v[1] : value(v);
+  records.forEach((entry, id) => {
+    const proto = () => entry.proto[0] === "d" ? undefined : value(entry.proto);
+    switch (entry.type) {
+    case types.Range:
+      cells[id] = natives.range(point(entry.start), entry.startOffset, point(entry.end), entry.endOffset, proto());
+      break;
+    case types.StaticRange:
+      cells[id] = natives.staticRange(cells[entry.start], entry.startOffset, cells[entry.end], entry.endOffset, proto());
+      break;
+    case types.NodeIterator:
+      cells[id] = natives.iterator(value(entry.root), entry.whatToShow, value(entry.filter), entry.reference, entry.before, proto());
+      break;
+    case types.TreeWalker:
+      cells[id] = natives.walker(value(entry.root), entry.whatToShow, value(entry.filter), value(entry.current), proto());
+      break;
+    case types.XPathEvaluator: cells[id] = natives.platform("XPathEvaluator", proto()); break;
+    case types.XPathExpression:
+      cells[id] = natives.xpathExpression(entry.source, entry.document, entry.namespaces === null ? undefined : entry.namespaces, proto());
+      break;
+    case types.XPathResult:
+      cells[id] = natives.xpathResult(entry.resultType, value(entry.value), entry.nodes === null ? undefined : entry.nodes.map(value),
+        entry.position, entry.watch, proto());
+      break;
+    }
+  });
+  records.forEach((entry, id) => {
+    if (entry.type !== types.XSLTProcessor) return;
+    const params = entry.params.map(([ns, local, kind, v]) => [ns, local, kind, kind === 4 ? v.map(value) : value(v)]);
+    cells[id] = natives.xslt(ref(entry.document), ref(entry.root), params, entry.proto[0] === "d" ? undefined : value(entry.proto));
+  });
 
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {
@@ -258,6 +299,12 @@
     return [value(target), table, raws];
   });
   defineProperty(globalThis, "checkpointHandlers", { value: handlerTables, configurable: true });
+  // The window's Selection (task 67c73): its slots as the source's calls left them.
+  if (graph.selection) {
+    const { type, text, anchor, anchorOffset, focus, focusOffset, range } = graph.selection;
+    natives.selection(intrinsic(["%Selection%"]), value(type), value(anchor), value(anchorOffset), value(focus), value(focusOffset),
+      value(text), value(range));
+  }
   // The tab's sessionStorage (task 0f662).
   for (const [origin, items] of graph.session) natives.sessionStorage(origin, items);
   // The made objects, for the runtime tables' step (tables.js), which the Rust loader runs next and

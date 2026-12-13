@@ -1,4 +1,4 @@
-// The persistent checkpoint's native records (src/checkpoint, tasks 4d3d8 and 0f662). Included once, by
+// The persistent checkpoint's native records (src/checkpoint, tasks 4d3d8, 0f662 and 67c73). Included once, by
 // mrt_js.cpp, before the debugger global, after every class it reads; not a header of its own.
 //
 // The writer (capture.js) runs in a debugger realm and reads JS state through the Debugger API,
@@ -222,12 +222,21 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
     return true;
   }
   if (iface < 0) {
-    iface = clasp == &kAttrClass                ? IFACE_ATTR
-            : clasp == &kDOMImplementationClass ? IFACE_DOM_IMPLEMENTATION
-            : clasp == &kDOMParserClass         ? IFACE_DOM_PARSER
-            : clasp == &kXMLSerializerClass     ? IFACE_XML_SERIALIZER
-            : clasp == &kValidityStateClass     ? IFACE_VALIDITY_STATE
-                                                : -1;
+    iface = clasp == &kAttrClass                    ? IFACE_ATTR
+            : clasp == &kDOMImplementationClass     ? IFACE_DOM_IMPLEMENTATION
+            : clasp == &kDOMParserClass             ? IFACE_DOM_PARSER
+            : clasp == &kXMLSerializerClass         ? IFACE_XML_SERIALIZER
+            : clasp == &kValidityStateClass         ? IFACE_VALIDITY_STATE
+            : clasp == &kRangeClass                 ? IFACE_RANGE
+            : clasp == &kStaticRangeClass           ? IFACE_STATIC_RANGE
+            : clasp == &kNodeIteratorClass          ? IFACE_NODE_ITERATOR
+            : clasp == &kTreeWalkerClass            ? IFACE_TREE_WALKER
+            : clasp == &kSelectionClass             ? IFACE_SELECTION
+            : clasp == &kXPathEvaluatorClass        ? IFACE_XPATH_EVALUATOR
+            : clasp == &kNativeXPathExpressionClass ? IFACE_XPATH_EXPRESSION
+            : clasp == &kXPathResultClass           ? IFACE_XPATH_RESULT
+            : clasp == &kXSLTProcessorClass         ? IFACE_XSLT_PROCESSOR
+                                                    : -1;
   }
   if (iface < 0) return CheckpointFail(cx, "native class");
   return EnsureInterface(cx, global, iface, proto, &ctor);
@@ -249,6 +258,18 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
 //   "listeners": a ListenerList object, reached otherwise than through its target
 //   "object": a plain object with a listener list (an EventTarget written in JS); listeners
 //   "list": a list, element map or declaration (CheckpointListState): class, make, node, key, ...
+//   "range": a live Range (task 67c73): startNode/endNode (node IDs, 0 for an Attr boundary),
+//            startAttr/endAttr (the Attr, or null), startOffset, endOffset
+//   "staticRange": start, startOffset, end, endOffset (as the constructor stored them)
+//   "iterator": root, whatToShow, filter, active, reference (a node ID; 0 for an Attr root, whose
+//               reference is current) and before, current
+//   "walker": root, whatToShow, filter, active, current
+//   "selection": type, text, anchor, anchorOffset, focus, focusOffset, range (the slots as stored)
+//   "expression": source, document (a node ID, 0 for a constructed evaluator's), namespaces
+//   "result": resultType, value, nodes, position, watch ([document, context node, invalid], when it
+//             observes a document)
+//   "xslt": document, root, params (the Map of [namespace, local name, kind, value]), state, imports
+//           (whether its stylesheet's tree has an xsl:import or xsl:include, which a compile loads)
 // Reads only; runs no page code.
 static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -316,6 +337,49 @@ static bool DebuggerGlobal_sessionStorageState(JSContext* cx, unsigned argc, JS:
   return true;
 }
 
+// ---- ranges, traversal, selection and XML queries (task 67c73) ----
+//
+// A live Range and a NodeIterator over nodes own a record in the boundary table (tJs->ranges), which
+// the native mutations move; their boundaries are node IDs there, so a boundary node needs no
+// reflector (a detached text node a range alone reaches). An Attr boundary is the Attr object, kept in
+// a slot. The makers register a new record for the restored arena. An XPathExpression is compiled
+// again from its source with the resolver's saved answers (no page code runs); an iterator
+// XPathResult observes its document again through a new watch record, invalid as it was. An
+// XSLTProcessor keeps its stylesheet node and parameters; its compiled stylesheet is not saved and is
+// compiled at the next transform, as after a change of its document.
+
+// nativeState's description of a live Range, in `out`.
+static bool CheckpointRangeState(JSContext* cx, JS::HandleObject range, JS::HandleObject out) {
+  LiveBoundary* r = RangeRecord(range);
+  JS::RootedValue startAttr(cx, JS::GetReservedSlot(range, RANGE_START_ATTR)), endAttr(cx, JS::GetReservedSlot(range, RANGE_END_ATTR));
+  return CheckpointPutString(cx, out, "kind", "range") && CheckpointPutInt(cx, out, "startNode", startAttr.isObject() ? 0 : r->node1) &&
+         CheckpointPut(cx, out, "startAttr", startAttr) && CheckpointPutInt(cx, out, "startOffset", r->offset1) &&
+         CheckpointPutInt(cx, out, "endNode", endAttr.isObject() ? 0 : r->node2) && CheckpointPut(cx, out, "endAttr", endAttr) &&
+         CheckpointPutInt(cx, out, "endOffset", r->offset2);
+}
+
+// Whether the tree of `style` (a stylesheet's element or document) has an xsl:import or xsl:include,
+// which a compile of the stylesheet loads.
+static bool CheckpointXSLTImports(uint32_t style) {
+  static const char kXSLT[] = "http://www.w3.org/1999/XSL/Transform";
+  for (uint32_t n = style; n;) {
+    const char* ns;
+    size_t len;
+    if (mrt_dom_kind(tJs->host, n) == KIND_ELEMENT && mrt_dom_element_part(tJs->host, n, 0, &ns, &len) &&
+        std::string_view(ns, len) == kXSLT) {
+      std::string local = LocalName(n);
+      if (local == "import" || local == "include") return true;
+    }
+    if (uint32_t child = FirstChild(n)) {
+      n = child;
+      continue;
+    }
+    while (n != style && !NextSibling(n)) n = ParentNode(n);
+    n = n == style ? 0 : NextSibling(n);
+  }
+  return false;
+}
+
 // nativeState's description of `obj`, made in its realm (entered); null when it has no native record.
 static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandleObject result) {
   MrtJs* js = tJs;
@@ -370,7 +434,71 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
     if (!CheckpointPutString(cx, out, "kind", "implementation") || !CheckpointPut(cx, out, "document", slot(obj, DOMIMPL_DOCUMENT))) {
       return false;
     }
-  } else if (clasp == &kDOMParserClass || clasp == &kXMLSerializerClass || clasp == &kEventTargetClass) {
+  } else if (clasp == &kRangeClass) {
+    if (!CheckpointRangeState(cx, obj, out)) return false;
+  } else if (clasp == &kStaticRangeClass) {
+    const std::pair<const char*, int> slots[] = {
+        {"start", SRANGE_START}, {"startOffset", SRANGE_START_OFFSET}, {"end", SRANGE_END}, {"endOffset", SRANGE_END_OFFSET}};
+    if (!CheckpointPutString(cx, out, "kind", "staticRange")) return false;
+    for (const auto& [key, i] : slots) {
+      if (!CheckpointPut(cx, out, key, slot(obj, i))) return false;
+    }
+  } else if (clasp == &kNodeIteratorClass || clasp == &kTreeWalkerClass) {
+    bool iterator = clasp == &kNodeIteratorClass;
+    const std::pair<const char*, int> slots[] = {{"root", TRAV_ROOT},     {"whatToShow", TRAV_WHAT_TO_SHOW}, {"filter", TRAV_FILTER},
+                                                 {"active", TRAV_ACTIVE}, {"current", TRAV_CURRENT}};
+    if (!CheckpointPutString(cx, out, "kind", iterator ? "iterator" : "walker")) return false;
+    for (const auto& [key, i] : slots) {
+      if (!CheckpointPut(cx, out, key, slot(obj, i))) return false;
+    }
+    if (iterator) {
+      // (a node root's reference and flag are its boundary record's; an Attr root's, the slots')
+      LiveBoundary* r = JS::GetMaybePtrFromReservedSlot<LiveBoundary>(obj, TRAV_RECORD);
+      if (!CheckpointPutInt(cx, out, "reference", r ? r->node1 : 0)) return false;
+      v = r ? JS::BooleanValue(r->offset1 == 1) : JS::GetReservedSlot(obj, TRAV_BEFORE);
+      if (!JS_DefineProperty(cx, out, "before", v, JSPROP_ENUMERATE)) return false;
+    }
+  } else if (clasp == &kSelectionClass) {
+    const std::pair<const char*, int> slots[] = {{"type", SEL_TYPE},     {"text", SEL_TEXT},   {"anchor", SEL_ANCHOR},
+                                                 {"anchorOffset", SEL_ANCHOR_OFFSET}, {"focus", SEL_FOCUS},
+                                                 {"focusOffset", SEL_FOCUS_OFFSET},   {"range", SEL_RANGE}};
+    if (!CheckpointPutString(cx, out, "kind", "selection")) return false;
+    for (const auto& [key, i] : slots) {
+      if (!CheckpointPut(cx, out, key, slot(obj, i))) return false;
+    }
+  } else if (clasp == &kNativeXPathExpressionClass) {
+    if (!CheckpointPutString(cx, out, "kind", "expression") || !CheckpointPut(cx, out, "source", slot(obj, XE_SOURCE)) ||
+        !CheckpointPut(cx, out, "document", slot(obj, XE_DOCUMENT)) || !CheckpointPut(cx, out, "namespaces", slot(obj, XE_NAMESPACES))) {
+      return false;
+    }
+  } else if (clasp == &kXPathResultClass) {
+    if (!CheckpointPutString(cx, out, "kind", "result") || !CheckpointPut(cx, out, "resultType", slot(obj, XR_TYPE)) ||
+        !CheckpointPut(cx, out, "value", slot(obj, XR_VALUE)) || !CheckpointPut(cx, out, "nodes", slot(obj, XR_NODES)) ||
+        !CheckpointPut(cx, out, "position", slot(obj, XR_POSITION))) {
+      return false;
+    }
+    if (auto* w = JS::GetMaybePtrFromReservedSlot<XPathResultWatch>(obj, XR_WATCH)) {
+      JS::RootedValueArray<3> watch(cx);
+      watch[0].setNumber(w->document);
+      watch[1].setNumber(w->contextNode);
+      watch[2].setBoolean(w->invalid);
+      JS::RootedObject array(cx, JS::NewArrayObject(cx, watch));
+      if (!array) return false;
+      v.setObject(*array);
+      if (!JS_DefineProperty(cx, out, "watch", v, JSPROP_ENUMERATE)) return false;
+    }
+  } else if (clasp == &kXSLTProcessorClass) {
+    if (!CheckpointPutString(cx, out, "kind", "xslt") || !CheckpointPut(cx, out, "document", slot(obj, XS_DOCUMENT)) ||
+        !CheckpointPut(cx, out, "root", slot(obj, XS_ROOT)) || !CheckpointPut(cx, out, "params", slot(obj, XS_PARAMS)) ||
+        !CheckpointPut(cx, out, "state", slot(obj, XS_STATE))) {
+      return false;
+    }
+    JS::RootedValue doc(cx, JS::GetReservedSlot(obj, XS_DOCUMENT)), root(cx, JS::GetReservedSlot(obj, XS_ROOT));
+    uint32_t style = root.isNull() ? NodeOf(doc) : NodeOf(root);
+    v.setBoolean(style && CheckpointXSLTImports(style));
+    if (!JS_DefineProperty(cx, out, "imports", v, JSPROP_ENUMERATE)) return false;
+  } else if (clasp == &kDOMParserClass || clasp == &kXMLSerializerClass || clasp == &kEventTargetClass ||
+             clasp == &kXPathEvaluatorClass) {
     if (!CheckpointPutString(cx, out, "kind", "platform") || !CheckpointPutString(cx, out, "class", clasp->name)) return false;
     if (clasp == &kEventTargetClass && !CheckpointListeners(cx, obj, out)) return false;
   } else if (clasp == &kValidityStateClass) {
@@ -550,8 +678,8 @@ static bool CheckpointProto(JSContext* cx, JS::HandleValue v, const JSClass* cla
   return true;
 }
 
-// platform(class, proto): a new DOMParser, XMLSerializer or EventTarget (stateless but for their
-// listeners and JS properties).
+// platform(class, proto): a new DOMParser, XMLSerializer, EventTarget or XPathEvaluator (stateless
+// but for an EventTarget's listeners and their JS properties).
 static bool CheckpointNatives_platform(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject proto(cx);
@@ -559,7 +687,7 @@ static bool CheckpointNatives_platform(JSContext* cx, unsigned argc, JS::Value* 
   JSLinearString* name = JS_EnsureLinearString(cx, args[0].toString());
   if (!name) return false;
   const JSClass* clasp = nullptr;
-  for (const JSClass* c : {&kDOMParserClass, &kXMLSerializerClass, &kEventTargetClass}) {
+  for (const JSClass* c : {&kDOMParserClass, &kXMLSerializerClass, &kEventTargetClass, &kXPathEvaluatorClass}) {
     if (JS_LinearStringEqualsAscii(name, c->name)) clasp = c;
   }
   if (!clasp) return CheckpointFail(cx, "platform class");
@@ -936,6 +1064,346 @@ static bool CheckpointNatives_sessionStorage(JSContext* cx, unsigned argc, JS::V
   return true;
 }
 
+// ---- ranges, traversal, selection and XML queries (task 67c73) ----
+
+// A whole number in [0, max] as uint32, or false.
+static bool CheckpointUint(JS::HandleValue v, double max, uint32_t* out) {
+  if (!v.isNumber() || !(v.toNumber() >= 0 && v.toNumber() <= max) || v.toNumber() != double(uint32_t(v.toNumber()))) return false;
+  *out = uint32_t(v.toNumber());
+  return true;
+}
+// A boundary point of a restored live range: a node ID of the restored arena (no doctype) or an
+// Attr, and an offset within its length.
+static bool CheckpointRangePoint(JSContext* cx, JS::HandleValue node, JS::HandleValue offset, RangeAttrs& attrs, RNode* out,
+                                 uint32_t* outOffset) {
+  *out = RNode();
+  if (node.isInt32() && node.toInt32() > 0 && mrt_dom_kind(tJs->host, uint32_t(node.toInt32())) >= 0) {
+    out->id = uint32_t(node.toInt32());
+  } else if (JSObject* attr = AttrObject(node)) {
+    if (!(out->attr = attrs.Tag(attr))) {
+      JS_ReportOutOfMemory(cx);
+      return false;
+    }
+  } else {
+    return CheckpointFail(cx, "range boundary");
+  }
+  if (RType(*out) == 10 || !CheckpointUint(offset, RLength(*out), outOffset)) return CheckpointFail(cx, "range boundary");
+  return true;
+}
+
+// range(start, startOffset, end, endOffset, proto): a live Range with these boundaries (a node ID or
+// an Attr each), registered in the boundary table; both in one tree, the start not after the end.
+static bool CheckpointNatives_range(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  RangeAttrs attrs(cx);
+  RNode s, e;
+  uint32_t so, eo;
+  if (!CheckpointRangePoint(cx, args.get(0), args.get(1), attrs, &s, &so) || !CheckpointRangePoint(cx, args.get(2), args.get(3), attrs, &e, &eo)) {
+    return false;
+  }
+  if (RRoot(s) != RRoot(e) || RPosition(s, so, e, eo) == 1) return CheckpointFail(cx, "range");
+  JS::RootedObject proto(cx);
+  if (!CheckpointProto(cx, args.get(4), &kRangeClass, -1, &proto)) return false;
+  JS::RootedObject range(cx, NewLiveRange(cx, proto, attrs, s, so));
+  if (!range) return false;
+  WriteBounds(range, attrs, s, so, e, eo);
+  args.rval().setObject(*range);
+  return true;
+}
+
+// staticRange(start, startOffset, end, endOffset, proto): a StaticRange over nodes (no doctype or
+// Attr, as its constructor takes), offsets as stored (a static range's are not checked).
+static bool CheckpointNatives_staticRange(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t offsets[2];
+  for (unsigned i : {0u, 2u}) {
+    uint32_t node = CheckpointNodeArg(args.get(i));
+    if (!node || NodeTypeOf(node) == 10 || !CheckpointUint(args.get(i + 1), UINT32_MAX, &offsets[i / 2])) {
+      return CheckpointFail(cx, "static range");
+    }
+  }
+  JS::RootedObject proto(cx);
+  if (!CheckpointProto(cx, args.get(4), &kStaticRangeClass, -1, &proto)) return false;
+  JS::RootedObject obj(cx, JS_NewObjectWithGivenProto(cx, &kStaticRangeClass, proto));
+  if (!obj) return false;
+  JS::SetReservedSlot(obj, SRANGE_START, args[0]);
+  JS::SetReservedSlot(obj, SRANGE_START_OFFSET, JS::NumberValue(offsets[0]));
+  JS::SetReservedSlot(obj, SRANGE_END, args[2]);
+  JS::SetReservedSlot(obj, SRANGE_END_OFFSET, JS::NumberValue(offsets[1]));
+  args.rval().setObject(*obj);
+  return true;
+}
+
+// The common part of a NodeIterator or TreeWalker: a new one of `clasp` with root (a node or an
+// Attr), whatToShow, filter (null or an object) and current, not active.
+static JSObject* CheckpointTraversal(JSContext* cx, const JS::CallArgs& args, const JSClass* clasp, JS::HandleValue current,
+                                     JS::HandleValue protoValue, RangeAttrs& attrs, RNode* root) {
+  uint32_t whatToShow;
+  RNode node;
+  if (!ValueRNode(args.get(0), attrs, root) || !CheckpointUint(args.get(1), UINT32_MAX, &whatToShow) ||
+      !args.get(2).isObjectOrNull() || !ValueRNode(current, attrs, &node)) {
+    if (!JS_IsExceptionPending(cx)) CheckpointFail(cx, "traversal");
+    return nullptr;
+  }
+  JS::RootedObject proto(cx);
+  if (!CheckpointProto(cx, protoValue, clasp, -1, &proto)) return nullptr;
+  JS::RootedObject obj(cx, JS_NewObjectWithGivenProto(cx, clasp, proto));
+  if (!obj) return nullptr;
+  JS::SetReservedSlot(obj, TRAV_ROOT, args[0]);
+  JS::SetReservedSlot(obj, TRAV_WHAT_TO_SHOW, JS::NumberValue(whatToShow));
+  JS::SetReservedSlot(obj, TRAV_FILTER, args[2]);
+  JS::SetReservedSlot(obj, TRAV_ACTIVE, JS::FalseValue());
+  JS::SetReservedSlot(obj, TRAV_CURRENT, current);
+  JS::SetReservedSlot(obj, TRAV_BEFORE, JS::TrueValue());
+  return obj;
+}
+
+// iterator(root, whatToShow, filter, reference, before, proto): a NodeIterator. Over a node root,
+// its reference (a node ID, an inclusive descendant of the root) and pointerBeforeReference go in a
+// new boundary record, which removals move; over an Attr root (reference null) the flag is a slot.
+static bool CheckpointNatives_iterator(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  RangeAttrs attrs(cx);
+  RNode root;
+  JS::RootedObject obj(cx, CheckpointTraversal(cx, args, &kNodeIteratorClass, args.get(0), args.get(5), attrs, &root));
+  if (!obj) return false;
+  JS::HandleValue reference = args.get(3);
+  if (!args.get(4).isBoolean()) return CheckpointFail(cx, "node iterator");
+  if (root.attr) {
+    if (!reference.isNull()) return CheckpointFail(cx, "node iterator reference");
+    JS::SetReservedSlot(obj, TRAV_BEFORE, args[4]);
+  } else {
+    uint32_t ref;
+    if (!CheckpointUint(reference, UINT32_MAX, &ref) || !ref || mrt_dom_kind(tJs->host, ref) < 0 ||
+        !RIsInclusiveAncestor(root, RNode{ref})) {
+      return CheckpointFail(cx, "node iterator reference");
+    }
+    JS::SetReservedSlot(obj, TRAV_RECORD,
+                        JS::PrivateValue(NewLiveBoundary(LIVE_NODE_ITERATOR, ref, args[4].toBoolean() ? 1 : 0, root.id, 0)));
+  }
+  args.rval().setObject(*obj);
+  return true;
+}
+
+// walker(root, whatToShow, filter, current, proto): a TreeWalker; current is any node or Attr.
+static bool CheckpointNatives_walker(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  RangeAttrs attrs(cx);
+  RNode root;
+  JSObject* obj = CheckpointTraversal(cx, args, &kTreeWalkerClass, args.get(3), args.get(4), attrs, &root);
+  if (!obj) return false;
+  args.rval().setObject(*obj);
+  return true;
+}
+
+// selection(selection, type, anchor, anchorOffset, focus, focusOffset, text, range): put the saved
+// slots on the window's Selection (bridge.js's, made again by loading it). They are stored as the
+// page's calls stored them (Selection's _set takes any value).
+static bool CheckpointNatives_selection(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* sel = args.get(0).isObject() ? &args[0].toObject() : nullptr;
+  args.rval().setUndefined();
+  if (!sel || JS::GetClass(sel) != &kSelectionClass) return CheckpointFail(cx, "selection");
+  static const int kSlots[] = {SEL_TYPE, SEL_ANCHOR, SEL_ANCHOR_OFFSET, SEL_FOCUS, SEL_FOCUS_OFFSET, SEL_TEXT, SEL_RANGE};
+  for (unsigned i = 0; i < 7; i++) JS::SetReservedSlot(sel, kSlots[i], args.get(i + 1));
+  return true;
+}
+
+// xpathExpression(source, document, namespaces, proto): an XPathExpression compiled again from its
+// source, with its evaluator's document (a node ID, 0 for a constructed evaluator's) and, for one
+// made with a resolver, its saved answers [[prefix, uri or null]...] instead of the resolver; the
+// compile must ask exactly those, in order.
+static bool CheckpointNatives_xpathExpression(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t document;
+  if (!args.get(0).isString() || !CheckpointUint(args.get(1), UINT32_MAX, &document) ||
+      (document && mrt_dom_kind(tJs->host, document) != KIND_DOCUMENT) || !(args.get(2).isUndefined() || args.get(2).isObject())) {
+    return CheckpointFail(cx, "XPath expression");
+  }
+  std::u16string text;
+  if (!ArgUTF16(cx, args[0], text)) return false;
+  XPathReplay replay;
+  if (args[2].isObject()) {
+    JS::RootedObject answers(cx, &args[2].toObject()), pair(cx);
+    uint32_t n;
+    if (!JS::GetArrayLength(cx, answers, &n)) return false;
+    JS::RootedValue v(cx), prefix(cx), uri(cx);
+    for (uint32_t i = 0; i < n; i++) {
+      if (!JS_GetElement(cx, answers, i, &v)) return false;
+      if (!v.isObject()) return CheckpointFail(cx, "XPath namespace");
+      pair = &v.toObject();
+      if (!JS_GetElement(cx, pair, 0, &prefix) || !JS_GetElement(cx, pair, 1, &uri)) return false;
+      if (!prefix.isString() || !CheckpointNullableString(uri)) return CheckpointFail(cx, "XPath namespace");
+      auto& answer = replay.answers.emplace_back();
+      if (!ArgUTF16(cx, prefix, answer.first)) return false;
+      if (uri.isString()) {
+        answer.second.emplace();
+        if (!ArgUTF16(cx, uri, *answer.second)) return false;
+      }
+    }
+  }
+  bool caseSensitive = !document || (mrt_dom_node_flags(tJs->host, document) & 1);
+  mrt_xpath::SetHost(tJs->host);
+  mrt_xpath::CompileError error;
+  mrt_xpath::Expression* compiled =
+      mrt_xpath::Compile(text, args[2].isObject() ? XPathReplayResolve : nullptr, &replay, caseSensitive, &error);
+  if (!compiled || replay.failed || replay.next != replay.answers.size()) {
+    mrt_xpath::Free(compiled);
+    return CheckpointFail(cx, "XPath expression source");
+  }
+  JS::RootedObject proto(cx);
+  if (!CheckpointProto(cx, args.get(3), &kNativeXPathExpressionClass, -1, &proto)) {
+    mrt_xpath::Free(compiled);
+    return false;
+  }
+  JSObject* obj = JS_NewObjectWithGivenProto(cx, &kNativeXPathExpressionClass, proto);
+  if (!obj) {
+    mrt_xpath::Free(compiled);
+    return false;
+  }
+  JS::SetReservedSlot(obj, XE_EXPRESSION, JS::PrivateValue(compiled));
+  JS::SetReservedSlot(obj, XE_DOCUMENT, JS::Int32Value(int32_t(document)));
+  JS::SetReservedSlot(obj, XE_SOURCE, args[0]);
+  JS::SetReservedSlot(obj, XE_NAMESPACES, args[2]);
+  args.rval().setObject(*obj);
+  return true;
+}
+
+// A copy of an array of nodes and Attrs (an XPathResult's nodes, a sequence parameter), or null.
+static JSObject* CheckpointNodeArray(JSContext* cx, JS::HandleValue v) {
+  if (!v.isObject()) return nullptr;
+  JS::RootedObject from(cx, &v.toObject());
+  bool isArray;
+  uint32_t n;
+  if (!JS::IsArrayObject(cx, from, &isArray) || !isArray || !JS::GetArrayLength(cx, from, &n)) return nullptr;
+  JS::RootedObject copy(cx, JS::NewArrayObject(cx, n));
+  JS::RootedValue item(cx);
+  for (uint32_t i = 0; copy && i < n; i++) {
+    if (!JS_GetElement(cx, from, i, &item)) return nullptr;
+    if (!NodeOf(item) && !AttrObject(item)) return nullptr;
+    if (!JS_DefineElement(cx, copy, i, item, JSPROP_ENUMERATE)) return nullptr;
+  }
+  return copy;
+}
+
+// xpathResult(type, value, nodes, position, watch, proto): an XPathResult of `type` (1 to 9) with its
+// value (number, string or boolean results), its nodes (the node types'), its iterator position, and
+// for an iterator that observed a document a new watch record [document, context node, invalid].
+static bool CheckpointNatives_xpathResult(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t type, position;
+  if (!CheckpointUint(args.get(0), 9, &type) || !type || !CheckpointUint(args.get(3), INT32_MAX, &position)) {
+    return CheckpointFail(cx, "XPath result");
+  }
+  JS::HandleValue value = args.get(1);
+  bool valueOk = type == 1 ? value.isNumber() : type == 2 ? value.isString() : type == 3 ? value.isBoolean() : value.isUndefined();
+  JS::RootedObject nodes(cx);
+  if (type >= 4 && !(nodes = CheckpointNodeArray(cx, args.get(2)))) return JS_IsExceptionPending(cx) ? false : CheckpointFail(cx, "XPath result nodes");
+  if (!valueOk || (type < 4 && !args.get(2).isUndefined())) return CheckpointFail(cx, "XPath result");
+  XPathResultWatch* watch = nullptr;
+  if (args.get(4).isObject()) {
+    JS::RootedObject w(cx, &args[4].toObject());
+    JS::RootedValue doc(cx), context(cx), invalid(cx);
+    uint32_t d, c;
+    if (!JS_GetElement(cx, w, 0, &doc) || !JS_GetElement(cx, w, 1, &context) || !JS_GetElement(cx, w, 2, &invalid)) return false;
+    if (!IsIteratorType(int(type)) || !CheckpointUint(doc, UINT32_MAX, &d) || !CheckpointUint(context, UINT32_MAX, &c) ||
+        !invalid.isBoolean() || (d && mrt_dom_kind(tJs->host, d) != KIND_DOCUMENT) || (c && mrt_dom_kind(tJs->host, c) < 0) ||
+        (!d) != invalid.toBoolean()) {
+      return CheckpointFail(cx, "XPath result watch");
+    }
+    watch = new XPathResultWatch{d, c, invalid.toBoolean(), 0};
+  } else if (!args.get(4).isNull()) {
+    return CheckpointFail(cx, "XPath result watch");
+  }
+  JS::RootedObject proto(cx);
+  JSObject* obj = CheckpointProto(cx, args.get(5), &kXPathResultClass, -1, &proto)
+                      ? JS_NewObjectWithGivenProto(cx, &kXPathResultClass, proto) : nullptr;
+  if (!obj) {
+    delete watch;
+    return false;
+  }
+  if (watch) {
+    watch->index = tJs->xpathResults.size();
+    tJs->xpathResults.push_back(watch);
+    JS::SetReservedSlot(obj, XR_WATCH, JS::PrivateValue(watch));
+  }
+  JS::SetReservedSlot(obj, XR_TYPE, JS::Int32Value(int32_t(type)));
+  JS::SetReservedSlot(obj, XR_VALUE, value);
+  JS::SetReservedSlot(obj, XR_NODES, nodes ? JS::ObjectValue(*nodes) : JS::UndefinedValue());
+  JS::SetReservedSlot(obj, XR_POSITION, JS::Int32Value(int32_t(position)));
+  args.rval().setObject(*obj);
+  return true;
+}
+
+// xslt(document, root, params, proto): an XSLTProcessor with its imported stylesheet's document and
+// element (null and null before importStylesheet; root null for a document stylesheet) and its
+// parameters [[namespace, local name, kind, value]...]: a sequence's value an array of nodes, an
+// XPathResult's the restored clone. No compiled stylesheet: the next transform compiles it.
+static bool CheckpointNatives_xslt(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::HandleValue doc = args.get(0), root = args.get(1);
+  uint32_t docId = doc.isNull() ? 0 : CheckpointNodeArg(doc, KIND_DOCUMENT);
+  uint32_t rootId = root.isNull() ? 0 : CheckpointNodeArg(root, KIND_ELEMENT);
+  if ((!doc.isNull() && !docId) || (!root.isNull() && (!rootId || !docId || mrt_dom_node_document(tJs->host, rootId) != docId)) ||
+      !args.get(2).isObject()) {
+    return CheckpointFail(cx, "XSLTProcessor");
+  }
+  JS::RootedObject proto(cx);
+  if (!CheckpointProto(cx, args.get(3), &kXSLTProcessorClass, -1, &proto)) return false;
+  JS::RootedObject map(cx, JS::NewMapObject(cx)), params(cx, &args[2].toObject()), entry(cx), stored(cx);
+  if (!map) return false;
+  uint32_t n;
+  if (!JS::GetArrayLength(cx, params, &n)) return false;
+  JS::RootedValue v(cx), ns(cx), local(cx), kind(cx), value(cx), key(cx);
+  for (uint32_t i = 0; i < n; i++) {
+    if (!JS_GetElement(cx, params, i, &v)) return false;
+    if (!v.isObject()) return CheckpointFail(cx, "XSLT parameter");
+    entry = &v.toObject();
+    if (!JS_GetElement(cx, entry, 0, &ns) || !JS_GetElement(cx, entry, 1, &local) || !JS_GetElement(cx, entry, 2, &kind) ||
+        !JS_GetElement(cx, entry, 3, &value)) {
+      return false;
+    }
+    if (!ns.isString() || !local.isString() || !kind.isInt32()) return CheckpointFail(cx, "XSLT parameter");
+    bool ok;
+    switch (kind.toInt32()) {
+      case XPARAM_NUMBER: ok = value.isNumber(); break;
+      case XPARAM_BOOLEAN: ok = value.isBoolean(); break;
+      case XPARAM_STRING: ok = value.isString(); break;
+      case XPARAM_NODE: ok = IsXPathNodeValue(value); break;
+      case XPARAM_SEQUENCE: {
+        JSObject* copy = CheckpointNodeArray(cx, value);
+        ok = copy != nullptr;
+        if (ok) value.setObject(*copy);
+        break;
+      }
+      case XPARAM_RESULT: ok = XPathResultObject(value) != nullptr; break;
+      default: ok = false;
+    }
+    if (!ok) return JS_IsExceptionPending(cx) ? false : CheckpointFail(cx, "XSLT parameter");
+    JS::RootedString nsString(cx, ns.toString()), localString(cx, local.toString());
+    JS::RootedString keyString(cx, ParamKey(cx, nsString, localString));
+    if (!keyString || !(stored = JS::NewArrayObject(cx, 4))) return false;
+    if (!JS_DefineElement(cx, stored, 0, ns, JSPROP_ENUMERATE) || !JS_DefineElement(cx, stored, 1, local, JSPROP_ENUMERATE) ||
+        !JS_DefineElement(cx, stored, 2, kind, JSPROP_ENUMERATE) || !JS_DefineElement(cx, stored, 3, value, JSPROP_ENUMERATE)) {
+      return false;
+    }
+    key.setString(keyString);
+    bool has;
+    if (!JS::MapHas(cx, map, key, &has)) return false;
+    if (has) return CheckpointFail(cx, "XSLT parameter");
+    v.setObject(*stored);
+    if (!JS::MapSet(cx, map, key, v)) return false;
+  }
+  JS::RootedObject obj(cx, JS_NewObjectWithGivenProto(cx, &kXSLTProcessorClass, proto));
+  if (!obj) return false;
+  JS::SetReservedSlot(obj, XS_DOCUMENT, doc);
+  JS::SetReservedSlot(obj, XS_ROOT, root);
+  JS::SetReservedSlot(obj, XS_PARAMS, JS::ObjectValue(*map));
+  SetXSLTState(obj, XSLT_STATE_NONE);
+  args.rval().setObject(*obj);
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -955,6 +1423,14 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("computed", CheckpointNatives_computed, 2, 0),
     JS_FN("attrChildNodes", CheckpointNatives_attrChildNodes, 2, 0),
     JS_FN("sessionStorage", CheckpointNatives_sessionStorage, 2, 0),
+    JS_FN("range", CheckpointNatives_range, 5, 0),
+    JS_FN("staticRange", CheckpointNatives_staticRange, 5, 0),
+    JS_FN("iterator", CheckpointNatives_iterator, 6, 0),
+    JS_FN("walker", CheckpointNatives_walker, 5, 0),
+    JS_FN("selection", CheckpointNatives_selection, 8, 0),
+    JS_FN("xpathExpression", CheckpointNatives_xpathExpression, 4, 0),
+    JS_FN("xpathResult", CheckpointNatives_xpathResult, 6, 0),
+    JS_FN("xslt", CheckpointNatives_xslt, 4, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

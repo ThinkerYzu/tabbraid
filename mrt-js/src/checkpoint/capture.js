@@ -17,7 +17,8 @@
 // baseline took (runtime.js): each slot that changed or holds a page object needs a rule
 // (spec.runtime.rules). The graph carries what the rules save: `runtime`, [key, value] of scope
 // bindings and object properties, `clock`, the page's clock, and `tables`, the entries of the
-// runtime's tables keyed by nodes (task 0f662). It also carries `session`, the tab's sessionStorage. An object a JS-written interface made (brands, in
+// runtime's tables keyed by nodes (task 0f662). It also carries `session`, the tab's sessionStorage, and
+// `selection`, the window's Selection's slots (task 67c73; the object itself is the path ["%Selection%"]). An object a JS-written interface made (brands, in
 // prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
 //
 // spec: {types, limits, task, tasks, staging, preserved: [node IDs], runtime: {files, rules, interfaces}}
@@ -147,13 +148,21 @@
         desc.value.name === name && desc.writable && !desc.enumerable && desc.configurable;
     };
     const added = global.getOwnPropertyNames().filter(name => !baselineNames.has(name) && !staging.has(name));
+    // A name that was an accessor at the baseline (an interface's lazy name) and now holds the
+    // native interface object of that name: resolved since, as its group's first use does (task
+    // 67c73). Any other change to it is a changed built-in.
+    const resolved = baseline.names.filter(name => {
+      if (!String(baseline.hashes[name]).startsWith("lazy:")) return false;
+      const desc = global.getOwnPropertyDescriptor(name);
+      return desc && desc.value instanceof Debugger.Object && desc.value.callable && !desc.value.script && desc.value.name === name;
+    });
     // Seeds: those the baseline hashed, in its order, then those made since (standard classes the
     // page first used, interfaces it resolved). The image lists the latter; restore makes them on
     // the fresh page and compares their hashes.
-    const seeds = baseline.names.filter(name => name in baseline.hashes);
+    const seeds = baseline.names.filter(name => name in baseline.hashes && !resolved.includes(name));
     const raw = global.unsafeDereference();
     const late = baseline.names.filter(name => !(name in baseline.hashes) && isDefined(raw, name))
-      .concat(added.filter(isLazy));
+      .concat(resolved, added.filter(isLazy));
     const { table, hashes } = bootstrapTable(dbg, global, seeds.concat(late), late);
     for (const name of seeds) {
       if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name);
@@ -212,6 +221,16 @@
     };
     const counts = {};
     const counted = name => { counts[name] = (counts[name] || 0) + 1; };
+    // The window's Selection (task 67c73): bridge.js's `selection`, which its getSelection returns;
+    // none on a page without the bridge.
+    const selectionObject = (() => {
+      const get = own(global, "getSelection");
+      const env = get instanceof Debugger.Object && get.script && isRuntimeScript(get.script) && get.environment;
+      const scope = env && env.find("selection");
+      const v = scope && scope.getVariable("selection");
+      return v instanceof Debugger.Object && v.class === "Selection" ? v : null;
+    })();
+    const selectionValue = ["i", ["%Selection%"]];
     const windowValue = ["i", ["%Window%"]];
     const lists = [];
 
@@ -259,6 +278,9 @@
           (nativeOf(object) || {}).kind === "window")) {
         return windowValue;
       }
+      // the window's Selection (bridge.js's, made again by loading it; task 67c73): its state is the
+      // graph's `selection`
+      if (object === selectionObject) return selectionValue;
       // (a list or declaration is a native proxy, which the Debugger reports by its target's class)
       const listClass = object.isProxy || object.class === "Object" ? nativeClass(object.unsafeDereference()) : null;
       if (object.isProxy && !(listClass in types.lists)) throw later("scripted Proxy");
@@ -462,10 +484,93 @@
           return result;
         });
       }
+      // Ranges, traversal and XML queries (task 67c73)
+      case "Range":
+        return nativeRecord(object, types.Range, "Range", native => ({
+          start: boundary(native.startNode, native.startAttr), startOffset: native.startOffset,
+          end: boundary(native.endNode, native.endAttr), endOffset: native.endOffset }));
+      case "StaticRange":
+        return nativeRecord(object, types.StaticRange, "StaticRange", native => ({
+          start: nodeField(native.start, "StaticRange start"), startOffset: native.startOffset,
+          end: nodeField(native.end, "StaticRange end"), endOffset: native.endOffset }));
+      case "NodeIterator": case "TreeWalker":
+        return nativeRecord(object, types[object.class], object.class, native => {
+          if (native.active !== false) throw new Error(object.class + " while its filter runs");
+          const result = { root: nodeOrAttr(native.root, object.class + " root"), whatToShow: native.whatToShow,
+            filter: filterValue(native.filter) };
+          if (object.class === "TreeWalker") result.current = nodeOrAttr(native.current, "TreeWalker current");
+          else Object.assign(result, { reference: native.reference || null, before: native.before });
+          return result;
+        });
+      case "XPathEvaluator":
+        return nativeRecord(object, types.XPathEvaluator, "XPathEvaluator", () => ({}));
+      case "XPathExpression":
+        return nativeRecord(object, types.XPathExpression, "XPathExpression", native => {
+          if (typeof native.source !== "string" || native.source.length > limits.source) throw new Error("XPath expression source");
+          const namespaces = native.namespaces === undefined ? null : Array.from(native.namespaces, ([prefix, uri]) => {
+            if (typeof prefix !== "string" || prefix.length > limits.name || (uri !== null && typeof uri !== "string")) {
+              throw new Error("XPath namespace");
+            }
+            return [prefix, uri];
+          });
+          if (namespaces && namespaces.length > limits.entries) throw new Error("too many entries");
+          return { source: native.source, document: native.document, namespaces };
+        });
+      case "XPathResult":
+        return nativeRecord(object, types.XPathResult, "XPathResult", native => ({
+          resultType: native.resultType, value: value(native.value),
+          nodes: native.nodes === undefined ? null : nodeItems(native.nodes, "XPathResult node"),
+          position: native.position, watch: native.watch ? Array.from(native.watch) : null }));
+      case "XSLTProcessor":
+        return nativeRecord(object, types.XSLTProcessor, "XSLTProcessor", native => {
+          if (native.state !== 0) throw new Error("XSLTProcessor during a transform");
+          if (native.imports) throw new Error("XSLTProcessor whose stylesheet imports or includes another (task " + tasks.external + ")");
+          const params = [];
+          Map.prototype.forEach.call(native.params, entry => {
+            const [ns, local, kind, v] = Array.from(entry);
+            if (typeof ns !== "string" || typeof local !== "string" || ns.length > limits.name || local.length > limits.name) {
+              throw new Error("XSLT parameter name");
+            }
+            params.push([ns, local, kind, kind === 4 ? nodeItems(v, "XSLT parameter node") : value(debuggee(v))]);
+          });
+          if (params.length > limits.entries) throw new Error("too many entries");
+          return { document: nodeField(native.document, "XSLTProcessor document"), root: nodeField(native.root, "XSLTProcessor root"),
+            params };
+        });
+      case "Selection": throw new Error("a Selection other than the window's");
       case "ListenerList": throw new Error("listener list without its target");
       default:
         throw later(object.class);
       }
+    }
+
+    // A range boundary (task 67c73): ["n", node ID], which needs no reflector, or ["r", the Attr's record].
+    function boundary(node, attr) {
+      if (attr === null || attr === undefined) {
+        if (!Number.isInteger(node) || node <= 0) throw new Error("range boundary");
+        return ["n", node];
+      }
+      const ref = value(debuggee(attr));
+      if (ref[0] !== "r" || records[ref[1]].type !== types.attr) throw new Error("range boundary is not an Attr");
+      return ref;
+    }
+    // A node or Attr a native object holds, as a reference to its record.
+    function nodeOrAttr(v, what) {
+      const ref = value(debuggee(v));
+      if (ref[0] !== "r" || (records[ref[1]].type !== types.node && records[ref[1]].type !== types.attr)) throw new Error(what);
+      return ref;
+    }
+    // An array of nodes and Attrs a native object holds (an XPathResult's nodes, a sequence parameter).
+    function nodeItems(array, what) {
+      const items = Array.from(array, v => nodeOrAttr(v, what));
+      if (items.length > limits.entries) throw new Error("too many entries");
+      return items;
+    }
+    // A traversal's filter: null, or the page's object or function.
+    function filterValue(v) {
+      const ref = value(debuggee(v));
+      if (ref[0] !== "z" && ref[0] !== "r" && ref[0] !== "i") throw new Error("traversal filter");
+      return ref;
     }
 
     // A reference to a list a native object holds (an Attr's childNodes): its record, or null.
@@ -865,6 +970,17 @@
         pendingHandlers.push([target, entries]);
       }
     }
+    // The window's Selection (task 67c73): its slots as the page's calls left them, values whose
+    // objects (its nodes, its range) are saved as records.
+    let selection = null;
+    if (selectionObject) {
+      const native = nativeOf(selectionObject);
+      if (!native || native.kind !== "selection") throw new Error("selection");
+      const field = v => value(debuggee(v));
+      selection = { type: field(native.type), text: field(native.text), anchor: field(native.anchor),
+        anchorOffset: field(native.anchorOffset), focus: field(native.focus), focusOffset: field(native.focusOffset),
+        range: field(native.range) };
+    }
     const session = Array.from(sessionStorageState(), ([origin, items]) => {
       if (origin.length > limits.name) throw new Error("origin too long");
       if (items.length > limits.entries) throw new Error("too many sessionStorage items");
@@ -903,7 +1019,7 @@
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     const { runtime, clock } = checkRuntime(isPage, object => table.has(object), lazy, spec.runtime.rules, tasks);
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers },
+      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };
