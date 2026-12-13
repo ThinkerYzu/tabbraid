@@ -250,6 +250,10 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
             : clasp == &kAbortControllerClass       ? IFACE_ABORT_CONTROLLER
                                                     : -1;
   }
+  if (iface < 0 && (clasp == &kMutationObserverClass || clasp == &kMutationRecordClass)) {
+    proto.set(&JS::GetReservedSlot(global, clasp == &kMutationObserverClass ? SLOT_MUTATION_OBSERVER : SLOT_MUTATION_RECORD).toObject());
+    return true;
+  }
   if (iface < 0) return CheckpointFail(cx, "native class");
   return EnsureInterface(cx, global, iface, proto, &ctor);
 }
@@ -286,6 +290,8 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
 //             followers, running (CheckpointAbortSignalState); listeners
 //   "controller": an AbortController: signal
 //   "abortTimeout": AbortSignal.timeout's timer callback: signal
+//   "mutationObserver": callback, id, receivers, pending (CheckpointMutationObserverState)
+//   "mutationRecord": type, target, added, removed, previous, next, name, namespace, oldValue (slots)
 // Reads only; runs no page code.
 static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -457,6 +463,73 @@ static bool CheckpointAbortSignalState(JSContext* cx, JS::HandleObject signal, J
   return CheckpointPut(cx, out, "followers", v);
 }
 
+// ---- mutation observers (task e39c6) ----
+//
+// An observer saves its callback, its creation order (delivery follows it) and its registrations in
+// order: each a target node ID and the options observe() gave. Records waiting for delivery,
+// transient receivers and a scheduled run refuse the page in the census; at a task boundary the
+// microtask checkpoint has delivered them. An observer that observes is held by the runtime, not only
+// by the page: mutationObservers() gives the writer those as roots. A MutationRecord saves its slots
+// (node lists as the arrays or static NodeLists they hold).
+
+// nativeState's description of a MutationObserver, in `out`: callback, id, receivers ([target node ID,
+// childList, attributes, characterData, subtree, attributeOldValue, characterDataOldValue,
+// allAttributes, attributeFilter]), pending (records, transient receivers or a run waiting).
+static bool CheckpointMutationObserverState(JSContext* cx, JS::HandleObject obj, JS::HandleObject out) {
+  auto* o = JS::GetMaybePtrFromReservedSlot<nsDOMMutationObserver>(obj, 0);
+  JS::RootedValue v(cx);
+  if (!o || !CheckpointPutString(cx, out, "kind", "mutationObserver")) return false;
+  v.setObject(*o->mCallback);
+  if (!CheckpointPut(cx, out, "callback", v) || !CheckpointPutInt(cx, out, "id", double(o->mId))) return false;
+  v.setBoolean(o->mWaitingForRun || !o->mPendingMutations.empty() || !o->mTransientReceivers.empty() || !o->mCurrentMutations.empty());
+  if (!JS_DefineProperty(cx, out, "pending", v, JSPROP_ENUMERATE)) return false;
+  JS::RootedValueVector receivers(cx);
+  for (auto& r : o->mReceivers) {
+    JS::RootedValueVector filter(cx);
+    for (const std::string& name : r->mAttributeFilter) {
+      if (!NewString(cx, name.data(), name.size(), &v) || !filter.append(v)) return false;
+    }
+    JS::RootedObject filterArray(cx, JS::NewArrayObject(cx, filter));
+    if (!filterArray) return false;
+    JS::RootedValueArray<9> item(cx);
+    item[0].setNumber(r->mTarget);
+    const bool flags[] = {r->mChildList, r->mAttributes, r->mCharacterData, r->mSubtree,
+                          r->mAttributeOldValue, r->mCharacterDataOldValue, r->mAllAttributes};
+    for (int k = 0; k < 7; k++) item[1 + k].setBoolean(flags[k]);
+    item[8].setObject(*filterArray);
+    JSObject* array = JS::NewArrayObject(cx, item);
+    if (!array || !receivers.append(JS::ObjectValue(*array))) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, receivers);
+  if (!array) return false;
+  v.setObject(*array);
+  return CheckpointPut(cx, out, "receivers", v);
+}
+
+// mutationObservers() in the debugger global: the reflectors of the page's observers the runtime
+// holds (they observe a node), in creation order: the writer's roots. Reads only.
+static bool DebuggerGlobal_mutationObservers(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  MrtJs* js = tJs;
+  JS::RootedValueVector held(cx);
+  JS::RootedValue v(cx);
+  if (js && !js->worker) {
+    std::vector<nsDOMMutationObserver*> list;
+    for (auto& o : js->mo.mObservers) {
+      if (o->Held()) list.push_back(o.get());
+    }
+    std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->mId < b->mId; });
+    for (auto* o : list) {
+      v.setObject(*o->mReflector);
+      if (!JS_WrapValue(cx, &v) || !held.append(v)) return false;
+    }
+  }
+  JSObject* array = JS::NewArrayObject(cx, held);
+  if (!array) return false;
+  args.rval().setObject(*array);
+  return true;
+}
+
 // nativeState's description of `obj`, made in its realm (entered); null when it has no native record.
 static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandleObject result) {
   MrtJs* js = tJs;
@@ -521,6 +594,16 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
     }
     result.set(out);
     return true;
+  } else if (clasp == &kMutationObserverClass) {
+    if (!CheckpointMutationObserverState(cx, obj, out)) return false;
+  } else if (clasp == &kMutationRecordClass) {
+    const std::pair<const char*, int> slots[] = {{"type", MR_TYPE},        {"target", MR_TARGET},     {"added", MR_ADDED},
+                                                 {"removed", MR_REMOVED},  {"previous", MR_PREVIOUS}, {"next", MR_NEXT},
+                                                 {"name", MR_ATTR_NAME},   {"namespace", MR_ATTR_NS}, {"oldValue", MR_OLD_VALUE}};
+    if (!CheckpointPutString(cx, out, "kind", "mutationRecord")) return false;
+    for (const auto& [key, i] : slots) {
+      if (!CheckpointPut(cx, out, key, slot(obj, i))) return false;
+    }
   } else if (clasp == &kAbortControllerClass) {
     if (!CheckpointPutString(cx, out, "kind", "controller") || !CheckpointPut(cx, out, "signal", slot(obj, 0))) return false;
   } else if (clasp == &kRangeClass) {
@@ -1623,6 +1706,115 @@ static bool CheckpointNatives_abortTimeout(JSContext* cx, unsigned argc, JS::Val
   return true;
 }
 
+// ---- mutation observers (task e39c6) ----
+
+// mutationObserver(callback, proto): a new observer over a callable `callback`, made after those made
+// before it (delivery follows the order they were made in).
+static bool CheckpointNatives_mutationObserver(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (!args.get(0).isObject() || !JS::IsCallable(&args[0].toObject())) return CheckpointFail(cx, "MutationObserver");
+  JS::RootedObject proto(cx);
+  if (!CheckpointProto(cx, args.get(1), &kMutationObserverClass, -1, &proto)) return false;
+  JS::RootedObject obj(cx, JS_NewObjectWithGivenProto(cx, &kMutationObserverClass, proto));
+  if (!obj) return false;
+  auto o = std::make_unique<nsDOMMutationObserver>();
+  o->mReflector = obj;
+  o->mCallback = &args[0].toObject();
+  o->mId = ++tJs->mo.sCount;
+  JS::SetReservedSlot(obj, 0, JS::PrivateValue(o.get()));
+  tJs->mo.mObservers.push_back(std::move(o));
+  args.rval().setObject(*obj);
+  return true;
+}
+
+// observe(observer, node, childList, attributes, characterData, subtree, attributeOldValue,
+// characterDataOldValue, allAttributes, filter): a registration of `observer` on node ID `node` of
+// the restored arena, as observe() made it (one per node; with at least one of childList, attributes
+// and characterData; an old value or a filter only with its kind; a filter only without
+// allAttributes).
+static bool CheckpointNatives_observe(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* obj = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  auto* o = obj && JS::GetClass(obj) == &kMutationObserverClass ? JS::GetMaybePtrFromReservedSlot<nsDOMMutationObserver>(obj, 0) : nullptr;
+  uint32_t node;
+  if (!o || !CheckpointUint(args.get(1), double(UINT32_MAX), &node) || !node || mrt_dom_kind(tJs->host, node) < 0 ||
+      !args.get(9).isObject()) {
+    return CheckpointFail(cx, "observer registration");
+  }
+  bool flags[7];
+  for (int k = 0; k < 7; k++) {
+    if (!args.get(2 + k).isBoolean()) return CheckpointFail(cx, "observer registration");
+    flags[k] = args[2 + k].toBoolean();
+  }
+  auto [childList, attributes, characterData, subtree, attributeOldValue, characterDataOldValue, allAttributes] =
+      std::tuple(flags[0], flags[1], flags[2], flags[3], flags[4], flags[5], flags[6]);
+  JS::RootedObject filterArray(cx, &args[9].toObject());
+  uint32_t length;
+  if (!JS::GetArrayLength(cx, filterArray, &length)) return false;
+  std::vector<std::string> filter;
+  JS::RootedValue v(cx);
+  for (uint32_t i = 0; i < length; i++) {
+    std::string name;
+    if (!JS_GetElement(cx, filterArray, i, &v)) return false;
+    if (!v.isString() || !ArgUTF8(cx, v, name)) return CheckpointFail(cx, "observer registration");
+    filter.push_back(std::move(name));
+  }
+  if (!(childList || attributes || characterData) || (attributeOldValue && !attributes) || (characterDataOldValue && !characterData) ||
+      (allAttributes && length) || (!allAttributes && !attributes) || GetReceiverFor(o, node, false)) {
+    return CheckpointFail(cx, "observer registration");
+  }
+  nsMutationReceiver* r = GetReceiverFor(o, node, true);
+  r->mChildList = childList;
+  r->mAttributes = attributes;
+  r->mCharacterData = characterData;
+  r->mSubtree = subtree;
+  r->mAttributeOldValue = attributeOldValue;
+  r->mCharacterDataOldValue = characterDataOldValue;
+  r->mAttributeFilter = std::move(filter);
+  r->mAllAttributes = allAttributes;
+  return true;
+}
+
+// mutationRecord(type, target, added, removed, previous, next, name, namespace, oldValue, proto): a
+// MutationRecord with these slots: its type, its target node, its node lists (each an array of nodes
+// or a static NodeList), its siblings (nodes or null) and its strings (or null).
+static bool CheckpointNatives_mutationRecord(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  auto nodeOrNull = [&](unsigned i) { return args.get(i).isNull() || (args.get(i).isObject() && NodeOf(args[i])); };
+  auto list = [&](unsigned i) {
+    if (!args.get(i).isObject()) return false;
+    bool isArray = false;
+    JS::RootedValue lv(cx, args[i]);
+    return (JS::IsArrayObject(cx, lv, &isArray) && isArray) || ListObject(lv);
+  };
+  bool typeOk = false;
+  if (args.get(0).isString()) {
+    for (const char* t : {"attributes", "characterData", "childList"}) {
+      bool same;
+      if (!JS_StringEqualsAscii(cx, args[0].toString(), t, &same)) return false;
+      typeOk = typeOk || same;
+    }
+  }
+  if (!typeOk || !args.get(1).isObject() || !NodeOf(args[1]) || !list(2) || !list(3) || !nodeOrNull(4) || !nodeOrNull(5) ||
+      !CheckpointNullableString(args.get(6)) || !CheckpointNullableString(args.get(7)) || !CheckpointNullableString(args.get(8))) {
+    JS_ClearPendingException(cx);
+    return CheckpointFail(cx, "MutationRecord");
+  }
+  JS::RootedObject proto(cx);
+  if (!CheckpointProto(cx, args.get(9), &kMutationRecordClass, -1, &proto)) return false;
+  JS::RootedObject obj(cx, JS_NewObjectWithGivenProto(cx, &kMutationRecordClass, proto));
+  if (!obj) return false;
+  const int slots[] = {MR_TYPE, MR_TARGET, MR_ADDED, MR_REMOVED, MR_PREVIOUS, MR_NEXT, MR_ATTR_NAME, MR_ATTR_NS, MR_OLD_VALUE};
+  for (int k = 0; k < 9; k++) {
+    JS::RootedValue v(cx, args[k]);
+    if (!JS_WrapValue(cx, &v)) return false;
+    JS::SetReservedSlot(obj, slots[k], v);
+  }
+  args.rval().setObject(*obj);
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -1655,6 +1847,9 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("controller", CheckpointNatives_controller, 2, 0),
     JS_FN("follow", CheckpointNatives_follow, 3, 0),
     JS_FN("abortTimeout", CheckpointNatives_abortTimeout, 1, 0),
+    JS_FN("mutationObserver", CheckpointNatives_mutationObserver, 2, 0),
+    JS_FN("observe", CheckpointNatives_observe, 10, 0),
+    JS_FN("mutationRecord", CheckpointNatives_mutationRecord, 10, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

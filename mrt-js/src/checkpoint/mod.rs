@@ -357,6 +357,13 @@ pub mod types {
     pub const ABORT_SIGNAL: u16 = 55;
     /// An AbortController: its signal's record.
     pub const ABORT_CONTROLLER: u16 = 56;
+    /// A MutationObserver (task e39c6): its callback and its registrations in order, each [target node
+    /// ID, childList, attributes, characterData, subtree, attributeOldValue, characterDataOldValue,
+    /// allAttributes, attributeFilter]; the graph's `observers` orders them.
+    pub const MUTATION_OBSERVER: u16 = 53;
+    /// A MutationRecord: its nine slots (type, target, added and removed nodes, siblings, attribute
+    /// name and namespace, old value).
+    pub const MUTATION_RECORD: u16 = 54;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -365,6 +372,8 @@ pub mod types {
             || ((RANGE..=XSLT_PROCESSOR).contains(&t) && t != 46)
             || t == ABORT_SIGNAL
             || t == ABORT_CONTROLLER
+            || t == MUTATION_OBSERVER
+            || t == MUTATION_RECORD
     }
 }
 
@@ -455,8 +464,9 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::XSLT_PROCESSOR, "XSLTProcessor", true, Policy::Save),
     // Scheduled work, observers, abort graphs and codecs (task e39c6). A signal's followers are its
     // listeners' (made again by the loader); a runtime closure among them refuses the page.
-    reject(53, "MutationObserver", "MutationObserver (task e39c6)"),
-    reject(54, "MutationRecord", "MutationRecord (task e39c6)"),
+    // An observer with records to deliver refuses the page in the census ("observers").
+    entry(types::MUTATION_OBSERVER, "MutationObserver", true, Policy::Save),
+    entry(types::MUTATION_RECORD, "MutationRecord", true, Policy::Save),
     entry(types::ABORT_SIGNAL, "AbortSignal", true, Policy::Save),
     entry(types::ABORT_CONTROLLER, "AbortController", true, Policy::Save),
     reject(57, "CompressionAlgorithms", "compression stream (task e39c6)"),
@@ -698,6 +708,8 @@ fn record_types() -> Value {
         "XSLTProcessor": types::XSLT_PROCESSOR,
         "AbortSignal": types::ABORT_SIGNAL,
         "AbortController": types::ABORT_CONTROLLER,
+        "MutationObserver": types::MUTATION_OBSERVER,
+        "MutationRecord": types::MUTATION_RECORD,
     })
 }
 
@@ -1432,6 +1444,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     // (task e39c6) listener entries signals follow, and signals controllers own: each once
     let mut followed = HashSet::new();
     let mut controlled = HashSet::new();
+    let mut observer_ids = Vec::new();
     let mut sources = Vec::new();
     let mut strict_of = HashMap::new();
     for (id, record) in records.iter().enumerate() {
@@ -1624,6 +1637,38 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     if !followed.insert((list, entry_id)) {
                         return Err(invalid());
                     }
+                }
+            }
+            types::MUTATION_OBSERVER => {
+                with_object(record)?;
+                value(&record["callback"], true)?;
+                observer_ids.push(id);
+                let receivers = record["receivers"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                let mut targets = HashSet::new();
+                for receiver in receivers {
+                    let r = receiver.as_array().filter(|r| r.len() == 9).ok_or_else(invalid)?;
+                    let target = r[0].as_u64().filter(|&n| n >= 1 && n <= u64::from(u32::MAX)).ok_or_else(invalid)?;
+                    let filter = r[8].as_array().filter(|f| f.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    if !targets.insert(target) || !r[1..8].iter().all(Value::is_boolean) ||
+                        !filter.iter().all(|n| n.as_str().is_some_and(|n| n.len() <= MAX_NAME_BYTES))
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
+            types::MUTATION_RECORD => {
+                with_object(record)?;
+                let slots = record["slots"].as_array().filter(|s| s.len() == 9).ok_or_else(invalid)?;
+                let kind = slots[0].get(1).and_then(Value::as_str);
+                if slots[0][0] != "s" || !matches!(kind, Some("attributes" | "characterData" | "childList")) {
+                    return Err(invalid());
+                }
+                reference(&slots[1][1], &|t| t == types::NODE).ok().filter(|_| slots[1][0] == "r").ok_or_else(invalid)?;
+                for slot in &slots[2..4] {
+                    reference(&slot[1], &|t| t == types::ARRAY || t == types::NODE_LIST).ok().filter(|_| slot[0] == "r").ok_or_else(invalid)?;
+                }
+                for slot in &slots[4..] {
+                    value(slot, false)?;
                 }
             }
             types::ABORT_CONTROLLER => {
@@ -1886,6 +1931,14 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             }
         }
         _ => return Err(invalid()),
+    }
+
+    // The observers in the order they were made (task e39c6): each observer record once.
+    let order = graph["observers"].as_array().ok_or_else(invalid)?;
+    let mut listed = order.iter().map(|v| reference(v, &|t| t == types::MUTATION_OBSERVER)).collect::<Result<Vec<_>, _>>()?;
+    listed.sort_unstable();
+    if listed != observer_ids {
+        return Err(invalid());
     }
 
     // The page's timers (task e39c6): {next, list: [[id, saved]...]}, ids rising below `next`; each

@@ -238,6 +238,8 @@
     const listIndex = new Map();
     const entrySignals = new Map();
     const signalRecords = [];
+    // (task e39c6) observer records and their creation ids, which order them in the image
+    const observerOrder = [];
 
     const callerGetter = Object.getOwnPropertyDescriptor(Function.prototype, "caller").get;
     const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable").get;
@@ -566,6 +568,30 @@
         unbranded(object);
         return nativeRecord(object, types.AbortController, "AbortController", native => ({
           signal: signalRef(native.signal, "AbortController signal") }));
+      // Mutation observers (task e39c6): the callback and the registrations in order; records waiting
+      // for delivery refuse the page in the census. A record: its slots.
+      case "MutationObserver":
+        return nativeRecord(object, types.MutationObserver, "MutationObserver", native => {
+          if (native.pending) throw new Error("MutationObserver with records to deliver");
+          const callback = value(debuggee(native.callback));
+          if (callback[0] !== "r" && callback[0] !== "i") throw new Error("MutationObserver callback");
+          const receivers = Array.from(native.receivers, r => {
+            const [target, ...rest] = Array.from(r);
+            const filter = Array.from(rest[7]);
+            if (filter.length > limits.entries || filter.some(n => typeof n !== "string" || n.length > limits.name)) {
+              throw new Error("MutationObserver attribute filter");
+            }
+            return [target].concat(rest.slice(0, 7), [filter]);
+          });
+          if (receivers.length > limits.entries) throw new Error("too many entries");
+          observerOrder.push([ids.get(object), native.id]);
+          return { callback, receivers };
+        });
+      case "MutationRecord":
+        return nativeRecord(object, types.MutationRecord, "MutationRecord", native => {
+          const field = v => value(debuggee(v));
+          return { slots: ["type", "target", "added", "removed", "previous", "next", "name", "namespace", "oldValue"].map(k => field(native[k])) };
+        });
       case "Selection": throw new Error("a Selection other than the window's");
       case "ListenerList": throw new Error("listener list without its target");
       default:
@@ -1038,6 +1064,8 @@
     for (const [reflector] of nodeIds) {
       if (!ids.has(reflector) && (nativeOf(reflector) || {}).implementation) reference(reflector);
     }
+    // The mutation observers the runtime holds (they observe a node), which the page may not reach.
+    for (const observer of Array.from(mutationObservers())) reference(debuggee(observer));
     // The window's listeners: the only symbol-keyed global the page may add is their holder.
     const windowNative = nativeOf(global);
     if (!windowNative || windowNative.kind !== "window") throw new Error("window not found");
@@ -1155,6 +1183,8 @@
       }
     }
     if (followed !== entrySignals.size) throw new Error("listener signal without its follower");
+    // The order the observers were made in (delivery follows it): their records' IDs, sorted.
+    const observers = observerOrder.sort((a, b) => a[1] - b[1]).map(([id]) => id);
     if (strings > limits.strings) throw new Error("too much string data");
     // The page's objects, which the runtime's slots may hold only where a rule allows.
     const isPage = object => ids.has(object) || nodeIds.has(object) ||
@@ -1163,7 +1193,7 @@
     // (after the runtime check, which names live connections, whose polls are such tasks)
     if (runtimeTasks.length) throw new Error("pending runtime task (task " + tasks.runtime + ")");
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers },
+      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

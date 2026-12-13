@@ -9,6 +9,12 @@
 // dependent signal (whose sources are the first two); and a listener whose signal is already
 // aborted (never added).
 //
+// Mutation observers: one the page does not hold (the runtime keeps it: it observes the box's title,
+// with old values), then one it holds (child list of the box's subtree and its text's character data,
+// with old values); the records the held one's first delivery got, one of whose node lists was read
+// (a static NodeList) and one not (an array in its slot). Delivery logs "<observer>:<type>:..." in
+// creation order.
+//
 // Timers (scheduled.arm, called once the document has loaded, so the load's timer runs leave them
 // pending): an animation frame, an interval that clears itself after two runs, two timeouts with one
 // delay (queue order), one with an argument, one to be cleared by its id, a string handler,
@@ -45,6 +51,22 @@ var scheduled = { bridged: typeof getSelection === "function", log: [] };
   scheduled.any.addEventListener("abort", () => log("any:" + scheduled.any.reason));
   scheduled.anyOfAny.addEventListener("abort", () => log("anyOfAny:" + scheduled.anyOfAny.reason));
   scheduled.target.addEventListener("ping", () => log("target-any"), { signal: scheduled.anyOfAny });
+
+  box.setAttribute("title", "t0");
+  new MutationObserver(records => {
+    for (const r of records) log("A:" + r.type + ":" + r.attributeName + ":" + r.oldValue);
+  }).observe(box, { attributeFilter: ["title"], attributeOldValue: true });
+  scheduled.observer = new MutationObserver(records => {
+    for (const r of records) log("B:" + r.type + ":" + r.addedNodes.length + ":" + r.oldValue);
+    if (!scheduled.records) scheduled.records = records;
+  });
+  scheduled.observer.observe(box, { childList: true, subtree: true });
+  scheduled.observer.observe(box.firstChild, { characterData: true, characterDataOldValue: true });
+  scheduled.observer.note = "observer expando";
+  box.setAttribute("title", "t1");
+  scheduled.added = box.appendChild(document.createElement("i"));
+  box.firstChild.data = "box text";
+  // (delivered at this script's microtask checkpoint: A's record, then B's two)
 }
 scheduled.arm = () => {
   const log = what => scheduled.log.push(what);

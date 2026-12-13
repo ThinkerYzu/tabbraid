@@ -1439,6 +1439,7 @@ mod linux {
             let timers = image["graph"]["timers"]["list"].as_array().unwrap();
             let kinds = |kind: &str| timers.iter().filter(|t| t[1]["kind"] == kind).count();
             assert_eq!(["function", "string", "frame", "native"].map(kinds), [5, 1, 1, 1], "timers");
+            assert_eq!([MUTATION_OBSERVER, MUTATION_RECORD].map(count), [2, 2], "observer records");
             println!("fresh-process scheduled checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
             if bridged {
                 continue;
@@ -1479,6 +1480,15 @@ mod linux {
             assert_eq!(changed(&at(timed, "aborted"), json!(true)), "invalid graph");
             assert_eq!(changed(&timer(index("native"), "1/every"), json!(10)), "invalid graph");
             assert_eq!(changed(&timer(index("frame"), "1/kind"), json!("idle")), "invalid graph");
+            // observers: one left out of the creation order, a registration twice on a node, one with
+            // no kind of mutation; a record of an unknown type
+            let observer = records.iter().position(|r| r["type"] == MUTATION_OBSERVER && r["receivers"].as_array().unwrap().len() == 2).unwrap();
+            let record = records.iter().position(|r| r["type"] == MUTATION_RECORD).unwrap();
+            assert_eq!(changed("/graph/observers", json!([observer])), "invalid graph");
+            let receiver = records[observer]["receivers"][0].clone();
+            assert_eq!(changed(&at(observer, "receivers"), json!([receiver, receiver])), "invalid graph");
+            assert_eq!(changed(&at(observer, "receivers/0"), json!([receiver[0], false, false, false, false, false, false, true, []])), "invalid graph");
+            assert_eq!(changed(&at(record, "slots/0"), json!(["s", "load"])), "invalid graph");
         }
 
         // Ranges, traversal, selection and XML queries (task 67c73) across two fresh-process restores,

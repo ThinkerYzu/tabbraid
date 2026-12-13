@@ -46,11 +46,16 @@ fn main() {
         assert!(page.eval("clearTimeout(timeout);", "fixture-clear-timer"));
         assert!(page.checkpoint_fixture_census().is_ok());
 
+        // An observer with nothing to deliver is admitted since task e39c6 (the checkpoint saves it);
+        // one whose records wait for delivery is refused, but after a task that mutated its records
+        // were delivered at the microtask checkpoint.
         assert!(page.eval(
-            "const observer = new MutationObserver(() => {});",
+            "const observer = new MutationObserver(() => {}); observer.observe(document.body, { attributes: true });",
             "fixture-observer"
         ));
-        assert_eq!(page.checkpoint_fixture_census(), Err("observers".into()));
+        assert!(page.checkpoint_fixture_census().is_ok());
+        assert!(page.eval("document.body.setAttribute('data-x', '1');", "fixture-mutation"));
+        assert!(page.checkpoint_fixture_census().is_ok());
     }
     {
         let mut page = fixture();

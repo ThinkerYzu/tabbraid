@@ -9019,6 +9019,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "mutationObservers", DebuggerGlobal_mutationObservers, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;
@@ -10651,7 +10652,15 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
     return reject("multiple-realms-or-worker");
   }
   if (js->errors || JS_IsExceptionPending(cx)) return reject("script-error");
-  if (!js->mo.mObservers.empty() || !js->signalSlots.empty()) return reject("observers");
+  // Observers are saved (task e39c6) when nothing waits for delivery: no records, transient
+  // receivers or scheduled run (the microtask checkpoint before a task boundary delivers them), and
+  // no slotchange signal.
+  if (js->mo.sScheduledMutationObservers || !js->signalSlots.empty()) return reject("observers");
+  for (auto& o : js->mo.mObservers) {
+    if (o->mWaitingForRun || !o->mPendingMutations.empty() || !o->mTransientReceivers.empty() || !o->mCurrentMutations.empty()) {
+      return reject("observers");
+    }
+  }
   // Definitions, their constructors and per-element reactions have no checkpoint record yet.
   if (js->ce.mDefinitionCount) return reject("custom-elements");
 

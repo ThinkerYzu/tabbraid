@@ -245,6 +245,20 @@
     }
   });
 
+  // Mutation observers and records (task e39c6): observers in the order the source made them (delivery
+  // follows it), each with its registrations; a record with its slots.
+  for (const id of graph.observers) {
+    const entry = records[id];
+    cells[id] = natives.mutationObserver(value(entry.callback), entry.proto[0] === "d" ? undefined : value(entry.proto));
+  }
+  for (const id of graph.observers) {
+    for (const [target, ...options] of records[id].receivers) natives.observe(cells[id], target, ...options);
+  }
+  records.forEach((entry, id) => {
+    if (entry.type !== types.MutationRecord) return;
+    cells[id] = natives.mutationRecord(...entry.slots.map(value), entry.proto[0] === "d" ? undefined : value(entry.proto));
+  });
+
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {
     const f = kind === "d" ? b : flags;
