@@ -513,9 +513,17 @@ struct MrtJs {
     // navigation to another origin's window keeps the old window's number, as it keeps the
     // BrowsingContext; a frame removed and inserted again gets a new one.
     uint64_t creation;
+    // (persistent checkpoints, task 5da5c) the document the window was made with (its initial
+    // about:blank), and its bootstrap baseline: what checkpointWindowScript returned when the window
+    // was made on a page opted in to checkpoints, before any page code ran in it
+    uint32_t initialDoc = 0;
+    std::string checkpointBaseline;
   };
   std::vector<FrameWindow> windows;
   uint64_t windowsCreated = 0;
+  // (task 5da5c) the checkpoint baseline script (src/checkpoint/baseline.js) a page opted in to
+  // checkpoints runs in each window it makes (mrt_js_checkpoint_set_window_script); empty otherwise
+  std::string checkpointWindowScript;
   // The JS half of the bindings, evaluated in every window (Page::with_global, Page::load_bridge).
   std::string preludeSource, bridgeSource;
   // Each compiled once for the frame windows (task dcb24: compiling both for every new <iframe> took
@@ -9022,6 +9030,8 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "mutationObservers", DebuggerGlobal_mutationObservers, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "customElementState", DebuggerGlobal_customElementState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "blobURLState", DebuggerGlobal_blobURLState, 0, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "checkpointWindows", DebuggerGlobal_checkpointWindows, 0, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "checkpointRealmOf", DebuggerGlobal_checkpointRealmOf, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;
@@ -9568,6 +9578,30 @@ static uint32_t WindowDocumentOfTree(uint32_t aNode) {
   return mrt_dom_kind(tJs->host, aNode) == KIND_DOCUMENT && WindowGlobalForDoc(aNode) ? aNode : 0;
 }
 
+// (task 5da5c) The checkpoint baseline of a window just made on a page opted in to checkpoints: the
+// baseline script run through the window's __mrtDebuggerEval, its result kept with the window (an
+// empty string when it failed, which refuses a later save). Runs before any page code in the window,
+// as checkpoint::prepare runs before the page's.
+static void RecordWindowBaseline(JSContext* cx, JS::HandleObject global, MrtJs::FrameWindow& w) {
+  MrtJs* js = tJs;
+  size_t index = size_t(&w - js->windows.data());
+  std::string result;
+  {
+    JSAutoRealm ar(cx, global);
+    JS::RootedValue fn(cx), rval(cx);
+    JS::RootedString src(cx, JS_NewStringCopyN(cx, js->checkpointWindowScript.data(), js->checkpointWindowScript.size()));
+    JS::RootedValueArray<1> argv(cx);
+    if (src) argv[0].setString(src);
+    if (!src || !JS_GetProperty(cx, global, "__mrtDebuggerEval", &fn) || !JS::Call(cx, global, fn, argv, &rval) ||
+        !ArgUTF8(cx, rval, result)) {
+      JS_ClearPendingException(cx);
+      result.clear();
+    }
+  }
+  // (`windows` may have grown meanwhile)
+  js->windows[index].checkpointBaseline = std::move(result);
+}
+
 // A window for frame `aFrame` with document `aDoc` and a global of `aOrigin` (its own compartment
 // unless a window of that origin exists, SelectZone), the bindings' JS half evaluated in it. A root
 // window (no frame here) is laid out at `aWidth` by `aHeight`; a frame's size comes from its parent's
@@ -9601,6 +9635,10 @@ static JSObject* CreateWindowGlobal(JSContext* cx, uint32_t aFrame, uint32_t aDo
   }
   EvaluateWindowScript(cx, js->preludeSource, "prelude.js", js->preludeStencil);
   EvaluateWindowScript(cx, js->bridgeSource, "bridge.js", js->bridgeStencil);
+  if (MrtJs::FrameWindow* w = FrameWindowOf(global)) {
+    w->initialDoc = aDoc;
+    if (!js->checkpointWindowScript.empty()) RecordWindowBaseline(cx, global, *w);
+  }
   return global;
 }
 
@@ -10633,6 +10671,115 @@ struct FixtureCensus {
 };
 }  // namespace
 
+// (task 5da5c) Why the page's frame windows refuse a checkpoint, or null when each is the open
+// window of a same-origin frame in this process, with a baseline recorded when it was made.
+static const char* CheckpointWindowsRefusal(MrtJs* js) {
+  JS::Compartment* page = JS::GetCompartment(*js->global);
+  for (auto& w : js->windows) {
+    if (w.closed) return "closed-window";
+    if (!w.frame) return "root-window";
+    if (JS::GetCompartment(*w.global) != page) return "cross-origin-window";
+    JSObject* proxy = js::ToWindowProxyIfWindow(*w.global);
+    if (proxy == *w.global) return "frame-without-window-proxy";
+    if (!js::GetProxyReservedSlot(proxy, 0).isUndefined()) return "remote-frame";
+    if (w.checkpointBaseline.empty()) return "frame-without-baseline";
+  }
+  return nullptr;
+}
+
+// (task 5da5c) The baseline script each new window runs on a page opted in to checkpoints.
+void mrt_js_checkpoint_set_window_script(MrtJs* js, const char* src, size_t len) { js->checkpointWindowScript.assign(src, len); }
+
+size_t mrt_js_checkpoint_window_count(MrtJs* js) { return js->windows.size(); }
+
+// (task 5da5c) Run `src` through window `realm`'s __mrtDebuggerEval (0 the page's window, i + 1 frame
+// window i): a debugger realm whose `target` is that window. Its result as UTF-8 text (empty if it
+// failed), valid until the next call on this thread.
+const char* mrt_js_checkpoint_window_eval(MrtJs* js, size_t realm, const char* src, size_t len, size_t* out_len) {
+  static thread_local std::string result;
+  result.clear();
+  JSContext* cx = js->cx;
+  if (realm <= js->windows.size()) {
+    JS::RootedObject global(cx, realm ? *js->windows[realm - 1].global : *js->global);
+    JSAutoRealm ar(cx, global);
+    JS::RootedValue fn(cx), rval(cx);
+    JS::RootedString text(cx, JS_NewStringCopyN(cx, src, len));
+    JS::RootedValueArray<1> argv(cx);
+    if (text) argv[0].setString(text);
+    if (!text || !JS_GetProperty(cx, global, "__mrtDebuggerEval", &fn) || !JS::Call(cx, global, fn, argv, &rval) ||
+        !ArgUTF8(cx, rval, result)) {
+      JS_ClearPendingException(cx);
+      result.clear();
+    }
+  }
+  MicrotaskCheckpoint(js);
+  *out_len = result.size();
+  return result.data();
+}
+
+// (task 5da5c) Frame window `i` (realm i + 1 of a checkpoint), as the writer records it. The strings
+// stay valid until the window list changes.
+struct MrtCheckpointWindow {
+  uint32_t doc, frame, initial_doc;
+  int32_t closed, secure, isolated;
+  uint64_t creation;
+  const char* origin;
+  size_t origin_len;
+  const char* baseline;
+  size_t baseline_len;
+};
+int mrt_js_checkpoint_window(MrtJs* js, size_t i, MrtCheckpointWindow* out) {
+  if (i >= js->windows.size()) return 0;
+  auto& w = js->windows[i];
+  JS::Realm* realm = JS::GetObjectRealmOrNull(*w.global);
+  auto* principal = static_cast<MrtPrincipals*>(JS::GetRealmPrincipals(realm));
+  static thread_local std::string origin;
+  origin = principal ? principal->origin : std::string("null");
+  bool isolated = false;
+  {
+    JSContext* cx = js->cx;
+    JS::RootedObject global(cx, *w.global);
+    JSAutoRealm ar(cx, global);
+    JS::RootedValue v(cx);
+    // (as CreateFrameWindow reads its parent's)
+    if (JS_GetProperty(cx, global, "crossOriginIsolated", &v)) isolated = JS::ToBoolean(v);
+    JS_ClearPendingException(cx);
+  }
+  *out = {w.doc, w.frame, w.initialDoc, w.closed, JS::GetIsSecureContext(realm) ? 1 : 0, isolated ? 1 : 0, w.creation,
+          origin.data(), origin.size(), w.checkpointBaseline.data(), w.checkpointBaseline.size()};
+  return 1;
+}
+
+// (task 5da5c) Make frame `frame`'s window again on a restored page, as CreateFrameWindow made it: a
+// global of `origin` with its WindowProxy, made with the document it was made with (`initial_doc`,
+// in the restored arena), then given its current document `doc` as a same-origin navigation does
+// (op 6), without the navigation's load. The windows are made in their saved order, so their
+// creation numbers keep their order. Returns 0 when the arguments name no such nodes.
+int mrt_js_checkpoint_open_window(MrtJs* js, uint32_t doc, uint32_t initial_doc, uint32_t frame, const char* origin, size_t origin_len,
+                                  int secure, int isolated) {
+  JSContext* cx = js->cx;
+  if (js->worker || !frame || !doc || !initial_doc || mrt_dom_kind(js->host, doc) != KIND_DOCUMENT ||
+      mrt_dom_kind(js->host, initial_doc) != KIND_DOCUMENT || !IsFrameElement(frame) || OpenWindowOfFrame(frame) ||
+      !WindowGlobalForDoc(mrt_dom_node_document(js->host, frame))) {
+    return 0;
+  }
+  for (auto& w : js->windows)
+    if (w.doc == doc || w.doc == initial_doc) return 0;
+  std::string o(origin, origin_len);
+  JS::RootedObject global(cx, CreateWindowGlobal(cx, frame, initial_doc, o, secure, isolated, 300, 150, true));
+  if (!global) {
+    JS_ClearPendingException(cx);
+    return 0;
+  }
+  MrtJs::FrameWindow* w = FrameWindowOf(global);
+  if (!w) return 0;
+  if (doc != initial_doc) {
+    mrt_dom_window_document_changed(js->host, w->doc, doc);
+    w->doc = doc;
+  }
+  return 1;
+}
+
 int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) { return mrt_js_checkpoint_census(js, 0, out); }
 
 // The census; with `timers`, pending timers do not refuse the page but are counted ("Timers\t<n>"):
@@ -10650,9 +10797,13 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
   if (JS::IsIncrementalGCInProgress(cx) || JS::IsGCScheduled(cx)) {
     return reject("gc-active-or-scheduled");
   }
-  if (js->worker || !js->frames.empty() || !js->windows.empty()) {
+  if (js->worker || !js->frames.empty()) {
     return reject("multiple-realms-or-worker");
   }
+  // Frame windows (task 5da5c): the open windows of same-origin frames, in the page's compartment,
+  // are saved; another origin's window, a closed one, a root window and a frame whose document runs
+  // in another process are not yet.
+  if (const char* why = CheckpointWindowsRefusal(js)) return reject(why);
   if (js->errors || JS_IsExceptionPending(cx)) return reject("script-error");
   // Observers are saved (task e39c6) when nothing waits for delivery: no records, transient
   // receivers or scheduled run (the microtask checkpoint before a task boundary delivers them), and
@@ -10818,7 +10969,8 @@ size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap) {
 // reflector. The writer deletes both before page code runs again.
 int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
   JSContext* cx = js->cx;
-  if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth) return 0;
+  // (task 5da5c: the reflectors of every window's nodes; same-origin frames share the compartment)
+  if (js->worker || !js->frames.empty() || js->callbackDepth || CheckpointWindowsRefusal(js)) return 0;
   JSAutoRealm realm(cx, *js->global);
   JS::RootedObject pairs(cx, JS::NewArrayObject(cx, 0));
   if (!pairs) return 0;
@@ -10868,13 +11020,34 @@ int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
 // (native_checkpoint.h). Only the loader's program runs while it is defined; it deletes it first.
 int mrt_js_checkpoint_stage_natives(MrtJs* js) {
   JSContext* cx = js->cx;
-  if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth) return 0;
+  if (js->worker || !js->frames.empty() || js->callbackDepth || CheckpointWindowsRefusal(js)) return 0;
+  // (task 5da5c) on each window, made in its realm: a maker makes its objects in the realm of the
+  // window whose natives are called
+  std::vector<JSObject*> globals{*js->global};
+  for (auto& w : js->windows) globals.push_back(*w.global);
+  JS::RootedObject global(cx);
+  for (size_t i = 0; i < globals.size(); i++) {
+    global = i ? *js->windows[i - 1].global : *js->global;
+    JSAutoRealm realm(cx, global);
+    JS::RootedObject natives(cx, JS_NewPlainObject(cx));
+    JS::RootedValue value(cx);
+    if (natives) value.setObject(*natives);
+    if (!natives || !JS_DefineFunctions(cx, natives, kCheckpointNatives) ||
+        !JS_DefineProperty(cx, global, "checkpointNatives", value, JSPROP_ENUMERATE)) {
+      JS_ClearPendingException(cx);
+      return 0;
+    }
+  }
+  // and the frame windows, as the page's scripts see them (their WindowProxies), in realm order
   JSAutoRealm realm(cx, *js->global);
-  JS::RootedObject natives(cx, JS_NewPlainObject(cx));
+  JS::RootedValueVector list(cx);
+  for (auto& w : js->windows) {
+    if (!list.append(JS::ObjectValue(*js::ToWindowProxyIfWindow(*w.global)))) return 0;
+  }
+  JS::RootedObject array(cx, JS::NewArrayObject(cx, list));
   JS::RootedValue value(cx);
-  if (natives) value.setObject(*natives);
-  if (!natives || !JS_DefineFunctions(cx, natives, kCheckpointNatives) ||
-      !JS_DefineProperty(cx, *js->global, "checkpointNatives", value, JSPROP_ENUMERATE)) {
+  if (array) value.setObject(*array);
+  if (!array || !JS_DefineProperty(cx, *js->global, "checkpointWindowList", value, JSPROP_ENUMERATE)) {
     JS_ClearPendingException(cx);
     return 0;
   }

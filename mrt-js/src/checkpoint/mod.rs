@@ -1,5 +1,5 @@
 //! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8, c280b, 0f662, 994bc,
-//! 67c73 and e39c6).
+//! 67c73, e39c6 and 5da5c).
 //!
 //! [`save`] writes a paused page to a disk image and [`restore`] makes a page from one in a fresh
 //! process. Nothing in the runtime calls them: an embedder opts in per page by calling [`prepare`]
@@ -31,6 +31,13 @@
 //! and records, custom element definitions, Blobs and the window's blob: URLs. A bridge page's
 //! image records the URL the bridge was loaded at; restore loads it there again, so the restored
 //! page talks to the restoring process's driver.
+//!
+//! Since task 5da5c a page may have same-origin frames: the open windows of its frame elements, which
+//! share its compartment. Each is a realm of the image (0 the page's window, `i + 1` frame window `i`).
+//! A window records its own baseline when it is made on a prepared page; the writer checks each
+//! window's globals, bootstrap and runtime state against its own, and saves each object with the
+//! realm that made it. Restore makes each frame's window again for its frame element, with the
+//! document it was made with and then its current one, before the graph.
 
 use crate::Page;
 use crate::mrt_style::mrt_dom::Dom;
@@ -42,9 +49,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 10;
+pub const FORMAT_VERSION: u64 = 11;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 8;
+pub const REGISTRY_VERSION: u64 = 9;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
 /// The tasks the writer names when it refuses native state it reaches: listeners of another window,
@@ -110,6 +117,52 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // the warning once per document of a preventDefault() a passive listener or handler ignored
     // (Gecko's Document::WarnOnceAbout)
     ("prelude.js warnedPassivePreventDefault", "save"),
+    // Frame windows (task 5da5c). Whether the window's document ever had a frame, which named access
+    // looks for frames by; each frame element's navigation state (prelude.js) and count of document
+    // loads (bridge.js), saved by element.
+    ("bridge.js hasFrames", "save"),
+    // the counts of the scripts a window's document ran (its frame's parsed ones, task 5da5c)
+    ("bridge.js scripts.inline", "save"),
+    ("bridge.js scripts.external", "save"),
+    ("bridge.js scripts.dynamic", "save"),
+    ("bridge.js scripts.failed", "save"),
+    ("bridge.js scripts.module", "save"),
+    ("bridge.js scripts.module_failed", "save"),
+    ("bridge.js scripts.module_fetch_failed", "save"),
+    ("bridge.js scripts.nomodule", "save"),
+    ("bridge.js scripts.not_js", "save"),
+    ("bridge.js scripts.fetch_failed", "save"),
+    ("prelude.js frameStates", "nodes"),
+    ("bridge.js crossFrameLoads", "nodes"),
+    // Registries of the windows, which making each window again fills again: their realms and native
+    // interfaces, animation event prototypes, histories, storage, screen and report windows,
+    // external objects and scheduler globals.
+    ("prelude.js realms", "rebuild"),
+    ("bridge.js shared.realms", "rebuild"),
+    ("prelude.js realmCount", "rebuild"),
+    ("bridge.js shared.realmCount", "rebuild"),
+    ("prelude.js nativeInterfaces", "rebuild"),
+    ("bridge.js shared.nativeInterfaces", "rebuild"),
+    ("prelude.js animationEventPrototypes", "rebuild"),
+    ("bridge.js shared.animationEventPrototypes", "rebuild"),
+    ("bridge.js histories", "rebuild"),
+    ("bridge.js shared.histories", "rebuild"),
+    ("bridge.js storageWindows", "rebuild"),
+    ("bridge.js shared.storageWindows", "rebuild"),
+    ("bridge.js externalOf", "rebuild"),
+    ("bridge.js shared.externalOf", "rebuild"),
+    ("bridge.js screenWindows", "rebuild"),
+    ("bridge.js shared.screenWindows", "rebuild"),
+    ("bridge.js reportWindows", "rebuild"),
+    ("bridge.js shared.reportWindows", "rebuild"),
+    ("bridge.js schedulerGlobals", "rebuild"),
+    ("bridge.js shared.schedulerGlobals", "rebuild"),
+    // the frames by name, a cache made again from the document
+    ("bridge.js namedFrames", "rebuild"),
+    // The windows' names (window.name, the browsing context's): saved per window as the graph's
+    // `name` through the window's own name getter, set again through its setter.
+    ("bridge.js contextNames", "windowNames"),
+    ("bridge.js shared.contextNames", "windowNames"),
     // bridge.js: the document's load state (Document.readyState, the load event's place)
     ("bridge.js readyState", "save"),
     ("bridge.js loadArmed", "save"),
@@ -177,6 +230,20 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
 ];
 
+/// Rules that apply to a frame window's runtime state before [`RUNTIME_RULES`] (task 5da5c). A frame
+/// window's state is compared with its own baseline, taken when the window was made with its initial
+/// about:blank; its document's load moved what these name.
+///   frameURL: the document's URL (bridge.js's pageURL), saved as its href; the loader gives it to the
+///     restored window's frameNavigated, which also sets the principal URL again
+pub const FRAME_RULES: &[(&str, &str)] = &[
+    ("bridge.js pageURL", "frameURL"),
+    ("bridge.js principalURL", "rebuild"),
+    ("bridge.js loadGeneration", "save"),
+];
+
+/// The most frame windows an image may have (task 5da5c).
+pub const MAX_WINDOWS: usize = 64;
+
 /// What a save does with a page-reached object a JS-written interface made (prelude.js's brands), by
 /// the interface: "save" saves it as an object record with its brand ("save; omit <names>": without
 /// those own properties, caches the runtime makes again); otherwise the reason it is refused. Interfaces not listed are refused for task [`RUNTIME_TASK`].
@@ -220,7 +287,8 @@ const APPLY: &str = include_str!("apply.js");
 const TABLES: &str = include_str!("tables.js");
 
 /// Page globals the writer and loader define while they run; never page state.
-const STAGING: &[&str] = &["checkpointReflectors", "checkpointAttrs", "checkpointNatives", "checkpointCells", "checkpointHandlers"];
+const STAGING: &[&str] =
+    &["checkpointReflectors", "checkpointAttrs", "checkpointNatives", "checkpointCells", "checkpointHandlers", "checkpointWindowList"];
 
 /// The bootstrap state of a page, recorded by [`prepare`] before page code runs.
 #[derive(Clone, Debug)]
@@ -425,15 +493,16 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::DEVICE_PART, "DevicePart", true, Policy::Save),
     // A DOMException is an Error whose state object is this class.
     entry(types::DOM_EXCEPTION, "DOMExceptionState", true, Policy::Save),
-    // The page realm's bootstrap. A reference to the window is the path ["%Window%"]; its
-    // listener list is saved. RealmBindings' interfaces are bootstrap paths, those made after the
-    // baseline checked by hash on restore.
+    // The page realm's bootstrap. A reference to the window is the path ["%Window%"] (a frame
+    // window's ["%Window%"] with its realm, task 5da5c); its listener list is saved. RealmBindings'
+    // interfaces are bootstrap paths, those made after the baseline checked by hash on restore. Each
+    // frame window makes one of each again (admit).
     rebuild(16, "Window", Some(1)),
     // The census names the WindowProxy apart from the class it shares with scripted proxies.
     rebuild(17, "WindowProxy", Some(1)),
     reject(58, "Proxy", "scripted Proxy (task a6bb2)"),
-    // A page-compartment wrapper of another realm's object. The census counts the writer's
-    // debugger realm apart and refuses frames and workers, so one here is unexpected.
+    // A page-compartment wrapper of another compartment's object. The census counts the writer's
+    // debugger realm apart and refuses other origins' frames and workers, so one here is unexpected.
     reject(59, "CrossCompartmentWrapper", "cross-realm reference (task 5da5c)"),
     rebuild(18, "RealmBindings", Some(1)),
     // The window's registry; its definitions are the graph's `customElements` (task e39c6). Reactions
@@ -632,6 +701,8 @@ fn debugger_eval(page: &mut Page, script: &str, filename: &str) -> String {
 /// carries. Call it after making the page and before any page code runs; a page saved without
 /// it is refused. Costs a walk of the built-ins (about 10 ms).
 pub fn prepare(page: &mut Page) -> Result<(), Error> {
+    // (task 5da5c) each window the page makes from now on records its own baseline when it is made
+    page.checkpoint_set_window_script(&window_script());
     let result = debugger_eval(page, &format!("({BASELINE})({BOOTSTRAP}, {RUNTIME})"), "checkpoint-prepare");
     let (json, runtime) = split_baseline(&result).ok_or(Error::Ineligible("bootstrap baseline failed".into()))?;
     let hash = hash(&json);
@@ -642,6 +713,19 @@ pub fn prepare(page: &mut Page) -> Result<(), Error> {
     Ok(())
 }
 
+/// The baseline script a window runs when it is made (task 5da5c): the same as the page's.
+fn window_script() -> String {
+    format!("({BASELINE})({BOOTSTRAP}, {RUNTIME})")
+}
+
+/// A frame window's baseline as the writer takes it, {base, runtime}, and the hash of its base, which
+/// the image carries; None when the window recorded none.
+fn window_baseline(window: &crate::CheckpointWindow) -> Option<(Value, String)> {
+    let (base, runtime) = split_baseline(&window.baseline)?;
+    let hash = hash(&base);
+    Some((json!({ "base": serde_json::from_str::<Value>(&base).ok()?, "runtime": serde_json::from_str::<Value>(&runtime).ok()? }), hash))
+}
+
 /// The census of a page whose bootstrap just ran, per class. Admission counts only what the page
 /// holds beyond it, for every class.
 fn bootstrap_census(page: &mut Page) -> Result<HashMap<String, usize>, Error> {
@@ -650,8 +734,8 @@ fn bootstrap_census(page: &mut Page) -> Result<HashMap<String, usize>, Error> {
 }
 
 /// What the writer needs: record type IDs, limits, staging names, the tasks it names in
-/// refusals, and the preserved reflectors.
-fn writer_spec(preserved: &[u32]) -> Value {
+/// refusals, the preserved reflectors, and the frame windows' baselines (task 5da5c).
+fn writer_spec(preserved: &[u32], windows: &[Value]) -> Value {
     json!({
         "types": record_types(),
         "limits": {
@@ -670,6 +754,7 @@ fn writer_spec(preserved: &[u32]) -> Value {
         "staging": STAGING,
         "preserved": preserved,
         "runtime": runtime_spec(),
+        "windows": windows,
     })
 }
 
@@ -679,6 +764,7 @@ fn runtime_spec() -> Value {
         "files": RUNTIME_FILES,
         "rules": RUNTIME_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "interfaces": INTERFACE_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        "frameRules": FRAME_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
     })
 }
 
@@ -776,18 +862,26 @@ fn census_counts(report: &str) -> Vec<(&str, usize)> {
 /// its count. `saved` is how many instances of each Save class the writer recorded. `base` is the
 /// baseline's census: what the bootstrap made, which the restore's bootstrap makes again, is not
 /// page state and counts for no class.
-fn admit(counts: &[(&str, usize)], base: &HashMap<String, usize>, saved: impl Fn(&str) -> Option<usize>) -> Result<(), Error> {
+/// `windows` frame windows (task 5da5c) each made what a page window's bootstrap makes, and a
+/// WindowProxy: their counts are allowed as the page's are.
+fn admit(
+    counts: &[(&str, usize)],
+    base: &HashMap<String, usize>,
+    windows: usize,
+    saved: impl Fn(&str) -> Option<usize>,
+) -> Result<(), Error> {
     for &(class, count) in counts {
         let Some(entry) = registry_entry(class).filter(|entry| entry.native) else {
             continue;
         };
-        let count = count.saturating_sub(base.get(class).copied().unwrap_or(0));
+        let made = base.get(class).copied().unwrap_or(0) * (1 + windows) + if class == "WindowProxy" { windows } else { 0 };
+        let count = count.saturating_sub(made);
         if count == 0 {
             continue;
         }
         let limit = match entry.policy {
             Policy::Reject(why) => return Err(Error::Ineligible(format!("unsupported native state: {why}"))),
-            Policy::Rebuild { bootstrap } => bootstrap,
+            Policy::Rebuild { bootstrap } => bootstrap.map(|n| n * (1 + windows)),
             Policy::Save => saved(class),
         };
         if limit.is_some_and(|limit| count > limit) {
@@ -834,7 +928,19 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         }
     }
     let counts = census_counts(&census);
-    admit(&counts, &baseline.census, |_| None)?;
+    // (task 5da5c) the frame windows the census admitted, each with the baseline it recorded
+    let windows = page.checkpoint_windows();
+    let mut window_specs = Vec::new();
+    let mut window_hashes = Vec::new();
+    for window in &windows {
+        let (spec, hash) = window_baseline(window).ok_or(Error::Ineligible("frame window baseline failed".into()))?;
+        window_specs.push(spec);
+        window_hashes.push(hash);
+    }
+    if windows.len() > MAX_WINDOWS {
+        return Err(Error::Ineligible("too many frame windows".into()));
+    }
+    admit(&counts, &baseline.census, windows.len(), |_| None)?;
 
     // The JS realm walk, through the debugger. The native hook stages the live reflectors by node
     // ID and the preserved Attrs; page code never runs while they are defined.
@@ -843,7 +949,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     let result = if staged {
         let capture = format!(
             "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME})",
-            writer_spec(&preserved),
+            writer_spec(&preserved, &window_specs),
             baseline.json,
             baseline.runtime
         );
@@ -862,7 +968,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     }
     // Every instance of a saved native class the census found must be one the writer saved.
     let saved = &result["counts"];
-    admit(&counts, &baseline.census, |class| match class {
+    admit(&counts, &baseline.census, windows.len(), |class| match class {
         "Node" => None,
         _ => Some(saved[class].as_u64().unwrap_or(0) as usize),
     })?;
@@ -883,6 +989,11 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
             "hashes": result["bootstrap"]["hashes"],
         },
         "graph": graph,
+        // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
+        "windows": windows.iter().zip(&window_hashes).map(|(w, hash)| json!({
+            "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
+            "isolated": w.isolated, "base": hash,
+        })).collect::<Vec<_>>(),
         "host": page.host_mut().checkpoint_state(),
         "arena": page.dom().to_bytes(),
     });
@@ -916,6 +1027,10 @@ struct Image {
     lexicals: Vec<String>,
     /// The function sources, for the parse check.
     sources: Vec<String>,
+    /// (task 5da5c) the frame windows, in realm order: how to make each again and the hash of its
+    /// bootstrap, and its state
+    windows: Vec<(crate::CheckpointWindow, String)>,
+    frames: Vec<FrameChecked>,
 }
 
 /// Restore the page saved at `path` (opt-in; in a fresh process, or any process of the same build).
@@ -936,6 +1051,9 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
             return Err(Error::Rejected("bridge failed"));
         }
     }
+    // (task 5da5c) the frame windows made below, as each one the restored page makes later, record
+    // their baselines when made
+    page.checkpoint_set_window_script(&window_script());
     // The new page's baseline and the image check share one debugger realm. Between them, the
     // interfaces the source page named by script after its baseline are made again (makeInterface);
     // the check then hashes them with the other names made since the baseline. Then the runtime
@@ -978,6 +1096,39 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         page.eval(&format!("__mrt.setClock({clock})"), "checkpoint-restore");
     }
     page.checkpoint_baseline = Some(baseline);
+    // (task 5da5c) The frame windows, in realm order: each made again for its frame element with the
+    // document it was made with, then given its current document; its new baseline must hash as the
+    // source window's did. Its document's URL goes to its runtime as a frame navigation tells it
+    // (frameNavigated), then the check and the runtime bindings as for the page's window.
+    for (i, ((window, base), frame)) in image.windows.iter().zip(&image.frames).enumerate() {
+        if !page.checkpoint_open_window(window) {
+            return Err(Error::Rejected("invalid frame window"));
+        }
+        let made = page.checkpoint_windows().get(i).cloned().ok_or(Error::Rejected("invalid frame window"))?;
+        let (spec, hash) = window_baseline(&made).ok_or(Error::Rejected("incompatible bootstrap"))?;
+        if &hash != base {
+            return Err(Error::Rejected("incompatible bootstrap"));
+        }
+        let script = format!(
+            "(() => {{ target.__mrt.frameNavigated({}); const made = {}; const lazy = {}; lazy.forEach(makeInterface); \
+             const check = ({CHECK})({BOOTSTRAP}, made, lazy, {}, []); \
+             const applied = check === 'ok' && ({APPLY})({RUNTIME}, made, {}); \
+             return JSON.stringify({{check, applied}}); }})()",
+            json!(frame.url),
+            spec["base"],
+            frame.lazy,
+            frame.hashes,
+            frame.window.runtime
+        );
+        let result: Value =
+            serde_json::from_str(&page.checkpoint_window_eval(i + 1, &script)).map_err(|_| Error::Rejected("incompatible bootstrap"))?;
+        if result["check"] != "ok" {
+            return Err(Error::Rejected("incompatible bootstrap"));
+        }
+        if result["applied"] != true {
+            return Err(Error::Rejected("incompatible runtime state"));
+        }
+    }
     if !image.lexicals.is_empty() && !page.eval(&format!("let {};", image.lexicals.join(", ")), "checkpoint-restore") {
         return Err(Error::Rejected("invalid graph"));
     }
@@ -991,8 +1142,18 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
         return Err(Error::Rejected("invalid graph"));
     }
-    // The runtime's tables keyed by nodes, now that the nodes and values exist (tables.js).
-    let script = format!("({TABLES})({RUNTIME}, {}, {})", base_json, image.tables);
+    // The runtime's tables keyed by nodes, now that the nodes and values exist (tables.js): each frame
+    // window's (task 5da5c), then the page's.
+    for (i, frame) in image.frames.iter().enumerate() {
+        let made = page.checkpoint_windows().get(i).cloned().ok_or(Error::Rejected("invalid frame window"))?;
+        let (spec, _) = window_baseline(&made).ok_or(Error::Rejected("incompatible bootstrap"))?;
+        let script = format!("({TABLES})({RUNTIME}, {}, {}, true)", spec["base"], frame.window.tables);
+        if page.checkpoint_window_eval(i + 1, &script) != "true" {
+            page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
+            return Err(Error::Rejected("incompatible runtime state"));
+        }
+    }
+    let script = format!("({TABLES})({RUNTIME}, {}, {}, false)", base_json, image.tables);
     let tables = debugger_eval(&mut page, &script, "checkpoint-tables");
     page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
     if tables != "true" {
@@ -1051,6 +1212,26 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
     };
     let graph = &image["graph"];
     let checked = validate_graph(graph)?;
+    // (task 5da5c) the frame windows: one per frame state, each a frame element's window with its own
+    // documents; the arena check below finds whether the nodes are such
+    let listed = image["windows"].as_array().filter(|w| w.len() == checked.frames.len()).ok_or_else(|| Rejected("invalid image"))?;
+    let mut windows = Vec::new();
+    for w in listed {
+        let node = |key: &str| w[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 1).ok_or(Rejected("invalid image"));
+        let window = crate::CheckpointWindow {
+            doc: node("doc")?,
+            frame: node("frame")?,
+            initial_doc: node("initialDoc")?,
+            closed: false,
+            secure: w["secure"].as_bool().ok_or(Rejected("invalid image"))?,
+            isolated: w["isolated"].as_bool().ok_or(Rejected("invalid image"))?,
+            creation: 0,
+            origin: w["origin"].as_str().filter(|o| !o.is_empty() && o.len() <= MAX_NAME_BYTES).ok_or(Rejected("invalid image"))?.to_string(),
+            baseline: String::new(),
+        };
+        let base = w["base"].as_str().filter(|b| b.len() == 16).ok_or(Rejected("invalid image"))?.to_string();
+        windows.push((window, base));
+    }
     let bytes: Vec<u8> =
         serde_json::from_value(image["arena"].clone()).map_err(|_| Rejected("invalid DOM arena"))?;
     // Cap the arena's header counts by its size before the shared decoder allocates.
@@ -1073,6 +1254,8 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
         graph: serde_json::to_string(&graph).unwrap(),
         lexicals: checked.lexicals,
         sources: checked.sources,
+        windows,
+        frames: checked.frames,
     })
 }
 
@@ -1083,6 +1266,23 @@ struct Checked {
     runtime: Value,
     tables: Value,
     clock: Option<f64>,
+    frames: Vec<FrameChecked>,
+}
+
+/// A window's own state, as [`validate_graph`] found it.
+struct WindowChecked {
+    lexicals: Vec<String>,
+    runtime: Value,
+    tables: Value,
+    clock: Option<f64>,
+}
+
+/// A frame window's state (task 5da5c): its own, its document's URL and its bootstrap.
+struct FrameChecked {
+    url: String,
+    lazy: Value,
+    hashes: Value,
+    window: WindowChecked,
 }
 
 /// A runtime slot's rule name: its key without its scope's line and depth (capture.js ruleKey).
@@ -1361,6 +1561,15 @@ fn validate_query(
 fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     use Error::Rejected;
     let invalid = || Rejected("invalid graph");
+    // (task 5da5c) the frame windows' states, realms 1 to `frame_count`
+    let frames = graph["frames"].as_array().filter(|f| f.len() <= MAX_WINDOWS).ok_or_else(invalid)?;
+    let frame_count = frames.len() as u64;
+    let realm_of = |v: &Value| -> Result<u64, Error> {
+        match v {
+            Value::Null => Ok(0),
+            v => v.as_u64().filter(|&r| r >= 1 && r <= frame_count).ok_or_else(invalid),
+        }
+    };
     let records = graph["records"].as_array().ok_or_else(invalid)?;
     let count = records.len();
     if count > MAX_RECORDS {
@@ -1396,6 +1605,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         let ok = match (v.first().and_then(Value::as_str), v.len()) {
             (Some("r"), 2) => return reference(&v[1], &object_type).map(|_| ()),
             (Some("i"), 2) => path(&v[1]),
+            // (a frame window's built-in: its realm, task 5da5c)
+            (Some("i"), 3) => path(&v[1]) && v[2].as_u64().is_some_and(|r| r >= 1 && r <= frame_count),
             _ if object => false,
             (Some("u" | "z"), 1) => true,
             (Some("b"), 2) => v[1].is_boolean(),
@@ -1461,6 +1672,12 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     for (id, record) in records.iter().enumerate() {
         let kind = types_of[id];
         let native = types::is_native(kind);
+        // (task 5da5c) the window whose realm makes it: none for a node or a listener list, which
+        // the restored DOM's windows make
+        let realm = realm_of(record.get("realm").unwrap_or(&Value::Null))?;
+        if record.get("realm").is_some() && (realm == 0 || kind == types::NODE || kind == types::LISTENER) {
+            return Err(invalid());
+        }
         let with_object = |record: &Value| -> Result<(), Error> {
             prototype(&record["proto"], native)?;
             if !record["extensible"].is_boolean() {
@@ -1510,6 +1727,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         Some(id)
                     }
                     (Some("i"), 2) if target[1] == json!(["%Window%"]) => None,
+                    (Some("i"), 3) if target[1] == json!(["%Window%"]) => Some(count + realm_of(&target[2]).map(|r| r as usize)?),
                     _ => return Err(invalid()),
                 };
                 if !listener_targets.insert(key) {
@@ -1533,7 +1751,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         value(&item[1], true)?;
                     }
                     let id = item[3].as_u64().filter(|&id| id > last && id <= next_id);
-                    if id.is_none() || !item[4].is_boolean() {
+                    // (the incumbent: true the page's window, false none, or a frame window's realm)
+                    if id.is_none() || !(item[4].is_boolean() || item[4].as_u64().is_some_and(|r| r >= 1 && r <= frame_count)) {
                         return Err(invalid());
                     }
                     last = id.unwrap();
@@ -1716,7 +1935,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let strict = record["strict"].as_bool().ok_or_else(invalid)?;
                 if !record["env"].is_null() {
                     let env = reference(&record["env"], &|t| t == types::ENVIRONMENT)?;
-                    if records[env]["strict"].as_bool() != Some(strict) {
+                    // (task 5da5c: a scope of its own window)
+                    if records[env]["strict"].as_bool() != Some(strict) || realm_of(&records[env]["realm"]).ok() != Some(realm) {
                         return Err(invalid());
                     }
                 }
@@ -1747,8 +1967,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 strict_of.insert(id, strict);
                 if !record["parent"].is_null() {
                     let parent = reference(&record["parent"], &|t| t == types::ENVIRONMENT)?;
-                    // Strictness only grows inward.
-                    if records[parent]["strict"].as_bool() == Some(true) && !strict {
+                    // Strictness only grows inward; a scope's parent is of its window (task 5da5c).
+                    if (records[parent]["strict"].as_bool() == Some(true) && !strict) ||
+                        realm_of(&records[parent]["realm"]).ok() != Some(realm)
+                    {
                         return Err(invalid());
                     }
                 }
@@ -1801,79 +2023,114 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
-    // Globals: own properties of the window; lexical bindings: declared names.
-    let globals = graph["globals"].as_array().ok_or_else(invalid)?;
-    properties(&graph["globals"])?;
-    if globals.iter().any(|g| STAGING.contains(&g[0].as_str().unwrap_or_default())) {
-        return Err(invalid());
-    }
-    let lexicals = graph["lexicals"].as_array().filter(|l| l.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
-    let mut lexical_names = Vec::new();
-    for binding in lexicals {
-        let pair = binding.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
-        let name = pair[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
-        if lexical_names.iter().any(|n| n == name) {
+    // A window's own state (task 5da5c: the page's, then each frame's): its globals (own properties of
+    // the window), global lexical bindings (declared names), the runtime bindings the "save" rules
+    // saved, its clock, and its runtime tables.
+    let window_state = |state: &Value, frame: bool| -> Result<WindowChecked, Error> {
+        // Globals: own properties of the window; lexical bindings: declared names.
+        let globals = state["globals"].as_array().ok_or_else(invalid)?;
+        properties(&state["globals"])?;
+        if globals.iter().any(|g| STAGING.contains(&g[0].as_str().unwrap_or_default())) {
             return Err(invalid());
         }
-        value(&pair[1], false)?;
-        lexical_names.push(name.to_string());
-    }
+        let lexicals = state["lexicals"].as_array().filter(|l| l.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+        let mut lexical_names = Vec::new();
+        for binding in lexicals {
+            let pair = binding.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+            let name = pair[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
+            if lexical_names.iter().any(|n| n == name) {
+                return Err(invalid());
+            }
+            value(&pair[1], false)?;
+            lexical_names.push(name.to_string());
+        }
 
-    // The runtime bindings the "save" rules saved: [key, primitive], each key once, and the clock.
-    let runtime = graph["runtime"].as_array().filter(|r| r.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
-    let mut keys = HashSet::new();
-    for item in runtime {
-        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
-        let key = pair[0].as_str().filter(|k| k.len() <= MAX_NAME_BYTES && keys.insert(*k)).ok_or_else(invalid)?;
-        let name = runtime_rule_name(key);
-        if !RUNTIME_RULES.iter().any(|&(rule, policy)| policy == "save" && rule == name) ||
-            !(pair[1].is_boolean() || pair[1].is_number() || pair[1].as_str().is_some_and(|s| s.len() <= MAX_NAME_BYTES))
-        {
-            return Err(invalid());
-        }
-    }
-    let clock = match &graph["clock"] {
-        Value::Null => None,
-        v => Some(v.as_f64().filter(|c| c.is_finite() && *c >= 0.0).ok_or_else(invalid)?),
-    };
-
-    // The runtime tables (task 0f662): [name, class, entries], a "nodes" rule's name each once; an
-    // entry's key a node record, its value a primitive or a record ("v") or a plain object's
-    // primitive properties ("o"); a set's entries the key alone.
-    let tables = graph["tables"].as_array().filter(|t| t.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
-    let mut names = HashSet::new();
-    for table in tables {
-        let table = table.as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
-        let name = table[0].as_str().filter(|n| names.insert(*n)).ok_or_else(invalid)?;
-        if !RUNTIME_RULES.iter().any(|&(rule, policy)| policy == "nodes" && rule == name) {
-            return Err(invalid());
-        }
-        let set = match table[1].as_str() {
-            Some("Map" | "WeakMap") => false,
-            Some("Set" | "WeakSet") => true,
-            _ => return Err(invalid()),
-        };
-        let entries = table[2].as_array().filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        // The runtime bindings the "save" rules saved: [key, primitive], each key once, and the clock.
+        let runtime = state["runtime"].as_array().filter(|r| r.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
         let mut keys = HashSet::new();
-        for item in entries {
-            let item = item.as_array().ok_or_else(invalid)?;
-            let key = reference(item.first().unwrap_or(&Value::Null), &|t| t == types::NODE)?;
-            if !keys.insert(key) || item.len() != if set { 1 } else { 3 } {
-                return Err(invalid());
-            }
-            if set {
-                continue;
-            }
-            match item[1].as_str() {
-                Some("v") => value(&item[2], false)?,
-                Some("o") => properties_primitive(&item[2], &value)?,
-                _ => return Err(invalid()),
-            }
-            // (a value is a record, not a path: the loader takes it from the made objects)
-            if item[2].get(0) == Some(&json!("i")) {
+        for item in runtime {
+            let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+            let key = pair[0].as_str().filter(|k| k.len() <= MAX_NAME_BYTES && keys.insert(*k)).ok_or_else(invalid)?;
+            let name = runtime_rule_name(key);
+            let rules = RUNTIME_RULES.iter().chain(if frame { FRAME_RULES } else { &[] });
+            if !rules.clone().any(|&(rule, policy)| policy == "save" && rule == name) ||
+                !(pair[1].is_boolean() || pair[1].is_number() || pair[1].as_str().is_some_and(|s| s.len() <= MAX_NAME_BYTES))
+            {
                 return Err(invalid());
             }
         }
+        let clock = match &state["clock"] {
+            Value::Null => None,
+            v => Some(v.as_f64().filter(|c| c.is_finite() && *c >= 0.0).ok_or_else(invalid)?),
+        };
+
+        // The runtime tables (task 0f662): [name, class, entries], a "nodes" rule's name each once; an
+        // entry's key a node record, its value a primitive or a record ("v") or a plain object's
+        // primitive properties ("o"); a set's entries the key alone.
+        let tables = state["tables"].as_array().filter(|t| t.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+        let mut names = HashSet::new();
+        for table in tables {
+            let table = table.as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
+            let name = table[0].as_str().filter(|n| names.insert(*n)).ok_or_else(invalid)?;
+            if !RUNTIME_RULES.iter().any(|&(rule, policy)| policy == "nodes" && rule == name) {
+                return Err(invalid());
+            }
+            let set = match table[1].as_str() {
+                Some("Map" | "WeakMap") => false,
+                Some("Set" | "WeakSet") => true,
+                _ => return Err(invalid()),
+            };
+            let entries = table[2].as_array().filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+            let mut keys = HashSet::new();
+            for item in entries {
+                let item = item.as_array().ok_or_else(invalid)?;
+                let key = reference(item.first().unwrap_or(&Value::Null), &|t| t == types::NODE)?;
+                if !keys.insert(key) || item.len() != if set { 1 } else { 3 } {
+                    return Err(invalid());
+                }
+                if set {
+                    continue;
+                }
+                match item[1].as_str() {
+                    Some("v") => value(&item[2], false)?,
+                    Some("o") => properties_primitive(&item[2], &value)?,
+                    _ => return Err(invalid()),
+                }
+                // (a value is a record, not a path: the loader takes it from the made objects)
+                if item[2].get(0) == Some(&json!("i")) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(WindowChecked { lexicals: lexical_names, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
+    };
+    let top = window_state(graph, false)?;
+    let mut frame_states = Vec::new();
+    for frame in frames {
+        let checked = window_state(frame, true)?;
+        // its document's URL, and its bootstrap: the globals made since its baseline and their hashes
+        let url = frame["url"].as_str().filter(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES).ok_or_else(invalid)?;
+        let lazy = frame["bootstrap"]["lazy"].as_array().ok_or_else(invalid)?;
+        let hashes = frame["bootstrap"]["hashes"].as_object().ok_or_else(invalid)?;
+        if lazy.len() > MAX_PROPERTIES || hashes.len() != lazy.len() || !lazy.iter().all(|name| {
+            name.as_str().is_some_and(|name| name.len() <= MAX_NAME_BYTES && hashes.get(name).is_some_and(Value::is_string))
+        }) {
+            return Err(invalid());
+        }
+        match &frame["selection"] {
+            Value::Null => {}
+            Value::Object(selection) => {
+                let fields = ["type", "text", "anchor", "anchorOffset", "focus", "focusOffset", "range"];
+                if selection.len() != fields.len() {
+                    return Err(invalid());
+                }
+                for field in fields {
+                    value(selection.get(field).ok_or_else(invalid)?, false)?;
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        frame_states.push(FrameChecked { url: url.to_string(), lazy: Value::Array(lazy.clone()), hashes: Value::Object(hashes.clone()), window: checked });
     }
     // The event handler tables (task 994bc): [target, [[name, kind, payload]...]], each target once (a
     // node, an EventTarget, an object an EventTarget constructor branded, or the window), each name
@@ -1882,8 +2139,11 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut handler_targets = HashSet::new();
     for item in handlers {
         let item = item.as_array().filter(|i| i.len() == 2).ok_or_else(invalid)?;
-        let target = item[0].as_array().filter(|t| t.len() == 2).ok_or_else(invalid)?;
+        let target = item[0].as_array().filter(|t| t.len() == 2 || t.len() == 3).ok_or_else(invalid)?;
         let key = match target[0].as_str() {
+            // (a frame window, task 5da5c)
+            Some("i") if target.len() == 3 && target[1] == json!(["%Window%"]) => Some(count + realm_of(&target[2])? as usize),
+            _ if target.len() == 3 => return Err(invalid()),
             Some("r") => {
                 let id = reference(&target[1], &|t| {
                     t == types::NODE || t == types::EVENT_TARGET || t == types::OBJECT || t == types::ABORT_SIGNAL
@@ -2060,5 +2320,5 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
-    Ok(Checked { lexicals: lexical_names, sources, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
+    Ok(Checked { lexicals: top.lexicals, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
 }

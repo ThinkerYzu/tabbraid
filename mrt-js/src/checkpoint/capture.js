@@ -3,6 +3,12 @@
 // boundary. Never calls page code: it reads the page through Debugger descriptors and
 // environments, and reads collections with this realm's built-ins.
 //
+// Frame windows (task 5da5c): the page's same-origin frames are realms of the image, 1 to n in the
+// order of checkpointWindows(), each checked against the baseline it recorded when it was made
+// (spec.windows). Each window's own roots, bootstrap, runtime state, Selection and name are taken as
+// the page's are; a record carries `realm` when another window's realm made it, and a path into a
+// frame's bootstrap is ["i", path, realm]. The graph's `frames` holds each frame window's state.
+//
 // Roots: the global properties and global lexical bindings the page added after the baseline,
 // the preserved node reflectors, Attrs and lists, the DOMImplementations of live documents, the
 // window's listeners, and the node and window targets of the runtime's event handler table (task
@@ -40,8 +46,10 @@
 
   // The runtime's state against the baseline's fingerprint. `isPage` tells the page's objects: those
   // saved, the reflectors, and functions of page scripts. Returns what the rules save.
-  function checkRuntime(isPage, isBuiltin, lazy, rules, tasks) {
-    const { tags, slots } = runtimeState(dbg, dbg.getDebuggees()[0], baseline.names, isPage, isBuiltin);
+  // (task 5da5c) once per window: `realm` its global, baseline and runtime fingerprint.
+  function checkRuntime(realm, isPage, isBuiltin, lazy, rules, tasks) {
+    const { baseline, runtimeBaseline } = realm;
+    const { tags, slots } = runtimeState(dbg, realm.global, baseline.names, isPage, isBuiltin);
     const scopeOf = key => key.slice(0, key.indexOf(" "));
     const baseScopes = new Set(Object.keys(runtimeBaseline).filter(key => !key.startsWith("g.")).map(scopeOf));
     const saved = [];
@@ -68,7 +76,7 @@
       if (before === undefined && !holdsPage && list.every(slot => slot.value instanceof Debugger.Object && isBuiltin(slot.value))) {
         continue;
       }
-      const rule = ruleOf(rules, key);
+      const rule = (realm.index && ruleOf(spec.runtime.frameRules, key)) || ruleOf(rules, key);
       const name = ruleKey(key);
       if (!rule && !holdsPage && before === undefined) {
         // Made after the baseline: an interface the page named (made again by the loader) or a
@@ -83,6 +91,8 @@
         }
       }
       if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "handlers" || rule === "timers") continue;
+      // (a frame window's document URL, read below; the windows' names, read by their getters)
+      if ((rule === "frameURL" || rule === "windowNames") && !holdsPage) continue;
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -97,7 +107,17 @@
       throw new Error((holdsPage ? "runtime state holding a page object: " : "runtime state ") +
         name.replace(/(\{\}|\[\])+$/, "") + " (task " + tasks.runtime + ")");
     }
-    return { runtime: saved, clock };
+    // (task 5da5c) a frame window's document URL: bridge.js's pageURL, a URL of its own class, read
+    // through that class's href getter (a built-in of the window's bootstrap, unchanged)
+    let frameURL = null;
+    if (realm.index) {
+      const keys = [...slots.keys()].filter(key => ruleKey(key) === "bridge.js pageURL");
+      const url = keys.length === 1 && slots.get(keys[0]).length === 1 ? slots.get(keys[0])[0].value : undefined;
+      const href = url instanceof Debugger.Object ? url.getProperty("href") : null;
+      if (!href || typeof href.return !== "string" || href.return.length > spec.limits.string) throw new Error("frame document URL");
+      frameURL = href.return;
+    }
+    return { runtime: saved, clock, frameURL };
   }
   // A runtime slot's key without the line and depth of its scope ("bridge.js readyState"), as the
   // rules name it.
@@ -140,10 +160,35 @@
       const desc = object.getOwnPropertyDescriptor(name);
       return desc ? desc.value : undefined;
     };
-
-    // Built-ins: unchanged since the baseline, and named by path.
-    const baselineNames = new Set(baseline.names);
     const staging = new Set(spec.staging);
+
+    // The windows (task 5da5c): realm 0 the page's, realm i + 1 frame window i, each with the baseline
+    // recorded when it was made. Same-origin frames share the page's compartment, so one walk reaches
+    // all; each object is saved with the realm it was made in, and each window's own state (globals,
+    // runtime state, bootstrap) is checked against its own baseline.
+    const frameGlobals = Array.from(checkpointWindows());
+    if (frameGlobals.length !== spec.windows.length) throw new Error("frame windows changed");
+    const realms = [{ index: 0, global, baseline, runtimeBaseline }].concat(frameGlobals.map((raw, i) => ({
+      index: i + 1, global: dbg.addDebuggee(raw), baseline: spec.windows[i].base, runtimeBaseline: spec.windows[i].runtime })));
+    const realmByGlobal = new Map(realms.map(realm => [realm.global, realm]));
+    // The realm an object was made in (the debugger realm's checkpointRealmOf); refused for any other
+    // global (a window that was closed).
+    const realmOf = object => {
+      const realm = realms[checkpointRealmOf(object.unsafeDereference())];
+      if (!realm) throw new Error("object of another window (task " + spec.tasks.frames + ")");
+      return realm;
+    };
+    for (const realm of realms) Object.assign(realm, bootstrapOf(realm));
+    // The bootstrap objects of every window, by path and realm.
+    const table = new Map();
+    for (const realm of realms) for (const [object, path] of realm.table) table.set(object, realm.index ? [path, realm.index] : [path]);
+    const intrinsicValue = entry => ["i"].concat(entry);
+    const { lazy, hashes } = realms[0];
+
+    // A window's built-ins: unchanged since its baseline, and named by path.
+    function bootstrapOf(realm) {
+    const { global, baseline } = realm;
+    const baselineNames = new Set(baseline.names);
     const isLazy = name => {
       // A name the global resolves on first use, an interface the page touched since the baseline.
       const desc = global.getOwnPropertyDescriptor(name);
@@ -171,6 +216,8 @@
       if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name);
     }
     const lazy = late.filter(name => name in hashes);
+    return { table, hashes, lazy, added, late };
+    }
 
     // Node IDs of the live reflectors and the preserved Attrs, staged by the native writer hook.
     const nodeIds = new Map();
@@ -232,15 +279,19 @@
     const counted = name => { counts[name] = (counts[name] || 0) + 1; };
     // The window's Selection (task 67c73): bridge.js's `selection`, which its getSelection returns;
     // none on a page without the bridge.
-    const selectionObject = (() => {
-      const get = own(global, "getSelection");
-      const env = get instanceof Debugger.Object && get.script && isRuntimeScript(get.script) && get.environment;
-      const scope = env && env.find("selection");
-      const v = scope && scope.getVariable("selection");
-      return v instanceof Debugger.Object && v.class === "Selection" ? v : null;
-    })();
-    const selectionValue = ["i", ["%Selection%"]];
-    const windowValue = ["i", ["%Window%"]];
+    // (task 5da5c: each window's)
+    for (const realm of realms) {
+      realm.selection = (() => {
+        const get = own(realm.global, "getSelection");
+        const env = get instanceof Debugger.Object && get.script && isRuntimeScript(get.script) && get.environment;
+        const scope = env && env.find("selection");
+        const v = scope && scope.getVariable("selection");
+        return v instanceof Debugger.Object && v.class === "Selection" ? v : null;
+      })();
+    }
+    const selectionRealm = new Map(realms.filter(realm => realm.selection).map(realm => [realm.selection, realm.index]));
+    const selectionValue = r => r ? ["i", ["%Selection%"], r] : ["i", ["%Selection%"]];
+    const windowValue = r => r ? ["i", ["%Window%"], r] : ["i", ["%Window%"]];
     const lists = [];
     // (task e39c6) list objects -> their records; "<list record>:<entry id>" -> the signal record of a
     // listener added with one; signal records whose followers are resolved once the walk is done
@@ -287,22 +338,27 @@
 
     function reference(object) {
       if (ids.has(object)) return ["r", ids.get(object)];
-      if (table.has(object)) return ["i", table.get(object)];
+      if (table.has(object)) return intrinsicValue(table.get(object));
       // A reflector the graph reaches (ordinary or legacy): a node record, found again by node ID.
       if (nodeIds.has(object)) return ["r", nodeRecord(nodeIds.get(object), object)];
-      if (object === global || ((object.class === "Window" || object.class === "Proxy") &&
-          (nativeOf(object) || {}).kind === "window")) {
-        return windowValue;
+      // a window (task 5da5c: a frame's too, through its WindowProxy): its realm's path
+      if (realmByGlobal.has(object)) return windowValue(realmByGlobal.get(object).index);
+      if (object.class === "Window" || object.class === "Proxy") {
+        const native = nativeOf(object);
+        if (native && native.kind === "window") return windowValue(native.realm);
       }
       // the window's Selection (bridge.js's, made again by loading it; task 67c73): its state is the
       // graph's `selection`
-      if (object === selectionObject) return selectionValue;
+      if (selectionRealm.has(object)) return selectionValue(selectionRealm.get(object));
       // (a list or declaration is a native proxy, which the Debugger reports by its target's class)
       const listClass = object.isProxy || object.class === "Object" ? nativeClass(object.unsafeDereference()) : null;
       if (object.isProxy && !(listClass in types.lists)) throw later("scripted Proxy");
       const id = add(null);
       ids.set(object, id);
-      records[id] = listClass in types.lists ? collectionRecord(object, listClass) : record(object);
+      const realm = realmOf(object);
+      records[id] = listClass in types.lists ? collectionRecord(object, listClass) : record(object, realm);
+      // (task 5da5c) the window whose realm makes it again, when not the page's
+      if (realm.index) records[id].realm = realm.index;
       return ["r", id];
     }
 
@@ -371,6 +427,7 @@
         if (signal === true) throw new Error("listener abort follower without its signal");
         if (signal) entrySignals.set(index + ":" + id, signalRef(signal, "listener signal"));
         if (incumbent === "other") throw new Error("listener of another window (task " + tasks.frames + ")");
+        if (incumbent === "none") incumbent = false;
         if (type.length > limits.name) throw new Error("event type too long");
         // An event handler's place (task 994bc): no callback; dispatch runs the table's value.
         if (flags & 4) {
@@ -379,7 +436,8 @@
         }
         const cb = value(debuggee(callback));
         if (cb[0] !== "r" && cb[0] !== "i") throw new Error("listener callback is not an object");
-        return [type, cb, flags, id, incumbent === "window"];
+        // (the incumbent's realm, task 5da5c; true for the page's window, as before)
+        return [type, cb, flags, id, incumbent === 0 ? true : incumbent];
       });
     }
 
@@ -439,14 +497,14 @@
         lastModified: name === undefined ? null : lastModified });
     }
 
-    function record(object) {
+    function record(object, realm) {
       switch (object.class) {
       case "Object": return objectRecord(object);
       case "Array": return common(object, types.array);
-      case "Function": return functionRecord(object);
+      case "Function": return functionRecord(object, realm);
       case "ArrayBuffer": {
         if (object.getOwnPropertyNames().length || object.getOwnPropertySymbols().length ||
-            object.proto !== own(own(global, "ArrayBuffer"), "prototype") || !object.isExtensible()) {
+            object.proto !== own(own(realm.global, "ArrayBuffer"), "prototype") || !object.isExtensible()) {
           throw later("ArrayBuffer properties");
         }
         const buffer = object.unsafeDereference();
@@ -717,7 +775,7 @@
     }
 
     // A script function: its source text, environment and own properties.
-    function functionRecord(object) {
+    function functionRecord(object, realm) {
       if (object.isBoundFunction) throw later("bound function");
       if (object.script && object.script.source.introductionType === "eventHandler") return handlerFunctionRecord(object);
       if (object.isClassConstructor) throw later("class");
@@ -728,7 +786,7 @@
       const source = Function.prototype.toString.call(object.unsafeDereference());
       if (source.length > limits.source) throw new Error("function source too long");
       if (!isFunctionExpression(source)) throw later("method or accessor function " + object.name);
-      const env = environment(object.environment, scriptStrict(object.script));
+      const env = environment(object.environment, scriptStrict(object.script), realm.index);
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       // `this` and its relatives in an arrow function come from the enclosing function, which is
       // not restored as a function: refuse them under one.
@@ -875,13 +933,18 @@
     const allowedScopes = new Set(["function", "function body var", "lexical", "catch", "named lambda",
       "strict named lambda", "function lexical", "eval", "strict eval"]);
     const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-    function environment(env, topStrict) {
+    // (task 5da5c) `realm`: the window whose functions close over it; a scope is one window's.
+    function environment(env, topStrict, realm) {
       if (!env) return null;
       if (env.type === "declarative" && env.scopeKind === "global") return null;
       if (env.type !== "declarative" || !allowedScopes.has(env.scopeKind)) {
         throw later((env.scopeKind || env.type) + " scope");
       }
-      if (envIds.has(env)) return envIds.get(env);
+      if (envIds.has(env)) {
+        const known = envIds.get(env);
+        if (known !== null && (records[known].realm || 0) !== realm) throw new Error("scope shared by two windows");
+        return known;
+      }
       const names = env.names().filter(name => {
         if (name !== "arguments") return true;
         const bound = env.getVariable(name);
@@ -891,7 +954,7 @@
         }
         throw later("arguments object");
       });
-      const parent = environment(env.parent, topStrict);
+      const parent = environment(env.parent, topStrict, realm);
       const strict = (parent === null ? topStrict : records[parent].strict) || calleeStrict(env);
       // An empty scope is left out unless it makes its functions strict.
       if (!names.length && strict === (parent === null ? topStrict : records[parent].strict)) {
@@ -900,6 +963,7 @@
       }
       if (names.length > limits.bindings) throw new Error("too many bindings");
       const result = { type: types.environment, parent, strict, bindings: null };
+      if (realm) result.realm = realm;
       const id = add(result);
       envIds.set(env, id);
       result.bindings = names.map(name => {
@@ -974,6 +1038,13 @@
           runtimeTasks.push(id);
           continue;
         }
+        // (task 5da5c) the window whose timer it is: made again by that window's prelude.js
+        const win = field("win");
+        if (win instanceof Debugger.Object) {
+          const r = reference(win);
+          if (r[0] !== "i" || r[1][0] !== "%Window%") throw new Error("timer of another window");
+          if (r[2]) saved.realm = r[2];
+        }
         if (saved.kind !== "native" && saved.kind !== "frame" && saved.callback[0] !== "u" && saved.callback[0] !== "r" && saved.callback[0] !== "i") {
           throw new Error("timer callback");
         }
@@ -992,18 +1063,21 @@
     // The entries of the runtime's tables that a "nodes" rule names: [[name, [[node record, kind,
     // value]...]]...], kind "v" (a value: a primitive, or a page object's record) or "o" (a plain
     // object the runtime made, as [[name, primitive]...]), and only the node record for a set.
-    function captureTables() {
+    const tablesDone = new Set();
+    function captureTables(realm) {
       const rules = spec.runtime.rules;
-      const { slots } = runtimeState(dbg, global, baseline.names, object => ids.has(object) || nodeIds.has(object),
+      const { slots } = runtimeState(dbg, realm.global, realm.baseline.names, object => ids.has(object) || nodeIds.has(object),
         object => table.has(object));
       const out = [];
-      const done = new Set();
+      // (a table the windows share is saved once, with the first window that reaches it: task 5da5c)
+      const done = tablesDone;
       for (const [key, list] of slots) {
         const name = ruleKey(key);
         if (rules[name] !== "nodes") continue;
         for (const slot of list) {
           const c = slot.value;
-          if (c === undefined || done.has(c)) continue;
+          // (a binding optimized out, which no closure reads)
+          if (c === undefined || done.has(c) || (c !== null && typeof c === "object" && !(c instanceof Debugger.Object))) continue;
           if (!(c instanceof Debugger.Object) || !["WeakMap", "Map", "WeakSet", "Set"].includes(c.class)) {
             throw new Error("runtime table " + name);
           }
@@ -1019,7 +1093,7 @@
             const ref = reference(dk)[1];
             if (!isMap) return [ref];
             const v = debuggee(c.class === "Map" ? Map.prototype.get.call(raw, k) : WeakMap.prototype.get.call(raw, k));
-            return [ref].concat(tableValue(v, name));
+            return [ref].concat(tableValue(v, name, realm));
           });
           out.push([name, c.class, entries]);
         }
@@ -1028,10 +1102,10 @@
     }
     // A runtime table's value: ["v", value] for a primitive or a page object (saved as a record), or
     // ["o", [[name, primitive]...]] for a plain object the runtime made for the entry.
-    function tableValue(v, name) {
+    function tableValue(v, name, realm) {
       if (!(v instanceof Debugger.Object)) return ["v", value(v)];
       const plain = v.class === "Object" && !v.isProxy && !nodeIds.has(v) && !ids.has(v) && brandOf(v) === undefined &&
-        v.proto === own(own(global, "Object"), "prototype") && v.getOwnPropertySymbols().length === 0;
+        v.proto === own(own(realm.global, "Object"), "prototype") && v.getOwnPropertySymbols().length === 0;
       if (!plain) return ["v", reference(v)];
       return ["o", v.getOwnPropertyNames().map(key => {
         const desc = v.getOwnPropertyDescriptor(key);
@@ -1125,37 +1199,51 @@
     if (blobURLs.length > limits.entries) throw new Error("too many entries");
     // The mutation observers the runtime holds (they observe a node), which the page may not reach.
     for (const observer of Array.from(mutationObservers())) reference(debuggee(observer));
-    // The window's listeners: the only symbol-keyed global the page may add is their holder.
-    const windowNative = nativeOf(global);
-    if (!windowNative || windowNative.kind !== "window") throw new Error("window not found");
-    const windowSymbols = global.getOwnPropertySymbols();
-    if (windowSymbols.length !== baseline.symbols + (windowNative.listeners ? 1 : 0) ||
-        (windowNative.listeners && !windowSymbols.includes(windowNative.listenersKey))) {
-      throw new Error("symbol-keyed global");
-    }
-    if (windowNative.listeners) listRecord(windowValue, windowNative);
-    const globals = added.filter(name => !late.includes(name)).map(name => {
-      if (name.length > limits.name) throw new Error("global name too long");
-      const desc = global.getOwnPropertyDescriptor(name);
-      const flags = (desc.writable ? 1 : 0) | (desc.enumerable ? 2 : 0) | (desc.configurable ? 4 : 0);
-      if ("value" in desc) return [name, "d", value(desc.value), flags];
-      return [name, "a", value(desc.get), value(desc.set), flags];
-    });
-    const lexicalEnv = global.asEnvironment();
-    const baselineLexicals = new Set(baseline.lexicals);
-    const lexicals = lexicalEnv.names().filter(name => !baselineLexicals.has(name)).map(name => {
-      if (!identifier.test(name) || name.startsWith("$mrtCheckpoint")) throw later("binding name " + name);
-      const bound = lexicalEnv.getVariable(name);
-      if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
-        throw later("uninitialized binding " + name);
+    // Each window's roots (task 5da5c: the frames' too): its listeners, the globals and global lexical
+    // bindings its page added, and its runtime's tables keyed by nodes.
+    for (const realm of realms) {
+      const { global, baseline } = realm;
+      // The window's listeners: the only symbol-keyed global the page may add is their holder.
+      const windowNative = nativeOf(global);
+      if (!windowNative || windowNative.kind !== "window" || windowNative.realm !== realm.index) throw new Error("window not found");
+      const windowSymbols = global.getOwnPropertySymbols();
+      if (windowSymbols.length !== baseline.symbols + (windowNative.listeners ? 1 : 0) ||
+          (windowNative.listeners && !windowSymbols.includes(windowNative.listenersKey))) {
+        throw new Error("symbol-keyed global");
       }
-      return [name, value(bound)];
-    });
-    // The runtime's tables keyed by nodes (rule "nodes": form control state, element scroll offsets,
-    // the sheet objects of <style> and <link> elements): each entry with its node's record and its
-    // value, a primitive, a page object's record or a plain runtime object's properties. Saved before
-    // the weak fixpoint, since a value may be a page object a weak entry is keyed by.
-    const tables = captureTables();
+      if (windowNative.listeners) listRecord(windowValue(realm.index), windowNative);
+      // (a window's index properties, window[i] for its frames: the global's resolve hook makes them on
+      // first use, a native getter each, task 5da5c)
+      const frameIndex = name => {
+        if (!/^(0|[1-9][0-9]*)$/.test(name)) return false;
+        const desc = global.getOwnPropertyDescriptor(name);
+        return desc.get instanceof Debugger.Object && !desc.get.script && desc.get.name === "get" && desc.set === undefined &&
+          desc.enumerable;
+      };
+      realm.globals = realm.added.filter(name => !realm.late.includes(name) && !frameIndex(name)).map(name => {
+        if (name.length > limits.name) throw new Error("global name too long");
+        const desc = global.getOwnPropertyDescriptor(name);
+        const flags = (desc.writable ? 1 : 0) | (desc.enumerable ? 2 : 0) | (desc.configurable ? 4 : 0);
+        if ("value" in desc) return [name, "d", value(desc.value), flags];
+        return [name, "a", value(desc.get), value(desc.set), flags];
+      });
+      const lexicalEnv = global.asEnvironment();
+      const baselineLexicals = new Set(baseline.lexicals);
+      realm.lexicals = lexicalEnv.names().filter(name => !baselineLexicals.has(name)).map(name => {
+        if (!identifier.test(name) || name.startsWith("$mrtCheckpoint")) throw later("binding name " + name);
+        const bound = lexicalEnv.getVariable(name);
+        if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
+          throw later("uninitialized binding " + name);
+        }
+        return [name, value(bound)];
+      });
+      // The runtime's tables keyed by nodes (rule "nodes": form control state, element scroll offsets,
+      // the sheet objects of <style> and <link> elements): each entry with its node's record and its
+      // value, a primitive, a page object's record or a plain runtime object's properties. Saved before
+      // the weak fixpoint, since a value may be a page object a weak entry is keyed by.
+      realm.tables = captureTables(realm);
+    }
+    const { globals, lexicals, tables } = realms[0];
     const { timers, runtimeTasks } = captureTimers();
     // The event handler table (task 994bc): prelude.js's eventHandlers, by target, a null-prototype
     // object of handler name -> value, found through __mrt.handlerGet's scope. A node's and the
@@ -1176,24 +1264,28 @@
       const target = debuggee(key);
       const entries = WeakMap.prototype.get.call(handlersRaw, key);
       if (!(target instanceof Debugger.Object)) throw new Error("runtime handler table key");
+      const windowRealm = realmByGlobal.has(target) ? realmByGlobal.get(target).index :
+        (target.class === "Window" || target.class === "Proxy") && (nativeOf(target) || {}).kind === "window" ? nativeOf(target).realm : -1;
       if (nodeIds.has(target)) handlers.push(handlerEntry(reference(target), entries));
-      else if (target === global || ((target.class === "Window" || target.class === "Proxy") && (nativeOf(target) || {}).kind === "window")) {
-        handlers.push(handlerEntry(windowValue, entries));
+      else if (windowRealm >= 0) {
+        handlers.push(handlerEntry(windowValue(windowRealm), entries));
       } else {
         pendingHandlers.push([target, entries]);
       }
     }
     // The window's Selection (task 67c73): its slots as the page's calls left them, values whose
     // objects (its nodes, its range) are saved as records.
-    let selection = null;
-    if (selectionObject) {
-      const native = nativeOf(selectionObject);
+    for (const realm of realms) {
+      realm.selectionState = null;
+      if (!realm.selection) continue;
+      const native = nativeOf(realm.selection);
       if (!native || native.kind !== "selection") throw new Error("selection");
       const field = v => value(debuggee(v));
-      selection = { type: field(native.type), text: field(native.text), anchor: field(native.anchor),
+      realm.selectionState = { type: field(native.type), text: field(native.text), anchor: field(native.anchor),
         anchorOffset: field(native.anchorOffset), focus: field(native.focus), focusOffset: field(native.focusOffset),
         range: field(native.range) };
     }
+    const selection = realms[0].selectionState;
     const session = Array.from(sessionStorageState(), ([origin, items]) => {
       if (origin.length > limits.name) throw new Error("origin too long");
       if (items.length > limits.entries) throw new Error("too many sessionStorage items");
@@ -1248,11 +1340,29 @@
     // The page's objects, which the runtime's slots may hold only where a rule allows.
     const isPage = object => ids.has(object) || nodeIds.has(object) ||
       (object.callable && !!object.script && !isRuntimeScript(object.script));
-    const { runtime, clock } = checkRuntime(isPage, object => table.has(object), lazy, spec.runtime.rules, tasks);
+    for (const realm of realms) {
+      Object.assign(realm, checkRuntime(realm, isPage, object => table.has(object), realm.lazy, spec.runtime.rules, tasks));
+      // (task 5da5c) the window's name, through its own getter (bridge.js's; a page's replaces it with
+      // a page function, which is not called)
+      realm.name = "";
+      const desc = realm.global.getOwnPropertyDescriptor("name");
+      if (desc && desc.get) {
+        if (!desc.get.script || !isRuntimeScript(desc.get.script)) throw new Error("window name accessor");
+        const got = desc.get.call(realm.global);
+        if (!got || typeof got.return !== "string" || got.return.length > limits.string) throw new Error("window name");
+        realm.name = got.return;
+      }
+    }
+    const { runtime, clock } = realms[0];
     // (after the runtime check, which names live connections, whose polls are such tasks)
     if (runtimeTasks.length) throw new Error("pending runtime task (task " + tasks.runtime + ")");
+    // (task 5da5c) each frame window's own state, and its bootstrap as restore checks it
+    const frames = realms.slice(1).map(realm => ({ globals: realm.globals, lexicals: realm.lexicals, runtime: realm.runtime,
+      clock: realm.clock, tables: realm.tables, selection: realm.selectionState, url: realm.frameURL, name: realm.name,
+      bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs },
+      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
+        frames, name: realms[0].name },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

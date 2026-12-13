@@ -10,11 +10,24 @@
 //
 // runtimeState: the function in runtime.js; baseline: the fresh page's baseline ({names});
 // tables: [[name, class, entries]] as capture.js saved them, validated by mod.rs
-((runtimeState, baseline, tables) => {
+((runtimeState, baseline, tables, frame) => {
   const dbg = new Debugger();
   try {
     const global = dbg.addDebuggee(target);
+    // (a frame window's, task 5da5c: the handler tables are shared and put back with the page's; its
+    // staged cells are dropped here)
+    if (frame) {
+      const done = putTables(global);
+      global.deleteProperty("checkpointCells");
+      return done;
+    }
     if (!putHandlers(global)) return false;
+    return putTables(global);
+  } finally {
+    dbg.removeAllDebuggees();
+  }
+
+  function putTables(global) {
     if (!tables.length) return true;
     const cells = global.getOwnPropertyDescriptor("checkpointCells").value;
     const cell = i => cells.getOwnPropertyDescriptor(String(i)).value.unsafeDereference();
@@ -55,8 +68,6 @@
       }
     }
     return true;
-  } finally {
-    dbg.removeAllDebuggees();
   }
 
   // The event handler tables restore.js staged as `checkpointHandlers` (task 994bc): each target's

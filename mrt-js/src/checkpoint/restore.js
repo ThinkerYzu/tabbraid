@@ -20,15 +20,28 @@
 // cache keeps what the source's kept; the window's Selection gets its saved slots; the page's timers
 // are queued again (task e39c6); the event handler tables are staged for tables.js.
 //
-// Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program.
+// Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program on
+// each window: a frame window's (task 5da5c) make their objects in its realm, its functions are made
+// by its own eval, and its globals, global lexical bindings, Selection, name and timers are its own.
 //
 // graph: the validated graph; types: the registry's record type IDs
 ((graph, types) => {
   const { records, globals, lexicals } = graph;
   const indirectEval = eval;
   const { defineProperty, setPrototypeOf, preventExtensions, getOwnPropertyDescriptor, getPrototypeOf } = Object;
-  const natives = globalThis.checkpointNatives;
-  delete globalThis.checkpointNatives;
+  // The windows (task 5da5c): realm 0 this one, realm i + 1 frame window i (its WindowProxy), made
+  // again by the Rust loader before this runs; each with its own natives, which make their objects in
+  // its realm. A record names its realm when it is not 0.
+  const realmGlobals = [globalThis].concat(globalThis.checkpointWindowList);
+  delete globalThis.checkpointWindowList;
+  const realmNatives = realmGlobals.map(g => {
+    const made = getOwnPropertyDescriptor(g, "checkpointNatives").value;
+    delete g.checkpointNatives;
+    return made;
+  });
+  const natives = realmNatives[0];
+  const nativesOf = entry => realmNatives[entry.realm || 0];
+  const realmOf = entry => realmGlobals[entry.realm || 0];
   // (the runtime's own, which no page code has replaced yet)
   const brand = globalThis.__mrt.brands.brand;
   const restoreTimers = globalThis.__mrt.restoreTimers;
@@ -36,21 +49,24 @@
   const makeBlob = globalThis.__mrt.makeBlob;
 
   // A bootstrap object from its path.
+  // (in window `g`, task 5da5c: a frame's hidden built-ins are made by its own eval)
   const hidden = {
-    "%GeneratorFunction.prototype%": () => getPrototypeOf(function* () {}),
-    "%AsyncFunction.prototype%": () => getPrototypeOf(async function () {}),
-    "%AsyncGeneratorFunction.prototype%": () => getPrototypeOf(async function* () {}),
-    "%TypedArray%": () => getPrototypeOf(Uint8Array),
-    "%Window%": () => globalThis,
+    "%GeneratorFunction.prototype%": g => getPrototypeOf(g === globalThis ? function* () {} : g.eval("(function* () {})")),
+    "%AsyncFunction.prototype%": g => getPrototypeOf(g === globalThis ? async function () {} : g.eval("(async function () {})")),
+    "%AsyncGeneratorFunction.prototype%": g => getPrototypeOf(g === globalThis ? async function* () {} : g.eval("(async function* () {})")),
+    "%TypedArray%": g => getPrototypeOf(getOwnPropertyDescriptor(g, "Uint8Array").value),
+    "%Window%": g => g,
     // the window's Selection (task 67c73), as bridge.js's getSelection returns it
-    "%Selection%": () => {
-      const selection = getOwnPropertyDescriptor(globalThis, "getSelection").value.call(globalThis);
+    "%Selection%": g => {
+      const selection = getOwnPropertyDescriptor(g, "getSelection").value.call(g);
       if (selection === null || typeof selection !== "object") throw new Error("bad path");
       return selection;
     },
   };
-  function intrinsic(path) {
-    let object = path[0] in hidden ? hidden[path[0]]() : getOwnPropertyDescriptor(globalThis, path[0]).value;
+  function intrinsic(path, realm = 0) {
+    const g = realmGlobals[realm];
+    if (!g) throw new Error("bad path");
+    let object = path[0] in hidden ? hidden[path[0]](g) : getOwnPropertyDescriptor(g, path[0]).value;
     for (const segment of path.slice(1)) {
       const desc = getOwnPropertyDescriptor(object, typeof segment === "string" ? segment : segment[1]);
       object = typeof segment === "string" ? desc.value : desc[segment[0]];
@@ -60,18 +76,20 @@
   }
 
   const cells = records.map(entry => {
+    // (made in the record's window, task 5da5c)
+    const g = realmOf(entry);
     switch (entry.type) {
-    case types.object: return {};
-    case types.array: return [];
+    case types.object: return new g.Object();
+    case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
-    case types.buffer: return Uint8Array.from(entry.bytes).buffer;
-    case types.map: return new Map();
-    case types.set: return new Set();
-    case types.weakmap: return new WeakMap();
-    case types.weakset: return new WeakSet();
+    case types.buffer: return g.Uint8Array.from(entry.bytes).buffer;
+    case types.map: return new g.Map();
+    case types.set: return new g.Set();
+    case types.weakmap: return new g.WeakMap();
+    case types.weakset: return new g.WeakSet();
     // a Blob or File (task e39c6), over its saved bytes
-    case types.blob: return makeBlob(Uint8Array.from(entry.bytes), entry.contentType, entry.name === null ? undefined : entry.name,
-      entry.lastModified === null ? 0 : entry.lastModified);
+    case types.blob: return (g === globalThis ? makeBlob : g.__mrt.makeBlob)(Uint8Array.from(entry.bytes), entry.contentType,
+      entry.name === null ? undefined : entry.name, entry.lastModified === null ? 0 : entry.lastModified);
     default: return undefined;  // functions, environments and native objects: made below
     }
   });
@@ -88,57 +106,70 @@
     case "s": return v[1];
     case "n": return typeof v[1] === "number" ? v[1] : v[1] === "-0" ? -0 : Number(v[1]);
     case "r": return cells[v[1]];
-    case "i": return intrinsic(v[1]);
+    case "i": return intrinsic(v[1], v[2]);
     }
     throw new Error("bad value");
   };
 
-  // The generated program: functions at the global level, then one nested scope per environment.
+  // The generated program of each window (task 5da5c: a frame's functions are made by its own eval,
+  // so their global scope is its window): functions at the global level, then one nested scope per
+  // environment. A frame's global lexical bindings are declared first, as the Rust loader declares
+  // the page's.
   const children = new Map();
   const functionsOf = new Map();
   records.forEach((entry, id) => {
+    const realm = entry.realm || 0;
     if (entry.type === types.environment) {
-      if (!children.has(entry.parent)) children.set(entry.parent, []);
-      children.get(entry.parent).push(id);
+      const key = entry.parent === null ? "root:" + realm : entry.parent;
+      if (!children.has(key)) children.set(key, []);
+      children.get(key).push(id);
     } else if (entry.type === types.function) {
-      const key = entry.env === null ? (entry.strict ? "strict" : "sloppy") : entry.env;
+      const key = entry.env === null ? (entry.strict ? "strict:" : "sloppy:") + realm : entry.env;
       if (!functionsOf.has(key)) functionsOf.set(key, []);
       functionsOf.get(key).push(id);
     }
   });
-  const order = [];  // function record IDs in the order the program lists them
-  const envOrder = [];  // environment record IDs in program order
-  const list = key => (functionsOf.get(key) || []).map(id => {
-    order.push(id);
-    return "(\n" + records[id].source + "\n)";
-  }).join(",\n");
-  function scope(id) {
-    envOrder.push(id);
-    const entry = records[id];
-    const names = entry.bindings.map(([name]) => name);
-    return "(() => {" + (entry.strict ? "\"use strict\";" : "") +
-      (names.length ? "let " + names.join(", ") + ";\n" : "\n") +
-      "return [($mrtCheckpointValues) => {" + names.map((name, i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") +
-      "},\n[" + list(id) + "],\n[" + (children.get(id) || []).map(scope).join(",\n") + "]];\n})()";
-  }
-  const program = "[[" + list("sloppy") + "],\n(() => {\"use strict\"; return [" + list("strict") + "];})(),\n[" +
-    (children.get(null) || []).map(scope).join(",\n") + "]]";
-  const made = indirectEval(program);
-  const functions = made[0].concat(made[1]);
+  (graph.frames || []).forEach((frame, i) => {
+    if (frame.lexicals.length) realmGlobals[i + 1].eval("let " + frame.lexicals.map(([name]) => name).join(", ") + ";");
+  });
   const setters = new Map();
-  (function collect(scopes) {
-    for (const [setter, fns, nested] of scopes) {
-      setters.set(envOrder[setters.size], setter);
-      functions.push(...fns);
-      collect(nested);
+  realmGlobals.forEach((g, realm) => {
+    const order = [];  // function record IDs in the order the program lists them
+    const envOrder = [];  // environment record IDs in program order
+    const list = key => (functionsOf.get(key) || []).map(id => {
+      order.push(id);
+      return "(\n" + records[id].source + "\n)";
+    }).join(",\n");
+    function scope(id) {
+      envOrder.push(id);
+      const entry = records[id];
+      const names = entry.bindings.map(([name]) => name);
+      return "(() => {" + (entry.strict ? "\"use strict\";" : "") +
+        (names.length ? "let " + names.join(", ") + ";\n" : "\n") +
+        "return [($mrtCheckpointValues) => {" + names.map((name, i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") +
+        "},\n[" + list(id) + "],\n[" + (children.get(id) || []).map(scope).join(",\n") + "]];\n})()";
     }
-  })(made[2]);
-  // `order` lists the function records as the program lists their functions.
-  order.forEach((id, i) => { cells[id] = functions[i]; });
+    const program = "[[" + list("sloppy:" + realm) + "],\n(() => {\"use strict\"; return [" + list("strict:" + realm) + "];})(),\n[" +
+      (children.get("root:" + realm) || []).map(scope).join(",\n") + "]]";
+    if (!order.length && !envOrder.length) return;
+    const made = g === globalThis ? indirectEval(program) : g.eval(program);
+    const functions = made[0].concat(made[1]);
+    let scopes = 0;
+    (function collect(nested) {
+      for (const [setter, fns, inner] of nested) {
+        setters.set(envOrder[scopes++], setter);
+        functions.push(...fns);
+        collect(inner);
+      }
+    })(made[2]);
+    // `order` lists the function records as the program lists their functions.
+    order.forEach((id, i) => { cells[id] = functions[i]; });
+  });
 
   // The native objects, now that the cells they take exist.
   const ref = id => id === null ? null : cells[id];
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     // (["d"]: the maker's own prototype)
     const proto = () => entry.proto[0] === "d" ? undefined : value(entry.proto);
     switch (entry.type) {
@@ -156,7 +187,7 @@
     case types.exception: cells[id] = natives.exception(entry.name, entry.message, entry.quota, entry.requested, proto()); break;
     // a compiled event handler content attribute (task 994bc), compiled again as the runtime does
     case types.handlerFunction: {
-      const element = entry.element === null ? document : cells[entry.element];
+      const element = entry.element === null ? realmOf(entry).document : cells[entry.element];
       cells[id] = natives.compileHandler(element, entry.scope.map(ref), entry.name, entry.args, entry.body, entry.url);
       if (typeof cells[id] !== "function") throw new Error("event handler");
       break;
@@ -178,6 +209,7 @@
     throw new Error("no getter " + name);
   };
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     const cls = listClass(entry.type);
     if (!cls) return;
     const node = entry.node === null ? null : cells[entry.node];
@@ -198,6 +230,7 @@
     }
   });
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     if (entry.type === types.attr && entry.childNodes !== null) natives.attrChildNodes(cells[id], cells[entry.childNodes]);
   });
   // Ranges, traversal and XML queries (task 67c73), now that the nodes, Attrs and filters exist: a
@@ -205,6 +238,7 @@
   // saved namespace answers; an XSLTProcessor last, since a parameter may be an XPathResult.
   const point = v => v[0] === "n" ? v[1] : value(v);
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     const proto = () => entry.proto[0] === "d" ? undefined : value(entry.proto);
     switch (entry.type) {
     case types.Range:
@@ -230,6 +264,7 @@
     }
   });
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     if (entry.type !== types.XSLTProcessor) return;
     const params = entry.params.map(([ns, local, kind, v]) => [ns, local, kind, kind === 4 ? v.map(value) : value(v)]);
     cells[id] = natives.xslt(ref(entry.document), ref(entry.root), params, entry.proto[0] === "d" ? undefined : value(entry.proto));
@@ -239,11 +274,13 @@
   // them (AbortSignal.any's sources and dependents), then the controllers over them. Their
   // listeners' followers are made after the lists, below.
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     if (entry.type !== types.AbortSignal) return;
     cells[id] = natives.signal(entry.aborted, entry.lazy, entry.lazy || !entry.aborted ? undefined : value(entry.reason), entry.dependent,
       entry.proto[0] === "d" ? undefined : value(entry.proto));
   });
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     if (entry.type === types.AbortSignal) natives.abortLinks(cells[id], entry.sources.map(ref), entry.dependents.map(ref));
     if (entry.type === types.AbortController) {
       cells[id] = natives.controller(cells[entry.signal], entry.proto[0] === "d" ? undefined : value(entry.proto));
@@ -254,12 +291,14 @@
   // follows it), each with its registrations; a record with its slots.
   for (const id of graph.observers) {
     const entry = records[id];
+    const natives = nativesOf(entry);
     cells[id] = natives.mutationObserver(value(entry.callback), entry.proto[0] === "d" ? undefined : value(entry.proto));
   }
   for (const id of graph.observers) {
     for (const [target, ...options] of records[id].receivers) natives.observe(cells[id], target, ...options);
   }
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     if (entry.type !== types.MutationRecord) return;
     cells[id] = natives.mutationRecord(...entry.slots.map(value), entry.proto[0] === "d" ? undefined : value(entry.proto));
   });
@@ -311,12 +350,22 @@
     }
     if (entry.extensible === false) preventExtensions(cell);
   });
-  for (const property of globals) define(globalThis, property);
-  if (lexicals.length) {
-    const assign = indirectEval("($mrtCheckpointValues) => {" +
-      lexicals.map(([name], i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") + "}");
-    assign(lexicals.map(([, v]) => value(v)));
-  }
+  // Each window's globals and global lexical bindings (task 5da5c: the frames' too), after its name,
+  // set through its runtime's setter when it is not the one the window was made with.
+  const windowStates = [{ globals, lexicals, selection: graph.selection, name: graph.name }].concat(graph.frames || []);
+  windowStates.forEach((state, realm) => {
+    const g = realmGlobals[realm];
+    if (typeof state.name === "string" && g.name !== state.name) g.name = state.name;
+  });
+  windowStates.forEach((state, realm) => {
+    const g = realmGlobals[realm];
+    for (const property of state.globals) define(g, property);
+    if (state.lexicals.length) {
+      const assign = (g === globalThis ? indirectEval : g.eval)("($mrtCheckpointValues) => {" +
+        state.lexicals.map(([name], i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") + "}");
+      assign(state.lexicals.map(([, v]) => value(v)));
+    }
+  });
   for (const entry of records) {
     if (entry.type !== types.listener) continue;
     natives.listeners(value(entry.target),
@@ -324,10 +373,12 @@
   }
   // Each signal's listener followers (task e39c6), in the signal's order.
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     if (entry.type !== types.AbortSignal) return;
     for (const [list, entryId] of entry.followers) natives.follow(cells[id], value(records[list].target), entryId);
   });
   records.forEach((entry, id) => {
+    const natives = nativesOf(entry);
     if (entry.preserved) natives.preserve(cells[id]);
   });
   // The event handler tables (task 994bc): per target a null-prototype object of the runtime's shape
@@ -349,18 +400,28 @@
   });
   defineProperty(globalThis, "checkpointHandlers", { value: handlerTables, configurable: true });
   // The window's Selection (task 67c73): its slots as the source's calls left them.
-  if (graph.selection) {
-    const { type, text, anchor, anchorOffset, focus, focusOffset, range } = graph.selection;
-    natives.selection(intrinsic(["%Selection%"]), value(type), value(anchor), value(anchorOffset), value(focus), value(focusOffset),
-      value(text), value(range));
-  }
+  windowStates.forEach((state, realm) => {
+    if (!state.selection) return;
+    const { type, text, anchor, anchorOffset, focus, focusOffset, range } = state.selection;
+    realmNatives[realm].selection(intrinsic(["%Selection%"], realm), value(type), value(anchor), value(anchorOffset), value(focus),
+      value(focusOffset), value(text), value(range));
+  });
   // The page's timers (task e39c6), with their ids, due times and order; the clock is moved to the
   // saved time before this runs, so each has the time it had left.
-  restoreTimers(graph.timers.next, graph.timers.list.map(([id, saved]) => [id, {
-    kind: saved.kind, args: saved.args.map(value), source: saved.source, at: saved.at, delay: saved.delay, every: saved.every,
-    nesting: saved.nesting, timeout: saved.timeout, priority: saved.priority, order: saved.order,
-    callback: saved.kind === "native" ? natives.abortTimeout(cells[saved.signal]) : value(saved.callback),
-  }]));
+  // (task 5da5c: a frame window's clock, as the Rust loader moves the page's)
+  (graph.frames || []).forEach((frame, i) => {
+    if (frame.clock !== null) realmGlobals[i + 1].__mrt.setClock(frame.clock);
+  });
+  // (task 5da5c: each by its own window's prelude.js, whose timers it is)
+  realmGlobals.forEach((g, realm) => {
+    const list = graph.timers.list.filter(([, saved]) => (saved.realm || 0) === realm);
+    if (realm && !list.length) return;
+    (realm ? g.__mrt.restoreTimers : restoreTimers)(graph.timers.next, list.map(([id, saved]) => [id, {
+      kind: saved.kind, args: saved.args.map(value), source: saved.source, at: saved.at, delay: saved.delay, every: saved.every,
+      nesting: saved.nesting, timeout: saved.timeout, priority: saved.priority, order: saved.order,
+      callback: saved.kind === "native" ? realmNatives[realm].abortTimeout(cells[saved.signal]) : value(saved.callback),
+    }]));
+  });
   // The window's blob: URLs (task e39c6), in the process's table.
   for (const [url, bytes, type, origin] of graph.blobURLs) natives.blobURL(url, bytes, type, origin);
   // The tab's sessionStorage (task 0f662).
@@ -368,4 +429,6 @@
   // The made objects, for the runtime tables' step (tables.js), which the Rust loader runs next and
   // which deletes this staging name.
   defineProperty(globalThis, "checkpointCells", { value: cells, configurable: true });
+  // (and on each frame window, for its own tables: task 5da5c)
+  for (const g of realmGlobals.slice(1)) defineProperty(g, "checkpointCells", { value: cells, configurable: true });
 })

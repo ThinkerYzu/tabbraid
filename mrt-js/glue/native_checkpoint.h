@@ -39,12 +39,22 @@ static bool CheckpointPutString(JSContext* cx, JS::HandleObject out, const char*
   return JS_DefineProperty(cx, out, key, v, JSPROP_ENUMERATE);
 }
 
+// (task 5da5c) The checkpoint realm of window global `global`: 0 for the page's window, i + 1 for frame window i;
+// -1 for any other object.
+static int CheckpointRealmOfWindow(JSObject* global) {
+  MrtJs* js = tJs;
+  if (global == js->global->get()) return 0;
+  for (size_t i = 0; i < js->windows.size(); i++)
+    if (*js->windows[i].global == global) return int(i + 1);
+  return -1;
+}
+
 // The listener list of `target` (a page object) as `out.listeners`: {nextId, object, entries: [[type,
-// callback, flags, id, incumbent, signal]]}, incumbent "window" (the page's), "none" or "other",
+// callback, flags, id, incumbent, signal]]}, incumbent the realm of the window it was added from (0
+// for the page's, i + 1 for frame window i; task 5da5c), "none" or "other",
 // signal the AbortSignal it was added with (task e39c6) or false; object the list object.
 // Also `out.listenersKey`, the symbol the list is kept under. Nothing when it has no list.
 static bool CheckpointListeners(JSContext* cx, JS::HandleObject target, JS::HandleObject out) {
-  MrtJs* js = tJs;
   JS::RootedObject listObj(cx);
   {
     JSAutoRealm ar(cx, target);
@@ -54,10 +64,8 @@ static bool CheckpointListeners(JSContext* cx, JS::HandleObject target, JS::Hand
   const ListenerList* l = ListOf(listObj);
   JS::RootedObject entries(cx, JS::NewArrayObject(cx, 0));
   if (!entries) return false;
-  JS::RootedObject window(cx, js::ToWindowProxyIfWindow(js->global->get()));
   JS::RootedValue v(cx);
   uint32_t n = 0;
-  (void)js;
   for (const ListenerEntry& e : l->entries) {
     JS::RootedValueArray<6> item(cx);
     JS::RootedId type(cx, e.type.get());
@@ -69,10 +77,15 @@ static bool CheckpointListeners(JSContext* cx, JS::HandleObject target, JS::Hand
     if (!JS_WrapValue(cx, item[0]) || !JS_WrapValue(cx, item[1])) return false;
     item[2].setNumber(e.flags);
     item[3].setNumber(e.id);
-    const char* incumbent = !e.incumbent ? "none" : e.incumbent.get() == window ? "window" : "other";
-    JS::RootedString s(cx, JS_NewStringCopyZ(cx, incumbent));
-    if (!s) return false;
-    item[4].setString(s);
+    // (task 5da5c) the incumbent's realm: a number, 0 for the page's window
+    int realm = e.incumbent ? CheckpointRealmOfWindow(js::ToWindowIfWindowProxy(e.incumbent.get())) : -1;
+    if (realm >= 0) {
+      item[4].setNumber(realm);
+    } else {
+      JS::RootedString s(cx, JS_NewStringCopyZ(cx, e.incumbent ? "other" : "none"));
+      if (!s) return false;
+      item[4].setString(s);
+    }
     // (task e39c6) the signal it was added with, or null; a follower without one is not expected
     if (e.signal) {
       item[5].setObject(*e.signal);
@@ -605,6 +618,42 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
   return true;
 }
 
+// ---- frame windows (task 5da5c) ----
+
+// checkpointRealmOf(object) in the debugger global (task 5da5c): the checkpoint realm of the window
+// whose realm made a page object (0 the page's window, i + 1 frame window i), or -1 for an object of
+// no window (the debugger's own, a worker's, a window's of another origin). Reads only.
+static bool DebuggerGlobal_checkpointRealmOf(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* obj = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  int realm = -1;
+  if (obj) {
+    if (JSObject* window = js::ToWindowIfWindowProxy(obj); window != obj) {
+      realm = CheckpointRealmOfWindow(window);
+    } else if (JS::Realm* r = JS::GetObjectRealmOrNull(obj)) {
+      if (JSObject* global = JS::GetRealmGlobalOrNull(r)) realm = CheckpointRealmOfWindow(global);
+    }
+  }
+  args.rval().setInt32(realm);
+  return true;
+}
+
+// checkpointWindows() in the debugger global: the frame windows' globals, in realm order (realm i + 1
+// is element i), wrapped into the debugger's compartment. Reads only.
+static bool DebuggerGlobal_checkpointWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  MrtJs* js = tJs;
+  JS::RootedValueVector list(cx);
+  for (auto& w : js->windows) {
+    JS::RootedValue v(cx, JS::ObjectValue(**w.global));
+    if (!JS_WrapValue(cx, &v) || !list.append(v)) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, list);
+  if (!array) return false;
+  args.rval().setObject(*array);
+  return true;
+}
+
 // ---- blob: URLs (task e39c6) ----
 //
 // The process's blob: URL table holds a copy of each Blob's bytes. The page window's entries (owner
@@ -663,8 +712,13 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
     v = JS::GetReservedSlot(o, i);
     return v;
   };
-  if (obj == js->global->get()) {
-    if (!CheckpointPutString(cx, out, "kind", "window") || !CheckpointListeners(cx, obj, out)) return false;
+  // a window (task 5da5c: a frame's too, seen through its WindowProxy), with its realm
+  if (int realm = CheckpointRealmOfWindow(js::ToWindowIfWindowProxy(obj)); realm >= 0) {
+    JS::RootedObject window(cx, js::ToWindowIfWindowProxy(obj));
+    if (!CheckpointPutString(cx, out, "kind", "window") || !CheckpointPutInt(cx, out, "realm", realm) ||
+        !CheckpointListeners(cx, window, out)) {
+      return false;
+    }
   } else if (uint32_t node = ReflectorNode(obj)) {
     bool legacy = clasp == &kLegacyReflectorClass;
     if (!CheckpointPutString(cx, out, "kind", "node") || !CheckpointPutInt(cx, out, "node", node)) return false;
@@ -845,7 +899,7 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
     }
   }
   // the prototype the loader's maker gives it (CheckpointDefaultProto)
-  if (obj != js->global->get() && clasp != &kListenerListClass) {
+  if (CheckpointRealmOfWindow(obj) < 0 && clasp != &kListenerListClass) {
     JS::RootedObject proto(cx);
     if (!CheckpointDefaultProto(cx, clasp, defaultIface, ReflectorNode(obj), &proto)) return false;
     v.setObject(*proto);
@@ -1065,7 +1119,8 @@ static bool CheckpointNatives_exception(JSContext* cx, unsigned argc, JS::Value*
 
 // listeners(target, entries, nextId): `target`'s listener list (a reflector, the window, an
 // EventTarget, an AbortSignal or a plain object, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
-// CAPTURE, ONCE and PASSIVE, ids rising and at most nextId, incumbent true for the page's window.
+// CAPTURE, ONCE and PASSIVE, ids rising and at most nextId, incumbent true for the page's window or the realm
+// of its window (a number: 0 the page's, i + 1 frame window i; task 5da5c), false for none.
 // An event handler's place (task 994bc) has flag HANDLER (PASSIVE at most), no callback and no
 // incumbent, and is the only one of its type; its value is in prelude.js's table (tables.js).
 static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -1073,7 +1128,7 @@ static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value*
   MrtJs* js = tJs;
   args.rval().setUndefined();
   JS::RootedObject target(cx, ListenerTargetOf(args.get(0)));
-  if (!target || !(ReflectorNode(target) || target == js->global->get() || JS::GetClass(target) == &kEventTargetClass ||
+  if (!target || !(ReflectorNode(target) || CheckpointRealmOfWindow(target) >= 0 || JS::GetClass(target) == &kEventTargetClass ||
                    JS::GetClass(target) == &kAbortSignalClass ||
                    !strcmp(JS::GetClass(target)->name, "Object")) ||
       !args.get(1).isObject() || !args.get(2).isNumber() || args[2].toNumber() < 1 || args[2].toNumber() > UINT32_MAX) {
@@ -1101,12 +1156,18 @@ static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value*
     }
     constexpr uint32_t mask = LF_CAPTURE | LF_ONCE | LF_PASSIVE | LF_HANDLER;
     if (!type.isString() || !flags.isInt32() || (uint32_t(flags.toInt32()) & ~mask) ||
-        !id.isNumber() || id.toNumber() <= lastId || id.toNumber() > nextId || !incumbent.isBoolean()) {
+        !id.isNumber() || id.toNumber() <= lastId || id.toNumber() > nextId ||
+        !(incumbent.isBoolean() || (incumbent.isInt32() && incumbent.toInt32() >= 0 &&
+                                    size_t(incumbent.toInt32()) <= js->windows.size()))) {
       return CheckpointFail(cx, "listener");
     }
     // an event handler's place (task 994bc): no callback, no capture or once, no incumbent
     bool handler = flags.toInt32() & LF_HANDLER;
-    if (handler ? !callback.isUndefined() || (flags.toInt32() & (LF_CAPTURE | LF_ONCE)) || incumbent.toBoolean()
+    // (a number is the incumbent's realm, task 5da5c; true the page's window)
+    JSObject* incumbentWindow = incumbent.isInt32() ? (incumbent.toInt32() ? js::ToWindowProxyIfWindow(*js->windows[incumbent.toInt32() - 1].global)
+                                                                           : window.get())
+                                                    : incumbent.toBoolean() ? window.get() : nullptr;
+    if (handler ? !callback.isUndefined() || (flags.toInt32() & (LF_CAPTURE | LF_ONCE)) || incumbentWindow
                 : !callback.isObject()) {
       return CheckpointFail(cx, "listener");
     }
@@ -1123,7 +1184,7 @@ static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value*
     ListenerEntry e;
     e.type = key;
     e.callback = callback;
-    e.incumbent = incumbent.toBoolean() ? window.get() : nullptr;
+    e.incumbent = incumbentWindow;
     e.signal = nullptr;
     e.flags = uint32_t(flags.toInt32());
     e.follower = 0;

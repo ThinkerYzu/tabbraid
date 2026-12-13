@@ -12,7 +12,8 @@
 // getters and setters) and the `__mrt` objects. It follows a script function into the scopes it
 // closes over, a plain object or array into its own properties, and a collection into its values
 // (a weak collection's keys are only checked). It does not enter a page object (`isPage`), a proxy,
-// or a native object. Each slot has a key that names it the same way in every process made by the
+// a native object, or another window's object (task 5da5c: each window's runtime is checked apart).
+// Each slot has a key that names it the same way in every process made by the
 // same build: a scope binding is "<file>:<line>/<depth> <name>" (the nearest enclosing function's
 // script, and how many scopes up it is), an object's property is its holder's key with ".<name>"
 // (".#" for an index), a collection's values its key with "[]". A key's fingerprint lists a tag per
@@ -56,8 +57,13 @@
     return v.class;
   }
 
+  // (task 5da5c) This window's own objects: another window's (a frame's runtime, reached through the
+  // state the windows share, or the page's shared tables seen from a frame) are that window's to check.
+  const selfRealm = checkpointRealmOf(raw);
+  const ownRealm = v => checkpointRealmOf(v.unsafeDereference()) === selfRealm;
+
   function visit(key, v) {
-    if (v instanceof Debugger.Object && !seen.has(v) && !isPage(v)) {
+    if (v instanceof Debugger.Object && !seen.has(v) && !isPage(v) && ownRealm(v)) {
       seen.add(v);
       queue.push([v, key]);
     }

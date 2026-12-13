@@ -134,6 +134,37 @@ pub struct CheckpointFixtureListener {
     pub next_id: u32,
 }
 
+/// A frame window as the C++ layer reports it (MrtCheckpointWindow in mrt_js.cpp).
+#[repr(C)]
+struct CheckpointWindowRaw {
+    doc: u32,
+    frame: u32,
+    initial_doc: u32,
+    closed: i32,
+    secure: i32,
+    isolated: i32,
+    creation: u64,
+    origin: *const c_char,
+    origin_len: usize,
+    baseline: *const c_char,
+    baseline_len: usize,
+}
+
+/// A frame window of a page (task 5da5c): its document, its frame element, the document it was made
+/// with, its state and origin, and the checkpoint baseline it recorded when it was made.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CheckpointWindow {
+    pub doc: u32,
+    pub frame: u32,
+    pub initial_doc: u32,
+    pub closed: bool,
+    pub secure: bool,
+    pub isolated: bool,
+    pub creation: u64,
+    pub origin: String,
+    pub baseline: String,
+}
+
 unsafe extern "C" {
     fn mrt_js_new(host: *mut c_void, page: *const MrtGlobalOptions) -> *mut MrtJs;
     fn mrt_js_new_frame_global(js: *mut MrtJs, frame: *const MrtGlobalOptions) -> i32;
@@ -153,6 +184,20 @@ unsafe extern "C" {
     fn mrt_js_checkpoint_preserved_nodes(js: *mut MrtJs, out: *mut u32, cap: usize) -> usize;
     fn mrt_js_checkpoint_stage_reflectors(js: *mut MrtJs) -> i32;
     fn mrt_js_checkpoint_stage_natives(js: *mut MrtJs) -> i32;
+    fn mrt_js_checkpoint_set_window_script(js: *mut MrtJs, src: *const c_char, len: usize);
+    fn mrt_js_checkpoint_window_count(js: *mut MrtJs) -> usize;
+    fn mrt_js_checkpoint_window_eval(js: *mut MrtJs, realm: usize, src: *const c_char, len: usize, out_len: *mut usize) -> *const c_char;
+    fn mrt_js_checkpoint_window(js: *mut MrtJs, i: usize, out: *mut CheckpointWindowRaw) -> i32;
+    fn mrt_js_checkpoint_open_window(
+        js: *mut MrtJs,
+        doc: u32,
+        initial_doc: u32,
+        frame: u32,
+        origin: *const c_char,
+        origin_len: usize,
+        secure: i32,
+        isolated: i32,
+    ) -> i32;
     fn mrt_js_checkpoint_fixture_members(js: *mut MrtJs) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
@@ -470,9 +515,69 @@ impl Page {
         unsafe { mrt_js_checkpoint_stage_reflectors(self.js) != 0 }
     }
 
-    /// Define `checkpointNatives`, the checkpoint loader's makers of native objects.
+    /// Define `checkpointNatives`, the checkpoint loader's makers of native objects, on each window
+    /// (task 5da5c: each window's are made in its realm).
     pub(crate) fn checkpoint_stage_natives(&mut self) -> bool {
         unsafe { mrt_js_checkpoint_stage_natives(self.js) != 0 }
+    }
+
+    /// The baseline script each window this page makes runs when it is made (task 5da5c), as
+    /// `checkpoint::prepare` runs it on the page's own window.
+    pub(crate) fn checkpoint_set_window_script(&mut self, script: &str) {
+        unsafe { mrt_js_checkpoint_set_window_script(self.js, script.as_ptr().cast(), script.len()) }
+    }
+
+    /// Run a debugger-realm script whose `target` is window `realm` (0 the page's, `i + 1` frame
+    /// window `i`; task 5da5c); its result as text (empty if it failed).
+    pub(crate) fn checkpoint_window_eval(&mut self, realm: usize, script: &str) -> String {
+        let mut len = 0;
+        let p = unsafe { mrt_js_checkpoint_window_eval(self.js, realm, script.as_ptr().cast(), script.len(), &mut len) };
+        if len == 0 { String::new() } else { String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) }).into_owned() }
+    }
+
+    /// The page's frame windows (task 5da5c), in order: realm `i + 1` of a checkpoint is element `i`.
+    pub(crate) fn checkpoint_windows(&mut self) -> Vec<CheckpointWindow> {
+        let count = unsafe { mrt_js_checkpoint_window_count(self.js) };
+        let text = |p: *const c_char, len: usize| {
+            if len == 0 { String::new() } else { String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) }).into_owned() }
+        };
+        (0..count)
+            .filter_map(|i| {
+                let mut raw = std::mem::MaybeUninit::<CheckpointWindowRaw>::zeroed();
+                if unsafe { mrt_js_checkpoint_window(self.js, i, raw.as_mut_ptr()) } == 0 {
+                    return None;
+                }
+                let raw = unsafe { raw.assume_init() };
+                Some(CheckpointWindow {
+                    doc: raw.doc,
+                    frame: raw.frame,
+                    initial_doc: raw.initial_doc,
+                    closed: raw.closed != 0,
+                    secure: raw.secure != 0,
+                    isolated: raw.isolated != 0,
+                    creation: raw.creation,
+                    origin: text(raw.origin, raw.origin_len),
+                    baseline: text(raw.baseline, raw.baseline_len),
+                })
+            })
+            .collect()
+    }
+
+    /// Make a frame's window again on a restored page (task 5da5c): `frame`'s window, made with
+    /// `initial_doc` and then given `doc`. False when the nodes are not such a frame and documents.
+    pub(crate) fn checkpoint_open_window(&mut self, window: &CheckpointWindow) -> bool {
+        unsafe {
+            mrt_js_checkpoint_open_window(
+                self.js,
+                window.doc,
+                window.initial_doc,
+                window.frame,
+                window.origin.as_ptr().cast(),
+                window.origin.len(),
+                i32::from(window.secure),
+                i32::from(window.isolated),
+            ) != 0
+        }
     }
 
     /// A test aid: define `checkpointFixtureMember(interface, name)`, which returns a node member's

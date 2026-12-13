@@ -51,6 +51,10 @@ mod linux {
     /// The scheduled fixture's document (task e39c6): an element for listeners.
     const SCHEDULED_HTML: &str = "<!doctype html><body><div id='box'>box</div><x-counter id='parsed' n='1'></x-counter>\
          <x-never id='never'></x-never></body>";
+    const FRAMES: &str = include_str!("checkpoint/frames.js");
+    const FRAMES_CHECK: &str = include_str!("checkpoint/frames_check.js");
+    /// The frames fixture's document (task 5da5c): its frames are made by script.
+    const FRAMES_HTML: &str = "<!doctype html><body><h1>frames</h1></body>";
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
     /// entry, with live fetch jobs).
     const ENV: &str = include_str!("checkpoint/env.json");
@@ -372,6 +376,48 @@ mod linux {
         // (the timers once the load's have run)
         assert!(page.eval("scheduled.arm();", "scheduled.js"));
         page
+    }
+
+    /// The frames fixture (task 5da5c) on a bridge page (`run_driven`): its document loaded, then the
+    /// frames made by frames.js loaded (their navigations run on the page's timers), then armed.
+    fn frames_fixture() -> Page {
+        let mut page = Page::new(Dom::parse(FRAMES_HTML));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(FRAMES, "frames.js"));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 300, 50);
+        assert!(page.eval("framesFixture.arm();", "frames.js"));
+        page
+    }
+
+    /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
+    /// also run the page's clock past the frame's timeout, navigate the srcdoc frame to another
+    /// document and remove the blank frame: the frame's window stays the same object with its new
+    /// document, and the removed frame's window is closed.
+    fn verify_frames(page: &mut Page, last: bool) {
+        assert!(page.eval(FRAMES_CHECK, "checkpoint-frames-verify"), "frames check failed");
+        if !last {
+            return;
+        }
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 2500, 100);
+        assert_eq!(page.eval_string("framesFixture.log.join()", "checkpoint-frames-verify"), "frame timer");
+        assert!(page.eval(
+            "framesFixture.before = frames[0]; document.getElementById('inner').srcdoc = '<p id=q>second</p>';",
+            "checkpoint-frames-verify"
+        ));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 300, 50);
+        let after = page.eval_string(
+            "const fx = framesFixture, inner = document.getElementById('inner');\
+             JSON.stringify([frames[0] === fx.before, inner.contentDocument.getElementById('q').textContent, fx.next() === fx.expected++,\
+               (document.getElementById('blank').remove(), fx.held.closed), frames.length, inner.contentWindow.document.URL])",
+            "checkpoint-frames-verify",
+        );
+        assert_eq!(after, r#"[true,"second",true,true,1,"about:srcdoc"]"#);
     }
 
     /// Check the scheduled fixture on a page (scheduled_check.js); with `last` (the last check of a
@@ -789,6 +835,8 @@ mod linux {
                 "RadioNodeList over a runtime query (task b7da4)",
             ),
             ("history.pushState({ n: 1 }, '', '#pushed');", "document URL changed by history or location (task 0f663)"),
+            // a frame removed: its window is closed, and stays (task 5da5c)
+            ("const f = document.createElement('iframe'); document.body.append(f); f.remove();", "closed-window"),
             // an XSLT stylesheet whose next compile would load another (task 67c73)
             (
                 "const ns = 'http://www.w3.org/1999/XSL/Transform'; const xsl = new DOMParser().parseFromString(\
@@ -848,6 +896,18 @@ mod linux {
             verify_scheduled(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("scheduled recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof framesFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_frames(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            verify_frames(page, false);
+            page.shrink_gc();
+            verify_frames(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("frames recapture");
             }
             return [0; 4];
         }
@@ -1423,6 +1483,66 @@ mod linux {
             }
         }
 
+        // Same-origin frames (task 5da5c) across two fresh-process restores, on a bridge page.
+        {
+            let first = dir.0.join("frames.json");
+            let next = dir.0.join("frames-next.json");
+            let line = run_driven("capture-bridge-frames", &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            let restored = run_driven("restore", &first, Some(&next));
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let restored = run_driven("restore", &next, None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let windows = image["windows"].as_array().unwrap();
+            let frames = image["graph"]["frames"].as_array().unwrap();
+            assert_eq!((windows.len(), frames.len()), (2, 2), "frame windows");
+            assert_eq!((frames[0]["url"].as_str(), frames[0]["name"].as_str()), (Some("about:srcdoc"), Some("renamed")));
+            let records = image["graph"]["records"].as_array().unwrap();
+            let in_realm = |realm: u64| records.iter().filter(|r| r["realm"] == realm).count();
+            assert!(in_realm(1) > 0 && in_realm(2) > 0, "records of the frames' realms");
+            let timers = image["graph"]["timers"]["list"].as_array().unwrap();
+            assert_eq!(timers.iter().filter(|t| t[1]["realm"] == 1).count(), 1, "the frame's timer");
+            println!("fresh-process frames checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // Changed frame windows and realms are refused.
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                // (a field the record may not have yet: set on its holder)
+                let (holder, key) = pointer.rsplit_once('/').unwrap();
+                match image.pointer_mut(holder).unwrap() {
+                    Value::Object(map) => {
+                        map.insert(key.to_string(), value);
+                    }
+                    other => other[key.parse::<usize>().unwrap()] = value,
+                }
+                let path = dir.0.join("frames-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                // (an image refused before the bridge loads asks the driver nothing)
+                let early = pointer.starts_with("/graph") || pointer == "/windows";
+                let line = if early { run("restore", &path, None) } else { run_driven("restore", &path, None) };
+                assert!(!line.trim().starts_with('['), "{pointer}: {line}");
+                line.lines().last().unwrap_or_default().trim().to_string()
+            };
+            let function = records.iter().position(|r| r["type"] == checkpoint::types::FUNCTION && r["realm"] == 1).unwrap();
+            let page_object = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT && r.get("realm").is_none()).unwrap();
+            // a realm past the frames, an explicit page realm, a frame function's scope of the page's realm
+            assert_eq!(changed(&format!("/graph/records/{page_object}/realm"), json!(3)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{page_object}/realm"), json!(0)), "invalid graph");
+            if !records[function]["env"].is_null() {
+                let env = records[function]["env"].as_u64().unwrap();
+                assert_eq!(changed(&format!("/graph/records/{env}/realm"), Value::Null), "invalid graph");
+            }
+            // a path into a frame that is not there; a window list that does not match the frames
+            assert_eq!(changed("/graph/globals", json!([["x", "d", ["i", ["%Window%"], 3], 7]])), "invalid graph");
+            assert_eq!(changed("/windows", json!([windows[0]])), "invalid image");
+            // a frame window whose frame is not a frame element, or whose document is not a document
+            let doc = windows[0]["doc"].clone();
+            assert_eq!(changed("/windows/0/frame", doc.clone()), "invalid frame window");
+            assert_eq!(changed("/windows/1/initialDoc", windows[0]["frame"].clone()), "invalid frame window");
+            // the frames swapped: each window's bootstrap hash is checked against the window made
+            assert_eq!(changed("/windows/0/base", json!("0000000000000000")), "incompatible bootstrap");
+        }
+
         // Scheduled work, observers, abort graphs and blobs (task e39c6) across two fresh-process
         // restores, on a page without the bridge and on one with it.
         for bridged in [false, true] {
@@ -1897,6 +2017,15 @@ mod linux {
                 let mut page = queries_fixture(mode == "capture-bridge-queries");
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("queries save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-frames") => {
+                let mut page = frames_fixture();
+                verify_frames(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("frames save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
