@@ -61,6 +61,8 @@ size_t mrt_js_errors(MrtJs* js);
 // Test fixture only. Returns a census on success or an eligibility reason on failure.
 // The returned text is valid until the next call on the same thread.
 int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out);
+// Test fixture only. Record the root, closure, buffer cell and buffer storage addresses.
+int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]);
 void mrt_js_gc(MrtJs* js);
 // The page going idle: Firefox's shrinking GC when the user is inactive (the nursery shrunk, script
 // sources compressed). Returns the milliseconds spent waiting for the compressions.

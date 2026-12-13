@@ -135,6 +135,7 @@ unsafe extern "C" {
     fn mrt_js_eval_string(js: *mut MrtJs, src: *const c_char, len: usize, filename: *const c_char, out_len: *mut usize) -> *const c_char;
     fn mrt_js_errors(js: *mut MrtJs) -> usize;
     fn mrt_js_checkpoint_fixture_census(js: *mut MrtJs, out: *mut *const c_char) -> i32;
+    fn mrt_js_checkpoint_fixture_addresses(js: *mut MrtJs, out: *mut usize) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
     fn mrt_js_gc(js: *mut MrtJs);
@@ -398,6 +399,17 @@ impl Page {
         let ok = unsafe { mrt_js_checkpoint_fixture_census(self.js, &mut out) != 0 };
         let report = unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy().into_owned();
         if ok { Ok(report) } else { Err(report) }
+    }
+
+    /// Addresses for comparing the trusted in-tree checkpoint fixture across processes.
+    #[doc(hidden)]
+    pub fn checkpoint_fixture_addresses(&mut self) -> Option<[usize; 4]> {
+        if self.host.bridge {
+            return None;
+        }
+        let mut out = [0; 4];
+        let ok = unsafe { mrt_js_checkpoint_fixture_addresses(self.js, out.as_mut_ptr()) != 0 };
+        ok.then_some(out)
     }
 
     /// Run the timers due before `limit_ms` on the clock one per evaluation, so that the promise

@@ -31,6 +31,10 @@ harness = false
 name = "checkpoint_fixture"
 harness = false
 
+[[test]]
+name = "checkpoint_restore"
+harness = false
+
 # Stylo 0.22 with Gecko-only properties also generated for the Servo engine (vendor/stylo/README-mrt.md)
 [patch.crates-io]
 stylo = { path = "../vendor/stylo" }

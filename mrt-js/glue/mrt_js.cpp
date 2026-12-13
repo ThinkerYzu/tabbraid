@@ -10618,6 +10618,29 @@ int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
   return 1;
 }
 
+int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]) {
+  JSContext* cx = js->cx;
+  JSAutoRealm realm(cx, *js->global);
+  JS::RootedValue value(cx);
+  if (!JS_GetProperty(cx, *js->global, "checkpointRoot", &value) || !value.isObject()) return 0;
+  JS::RootedObject graph(cx, &value.toObject());
+  if (!JS_GetProperty(cx, graph, "update", &value) || !value.isObject()) return 0;
+  JS::RootedObject closure(cx, &value.toObject());
+  if (!JS_GetProperty(cx, graph, "buffer", &value) || !value.isObject()) return 0;
+  JS::RootedObject buffer(cx, &value.toObject());
+  if (!JS::IsArrayBufferObject(buffer)) return 0;
+
+  JS::AutoCheckCannotGC nogc;
+  bool shared = false;
+  const uint8_t* storage = JS::GetArrayBufferData(buffer, &shared, nogc);
+  if (!storage || shared) return 0;
+  out[0] = reinterpret_cast<uintptr_t>(graph.get());
+  out[1] = reinterpret_cast<uintptr_t>(closure.get());
+  out[2] = reinterpret_cast<uintptr_t>(buffer.get());
+  out[3] = reinterpret_cast<uintptr_t>(storage);
+  return 1;
+}
+
 // Two GCs, as Firefox's harness does: the first one purges the zone's cached code pools before it
 // finalizes the JIT code in them, so an emptied pool (64 KB) is freed only by the next one.
 void mrt_js_gc(MrtJs* js) {
