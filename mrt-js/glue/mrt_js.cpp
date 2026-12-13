@@ -10630,7 +10630,11 @@ struct FixtureCensus {
 };
 }  // namespace
 
-int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
+int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) { return mrt_js_checkpoint_census(js, 0, out); }
+
+// The census; with `timers`, pending timers do not refuse the page but are counted ("Timers\t<n>"):
+// the checkpoint writer saves the page's and refuses the others (task e39c6).
+int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
   JSContext* cx = js->cx;
   auto reject = [out](const char* reason) {
     *out = reason;
@@ -10651,6 +10655,7 @@ int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
   // Definitions, their constructors and per-element reactions have no checkpoint record yet.
   if (js->ce.mDefinitionCount) return reject("custom-elements");
 
+  uint32_t pending = 0;
   // The test owns the page scripts and invokes this after Page::eval has drained microtasks.
   // Read the prelude's queue without evaluating JavaScript or running its timer scheduler.
   {
@@ -10663,13 +10668,14 @@ int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
         return reject("fixture-queue-unavailable");
       }
     }
-    JS::RootedObject timers(cx, &value.toObject());
+    JS::RootedObject timerMap(cx, &value.toObject());
     js::ESClass clasp;
-    if (!JS::GetBuiltinClass(cx, timers, &clasp) || clasp != js::ESClass::Map) {
+    if (!JS::GetBuiltinClass(cx, timerMap, &clasp) || clasp != js::ESClass::Map) {
       JS_ClearPendingException(cx);
       return reject("fixture-queue-unavailable");
     }
-    if (JS::MapSize(cx, timers)) return reject("pending-tasks");
+    pending = JS::MapSize(cx, timerMap);
+    if (pending && !timers) return reject("pending-tasks");
   }
 
   // RootList evicts the nursery for observation. The census is diagnostic and does not account
@@ -10691,6 +10697,7 @@ int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out) {
   for (const auto& [name, count] : census.counts) {
     report += name + '\t' + std::to_string(count) + '\n';
   }
+  if (pending) report += "Timers\t" + std::to_string(pending) + '\n';
   *out = report.c_str();
   return 1;
 }

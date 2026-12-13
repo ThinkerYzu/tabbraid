@@ -17,8 +17,8 @@
 // interface made is branded again (prelude.js's brand, with the prototype it had when it was made).
 // Last, the listener lists are attached (an event handler's place among them too), the signals follow
 // their listeners again, and the wrapper
-// cache keeps what the source's kept; the window's Selection gets its saved slots; the event handler
-// tables are staged for tables.js.
+// cache keeps what the source's kept; the window's Selection gets its saved slots; the page's timers
+// are queued again (task e39c6); the event handler tables are staged for tables.js.
 //
 // Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program.
 //
@@ -31,6 +31,7 @@
   delete globalThis.checkpointNatives;
   // (the runtime's own, which no page code has replaced yet)
   const brand = globalThis.__mrt.brands.brand;
+  const restoreTimers = globalThis.__mrt.restoreTimers;
 
   // A bootstrap object from its path.
   const hidden = {
@@ -327,6 +328,13 @@
     natives.selection(intrinsic(["%Selection%"]), value(type), value(anchor), value(anchorOffset), value(focus), value(focusOffset),
       value(text), value(range));
   }
+  // The page's timers (task e39c6), with their ids, due times and order; the clock is moved to the
+  // saved time before this runs, so each has the time it had left.
+  restoreTimers(graph.timers.next, graph.timers.list.map(([id, saved]) => [id, {
+    kind: saved.kind, args: saved.args.map(value), source: saved.source, at: saved.at, delay: saved.delay, every: saved.every,
+    nesting: saved.nesting, timeout: saved.timeout, priority: saved.priority, order: saved.order,
+    callback: saved.kind === "native" ? natives.abortTimeout(cells[saved.signal]) : value(saved.callback),
+  }]));
   // The tab's sessionStorage (task 0f662).
   for (const [origin, items] of graph.session) natives.sessionStorage(origin, items);
   // The made objects, for the runtime tables' step (tables.js), which the Rust loader runs next and

@@ -79,7 +79,7 @@
           continue;
         }
       }
-      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "handlers") continue;
+      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "handlers" || rule === "timers") continue;
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -861,6 +861,81 @@
       return id;
     }
 
+    // The page's timers (task e39c6): prelude.js's queue, __mrt.shared.timers, by id. Saved with their
+    // ids, due times on the page's clock (which the loader moves to the saved time, so a timer keeps
+    // the time it had left), delays, nesting levels and queue order: setTimeout and setInterval with a
+    // function ("function", the page's) or a string ("string": its source, [code, file, line]),
+    // requestAnimationFrame ("frame", its callback), AbortSignal.timeout's ("native", its signal). The
+    // refresh driver's tick is the runtime's, made again when a frame is wanted. A request in flight
+    // refuses the page as its busy rule; any other task of the runtime's is returned in `runtimeTasks`
+    // and refuses the page after the runtime check (which names live connections first).
+    function captureTimers() {
+      const mrt = own(global, "__mrt");
+      const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
+      const queue = shared instanceof Debugger.Object ? own(shared, "timers") : undefined;
+      const clockObject = shared instanceof Debugger.Object ? own(shared, "clock") : undefined;
+      if (!(queue instanceof Debugger.Object) || queue.class !== "Map" || !(clockObject instanceof Debugger.Object)) {
+        throw new Error("runtime timers not found");
+      }
+      const entries = [];
+      Map.prototype.forEach.call(queue.unsafeDereference(), (t, id) => entries.push([id, debuggee(t)]));
+      if (entries.length > limits.entries) throw new Error("too many entries");
+      const list = [];
+      const runtimeTasks = [];
+      const number = v => {
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 0) throw new Error("timer field");
+        return v;
+      };
+      for (const [id, t] of entries) {
+        if (!(t instanceof Debugger.Object)) throw new Error("timer");
+        const field = name => own(t, name);
+        const callback = field("callback");
+        if (field("networkPoll")) throw new Error(spec.runtime.rules["prelude.js timers[].networkPoll"].slice(5));
+        if (callback instanceof Debugger.Object && callback.script && isRuntimeScript(callback.script) && callback.name === "refreshTick") {
+          continue;
+        }
+        const saved = { kind: null, callback: ["u"], args: [], source: null, at: number(field("at")), delay: number(field("delay")),
+          every: number(field("every")), nesting: number(field("nesting")), timeout: !!field("timeout"),
+          priority: number(field("priority")), order: number(field("order")) };
+        const page = field("page") === true && field("win") !== null && !field("idle") && !field("idleTimeout") &&
+          field("ahead") === undefined;
+        const source = field("source");
+        const native = callback instanceof Debugger.Object && !callback.script ? nativeOf(callback) : null;
+        if (page && source instanceof Debugger.Object) {
+          saved.kind = "string";
+          saved.source = [own(source, "0"), own(source, "1"), own(source, "2")];
+          if (typeof saved.source[0] !== "string" || typeof saved.source[1] !== "string" || !Number.isInteger(saved.source[2]) ||
+              saved.source[0].length > limits.source || saved.source[1].length > limits.string) {
+            throw new Error("string timer source");
+          }
+        } else if (page && field("frame") === true) {
+          saved.kind = "frame";
+          saved.callback = value(field("frameCallback"));
+        } else if (page && callback instanceof Debugger.Object && callback.callable && !(callback.script && isRuntimeScript(callback.script))) {
+          saved.kind = "function";
+          saved.callback = value(callback);
+        } else if (!field("page") && native && native.kind === "abortTimeout" && field("timeout") === true && !field("idleTimeout")) {
+          saved.kind = "native";
+          saved.signal = signalRef(native.signal, "AbortSignal.timeout signal");
+        } else {
+          runtimeTasks.push(id);
+          continue;
+        }
+        if (saved.kind !== "native" && saved.kind !== "frame" && saved.callback[0] !== "u" && saved.callback[0] !== "r" && saved.callback[0] !== "i") {
+          throw new Error("timer callback");
+        }
+        const args = field("args");
+        if (!(args instanceof Debugger.Object) || args.class !== "Array") throw new Error("timer arguments");
+        const length = own(args, "length");
+        if (length > limits.entries) throw new Error("too many entries");
+        for (let i = 0; i < length; i++) saved.args.push(value(own(args, String(i))));
+        list.push([id, saved]);
+      }
+      const next = own(clockObject, "next");
+      if (!Number.isInteger(next) || next < 1) throw new Error("timer clock");
+      return { timers: { next, list }, runtimeTasks };
+    }
+
     // The entries of the runtime's tables that a "nodes" rule names: [[name, [[node record, kind,
     // value]...]]...], kind "v" (a value: a primitive, or a page object's record) or "o" (a plain
     // object the runtime made, as [[name, primitive]...]), and only the node record for a set.
@@ -994,6 +1069,7 @@
     // value, a primitive, a page object's record or a plain runtime object's properties. Saved before
     // the weak fixpoint, since a value may be a page object a weak entry is keyed by.
     const tables = captureTables();
+    const { timers, runtimeTasks } = captureTimers();
     // The event handler table (task 994bc): prelude.js's eventHandlers, by target, a null-prototype
     // object of handler name -> value, found through __mrt.handlerGet's scope. A node's and the
     // window's entries are saved now, another target's (an EventTarget) when the walk reaches it.
@@ -1084,8 +1160,10 @@
     const isPage = object => ids.has(object) || nodeIds.has(object) ||
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     const { runtime, clock } = checkRuntime(isPage, object => table.has(object), lazy, spec.runtime.rules, tasks);
+    // (after the runtime check, which names live connections, whose polls are such tasks)
+    if (runtimeTasks.length) throw new Error("pending runtime task (task " + tasks.runtime + ")");
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection },
+      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

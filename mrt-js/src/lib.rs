@@ -147,7 +147,7 @@ unsafe extern "C" {
     fn mrt_js_eval_number(js: *mut MrtJs, src: *const c_char, len: usize, filename: *const c_char, out: *mut f64) -> i32;
     fn mrt_js_eval_string(js: *mut MrtJs, src: *const c_char, len: usize, filename: *const c_char, out_len: *mut usize) -> *const c_char;
     fn mrt_js_errors(js: *mut MrtJs) -> usize;
-    fn mrt_js_checkpoint_fixture_census(js: *mut MrtJs, out: *mut *const c_char) -> i32;
+    fn mrt_js_checkpoint_census(js: *mut MrtJs, timers: i32, out: *mut *const c_char) -> i32;
     fn mrt_js_checkpoint_fixture_addresses(js: *mut MrtJs, out: *mut usize) -> i32;
     fn mrt_js_checkpoint_listener(js: *mut MrtJs, record: *mut CheckpointFixtureListener) -> i32;
     fn mrt_js_checkpoint_preserved_nodes(js: *mut MrtJs, out: *mut u32, cap: usize) -> usize;
@@ -407,6 +407,13 @@ impl Page {
     /// `checkpoint::save` checks the counts against the type registry.
     #[doc(hidden)]
     pub fn checkpoint_fixture_census(&mut self) -> Result<String, String> {
+        self.checkpoint_census(false)
+    }
+
+    /// The census; with `timers`, pending timers are counted (a `Timers\t<n>` line) rather than
+    /// refusing the page, for the checkpoint writer to save or refuse (task e39c6).
+    #[doc(hidden)]
+    pub fn checkpoint_census(&mut self, timers: bool) -> Result<String, String> {
         if self.host.workers.count() != 0 {
             return Err("worker-created".into());
         }
@@ -416,7 +423,7 @@ impl Page {
         let mut out = std::ptr::null();
         // The page owns this context on the calling thread. Copy the native report before
         // returning, since the glue can reuse its buffer on the next call.
-        let ok = unsafe { mrt_js_checkpoint_fixture_census(self.js, &mut out) != 0 };
+        let ok = unsafe { mrt_js_checkpoint_census(self.js, i32::from(timers), &mut out) != 0 };
         let report = unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy().into_owned();
         if ok { Ok(report) } else { Err(report) }
     }

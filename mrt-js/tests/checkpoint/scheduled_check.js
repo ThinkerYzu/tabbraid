@@ -1,6 +1,7 @@
 // Checks the scheduled fixture (scheduled.js) on a page; `last` (the last check of a page, set by the
-// test before this runs as `checkLast`) also aborts the signals and checks what follows. Throws on a
-// difference. Read only otherwise: the listeners it calls only log.
+// test before this runs as `checkLast`) also aborts the signals and checks what follows, and clears
+// one timer by its id; the test then runs the timers and checks their order (scheduled_timers.js).
+// Throws on a difference. Read only otherwise: the listeners it calls only log, and no timer runs.
 {
   const fail = what => { throw Error("scheduled fixture: " + what); };
   const s = scheduled;
@@ -31,5 +32,18 @@
     if (!s.any.aborted || s.any.reason !== "r" || s.anyOfAny.reason !== "r" || s.left.signal.aborted) fail("any");
     s.target.dispatchEvent(new Event("ping"));
     if (logged() !== "box,window,target,target-any,abort:true:done,onabort,target-any,any:r,anyOfAny:r") fail("any steps: " + logged());
+  }
+
+  // Timers: none ran yet; ids are the source's
+  if (s.log.some(entry => /^(frame|interval|t\d|timeout|string|cancelled)/.test(entry))) fail("a timer ran");
+  const ids = [s.frame, s.interval, s.t2, s.t2b, s.cancelled, s.string, s.t1];
+  if (!ids.every(Number.isInteger) || new Set(ids).size !== ids.length || s.timeoutSignal.aborted) fail("timer ids");
+  if (checkLast) {
+    clearTimeout(s.cancelled);
+    s.timersFrom = s.log.length;
+    // a new timer gets an id the source's did not have
+    const fresh = setTimeout(() => {}, 0);
+    clearTimeout(fresh);
+    if (ids.includes(fresh) || fresh <= Math.max(...ids)) fail("new timer id " + fresh);
   }
 }

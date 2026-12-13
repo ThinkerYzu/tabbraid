@@ -8,6 +8,12 @@
 // on its first read after restore); AbortSignal.any over two controllers' signals, and over that
 // dependent signal (whose sources are the first two); and a listener whose signal is already
 // aborted (never added).
+//
+// Timers (scheduled.arm, called once the document has loaded, so the load's timer runs leave them
+// pending): an animation frame, an interval that clears itself after two runs, two timeouts with one
+// delay (queue order), one with an argument, one to be cleared by its id, a string handler,
+// AbortSignal.timeout (its signal's abort listener logs the reason's name), and a later timeout. Their
+// order on the clock: frame, interval, interval, t2:a, t2b, timeout:TimeoutError, string, t1.
 // (a bridge page has getSelection; a lazy name such as TaskController would be resolved by asking)
 var scheduled = { bridged: typeof getSelection === "function", log: [] };
 {
@@ -40,3 +46,19 @@ var scheduled = { bridged: typeof getSelection === "function", log: [] };
   scheduled.anyOfAny.addEventListener("abort", () => log("anyOfAny:" + scheduled.anyOfAny.reason));
   scheduled.target.addEventListener("ping", () => log("target-any"), { signal: scheduled.anyOfAny });
 }
+scheduled.arm = () => {
+  const log = what => scheduled.log.push(what);
+  scheduled.frame = requestAnimationFrame(time => log("frame:" + typeof time));
+  let runs = 0;
+  scheduled.interval = setInterval(() => {
+    log("interval");
+    if (++runs === 2) clearInterval(scheduled.interval);
+  }, 400);
+  scheduled.t2 = setTimeout(arg => log("t2:" + arg), 1000, "a");
+  scheduled.t2b = setTimeout(() => log("t2b"), 1000);
+  scheduled.cancelled = setTimeout(() => log("cancelled"), 1200);
+  scheduled.timeoutSignal = AbortSignal.timeout(1300);
+  scheduled.timeoutSignal.addEventListener("abort", () => log("timeout:" + scheduled.timeoutSignal.reason.name));
+  scheduled.string = setTimeout("scheduled.log.push('string')", 1500);
+  scheduled.t1 = setTimeout(() => log("t1"), 2000);
+};

@@ -285,6 +285,7 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
 //   "signal": an AbortSignal (task e39c6): aborted, lazy, reason, dependent, sources, dependents,
 //             followers, running (CheckpointAbortSignalState); listeners
 //   "controller": an AbortController: signal
+//   "abortTimeout": AbortSignal.timeout's timer callback: signal
 // Reads only; runs no page code.
 static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -512,6 +513,14 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
     }
   } else if (clasp == &kAbortSignalClass) {
     if (!CheckpointAbortSignalState(cx, obj, out) || !CheckpointListeners(cx, obj, out)) return false;
+  } else if (JS_ObjectIsFunction(obj) && JS_IsNativeFunction(obj, AbortSignal_timeoutFired)) {
+    // AbortSignal.timeout's timer callback (task e39c6): its signal
+    if (!CheckpointPutString(cx, out, "kind", "abortTimeout") ||
+        !CheckpointPut(cx, out, "signal", (v = js::GetFunctionNativeReserved(obj, 0)))) {
+      return false;
+    }
+    result.set(out);
+    return true;
   } else if (clasp == &kAbortControllerClass) {
     if (!CheckpointPutString(cx, out, "kind", "controller") || !CheckpointPut(cx, out, "signal", slot(obj, 0))) return false;
   } else if (clasp == &kRangeClass) {
@@ -1600,6 +1609,20 @@ static bool CheckpointNatives_follow(JSContext* cx, unsigned argc, JS::Value* vp
   return true;
 }
 
+// abortTimeout(signal): the callback of AbortSignal.timeout's timer, which aborts `signal` (not aborted)
+// with a TimeoutError; the loader queues it again with the page's timers.
+static bool CheckpointNatives_abortTimeout(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject signal(cx, CheckpointSignalArg(args.get(0)));
+  if (!signal || AbortStateOf(signal)->aborted) return CheckpointFail(cx, "AbortSignal.timeout");
+  JSFunction* fun = js::NewFunctionWithReserved(cx, AbortSignal_timeoutFired, 0, 0, nullptr);
+  if (!fun) return false;
+  JS::RootedObject fired(cx, JS_GetFunctionObject(fun));
+  js::SetFunctionNativeReserved(fired, 0, JS::ObjectValue(*signal));
+  args.rval().setObject(*fired);
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -1631,6 +1654,7 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("abortLinks", CheckpointNatives_abortLinks, 3, 0),
     JS_FN("controller", CheckpointNatives_controller, 2, 0),
     JS_FN("follow", CheckpointNatives_follow, 3, 0),
+    JS_FN("abortTimeout", CheckpointNatives_abortTimeout, 1, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

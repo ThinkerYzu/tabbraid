@@ -61,6 +61,7 @@ size_t mrt_js_errors(MrtJs* js);
 // Checkpoint admission (src/checkpoint): a census of the page compartment's reachable objects by
 // class on success, or the first eligibility reason. Valid until the next call on the same thread.
 int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out);
+int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out);
 // Test fixture only. Record the root, closure, buffer cell and buffer storage addresses.
 int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]);
 typedef struct MrtCheckpointFixtureListener {

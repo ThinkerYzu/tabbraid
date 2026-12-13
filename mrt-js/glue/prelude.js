@@ -20,7 +20,7 @@
     objectGetOwnPropertyDescriptors = Object.getOwnPropertyDescriptors, objectIs = Object.is,
     objectGetPrototypeOf = Object.getPrototypeOf, objectSetPrototypeOf = Object.setPrototypeOf;
   const arrayFrom = Array.from.bind(Array), arrayIsArray = Array.isArray;
-  const numberIsNaN = Number.isNaN;
+  const numberIsNaN = Number.isNaN, numberIsFinite = Number.isFinite, numberIsInteger = Number.isInteger;
   const stringFromCharCode = String.fromCharCode, stringFromCodePoint = String.fromCodePoint;
   const promiseReject = Promise.reject.bind(Promise), promiseResolve = Promise.resolve.bind(Promise);
   const reflectApply = Reflect.apply, reflectConstruct = Reflect.construct, reflectDefineProperty = Reflect.defineProperty,
@@ -1337,16 +1337,28 @@
   // is named after the place that set the timer, the first frame outside the glue
   // (WindowScriptTimeoutHandler::Call: its mCaller's file and line); a worker's still runs in an
   // eval.
+  // (a window's string handler keeps its source on the timer, [code, file, line], which a checkpoint
+  // saves: stringTimer)
+  const stringTimer = (code, file, line) =>
+    () => __mrtClassicScript(code, file, line, 0, undefined, undefined, "uncaught exception in a timer:");
   const timerHandler = (callback, sink) => {
-    if (typeof callback === "function") return callback;
+    if (typeof callback === "function") return [callback];
     const scope = isWorker ? "WorkerGlobalScope" : "Window";
     const code = global.__mrt.trustedTypes.compliant(callback, "TrustedScript", `${scope} ${sink}`, `${scope}.${sink}`);
     if (!isWorker) {
       const caller = String(new Error().stack).split("\n").map(f => /@(.*):(\d+):\d+$/.exec(f))
         .find(at => at && at[1] !== "bridge.js" && at[1] !== "prelude.js");
-      return () => __mrtClassicScript(code, caller ? caller[1] : "", caller ? +caller[2] : 1, 0, undefined, undefined, "uncaught exception in a timer:");
+      const source = [code, caller ? caller[1] : "", caller ? +caller[2] : 1];
+      return [stringTimer(...source), source];
     }
-    return () => { global.__mrt.trustedTypes.exemptNextEval(); (0, eval)(code); };
+    return [() => { global.__mrt.trustedTypes.exemptNextEval(); (0, eval)(code); }];
+  };
+  // setTimeout and setInterval: a page timer over the handler, with a string's source
+  const setTimer = (callback, ms, args, repeat, sink) => {
+    const [handler, source] = timerHandler(callback, sink);
+    const id = pageTimer(addTimer(handler, ms, args, repeat, true));
+    if (source) timers.get(id).source = source;
+    return id;
   };
   // Where a timer's uncaught exception is reported: a page's callback at its realm's window (an
   // animation frame's: the callback its task calls, `reportAt`), a string's or the runtime's own
@@ -1361,17 +1373,51 @@
     const timer = timers.get(id);
     if (timer && !timer.idle && !timer.idleTimeout) timers.delete(id);
   };
-  define(global, "setTimeout", (callback, ms, ...args) => pageTimer(addTimer(timerHandler(callback, "setTimeout"), ms, args, false, true)));
-  define(global, "setInterval", (callback, ms, ...args) => pageTimer(addTimer(timerHandler(callback, "setInterval"), ms, args, true, true)));
+  define(global, "setTimeout", (callback, ms, ...args) => setTimer(callback, ms, args, false, "setTimeout"));
+  define(global, "setInterval", (callback, ms, ...args) => setTimer(callback, ms, args, true, "setInterval"));
   define(global, "clearTimeout", id => clearTimer(id));
   define(global, "clearInterval", id => clearTimer(id));
   // an animation frame callback: a timer 16 ms on, marked as a frame's (the refresh tick follows it)
+  // (the page's callback is kept as `frameCallback`, which a checkpoint saves: frameTimer)
+  // (a binding name of its own, which the checkpoint's runtime rules name: RUNTIME_RULES "timers")
+  const frameTimer = timerFrameCallback => () => timerFrameCallback(clock.now);
   define(global, "requestAnimationFrame", callback => {
-    const id = pageTimer(addTimer(() => callback(clock.now), 16, [], false));
-    timers.get(id).frame = true;
-    if (callback !== null && (typeof callback === "object" || typeof callback === "function")) timers.get(id).reportAt = callback;
+    const id = pageTimer(addTimer(frameTimer(callback), 16, [], false));
+    const t = timers.get(id);
+    t.frame = true;
+    t.frameCallback = callback;
+    if (callback !== null && (typeof callback === "object" || typeof callback === "function")) t.reportAt = callback;
     return id;
   });
+  // A persistent checkpoint's timers (task e39c6, src/checkpoint/restore.js), put back on a restored
+  // page before any page code runs: each [id, saved] keeps its id, due time on the page's clock (moved
+  // to the saved time), delay, interval, nesting level and queue order; `next` is the saved clock's
+  // next id. The callback is made again from what was saved: a page function ("function"), a string
+  // handler's source ("string"), an animation frame's callback ("frame"), or a native callback of the
+  // browser's own timeout (AbortSignal.timeout's, "native"). Throws on anything else.
+  const restoreTimers = (next, list) => {
+    if (isWorker || !numberIsInteger(next) || next < 1) throw new TypeError("checkpoint timers");
+    for (const [id, saved] of list) {
+      const { kind, callback, args, source } = saved;
+      if (!numberIsInteger(id) || id < 1 || id >= next || timers.has(id) || !arrayIsArray(args)) throw new TypeError("checkpoint timer");
+      const fields = ["at", "delay", "every", "nesting", "priority", "order"];
+      if (fields.some(f => typeof saved[f] !== "number" || !numberIsFinite(saved[f]) || saved[f] < 0)) throw new TypeError("checkpoint timer");
+      const t = { args, at: saved.at, delay: saved.delay, every: saved.every, win: global, nesting: saved.nesting,
+        timeout: !!saved.timeout, priority: saved.priority, order: saved.order };
+      if (kind === "function" && typeof callback === "function") t.callback = callback;
+      else if (kind === "string" && arrayIsArray(source) && source.length === 3) { t.callback = stringTimer(...source); t.source = source; }
+      else if (kind === "frame") {
+        t.callback = frameTimer(callback);
+        t.frame = true;
+        t.frameCallback = callback;
+        if (callback !== null && (typeof callback === "object" || typeof callback === "function")) t.reportAt = callback;
+      } else if (kind === "native" && typeof callback === "function") t.callback = callback;
+      else throw new TypeError("checkpoint timer");
+      if (kind !== "native") t.page = true;
+      timers.set(id, t);
+    }
+    if (next > clock.next) clock.next = next;
+  };
   define(global, "cancelAnimationFrame", id => clearTimer(id));
   define(global, "queueMicrotask", callback => { promiseResolve().then(callback); });
   define(global, "performance", { now: clockNow });
@@ -3848,6 +3894,7 @@
       return id;
     },
     cancelTask(id) { timers.delete(id); },
+    restoreTimers,
     // The JS adapters of the C++ layer's AbortSignal (native_abort.h, task c925a) until dispatch and
     // listener storage are native: its trusted abort event, through this window's dispatch; an event
     // handler attribute of a native interface (onabort), as defineEventHandlers' accessors on a

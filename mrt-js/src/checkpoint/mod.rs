@@ -71,6 +71,8 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///     loader puts the entries in the fresh runtime's table (tables.js)
 ///   handlers: the event handler tables (task 994bc), saved per target as the graph's `handlers`
 ///     (capture.js) and put back by tables.js; their places are entries of the listener lists
+///   timers: the timer queue (task e39c6), the page's timers saved as the graph's `timers`
+///     (capture.js) and put back by prelude.js's restoreTimers
 ///   busy:<why>: live work the page cannot be saved with; also checked before the census
 ///   reject:<why>: refused with this reason
 /// Any other change refuses the page as "runtime state <name>" (task [`RUNTIME_TASK`]).
@@ -78,7 +80,13 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // prelude.js
     ("prelude.js brands", "brands"),
     ("prelude.js clock", "clock"),
-    ("prelude.js timers", "reject:pending-tasks"),
+    // the page's timers (task e39c6), saved as the graph's `timers` by capture.js; the runtime's own
+    // tasks among them refuse the page there
+    ("prelude.js timers", "timers"),
+    ("prelude.js shared.timers", "timers"),
+    ("bridge.js shared.timers", "timers"),
+    // (an animation frame timer's closure over the page's callback, which the timer saves)
+    ("prelude.js timerFrameCallback", "timers"),
     // interfaces made since the baseline: the loader (makeInterface) or the page's first use makes
     // them again, and registers them here again
     ("prelude.js interfaceOfPrototype", "rebuild"),
@@ -790,18 +798,18 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     // Native admission: task boundary, no scheduled work, no other realm or parser, and no
     // embedding class the registry rejects beyond what the bootstrap made. The census evicts the nursery. The Save classes are
     // checked against what the writer saved, after the walk.
-    let census = match page.checkpoint_fixture_census() {
-        Ok(census) => census,
-        // Live connections and requests in flight poll with timers: name them (the runtime's busy
-        // rules) rather than their timers.
-        Err(why) if why == "pending-tasks" => {
-            let script = format!("({EXTERNAL})({RUNTIME}, {}, {})", baseline.json, runtime_spec());
-            let external = debugger_eval(page, &script, "checkpoint-external");
-            page.gc();
-            return Err(Error::Ineligible(if external == "ok" || external.is_empty() { why } else { external }));
+    // Pending timers are counted, not refused: the writer saves the page's (task e39c6).
+    let census = page.checkpoint_census(true).map_err(Error::Ineligible)?;
+    // Live connections and requests in flight poll with timers: name them first (the runtime's busy
+    // rules), before the writer reaches their timers or objects.
+    if census.lines().any(|line| line.starts_with("Timers\t")) {
+        let script = format!("({EXTERNAL})({RUNTIME}, {}, {})", baseline.json, runtime_spec());
+        let external = debugger_eval(page, &script, "checkpoint-external");
+        page.gc();
+        if external != "ok" {
+            return Err(Error::Ineligible(if external.is_empty() { "pending-tasks".into() } else { external }));
         }
-        Err(why) => return Err(Error::Ineligible(why)),
-    };
+    }
     let counts = census_counts(&census);
     admit(&counts, &baseline.census, |_| None)?;
 
@@ -1878,6 +1886,54 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             }
         }
         _ => return Err(invalid()),
+    }
+
+    // The page's timers (task e39c6): {next, list: [[id, saved]...]}, ids rising below `next`; each
+    // a page function, a string handler's source, an animation frame's callback or AbortSignal.timeout's
+    // signal, with its arguments and its times on the page's clock.
+    let timers = graph["timers"].as_object().ok_or_else(invalid)?;
+    let next = timers.get("next").and_then(Value::as_u64).filter(|&n| n >= 1 && n <= 1 << 53).ok_or_else(invalid)?;
+    let list = timers.get("list").and_then(Value::as_array).filter(|l| l.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut last = 0;
+    for item in list {
+        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        let id = pair[0].as_u64().filter(|&id| id > last && id < next).ok_or_else(invalid)?;
+        last = id;
+        let saved = &pair[1];
+        let number = |key: &str| saved[key].as_f64().filter(|n| n.is_finite() && *n >= 0.0).ok_or_else(invalid);
+        for key in ["at", "delay", "every", "nesting", "priority", "order"] {
+            number(key)?;
+        }
+        if !saved["timeout"].is_boolean() {
+            return Err(invalid());
+        }
+        let args = saved["args"].as_array().filter(|a| a.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        for arg in args {
+            value(arg, false)?;
+        }
+        let no_callback = saved["callback"] == json!(["u"]);
+        match saved["kind"].as_str() {
+            Some("function") => value(&saved["callback"], true)?,
+            Some("frame") => value(&saved["callback"], false)?,
+            Some("string") => {
+                let source = saved["source"].as_array().filter(|s| s.len() == 3).ok_or_else(invalid)?;
+                if !no_callback
+                    || !source[0].as_str().is_some_and(|c| c.len() <= MAX_SOURCE_BYTES)
+                    || !source[1].as_str().is_some_and(|f| f.len() <= MAX_STRING_BYTES)
+                    || !source[2].is_u64()
+                {
+                    return Err(invalid());
+                }
+            }
+            Some("native") => {
+                let signal = reference(&saved["signal"], &|t| t == types::ABORT_SIGNAL)?;
+                // (a timeout of the browser's own: not a page timer, never repeating)
+                if !no_callback || records[signal]["aborted"] != false || saved["every"] != 0 || saved["timeout"] != true {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
     }
 
     Ok(Checked { lexicals: lexical_names, sources, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })

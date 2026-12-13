@@ -47,6 +47,7 @@ mod linux {
          <li id='c'>gamma</li></ul></body>";
     const SCHEDULED: &str = include_str!("checkpoint/scheduled.js");
     const SCHEDULED_CHECK: &str = include_str!("checkpoint/scheduled_check.js");
+    const SCHEDULED_TIMERS: &str = include_str!("checkpoint/scheduled_timers.js");
     /// The scheduled fixture's document (task e39c6): an element for listeners.
     const SCHEDULED_HTML: &str = "<!doctype html><body><div id='box'>box</div></body>";
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
@@ -367,13 +368,21 @@ mod linux {
             let now = page.eval_number("performance.now()", "driver") as u32;
             page.run_timers_stepwise(now + 100, 100);
         }
+        // (the timers once the load's have run)
+        assert!(page.eval("scheduled.arm();", "scheduled.js"));
         page
     }
 
     /// Check the scheduled fixture on a page (scheduled_check.js); with `last` (the last check of a
-    /// page) also abort its signals and check the abort steps.
+    /// page) also abort its signals and check the abort steps, then run the page's timers for 2.5 s
+    /// of its clock and check their order (scheduled_timers.js).
     fn verify_scheduled(page: &mut Page, last: bool) {
         assert!(page.eval(&format!("{{ const checkLast = {last};\n{SCHEDULED_CHECK}\n}}"), "checkpoint-scheduled-verify"));
+        if last {
+            let now = page.eval_number("performance.now()", "driver") as u32;
+            page.run_timers_stepwise(now + 2500, 100);
+            assert!(page.eval(SCHEDULED_TIMERS, "checkpoint-scheduled-timers"));
+        }
     }
 
     /// The collections fixture (task 0f662), on a page without the bridge or with it (`run_driven`),
@@ -697,11 +706,12 @@ mod linux {
     fn capture_after_failed_saves(path: &Path) -> [usize; 4] {
         let published = std::fs::read(path).ok();
         let mut page = fixture(true);
-        assert!(page.eval("globalThis.checkpointTimer = setTimeout(() => {}, 60000);", "driver"));
+        // (a page's timer is saved since task e39c6; a task of the runtime's own is not)
+        assert!(page.eval("globalThis.checkpointTimer = __mrt.queueTimeout(() => {}, 60000, true);", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
-        assert_eq!(error, Error::Ineligible("pending-tasks".into()));
+        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task b7da4)".into()));
         assert_published(path, &published, "an ineligible save");
-        assert!(page.eval("clearTimeout(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
+        assert!(page.eval("__mrt.cancelTask(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::FailBeforePublish)).unwrap_err();
         assert_eq!(error.reason(), "save failed before publication");
         assert_published(path, &published, "a failed save");
@@ -824,8 +834,9 @@ mod linux {
         }
         if page.eval_number("typeof scheduled === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             verify_scheduled(page, false);
-            // The census runs a minor collection; the shrinking full GC compacts.
-            page.checkpoint_fixture_census().expect("minor GC census");
+            // The census runs a minor collection (counting the page's pending timers); the shrinking
+            // full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
             verify_scheduled(page, false);
             page.shrink_gc();
             verify_scheduled(page, recapture.is_none());
@@ -1424,7 +1435,10 @@ mod linux {
             let records = image["graph"]["records"].as_array().unwrap();
             let count = |kind: u16| records.iter().filter(|r| r["type"] == kind).count();
             use checkpoint::types::*;
-            assert_eq!([ABORT_SIGNAL, ABORT_CONTROLLER].map(count), [7, 4], "abort records");
+            assert_eq!([ABORT_SIGNAL, ABORT_CONTROLLER].map(count), [8, 4], "abort records");
+            let timers = image["graph"]["timers"]["list"].as_array().unwrap();
+            let kinds = |kind: &str| timers.iter().filter(|t| t[1]["kind"] == kind).count();
+            assert_eq!(["function", "string", "frame", "native"].map(kinds), [5, 1, 1, 1], "timers");
             println!("fresh-process scheduled checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
             if bridged {
                 continue;
@@ -1453,6 +1467,18 @@ mod linux {
             // a controller over a record that is no signal; an entry the follower names that is not there
             assert_eq!(changed(&at(controller, "signal"), json!(controller)), "invalid graph");
             assert_eq!(changed(&at(signal, "followers"), json!([[follower[0], 999]])), "invalid graph");
+            // timers: an id not below the clock's next, one out of order, a string with a callback, a
+            // browser timeout whose signal is aborted or that repeats, an unknown kind
+            let next = image["graph"]["timers"]["next"].as_u64().unwrap();
+            let index = |kind: &str| timers.iter().position(|t| t[1]["kind"] == kind).unwrap();
+            let timer = |i: usize, field: &str| format!("/graph/timers/list/{i}/{field}");
+            assert_eq!(changed(&format!("/graph/timers/list/{}/0", timers.len() - 1), json!(next)), "invalid graph");
+            assert_eq!(changed("/graph/timers/list/1/0", timers[0][0].clone()), "invalid graph");
+            assert_eq!(changed(&timer(index("string"), "1/callback"), json!(["r", signal])), "invalid graph");
+            let timed = timers[index("native")][1]["signal"].as_u64().unwrap() as usize;
+            assert_eq!(changed(&at(timed, "aborted"), json!(true)), "invalid graph");
+            assert_eq!(changed(&timer(index("native"), "1/every"), json!(10)), "invalid graph");
+            assert_eq!(changed(&timer(index("frame"), "1/kind"), json!("idle")), "invalid graph");
         }
 
         // Ranges, traversal, selection and XML queries (task 67c73) across two fresh-process restores,
