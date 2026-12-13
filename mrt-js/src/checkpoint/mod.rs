@@ -1,8 +1,9 @@
-//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e and 4d3d8).
+//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8 and c280b).
 //!
 //! [`save`] writes a paused page to a disk image and [`restore`] makes a page from one in a fresh
 //! process. Nothing in the runtime calls them: an embedder opts in per page by calling [`prepare`]
-//! right after making it, and a page that fails admission stays on the in-process hibernation path.
+//! right after making it (after `load_bridge` on a page with the bridge), and a page that fails
+//! admission stays on the in-process hibernation path.
 //!
 //! The image carries the format, the type registry's version, the exact build (the GNU build IDs
 //! of the executable and of SpiderMonkey), the profile it belongs to and a hash of the page's
@@ -17,6 +18,12 @@
 //! lists...) as records of their native state. The registry decides, for every embedding class a
 //! page can reach, whether a save keeps it, rebuilds it, or refuses the page; a refusal names the
 //! class and the task that adds it.
+//!
+//! The runtime's own JS state (prelude.js and bridge.js: closures, private tables) is made again by
+//! loading the runtime, so it is not saved as a graph. The baseline fingerprints it, and a save
+//! checks every slot that changed or holds a page object against [`RUNTIME_RULES`]. A bridge page's
+//! image records the URL the bridge was loaded at; restore loads it there again, so the restored
+//! page talks to the restoring process's driver.
 
 use crate::Page;
 use crate::mrt_style::mrt_dom::Dom;
@@ -28,15 +35,82 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 5;
+pub const FORMAT_VERSION: u64 = 6;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 3;
+pub const REGISTRY_VERSION: u64 = 4;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
 /// The tasks the writer names when it refuses native state it reaches: event handler properties,
-/// listeners with an AbortSignal, listeners of another window, and an Attr's childNodes list.
-const NATIVE_TASKS: &[(&str, &str)] =
-    &[("handlers", "994bc"), ("abort", "e39c6"), ("frames", "5da5c"), ("collections", "0f662")];
+/// listeners with an AbortSignal, listeners of another window, an Attr's childNodes list, and the
+/// runtime's JS-written objects and private state.
+const NATIVE_TASKS: &[(&str, &str)] = &[
+    ("handlers", "994bc"),
+    ("abort", "e39c6"),
+    ("frames", "5da5c"),
+    ("collections", "0f662"),
+    ("runtime", RUNTIME_TASK),
+];
+/// The task that saves the runtime's JS-written interface objects and the runtime state no rule
+/// covers.
+pub const RUNTIME_TASK: &str = "b7da4";
+
+/// The runtime's own scripts. Their state is made again by loading them, not saved as a graph.
+const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
+
+/// What a save does with a slot of the runtime's own JS state (runtime.js) that changed since the
+/// baseline or holds a page object, by its name: the file and the path from a scope binding
+/// ("bridge.js readyState"); a rule covers the paths under its name too. Version [`REGISTRY_VERSION`].
+///   rebuild: made again by the restored runtime (caches, made-on-first-use pieces, counters)
+///   save: a primitive the loader sets on the restored runtime
+///   clock: the page's clock, which the loader moves to the saved time
+///   brands: the brand registry, saved per object with the object's record
+///   busy:<why>: live work the page cannot be saved with; also checked before the census
+///   reject:<why>: refused with this reason
+/// Any other change refuses the page as "runtime state <name>" (task [`RUNTIME_TASK`]).
+pub const RUNTIME_RULES: &[(&str, &str)] = &[
+    // prelude.js
+    ("prelude.js brands", "brands"),
+    ("prelude.js clock", "clock"),
+    ("prelude.js timers", "reject:pending-tasks"),
+    // interfaces made since the baseline: the loader (makeInterface) or the page's first use makes
+    // them again, and registers them here again
+    ("prelude.js interfaceOfPrototype", "rebuild"),
+    ("prelude.js ownRealm", "rebuild"),
+    ("prelude.js htmlInterfaces", "rebuild"),
+    ("prelude.js htmlPending", "rebuild"),
+    ("prelude.js timers[].networkPoll", "busy:in-flight network request (task 7cf87)"),
+    // bridge.js: the document's load state (Document.readyState, the load event's place)
+    ("bridge.js readyState", "save"),
+    ("bridge.js loadArmed", "save"),
+    ("bridge.js loadFired", "save"),
+    // (prelude.js's tables shared by all windows, reached first from bridge.js's `shared`)
+    ("bridge.js shared.brands", "brands"),
+    ("bridge.js shared.interfaceOfPrototype", "rebuild"),
+    // pieces made on first use, and caches made again from the DOM
+    ("bridge.js lazyPieces", "rebuild"),
+    ("bridge.js lazyImpls", "rebuild"),
+    ("bridge.js nameTables", "rebuild"),
+    ("bridge.js namedCache", "rebuild"),
+    // the document's URL, which history.pushState and a fragment navigation move (task 0f662);
+    // the bridge is loaded again at the URL it was loaded at
+    ("bridge.js pageURL", "reject:document URL changed by history or location (task 0f662)"),
+    // live connections (task 7cf87)
+    ("bridge.js liveSockets", "busy:open WebSocket (task 7cf87)"),
+    ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
+];
+
+/// What a save does with a page-reached object a JS-written interface made (prelude.js's brands), by
+/// the interface: "save" saves it as an object record with its brand; otherwise the reason it is
+/// refused. Interfaces not listed are refused for task [`RUNTIME_TASK`].
+pub const INTERFACE_RULES: &[(&str, &str)] = &[
+    ("EventTarget", "save"),
+    ("XMLHttpRequest", "XMLHttpRequest (task 7cf87)"),
+    ("WebSocket", "WebSocket (task 7cf87)"),
+    ("EventSource", "EventSource (task 7cf87)"),
+    ("BroadcastChannel", "BroadcastChannel (task 7cf87)"),
+    ("Location", "Location (task 0f662)"),
+    ("History", "History (task 0f662)"),
+];
 
 /// Bounds checked before anything is allocated for a record.
 pub const MAX_IMAGE_BYTES: u64 = 16 << 20;
@@ -59,6 +133,9 @@ const BASELINE: &str = include_str!("baseline.js");
 const CAPTURE: &str = include_str!("capture.js");
 const CHECK: &str = include_str!("check.js");
 const RESTORE: &str = include_str!("restore.js");
+const RUNTIME: &str = include_str!("runtime.js");
+const EXTERNAL: &str = include_str!("external.js");
+const APPLY: &str = include_str!("apply.js");
 
 /// Page globals the writer and loader define while they run; never page state.
 const STAGING: &[&str] = &["checkpointReflectors", "checkpointAttrs", "checkpointNatives"];
@@ -70,6 +147,21 @@ pub struct Baseline {
     json: String,
     /// A hash of `json`. Pages made the same way by the same build have the same one.
     hash: String,
+    /// The census of the page's compartment when the baseline was recorded: objects of each class
+    /// its bootstrap (the prelude, and bridge.js on a bridge page) made, which a restore makes again.
+    census: HashMap<String, usize>,
+    /// The fingerprint of the runtime's own JS state (runtime.js), as JSON.
+    runtime: String,
+}
+
+/// Run baseline.js on `page`: its base (as JSON, and its hash) and its runtime fingerprint.
+fn split_baseline(json: &str) -> Option<(String, String)> {
+    let parsed: Value = serde_json::from_str(json).ok()?;
+    let base = &parsed["base"];
+    if !base["names"].is_array() || !base["hashes"].is_object() || !parsed["runtime"].is_object() {
+        return None;
+    }
+    Some((base.to_string(), parsed["runtime"].to_string()))
 }
 
 /// What a checkpoint does with a type the page can reach.
@@ -79,7 +171,8 @@ pub enum Policy {
     /// page (the codec did not see them all).
     Save,
     /// Recreated by the destination runtime's bootstrap, so not saved. `bootstrap` is how many
-    /// instances bootstrap makes; more refuse the page. `None`: runtime-owned, any count.
+    /// instances the page may hold beyond the baseline's census (one made on first use); more
+    /// refuse the page. `None`: runtime-owned, any count.
     Rebuild { bootstrap: Option<usize> },
     /// Not supported yet. The page is ineligible; the text names the state and the task that adds it.
     Reject(&'static str),
@@ -368,16 +461,21 @@ fn debugger_eval(page: &mut Page, script: &str, filename: &str) -> String {
 /// carries. Call it after making the page and before any page code runs; a page saved without
 /// it is refused. Costs a walk of the built-ins (about 10 ms).
 pub fn prepare(page: &mut Page) -> Result<(), Error> {
-    let json = debugger_eval(page, &format!("({BASELINE})({BOOTSTRAP})"), "checkpoint-prepare");
-    let parsed: Value = serde_json::from_str(&json).map_err(|_| Error::Ineligible("bootstrap baseline failed".into()))?;
-    if !parsed["names"].is_array() || !parsed["hashes"].is_object() {
-        return Err(Error::Ineligible("bootstrap baseline failed".into()));
-    }
+    let result = debugger_eval(page, &format!("({BASELINE})({BOOTSTRAP}, {RUNTIME})"), "checkpoint-prepare");
+    let (json, runtime) = split_baseline(&result).ok_or(Error::Ineligible("bootstrap baseline failed".into()))?;
     let hash = hash(&json);
-    page.checkpoint_baseline = Some(Baseline { json, hash });
     // The walk's debugger realm is garbage now; without a GC it stays for the page's lifetime.
     page.gc();
+    let census = bootstrap_census(page)?;
+    page.checkpoint_baseline = Some(Baseline { json, hash, census, runtime });
     Ok(())
+}
+
+/// The census of a page whose bootstrap just ran, per class. Admission counts only what the page
+/// holds beyond it, for every class.
+fn bootstrap_census(page: &mut Page) -> Result<HashMap<String, usize>, Error> {
+    let report = page.checkpoint_fixture_census().map_err(|why| Error::Ineligible(format!("bootstrap census: {why}")))?;
+    Ok(census_counts(&report).into_iter().map(|(class, count)| (class.to_string(), count)).collect())
 }
 
 /// What the writer needs: record type IDs, limits, staging names, the tasks it names in
@@ -400,6 +498,16 @@ fn writer_spec(preserved: &[u32]) -> Value {
         "tasks": NATIVE_TASKS.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "staging": STAGING,
         "preserved": preserved,
+        "runtime": runtime_spec(),
+    })
+}
+
+/// The runtime rules, as the writer and the external check read them.
+fn runtime_spec() -> Value {
+    json!({
+        "files": RUNTIME_FILES,
+        "rules": RUNTIME_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        "interfaces": INTERFACE_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
     })
 }
 
@@ -477,12 +585,18 @@ fn census_counts(report: &str) -> Vec<(&str, usize)> {
 }
 
 /// Refuse the page if the census holds an embedding class the registry rejects or bounds below
-/// its count. `saved` is how many instances of each Save class the writer recorded.
-fn admit(counts: &[(&str, usize)], saved: impl Fn(&str) -> Option<usize>) -> Result<(), Error> {
+/// its count. `saved` is how many instances of each Save class the writer recorded. `base` is the
+/// baseline's census: what the bootstrap made, which the restore's bootstrap makes again, is not
+/// page state and counts for no class.
+fn admit(counts: &[(&str, usize)], base: &HashMap<String, usize>, saved: impl Fn(&str) -> Option<usize>) -> Result<(), Error> {
     for &(class, count) in counts {
         let Some(entry) = registry_entry(class).filter(|entry| entry.native) else {
             continue;
         };
+        let count = count.saturating_sub(base.get(class).copied().unwrap_or(0));
+        if count == 0 {
+            continue;
+        }
         let limit = match entry.policy {
             Policy::Reject(why) => return Err(Error::Ineligible(format!("unsupported native state: {why}"))),
             Policy::Rebuild { bootstrap } => bootstrap,
@@ -516,19 +630,35 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     // Collect first: garbage is not page state, and an earlier capture's debugger leaves debug
     // environment proxies in the page compartment until a GC (they would count as Proxy objects).
     page.gc();
-    // Native admission: task boundary, no scheduled work, no other realm, parser or bridge, and
-    // no embedding class the registry rejects. The census evicts the nursery. The Save classes are
+    // Native admission: task boundary, no scheduled work, no other realm or parser, and no
+    // embedding class the registry rejects beyond what the bootstrap made. The census evicts the nursery. The Save classes are
     // checked against what the writer saved, after the walk.
-    let census = page.checkpoint_fixture_census().map_err(Error::Ineligible)?;
+    let census = match page.checkpoint_fixture_census() {
+        Ok(census) => census,
+        // Live connections and requests in flight poll with timers: name them (the runtime's busy
+        // rules) rather than their timers.
+        Err(why) if why == "pending-tasks" => {
+            let script = format!("({EXTERNAL})({RUNTIME}, {}, {})", baseline.json, runtime_spec());
+            let external = debugger_eval(page, &script, "checkpoint-external");
+            page.gc();
+            return Err(Error::Ineligible(if external == "ok" || external.is_empty() { why } else { external }));
+        }
+        Err(why) => return Err(Error::Ineligible(why)),
+    };
     let counts = census_counts(&census);
-    admit(&counts, |_| None)?;
+    admit(&counts, &baseline.census, |_| None)?;
 
     // The JS realm walk, through the debugger. The native hook stages the live reflectors by node
     // ID and the preserved Attrs; page code never runs while they are defined.
     let preserved = page.checkpoint_preserved_nodes();
     let staged = page.checkpoint_stage_reflectors();
     let result = if staged {
-        let capture = format!("({CAPTURE})({}, {}, {BOOTSTRAP})", writer_spec(&preserved), baseline.json);
+        let capture = format!(
+            "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME})",
+            writer_spec(&preserved),
+            baseline.json,
+            baseline.runtime
+        );
         debugger_eval(page, &capture, "checkpoint-capture")
     } else {
         String::new()
@@ -544,7 +674,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     }
     // Every instance of a saved native class the census found must be one the writer saved.
     let saved = &result["counts"];
-    admit(&counts, |class| match class {
+    admit(&counts, &baseline.census, |class| match class {
         "Node" => None,
         _ => Some(saved[class].as_u64().unwrap_or(0) as usize),
     })?;
@@ -558,6 +688,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         "registry": REGISTRY_VERSION,
         "build": build,
         "profile": config.profile,
+        "bridge": page.bridge_url,
         "bootstrap": {
             "base": baseline.hash,
             "lazy": result["bootstrap"]["lazy"],
@@ -577,6 +708,11 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
 /// A validated image, ready to allocate.
 struct Image {
     dom: Dom,
+    /// The URL the source page loaded the bridge at; None for a page without the bridge.
+    bridge: Option<String>,
+    /// The runtime bindings the "save" rules saved, as JSON [[key, value]...], and the page's clock.
+    runtime: Value,
+    clock: Option<f64>,
     /// The bootstrap hash, interfaces resolved after the baseline and their hashes.
     base: String,
     lazy: Value,
@@ -599,20 +735,37 @@ struct Image {
 pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     let image = open(path, config)?;
     let mut page = Page::new(image.dom);
+    // A bridge page's runtime is made again by loading the bridge at the source's URL; its requests
+    // go to this process's driver.
+    if let Some(url) = &image.bridge {
+        page.enable_bridge();
+        if !page.load_bridge(url) {
+            return Err(Error::Rejected("bridge failed"));
+        }
+    }
     // The new page's baseline and the image check share one debugger realm. Between them, the
     // interfaces the source page named by script after its baseline are made again (makeInterface);
-    // the check then hashes them with the other names made since the baseline.
+    // the check then hashes them with the other names made since the baseline. Then the runtime
+    // bindings the image saved are set (apply.js).
     let script = format!(
-        "(() => {{ const baseline = ({BASELINE})({BOOTSTRAP}); const lazy = {}; lazy.forEach(makeInterface); \
-         return JSON.stringify({{baseline, check: ({CHECK})({BOOTSTRAP}, JSON.parse(baseline), lazy, {}, {})}}); }})()",
+        "(() => {{ const made = JSON.parse(({BASELINE})({BOOTSTRAP}, {RUNTIME})); const lazy = {}; lazy.forEach(makeInterface); \
+         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}); \
+         const applied = check === 'ok' && ({APPLY})({RUNTIME}, made.base, {}); \
+         return JSON.stringify({{base: made.base, runtime: made.runtime, check, applied}}); }})()",
         image.lazy,
         image.hashes,
-        json!(image.sources)
+        json!(image.sources),
+        image.runtime
     );
     let result: Value = serde_json::from_str(&debugger_eval(&mut page, &script, "checkpoint-check"))
         .map_err(|_| Error::Rejected("incompatible bootstrap"))?;
-    let json = result["baseline"].as_str().ok_or(Error::Rejected("incompatible bootstrap"))?.to_string();
-    let baseline = Baseline { hash: hash(&json), json };
+    if !result["base"].is_object() || !result["runtime"].is_object() {
+        return Err(Error::Rejected("incompatible bootstrap"));
+    }
+    let json = result["base"].to_string();
+    let runtime = result["runtime"].to_string();
+    let census = bootstrap_census(&mut page).map_err(|_| Error::Rejected("incompatible bootstrap"))?;
+    let baseline = Baseline { hash: hash(&json), json, census, runtime };
     if baseline.hash != image.base {
         return Err(Error::Rejected("incompatible bootstrap"));
     }
@@ -620,6 +773,12 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         Some("ok") => {}
         Some("source") => return Err(Error::Rejected("invalid function source")),
         _ => return Err(Error::Rejected("incompatible bootstrap")),
+    }
+    if result["applied"] != true {
+        return Err(Error::Rejected("incompatible runtime state"));
+    }
+    if let Some(clock) = image.clock {
+        page.eval(&format!("__mrt.setClock({clock})"), "checkpoint-restore");
     }
     page.checkpoint_baseline = Some(baseline);
     if !image.lexicals.is_empty() && !page.eval(&format!("let {};", image.lexicals.join(", ")), "checkpoint-restore") {
@@ -680,6 +839,11 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
     {
         return Err(Rejected("incompatible bootstrap"));
     }
+    let bridge = match &image["bridge"] {
+        Value::Null => None,
+        Value::String(url) if !url.is_empty() && url.len() <= MAX_NAME_BYTES * 8 => Some(url.clone()),
+        _ => return Err(Rejected("invalid image")),
+    };
     let graph = &image["graph"];
     let checked = validate_graph(graph)?;
     let bytes: Vec<u8> =
@@ -693,6 +857,9 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
     let graph = serde_json::to_string(graph).unwrap();
     Ok(Image {
         dom,
+        bridge,
+        runtime: checked.runtime,
+        clock: checked.clock,
         base,
         lazy: Value::Array(lazy.clone()),
         hashes: Value::Object(hashes.clone()),
@@ -706,6 +873,22 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
 struct Checked {
     lexicals: Vec<String>,
     sources: Vec<String>,
+    runtime: Value,
+    clock: Option<f64>,
+}
+
+/// A runtime slot's rule name: its key without its scope's line and depth (capture.js ruleKey).
+fn runtime_rule_name(key: &str) -> String {
+    if let Some((scope, rest)) = key.split_once(' ') {
+        if let Some((file, at)) = scope.split_once(':') {
+            if at.split_once('/').is_some_and(|(line, depth)| {
+                !line.is_empty() && !depth.is_empty() && (line.bytes().chain(depth.bytes())).all(|b| b.is_ascii_digit())
+            }) {
+                return format!("{file} {rest}");
+            }
+        }
+    }
+    key.to_string()
 }
 
 /// Reserved words and names a restored scope may not declare.
@@ -836,7 +1019,16 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         };
         let number_or_null = |v: &Value| v.is_null() || v.is_number();
         match kind {
-            types::OBJECT | types::ARRAY => with_object(record)?,
+            types::OBJECT | types::ARRAY => {
+                with_object(record)?;
+                // an object a JS-written interface made: the prototype it was branded with
+                if let Some(brand) = record.get("brand") {
+                    if kind != types::OBJECT {
+                        return Err(invalid());
+                    }
+                    value(brand, true)?;
+                }
+            }
             types::NODE => {
                 let node = record["node"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0);
                 let node = node.ok_or(Rejected("invalid node record"))?;
@@ -849,7 +1041,11 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let target = record["target"].as_array().ok_or_else(invalid)?;
                 let key = match (target.first().and_then(Value::as_str), target.len()) {
                     (Some("r"), 2) => {
-                        let id = reference(&target[1], &|t| t == types::NODE || t == types::EVENT_TARGET)?;
+                        let id = reference(&target[1], &|t| t == types::NODE || t == types::EVENT_TARGET || t == types::OBJECT)?;
+                        // (a plain object's list only on an object an EventTarget constructor branded)
+                        if types_of[id] == types::OBJECT && records[id].get("brand").is_none() {
+                            return Err(invalid());
+                        }
                         Some(id)
                     }
                     (Some("i"), 2) if target[1] == json!(["%Window%"]) => None,
@@ -1020,5 +1216,23 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         lexical_names.push(name.to_string());
     }
 
-    Ok(Checked { lexicals: lexical_names, sources })
+    // The runtime bindings the "save" rules saved: [key, primitive], each key once, and the clock.
+    let runtime = graph["runtime"].as_array().filter(|r| r.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+    let mut keys = HashSet::new();
+    for item in runtime {
+        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        let key = pair[0].as_str().filter(|k| k.len() <= MAX_NAME_BYTES && keys.insert(*k)).ok_or_else(invalid)?;
+        let name = runtime_rule_name(key);
+        if !RUNTIME_RULES.iter().any(|&(rule, policy)| policy == "save" && rule == name) ||
+            !(pair[1].is_boolean() || pair[1].is_number() || pair[1].as_str().is_some_and(|s| s.len() <= MAX_NAME_BYTES))
+        {
+            return Err(invalid());
+        }
+    }
+    let clock = match &graph["clock"] {
+        Value::Null => None,
+        v => Some(v.as_f64().filter(|c| c.is_finite() && *c >= 0.0).ok_or_else(invalid)?),
+    };
+
+    Ok(Checked { lexicals: lexical_names, sources, runtime: Value::Array(runtime.clone()), clock })
 }

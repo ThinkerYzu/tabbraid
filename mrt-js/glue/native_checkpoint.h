@@ -135,6 +135,7 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
 //   "part": part (its kind), values
 //   "exception": name, message, quota, requested (a DOMException: an Error with a state)
 //   "listeners": a ListenerList object, reached otherwise than through its target
+//   "object": a plain object with a listener list (an EventTarget written in JS); listeners
 // Reads only; runs no page code.
 static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -231,7 +232,16 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
   } else {
     JS::RootedObject state(cx);
     if (!ExceptionStateOf(cx, obj, &state)) return false;
-    if (!state) return true;  // (result stays null)
+    if (!state) {
+      // a plain object with a listener list: an EventTarget written in JS (bridge.js's constructor),
+      // whose list the native dispatch keeps as it keeps a node's (task c280b)
+      JS::RootedObject list(cx);
+      if (strcmp(clasp->name, "Object") || !ListObjectOf(cx, obj, false, &list)) return !JS_IsExceptionPending(cx);
+      if (!list) return true;  // (result stays null)
+      if (!CheckpointPutString(cx, out, "kind", "object") || !CheckpointListeners(cx, obj, out)) return false;
+      result.set(out);
+      return true;
+    }
     if (!CheckpointPutString(cx, out, "kind", "exception")) return false;
     defaultIface = JS::GetReservedSlot(state, EXC_QUOTA).isUndefined() ? IFACE_DOM_EXCEPTION : IFACE_QUOTA_EXCEEDED_ERROR;
     const std::pair<const char*, int> slots[] = {
@@ -447,15 +457,16 @@ static bool CheckpointNatives_exception(JSContext* cx, unsigned argc, JS::Value*
   return true;
 }
 
-// listeners(target, entries, nextId): `target`'s listener list (a reflector, the window or an
-// EventTarget, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
+// listeners(target, entries, nextId): `target`'s listener list (a reflector, the window, an
+// EventTarget or a plain object, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
 // CAPTURE, ONCE and PASSIVE, ids rising and at most nextId, incumbent true for the page's window.
 static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   MrtJs* js = tJs;
   args.rval().setUndefined();
   JS::RootedObject target(cx, ListenerTargetOf(args.get(0)));
-  if (!target || !(ReflectorNode(target) || target == js->global->get() || JS::GetClass(target) == &kEventTargetClass) ||
+  if (!target || !(ReflectorNode(target) || target == js->global->get() || JS::GetClass(target) == &kEventTargetClass ||
+                   !strcmp(JS::GetClass(target)->name, "Object")) ||
       !args.get(1).isObject() || !args.get(2).isNumber() || args[2].toNumber() < 1 || args[2].toNumber() > UINT32_MAX) {
     return CheckpointFail(cx, "listener target");
   }

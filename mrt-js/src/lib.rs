@@ -332,6 +332,9 @@ pub struct Page {
     js: *mut MrtJs,
     /// The bootstrap state `checkpoint::prepare` recorded before page code ran; None until then.
     pub(crate) checkpoint_baseline: Option<checkpoint::Baseline>,
+    /// The URL `load_bridge` gave the page: a checkpoint restores a bridge page by loading the bridge
+    /// at it again. None for a page without the bridge.
+    pub(crate) bridge_url: Option<String>,
 }
 
 impl Page {
@@ -347,7 +350,7 @@ impl Page {
         let raw = global.raw();
         let js = unsafe { mrt_js_new(&mut *host as *mut Host as *mut c_void, &raw) };
         assert!(!js.is_null(), "SpiderMonkey failed to start");
-        let mut page = Page { host, js, checkpoint_baseline: None };
+        let mut page = Page { host, js, checkpoint_baseline: None, bridge_url: None };
         assert!(page.eval(&PRELUDE_PARTS.0, "prelude.js"), "the prelude threw");
         // every frame's window evaluates it too (DESIGN, "Same-origin frames: the build plan", S3)
         unsafe { mrt_js_set_window_script(page.js, 0, PRELUDE_PARTS.0.as_ptr() as *const c_char, PRELUDE_PARTS.0.len()) };
@@ -362,7 +365,7 @@ impl Page {
         let raw = global.raw();
         let js = unsafe { mrt_js_new_worker(&mut *host as *mut Host as *mut c_void, &raw, shared as i32) };
         assert!(!js.is_null(), "SpiderMonkey failed to start a worker");
-        Page { host, js, checkpoint_baseline: None }
+        Page { host, js, checkpoint_baseline: None, bridge_url: None }
     }
 
     /// A worker's JS half: prelude.js and bridge.js, which leave out what is [Exposed=Window] only.
@@ -401,13 +404,9 @@ impl Page {
     /// The checkpoint admission census, after the page's last top-level evaluation: per-class
     /// counts of the page compartment's reachable objects, or the first eligibility reason.
     ///
-    /// Supports only a local page without the bridge. `checkpoint::save` checks the counts
-    /// against the type registry.
+    /// `checkpoint::save` checks the counts against the type registry.
     #[doc(hidden)]
     pub fn checkpoint_fixture_census(&mut self) -> Result<String, String> {
-        if self.host.bridge {
-            return Err("bridge-enabled".into());
-        }
         if self.host.workers.count() != 0 {
             return Err("worker-created".into());
         }
@@ -461,12 +460,12 @@ impl Page {
     /// Define `checkpointReflectors`, [node ID, reflector] pairs of the live cached reflectors, and
     /// `checkpointAttrs`, the preserved attached Attrs.
     pub(crate) fn checkpoint_stage_reflectors(&mut self) -> bool {
-        !self.host.bridge && unsafe { mrt_js_checkpoint_stage_reflectors(self.js) != 0 }
+        unsafe { mrt_js_checkpoint_stage_reflectors(self.js) != 0 }
     }
 
     /// Define `checkpointNatives`, the checkpoint loader's makers of native objects.
     pub(crate) fn checkpoint_stage_natives(&mut self) -> bool {
-        !self.host.bridge && unsafe { mrt_js_checkpoint_stage_natives(self.js) != 0 }
+        unsafe { mrt_js_checkpoint_stage_natives(self.js) != 0 }
     }
 
     /// A test aid: define `checkpointFixtureMember(interface, name)`, which returns a node member's
@@ -519,10 +518,12 @@ impl Page {
     }
 
     /// Load the bridge's JS side (glue/bridge.js) and point the page at `url`. Needs `enable_bridge`:
-    /// it asks Firefox for the browser's identity and API names at once.
+    /// it asks Firefox for the browser's identity and API names at once. A page opted in to
+    /// checkpoints calls `checkpoint::prepare` right after this, before any page code.
     pub fn load_bridge(&mut self, url: &str) -> bool {
         let bridge: &str = &BRIDGE_PARTS.0;
         unsafe { mrt_js_set_window_script(self.js, 1, bridge.as_ptr() as *const c_char, bridge.len()) };
+        self.bridge_url = Some(url.to_string());
         self.eval(bridge, "bridge.js") && self.eval(&format!("__mrt.setURL({})", js_string(url)), "driver")
     }
 

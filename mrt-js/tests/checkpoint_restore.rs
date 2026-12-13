@@ -1,8 +1,9 @@
 //! The persistent checkpoint through the runtime entry point (mrt_js::checkpoint): the fixture
 //! saved by one process and restored by fresh ones, admission refusals, publication faults and
 //! rejected images, a page script's closures, scopes and weak collections (the realm walk), and
-//! native reflectors, Attrs, factories, events, exceptions and listener lists. Linux only; tasks
-//! 3b5d3, c4a7e, 7669b, 797f5, ed86e and 4d3d8.
+//! native reflectors, Attrs, factories, events, exceptions and listener lists, on a page without
+//! the bridge and on one with it (this process acting as the bridge's driver). Linux only; tasks
+//! 3b5d3, c4a7e, 7669b, 797f5, ed86e, 4d3d8 and c280b.
 #[cfg(target_os = "linux")]
 mod linux {
     use mrt_js::Page;
@@ -16,6 +17,14 @@ mod linux {
     const FACTORY: &str = include_str!("checkpoint/factory.js");
     const SCRIPT: &str = include_str!("checkpoint/script.js");
     const NATIVES: &str = include_str!("checkpoint/natives.js");
+    /// The natives fixture's document.
+    const NATIVES_HTML: &str = "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
+         <p id='para'>para</p><p id='plain'>plain</p><form><input required></form>\
+         <select><option>one</option></select></body>";
+    /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
+    /// entry, with live fetch jobs).
+    const ENV: &str = include_str!("checkpoint/env.json");
+    const BRIDGE_URL: &str = "http://localhost:8000/natives.html";
     const PROFILE: &str = "checkpoint-test-profile";
 
     /// The embedder's side of the entry point: this test's profile.
@@ -93,29 +102,97 @@ mod linux {
 
     /// The natives fixture: native objects of each class task 4d3d8 saves (natives.js).
     fn natives_fixture() -> Page {
-        let mut page = prepared(Dom::parse(
-            "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
-             <p id='para'>para</p><p id='plain'>plain</p><form><input required></form>\
-             <select><option>one</option></select></body>",
-        ));
+        let mut page = prepared(Dom::parse(NATIVES_HTML));
         assert!(page.checkpoint_fixture_members());
         assert!(page.eval(NATIVES, "natives.js"));
         page
     }
 
+    /// The natives fixture on a page with the bridge (task c280b), opted in right after the bridge
+    /// loaded, its document loaded as an embedder finishes a load. It uses the page's own Attr
+    /// factories and interfaces: no test aid. Its bridge requests go to the parent (`run_driven`).
+    fn bridge_natives_fixture() -> Page {
+        let mut page = Page::new(Dom::parse(NATIVES_HTML));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval(NATIVES, "natives.js"));
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        page
+    }
+
+    /// The driver's reply to a bridge request: the environment, a live fetch job that never ends, a
+    /// WebSocket that opens with no events, and null for anything else.
+    fn driver_reply(request: &Value) -> Value {
+        match (request["op"].as_str(), request["call"].as_str()) {
+            (Some("env"), _) => json!({ "ok": serde_json::from_str::<Value>(ENV).unwrap() }),
+            (Some("fetch"), Some("start" | "poll")) => json!({ "ok": { "job": 1 } }),
+            (Some("ws"), Some("open")) => json!({ "ok": { "id": 1, "url": request["url"], "events": [] } }),
+            (Some("ws"), Some("poll")) => json!({ "ok": {} }),
+            _ => json!({ "ok": null }),
+        }
+    }
+
+    /// Run this test in `mode` as a child whose bridge talks to this process, which answers as the
+    /// launcher's driver does: a request on the child's stdout, the reply on its stdin. Returns the
+    /// child's other output lines.
+    fn run_driven(mode: &str, path: &Path, recapture: Option<&Path>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([OsStr::new(mode), path.as_os_str()])
+            .args(recapture)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = String::new();
+        let mut requests = 0;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.starts_with("{\"op\"") {
+                requests += 1;
+                let reply = driver_reply(&serde_json::from_str(&line).unwrap());
+                writeln!(input, "{reply}").and_then(|()| input.flush()).unwrap();
+            } else {
+                output.push_str(&line);
+                output.push('\n');
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{mode}: {status:?}\n{output}");
+        assert!(requests > 0, "{mode}: the bridge asked the driver nothing");
+        output
+    }
+
     /// Check the natives fixture on a page: identity, own properties, native state and listener
     /// behavior, the once listeners included (they run at the first check after setup). With
     /// `remove`, then remove listeners with their original callbacks (the last check of a page).
+    /// A bridge page (`bridged`) is checked with its own members, no test aid, and also for its
+    /// load state and clock.
     fn verify_natives(page: &mut Page, remove: bool) {
-        assert!(page.checkpoint_fixture_members());
+        let bridged = page.eval_number("bridged ? 1 : 0", "checkpoint-kind") == 1.0;
+        assert!(bridged || page.checkpoint_fixture_members());
         assert!(page.eval(
             &format!(
                 r#"{{
               const fail = what => {{ throw Error("natives fixture: " + what); }};
-              const member = (iface, name) => checkpointFixtureMember(iface, name)[0];
+              const member = (iface, name) => bridged ? globalThis[iface].prototype[name] : checkpointFixtureMember(iface, name)[0];
               const getAttributeNode = member("Element", "getAttributeNode");
               const compare = member("Node", "compareDocumentPosition");
               delete globalThis.checkpointFixtureMember;
+              if (bridged) {{
+                // the document's load state and the page's clock, which the runtime keeps
+                if (document.readyState !== "complete") fail("readyState " + document.readyState);
+                if (!(performance.now() >= natives.savedNow)) fail("clock went back: " + performance.now() + " < " + natives.savedNow);
+                // the Attr factories and members are the page's own
+                if (document.createAttribute("x").name !== "x" || !(detached instanceof Attr)) fail("Attr factory");
+                if (document.querySelector("input").validity.valueMissing !== natives.validity.valueMissing) fail("validity getter");
+                // a JS-written EventTarget keeps its brand: the members' receiver checks accept it
+                EventTarget.prototype.addEventListener.call(natives.target, "unused", natives.onPing);
+                EventTarget.prototype.removeEventListener.call(natives.target, "unused", natives.onPing);
+              }}
               const host = document.getElementById("host");
               // Attrs
               if (detached.value !== "kept while detached" || detached.name !== "data-detached" ||
@@ -322,6 +399,33 @@ mod linux {
         let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
         assert_eq!(error, Error::Ineligible("no bootstrap baseline".into()));
         assert_published(path, &published, "an unprepared page");
+    }
+
+    /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
+    /// connections (task 7cf87), objects of interfaces written in JS and the runtime's state no rule
+    /// covers (task b7da4), session state (task 0f662). Each save is refused by name before anything
+    /// is written. Run as a driven child; prints the reasons.
+    fn refuse_bridge(path: &Path) {
+        let published = std::fs::read(path).ok();
+        let cases = [
+            ("fetch('http://localhost:8000/data.json');", "in-flight network request (task 7cf87)"),
+            ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
+            ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
+            ("natives.held = new URL('http://localhost:8000/x');", "runtime object URL (task b7da4)"),
+            ("natives.held = location;", "Location (task 0f662)"),
+            ("natives.held = document.fonts.check;", "runtime function check (task b7da4)"),
+            ("document.querySelector('input').setCustomValidity('bad');", "bridge.js customValidity (task b7da4)"),
+            ("history.pushState({ n: 1 }, '', '#pushed');", "document URL changed by history or location (task 0f662)"),
+        ];
+        for (setup, expected) in cases {
+            let mut page = bridge_natives_fixture();
+            assert!(page.eval(setup, "checkpoint-unsupported"), "{setup}");
+            let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
+            assert!(matches!(error, Error::Ineligible(_)), "{setup}: {error:?}");
+            assert!(error.reason().contains(expected), "{setup}: {}", error.reason());
+            assert_published(path, &published, setup);
+            println!("refused: {}", error.reason());
+        }
     }
 
     fn save(page: &mut Page, path: &Path) -> [usize; 4] {
@@ -714,6 +818,43 @@ mod linux {
         rejects(&changed(&field(first(checkpoint::types::DEVICE_PART), "values"), json!([1, 2])), "invalid graph");
         rejects(&changed(&field(first(checkpoint::types::VALIDITY_STATE), "element"), json!(object)), "invalid graph");
         println!("fresh-process natives checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+
+        // The natives fixture on a page with the bridge, without test aids, across two fresh-process
+        // restores that load the bridge again; this process is the bridge's driver (task c280b).
+        let bridge = dir.0.join("bridge.json");
+        let bridge_next = dir.0.join("bridge-next.json");
+        let [saved, bytes, ..]: [usize; 4] =
+            serde_json::from_str(run_driven("capture-bridge-natives", &bridge, None).trim()).unwrap();
+        assert!(run_driven("restore", &bridge, Some(&bridge_next)).trim().starts_with('['));
+        assert!(run_driven("restore", &bridge_next, None).trim().starts_with('['));
+        let image: Value = serde_json::from_slice(&std::fs::read(&bridge).unwrap()).unwrap();
+        assert_eq!(image["bridge"], BRIDGE_URL);
+        let runtime = image["graph"]["runtime"].as_array().unwrap();
+        assert!(runtime.iter().any(|pair| pair[0].as_str().unwrap().ends_with(" readyState") && pair[1] == "complete"), "{runtime:?}");
+        assert!(image["graph"]["clock"].as_f64().is_some());
+        let records = image["graph"]["records"].as_array().unwrap();
+        let branded = records.iter().position(|record| record.get("brand").is_some()).expect("a branded EventTarget");
+        assert!(records.iter().any(|record| record["type"] == checkpoint::types::LISTENER && record["target"] == json!(["r", branded])));
+        let changed = |pointer: &str, value: Value| {
+            let mut image = image.clone();
+            *image.pointer_mut(pointer).unwrap() = value;
+            image
+        };
+        // A saved runtime binding must be one a save rule names, and a primitive.
+        let key = runtime[0][0].as_str().unwrap();
+        rejects(&changed("/graph/runtime/0/0", json!(key.replace(" readyState", " pageURL").replace(" loadArmed", " pageURL").replace(" loadFired", " pageURL"))), "invalid graph");
+        rejects(&changed("/graph/runtime/0/1", json!({ "x": 1 })), "invalid graph");
+        rejects(&changed("/graph/clock", json!(-1)), "invalid graph");
+        rejects(&changed("/bridge", json!(7)), "invalid image");
+        // A plain object's listener list only on a branded object; a brand is an object.
+        let plain = records.iter().position(|record| record["type"] == checkpoint::types::OBJECT && record.get("brand").is_none()).unwrap();
+        let list = records.iter().position(|record| record["target"] == json!(["r", branded])).unwrap();
+        rejects(&changed(&format!("/graph/records/{list}/target"), json!(["r", plain])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{branded}/brand"), json!(["s", "x"])), "invalid graph");
+        println!("fresh-process bridge natives checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+
+        print!("{}", run_driven("refuse-bridge", &bridge, None));
+        println!("unsupported bridge state was refused");
     }
 
     /// Timing and memory of the DOM fixture's three wake paths (task 7669b): in-process
@@ -986,6 +1127,19 @@ mod linux {
             }
             Some("refuse") => {
                 refuse_unsupported(&PathBuf::from(args.next().unwrap()));
+                mrt_js::shutdown();
+            }
+            Some("capture-bridge-natives") => {
+                let mut page = bridge_natives_fixture();
+                verify_natives(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("bridge natives save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("refuse-bridge") => {
+                refuse_bridge(&PathBuf::from(args.next().unwrap()));
                 mrt_js::shutdown();
             }
             Some("capture-natives") => {

@@ -10,8 +10,9 @@
 // saved scopes were, holding the function expressions whose environment it is; then the native
 // objects, whose makers take reflectors, records and prototypes made before. Pass two assigns
 // bindings, properties, prototypes and collection entries, then defines the page's globals and
-// global lexical bindings (declared by the Rust loader before this runs). Last, the listener lists
-// are attached and the wrapper cache keeps what the source's kept.
+// global lexical bindings (declared by the Rust loader before this runs). An object a JS-written
+// interface made is branded again (prelude.js's brand, with the prototype it had when it was made).
+// Last, the listener lists are attached and the wrapper cache keeps what the source's kept.
 //
 // Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program.
 //
@@ -22,6 +23,8 @@
   const { defineProperty, setPrototypeOf, preventExtensions, getOwnPropertyDescriptor, getPrototypeOf } = Object;
   const natives = globalThis.checkpointNatives;
   delete globalThis.checkpointNatives;
+  // (the runtime's own, which no page code has replaced yet)
+  const brand = globalThis.__mrt.brands.brand;
 
   // A bootstrap object from its path.
   const hidden = {
@@ -161,6 +164,11 @@
         else if (entry.type === types.set) cell.add(value(item));
         else WeakSet.prototype.add.call(cell, value(item));
       }
+    }
+    if (entry.brand) {
+      const branded = value(entry.brand);
+      setPrototypeOf(cell, branded);
+      brand(cell);
     }
     if ("proto" in entry && entry.proto[0] !== "d") {
       const proto = value(entry.proto);

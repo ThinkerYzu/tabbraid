@@ -1,20 +1,24 @@
-// The natives fixture's page script (task 4d3d8): ordinary page code that leaves native state for
-// the checkpoint to save. Attrs detached and attached, ordinary and legacy reflectors with expandos
-// and a changed prototype, the factories, events, exceptions, and listener lists on a node, a legacy
-// reflector, the window and an EventTarget. natives.expected holds what the page saw, so the restored
-// page can compare.
+// The natives fixture's page script (tasks 4d3d8 and c280b): ordinary page code that leaves native
+// state for the checkpoint to save. Attrs detached and attached, ordinary and legacy reflectors with
+// expandos and a changed prototype, the factories, events, exceptions, and listener lists on a node, a
+// legacy reflector, the window and an EventTarget. natives.expected holds what the page saw, so the
+// restored page can compare.
 //
-// A page without the bridge (the only kind a checkpoint admits) has no Attr factories, XMLSerializer
-// or most event interfaces. It names the interfaces by script, as bridge.js does
-// (__mrt.nativeInterface: RealmBindings' interfaces made by script, which the loader makes again).
-// The Attr factories come from a test aid, checkpointFixtureMember (Page::checkpoint_fixture_members),
-// which returns the native members bridge.js would put on the prototypes without changing them.
+// It runs on a page with the bridge, which has the Attr factories, XMLSerializer and the event
+// interfaces, and on a page without it, which does not. There it names the interfaces by script, as
+// bridge.js does (__mrt.nativeInterface: RealmBindings' interfaces made by script, which the loader
+// makes again), and the Attr factories come from a test aid, checkpointFixtureMember
+// (Page::checkpoint_fixture_members), which returns the native members bridge.js would put on the
+// prototypes without changing them.
 var natives = { log: [], expected: {} };
 var host = document.getElementById("host");
-for (const name of ["Attr", "XMLSerializer", "ValidityState", "MouseEvent", "DeviceMotionEvent"]) __mrt.nativeInterface(name);
+var bridged = typeof checkpointFixtureMember !== "function";
+if (!bridged) {
+  for (const name of ["Attr", "XMLSerializer", "ValidityState", "MouseEvent", "DeviceMotionEvent"]) __mrt.nativeInterface(name);
+}
 var detached, removed;
 {
-  const member = (iface, name) => checkpointFixtureMember(iface, name)[0];
+  const member = (iface, name) => bridged ? globalThis[iface].prototype[name] : checkpointFixtureMember(iface, name)[0];
   const createAttribute = member("Document", "createAttribute");
   const getAttributeNode = member("Element", "getAttributeNode");
   const removeAttributeNode = member("Element", "removeAttributeNode");
@@ -50,7 +54,7 @@ natives.implementation.note = "implementation expando";
 natives.parser = new DOMParser();
 natives.parser.note = "parser expando";
 natives.serializer = new XMLSerializer();
-natives.validity = __mrtValidity(document.querySelector("input"));
+natives.validity = bridged ? document.querySelector("input").validity : __mrtValidity(document.querySelector("input"));
 
 // Listener lists: an EventTarget made with a page prototype, a node, a legacy reflector, the window.
 function Channel() {}
@@ -89,4 +93,6 @@ try {
   natives.thrown = error;
 }
 
+// (the page's clock: a restored bridge page's never goes back)
+natives.savedNow = performance.now();
 natives.log.push("setup");

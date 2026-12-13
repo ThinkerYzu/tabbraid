@@ -11,10 +11,17 @@
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
-// spec: {types, limits, task, tasks, staging, preserved: [node IDs]}
+// The runtime's own JS state (prelude.js, bridge.js) is checked last, against the fingerprint the
+// baseline took (runtime.js): each slot that changed or holds a page object needs a rule
+// (spec.runtime.rules). The graph carries what the rules save: `runtime`, [key, value] of scope
+// bindings, and `clock`, the page's clock. An object a JS-written interface made (brands, in
+// prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
+//
+// spec: {types, limits, task, tasks, staging, preserved: [node IDs], runtime: {files, rules, interfaces}}
 // baseline: what checkpoint::prepare recorded ({names, lexicals, hashes})
-// bootstrapTable: the function in bootstrap.js
-((spec, baseline, bootstrapTable) => {
+// runtimeBaseline: the baseline's runtime fingerprint (runtime.js tags)
+// bootstrapTable, runtimeState: the functions in bootstrap.js and runtime.js
+((spec, baseline, runtimeBaseline, bootstrapTable, runtimeState) => {
   const dbg = new Debugger();
   try {
     return JSON.stringify(capture());
@@ -22,6 +29,88 @@
     return JSON.stringify({ error: String(error && error.message || error) });
   } finally {
     dbg.removeAllDebuggees();
+  }
+
+  // The runtime's state against the baseline's fingerprint. `isPage` tells the page's objects: those
+  // saved, the reflectors, and functions of page scripts. Returns what the rules save.
+  function checkRuntime(isPage, isBuiltin, lazy, rules, tasks) {
+    const { tags, slots } = runtimeState(dbg, dbg.getDebuggees()[0], baseline.names, isPage, isBuiltin);
+    const scopeOf = key => key.slice(0, key.indexOf(" "));
+    const baseScopes = new Set(Object.keys(runtimeBaseline).filter(key => !key.startsWith("g.")).map(scopeOf));
+    const saved = [];
+    let clock = null;
+    for (const key of Object.keys(tags)) {
+      const before = runtimeBaseline[key];
+      const list = slots.get(key);
+      const holdsPage = list.some(slot => slot.value instanceof Debugger.Object && isPage(slot.value));
+      if (before === tags[key] && !holdsPage) continue;
+      // Slots gone and none changed: scopes no longer reachable (a pending hook that ran).
+      if (before !== undefined && !holdsPage && fewer(before, tags[key])) continue;
+      // New slots that hold bootstrap objects: an interface made since the baseline, which the
+      // loader or the page's first use makes again.
+      if (before === undefined && !holdsPage && list.every(slot => slot.value instanceof Debugger.Object && isBuiltin(slot.value))) {
+        continue;
+      }
+      const rule = ruleOf(rules, key);
+      const name = ruleKey(key);
+      if (!rule && !holdsPage && before === undefined) {
+        // Made after the baseline: an interface the page named (made again by the loader) or a
+        // scope of a runtime piece first run since (made again on first use).
+        // (a standard class the engine made during the save itself, as the writer's strictness
+        // check does for TypeError, is a native constructor of the global's name)
+        const global = key.startsWith("g.") && key.slice(2);
+        const made = value => value instanceof Debugger.Object && value.callable && !value.script && value.name === global;
+        if (global ? lazy.includes(global.split(/[ .[{]/)[0]) || list.every(slot => made(slot.value)) :
+            !baseScopes.has(scopeOf(key)) && runtimeFile(key)) {
+          continue;
+        }
+      }
+      if (rule === "rebuild" || rule === "brands") continue;
+      if (rule === "save" && list.length === 1 && list[0].env && !(list[0].value instanceof Debugger.Object) && !holdsPage) {
+        saved.push([key, list[0].value]);
+        continue;
+      }
+      if (rule === "clock") {
+        if (key.endsWith(".now")) clock = list[0].value;
+        continue;
+      }
+      if (typeof rule === "string" && rule.startsWith("busy:")) throw new Error(rule.slice(5));
+      if (typeof rule === "string" && rule.startsWith("reject:")) throw new Error(rule.slice(7));
+      throw new Error((holdsPage ? "runtime state holding a page object: " : "runtime state ") +
+        name.replace(/(\{\}|\[\])+$/, "") + " (task " + tasks.runtime + ")");
+    }
+    return { runtime: saved, clock };
+  }
+  // A runtime slot's key without the line and depth of its scope ("bridge.js readyState"), as the
+  // rules name it.
+  function ruleKey(key) {
+    return key.replace(/^([^ :]+):\d+\/\d+ /, "$1 ");
+  }
+  // The rule for a slot: the longest rule that is its name or a holder of it.
+  function ruleOf(rules, key) {
+    const name = ruleKey(key);
+    let found;
+    for (const rule of Object.keys(rules)) {
+      if (name === rule || (name.startsWith(rule) && ". [{".includes(name[rule.length]))) {
+        if (found === undefined || rule.length > found.length) found = rule;
+      }
+    }
+    return found === undefined ? undefined : rules[found];
+  }
+  // Whether the tag list `now` is `before` with some tags taken out.
+  function fewer(before, now) {
+    const left = new Map();
+    for (const t of before.split(",")) left.set(t, (left.get(t) || 0) + 1);
+    let count = 0;
+    for (const t of now === "" ? [] : now.split(",")) {
+      if (!left.get(t)) return false;
+      left.set(t, left.get(t) - 1);
+      count++;
+    }
+    return count < before.split(",").length;
+  }
+  function runtimeFile(key) {
+    return spec.runtime.files.some(file => key.startsWith(file + ":"));
   }
 
   function capture() {
@@ -79,6 +168,34 @@
       return natives.get(object);
     };
     const tasks = spec.tasks;
+    // The runtime's scripts: a function of theirs is the runtime's, not the page's.
+    const runtimeFiles = new Set(spec.runtime.files);
+    const isRuntimeScript = script => runtimeFiles.has(script.url);
+    // prelude.js's brand registry: object -> the prototype it had when a JS-written interface's
+    // constructor or factory made it (brand), and each guarded interface's prototype -> its name.
+    const brandEnv = (() => {
+      const mrt = own(global, "__mrt");
+      const holder = mrt instanceof Debugger.Object ? own(mrt, "brands") : undefined;
+      const brandFunction = holder instanceof Debugger.Object ? own(holder, "brand") : undefined;
+      const env = brandFunction instanceof Debugger.Object && brandFunction.environment;
+      return env && env.find("brands") && env.find("interfaceOfPrototype");
+    })();
+    if (!brandEnv) throw new Error("runtime brands not found");
+    const brandsRaw = brandEnv.getVariable("brands").unsafeDereference();
+    const ifaceRaw = brandEnv.getVariable("interfaceOfPrototype").unsafeDereference();
+    // The prototype `object` was branded with, or undefined.
+    const brandOf = object => {
+      const raw = object.unsafeDereference();
+      return WeakMap.prototype.has.call(brandsRaw, raw) ? debuggee(WeakMap.prototype.get.call(brandsRaw, raw)) : undefined;
+    };
+    // The interface a brand's prototype chain names first.
+    const interfaceOf = proto => {
+      for (let p = proto; p instanceof Debugger.Object; p = p.proto) {
+        const raw = p.unsafeDereference();
+        if (WeakMap.prototype.has.call(ifaceRaw, raw)) return String(WeakMap.prototype.get.call(ifaceRaw, raw));
+      }
+      return undefined;
+    };
     const counts = {};
     const counted = name => { counts[name] = (counts[name] || 0) + 1; };
     const windowValue = ["i", ["%Window%"]];
@@ -146,7 +263,7 @@
       for (const symbol of symbols) {
         const desc = symbol === key && object.getOwnPropertyDescriptor(symbol);
         if (!desc || !(desc.value instanceof Debugger.Object) || desc.value.class !== "ListenerList") {
-          throw later("symbol-keyed property");
+          throw later("symbol-keyed property " + String(symbol.description) + " of " + object.class);
         }
       }
       return names.map(name => {
@@ -219,9 +336,27 @@
       return true;
     };
 
+    // A plain object: page data, or an object a JS-written interface made (branded), saved only if
+    // its interface's rule says so, with its brand and its listener list (an EventTarget's).
+    function objectRecord(object) {
+      const brand = brandOf(object);
+      const native = object.getOwnPropertySymbols().length ? nativeOf(object) : null;
+      if (brand === undefined) {
+        if (native && native.listeners) throw later("listener list of an object no EventTarget made");
+        return common(object, types.object);
+      }
+      const iface = interfaceOf(brand) || "an unnamed interface";
+      const rule = spec.runtime.interfaces[iface];
+      if (rule !== "save") throw new Error(rule || ("runtime object " + iface + " (task " + tasks.runtime + ")"));
+      const result = common(object, types.object, native);
+      result.brand = value(brand);
+      if (native && native.listeners) listRecord(["r", ids.get(object)], native);
+      return result;
+    }
+
     function record(object) {
       switch (object.class) {
-      case "Object": return common(object, types.object);
+      case "Object": return objectRecord(object);
       case "Array": return common(object, types.array);
       case "Function": return functionRecord(object);
       case "ArrayBuffer": {
@@ -314,6 +449,9 @@
       if (object.isBoundFunction) throw later("bound function");
       if (object.isClassConstructor) throw later("class");
       if (!object.script) throw later("native function " + object.name);
+      if (isRuntimeScript(object.script)) {
+        throw new Error("runtime function " + (object.name || object.displayName || "(anonymous)") + " (task " + tasks.runtime + ")");
+      }
       const source = Function.prototype.toString.call(object.unsafeDereference());
       if (source.length > limits.source) throw new Error("function source too long");
       if (!isFunctionExpression(source)) throw later("method or accessor function " + object.name);
@@ -533,8 +671,12 @@
       }
     }
     if (strings > limits.strings) throw new Error("too much string data");
+    // The page's objects, which the runtime's slots may hold only where a rule allows.
+    const isPage = object => ids.has(object) || nodeIds.has(object) ||
+      (object.callable && !!object.script && !isRuntimeScript(object.script));
+    const { runtime, clock } = checkRuntime(isPage, object => table.has(object), lazy, spec.runtime.rules, tasks);
     return {
-      graph: { records, globals, lexicals },
+      graph: { records, globals, lexicals, runtime, clock },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

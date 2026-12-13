@@ -67,11 +67,8 @@ fn main() {
             page.checkpoint_fixture_census(),
             Err("parser-active".into())
         );
-        page.enable_bridge();
-        assert_eq!(
-            page.checkpoint_fixture_census(),
-            Err("bridge-enabled".into())
-        );
+        // (A page with the bridge is no longer refused as such since task c280b: checkpoint_restore
+        // saves one.)
     }
     mrt_js::shutdown();
     println!("checkpoint fixture eligibility checks passed");
