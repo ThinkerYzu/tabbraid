@@ -1,19 +1,21 @@
 // The checkpoint loader's step for the runtime's tables keyed by nodes (src/checkpoint/mod.rs, task
 // 0f662): put the entries the image saved under the "nodes" rules (bridge.js's form control state,
 // element scroll offsets, the sheet objects of <style> and <link> elements) into the fresh runtime's
-// tables, after the graph exists. Runs in the debugger realm; restore.js left the made objects on
-// the page global as `checkpointCells` (a staging name). Calls no page code.
+// tables, after the graph exists, and the event handler tables (task 994bc). Runs in the debugger
+// realm; restore.js left the made objects on the page global as `checkpointCells` and the handler
+// tables as `checkpointHandlers` (staging names). Calls no page code.
 //
 // Returns true, or false when a saved name does not find exactly one table of the saved class in
-// the fresh runtime.
+// the fresh runtime, or the event handler tables cannot be put back.
 //
 // runtimeState: the function in runtime.js; baseline: the fresh page's baseline ({names});
 // tables: [[name, class, entries]] as capture.js saved them, validated by mod.rs
 ((runtimeState, baseline, tables) => {
-  if (!tables.length) return true;
   const dbg = new Debugger();
   try {
     const global = dbg.addDebuggee(target);
+    if (!putHandlers(global)) return false;
+    if (!tables.length) return true;
     const cells = global.getOwnPropertyDescriptor("checkpointCells").value;
     const cell = i => cells.getOwnPropertyDescriptor(String(i)).value.unsafeDereference();
     const { slots } = runtimeState(dbg, global, baseline.names, () => false, () => false);
@@ -55,5 +57,36 @@
     return true;
   } finally {
     dbg.removeAllDebuggees();
+  }
+
+  // The event handler tables restore.js staged as `checkpointHandlers` (task 994bc): each target's
+  // table into prelude.js's eventHandlers, found through __mrt.handlerGet's scope as the writer found
+  // it, and each raw handler record into rawHandlers. False when the fresh runtime has no such
+  // tables, or one already has an entry for a target (none can: no page code ran).
+  function putHandlers(global) {
+    const staged = global.getOwnPropertyDescriptor("checkpointHandlers");
+    if (!staged) return false;
+    const mrt = global.getOwnPropertyDescriptor("__mrt");
+    const holder = mrt && mrt.value instanceof Debugger.Object && mrt.value.getOwnPropertyDescriptor("handlerGet");
+    const scope = holder && holder.value instanceof Debugger.Object && holder.value.environment;
+    const handlerTable = scope && scope.find("eventHandlers");
+    const rawTable = scope && scope.find("rawHandlers");
+    if (!handlerTable || !rawTable) return false;
+    const handlers = handlerTable.getVariable("eventHandlers").unsafeDereference();
+    const raws = rawTable.getVariable("rawHandlers").unsafeDereference();
+    const list = staged.value;
+    const count = list.getOwnPropertyDescriptor("length").value;
+    for (let i = 0; i < count; i++) {
+      const item = list.getOwnPropertyDescriptor(String(i)).value;
+      const part = n => item.getOwnPropertyDescriptor(String(n)).value;
+      const key = part(0).unsafeDereference();
+      if (WeakMap.prototype.has.call(handlers, key)) return false;
+      WeakMap.prototype.set.call(handlers, key, part(1).unsafeDereference());
+      const recs = part(2);
+      for (let j = 0, n = recs.getOwnPropertyDescriptor("length").value; j < n; j++) {
+        WeakSet.prototype.add.call(raws, recs.getOwnPropertyDescriptor(String(j)).value.unsafeDereference());
+      }
+    }
+    return true;
   }
 })

@@ -4,10 +4,12 @@
 // environments, and reads collections with this realm's built-ins.
 //
 // Roots: the global properties and global lexical bindings the page added after the baseline,
-// the preserved node reflectors, Attrs and lists, the DOMImplementations of live documents, and the
-// window's listeners. Everything reachable from them is saved as typed records, except built-in
-// objects, which are saved as paths into the bootstrap table, and the window, saved as the path
-// ["%Window%"]. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
+// the preserved node reflectors, Attrs and lists, the DOMImplementations of live documents, the
+// window's listeners, and the node and window targets of the runtime's event handler table (task
+// 994bc: saved as the graph's `handlers`, their places as entries of the listener lists, a compiled
+// content attribute's handler as what the loader compiles again). Everything reachable from them is
+// saved as typed records, except built-in objects, which are saved as paths into the bootstrap
+// table, and the window, saved as the path ["%Window%"]. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
@@ -76,7 +78,7 @@
           continue;
         }
       }
-      if (rule === "rebuild" || rule === "brands" || rule === "nodes") continue;
+      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "handlers") continue;
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -325,10 +327,14 @@
       add(result);
       lists.push(result);
       result.entries = Array.from(list.entries, ([type, callback, flags, id, incumbent, signal]) => {
-        if (flags & 4) throw new Error("event handler property (task " + tasks.handlers + ")");
         if (signal) throw new Error("listener with an AbortSignal (task " + tasks.abort + ")");
         if (incumbent === "other") throw new Error("listener of another window (task " + tasks.frames + ")");
         if (type.length > limits.name) throw new Error("event type too long");
+        // An event handler's place (task 994bc): no callback; dispatch runs the table's value.
+        if (flags & 4) {
+          if (callback !== undefined || (flags & 3)) throw new Error("event handler entry");
+          return [type, ["u"], flags, id, false];
+        }
         const cb = value(debuggee(callback));
         if (cb[0] !== "r" && cb[0] !== "i") throw new Error("listener callback is not an object");
         return [type, cb, flags, id, incumbent === "window"];
@@ -505,6 +511,7 @@
     // A script function: its source text, environment and own properties.
     function functionRecord(object) {
       if (object.isBoundFunction) throw later("bound function");
+      if (object.script && object.script.source.introductionType === "eventHandler") return handlerFunctionRecord(object);
       if (object.isClassConstructor) throw later("class");
       if (!object.script) throw later("native function " + object.name);
       if (isRuntimeScript(object.script)) {
@@ -534,6 +541,41 @@
       }
       return { type: types.function, source, env, strict, proto: value(object.proto),
         extensible: object.isExtensible(), props: properties(object) };
+    }
+
+    // A compiled event handler content attribute (task 994bc; prelude.js compileEventHandler, the
+    // C++ layer's __mrtCompileEventHandler): compiled from a body with the element, its form and its
+    // document as `with` scopes, none for a window's handler from <body>. Saved as what the loader
+    // compiles again: the element (null for a window's), the scope objects innermost first, the name,
+    // the argument names, the body and the URL. SpiderMonkey's CompileFunction source is
+    // "function <name>(<args>) {\n" + body + "\n}" (JSFunction.h FunctionConstructorMedialSigils).
+    function handlerFunctionRecord(object) {
+      const script = object.script;
+      const scope = [];
+      // (the engine puts an empty non-syntactic lexical scope inside the `with` scopes)
+      let env = object.environment;
+      for (; env && !(env.type === "declarative" && env.scopeKind === "global"); env = env.parent) {
+        if (env.type === "with") scope.push(env.object);
+        else if (env.type !== "declarative" || env.names().length) throw later("event handler scope " + env.type);
+      }
+      if (!env) throw later("event handler scope");
+      const name = object.name;
+      const args = script.parameterNames;
+      // (the source of a compiled body is the body; the function's text adds the header and the brace)
+      const body = script.source.text;
+      const header = "function " + name + "(" + args.join(", ") + ") {\n";
+      const shown = Function.prototype.toString.call(object.unsafeDereference());
+      if (typeof name !== "string" || !/^on[a-z]+$/i.test(name) || typeof body !== "string" || typeof script.url !== "string" ||
+          shown !== header + body + "\n}") {
+        throw later("event handler source");
+      }
+      if (body.length > limits.source) throw new Error("function source too long");
+      const nodes = scope.map(o => {
+        if (!nodeIds.has(o)) throw later("event handler scope object " + o.class);
+        return reference(o)[1];
+      });
+      return { type: types.handlerFunction, element: scope.length ? nodes[0] : null, scope: nodes, name, args, body,
+        url: script.url, proto: value(object.proto), extensible: object.isExtensible(), props: properties(object) };
     }
 
     function isFunctionExpression(source) {
@@ -716,6 +758,31 @@
       })];
     }
 
+    // A handler table entry: [target, [[name, kind, payload]...]], kind "v" (a function or object,
+    // or null: a null stops the lookup of an attribute no hook saw, so it is state) or "raw" ([body,
+    // element node record]: a content attribute's handler not compiled yet).
+    function handlerEntry(target, entries) {
+      const table = debuggee(entries);
+      if (!(table instanceof Debugger.Object) || table.class !== "Object" || table.proto !== null ||
+          table.getOwnPropertySymbols().length) {
+        throw new Error("runtime handler table");
+      }
+      const names = table.getOwnPropertyNames();
+      if (names.length > limits.properties) throw new Error("too many properties");
+      return [target, names.map(name => {
+        const desc = table.getOwnPropertyDescriptor(name);
+        if (!("value" in desc) || !name.startsWith("on") || name.length > limits.name) throw new Error("runtime handler table");
+        const v = desc.value;
+        if (v instanceof Debugger.Object && WeakSet.prototype.has.call(rawHandlersRaw, v.unsafeDereference())) {
+          const body = own(v, "body"), element = own(v, "element");
+          const text = value(body);
+          if (text[0] !== "s" || !(element instanceof Debugger.Object)) throw new Error("raw event handler");
+          return [name, "raw", [text[1], nodeField(element.unsafeDereference(), "raw handler element")]];
+        }
+        return [name, "v", value(v)];
+      })];
+    }
+
     // A reflector's record: its node ID, whether it is a legacy (proxy) one and preserved by the
     // wrapper cache, and its expandos and prototype (a legacy one's are on its target). A document's
     // DOMImplementation and the node's listener list come with it.
@@ -772,14 +839,47 @@
     // value, a primitive, a page object's record or a plain runtime object's properties. Saved before
     // the weak fixpoint, since a value may be a page object a weak entry is keyed by.
     const tables = captureTables();
+    // The event handler table (task 994bc): prelude.js's eventHandlers, by target, a null-prototype
+    // object of handler name -> value, found through __mrt.handlerGet's scope. A node's and the
+    // window's entries are saved now, another target's (an EventTarget) when the walk reaches it.
+    const handlerScope = (() => {
+      const mrt = own(global, "__mrt");
+      const get = mrt instanceof Debugger.Object ? own(mrt, "handlerGet") : undefined;
+      return get instanceof Debugger.Object && get.environment;
+    })();
+    const handlerTable = handlerScope && handlerScope.find("eventHandlers");
+    const rawTable = handlerScope && handlerScope.find("rawHandlers");
+    if (!handlerTable || !rawTable) throw new Error("runtime event handlers not found");
+    const handlersRaw = handlerTable.getVariable("eventHandlers").unsafeDereference();
+    const rawHandlersRaw = rawTable.getVariable("rawHandlers").unsafeDereference();
+    const handlers = [];
+    const pendingHandlers = [];
+    for (const key of weakKeys(handlersRaw)) {
+      const target = debuggee(key);
+      const entries = WeakMap.prototype.get.call(handlersRaw, key);
+      if (!(target instanceof Debugger.Object)) throw new Error("runtime handler table key");
+      if (nodeIds.has(target)) handlers.push(handlerEntry(reference(target), entries));
+      else if (target === global || ((target.class === "Window" || target.class === "Proxy") && (nativeOf(target) || {}).kind === "window")) {
+        handlers.push(handlerEntry(windowValue, entries));
+      } else {
+        pendingHandlers.push([target, entries]);
+      }
+    }
     const session = Array.from(sessionStorageState(), ([origin, items]) => {
       if (origin.length > limits.name) throw new Error("origin too long");
       if (items.length > limits.entries) throw new Error("too many sessionStorage items");
       return [origin, Array.from(items, ([k, v]) => [value(k)[1], value(v)[1]])];
     });
-    // Weak entries whose key the walk reached, until no entry adds a key.
+    // Weak entries and handler table entries whose key the walk reached, until no entry adds a key.
     for (let progress = true; progress;) {
       progress = false;
+      for (let i = 0; i < pendingHandlers.length; i++) {
+        const [target, entries] = pendingHandlers[i];
+        if (!ids.has(target)) continue;
+        pendingHandlers.splice(i--, 1);
+        handlers.push(handlerEntry(["r", ids.get(target)], entries));
+        progress = true;
+      }
       for (const collection of weak) {
         collection.pending = collection.pending.filter(([key, v]) => {
           if (!ids.has(key) && !table.has(key)) return true;
@@ -790,13 +890,20 @@
         });
       }
     }
+    // (after a GC: a target the page does not reach is the runtime's, and its handlers would be lost)
+    for (const [target, entries] of pendingHandlers) {
+      const table = debuggee(entries);
+      if (table.getOwnPropertyNames().some(name => (table.getOwnPropertyDescriptor(name) || {}).value instanceof Debugger.Object)) {
+        throw new Error("event handler of a runtime object " + target.class + " (task " + tasks.runtime + ")");
+      }
+    }
     if (strings > limits.strings) throw new Error("too much string data");
     // The page's objects, which the runtime's slots may hold only where a rule allows.
     const isPage = object => ids.has(object) || nodeIds.has(object) ||
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     const { runtime, clock } = checkRuntime(isPage, object => table.has(object), lazy, spec.runtime.rules, tasks);
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session },
+      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

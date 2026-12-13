@@ -9,11 +9,13 @@
 // environment becomes an arrow function scope declaring its bindings with `let`, nested as the
 // saved scopes were, holding the function expressions whose environment it is; then the native
 // objects, whose makers take reflectors, records and prototypes made before; then the lists and
-// declarations, made again for their node and key (task 0f662). Pass two assigns
+// declarations, made again for their node and key (task 0f662); a compiled event handler is compiled
+// again from its body (task 994bc). Pass two assigns
 // bindings, properties, prototypes and collection entries, then defines the page's globals and
 // global lexical bindings (declared by the Rust loader before this runs). An object a JS-written
 // interface made is branded again (prelude.js's brand, with the prototype it had when it was made).
-// Last, the listener lists are attached and the wrapper cache keeps what the source's kept.
+// Last, the listener lists are attached (an event handler's place among them too) and the wrapper
+// cache keeps what the source's kept; the event handler tables are staged for tables.js.
 //
 // Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program.
 //
@@ -137,6 +139,13 @@
     case types.event: cells[id] = natives.event(entry.iface, cells[entry.record], proto()); break;
     case types.part: cells[id] = natives.part(entry.part, entry.values[0], entry.values[1], entry.values[2], proto()); break;
     case types.exception: cells[id] = natives.exception(entry.name, entry.message, entry.quota, entry.requested, proto()); break;
+    // a compiled event handler content attribute (task 994bc), compiled again as the runtime does
+    case types.handlerFunction: {
+      const element = entry.element === null ? document : cells[entry.element];
+      cells[id] = natives.compileHandler(element, entry.scope.map(ref), entry.name, entry.args, entry.body, entry.url);
+      if (typeof cells[id] !== "function") throw new Error("event handler");
+      break;
+    }
     }
   });
   // Lists and declarations (task 0f662), now that the nodes and the values they take exist: a list
@@ -231,6 +240,24 @@
   records.forEach((entry, id) => {
     if (entry.preserved) natives.preserve(cells[id]);
   });
+  // The event handler tables (task 994bc): per target a null-prototype object of the runtime's shape
+  // (prelude.js setEventHandlerOf), with each uncompiled content attribute's raw handler record
+  // (rawHandler); tables.js puts them in the runtime's tables. The places in the lists are made above.
+  const handlerTables = graph.handlers.map(([target, entries]) => {
+    const table = { __proto__: null };
+    const raws = [];
+    for (const [name, kind, payload] of entries) {
+      if (kind === "raw") {
+        const raw = { __proto__: null, body: payload[0], element: cells[payload[1]] };
+        raws.push(raw);
+        table[name] = raw;
+      } else {
+        table[name] = value(payload);
+      }
+    }
+    return [value(target), table, raws];
+  });
+  defineProperty(globalThis, "checkpointHandlers", { value: handlerTables, configurable: true });
   // The tab's sessionStorage (task 0f662).
   for (const [origin, items] of graph.session) natives.sessionStorage(origin, items);
   // The made objects, for the runtime tables' step (tables.js), which the Rust loader runs next and

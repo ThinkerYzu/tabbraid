@@ -38,16 +38,14 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 7;
+pub const FORMAT_VERSION: u64 = 8;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 5;
+pub const REGISTRY_VERSION: u64 = 6;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
-/// The tasks the writer names when it refuses native state it reaches: event handler properties,
-/// listeners with an AbortSignal, listeners of another window, and the runtime's JS-written objects
-/// and private state.
+/// The tasks the writer names when it refuses native state it reaches: listeners with an
+/// AbortSignal, listeners of another window, and the runtime's JS-written objects and private state.
 const NATIVE_TASKS: &[(&str, &str)] = &[
-    ("handlers", "994bc"),
     ("abort", "e39c6"),
     ("frames", "5da5c"),
     ("runtime", RUNTIME_TASK),
@@ -69,6 +67,8 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///   nodes: a table keyed by nodes (a WeakMap, Map, WeakSet or Set), saved entry by entry: a value
 ///     that is a primitive, a page object (saved as a record) or a plain object of primitives; the
 ///     loader puts the entries in the fresh runtime's table (tables.js)
+///   handlers: the event handler tables (task 994bc), saved per target as the graph's `handlers`
+///     (capture.js) and put back by tables.js; their places are entries of the listener lists
 ///   busy:<why>: live work the page cannot be saved with; also checked before the census
 ///   reject:<why>: refused with this reason
 /// Any other change refuses the page as "runtime state <name>" (task [`RUNTIME_TASK`]).
@@ -88,6 +88,15 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // observer): -1 or any other value makes the next update look again
     ("prelude.js intersectionObservers.generation", "rebuild"),
     ("prelude.js resizeObservers.generation", "rebuild"),
+    // event handlers (task 994bc): the values by target, and the raw (uncompiled) content attribute
+    // handlers among them; reached by their bindings or through the windows' shared state
+    ("prelude.js eventHandlers", "handlers"),
+    ("prelude.js rawHandlers", "handlers"),
+    ("prelude.js shared.eventHandlers", "handlers"),
+    ("prelude.js shared.rawHandlers", "handlers"),
+    // the warning once per document of a preventDefault() a passive listener or handler ignored
+    // (Gecko's Document::WarnOnceAbout)
+    ("prelude.js warnedPassivePreventDefault", "save"),
     // bridge.js: the document's load state (Document.readyState, the load event's place)
     ("bridge.js readyState", "save"),
     ("bridge.js loadArmed", "save"),
@@ -95,6 +104,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (prelude.js's tables shared by all windows, reached first from bridge.js's `shared`)
     ("bridge.js shared.brands", "brands"),
     ("bridge.js shared.interfaceOfPrototype", "rebuild"),
+    ("bridge.js shared.eventHandlers", "handlers"),
+    ("bridge.js shared.rawHandlers", "handlers"),
     // pieces made on first use, and caches made again from the DOM
     ("bridge.js lazyPieces", "rebuild"),
     ("bridge.js lazyImpls", "rebuild"),
@@ -193,7 +204,7 @@ const APPLY: &str = include_str!("apply.js");
 const TABLES: &str = include_str!("tables.js");
 
 /// Page globals the writer and loader define while they run; never page state.
-const STAGING: &[&str] = &["checkpointReflectors", "checkpointAttrs", "checkpointNatives", "checkpointCells"];
+const STAGING: &[&str] = &["checkpointReflectors", "checkpointAttrs", "checkpointNatives", "checkpointCells", "checkpointHandlers"];
 
 /// The bootstrap state of a page, recorded by [`prepare`] before page code runs.
 #[derive(Clone, Debug)]
@@ -261,6 +272,9 @@ pub mod types {
     pub const SET: u16 = 9;
     pub const WEAK_MAP: u16 = 10;
     pub const WEAK_SET: u16 = 11;
+    /// A compiled event handler content attribute (task 994bc): its element, `with` scope objects,
+    /// name, argument names, body and URL, compiled again by the loader; prototype and own properties.
+    pub const HANDLER_FUNCTION: u16 = 12;
     /// An Attr: attached (its element) or detached (its document, names and value).
     pub const ATTR: u16 = 24;
     pub const DOM_IMPLEMENTATION: u16 = 25;
@@ -611,6 +625,7 @@ fn record_types() -> Value {
         "set": types::SET,
         "weakmap": types::WEAK_MAP,
         "weakset": types::WEAK_SET,
+        "handlerFunction": types::HANDLER_FUNCTION,
         "attr": types::ATTR,
         "implementation": types::DOM_IMPLEMENTATION,
         "DOMParser": types::DOM_PARSER,
@@ -890,12 +905,13 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     let ok = page.eval(&script, "checkpoint-restore");
     page.eval("delete globalThis.checkpointNatives;", "checkpoint-restore");
     if !ok {
+        page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
         return Err(Error::Rejected("invalid graph"));
     }
     // The runtime's tables keyed by nodes, now that the nodes and values exist (tables.js).
     let script = format!("({TABLES})({RUNTIME}, {}, {})", base_json, image.tables);
     let tables = debugger_eval(&mut page, &script, "checkpoint-tables");
-    page.eval("delete globalThis.checkpointCells;", "checkpoint-restore");
+    page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
     if tables != "true" {
         return Err(Error::Rejected("incompatible runtime state"));
     }
@@ -1209,6 +1225,13 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         Ok(())
     };
 
+    // An event handler's name: "on" and letters.
+    let handler_name = |v: &Value| -> Result<(), Error> {
+        let ok = v.as_str().is_some_and(|n| {
+            n.len() > 2 && n.len() <= MAX_NAME_BYTES && n.starts_with("on") && n.bytes().all(|b| b.is_ascii_alphabetic())
+        });
+        if ok { Ok(()) } else { Err(invalid()) }
+    };
     let mut seen_nodes = HashSet::new();
     let mut listener_targets = HashSet::new();
     let mut event_records = HashSet::new();
@@ -1274,14 +1297,22 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let next_id = record["nextId"].as_u64().filter(|&n| (1..=u64::from(u32::MAX)).contains(&n)).ok_or_else(invalid)?;
                 let entries = record["entries"].as_array().filter(|e| !e.is_empty() && e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
                 let mut last = 0;
+                let mut handler_types = HashSet::new();
                 for item in entries {
                     let item = item.as_array().filter(|i| i.len() == 5).ok_or_else(invalid)?;
                     text(&item[0], MAX_NAME_BYTES, false)?;
-                    value(&item[1], true)?;
-                    // capture, once, passive
-                    let flags = item[2].as_u64().filter(|f| f & !0b1011 == 0);
+                    // capture, once, passive; or an event handler's place (task 994bc): handler and
+                    // passive only, no callback, no incumbent, one per type
+                    let flags = item[2].as_u64().filter(|f| f & !0b1111 == 0).ok_or_else(invalid)?;
+                    if flags & 4 != 0 {
+                        if flags & 3 != 0 || item[1] != json!(["u"]) || item[4] != false || !handler_types.insert(item[0].as_str()) {
+                            return Err(invalid());
+                        }
+                    } else {
+                        value(&item[1], true)?;
+                    }
                     let id = item[3].as_u64().filter(|&id| id > last && id <= next_id);
-                    if flags.is_none() || id.is_none() || !item[4].is_boolean() {
+                    if id.is_none() || !item[4].is_boolean() {
                         return Err(invalid());
                     }
                     last = id.unwrap();
@@ -1374,6 +1405,27 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         return Err(invalid());
                     }
                 }
+            }
+            types::HANDLER_FUNCTION => {
+                with_object(record)?;
+                // the element (null for a window's handler from <body>), then the scope objects:
+                // the element, its form owner and its document, or none
+                node_field(&record["element"], true)?;
+                let scope = record["scope"].as_array().filter(|s| s.len() <= 3).ok_or_else(invalid)?;
+                for item in scope {
+                    node_field(item, false)?;
+                }
+                if scope.is_empty() != record["element"].is_null() || scope.first().is_some_and(|first| *first != record["element"]) {
+                    return Err(invalid());
+                }
+                handler_name(&record["name"])?;
+                // prelude.js compileEventHandler's argument lists
+                let args = &record["args"];
+                if *args != json!(["event"]) && *args != json!(["evt"]) && *args != json!(["event", "source", "lineno", "colno", "error"]) {
+                    return Err(invalid());
+                }
+                text(&record["body"], MAX_SOURCE_BYTES, false)?;
+                text(&record["url"], MAX_STRING_BYTES, false)?;
             }
             types::ENVIRONMENT => {
                 let strict = record["strict"].as_bool().ok_or_else(invalid)?;
@@ -1505,6 +1557,56 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             // (a value is a record, not a path: the loader takes it from the made objects)
             if item[2].get(0) == Some(&json!("i")) {
                 return Err(invalid());
+            }
+        }
+    }
+    // The event handler tables (task 994bc): [target, [[name, kind, payload]...]], each target once (a
+    // node, an EventTarget, an object an EventTarget constructor branded, or the window), each name
+    // once; kind "v" a function or object, a path, or null or undefined; "raw" [body, element node].
+    let handlers = graph["handlers"].as_array().filter(|h| h.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut handler_targets = HashSet::new();
+    for item in handlers {
+        let item = item.as_array().filter(|i| i.len() == 2).ok_or_else(invalid)?;
+        let target = item[0].as_array().filter(|t| t.len() == 2).ok_or_else(invalid)?;
+        let key = match target[0].as_str() {
+            Some("r") => {
+                let id = reference(&target[1], &|t| t == types::NODE || t == types::EVENT_TARGET || t == types::OBJECT)?;
+                if types_of[id] == types::OBJECT && records[id].get("brand").is_none() {
+                    return Err(invalid());
+                }
+                Some(id)
+            }
+            Some("i") if target[1] == json!(["%Window%"]) => None,
+            _ => return Err(invalid()),
+        };
+        if !handler_targets.insert(key) {
+            return Err(invalid());
+        }
+        let entries = item[1].as_array().filter(|e| e.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+        let mut names = HashSet::new();
+        for entry in entries {
+            let entry = entry.as_array().filter(|e| e.len() == 3).ok_or_else(invalid)?;
+            handler_name(&entry[0])?;
+            if !names.insert(entry[0].as_str()) {
+                return Err(invalid());
+            }
+            match entry[1].as_str() {
+                Some("v") => {
+                    let v = entry[2].as_array().ok_or_else(invalid)?;
+                    if !matches!(v.first().and_then(Value::as_str), Some("u" | "z")) {
+                        value(&entry[2], true)?;
+                    } else if v.len() != 1 {
+                        return Err(invalid());
+                    }
+                }
+                Some("raw") => {
+                    let raw = entry[2].as_array().filter(|r| r.len() == 2).ok_or_else(invalid)?;
+                    if !raw[0].as_str().is_some_and(|b| b.len() <= MAX_STRING_BYTES) {
+                        return Err(invalid());
+                    }
+                    reference(&raw[1], &|t| t == types::NODE)?;
+                }
+                _ => return Err(invalid()),
             }
         }
     }

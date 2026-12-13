@@ -2,9 +2,9 @@
 //! saved by one process and restored by fresh ones, admission refusals, publication faults and
 //! rejected images, a page script's closures, scopes and weak collections (the realm walk), and
 //! native reflectors, Attrs, factories, events, exceptions and listener lists, and collections,
-//! declarations, form, scroll, sheet and sessionStorage state, on a page without the bridge and on
-//! one with it (this process acting as the bridge's driver). Linux only; tasks 3b5d3, c4a7e, 7669b,
-//! 797f5, ed86e, 4d3d8, c280b and 0f662.
+//! declarations, form, scroll, sheet and sessionStorage state, and event handlers, on a page without
+//! the bridge and on one with it (this process acting as the bridge's driver). Linux only; tasks
+//! 3b5d3, c4a7e, 7669b, 797f5, ed86e, 4d3d8, c280b, 0f662 and 994bc.
 #[cfg(target_os = "linux")]
 mod linux {
     use mrt_js::Page;
@@ -22,6 +22,14 @@ mod linux {
     const NATIVES_HTML: &str = "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
          <p id='para'>para</p><p id='plain'>plain</p><form><input required></form>\
          <select><option>one</option></select></body>";
+    const HANDLERS: &str = include_str!("checkpoint/handlers.js");
+    /// The handlers fixture's document: elements with event handler content attributes, a form whose
+    /// control's handler sees the form, and an element for IDL handlers.
+    const HANDLERS_HTML: &str = "<!doctype html><body><div id='idl'>idl</div>\
+         <div id='compiled' onclick=\"handlers.log.push('compiled:' + event.type + ':' + id)\">compiled</div>\
+         <form><input id='scoped' title='scoped title' onchange=\"handlers.log.push('scoped:' + elements.length + ':' + title)\"></form>\
+         <div id='raw' onmouseover=\"handlers.log.push('raw:' + event.type)\">raw</div><div id='late'>late</div>\
+         <div id='hidden' onmouseout=\"handlers.log.push('hidden ran')\">hidden</div></body>";
     const COLLECTIONS: &str = include_str!("checkpoint/collections.js");
     /// The collections fixture's document: a list with items, a form with controls and a label, a
     /// scrolling box, and elements document.all names twice.
@@ -130,6 +138,86 @@ mod linux {
         assert!(page.eval(NATIVES, "natives.js"));
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         page
+    }
+
+    /// The handlers fixture (task 994bc), on a page without the bridge or with it (`run_driven`), its
+    /// document loaded as an embedder finishes a load.
+    fn handlers_fixture(bridge: bool) -> Page {
+        let mut page = Page::new(Dom::parse(HANDLERS_HTML));
+        if bridge {
+            page.enable_bridge();
+            assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        }
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval(HANDLERS, "handlers.js"));
+        if bridge {
+            assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        }
+        page
+    }
+
+    /// Check the handlers fixture on a page: the values and identity of the handlers, and the order in
+    /// which dispatch runs them among the listeners. The uncompiled content attribute handlers compile
+    /// at their first dispatch here. With `last` (the last check of a page), also clear handlers with
+    /// null and set them again: a handler set again after null moves after the listeners.
+    fn verify_handlers(page: &mut Page, last: bool) {
+        assert!(page.eval(
+            &format!(
+                r#"{{
+              const fail = what => {{ throw Error("handlers fixture: " + what); }};
+              const h = handlers, log = h.log;
+              const get = (el, name) => h.bridged ? el[name] : __mrt.handlerGet(el, name);
+              const byId = id => document.getElementById(id);
+              if (h.expected !== "compiled:click:compiled" + (h.bridged ? ",scoped:1:scoped title" : "")) fail("setup " + h.expected);
+              if (get(byId("compiled"), "onclick") !== h.compiledFn || h.compiledFn.note !== "compiled expando" ||
+                  h.compiledFn.name !== "onclick" || typeof h.compiledFn !== "function") fail("compiled handler identity");
+              log.length = 0;
+              byId("compiled").dispatchEvent(new Event("click"));
+              byId("raw").dispatchEvent(new Event("mouseover"));
+              byId("late").dispatchEvent(new Event("focus"));
+              let expected = "compiled:click:compiled,raw:mouseover,listener:mouseover,listener:focus,late:focus";
+              if (h.bridged) {{
+                const idl = byId("idl");
+                if (idl.onclick !== h.onIdl || idl.onkeydown !== h.after || idl.onkeyup !== h.after) fail("IDL handler values");
+                if (byId("scoped").onchange !== h.scopedFn) fail("scoped handler identity " + byId("scoped").onchange + " / " + h.scopedFn);
+                if (byId("hidden").onmouseout !== null) fail("null handler " + byId("hidden").onmouseout);
+                idl.dispatchEvent(new Event("click"));
+                idl.dispatchEvent(new Event("keydown"));
+                idl.dispatchEvent(new Event("keyup"));
+                dispatchEvent(new Event("click"));
+                dispatchEvent(new Event("wheel", {{ cancelable: true }}));
+                byId("scoped").dispatchEvent(new Event("change"));
+                byId("hidden").dispatchEvent(new Event("mouseout"));
+                expected += ",listener:click,idl:click,after:click,listener:keydown,after:keydown,after:keyup,listener:keyup" +
+                  ",window:click,listener:click,wheel:false,scoped:1:scoped title";
+              }}
+              if (log.join() !== expected) fail("order: " + log.join() + " vs " + expected);
+              if ({last}) {{
+                // null removes a handler's place; set again, it comes after the listeners
+                const raw = byId("raw");
+                if (h.bridged) {{
+                  const idl = byId("idl");
+                  idl.onclick = null;
+                  log.length = 0;
+                  idl.dispatchEvent(new Event("click"));
+                  if (log.join() !== "listener:click,after:click") fail("cleared: " + log.join());
+                  idl.onclick = h.onIdl;
+                  raw.onmouseover = null;
+                  raw.onmouseover = h.onIdl;
+                }} else {{
+                  raw.removeAttribute("onmouseover");
+                  raw.setAttribute("onmouseover", "handlers.log.push('idl:' + event.type)");
+                }}
+                log.length = 0;
+                if (h.bridged) byId("idl").dispatchEvent(new Event("click"));
+                raw.dispatchEvent(new Event("mouseover"));
+                const again = (h.bridged ? "listener:click,after:click,idl:click," : "") + "listener:mouseover,idl:mouseover";
+                if (log.join() !== again) fail("set again: " + log.join() + " vs " + again);
+              }}
+            }}"#
+            ),
+            "checkpoint-handlers-verify",
+        ));
     }
 
     /// The collections fixture (task 0f662), on a page without the bridge or with it (`run_driven`),
@@ -476,13 +564,7 @@ mod linux {
             ("globalThis.held = new (__mrt.nativeInterface('Range'))();", "unsupported native state: Range (task 67c73)"),
             ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
             ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
-            // Listener entries the list record does not save: an event handler's place, one with a signal.
-            // (A page without the bridge has no handler IDL attributes; dispatch places a content
-            // attribute's handler.)
-            (
-                "document.body.setAttribute('onclick', 'void 0'); document.body.dispatchEvent(new Event('click'));",
-                "unsupported JS state: event handler property (task 994bc)",
-            ),
+            // A listener entry the list record does not save: one with a signal.
             ("addEventListener('x', () => {}, { signal: new AbortController().signal });", "AbortSignal (task e39c6)"),
             // An Error that is no DOMException.
             ("checkpointRoot.held = new Error('x');", "unsupported JS state: Error (task a6bb2)"),
@@ -566,6 +648,18 @@ mod linux {
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
     /// restored page there after one click.
     fn verify_restored(page: &mut Page, recapture: Option<&Path>) -> [usize; 4] {
+        if page.eval_number("typeof handlers === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_handlers(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_handlers(page, false);
+            page.shrink_gc();
+            verify_handlers(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("handlers recapture");
+            }
+            return [0; 4];
+        }
         if page.eval_number("typeof lists === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             verify_collections(page);
             // The census runs a minor collection; the shrinking full GC compacts.
@@ -1041,6 +1135,91 @@ mod linux {
         rejects(&changed(&format!("/graph/records/{branded}/brand"), json!(["s", "x"])), "invalid graph");
         println!("fresh-process bridge natives checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
 
+        // Event handlers (task 994bc) across two fresh-process restores, on a page without the bridge
+        // (content attributes only) and on one with it. The first image has handlers not compiled
+        // yet; the second, saved after the checks, has them compiled.
+        for bridged in [false, true] {
+            let first = dir.0.join(format!("handlers-{bridged}.json"));
+            let next = dir.0.join(format!("handlers-{bridged}-next.json"));
+            let child = |mode: &str, path: &Path, recapture: Option<&Path>| {
+                if bridged { run_driven(mode, path, recapture) } else { run(mode, path, recapture) }
+            };
+            let restore_run = |path: &Path, recapture: Option<&Path>| child("restore", path, recapture);
+            let line = child(if bridged { "capture-bridge-handlers" } else { "capture-handlers" }, &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            assert!(restore_run(&first, Some(&next)).trim().starts_with('['));
+            assert!(restore_run(&next, None).trim().starts_with('['));
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let records = image["graph"]["records"].as_array().unwrap();
+            let handlers = image["graph"]["handlers"].as_array().unwrap();
+            let kinds = |kind: &str| handlers.iter().flat_map(|h| h[1].as_array().unwrap()).filter(|e| e[1] == kind).count();
+            let compiled = records.iter().filter(|r| r["type"] == checkpoint::types::HANDLER_FUNCTION).count();
+            let places = records
+                .iter()
+                .filter(|r| r["type"] == checkpoint::types::LISTENER)
+                .flat_map(|r| r["entries"].as_array().unwrap())
+                .filter(|e| e[2].as_u64().unwrap() & 4 != 0)
+                .count();
+            // raw: raw and late; compiled: compiled (and scoped); places: raw, late and compiled
+            // (and idl's three, the window's two, scoped)
+            assert_eq!((kinds("raw"), compiled, places), if bridged { (2, 2, 9) } else { (2, 1, 3) }, "{handlers:?}");
+            if bridged {
+                assert!(handlers.iter().any(|h| h[0] == json!(["i", ["%Window%"]])));
+                assert!(handlers.iter().flat_map(|h| h[1].as_array().unwrap()).any(|e| e[0] == "onmouseout" && e[2] == json!(["z"])));
+            }
+            let next_image: Value = serde_json::from_slice(&std::fs::read(&next).unwrap()).unwrap();
+            assert_eq!(next_image["graph"]["handlers"].as_array().unwrap().iter().flat_map(|h| h[1].as_array().unwrap()).filter(|e| e[1] == "raw").count(), 0);
+            println!("fresh-process handlers checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
+            if bridged {
+                continue;
+            }
+            // Changed handler tables, handler records and handler places are refused.
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                image
+            };
+            let plain = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT && r.get("brand").is_none()).unwrap();
+            let function = records.iter().position(|r| r["type"] == checkpoint::types::HANDLER_FUNCTION).unwrap();
+            let raw = handlers.iter().position(|h| h[1].as_array().unwrap().iter().any(|e| e[1] == "raw")).unwrap();
+            let entry = handlers[raw][1].as_array().unwrap().iter().position(|e| e[1] == "raw").unwrap();
+            let at = format!("/graph/handlers/{raw}");
+            rejects(&changed(&format!("{at}/0"), json!(["r", plain])), "invalid graph");
+            rejects(&changed(&format!("{at}/1/{entry}/0"), json!("click")), "invalid graph");
+            rejects(&changed(&format!("{at}/1/{entry}/0"), json!("on-click")), "invalid graph");
+            rejects(&changed(&format!("{at}/1/{entry}/2/1"), json!(plain)), "invalid graph");
+            rejects(&changed(&format!("{at}/1/{entry}/1"), json!("eval")), "invalid graph");
+            rejects(&changed(&format!("{at}/1/{entry}"), json!(["onclick", "v", ["s", "code"]])), "invalid graph");
+            let mut twice = image.clone();
+            let copy = twice["graph"]["handlers"][raw].clone();
+            twice["graph"]["handlers"].as_array_mut().unwrap().push(copy);
+            rejects(&twice, "invalid graph");
+            let field = |name: &str| format!("/graph/records/{function}/{name}");
+            rejects(&changed(&field("args"), json!(["a"])), "invalid graph");
+            rejects(&changed(&field("element"), json!(plain)), "invalid graph");
+            rejects(&changed(&field("scope"), json!([])), "invalid graph");
+            rejects(&changed(&field("name"), json!("click")), "invalid graph");
+            // a body that does not compile
+            rejects(&changed(&field("body"), json!("}")), "invalid graph");
+            let list = records
+                .iter()
+                .position(|r| r["type"] == checkpoint::types::LISTENER && r["entries"].as_array().unwrap().iter().any(|e| e[2] == 4))
+                .unwrap();
+            let place = records[list]["entries"].as_array().unwrap().iter().position(|e| e[2] == 4).unwrap();
+            let entry = format!("/graph/records/{list}/entries/{place}");
+            rejects(&changed(&format!("{entry}/1"), json!(["r", function])), "invalid graph");
+            rejects(&changed(&format!("{entry}/2"), json!(6)), "invalid graph");
+            rejects(&changed(&format!("{entry}/4"), json!(true)), "invalid graph");
+            let mut doubled = image.clone();
+            let entries = doubled["graph"]["records"][list]["entries"].as_array_mut().unwrap();
+            let mut copy = entries[place].clone();
+            copy[3] = json!(records[list]["nextId"].as_u64().unwrap());
+            if entries.last().unwrap()[3] != copy[3] {
+                entries.push(copy);
+                rejects(&doubled, "invalid graph");
+            }
+        }
+
         print!("{}", run_driven("refuse-bridge", &bridge, None));
         println!("unsupported bridge state was refused");
     }
@@ -1331,6 +1510,15 @@ mod linux {
                 verify_collections(&mut page);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("collections save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some(mode @ ("capture-handlers" | "capture-bridge-handlers")) => {
+                // (not checked before the save: the uncompiled handlers would compile)
+                let mut page = handlers_fixture(mode == "capture-bridge-handlers");
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("handlers save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

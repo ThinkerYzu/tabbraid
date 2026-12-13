@@ -646,6 +646,8 @@ static bool CheckpointNatives_exception(JSContext* cx, unsigned argc, JS::Value*
 // listeners(target, entries, nextId): `target`'s listener list (a reflector, the window, an
 // EventTarget or a plain object, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
 // CAPTURE, ONCE and PASSIVE, ids rising and at most nextId, incumbent true for the page's window.
+// An event handler's place (task 994bc) has flag HANDLER (PASSIVE at most), no callback and no
+// incumbent, and is the only one of its type; its value is in prelude.js's table (tables.js).
 static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   MrtJs* js = tJs;
@@ -676,15 +678,27 @@ static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value*
         !JS_GetElement(cx, item, 3, &id) || !JS_GetElement(cx, item, 4, &incumbent)) {
       return false;
     }
-    constexpr uint32_t mask = LF_CAPTURE | LF_ONCE | LF_PASSIVE;
-    if (!type.isString() || !callback.isObject() || !flags.isInt32() || (uint32_t(flags.toInt32()) & ~mask) ||
+    constexpr uint32_t mask = LF_CAPTURE | LF_ONCE | LF_PASSIVE | LF_HANDLER;
+    if (!type.isString() || !flags.isInt32() || (uint32_t(flags.toInt32()) & ~mask) ||
         !id.isNumber() || id.toNumber() <= lastId || id.toNumber() > nextId || !incumbent.isBoolean()) {
+      return CheckpointFail(cx, "listener");
+    }
+    // an event handler's place (task 994bc): no callback, no capture or once, no incumbent
+    bool handler = flags.toInt32() & LF_HANDLER;
+    if (handler ? !callback.isUndefined() || (flags.toInt32() & (LF_CAPTURE | LF_ONCE)) || incumbent.toBoolean()
+                : !callback.isObject()) {
       return CheckpointFail(cx, "listener");
     }
     JS::RootedString typeString(cx, type.toString());
     if (!JS_WrapValue(cx, &callback) || !JS_StringToId(cx, typeString, &key)) return false;
     l = ListOf(listObj);
-    if (FindListener(l, key, callback, flags.toInt32() & LF_CAPTURE) >= 0) return CheckpointFail(cx, "duplicate listener");
+    if (handler) {
+      for (const ListenerEntry& other : l->entries) {
+        if (other.type.get() == key && (other.flags & LF_HANDLER)) return CheckpointFail(cx, "duplicate event handler place");
+      }
+    } else if (FindListener(l, key, callback, flags.toInt32() & LF_CAPTURE) >= 0) {
+      return CheckpointFail(cx, "duplicate listener");
+    }
     ListenerEntry e;
     e.type = key;
     e.callback = callback;
@@ -941,6 +955,9 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("computed", CheckpointNatives_computed, 2, 0),
     JS_FN("attrChildNodes", CheckpointNatives_attrChildNodes, 2, 0),
     JS_FN("sessionStorage", CheckpointNatives_sessionStorage, 2, 0),
+    // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
+    // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
+    JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),
     JS_FS_END};
 
 // ---- the loader's interface names, and a test aid ----
