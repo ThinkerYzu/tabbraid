@@ -530,6 +530,81 @@ static bool DebuggerGlobal_mutationObservers(JSContext* cx, unsigned argc, JS::V
   return true;
 }
 
+// ---- custom element definitions (task e39c6) ----
+//
+// The page window's registry: its definitions in order, each with the name, the constructor, the
+// lifecycle callbacks define() read from its prototype, the observed attributes and the flags; and
+// the definition of each element that has one (upgraded; an element's state is in the arena). The loader defines them again without reading the constructor or its prototype. Reactions
+// waiting and a definition or upgrade under way refuse the page in the census; a whenDefined promise
+// refuses it in the writer.
+
+// customElementState() in the debugger global: {definitions: [[name, constructor, adopted,
+// attributeChanged, connected, connectedMove, disconnected, observedAttributes, formAssociated,
+// disableInternals, disableShadow]...], elements: [[node, definition index]...] (by node), promises:
+// the whenDefined promises waiting}, values wrapped for the caller. Reads only.
+static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  MrtJs* js = tJs;
+  args.rval().setNull();
+  if (!js || js->worker) return true;
+  auto it = js->ce.mRegistries.find(1);
+  CustomElementRegistryData* registry = it == js->ce.mRegistries.end() ? nullptr : it->second.get();
+  JS::RootedValueVector definitions(cx), elements(cx);
+  JS::RootedValue v(cx);
+  std::unordered_map<const CustomElementDefinition*, uint32_t> index;
+  if (registry) {
+    for (auto& def : registry->mDefinitions) {
+      index[def.get()] = uint32_t(index.size());
+      JS::RootedValueArray<11> item(cx);
+      if (!NewString(cx, def->mType.data(), def->mType.size(), item[0])) return false;
+      item[1].setObject(*def->mConstructor);
+      JSObject* callbacks[] = {def->mAdoptedCallback, def->mAttributeChangedCallback, def->mConnectedCallback,
+                               def->mConnectedMoveCallback, def->mDisconnectedCallback};
+      for (int k = 0; k < 5; k++) item[2 + k].set(callbacks[k] ? JS::ObjectValue(*callbacks[k]) : JS::NullValue());
+      JS::RootedValueVector observed(cx);
+      for (const std::string& name : def->mObservedAttributes) {
+        if (!NewString(cx, name.data(), name.size(), &v) || !observed.append(v)) return false;
+      }
+      JSObject* observedArray = JS::NewArrayObject(cx, observed);
+      if (!observedArray) return false;
+      item[7].setObject(*observedArray);
+      item[8].setBoolean(def->mFormAssociated);
+      item[9].setBoolean(def->mDisableInternals);
+      item[10].setBoolean(def->mDisableShadow);
+      for (int k = 0; k < 11; k++) {
+        if (!JS_WrapValue(cx, item[k])) return false;
+      }
+      JSObject* array = JS::NewArrayObject(cx, item);
+      if (!array || !definitions.append(JS::ObjectValue(*array))) return false;
+    }
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> list;
+  for (auto& [node, def] : js->ce.mElementDefinition) {
+    auto found = index.find(def);
+    // (a definition of no registry this page has: another window's, refused in the census)
+    list.emplace_back(node, found == index.end() ? UINT32_MAX : found->second);
+  }
+  std::sort(list.begin(), list.end());
+  for (auto [node, i] : list) {
+    JS::RootedValueArray<2> pair(cx);
+    pair[0].setNumber(node);
+    pair[1].setNumber(i);
+    JSObject* array = JS::NewArrayObject(cx, pair);
+    if (!array || !elements.append(JS::ObjectValue(*array))) return false;
+  }
+  JS::RootedObject out(cx, JS_NewPlainObject(cx));
+  JS::RootedObject defsArray(cx, JS::NewArrayObject(cx, definitions)), elementsArray(cx, JS::NewArrayObject(cx, elements));
+  if (!out || !defsArray || !elementsArray) return false;
+  v.setObject(*defsArray);
+  if (!JS_DefineProperty(cx, out, "definitions", v, JSPROP_ENUMERATE)) return false;
+  v.setObject(*elementsArray);
+  if (!JS_DefineProperty(cx, out, "elements", v, JSPROP_ENUMERATE)) return false;
+  v.setNumber(registry ? double(registry->mWhenDefinedPromiseMap.size()) : 0.0);
+  if (!JS_DefineProperty(cx, out, "promises", v, JSPROP_ENUMERATE)) return false;
+  args.rval().setObject(*out);
+  return true;
+}
+
 // nativeState's description of `obj`, made in its realm (entered); null when it has no native record.
 static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandleObject result) {
   MrtJs* js = tJs;
@@ -1815,6 +1890,80 @@ static bool CheckpointNatives_mutationRecord(JSContext* cx, unsigned argc, JS::V
   return true;
 }
 
+// ---- custom element definitions (task e39c6) ----
+
+// defineElement(name, constructor, adopted, attributeChanged, connected, connectedMove, disconnected,
+// observedAttributes, formAssociated, disableInternals, disableShadow): a definition of the page
+// window's registry, after those defined before it, as define() made it, without reading the
+// constructor or its prototype: a valid custom element name not defined yet, a constructor no other
+// definition has, callbacks that are callable or null, the observed attributes only with an
+// attributeChangedCallback.
+static bool CheckpointNatives_defineElement(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  CustomElementRegistryData* registry = RegistryForDoc(1);
+  std::string name;
+  if (!registry || !args.get(0).isString() || !ArgUTF8(cx, args[0], name) || !mrt_dom_is_custom_element_name(name.data(), name.size()) ||
+      registry->mCustomDefinitions.count(name) || !args.get(1).isObject() || !JS::IsConstructor(&args[1].toObject()) ||
+      !args.get(7).isObject() || !args.get(8).isBoolean() || !args.get(9).isBoolean() || !args.get(10).isBoolean()) {
+    return CheckpointFail(cx, "custom element definition");
+  }
+  JS::RootedObject constructor(cx, &args[1].toObject());
+  if (LookupCustomElementDefinition(registry, constructor)) return CheckpointFail(cx, "custom element definition");
+  auto definition = std::make_unique<CustomElementDefinition>();
+  definition->mType = name;
+  definition->mLocalName = name;
+  definition->mConstructor = constructor;
+  JS::Heap<JSObject*>* callbacks[] = {&definition->mAdoptedCallback, &definition->mAttributeChangedCallback,
+                                      &definition->mConnectedCallback, &definition->mConnectedMoveCallback,
+                                      &definition->mDisconnectedCallback};
+  for (int k = 0; k < 5; k++) {
+    JS::HandleValue cb = args[2 + k];
+    if (cb.isNull()) continue;
+    if (!cb.isObject() || !JS::IsCallable(&cb.toObject())) return CheckpointFail(cx, "custom element callback");
+    *callbacks[k] = &cb.toObject();
+  }
+  JS::RootedObject observed(cx, &args[7].toObject());
+  uint32_t length;
+  if (!JS::GetArrayLength(cx, observed, &length)) return false;
+  if (length && !definition->mAttributeChangedCallback) return CheckpointFail(cx, "custom element observed attributes");
+  JS::RootedValue v(cx);
+  for (uint32_t i = 0; i < length; i++) {
+    std::string attr;
+    if (!JS_GetElement(cx, observed, i, &v)) return false;
+    if (!v.isString() || !ArgUTF8(cx, v, attr)) return CheckpointFail(cx, "custom element observed attributes");
+    definition->mObservedAttributes.push_back(std::move(attr));
+  }
+  definition->mFormAssociated = args[8].toBoolean();
+  definition->mDisableInternals = args[9].toBoolean();
+  definition->mDisableShadow = args[10].toBoolean();
+  CustomElementDefinition* def = definition.get();
+  registry->mDefinitions.push_back(std::move(definition));
+  registry->mCustomDefinitions[name] = def;
+  tJs->ce.mDefinitionCount++;
+  return true;
+}
+
+// elementDefinition(node, index): the element of node ID `node` (an element of the restored arena whose
+// state is custom, of the definition's name, with none yet) has the page registry's definition `index`.
+// (an element that failed to upgrade has none)
+static bool CheckpointNatives_elementDefinition(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  CustomElementRegistryData* registry = RegistryForDoc(1);
+  uint32_t node, index;
+  if (!registry || !CheckpointUint(args.get(0), double(UINT32_MAX), &node) || !node ||
+      mrt_dom_kind(tJs->host, node) != KIND_ELEMENT || !CheckpointUint(args.get(1), double(UINT32_MAX), &index) ||
+      index >= registry->mDefinitions.size() || tJs->ce.mElementDefinition.count(node)) {
+    return CheckpointFail(cx, "custom element");
+  }
+  CustomElementDefinition* def = registry->mDefinitions[index].get();
+  int32_t state = mrt_dom_ce_state(tJs->host, node);
+  if (state != CE_CUSTOM || LocalName(node) != def->mLocalName) return CheckpointFail(cx, "custom element");
+  tJs->ce.mElementDefinition[node] = def;
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -1850,6 +1999,8 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("mutationObserver", CheckpointNatives_mutationObserver, 2, 0),
     JS_FN("observe", CheckpointNatives_observe, 10, 0),
     JS_FN("mutationRecord", CheckpointNatives_mutationRecord, 10, 0),
+    JS_FN("defineElement", CheckpointNatives_defineElement, 11, 0),
+    JS_FN("elementDefinition", CheckpointNatives_elementDefinition, 2, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

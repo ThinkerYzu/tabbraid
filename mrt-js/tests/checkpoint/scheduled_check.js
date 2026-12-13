@@ -56,8 +56,28 @@
     box.firstChild.data = "box again";
   }
 
+  // Custom elements: the definition, the upgraded and the detached element keep their identity and
+  // prototype; the undefined element stays undefined
+  const parsed = document.getElementById("parsed");
+  if (customElements.get("x-counter") !== s.Counter || Object.getPrototypeOf(parsed) !== s.Counter.prototype ||
+      Object.getPrototypeOf(s.detached) !== s.Counter.prototype || customElements.get("x-never") !== undefined ||
+      Object.getPrototypeOf(document.getElementById("never")) !== HTMLElement.prototype) {
+    fail("custom elements");
+  }
+  if (s.log.filter(entry => /^(connected|changed):/.test(entry)).join(",") !== "changed:parsed:n:null:1,connected:parsed") {
+    fail("custom element callbacks on the source: " + s.log.join(","));
+  }
+  if (checkLast) {
+    // the callbacks run again from the restored definition
+    s.elementsFrom = s.log.length;
+    parsed.setAttribute("n", "2");
+    parsed.setAttribute("other", "x");
+    box.appendChild(s.detached);
+    if (s.log.slice(s.elementsFrom).join(",") !== "changed:parsed:n:1:2,connected:made") fail("custom element callbacks: " + s.log.slice(s.elementsFrom));
+  }
+
   // Timers: none ran yet; ids are the source's
-  if (s.log.some(entry => /^(frame|interval|t\d|timeout|string|cancelled)/.test(entry))) fail("a timer ran");
+  if (s.log.slice(0, s.elementsFrom).some(entry => /^(frame|interval|t\d|timeout|string|cancelled)/.test(entry))) fail("a timer ran");
   const ids = [s.frame, s.interval, s.t2, s.t2b, s.cancelled, s.string, s.t1];
   if (!ids.every(Number.isInteger) || new Set(ids).size !== ids.length || s.timeoutSignal.aborted) fail("timer ids");
   if (checkLast) {

@@ -9020,6 +9020,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "mutationObservers", DebuggerGlobal_mutationObservers, 0, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "customElementState", DebuggerGlobal_customElementState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;
@@ -10661,8 +10662,18 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
       return reject("observers");
     }
   }
-  // Definitions, their constructors and per-element reactions have no checkpoint record yet.
-  if (js->ce.mDefinitionCount) return reject("custom-elements");
+  // Definitions are saved (task e39c6); reactions waiting, an upgrade or a definition under way are
+  // not, nor another window's registry (frames are refused above).
+  if (!js->ce.mReactionQueue.empty() || !js->ce.mReactionsStack.empty() || !js->ce.mBackupQueue.empty() ||
+      js->ce.mRecursionDepth) {
+    return reject("custom-element-reactions");
+  }
+  for (auto& [doc, registry] : js->ce.mRegistries) {
+    if (registry->mIsCustomDefinitionRunning || (doc != 1 && !registry->mDefinitions.empty())) return reject("custom-element-reactions");
+    for (auto& def : registry->mDefinitions) {
+      if (!def->mConstructionStack.empty()) return reject("custom-element-reactions");
+    }
+  }
 
   uint32_t pending = 0;
   // The test owns the page scripts and invokes this after Page::eval has drained microtasks.

@@ -430,7 +430,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     // debugger realm apart and refuses frames and workers, so one here is unexpected.
     reject(59, "CrossCompartmentWrapper", "cross-realm reference (task 5da5c)"),
     rebuild(18, "RealmBindings", Some(1)),
-    // Defined names refuse the page in the native census (custom-elements).
+    // The window's registry; its definitions are the graph's `customElements` (task e39c6). Reactions
+    // waiting refuse the page in the census (custom-element-reactions).
     rebuild(19, "CustomElementRegistry", Some(1)),
     // The writer's own debugger realm: holds no page state.
     rebuild(20, "MrtDebuggerGlobal", None),
@@ -1939,6 +1940,36 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     listed.sort_unstable();
     if listed != observer_ids {
         return Err(invalid());
+    }
+
+    // Custom element definitions (task e39c6): [name, constructor, five callbacks (an object or null),
+    // observed attribute names, three flags], names unique; elements [node ID, definition index] by
+    // node, each once.
+    let ce = graph["customElements"].as_object().ok_or_else(invalid)?;
+    let definitions = ce.get("definitions").and_then(Value::as_array).filter(|d| d.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut names = HashSet::new();
+    for definition in definitions {
+        let d = definition.as_array().filter(|d| d.len() == 11).ok_or_else(invalid)?;
+        let name = d[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && n.contains('-') && names.insert(*n)).ok_or_else(invalid)?;
+        let _ = name;
+        value(&d[1], true)?;
+        for callback in &d[2..7] {
+            if *callback != json!(["z"]) {
+                value(callback, true)?;
+            }
+        }
+        let observed = d[7].as_array().filter(|o| o.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        if !observed.iter().all(|n| n.as_str().is_some_and(|n| n.len() <= MAX_NAME_BYTES)) || !d[8..].iter().all(Value::is_boolean) {
+            return Err(invalid());
+        }
+    }
+    let elements = ce.get("elements").and_then(Value::as_array).filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut last = 0;
+    for element in elements {
+        let pair = element.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        let node = pair[0].as_u64().filter(|&n| n > last && n <= u64::from(u32::MAX)).ok_or_else(invalid)?;
+        last = node;
+        pair[1].as_u64().filter(|&i| (i as usize) < definitions.len()).ok_or_else(invalid)?;
     }
 
     // The page's timers (task e39c6): {next, list: [[id, saved]...]}, ids rising below `next`; each

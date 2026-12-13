@@ -1064,6 +1064,28 @@
     for (const [reflector] of nodeIds) {
       if (!ids.has(reflector) && (nativeOf(reflector) || {}).implementation) reference(reflector);
     }
+    // The page registry's custom element definitions (task e39c6), in order, and the elements that have
+    // one (node IDs: an element's reflector may not exist). A constructor written as a class, or
+    // callbacks written as methods, are refused by the walk (task a6bb2).
+    const ceState = customElementState();
+    if (ceState.promises) throw new Error("customElements.whenDefined promise (task " + spec.task + ")");
+    const customElements = {
+      definitions: Array.from(ceState.definitions, d => {
+        const [name, constructor, ...rest] = Array.from(d);
+        const observed = Array.from(rest[5]);
+        if (typeof name !== "string" || name.length > limits.name || observed.length > limits.entries ||
+            observed.some(n => typeof n !== "string" || n.length > limits.name)) {
+          throw new Error("custom element definition");
+        }
+        return [name, value(debuggee(constructor))].concat(rest.slice(0, 5).map(cb => value(debuggee(cb))), [observed], rest.slice(6, 9));
+      }),
+      elements: Array.from(ceState.elements, e => {
+        const [node, index] = Array.from(e);
+        if (index >= ceState.definitions.length) throw new Error("custom element of another registry");
+        return [node, index];
+      }),
+    };
+    if (customElements.elements.length > limits.entries) throw new Error("too many entries");
     // The mutation observers the runtime holds (they observe a node), which the page may not reach.
     for (const observer of Array.from(mutationObservers())) reference(debuggee(observer));
     // The window's listeners: the only symbol-keyed global the page may add is their holder.
@@ -1193,7 +1215,7 @@
     // (after the runtime check, which names live connections, whose polls are such tasks)
     if (runtimeTasks.length) throw new Error("pending runtime task (task " + tasks.runtime + ")");
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers },
+      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

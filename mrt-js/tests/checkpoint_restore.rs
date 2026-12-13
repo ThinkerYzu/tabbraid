@@ -49,7 +49,8 @@ mod linux {
     const SCHEDULED_CHECK: &str = include_str!("checkpoint/scheduled_check.js");
     const SCHEDULED_TIMERS: &str = include_str!("checkpoint/scheduled_timers.js");
     /// The scheduled fixture's document (task e39c6): an element for listeners.
-    const SCHEDULED_HTML: &str = "<!doctype html><body><div id='box'>box</div></body>";
+    const SCHEDULED_HTML: &str = "<!doctype html><body><div id='box'>box</div><x-counter id='parsed' n='1'></x-counter>\
+         <x-never id='never'></x-never></body>";
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
     /// entry, with live fetch jobs).
     const ENV: &str = include_str!("checkpoint/env.json");
@@ -727,7 +728,7 @@ mod linux {
         let published = std::fs::read(path).ok();
         let cases = [
             ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
-            ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
+            ("customElements.define('x-held', class extends HTMLElement {});", "unsupported JS state: class (task a6bb2)"),
             // An Error that is no DOMException.
             ("checkpointRoot.held = new Error('x');", "unsupported JS state: Error (task a6bb2)"),
             // JS state the realm walk cannot save yet, reached from a global.
@@ -1440,6 +1441,8 @@ mod linux {
             let kinds = |kind: &str| timers.iter().filter(|t| t[1]["kind"] == kind).count();
             assert_eq!(["function", "string", "frame", "native"].map(kinds), [5, 1, 1, 1], "timers");
             assert_eq!([MUTATION_OBSERVER, MUTATION_RECORD].map(count), [2, 2], "observer records");
+            let ce = &image["graph"]["customElements"];
+            assert_eq!((ce["definitions"].as_array().unwrap().len(), ce["elements"].as_array().unwrap().len()), (1, 2), "custom elements");
             println!("fresh-process scheduled checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
             if bridged {
                 continue;
@@ -1489,6 +1492,13 @@ mod linux {
             assert_eq!(changed(&at(observer, "receivers"), json!([receiver, receiver])), "invalid graph");
             assert_eq!(changed(&at(observer, "receivers/0"), json!([receiver[0], false, false, false, false, false, false, true, []])), "invalid graph");
             assert_eq!(changed(&at(record, "slots/0"), json!(["s", "load"])), "invalid graph");
+            // custom elements: a name defined twice, an element of no definition, an element whose state
+            // is not custom (node 1, the document), a constructor that is no object
+            let definition = image["graph"]["customElements"]["definitions"][0].clone();
+            assert_eq!(changed("/graph/customElements/definitions", json!([definition, definition])), "invalid graph");
+            assert_eq!(changed("/graph/customElements/elements/0/1", json!(1)), "invalid graph");
+            assert_eq!(changed("/graph/customElements/elements", json!([[1, 0]])), "invalid graph");
+            assert_eq!(changed("/graph/customElements/definitions/0/1", json!(["s", "f"])), "invalid graph");
         }
 
         // Ranges, traversal, selection and XML queries (task 67c73) across two fresh-process restores,

@@ -15,6 +15,11 @@
 // (a static NodeList) and one not (an array in its slot). Delivery logs "<observer>:<type>:..." in
 // creation order.
 //
+// Custom elements: <x-counter>, defined with a function constructor (a class waits on task a6bb2)
+// whose prototype has connected and attributeChanged callbacks and which observes "n"; the one in the
+// document is upgraded by define(), and one made by createElement is detached; a third name is used
+// in the document but never defined (it stays undefined).
+//
 // Timers (scheduled.arm, called once the document has loaded, so the load's timer runs leave them
 // pending): an animation frame, an interval that clears itself after two runs, two timeouts with one
 // delay (queue order), one with an argument, one to be cleared by its id, a string handler,
@@ -67,6 +72,15 @@ var scheduled = { bridged: typeof getSelection === "function", log: [] };
   scheduled.added = box.appendChild(document.createElement("i"));
   box.firstChild.data = "box text";
   // (delivered at this script's microtask checkpoint: A's record, then B's two)
+
+  scheduled.Counter = function XCounter() { return Reflect.construct(HTMLElement, [], new.target); };
+  scheduled.Counter.prototype = Object.create(HTMLElement.prototype, { constructor: { value: scheduled.Counter, writable: true, configurable: true } });
+  scheduled.Counter.prototype.connectedCallback = function () { log("connected:" + this.id); };
+  scheduled.Counter.prototype.attributeChangedCallback = function (name, before, after) { log("changed:" + this.id + ":" + name + ":" + before + ":" + after); };
+  scheduled.Counter.observedAttributes = ["n"];
+  customElements.define("x-counter", scheduled.Counter);
+  scheduled.detached = document.createElement("x-counter");
+  scheduled.detached.setAttribute("id", "made");
 }
 scheduled.arm = () => {
   const log = what => scheduled.log.push(what);

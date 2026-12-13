@@ -259,6 +259,13 @@
     cells[id] = natives.mutationRecord(...entry.slots.map(value), entry.proto[0] === "d" ? undefined : value(entry.proto));
   });
 
+  // Custom element definitions (task e39c6), in order, and the elements that have one; the
+  // constructors and callbacks exist, and nothing reads them.
+  for (const [name, constructor, ...rest] of graph.customElements.definitions) {
+    natives.defineElement(name, value(constructor), ...rest.slice(0, 5).map(value), rest[5], rest[6], rest[7], rest[8]);
+  }
+  for (const [node, index] of graph.customElements.elements) natives.elementDefinition(node, index);
+
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {
     const f = kind === "d" ? b : flags;
