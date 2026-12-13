@@ -10,11 +10,13 @@
 // saved scopes were, holding the function expressions whose environment it is; then the native
 // objects, whose makers take reflectors, records and prototypes made before; then the lists and
 // declarations, made again for their node and key (task 0f662); a compiled event handler is compiled
-// again from its body (task 994bc); then ranges, traversal and XML queries (task 67c73). Pass two assigns
+// again from its body (task 994bc); then ranges, traversal and XML queries (task 67c73); then abort
+// signals, their links and controllers (task e39c6). Pass two assigns
 // bindings, properties, prototypes and collection entries, then defines the page's globals and
 // global lexical bindings (declared by the Rust loader before this runs). An object a JS-written
 // interface made is branded again (prelude.js's brand, with the prototype it had when it was made).
-// Last, the listener lists are attached (an event handler's place among them too) and the wrapper
+// Last, the listener lists are attached (an event handler's place among them too), the signals follow
+// their listeners again, and the wrapper
 // cache keeps what the source's kept; the window's Selection gets its saved slots; the event handler
 // tables are staged for tables.js.
 //
@@ -227,6 +229,21 @@
     cells[id] = natives.xslt(ref(entry.document), ref(entry.root), params, entry.proto[0] === "d" ? undefined : value(entry.proto));
   });
 
+  // Abort graphs (task e39c6), now that a reason's object exists: the signals, then the links between
+  // them (AbortSignal.any's sources and dependents), then the controllers over them. Their
+  // listeners' followers are made after the lists, below.
+  records.forEach((entry, id) => {
+    if (entry.type !== types.AbortSignal) return;
+    cells[id] = natives.signal(entry.aborted, entry.lazy, entry.lazy || !entry.aborted ? undefined : value(entry.reason), entry.dependent,
+      entry.proto[0] === "d" ? undefined : value(entry.proto));
+  });
+  records.forEach((entry, id) => {
+    if (entry.type === types.AbortSignal) natives.abortLinks(cells[id], entry.sources.map(ref), entry.dependents.map(ref));
+    if (entry.type === types.AbortController) {
+      cells[id] = natives.controller(cells[entry.signal], entry.proto[0] === "d" ? undefined : value(entry.proto));
+    }
+  });
+
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {
     const f = kind === "d" ? b : flags;
@@ -278,6 +295,11 @@
     natives.listeners(value(entry.target),
       entry.entries.map(([type, callback, flags, id, incumbent]) => [type, value(callback), flags, id, incumbent]), entry.nextId);
   }
+  // Each signal's listener followers (task e39c6), in the signal's order.
+  records.forEach((entry, id) => {
+    if (entry.type !== types.AbortSignal) return;
+    for (const [list, entryId] of entry.followers) natives.follow(cells[id], value(records[list].target), entryId);
+  });
   records.forEach((entry, id) => {
     if (entry.preserved) natives.preserve(cells[id]);
   });

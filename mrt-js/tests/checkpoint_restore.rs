@@ -45,6 +45,10 @@ mod linux {
     /// The queries fixture's document: a list of three items with an attribute.
     const QUERIES_HTML: &str = "<!doctype html><body><ul id='list' title='the list'><li id='a'>alpha</li><li id='b'>beta</li>\
          <li id='c'>gamma</li></ul></body>";
+    const SCHEDULED: &str = include_str!("checkpoint/scheduled.js");
+    const SCHEDULED_CHECK: &str = include_str!("checkpoint/scheduled_check.js");
+    /// The scheduled fixture's document (task e39c6): an element for listeners.
+    const SCHEDULED_HTML: &str = "<!doctype html><body><div id='box'>box</div></body>";
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
     /// entry, with live fetch jobs).
     const ENV: &str = include_str!("checkpoint/env.json");
@@ -346,6 +350,30 @@ mod linux {
             ),
             "checkpoint-queries-verify",
         ));
+    }
+
+    /// The scheduled fixture (task e39c6), on a page without the bridge or with it (`run_driven`), its
+    /// document loaded as an embedder finishes a load.
+    fn scheduled_fixture(bridge: bool) -> Page {
+        let mut page = Page::new(Dom::parse(SCHEDULED_HTML));
+        if bridge {
+            page.enable_bridge();
+            assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        }
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval(SCHEDULED, "scheduled.js"));
+        if bridge {
+            assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+            let now = page.eval_number("performance.now()", "driver") as u32;
+            page.run_timers_stepwise(now + 100, 100);
+        }
+        page
+    }
+
+    /// Check the scheduled fixture on a page (scheduled_check.js); with `last` (the last check of a
+    /// page) also abort its signals and check the abort steps.
+    fn verify_scheduled(page: &mut Page, last: bool) {
+        assert!(page.eval(&format!("{{ const checkLast = {last};\n{SCHEDULED_CHECK}\n}}"), "checkpoint-scheduled-verify"));
     }
 
     /// The collections fixture (task 0f662), on a page without the bridge or with it (`run_driven`),
@@ -688,11 +716,8 @@ mod linux {
     fn refuse_unsupported(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
-            ("globalThis.held = new AbortController();", "unsupported native state: AbortController (task e39c6)"),
             ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
             ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
-            // A listener entry the list record does not save: one with a signal.
-            ("addEventListener('x', () => {}, { signal: new AbortController().signal });", "AbortSignal (task e39c6)"),
             // An Error that is no DOMException.
             ("checkpointRoot.held = new Error('x');", "unsupported JS state: Error (task a6bb2)"),
             // JS state the realm walk cannot save yet, reached from a global.
@@ -740,6 +765,8 @@ mod linux {
             ("natives.held = history;", "History (task 0f663)"),
             ("natives.held = document.fonts.check;", "runtime function check (task b7da4)"),
             ("natives.held = new Headers();", "runtime object Headers (task b7da4)"),
+            // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
+            ("natives.held = new TaskController();", "runtime object TaskSignal (task b7da4)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
@@ -792,6 +819,18 @@ mod linux {
             verify_handlers(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("handlers recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof scheduled === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_scheduled(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_scheduled(page, false);
+            page.shrink_gc();
+            verify_scheduled(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("scheduled recapture");
             }
             return [0; 4];
         }
@@ -1367,6 +1406,55 @@ mod linux {
             }
         }
 
+        // Scheduled work, observers, abort graphs and blobs (task e39c6) across two fresh-process
+        // restores, on a page without the bridge and on one with it.
+        for bridged in [false, true] {
+            let first = dir.0.join(format!("scheduled-{bridged}.json"));
+            let next = dir.0.join(format!("scheduled-{bridged}-next.json"));
+            let child = |mode: &str, path: &Path, recapture: Option<&Path>| {
+                if bridged { run_driven(mode, path, recapture) } else { run(mode, path, recapture) }
+            };
+            let line = child(if bridged { "capture-bridge-scheduled" } else { "capture-scheduled" }, &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            let restored = child("restore", &first, Some(&next));
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let restored = child("restore", &next, None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let records = image["graph"]["records"].as_array().unwrap();
+            let count = |kind: u16| records.iter().filter(|r| r["type"] == kind).count();
+            use checkpoint::types::*;
+            assert_eq!([ABORT_SIGNAL, ABORT_CONTROLLER].map(count), [7, 4], "abort records");
+            println!("fresh-process scheduled checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
+            if bridged {
+                continue;
+            }
+            // Changed abort records are refused.
+            let signal = records.iter().position(|r| r["type"] == ABORT_SIGNAL && !r["followers"].as_array().unwrap().is_empty()).unwrap();
+            let controller = records.iter().position(|r| r["type"] == ABORT_CONTROLLER).unwrap();
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let path = dir.0.join("scheduled-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                let line = run("restore", &path, None);
+                assert!(!line.trim().starts_with('['), "{pointer}: {line}");
+                line.trim().to_string()
+            };
+            let at = |id: usize, field: &str| format!("/graph/records/{id}/{field}");
+            // a reason on a signal not aborted, a lazy reason on one not aborted
+            assert_eq!(changed(&at(signal, "reason"), json!(["s", "x"])), "invalid graph");
+            assert_eq!(changed(&at(signal, "lazy"), json!(true)), "invalid graph");
+            // a follower that is no listener entry, one listed twice, sources on an independent signal
+            assert_eq!(changed(&at(signal, "followers"), json!([[signal, 1]])), "invalid graph");
+            let follower = records[signal]["followers"][0].clone();
+            assert_eq!(changed(&at(signal, "followers"), json!([follower, follower])), "invalid graph");
+            assert_eq!(changed(&at(signal, "sources"), json!([signal])), "invalid graph");
+            // a controller over a record that is no signal; an entry the follower names that is not there
+            assert_eq!(changed(&at(controller, "signal"), json!(controller)), "invalid graph");
+            assert_eq!(changed(&at(signal, "followers"), json!([[follower[0], 999]])), "invalid graph");
+        }
+
         // Ranges, traversal, selection and XML queries (task 67c73) across two fresh-process restores,
         // on a page without the bridge and on one with it (the window's Selection and XSLT).
         for bridged in [false, true] {
@@ -1750,6 +1838,15 @@ mod linux {
                 let mut page = queries_fixture(mode == "capture-bridge-queries");
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("queries save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some(mode @ ("capture-scheduled" | "capture-bridge-scheduled")) => {
+                let mut page = scheduled_fixture(mode == "capture-bridge-scheduled");
+                verify_scheduled(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("scheduled save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

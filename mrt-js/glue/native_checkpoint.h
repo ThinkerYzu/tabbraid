@@ -39,8 +39,9 @@ static bool CheckpointPutString(JSContext* cx, JS::HandleObject out, const char*
   return JS_DefineProperty(cx, out, key, v, JSPROP_ENUMERATE);
 }
 
-// The listener list of `target` (a page object) as `out.listeners`: {nextId, entries: [[type,
-// callback, flags, id, incumbent, signal]]}, incumbent "window" (the page's), "none" or "other".
+// The listener list of `target` (a page object) as `out.listeners`: {nextId, object, entries: [[type,
+// callback, flags, id, incumbent, signal]]}, incumbent "window" (the page's), "none" or "other",
+// signal the AbortSignal it was added with (task e39c6) or false; object the list object.
 // Also `out.listenersKey`, the symbol the list is kept under. Nothing when it has no list.
 static bool CheckpointListeners(JSContext* cx, JS::HandleObject target, JS::HandleObject out) {
   MrtJs* js = tJs;
@@ -72,7 +73,13 @@ static bool CheckpointListeners(JSContext* cx, JS::HandleObject target, JS::Hand
     JS::RootedString s(cx, JS_NewStringCopyZ(cx, incumbent));
     if (!s) return false;
     item[4].setString(s);
-    item[5].setBoolean(e.signal || e.follower);
+    // (task e39c6) the signal it was added with, or null; a follower without one is not expected
+    if (e.signal) {
+      item[5].setObject(*e.signal);
+      if (!JS_WrapValue(cx, item[5])) return false;
+    } else {
+      item[5].setBoolean(!!e.follower);
+    }
     JS::RootedObject pair(cx, JS::NewArrayObject(cx, item));
     if (!pair) return false;
     v.setObject(*pair);
@@ -80,6 +87,9 @@ static bool CheckpointListeners(JSContext* cx, JS::HandleObject target, JS::Hand
   }
   JS::RootedObject desc(cx, JS_NewPlainObject(cx));
   if (!desc || !CheckpointPutInt(cx, desc, "nextId", l->nextId)) return false;
+  // (the list object itself, which an abort follower names: task e39c6)
+  v.setObject(*listObj);
+  if (!CheckpointPut(cx, desc, "object", v)) return false;
   v.setObject(*entries);
   if (!JS_DefineProperty(cx, desc, "entries", v, JSPROP_ENUMERATE)) return false;
   v.setObject(*desc);
@@ -236,6 +246,8 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
             : clasp == &kNativeXPathExpressionClass ? IFACE_XPATH_EXPRESSION
             : clasp == &kXPathResultClass           ? IFACE_XPATH_RESULT
             : clasp == &kXSLTProcessorClass         ? IFACE_XSLT_PROCESSOR
+            : clasp == &kAbortSignalClass           ? IFACE_ABORT_SIGNAL
+            : clasp == &kAbortControllerClass       ? IFACE_ABORT_CONTROLLER
                                                     : -1;
   }
   if (iface < 0) return CheckpointFail(cx, "native class");
@@ -270,6 +282,9 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
 //             observes a document)
 //   "xslt": document, root, params (the Map of [namespace, local name, kind, value]), state, imports
 //           (whether its stylesheet's tree has an xsl:import or xsl:include, which a compile loads)
+//   "signal": an AbortSignal (task e39c6): aborted, lazy, reason, dependent, sources, dependents,
+//             followers, running (CheckpointAbortSignalState); listeners
+//   "controller": an AbortController: signal
 // Reads only; runs no page code.
 static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -380,6 +395,67 @@ static bool CheckpointXSLTImports(uint32_t style) {
   return false;
 }
 
+// ---- abort graphs (task e39c6) ----
+//
+// A signal saves its abort state and reason (an aborted signal whose reason was never read has none:
+// the AbortError is made on first read), whether it is dependent, its sources and dependents, and
+// its followers in order. The only follower a checkpoint can make again is a listener's
+// (ListenerAbortFollower: the list object and the entry's id); the scheduler's and Web Locks'
+// followers are runtime closures, and a signal with one is refused by the writer.
+
+// An array (of the current realm) of the objects in `list`.
+static bool CheckpointObjectArray(JSContext* cx, const std::vector<JS::Heap<JSObject*>>& list, JS::MutableHandleValue out) {
+  JS::RootedValueVector items(cx);
+  for (auto& o : list) {
+    if (!items.append(JS::ObjectValue(*o))) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, items);
+  if (!array) return false;
+  out.setObject(*array);
+  return true;
+}
+
+// nativeState's description of an AbortSignal, in `out`: aborted, lazy (aborted without a reason
+// made yet), reason, dependent, sources, dependents, followers ([list object, entry id] for a
+// listener's, ["other"] for anything else), running (followers its abort steps are running).
+static bool CheckpointAbortSignalState(JSContext* cx, JS::HandleObject signal, JS::HandleObject out) {
+  AbortSignalState* st = AbortStateOf(signal);
+  JS::RootedValue v(cx);
+  if (!CheckpointPutString(cx, out, "kind", "signal")) return false;
+  const std::pair<const char*, bool> flags[] = {
+      {"aborted", st->aborted}, {"lazy", st->aborted && st->reason.get().isUndefined()}, {"dependent", st->dependent}};
+  for (const auto& [key, flag] : flags) {
+    v.setBoolean(flag);
+    if (!JS_DefineProperty(cx, out, key, v, JSPROP_ENUMERATE)) return false;
+  }
+  v = st->reason;
+  if (!CheckpointPut(cx, out, "reason", v)) return false;
+  if (!CheckpointObjectArray(cx, st->sources, &v) || !CheckpointPut(cx, out, "sources", v)) return false;
+  if (!CheckpointObjectArray(cx, st->dependents, &v) || !CheckpointPut(cx, out, "dependents", v)) return false;
+  if (!CheckpointPutInt(cx, out, "running", double(st->running.size()))) return false;
+  JS::RootedValueVector followers(cx);
+  JS::RootedValueArray<2> pair(cx);
+  for (const AbortFollower& f : st->followers) {
+    if (!f.active) continue;
+    JSObject* fn = f.fn;
+    if (JS_IsNativeFunction(fn, ListenerAbortFollower)) {
+      pair[0].set(js::GetFunctionNativeReserved(fn, 0));
+      pair[1].set(js::GetFunctionNativeReserved(fn, 1));
+    } else {
+      JSString* other = JS_NewStringCopyZ(cx, "other");
+      if (!other) return false;
+      pair[0].setString(other);
+      pair[1].setUndefined();
+    }
+    JSObject* item = JS::NewArrayObject(cx, pair);
+    if (!item || !followers.append(JS::ObjectValue(*item))) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, followers);
+  if (!array) return false;
+  v.setObject(*array);
+  return CheckpointPut(cx, out, "followers", v);
+}
+
 // nativeState's description of `obj`, made in its realm (entered); null when it has no native record.
 static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandleObject result) {
   MrtJs* js = tJs;
@@ -434,6 +510,10 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
     if (!CheckpointPutString(cx, out, "kind", "implementation") || !CheckpointPut(cx, out, "document", slot(obj, DOMIMPL_DOCUMENT))) {
       return false;
     }
+  } else if (clasp == &kAbortSignalClass) {
+    if (!CheckpointAbortSignalState(cx, obj, out) || !CheckpointListeners(cx, obj, out)) return false;
+  } else if (clasp == &kAbortControllerClass) {
+    if (!CheckpointPutString(cx, out, "kind", "controller") || !CheckpointPut(cx, out, "signal", slot(obj, 0))) return false;
   } else if (clasp == &kRangeClass) {
     if (!CheckpointRangeState(cx, obj, out)) return false;
   } else if (clasp == &kStaticRangeClass) {
@@ -772,7 +852,7 @@ static bool CheckpointNatives_exception(JSContext* cx, unsigned argc, JS::Value*
 }
 
 // listeners(target, entries, nextId): `target`'s listener list (a reflector, the window, an
-// EventTarget or a plain object, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
+// EventTarget, an AbortSignal or a plain object, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
 // CAPTURE, ONCE and PASSIVE, ids rising and at most nextId, incumbent true for the page's window.
 // An event handler's place (task 994bc) has flag HANDLER (PASSIVE at most), no callback and no
 // incumbent, and is the only one of its type; its value is in prelude.js's table (tables.js).
@@ -782,6 +862,7 @@ static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value*
   args.rval().setUndefined();
   JS::RootedObject target(cx, ListenerTargetOf(args.get(0)));
   if (!target || !(ReflectorNode(target) || target == js->global->get() || JS::GetClass(target) == &kEventTargetClass ||
+                   JS::GetClass(target) == &kAbortSignalClass ||
                    !strcmp(JS::GetClass(target)->name, "Object")) ||
       !args.get(1).isObject() || !args.get(2).isNumber() || args[2].toNumber() < 1 || args[2].toNumber() > UINT32_MAX) {
     return CheckpointFail(cx, "listener target");
@@ -1404,6 +1485,121 @@ static bool CheckpointNatives_xslt(JSContext* cx, unsigned argc, JS::Value* vp) 
   return true;
 }
 
+// ---- abort graphs (task e39c6) ----
+
+// The AbortSignal of a maker's argument (of the restored page), or null.
+static JSObject* CheckpointSignalArg(JS::HandleValue v) {
+  if (!v.isObject()) return nullptr;
+  JSObject* obj = js::CheckedUnwrapStatic(&v.toObject());
+  return obj && JS::GetClass(obj) == &kAbortSignalClass ? obj : nullptr;
+}
+
+// signal(aborted, lazy, reason, dependent, proto): a new AbortSignal, aborted with `reason` (or, when
+// `lazy`, with the AbortError its reason getter makes on first read), dependent as AbortSignal.any
+// made it; sources, dependents and followers come after (abortLinks, follow).
+static bool CheckpointNatives_signal(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (!args.get(0).isBoolean() || !args.get(1).isBoolean() || !args.get(3).isBoolean() ||
+      (args[1].toBoolean() && (!args[0].toBoolean() || !args.get(2).isUndefined())) ||
+      (!args[0].toBoolean() && !args.get(2).isUndefined())) {
+    return CheckpointFail(cx, "AbortSignal");
+  }
+  JS::RootedObject proto(cx), signal(cx);
+  if (!CheckpointProto(cx, args.get(4), &kAbortSignalClass, -1, &proto) || !NewAbortSignal(cx, proto, &signal)) return false;
+  AbortSignalState* st = AbortStateOf(signal);
+  st->aborted = args[0].toBoolean();
+  st->dependent = args[3].toBoolean();
+  JS::RootedValue reason(cx, args.get(2));
+  if (!JS_WrapValue(cx, &reason)) return false;
+  st->reason = reason;
+  args.rval().setObject(*signal);
+  return true;
+}
+
+// abortLinks(signal, sources, dependents): a dependent signal's sources, and a source's dependents
+// (arrays of signals), as AbortSignal.any linked them: only a dependent signal has sources, an
+// aborted one has no dependents, and each link is in both lists.
+static bool CheckpointNatives_abortLinks(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JS::RootedObject signal(cx, CheckpointSignalArg(args.get(0)));
+  if (!signal || !args.get(1).isObject() || !args.get(2).isObject()) return CheckpointFail(cx, "abort links");
+  AbortSignalState* st = AbortStateOf(signal);
+  if (!st->sources.empty() || !st->dependents.empty()) return CheckpointFail(cx, "abort links");
+  for (int k = 1; k <= 2; k++) {
+    JS::RootedObject array(cx, &args[k].toObject());
+    uint32_t length;
+    if (!JS::GetArrayLength(cx, array, &length)) return false;
+    if (length && (k == 1 ? !st->dependent : st->aborted || st->dependent)) return CheckpointFail(cx, "abort links");
+    JS::RootedValue v(cx);
+    for (uint32_t i = 0; i < length; i++) {
+      if (!JS_GetElement(cx, array, i, &v)) return false;
+      JSObject* other = CheckpointSignalArg(v);
+      auto& list = k == 1 ? st->sources : st->dependents;
+      if (!other || other == signal || ContainsSignal(list, other)) return CheckpointFail(cx, "abort links");
+      list.emplace_back(other);
+    }
+  }
+  AccountAbortSignal(st);
+  return true;
+}
+
+// controller(signal, proto): a new AbortController over `signal`, which no other controller has.
+static bool CheckpointNatives_controller(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject signal(cx, CheckpointSignalArg(args.get(0))), proto(cx);
+  if (!signal || AbortStateOf(signal)->dependent) return CheckpointFail(cx, "AbortController");
+  if (!CheckpointProto(cx, args.get(1), &kAbortControllerClass, -1, &proto)) return false;
+  JS::RootedObject self(cx, JS_NewObjectWithGivenProto(cx, &kAbortControllerClass, proto));
+  if (!self) return false;
+  JS::SetReservedSlot(self, 0, JS::ObjectValue(*signal));
+  args.rval().setObject(*self);
+  return true;
+}
+
+// follow(signal, target, id): the listener entry `id` of `target`'s list (made by listeners(), with no
+// signal yet) was added with `signal`, which is not aborted: the entry keeps the signal and the signal
+// a new follower that removes the entry, as addEventListener's signal option does. Called in the
+// order of the signal's saved followers.
+static bool CheckpointNatives_follow(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JS::RootedObject signal(cx, CheckpointSignalArg(args.get(0)));
+  JS::RootedObject target(cx, ListenerTargetOf(args.get(1))), listObj(cx);
+  if (!signal || AbortStateOf(signal)->aborted || !target || !args.get(2).isNumber()) return CheckpointFail(cx, "abort follower");
+  double id = args[2].toNumber();
+  {
+    JSAutoRealm ar(cx, target);
+    if (!ListObjectOf(cx, target, false, &listObj)) return false;
+  }
+  if (!listObj) return CheckpointFail(cx, "abort follower");
+  ListenerList* l = ListOf(listObj);
+  ListenerEntry* entry = nullptr;
+  for (auto& e : l->entries) {
+    if (e.id == id) entry = &e;
+  }
+  if (!entry || entry->signal || (entry->flags & LF_HANDLER)) return CheckpointFail(cx, "abort follower");
+  JS::RootedObject signalInList(cx, signal);
+  {
+    JSAutoRealm ar(cx, listObj);
+    if (!JS_WrapObject(cx, &signalInList)) return false;
+  }
+  JSFunction* fun = js::NewFunctionWithReserved(cx, ListenerAbortFollower, 0, 0, nullptr);
+  if (!fun) return false;
+  JS::RootedObject fn(cx, JS_GetFunctionObject(fun));
+  js::SetFunctionNativeReserved(fn, 0, JS::ObjectValue(*listObj));
+  js::SetFunctionNativeReserved(fn, 1, JS::NumberValue(uint32_t(id)));
+  uint32_t follower;
+  if (!AbortFollow(cx, signal, fn, &follower)) return false;
+  for (auto& e : ListOf(listObj)->entries) {
+    if (e.id == id) {
+      e.signal = signalInList;
+      e.follower = follower;
+    }
+  }
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -1431,6 +1627,10 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("xpathExpression", CheckpointNatives_xpathExpression, 4, 0),
     JS_FN("xpathResult", CheckpointNatives_xpathResult, 6, 0),
     JS_FN("xslt", CheckpointNatives_xslt, 4, 0),
+    JS_FN("signal", CheckpointNatives_signal, 5, 0),
+    JS_FN("abortLinks", CheckpointNatives_abortLinks, 3, 0),
+    JS_FN("controller", CheckpointNatives_controller, 2, 0),
+    JS_FN("follow", CheckpointNatives_follow, 3, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

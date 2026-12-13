@@ -233,6 +233,11 @@
     const selectionValue = ["i", ["%Selection%"]];
     const windowValue = ["i", ["%Window%"]];
     const lists = [];
+    // (task e39c6) list objects -> their records; "<list record>:<entry id>" -> the signal record of a
+    // listener added with one; signal records whose followers are resolved once the walk is done
+    const listIndex = new Map();
+    const entrySignals = new Map();
+    const signalRecords = [];
 
     const callerGetter = Object.getOwnPropertyDescriptor(Function.prototype, "caller").get;
     const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable").get;
@@ -346,10 +351,14 @@
       const list = native.listeners;
       counted("ListenerList");
       const result = { type: types.listener, target, nextId: list.nextId, entries: null };
-      add(result);
+      const index = add(result);
       lists.push(result);
+      listIndex.set(debuggee(list.object), index);
       result.entries = Array.from(list.entries, ([type, callback, flags, id, incumbent, signal]) => {
-        if (signal) throw new Error("listener with an AbortSignal (task " + tasks.abort + ")");
+        // a listener added with a signal (task e39c6): the signal's record lists it among its
+        // followers, which the loader follows again in order
+        if (signal === true) throw new Error("listener abort follower without its signal");
+        if (signal) entrySignals.set(index + ":" + id, signalRef(signal, "listener signal"));
         if (incumbent === "other") throw new Error("listener of another window (task " + tasks.frames + ")");
         if (type.length > limits.name) throw new Error("event type too long");
         // An event handler's place (task 994bc): no callback; dispatch runs the table's value.
@@ -537,11 +546,52 @@
           return { document: nodeField(native.document, "XSLTProcessor document"), root: nodeField(native.root, "XSLTProcessor root"),
             params };
         });
+      // Abort graphs (task e39c6): a signal's state, sources and dependents; its followers are
+      // resolved to listener entries after the walk (resolveFollowers)
+      case "AbortSignal": {
+        // (the scheduler's TaskSignal and TaskController are native signals and controllers that
+        // bridge.js branded, with state of its own)
+        unbranded(object);
+        return nativeRecord(object, types.AbortSignal, "AbortSignal", native => {
+          if (native.running) throw new Error("AbortSignal during its abort steps");
+          const signals = (array, what) => Array.from(array, s => signalRef(s, what));
+          const result = { aborted: native.aborted, lazy: native.lazy, reason: native.lazy ? ["u"] : value(debuggee(native.reason)),
+            dependent: native.dependent, sources: signals(native.sources, "AbortSignal source"),
+            dependents: signals(native.dependents, "AbortSignal dependent"), followers: [] };
+          signalRecords.push([ids.get(object), result.followers, native.followers]);
+          return result;
+        });
+      }
+      case "AbortController":
+        unbranded(object);
+        return nativeRecord(object, types.AbortController, "AbortController", native => ({
+          signal: signalRef(native.signal, "AbortController signal") }));
       case "Selection": throw new Error("a Selection other than the window's");
       case "ListenerList": throw new Error("listener list without its target");
       default:
         throw later(object.class);
       }
+    }
+
+    // The record of an AbortSignal a native object holds (it may be one whose record is being made:
+    // a source and its dependent hold each other).
+    function signalRef(v, what) {
+      const signal = debuggee(v);
+      if (!(signal instanceof Debugger.Object) || signal.class !== "AbortSignal") throw new Error(what + " is not an AbortSignal");
+      const ref = value(signal);
+      if (ref[0] !== "r") throw new Error(what);
+      return ref[1];
+    }
+
+    // A native object a JS-written interface branded (task e39c6: TaskSignal, TaskController) is
+    // refused as that interface's runtime object.
+    function unbranded(object) {
+      const brand = brandOf(object);
+      if (brand === undefined) return;
+      // (named by its prototype's constructor: these prototypes are not in the interface table)
+      const ctor = brand instanceof Debugger.Object ? own(brand, "constructor") : undefined;
+      const name = ctor instanceof Debugger.Object && typeof ctor.name === "string" ? ctor.name : interfaceOf(brand);
+      throw new Error("runtime object " + (name || "an unnamed interface") + " (task " + tasks.runtime + ")");
     }
 
     // A range boundary (task 67c73): ["n", node ID], which needs no reflector, or ["r", the Attr's record].
@@ -1013,6 +1063,22 @@
         throw new Error("event handler of a runtime object " + target.class + " (task " + tasks.runtime + ")");
       }
     }
+    // Each signal's followers (task e39c6), in order: a listener's as [its list's record, the entry's
+    // id], which must be an entry added with this signal; any other is a runtime closure (the
+    // scheduler's, Web Locks') the loader cannot make again.
+    let followed = 0;
+    for (const [self, saved, followers] of signalRecords) {
+      for (const follower of Array.from(followers)) {
+        const [listObject, id] = Array.from(follower);
+        if (listObject === "other") throw new Error("abort algorithm of a runtime object (task " + tasks.runtime + ")");
+        const list = listIndex.get(debuggee(listObject));
+        if (list === undefined) throw new Error("abort follower of a listener list the walk did not reach");
+        if (entrySignals.get(list + ":" + id) !== self) throw new Error("abort follower of another signal's listener");
+        saved.push([list, id]);
+        followed++;
+      }
+    }
+    if (followed !== entrySignals.size) throw new Error("listener signal without its follower");
     if (strings > limits.strings) throw new Error("too much string data");
     // The page's objects, which the runtime's slots may hold only where a rule allows.
     const isPage = object => ids.has(object) || nodeIds.has(object) ||

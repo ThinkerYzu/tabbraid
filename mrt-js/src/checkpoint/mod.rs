@@ -39,16 +39,15 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 9;
+pub const FORMAT_VERSION: u64 = 10;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 7;
+pub const REGISTRY_VERSION: u64 = 8;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
-/// The tasks the writer names when it refuses native state it reaches: listeners with an
-/// AbortSignal, listeners of another window, the runtime's JS-written objects and private state, and
-/// loads (an XSLT stylesheet that imports another).
+/// The tasks the writer names when it refuses native state it reaches: listeners of another window,
+/// the runtime's JS-written objects and private state, and loads (an XSLT stylesheet that imports
+/// another).
 const NATIVE_TASKS: &[(&str, &str)] = &[
-    ("abort", "e39c6"),
     ("frames", "5da5c"),
     ("runtime", RUNTIME_TASK),
     ("external", "7cf87"),
@@ -344,9 +343,20 @@ pub mod types {
     pub const XPATH_RESULT: u16 = 51;
     /// An XSLTProcessor: its stylesheet's document and element, and its parameters.
     pub const XSLT_PROCESSOR: u16 = 52;
+    /// Abort graphs (task e39c6). An AbortSignal: aborted, its reason (none while `lazy`: the
+    /// AbortError is made on first read), dependent, its sources and dependents (signal records), and
+    /// its followers in order, each a listener entry [list record, entry id].
+    pub const ABORT_SIGNAL: u16 = 55;
+    /// An AbortController: its signal's record.
+    pub const ABORT_CONTROLLER: u16 = 56;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
-        t == NODE || (ATTR..=DOM_EXCEPTION).contains(&t) || is_list(t) || ((RANGE..=XSLT_PROCESSOR).contains(&t) && t != 46)
+        t == NODE
+            || (ATTR..=DOM_EXCEPTION).contains(&t)
+            || is_list(t)
+            || ((RANGE..=XSLT_PROCESSOR).contains(&t) && t != 46)
+            || t == ABORT_SIGNAL
+            || t == ABORT_CONTROLLER
     }
 }
 
@@ -435,11 +445,12 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::XPATH_EXPRESSION, "XPathExpression", true, Policy::Save),
     entry(types::XPATH_RESULT, "XPathResult", true, Policy::Save),
     entry(types::XSLT_PROCESSOR, "XSLTProcessor", true, Policy::Save),
-    // Scheduled work, observers, abort graphs and codecs (task e39c6)
+    // Scheduled work, observers, abort graphs and codecs (task e39c6). A signal's followers are its
+    // listeners' (made again by the loader); a runtime closure among them refuses the page.
     reject(53, "MutationObserver", "MutationObserver (task e39c6)"),
     reject(54, "MutationRecord", "MutationRecord (task e39c6)"),
-    reject(55, "AbortSignal", "AbortSignal (task e39c6)"),
-    reject(56, "AbortController", "AbortController (task e39c6)"),
+    entry(types::ABORT_SIGNAL, "AbortSignal", true, Policy::Save),
+    entry(types::ABORT_CONTROLLER, "AbortController", true, Policy::Save),
     reject(57, "CompressionAlgorithms", "compression stream (task e39c6)"),
 ];
 
@@ -677,6 +688,8 @@ fn record_types() -> Value {
         "XPathExpression": types::XPATH_EXPRESSION,
         "XPathResult": types::XPATH_RESULT,
         "XSLTProcessor": types::XSLT_PROCESSOR,
+        "AbortSignal": types::ABORT_SIGNAL,
+        "AbortController": types::ABORT_CONTROLLER,
     })
 }
 
@@ -1408,6 +1421,9 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut event_records = HashSet::new();
     let mut attr_lists = HashSet::new();
     let mut kept_lists = HashSet::new();
+    // (task e39c6) listener entries signals follow, and signals controllers own: each once
+    let mut followed = HashSet::new();
+    let mut controlled = HashSet::new();
     let mut sources = Vec::new();
     let mut strict_of = HashMap::new();
     for (id, record) in records.iter().enumerate() {
@@ -1452,7 +1468,9 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let target = record["target"].as_array().ok_or_else(invalid)?;
                 let key = match (target.first().and_then(Value::as_str), target.len()) {
                     (Some("r"), 2) => {
-                        let id = reference(&target[1], &|t| t == types::NODE || t == types::EVENT_TARGET || t == types::OBJECT)?;
+                        let id = reference(&target[1], &|t| {
+                            t == types::NODE || t == types::EVENT_TARGET || t == types::OBJECT || t == types::ABORT_SIGNAL
+                        })?;
                         // (a plain object's list only on an object an EventTarget constructor branded)
                         if types_of[id] == types::OBJECT && records[id].get("brand").is_none() {
                             return Err(invalid());
@@ -1562,6 +1580,50 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             types::RANGE..=types::XSLT_PROCESSOR if kind != 46 => {
                 with_object(record)?;
                 validate_query(record, kind, &reference, &value, &text)?;
+            }
+            types::ABORT_SIGNAL => {
+                with_object(record)?;
+                let flag = |key: &str| record[key].as_bool().ok_or_else(invalid);
+                let (aborted, lazy, dependent) = (flag("aborted")?, flag("lazy")?, flag("dependent")?);
+                // a reason only when aborted, none while lazy
+                value(&record["reason"], false)?;
+                if (lazy && !aborted) || ((lazy || !aborted) && record["reason"] != json!(["u"])) {
+                    return Err(invalid());
+                }
+                let signals = |key: &str| -> Result<Vec<usize>, Error> {
+                    let list = record[key].as_array().filter(|l| l.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    let refs = list.iter().map(|v| reference(v, &|t| t == types::ABORT_SIGNAL)).collect::<Result<Vec<_>, _>>()?;
+                    if refs.contains(&id) || refs.iter().collect::<HashSet<_>>().len() != refs.len() {
+                        return Err(invalid());
+                    }
+                    Ok(refs)
+                };
+                let (from, to) = (signals("sources")?, signals("dependents")?);
+                // AbortSignal.any: only a dependent signal has sources, and an aborted or dependent one
+                // no dependents
+                if (!from.is_empty() && !dependent) || (!to.is_empty() && (aborted || dependent)) {
+                    return Err(invalid());
+                }
+                // listener entries [list record, entry id], each once; an aborted signal follows none
+                let followers = record["followers"].as_array().filter(|f| f.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                if aborted && !followers.is_empty() {
+                    return Err(invalid());
+                }
+                for follower in followers {
+                    let pair = follower.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+                    let list = reference(&pair[0], &|t| t == types::LISTENER)?;
+                    let entry_id = pair[1].as_u64().filter(|&n| n >= 1 && n <= u64::from(u32::MAX)).ok_or_else(invalid)?;
+                    if !followed.insert((list, entry_id)) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            types::ABORT_CONTROLLER => {
+                with_object(record)?;
+                let signal = reference(&record["signal"], &|t| t == types::ABORT_SIGNAL)?;
+                if !controlled.insert(signal) {
+                    return Err(invalid());
+                }
             }
             types::ARRAY_BUFFER => {
                 let bytes = record["bytes"].as_array().ok_or_else(invalid)?;
@@ -1745,7 +1807,9 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         let target = item[0].as_array().filter(|t| t.len() == 2).ok_or_else(invalid)?;
         let key = match target[0].as_str() {
             Some("r") => {
-                let id = reference(&target[1], &|t| t == types::NODE || t == types::EVENT_TARGET || t == types::OBJECT)?;
+                let id = reference(&target[1], &|t| {
+                    t == types::NODE || t == types::EVENT_TARGET || t == types::OBJECT || t == types::ABORT_SIGNAL
+                })?;
                 if types_of[id] == types::OBJECT && records[id].get("brand").is_none() {
                     return Err(invalid());
                 }
