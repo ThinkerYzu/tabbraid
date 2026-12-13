@@ -839,13 +839,15 @@ NATIVE(Element_children) {
   THIS_NODE;
   return NodeList_for(cx, self, LK_CHILDREN, IFACE_HTML_COLLECTION, "children", args.rval());
 }
-// The document's collections (HTML #dom-document-forms and the others), by the selectors bridge.js used.
+// The document's collections (HTML #dom-document-forms and the others), by the selectors bridge.js
+// used: their list keys and selectors.
+static const char* const kDocumentCollectionNames[] = {"forms", "images", "links", "scripts", "embeds", "plugins", "anchors"};
+static const char* const kDocumentCollectionSelectors[] = {"form", "img", "a[href],area[href]", "script", "embed", "embed", "a[name]"};
 template <int I>
 static bool Document_collection(JSContext* cx, unsigned argc, JS::Value* vp) {
-  static const char* const kNames[] = {"forms", "images", "links", "scripts", "embeds", "plugins", "anchors"};
-  static const char* const kSelectors[] = {"form", "img", "a[href],area[href]", "script", "embed", "embed", "a[name]"};
   THIS_NODE;
-  return NodeList_for(cx, self, LK_SELECTOR, IFACE_HTML_COLLECTION, kNames[I], args.rval(), kSelectors[I]);
+  return NodeList_for(cx, self, LK_SELECTOR, IFACE_HTML_COLLECTION, kDocumentCollectionNames[I], args.rval(),
+                      kDocumentCollectionSelectors[I]);
 }
 // getElementsByTagName: the arguments converted at the call; whether root's document is an HTML
 // document is decided now (DOM: when the list is created)
@@ -1354,11 +1356,10 @@ const char DOMStringMapHandler::family = 0;
 static const DOMStringMapHandler kDOMStringMapHandler;
 
 // HTMLElement.dataset ([SameObject]): made in the element's window
-NATIVE(HTMLElement_dataset) {
-  THIS_NODE;
+static bool DatasetFor(JSContext* cx, uint32_t self, JS::MutableHandleValue rval) {
   if (JSObject* map = CachedList(self, "dataset")) {
-    args.rval().setObject(*map);
-    return JS_WrapValue(cx, args.rval());
+    rval.setObject(*map);
+    return JS_WrapValue(cx, rval);
   }
   JS::RootedValue root(cx);
   if (!Wrap(cx, self, &root)) return false;
@@ -1386,8 +1387,12 @@ NATIVE(HTMLElement_dataset) {
     js::SetProxyReservedSlot(map, LS_ROOT, r);
   }
   RememberList(self, "dataset", map);
-  args.rval().setObject(*map);
-  return JS_WrapValue(cx, args.rval());
+  rval.setObject(*map);
+  return JS_WrapValue(cx, rval);
+}
+NATIVE(HTMLElement_dataset) {
+  THIS_NODE;
+  return DatasetFor(cx, self, args.rval());
 }
 
 // ---- checkpoint 5c: HTMLAllCollection (document.all, Gecko's dom/html/HTMLAllCollection.cpp) ----
@@ -1663,11 +1668,10 @@ static bool DefineAllCollectionMembers(JSContext* cx, JS::HandleObject proto, in
 }
 
 // Document.all ([SameObject] per document, made in the document's window)
-NATIVE(Document_all) {
-  THIS_NODE;
+static bool AllCollectionFor(JSContext* cx, uint32_t self, JS::MutableHandleValue rval) {
   if (JSObject* all = CachedList(self, "all")) {
-    args.rval().setObject(*all);
-    return JS_WrapValue(cx, args.rval());
+    rval.setObject(*all);
+    return JS_WrapValue(cx, rval);
   }
   JS::RootedValue root(cx);
   if (!Wrap(cx, self, &root)) return false;
@@ -1696,8 +1700,12 @@ NATIVE(Document_all) {
     js::SetProxyReservedSlot(all, LS_ROOT, r);
   }
   RememberList(self, "all", all);
-  args.rval().setObject(*all);
-  return JS_WrapValue(cx, args.rval());
+  rval.setObject(*all);
+  return JS_WrapValue(cx, rval);
+}
+NATIVE(Document_all) {
+  THIS_NODE;
+  return AllCollectionFor(cx, self, args.rval());
 }
 
 // ---- checkpoint 5d: DOMTokenList (Gecko's dom/base/nsDOMTokenList.cpp) ----

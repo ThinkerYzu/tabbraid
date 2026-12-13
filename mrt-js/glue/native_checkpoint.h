@@ -1,4 +1,4 @@
-// The persistent checkpoint's native records (src/checkpoint, task 4d3d8). Included once, by
+// The persistent checkpoint's native records (src/checkpoint, tasks 4d3d8 and 0f662). Included once, by
 // mrt_js.cpp, before the debugger global, after every class it reads; not a header of its own.
 //
 // The writer (capture.js) runs in a debugger realm and reads JS state through the Debugger API,
@@ -92,6 +92,118 @@ static bool CheckpointListeners(JSContext* cx, JS::HandleObject target, JS::Hand
 
 static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandleObject result);
 
+// ---- collections and declarations (task 0f662) ----
+//
+// The ten list classes and CSSStyleProperties are proxies whose target holds the expandos and the
+// prototype. A list the runtime finds again by node and key (MrtJs::lists: [SameObject] lists,
+// getElementsBy*, dataset, document.all, attributes, element.style) is made again on restore through
+// the runtime's own path for that node and key, so the cache and the getters find it; its members
+// are read from the restored DOM. A static list keeps its members. A bridge query list (form.elements,
+// select.options, labels, styleSheets, a table's rows) is made again by its getter on the node.
+
+// Whether `obj` is a list or a declaration the checkpoint has a record for.
+static bool CheckpointListLike(const JSClass* clasp) {
+  return IsNativeListClass(clasp) || clasp == &kDOMStringMapClass || clasp == &kNativeAllCollectionClass ||
+         clasp == &kNamedNodeMapClass || clasp == &kDeclarationClass;
+}
+
+// The list table entry `obj` is: its node and key, and whether it is preserved; node 0 for none.
+static uint32_t CheckpointListEntry(JSObject* obj, std::string& key, bool& preserved) {
+  const JSClass* clasp = JS::GetClass(obj);
+  std::string full;
+  if (clasp == &kNamedNodeMapClass) {
+    full = ListCacheKey(MapElement(obj), "attributes");
+  } else if (clasp == &kDeclarationClass) {
+    if (DeclKindOf(obj) != DK_INLINE) return 0;
+    full = ListCacheKey(DeclElement(obj), "style");
+  } else {
+    full = ListState(obj)->cacheKey;
+  }
+  if (full.size() < sizeof(uint32_t)) return 0;
+  auto it = tJs->lists.find(full);
+  if (it == tJs->lists.end() || it->second.list.unbarrieredGet() != obj) return 0;
+  uint32_t node;
+  memcpy(&node, full.data(), sizeof(node));
+  key = full.substr(sizeof(node));
+  preserved = it->second.preserved;
+  return node;
+}
+
+// nativeState's description of a list or declaration (CheckpointListLike), in `out`: class; make,
+// how the loader makes it again ("keyed": the node's key through the runtime's path, "query": the
+// getter named by the key on the node, "arena": a new list over the node, "static": its members,
+// "computed": a computed declaration, "rule" and "unkeyed-query": refused by the writer); node, key,
+// preserved; the list's state (listKind, iface, a, html, ns, supported) or its members (items), a
+// computed declaration's pseudo; and target, the proxy's expando holder.
+static bool CheckpointListState(JSContext* cx, JS::HandleObject obj, JS::HandleObject out) {
+  const JSClass* clasp = JS::GetClass(obj);
+  JS::RootedValue v(cx);
+  std::string key;
+  bool preserved = false;
+  uint32_t node = CheckpointListEntry(obj, key, preserved);
+  const char* make = nullptr;
+  if (!CheckpointPutString(cx, out, "kind", "list") || !CheckpointPutString(cx, out, "class", clasp->name)) return false;
+  v.setObject(*js::GetProxyTargetObject(obj));
+  if (!CheckpointPut(cx, out, "target", v)) return false;
+  if (clasp == &kDeclarationClass) {
+    DeclKind kind = DeclKindOf(obj);
+    make = kind == DK_INLINE ? (node ? "keyed" : nullptr) : kind == DK_COMPUTED ? "computed" : "rule";
+    if (kind != DK_RULE && !CheckpointPut(cx, out, "owner", (v = js::GetProxyReservedSlot(obj, DS_OWNER)))) return false;
+    if (kind == DK_COMPUTED && !CheckpointPut(cx, out, "pseudo", (v = js::GetProxyReservedSlot(obj, DS_PSEUDO)))) return false;
+  } else if (clasp == &kNamedNodeMapClass || clasp == &kDOMStringMapClass || clasp == &kNativeAllCollectionClass) {
+    make = node ? "keyed" : nullptr;
+  } else {
+    NativeList* st = ListState(obj);
+    switch (st->kind) {
+      case LK_QUERY: make = node && key.find('\0') == std::string::npos ? "query" : "unkeyed-query"; break;
+      case LK_STATIC: make = node ? nullptr : "static"; break;
+      default: make = node ? "keyed" : "arena"; break;
+    }
+    if (!CheckpointPutInt(cx, out, "listKind", st->kind) || !CheckpointPutInt(cx, out, "iface", st->iface) ||
+        !CheckpointPutString(cx, out, "a", st->a.c_str()) || !CheckpointPutString(cx, out, "ns", st->ns ? st->ns->c_str() : "")) {
+      return false;
+    }
+    v.setBoolean(st->html);
+    if (!JS_DefineProperty(cx, out, "html", v, JSPROP_ENUMERATE)) return false;
+    v.setBoolean(bool(st->ns));
+    if (!JS_DefineProperty(cx, out, "hasNs", v, JSPROP_ENUMERATE)) return false;
+    if (st->supported) {
+      JS::RootedObject supported(cx, JS::NewArrayObject(cx, 0));
+      if (!supported) return false;
+      for (size_t i = 0; i < st->supported->size(); i++) {
+        if (!NewString(cx, (*st->supported)[i].data(), (*st->supported)[i].size(), &v) || !JS_SetElement(cx, supported, uint32_t(i), v)) {
+          return false;
+        }
+      }
+      v.setObject(*supported);
+      if (!JS_DefineProperty(cx, out, "supported", v, JSPROP_ENUMERATE)) return false;
+    }
+    if (st->kind == LK_STATIC && !CheckpointPut(cx, out, "items", (v = js::GetProxyReservedSlot(obj, LS_ITEMS)))) return false;
+    // (an unkeyed arena list's node is its root)
+    if (!node && st->kind != LK_STATIC && st->kind != LK_QUERY) {
+      if (!CheckpointPut(cx, out, "root", (v = js::GetProxyReservedSlot(obj, LS_ROOT)))) return false;
+    }
+  }
+  if (!make) return CheckpointPutString(cx, out, "make", "unknown");
+  if (!CheckpointPutString(cx, out, "make", make)) return false;
+  if (node) {
+    if (!Wrap(cx, node, &v) || !CheckpointPut(cx, out, "node", v)) return false;
+    if (!NewString(cx, key.data(), key.size(), &v) || !JS_DefineProperty(cx, out, "key", v, JSPROP_ENUMERATE)) return false;
+  }
+  v.setBoolean(preserved);
+  return JS_DefineProperty(cx, out, "preserved", v, JSPROP_ENUMERATE);
+}
+
+// The interface a list-like object's maker gives it, or -1 (a bridge list of a JS interface).
+static int CheckpointListIface(JSObject* obj) {
+  const JSClass* clasp = JS::GetClass(obj);
+  if (clasp == &kDeclarationClass) return IFACE_CSS_STYLE_PROPERTIES;
+  if (clasp == &kNamedNodeMapClass) return IFACE_NAMED_NODE_MAP;
+  if (clasp == &kDOMStringMapClass) return IFACE_DOM_STRING_MAP;
+  if (clasp == &kNativeAllCollectionClass) return IFACE_HTML_ALL_COLLECTION;
+  return ListState(obj)->iface;
+}
+
 // The prototype a native object of `clasp` gets when the runtime makes it, in the current window:
 // `iface` is the registry interface (an event's leaf, a device part's kind, -1 for a class that has
 // one interface) and `node` a reflector's node. Interfaces some of these belong to have no global
@@ -136,6 +248,7 @@ static bool CheckpointDefaultProto(JSContext* cx, const JSClass* clasp, int ifac
 //   "exception": name, message, quota, requested (a DOMException: an Error with a state)
 //   "listeners": a ListenerList object, reached otherwise than through its target
 //   "object": a plain object with a listener list (an EventTarget written in JS); listeners
+//   "list": a list, element map or declaration (CheckpointListState): class, make, node, key, ...
 // Reads only; runs no page code.
 static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -152,6 +265,55 @@ static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* 
   if (!out) return true;
   args.rval().setObject(*out);
   return JS_WrapValue(cx, args.rval());
+}
+
+// nativeClass(object) in the debugger global: the class name of a page object's JSClass, which the
+// Debugger does not give for a native proxy (a list reports its target's class, "Object"); null for
+// anything else. Reads only.
+static bool DebuggerGlobal_nativeClass(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* obj = CheckpointPageObject(args.get(0));
+  args.rval().setNull();
+  if (!obj) return true;
+  JSString* name = JS_NewStringCopyZ(cx, JS::GetClass(obj)->name);
+  if (!name) return false;
+  args.rval().setString(name);
+  return true;
+}
+
+// sessionStorageState() in the debugger global: the tab's sessionStorage (task 0f662), page state
+// the runtime keeps per origin (MrtJs::sessionStorage), as [[origin, [[key, value]...]]...] in
+// insertion order. Origins with no items are left out. Reads only.
+static bool DebuggerGlobal_sessionStorageState(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  MrtJs* js = tJs;
+  JS::RootedObject out(cx, JS::NewArrayObject(cx, 0)), items(cx), pair(cx), origin(cx);
+  if (!out) return false;
+  JS::RootedValue v(cx), key(cx), value(cx);
+  uint32_t n = 0;
+  for (auto& [name, cache] : js->sessionStorage) {
+    if (!cache.Length()) continue;
+    if (!(items = JS::NewArrayObject(cx, 0))) return false;
+    std::u16string k, val;
+    for (uint32_t i = 0; i < cache.Length(); i++) {
+      if (!cache.Key(i, k) || !cache.GetItem(k, val)) return CheckpointFail(cx, "sessionStorage");
+      if (!NewUTF16(cx, k, &key) || !NewUTF16(cx, val, &value)) return false;
+      JS::RootedValueArray<2> kv(cx);
+      kv[0].set(key);
+      kv[1].set(value);
+      if (!(pair = JS::NewArrayObject(cx, kv))) return false;
+      v.setObject(*pair);
+      if (!JS_SetElement(cx, items, i, v)) return false;
+    }
+    JS::RootedValueArray<2> entry(cx);
+    if (!NewString(cx, name.data(), name.size(), entry[0])) return false;
+    entry[1].setObject(*items);
+    if (!(origin = JS::NewArrayObject(cx, entry))) return false;
+    v.setObject(*origin);
+    if (!JS_SetElement(cx, out, n++, v)) return false;
+  }
+  args.rval().setObject(*out);
+  return true;
 }
 
 // nativeState's description of `obj`, made in its realm (entered); null when it has no native record.
@@ -229,6 +391,18 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
     if (!JS_DefineProperty(cx, out, "values", v, JSPROP_ENUMERATE)) return false;
   } else if (clasp == &kListenerListClass) {
     if (!CheckpointPutString(cx, out, "kind", "listeners")) return false;
+  } else if (CheckpointListLike(clasp)) {
+    if (!CheckpointListState(cx, obj, out)) return false;
+    // the prototype its maker gives it, when it has an interface (a list of a JS interface: none)
+    int iface = CheckpointListIface(obj);
+    if (iface >= 0) {
+      JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx)), proto(cx), ctor(cx);
+      if (!EnsureInterface(cx, global, iface, &proto, &ctor)) return false;
+      v.setObject(*proto);
+      if (!CheckpointPut(cx, out, "defaultProto", v)) return false;
+    }
+    result.set(out);
+    return true;
   } else {
     JS::RootedObject state(cx);
     if (!ExceptionStateOf(cx, obj, &state)) return false;
@@ -282,16 +456,20 @@ static bool CheckpointNatives_node(JSContext* cx, unsigned argc, JS::Value* vp) 
   return true;
 }
 
-// legacyTarget(reflector): the ordinary object a legacy reflector keeps its expandos and prototype on.
+// legacyTarget(object): the ordinary object a legacy reflector, a list or a declaration keeps its
+// expandos and prototype on.
 static bool CheckpointNatives_legacyTarget(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JSObject* obj = args.get(0).isObject() ? &args[0].toObject() : nullptr;
-  if (!obj || JS::GetClass(obj) != &kLegacyReflectorClass) return CheckpointFail(cx, "legacy reflector");
+  if (!obj || !(JS::GetClass(obj) == &kLegacyReflectorClass || CheckpointListLike(JS::GetClass(obj)))) {
+    return CheckpointFail(cx, "legacy reflector");
+  }
   args.rval().setObject(*js::GetProxyTargetObject(obj));
   return true;
 }
 
-// preserve(object): keep a reflector or an attached Attr as long as the page, as an expando does.
+// preserve(object): keep a reflector, an attached Attr or a kept list as long as the page, as an
+// expando does.
 static bool CheckpointNatives_preserve(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   MrtJs* js = tJs;
@@ -301,6 +479,14 @@ static bool CheckpointNatives_preserve(JSContext* cx, unsigned argc, JS::Value* 
   if (uint32_t node = ReflectorNode(obj)) {
     if (node >= js->cache.size() || js->cache[node] != obj) return CheckpointFail(cx, "preserved reflector");
     js->preserved[node] = 1;
+    return true;
+  }
+  if (CheckpointListLike(JS::GetClass(obj))) {
+    std::string key;
+    bool preserved;
+    uint32_t node = CheckpointListEntry(obj, key, preserved);
+    if (!node) return CheckpointFail(cx, "preserved list");
+    js->lists[ListCacheKey(node, key)].preserved = true;
     return true;
   }
   if (JS::GetClass(obj) != &kAttrClass || !AttrElement(obj)) return CheckpointFail(cx, "preserved object");
@@ -514,6 +700,228 @@ static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value*
   return true;
 }
 
+// ---- collections and declarations (task 0f662) ----
+
+// The arguments of a list over the arena: kind, interface, its string, whether its root's document
+// was HTML, its namespace (null for none). Checked as the getter that makes such a list makes it.
+struct CheckpointListArgs {
+  ListKind kind;
+  int iface;
+  std::string a;
+  bool html;
+  std::optional<std::string> ns;
+};
+static bool CheckpointListArgsOf(JSContext* cx, const JS::CallArgs& args, unsigned at, CheckpointListArgs& out) {
+  JS::HandleValue kind = args.get(at), iface = args.get(at + 1), a = args.get(at + 2), html = args.get(at + 3),
+                  ns = args.get(at + 4);
+  if (!kind.isInt32() || !iface.isInt32() || !a.isString() || !html.isBoolean() || !CheckpointNullableString(ns)) {
+    return CheckpointFail(cx, "list");
+  }
+  int k = kind.toInt32();
+  bool arena = k == LK_CHILD_NODES || k == LK_CHILDREN || k == LK_TAG || k == LK_TAG_NS || k == LK_CLASS || k == LK_NAME ||
+               k == LK_SELECTOR || k == LK_ALL_NAMED;
+  int i = iface.toInt32();
+  if (!arena || (i != IFACE_NODE_LIST && i != IFACE_HTML_COLLECTION)) return CheckpointFail(cx, "list kind");
+  out.kind = ListKind(k);
+  out.iface = i;
+  out.html = html.toBoolean();
+  if (!ArgUTF8(cx, a, out.a)) return false;
+  if (ns.isString()) {
+    std::string s;
+    if (!ArgUTF8(cx, ns, s)) return false;
+    out.ns = s;
+  }
+  return true;
+}
+
+// The list table key the getter that makes a list over the arena with these arguments gives it
+// (native_lists.h: childNodes, children, the document's collections, getElementsBy*), or nullopt
+// for arguments no getter gives.
+static std::optional<std::string> CheckpointListKey(const CheckpointListArgs& list) {
+  auto is = [&](ListKind kind, int iface) { return list.kind == kind && list.iface == iface; };
+  if (is(LK_CHILD_NODES, IFACE_NODE_LIST)) return std::string("childNodes");
+  if (is(LK_CHILDREN, IFACE_HTML_COLLECTION)) return std::string("children");
+  if (is(LK_TAG, IFACE_HTML_COLLECTION) && !list.ns) {
+    return std::string("getElementsByTagName") + '\0' + list.a + '\0' + (list.html ? "1" : "0");
+  }
+  if (is(LK_TAG_NS, IFACE_HTML_COLLECTION) && list.html) {
+    return std::string("getElementsByTagNameNS") + '\0' + (list.ns ? "1" + *list.ns : "0") + '\0' + list.a;
+  }
+  if (is(LK_CLASS, IFACE_HTML_COLLECTION) && !list.ns) return std::string("getElementsByClassName") + '\0' + list.a;
+  if (is(LK_NAME, IFACE_NODE_LIST) && !list.ns) return std::string("getElementsByName") + '\0' + list.a;
+  if (is(LK_SELECTOR, IFACE_HTML_COLLECTION) && !list.ns) {
+    for (size_t i = 0; i < sizeof(kDocumentCollectionNames) / sizeof(kDocumentCollectionNames[0]); i++) {
+      if (list.a == kDocumentCollectionSelectors[i]) return std::string(kDocumentCollectionNames[i]);
+    }
+  }
+  return std::nullopt;
+}
+
+// The node of a reflector argument of the restored arena, or 0.
+static uint32_t CheckpointNodeArg(JS::HandleValue v, int kind = -1) {
+  uint32_t node = NodeOf(v);
+  if (!node || mrt_dom_kind(tJs->host, node) < 0 || (kind >= 0 && mrt_dom_kind(tJs->host, node) != kind)) return 0;
+  return node;
+}
+
+// keyed(node, class, key, kind, iface, a, html, ns, supported): node's list or declaration `key`
+// made through the runtime's path for it, which records it in the list table: a list over the arena
+// (kind, iface, a, html, ns as its getter gives them), a token list (key "tokens\0<attribute>",
+// supported tokens or null), dataset, document.all, attributes or element.style. Throws unless the
+// object made is of `class` and the table has it under `key`.
+static bool CheckpointNatives_keyed(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t node = CheckpointNodeArg(args.get(0));
+  std::string cls, key;
+  if (!node || !args.get(1).isString() || !args.get(2).isString() || !ArgUTF8(cx, args[1], cls) || !ArgUTF8(cx, args[2], key)) {
+    return JS_IsExceptionPending(cx) ? false : CheckpointFail(cx, "keyed list");
+  }
+  bool element = mrt_dom_kind(tJs->host, node) == KIND_ELEMENT;
+  bool ok;
+  if (key == "dataset" && cls == "DOMStringMap" && element && IsHTMLElementNode(node)) {
+    ok = DatasetFor(cx, node, args.rval());
+  } else if (key == "all" && cls == "HTMLAllCollection" && mrt_dom_kind(tJs->host, node) == KIND_DOCUMENT) {
+    ok = AllCollectionFor(cx, node, args.rval());
+  } else if (key == "attributes" && cls == "NamedNodeMap" && element) {
+    ok = AttributesFor(cx, node, args.rval());
+  } else if (key == "style" && cls == "CSSStyleProperties" && element) {
+    ok = InlineDeclarationFor(cx, node, args.rval());
+  } else if (key.rfind(std::string("tokens") + '\0', 0) == 0 && cls == "DOMTokenList" && element) {
+    std::optional<std::vector<std::string>> supported;
+    if (args.get(8).isObject()) {
+      JS::RootedObject list(cx, &args[8].toObject());
+      uint32_t n;
+      if (!JS::GetArrayLength(cx, list, &n)) return false;
+      supported.emplace();
+      JS::RootedValue item(cx);
+      for (uint32_t i = 0; i < n; i++) {
+        std::string token;
+        if (!JS_GetElement(cx, list, i, &item)) return false;
+        if (!item.isString()) return CheckpointFail(cx, "supported token");
+        if (!ArgUTF8(cx, item, token)) return false;
+        supported->push_back(token);
+      }
+    } else if (!args.get(8).isNull()) {
+      return CheckpointFail(cx, "supported tokens");
+    }
+    ok = TokenListFor(cx, node, key.substr(7), std::move(supported), args.rval());
+  } else {
+    CheckpointListArgs list;
+    if (!CheckpointListArgsOf(cx, args, 3, list)) return false;
+    std::optional<std::string> expected = CheckpointListKey(list);
+    // (forms and the other document collections, and getElementsByName, are the document's)
+    bool documentList = list.kind == LK_SELECTOR || list.kind == LK_NAME;
+    if (cls != ListClassOf(list.iface)->name || !expected || *expected != key ||
+        (documentList && mrt_dom_kind(tJs->host, node) != KIND_DOCUMENT)) {
+      return CheckpointFail(cx, "list key");
+    }
+    ok = NodeList_for(cx, node, list.kind, list.iface, key, args.rval(), list.a, list.html, list.ns);
+  }
+  if (!ok) return false;
+  JSObject* made = args.rval().isObject() ? js::CheckedUnwrapStatic(&args.rval().toObject()) : nullptr;
+  if (!made || cls != JS::GetClass(made)->name || CachedList(node, key) != made) return CheckpointFail(cx, "keyed list");
+  return true;
+}
+
+// arena(root, kind, iface, a, html, ns): a new list over the arena that no table keeps (document.all's
+// named items).
+static bool CheckpointNatives_arena(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t root = CheckpointNodeArg(args.get(0));
+  CheckpointListArgs list;
+  if (!root) return CheckpointFail(cx, "list root");
+  if (!CheckpointListArgsOf(cx, args, 1, list)) return false;
+  return NodeList_for(cx, root, list.kind, list.iface, std::string(), args.rval(), list.a, list.html, list.ns, false);
+}
+
+// cached(node, key): node's list `key` in the table, or undefined (the check of a list a getter made).
+static bool CheckpointNatives_cached(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t node = CheckpointNodeArg(args.get(0));
+  std::string key;
+  args.rval().setUndefined();
+  if (!node || !args.get(1).isString()) return CheckpointFail(cx, "list key");
+  if (!ArgUTF8(cx, args[1], key)) return false;
+  if (JSObject* list = CachedList(node, key)) args.rval().setObject(*list);
+  return JS_WrapValue(cx, args.rval());
+}
+
+// staticList(iface, items, proto): a static list of interface `iface` (NodeList, HTMLCollection, -1
+// for one of a JS interface, whose prototype `proto` then is) over a copy of the array `items`. (A
+// changed prototype is the loader's to set, on the list's target.)
+static bool CheckpointNatives_staticList(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (!args.get(0).isInt32() || !args.get(1).isObject()) return CheckpointFail(cx, "static list");
+  int iface = args[0].toInt32();
+  if (iface != -1 && iface != IFACE_NODE_LIST && iface != IFACE_HTML_COLLECTION) return CheckpointFail(cx, "static list interface");
+  JS::RootedObject proto(cx), items(cx, &args[1].toObject()), global(cx, JS::CurrentGlobalOrNull(cx));
+  bool isArray;
+  if (!JS::IsArrayObject(cx, items, &isArray)) return false;
+  if (!isArray) return CheckpointFail(cx, "static list members");
+  if (!args.get(2).isUndefined()) {
+    if (!args[2].isObject()) return CheckpointFail(cx, "static list prototype");
+    proto = &args[2].toObject();
+  } else if (iface < 0) {
+    return CheckpointFail(cx, "static list prototype");
+  }
+  return StaticList(cx, global, iface, proto, items, args.rval());
+}
+
+// computed(element, pseudo): a computed declaration of the element, as getComputedStyle makes one.
+static bool CheckpointNatives_computed(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (!CheckpointNodeArg(args.get(0), KIND_ELEMENT) || !args.get(1).isString()) return CheckpointFail(cx, "computed style");
+  JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
+  JS::RootedObject decl(cx, NewDeclaration(cx, global, DK_COMPUTED, args[0], args[1]));
+  if (!decl) return false;
+  args.rval().setObject(*decl);
+  return true;
+}
+
+// attrChildNodes(attr, list): an Attr's [SameObject] childNodes, an empty static NodeList.
+static bool CheckpointNatives_attrChildNodes(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* attr = AttrObject(args.get(0));
+  JSObject* list = ListObject(args.get(1));
+  args.rval().setUndefined();
+  if (!attr || !list || ListState(list)->kind != LK_STATIC || ListState(list)->iface != IFACE_NODE_LIST) {
+    return CheckpointFail(cx, "Attr childNodes");
+  }
+  uint32_t n;
+  JS::RootedObject l(cx, list);
+  if (!ListLength(cx, l, &n)) return false;
+  if (n) return CheckpointFail(cx, "Attr childNodes");
+  JS::SetReservedSlot(attr, ATTR_CHILD_NODES, JS::ObjectValue(*list));
+  return true;
+}
+
+// sessionStorage(origin, items): the origin's sessionStorage, emptied (a driver may have given the
+// new document some) and then filled with `items`, [[key, value]...] in order, within the quota.
+static bool CheckpointNatives_sessionStorage(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  std::string origin;
+  args.rval().setUndefined();
+  if (!args.get(0).isString() || !args.get(1).isObject()) return CheckpointFail(cx, "sessionStorage");
+  if (!ArgUTF8(cx, args[0], origin)) return false;
+  JS::RootedObject items(cx, &args[1].toObject()), pair(cx);
+  uint32_t n;
+  if (!JS::GetArrayLength(cx, items, &n)) return false;
+  SessionStorageCache& cache = tJs->sessionStorage[origin];
+  cache.Clear();
+  JS::RootedValue v(cx), key(cx), value(cx);
+  for (uint32_t i = 0; i < n; i++) {
+    if (!JS_GetElement(cx, items, i, &v)) return false;
+    if (!v.isObject()) return CheckpointFail(cx, "sessionStorage item");
+    pair = &v.toObject();
+    if (!JS_GetElement(cx, pair, 0, &key) || !JS_GetElement(cx, pair, 1, &value)) return false;
+    if (!key.isString() || !value.isString()) return CheckpointFail(cx, "sessionStorage item");
+    std::u16string k, val;
+    if (!ArgUTF16(cx, key, k) || !ArgUTF16(cx, value, val)) return false;
+    if (cache.SetItem(k, val) != SessionStorageCache::kOk) return CheckpointFail(cx, "sessionStorage item");
+  }
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -526,6 +934,13 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("part", CheckpointNatives_part, 5, 0),
     JS_FN("exception", CheckpointNatives_exception, 5, 0),
     JS_FN("listeners", CheckpointNatives_listeners, 3, 0),
+    JS_FN("keyed", CheckpointNatives_keyed, 9, 0),
+    JS_FN("arena", CheckpointNatives_arena, 6, 0),
+    JS_FN("cached", CheckpointNatives_cached, 2, 0),
+    JS_FN("staticList", CheckpointNatives_staticList, 3, 0),
+    JS_FN("computed", CheckpointNatives_computed, 2, 0),
+    JS_FN("attrChildNodes", CheckpointNatives_attrChildNodes, 2, 0),
+    JS_FN("sessionStorage", CheckpointNatives_sessionStorage, 2, 0),
     JS_FS_END};
 
 // ---- the loader's interface names, and a test aid ----

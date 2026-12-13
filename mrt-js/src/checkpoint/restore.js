@@ -8,7 +8,8 @@
 // wrapper cache) first; then the functions, by one generated program in which each saved
 // environment becomes an arrow function scope declaring its bindings with `let`, nested as the
 // saved scopes were, holding the function expressions whose environment it is; then the native
-// objects, whose makers take reflectors, records and prototypes made before. Pass two assigns
+// objects, whose makers take reflectors, records and prototypes made before; then the lists and
+// declarations, made again for their node and key (task 0f662). Pass two assigns
 // bindings, properties, prototypes and collection entries, then defines the page's globals and
 // global lexical bindings (declared by the Rust loader before this runs). An object a JS-written
 // interface made is branded again (prelude.js's brand, with the prototype it had when it was made).
@@ -57,8 +58,11 @@
     default: return undefined;  // functions, environments and native objects: made below
     }
   });
-  // Where a node record's expandos and prototype are: a legacy reflector keeps them on its target.
-  const holderOf = (entry, cell) => entry.type === types.node && entry.legacy ? natives.legacyTarget(cell) : cell;
+  // Where a record's expandos and prototype are: a legacy reflector, a list and a declaration keep
+  // them on their proxy's target.
+  const listClass = type => types.listNames[type];
+  const holderOf = (entry, cell) =>
+    (entry.type === types.node && entry.legacy) || listClass(entry.type) ? natives.legacyTarget(cell) : cell;
   const value = v => {
     switch (v[0]) {
     case "u": return undefined;
@@ -135,6 +139,43 @@
     case types.exception: cells[id] = natives.exception(entry.name, entry.message, entry.quota, entry.requested, proto()); break;
     }
   });
+  // Lists and declarations (task 0f662), now that the nodes and the values they take exist: a list
+  // the runtime keeps for a node and key through its own path for them; a bridge query list through
+  // the getter its key names, found on the node's prototype chain as the bootstrap made it (pass two
+  // sets changed prototypes later); a static list from its members.
+  const getterOf = (object, name) => {
+    for (let p = getPrototypeOf(object); p; p = getPrototypeOf(p)) {
+      const desc = getOwnPropertyDescriptor(p, name);
+      if (desc) {
+        if (!desc.get) break;
+        return desc.get;
+      }
+    }
+    throw new Error("no getter " + name);
+  };
+  records.forEach((entry, id) => {
+    const cls = listClass(entry.type);
+    if (!cls) return;
+    const node = entry.node === null ? null : cells[entry.node];
+    const list = entry.list || [];
+    switch (entry.make) {
+    case "keyed": cells[id] = natives.keyed(node, cls, entry.key, list[0], list[1], list[2], list[3], list[4], entry.supported); break;
+    case "arena": cells[id] = natives.arena(node, list[0], list[1], list[2], list[3], list[4]); break;
+    case "computed": cells[id] = natives.computed(node, entry.pseudo); break;
+    case "static":
+      cells[id] = natives.staticList(entry.iface, entry.items.map(value), entry.iface < 0 ? value(entry.proto) : undefined);
+      break;
+    case "query": {
+      const made = getterOf(node, entry.key).call(node);
+      if (made !== natives.cached(node, entry.key)) throw new Error("query list " + entry.key);
+      cells[id] = made;
+      break;
+    }
+    }
+  });
+  records.forEach((entry, id) => {
+    if (entry.type === types.attr && entry.childNodes !== null) natives.attrChildNodes(cells[id], cells[entry.childNodes]);
+  });
 
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {
@@ -190,4 +231,9 @@
   records.forEach((entry, id) => {
     if (entry.preserved) natives.preserve(cells[id]);
   });
+  // The tab's sessionStorage (task 0f662).
+  for (const [origin, items] of graph.session) natives.sessionStorage(origin, items);
+  // The made objects, for the runtime tables' step (tables.js), which the Rust loader runs next and
+  // which deletes this staging name.
+  defineProperty(globalThis, "checkpointCells", { value: cells, configurable: true });
 })

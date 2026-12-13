@@ -1,4 +1,4 @@
-//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8 and c280b).
+//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8, c280b and 0f662).
 //!
 //! [`save`] writes a paused page to a disk image and [`restore`] makes a page from one in a fresh
 //! process. Nothing in the runtime calls them: an embedder opts in per page by calling [`prepare`]
@@ -15,13 +15,16 @@
 //! the window's listeners. It saves the JS objects, script functions (their source text) and the
 //! scopes they close over as typed records, built-in objects as paths into the bootstrap (native
 //! function IDs), and the native objects the registry saves (reflectors, Attrs, events, listener
-//! lists...) as records of their native state. The registry decides, for every embedding class a
+//! lists, collections and declarations...) as records of their native state. The registry decides, for every embedding class a
 //! page can reach, whether a save keeps it, rebuilds it, or refuses the page; a refusal names the
 //! class and the task that adds it.
 //!
 //! The runtime's own JS state (prelude.js and bridge.js: closures, private tables) is made again by
 //! loading the runtime, so it is not saved as a graph. The baseline fingerprints it, and a save
-//! checks every slot that changed or holds a page object against [`RUNTIME_RULES`]. A bridge page's
+//! checks every slot that changed or holds a page object against [`RUNTIME_RULES`]; the rules save
+//! some bindings, and the entries of the tables keyed by nodes (form state, element scroll offsets,
+//! sheet objects). The image also carries the Host's page state outside the arena (scroll offsets,
+//! sheet generations, linked sheet text) and the tab's sessionStorage. A bridge page's
 //! image records the URL the bridge was loaded at; restore loads it there again, so the restored
 //! page talks to the restoring process's driver.
 
@@ -35,19 +38,18 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 6;
+pub const FORMAT_VERSION: u64 = 7;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 4;
+pub const REGISTRY_VERSION: u64 = 5;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
 /// The tasks the writer names when it refuses native state it reaches: event handler properties,
-/// listeners with an AbortSignal, listeners of another window, an Attr's childNodes list, and the
-/// runtime's JS-written objects and private state.
+/// listeners with an AbortSignal, listeners of another window, and the runtime's JS-written objects
+/// and private state.
 const NATIVE_TASKS: &[(&str, &str)] = &[
     ("handlers", "994bc"),
     ("abort", "e39c6"),
     ("frames", "5da5c"),
-    ("collections", "0f662"),
     ("runtime", RUNTIME_TASK),
 ];
 /// The task that saves the runtime's JS-written interface objects and the runtime state no rule
@@ -61,9 +63,12 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 /// baseline or holds a page object, by its name: the file and the path from a scope binding
 /// ("bridge.js readyState"); a rule covers the paths under its name too. Version [`REGISTRY_VERSION`].
 ///   rebuild: made again by the restored runtime (caches, made-on-first-use pieces, counters)
-///   save: a primitive the loader sets on the restored runtime
+///   save: a primitive scope binding or object property the loader sets on the restored runtime
 ///   clock: the page's clock, which the loader moves to the saved time
 ///   brands: the brand registry, saved per object with the object's record
+///   nodes: a table keyed by nodes (a WeakMap, Map, WeakSet or Set), saved entry by entry: a value
+///     that is a primitive, a page object (saved as a record) or a plain object of primitives; the
+///     loader puts the entries in the fresh runtime's table (tables.js)
 ///   busy:<why>: live work the page cannot be saved with; also checked before the census
 ///   reject:<why>: refused with this reason
 /// Any other change refuses the page as "runtime state <name>" (task [`RUNTIME_TASK`]).
@@ -79,6 +84,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js htmlInterfaces", "rebuild"),
     ("prelude.js htmlPending", "rebuild"),
     ("prelude.js timers[].networkPoll", "busy:in-flight network request (task 7cf87)"),
+    // the layout generation the observers' last update saw (task 0f662: a scroll moves it with no
+    // observer): -1 or any other value makes the next update look again
+    ("prelude.js intersectionObservers.generation", "rebuild"),
+    ("prelude.js resizeObservers.generation", "rebuild"),
     // bridge.js: the document's load state (Document.readyState, the load event's place)
     ("bridge.js readyState", "save"),
     ("bridge.js loadArmed", "save"),
@@ -91,25 +100,70 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js lazyImpls", "rebuild"),
     ("bridge.js nameTables", "rebuild"),
     ("bridge.js namedCache", "rebuild"),
-    // the document's URL, which history.pushState and a fragment navigation move (task 0f662);
-    // the bridge is loaded again at the URL it was loaded at
-    ("bridge.js pageURL", "reject:document URL changed by history or location (task 0f662)"),
+    // Form control state the DOM does not hold (task 0f662): values, checkedness, a text control's
+    // selection, option selectedness, a select's chosen none and default pick, custom validity
+    // messages. (A table shared by the windows is reached as `shared.<name>` or by its binding.)
+    ("bridge.js inputValues", "nodes"),
+    ("bridge.js inputChecked", "nodes"),
+    ("bridge.js textareaValues", "nodes"),
+    ("bridge.js textSelections", "nodes"),
+    ("bridge.js optionSelectedSet", "nodes"),
+    ("bridge.js shared.optionSelectedSet", "nodes"),
+    ("bridge.js selectNone", "nodes"),
+    ("bridge.js shared.selectNone", "nodes"),
+    ("bridge.js defaultPicks", "nodes"),
+    ("bridge.js shared.selectDefaultPicks", "nodes"),
+    ("bridge.js customValidity", "nodes"),
+    ("bridge.js shared.customValidity", "nodes"),
+    // (a form's elements list's RadioNodeLists by name, made again with the list by its getter; a
+    // page that holds one is refused, as an unkeyed query list)
+    ("bridge.js formRadioLists", "rebuild"),
+    // Scrolling (task 0f662): the root offset (also in the Host image), each element scroll
+    // container's offset; the numbers for the viewer's copy start again with a new copy.
+    ("bridge.js rootScroll.x", "save"),
+    ("bridge.js rootScroll.y", "save"),
+    ("bridge.js rootScroll.seq", "rebuild"),
+    ("bridge.js rootScroll.sent", "rebuild"),
+    ("bridge.js elementScroll.byElement", "nodes"),
+    ("bridge.js shared.elementScroll.byElement", "nodes"),
+    ("bridge.js elementScroll.seq", "rebuild"),
+    ("bridge.js shared.elementScroll.seq", "rebuild"),
+    ("bridge.js elementScroll.changed", "rebuild"),
+    ("bridge.js shared.elementScroll.changed", "rebuild"),
+    // Style sheets (task 0f662): what script did to a sheet is in the arena; the CSSStyleSheet object
+    // of each <style> or <link> is kept for its owner (identity), and which links loaded. The edit
+    // counts are for the viewer's copy, which a restore makes anew.
+    ("bridge.js sheets", "nodes"),
+    ("bridge.js shared.sheets", "nodes"),
+    ("bridge.js loadedLinks", "nodes"),
+    ("bridge.js shared.loadedLinks", "nodes"),
+    ("bridge.js cssomEdits", "rebuild"),
+    ("bridge.js cssomTouched", "rebuild"),
+    ("bridge.js constructedEdits", "rebuild"),
+    // the document's URL, which history.pushState and a fragment navigation move: session history,
+    // which the bridge shares with its driver (task 0f663); the bridge is loaded again at the URL it
+    // was loaded at
+    ("bridge.js pageURL", "reject:document URL changed by history or location (task 0f663)"),
+    ("bridge.js pageHistory", "reject:History (task 0f663)"),
     // live connections (task 7cf87)
     ("bridge.js liveSockets", "busy:open WebSocket (task 7cf87)"),
     ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
 ];
 
 /// What a save does with a page-reached object a JS-written interface made (prelude.js's brands), by
-/// the interface: "save" saves it as an object record with its brand; otherwise the reason it is
-/// refused. Interfaces not listed are refused for task [`RUNTIME_TASK`].
+/// the interface: "save" saves it as an object record with its brand ("save; omit <names>": without
+/// those own properties, caches the runtime makes again); otherwise the reason it is refused. Interfaces not listed are refused for task [`RUNTIME_TASK`].
 pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("EventTarget", "save"),
+    // a sheet (its rules are in the arena), kept for its owner (task 0f662); its rule objects are a
+    // cache read again from the arena (a page that holds one is refused: CSSStyleRule, task b7da4)
+    ("CSSStyleSheet", "save; omit _rules"),
     ("XMLHttpRequest", "XMLHttpRequest (task 7cf87)"),
     ("WebSocket", "WebSocket (task 7cf87)"),
     ("EventSource", "EventSource (task 7cf87)"),
     ("BroadcastChannel", "BroadcastChannel (task 7cf87)"),
-    ("Location", "Location (task 0f662)"),
-    ("History", "History (task 0f662)"),
+    ("Location", "Location (task 0f663)"),
+    ("History", "History (task 0f663)"),
 ];
 
 /// Bounds checked before anything is allocated for a record.
@@ -136,9 +190,10 @@ const RESTORE: &str = include_str!("restore.js");
 const RUNTIME: &str = include_str!("runtime.js");
 const EXTERNAL: &str = include_str!("external.js");
 const APPLY: &str = include_str!("apply.js");
+const TABLES: &str = include_str!("tables.js");
 
 /// Page globals the writer and loader define while they run; never page state.
-const STAGING: &[&str] = &["checkpointReflectors", "checkpointAttrs", "checkpointNatives"];
+const STAGING: &[&str] = &["checkpointReflectors", "checkpointAttrs", "checkpointNatives", "checkpointCells"];
 
 /// The bootstrap state of a page, recorded by [`prepare`] before page code runs.
 #[derive(Clone, Debug)]
@@ -219,6 +274,37 @@ pub mod types {
     pub const DEVICE_PART: u16 = 31;
     /// A DOMException or QuotaExceededError: its name, message and quota fields.
     pub const DOM_EXCEPTION: u16 = 32;
+    /// Lists, element maps and declarations (task 0f662), one record codec: how the loader makes it
+    /// again (`make`), the node and key it is kept for, the list's state or members, and the
+    /// expandos and prototype of the proxy's target.
+    pub const NODE_LIST: u16 = 33;
+    pub const HTML_COLLECTION: u16 = 34;
+    pub const HTML_FORM_CONTROLS_COLLECTION: u16 = 35;
+    pub const RADIO_NODE_LIST: u16 = 36;
+    pub const HTML_OPTIONS_COLLECTION: u16 = 37;
+    pub const STYLE_SHEET_LIST: u16 = 38;
+    pub const DOM_TOKEN_LIST: u16 = 39;
+    pub const DOM_STRING_MAP: u16 = 40;
+    pub const HTML_ALL_COLLECTION: u16 = 41;
+    pub const NAMED_NODE_MAP: u16 = 42;
+    pub const CSS_STYLE_PROPERTIES: u16 = 43;
+    /// The list-like record types and their class names.
+    pub const LISTS: &[(u16, &str)] = &[
+        (NODE_LIST, "NodeList"),
+        (HTML_COLLECTION, "HTMLCollection"),
+        (HTML_FORM_CONTROLS_COLLECTION, "HTMLFormControlsCollection"),
+        (RADIO_NODE_LIST, "RadioNodeList"),
+        (HTML_OPTIONS_COLLECTION, "HTMLOptionsCollection"),
+        (STYLE_SHEET_LIST, "StyleSheetList"),
+        (DOM_TOKEN_LIST, "DOMTokenList"),
+        (DOM_STRING_MAP, "DOMStringMap"),
+        (HTML_ALL_COLLECTION, "HTMLAllCollection"),
+        (NAMED_NODE_MAP, "NamedNodeMap"),
+        (CSS_STYLE_PROPERTIES, "CSSStyleProperties"),
+    ];
+    pub fn is_list(t: u16) -> bool {
+        LISTS.iter().any(|&(id, _)| id == t)
+    }
 }
 
 const fn entry(id: u16, class: &'static str, native: bool, policy: Policy) -> TypeEntry {
@@ -281,18 +367,19 @@ pub const REGISTRY: &[TypeEntry] = &[
     reject(21, "MrtFramePolicyGlobal", "frame policy realm (task 5da5c)"),
     reject(22, "DedicatedWorkerGlobalScope", "worker (task 5da5c)"),
     reject(23, "SharedWorkerGlobalScope", "shared worker (task 5da5c)"),
-    // Collections and CSS declarations (task 0f662)
-    reject(33, "NodeList", "NodeList (task 0f662)"),
-    reject(34, "HTMLCollection", "HTMLCollection (task 0f662)"),
-    reject(35, "HTMLFormControlsCollection", "HTMLFormControlsCollection (task 0f662)"),
-    reject(36, "RadioNodeList", "RadioNodeList (task 0f662)"),
-    reject(37, "HTMLOptionsCollection", "HTMLOptionsCollection (task 0f662)"),
-    reject(38, "StyleSheetList", "StyleSheetList (task 0f662)"),
-    reject(39, "DOMTokenList", "DOMTokenList (task 0f662)"),
-    reject(40, "DOMStringMap", "DOMStringMap (task 0f662)"),
-    reject(41, "HTMLAllCollection", "HTMLAllCollection (task 0f662)"),
-    reject(42, "NamedNodeMap", "NamedNodeMap (task 0f662)"),
-    reject(43, "CSSStyleProperties", "CSSStyleProperties (task 0f662)"),
+    // Collections, element maps and CSS declarations (task 0f662): made again for their node and
+    // key, from their members, or by their getter (types::LISTS)
+    entry(types::NODE_LIST, "NodeList", true, Policy::Save),
+    entry(types::HTML_COLLECTION, "HTMLCollection", true, Policy::Save),
+    entry(types::HTML_FORM_CONTROLS_COLLECTION, "HTMLFormControlsCollection", true, Policy::Save),
+    entry(types::RADIO_NODE_LIST, "RadioNodeList", true, Policy::Save),
+    entry(types::HTML_OPTIONS_COLLECTION, "HTMLOptionsCollection", true, Policy::Save),
+    entry(types::STYLE_SHEET_LIST, "StyleSheetList", true, Policy::Save),
+    entry(types::DOM_TOKEN_LIST, "DOMTokenList", true, Policy::Save),
+    entry(types::DOM_STRING_MAP, "DOMStringMap", true, Policy::Save),
+    entry(types::HTML_ALL_COLLECTION, "HTMLAllCollection", true, Policy::Save),
+    entry(types::NAMED_NODE_MAP, "NamedNodeMap", true, Policy::Save),
+    entry(types::CSS_STYLE_PROPERTIES, "CSSStyleProperties", true, Policy::Save),
     // Ranges, traversal, selection and XML queries (task 67c73)
     reject(44, "Range", "Range (task 67c73)"),
     reject(45, "StaticRange", "StaticRange (task 67c73)"),
@@ -533,6 +620,9 @@ fn record_types() -> Value {
         "event": types::EVENT,
         "part": types::DEVICE_PART,
         "exception": types::DOM_EXCEPTION,
+        "NodeList": types::NODE_LIST,
+        "lists": types::LISTS.iter().map(|&(id, name)| (name.to_string(), json!(id))).collect::<serde_json::Map<_, _>>(),
+        "listNames": types::LISTS.iter().map(|&(id, name)| (id.to_string(), json!(name))).collect::<serde_json::Map<_, _>>(),
     })
 }
 
@@ -695,6 +785,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
             "hashes": result["bootstrap"]["hashes"],
         },
         "graph": graph,
+        "host": page.host_mut().checkpoint_state(),
         "arena": page.dom().to_bytes(),
     });
     let bytes = serde_json::to_vec(&image).unwrap();
@@ -712,6 +803,10 @@ struct Image {
     bridge: Option<String>,
     /// The runtime bindings the "save" rules saved, as JSON [[key, value]...], and the page's clock.
     runtime: Value,
+    /// The runtime tables' entries the "nodes" rules saved (tables.js), as JSON.
+    tables: Value,
+    /// The Host's page state outside the arena (Host::checkpoint_state).
+    host: Value,
     clock: Option<f64>,
     /// The bootstrap hash, interfaces resolved after the baseline and their hashes.
     base: String,
@@ -764,6 +859,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     }
     let json = result["base"].to_string();
     let runtime = result["runtime"].to_string();
+    let base_json = json.clone();
     let census = bootstrap_census(&mut page).map_err(|_| Error::Rejected("incompatible bootstrap"))?;
     let baseline = Baseline { hash: hash(&json), json, census, runtime };
     if baseline.hash != image.base {
@@ -776,6 +872,9 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     }
     if result["applied"] != true {
         return Err(Error::Rejected("incompatible runtime state"));
+    }
+    if !page.host_mut().restore_checkpoint_state(&image.host, MAX_STRING_BYTES) {
+        return Err(Error::Rejected("invalid host state"));
     }
     if let Some(clock) = image.clock {
         page.eval(&format!("__mrt.setClock({clock})"), "checkpoint-restore");
@@ -792,6 +891,13 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     page.eval("delete globalThis.checkpointNatives;", "checkpoint-restore");
     if !ok {
         return Err(Error::Rejected("invalid graph"));
+    }
+    // The runtime's tables keyed by nodes, now that the nodes and values exist (tables.js).
+    let script = format!("({TABLES})({RUNTIME}, {}, {})", base_json, image.tables);
+    let tables = debugger_eval(&mut page, &script, "checkpoint-tables");
+    page.eval("delete globalThis.checkpointCells;", "checkpoint-restore");
+    if tables != "true" {
+        return Err(Error::Rejected("incompatible runtime state"));
     }
     // The check's debugger realm and the loader's program are garbage.
     page.gc();
@@ -859,6 +965,8 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
         dom,
         bridge,
         runtime: checked.runtime,
+        tables: checked.tables,
+        host: image["host"].clone(),
         clock: checked.clock,
         base,
         lazy: Value::Array(lazy.clone()),
@@ -874,6 +982,7 @@ struct Checked {
     lexicals: Vec<String>,
     sources: Vec<String>,
     runtime: Value,
+    tables: Value,
     clock: Option<f64>,
 }
 
@@ -889,6 +998,22 @@ fn runtime_rule_name(key: &str) -> String {
         }
     }
     key.to_string()
+}
+
+/// A runtime table's plain object: [[name, primitive]...], names unique.
+fn properties_primitive(props: &Value, value: &dyn Fn(&Value, bool) -> Result<(), Error>) -> Result<(), Error> {
+    let invalid = || Error::Rejected("invalid graph");
+    let props = props.as_array().filter(|p| p.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+    let mut names = HashSet::new();
+    for prop in props {
+        let prop = prop.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        prop[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && names.insert(*n)).ok_or_else(invalid)?;
+        value(&prop[1], false)?;
+        if prop[1].get(0) == Some(&json!("r")) || prop[1].get(0) == Some(&json!("i")) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 /// Reserved words and names a restored scope may not declare.
@@ -908,6 +1033,96 @@ fn binding_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
         && !RESERVED.contains(&name)
         && !name.starts_with("$mrtCheckpoint")
+}
+
+/// Check a list, element map or declaration record's fields (task 0f662), beside its object fields:
+/// `make` and what it takes. "keyed": its node and key, and for a list over the arena its state
+/// [kind, interface, string, html, namespace]; "query": the node and the key that names its getter;
+/// "arena": a root node and its state; "static": the interface and the members; "computed": the
+/// element and the pseudo-element. Every field is present, null where `make` takes none.
+fn validate_list(
+    record: &Value,
+    kind: u16,
+    reference: &dyn Fn(&Value, &dyn Fn(u16) -> bool) -> Result<usize, Error>,
+    value: &dyn Fn(&Value, bool) -> Result<(), Error>,
+    text: &dyn Fn(&Value, usize, bool) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let invalid = || Error::Rejected("invalid graph");
+    let make = record["make"].as_str().ok_or_else(invalid)?;
+    let has = |field: &str| !record[field].is_null();
+    let node = |nullable: bool| -> Result<(), Error> {
+        if nullable && record["node"].is_null() { Ok(()) } else { reference(&record["node"], &|t| t == types::NODE).map(|_| ()) }
+    };
+    // [kind, interface, string, html, namespace or null]: a list over the arena (native_lists.h ListKind)
+    let state = |required: bool| -> Result<(), Error> {
+        if record["list"].is_null() && !required {
+            return Ok(());
+        }
+        let list = record["list"].as_array().filter(|l| l.len() == 5).ok_or_else(invalid)?;
+        let ok = list[0].as_u64().is_some_and(|k| k <= 10)
+            && list[1].as_i64().is_some_and(|i| (-1..1024).contains(&i))
+            && list[3].is_boolean();
+        if !ok {
+            return Err(invalid());
+        }
+        text(&list[2], MAX_STRING_BYTES, false)?;
+        text(&list[4], MAX_NAME_BYTES, true)
+    };
+    match make {
+        "keyed" => {
+            node(false)?;
+            text(&record["key"], MAX_NAME_BYTES, false)?;
+            state(false)?;
+        }
+        "query" => {
+            node(false)?;
+            let key = record["key"].as_str().ok_or_else(invalid)?;
+            if key.is_empty() || key.len() > MAX_NAME_BYTES || key.contains('\0') || has("list") {
+                return Err(invalid());
+            }
+        }
+        "arena" => {
+            node(false)?;
+            state(true)?;
+            if has("key") {
+                return Err(invalid());
+            }
+        }
+        "static" => {
+            node(true)?;
+            let iface = record["iface"].as_i64().filter(|i| (-1..1024).contains(i)).ok_or_else(invalid)?;
+            let items = record["items"].as_array().filter(|i| i.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+            for item in items {
+                value(item, false)?;
+            }
+            // (a list of a JS interface has the prototype its maker takes)
+            if has("node") || has("key") || has("list") || (iface < 0 && record["proto"] == json!(["d"])) {
+                return Err(invalid());
+            }
+        }
+        "computed" if kind == types::CSS_STYLE_PROPERTIES => {
+            node(false)?;
+            text(&record["pseudo"], MAX_NAME_BYTES, false)?;
+            if has("key") || has("list") {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    if make != "static" && has("items") || make != "computed" && has("pseudo") || !record["preserved"].is_boolean() {
+        return Err(invalid());
+    }
+    if has("supported") {
+        let supported = record["supported"].as_array().filter(|s| s.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        for token in supported {
+            text(token, MAX_NAME_BYTES, false)?;
+        }
+    }
+    // only a kept list can be preserved
+    if record["preserved"] == true && !has("key") {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Check every record's type, fields, bounds and typed references, the scope tree, and the
@@ -997,11 +1212,13 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut seen_nodes = HashSet::new();
     let mut listener_targets = HashSet::new();
     let mut event_records = HashSet::new();
+    let mut attr_lists = HashSet::new();
+    let mut kept_lists = HashSet::new();
     let mut sources = Vec::new();
     let mut strict_of = HashMap::new();
     for (id, record) in records.iter().enumerate() {
         let kind = types_of[id];
-        let native = kind == types::NODE || (types::ATTR..=types::DOM_EXCEPTION).contains(&kind);
+        let native = kind == types::NODE || (types::ATTR..=types::DOM_EXCEPTION).contains(&kind) || types::is_list(kind);
         let with_object = |record: &Value| -> Result<(), Error> {
             prototype(&record["proto"], native)?;
             if !record["extensible"].is_boolean() {
@@ -1070,8 +1287,21 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     last = id.unwrap();
                 }
             }
+            kind if types::is_list(kind) => {
+                with_object(record)?;
+                validate_list(record, kind, &reference, &value, &text)?;
+            }
             types::ATTR => {
                 with_object(record)?;
+                // its [SameObject] childNodes, when made: an empty static NodeList no other Attr has
+                if !record["childNodes"].is_null() {
+                    let list = reference(&record["childNodes"], &|t| t == types::NODE_LIST)?;
+                    if records[list]["make"] != "static" || records[list]["items"].as_array().is_none_or(|i| !i.is_empty())
+                        || !attr_lists.insert(list)
+                    {
+                        return Err(invalid());
+                    }
+                }
                 node_field(&record["element"], true)?;
                 node_field(&record["document"], true)?;
                 // attached (an element) or detached (a document), and only an attached one preserved
@@ -1185,6 +1415,12 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             _ => return Err(Rejected("unknown record type")),
         }
     }
+    // A node keeps one list for a key.
+    for record in records.iter().filter(|r| r["key"].is_string() && r["node"].is_u64()) {
+        if !kept_lists.insert((record["node"].as_u64(), record["key"].as_str())) {
+            return Err(invalid());
+        }
+    }
     // Every scope reaches the global level within the depth bound: no cycles.
     for &start in strict_of.keys() {
         let mut at = start;
@@ -1234,5 +1470,59 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         v => Some(v.as_f64().filter(|c| c.is_finite() && *c >= 0.0).ok_or_else(invalid)?),
     };
 
-    Ok(Checked { lexicals: lexical_names, sources, runtime: Value::Array(runtime.clone()), clock })
+    // The runtime tables (task 0f662): [name, class, entries], a "nodes" rule's name each once; an
+    // entry's key a node record, its value a primitive or a record ("v") or a plain object's
+    // primitive properties ("o"); a set's entries the key alone.
+    let tables = graph["tables"].as_array().filter(|t| t.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+    let mut names = HashSet::new();
+    for table in tables {
+        let table = table.as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
+        let name = table[0].as_str().filter(|n| names.insert(*n)).ok_or_else(invalid)?;
+        if !RUNTIME_RULES.iter().any(|&(rule, policy)| policy == "nodes" && rule == name) {
+            return Err(invalid());
+        }
+        let set = match table[1].as_str() {
+            Some("Map" | "WeakMap") => false,
+            Some("Set" | "WeakSet") => true,
+            _ => return Err(invalid()),
+        };
+        let entries = table[2].as_array().filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        let mut keys = HashSet::new();
+        for item in entries {
+            let item = item.as_array().ok_or_else(invalid)?;
+            let key = reference(item.first().unwrap_or(&Value::Null), &|t| t == types::NODE)?;
+            if !keys.insert(key) || item.len() != if set { 1 } else { 3 } {
+                return Err(invalid());
+            }
+            if set {
+                continue;
+            }
+            match item[1].as_str() {
+                Some("v") => value(&item[2], false)?,
+                Some("o") => properties_primitive(&item[2], &value)?,
+                _ => return Err(invalid()),
+            }
+            // (a value is a record, not a path: the loader takes it from the made objects)
+            if item[2].get(0) == Some(&json!("i")) {
+                return Err(invalid());
+            }
+        }
+    }
+    // The tab's sessionStorage: [origin, [[key, value]...]], each origin once.
+    let session = graph["session"].as_array().filter(|s| s.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+    let mut origins = HashSet::new();
+    for origin in session {
+        let origin = origin.as_array().filter(|o| o.len() == 2).ok_or_else(invalid)?;
+        let name = origin[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && origins.insert(*n)).ok_or_else(invalid)?;
+        let _ = name;
+        let items = origin[1].as_array().filter(|i| i.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        for item in items {
+            let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+            if !pair.iter().all(|s| s.as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES)) {
+                return Err(invalid());
+            }
+        }
+    }
+
+    Ok(Checked { lexicals: lexical_names, sources, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
 }

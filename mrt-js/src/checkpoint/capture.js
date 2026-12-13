@@ -4,17 +4,18 @@
 // environments, and reads collections with this realm's built-ins.
 //
 // Roots: the global properties and global lexical bindings the page added after the baseline,
-// the preserved node reflectors and Attrs, the DOMImplementations of live documents, and the
+// the preserved node reflectors, Attrs and lists, the DOMImplementations of live documents, and the
 // window's listeners. Everything reachable from them is saved as typed records, except built-in
 // objects, which are saved as paths into the bootstrap table, and the window, saved as the path
-// ["%Window%"]. Native objects (reflectors, Attrs, events, listener lists...) are read through
+// ["%Window%"]. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
 // The runtime's own JS state (prelude.js, bridge.js) is checked last, against the fingerprint the
 // baseline took (runtime.js): each slot that changed or holds a page object needs a rule
 // (spec.runtime.rules). The graph carries what the rules save: `runtime`, [key, value] of scope
-// bindings, and `clock`, the page's clock. An object a JS-written interface made (brands, in
+// bindings and object properties, `clock`, the page's clock, and `tables`, the entries of the
+// runtime's tables keyed by nodes (task 0f662). It also carries `session`, the tab's sessionStorage. An object a JS-written interface made (brands, in
 // prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
 //
 // spec: {types, limits, task, tasks, staging, preserved: [node IDs], runtime: {files, rules, interfaces}}
@@ -44,6 +45,16 @@
       const list = slots.get(key);
       const holdsPage = list.some(slot => slot.value instanceof Debugger.Object && isPage(slot.value));
       if (before === tags[key] && !holdsPage) continue;
+      // Slots that hold no value (optimized out, as a wrapper's unused `arguments`): more scopes of a
+      // runtime function made since, such as the [CEReactions] wrappers of a piece made on first use.
+      if (!holdsPage && tags[key].split(",").every(tag => tag === "special")) continue;
+      // Slots that hold only the runtime's own functions, such as the `fn` of those wrappers: made
+      // again by loading the runtime or by the first use (a fingerprint does not tell one runtime
+      // function from another anyway).
+      if (!holdsPage && list.every(slot => slot.value instanceof Debugger.Object && slot.value.callable && slot.value.script &&
+          spec.runtime.files.includes(slot.value.script.url))) {
+        continue;
+      }
       // Slots gone and none changed: scopes no longer reachable (a pending hook that ran).
       if (before !== undefined && !holdsPage && fewer(before, tags[key])) continue;
       // New slots that hold bootstrap objects: an interface made since the baseline, which the
@@ -65,8 +76,9 @@
           continue;
         }
       }
-      if (rule === "rebuild" || rule === "brands") continue;
-      if (rule === "save" && list.length === 1 && list[0].env && !(list[0].value instanceof Debugger.Object) && !holdsPage) {
+      if (rule === "rebuild" || rule === "brands" || rule === "nodes") continue;
+      if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
+          !holdsPage) {
         saved.push([key, list[0].value]);
         continue;
       }
@@ -245,10 +257,12 @@
           (nativeOf(object) || {}).kind === "window")) {
         return windowValue;
       }
-      if (object.isProxy) throw later("scripted Proxy");
+      // (a list or declaration is a native proxy, which the Debugger reports by its target's class)
+      const listClass = object.isProxy || object.class === "Object" ? nativeClass(object.unsafeDereference()) : null;
+      if (object.isProxy && !(listClass in types.lists)) throw later("scripted Proxy");
       const id = add(null);
       ids.set(object, id);
-      records[id] = record(object);
+      records[id] = listClass in types.lists ? collectionRecord(object, listClass) : record(object);
       return ["r", id];
     }
 
@@ -347,8 +361,13 @@
       }
       const iface = interfaceOf(brand) || "an unnamed interface";
       const rule = spec.runtime.interfaces[iface];
-      if (rule !== "save") throw new Error(rule || ("runtime object " + iface + " (task " + tasks.runtime + ")"));
-      const result = common(object, types.object, native);
+      // "save", or "save; omit <name>,<name>": caches the runtime makes again on first use (a sheet's
+      // rule objects, read again from the arena)
+      if (typeof rule !== "string" || !/^save(; omit [\w,]+)?$/.test(rule)) {
+        throw new Error(rule || ("runtime object " + iface + " (task " + tasks.runtime + ")"));
+      }
+      const omitted = rule.startsWith("save; omit ") ? rule.slice(11).split(",") : [];
+      const result = common(object, types.object, native, (o, name) => omitted.includes(name));
       result.brand = value(brand);
       if (native && native.listeners) listRecord(["r", ids.get(object)], native);
       return result;
@@ -402,7 +421,6 @@
       case "Node": throw new Error("node reflector without a node ID");
       case "Attr":
         return nativeRecord(object, types.attr, "Attr", native => {
-          if (native.childNodes !== undefined) throw new Error("Attr childNodes (task " + tasks.collections + ")");
           const string = v => {
             if (v !== null && typeof v !== "string") throw new Error("Attr field");
             return v;
@@ -410,7 +428,7 @@
           return { element: nodeField(native.element, "Attr element"), document: nodeField(native.document, "Attr document"),
             ns: string(native.ns), prefix: string(native.prefix), local: string(native.local),
             value: string(native.value) ?? "", order: typeof native.order === "number" ? native.order : null,
-            preserved: native.preserved };
+            preserved: native.preserved, childNodes: listField(native.childNodes) };
         });
       case "DOMImplementation":
         return nativeRecord(object, types.implementation, "DOMImplementation",
@@ -442,6 +460,46 @@
       default:
         throw later(object.class);
       }
+    }
+
+    // A reference to a list a native object holds (an Attr's childNodes): its record, or null.
+    function listField(v) {
+      if (v === null || v === undefined) return null;
+      const ref = value(debuggee(v));
+      if (ref[0] !== "r" || records[ref[1]].type !== types.NodeList) throw new Error("Attr childNodes is not a NodeList");
+      return ref[1];
+    }
+
+    // A list, a map over an element (dataset, attributes), document.all or a CSS declaration (task
+    // 0f662): how the loader makes it again (`make`, from nativeState), with its expandos and
+    // prototype, which are on the proxy's target. A list the runtime keeps for a node and key is made
+    // again for them; its members are read from the restored DOM. A static list keeps its members.
+    function collectionRecord(object, cls) {
+      const native = nativeOf(object);
+      if (!native || native.kind !== "list") throw later(cls);
+      switch (native.make) {
+      case "rule": throw new Error("CSS rule declaration (task " + tasks.runtime + ")");
+      case "unkeyed-query": throw new Error(cls + " over a runtime query (task " + tasks.runtime + ")");
+      case "keyed": case "query": case "arena": case "static": case "computed": break;
+      default: throw new Error(cls + " without its owner");
+      }
+      counted(cls);
+      const holder = global.makeDebuggeeValue(native.target);
+      const result = common(holder, types.lists[cls], native);
+      result.make = native.make;
+      const owner = native.make === "arena" ? native.root : native.make === "computed" ? native.owner : native.node;
+      result.node = native.make === "static" ? null : nodeField(owner, cls + " owner");
+      result.key = typeof native.key === "string" ? native.key : null;
+      if (result.key !== null && result.key.length > limits.name) throw new Error("list key too long");
+      result.list = (native.make === "keyed" || native.make === "arena") && typeof native.listKind === "number" ?
+        [native.listKind, native.iface, native.a, native.html, native.hasNs ? native.ns : null] : null;
+      result.supported = native.supported ? Array.from(native.supported) : null;
+      result.iface = native.make === "static" ? native.iface : null;
+      result.items = native.make === "static" ? Array.from(native.items, v => value(debuggee(v))) : null;
+      if (result.items && result.items.length > limits.entries) throw new Error("too many entries");
+      result.pseudo = native.make === "computed" ? native.pseudo : null;
+      result.preserved = native.preserved;
+      return result;
     }
 
     // A script function: its source text, environment and own properties.
@@ -606,6 +664,58 @@
       return id;
     }
 
+    // The entries of the runtime's tables that a "nodes" rule names: [[name, [[node record, kind,
+    // value]...]]...], kind "v" (a value: a primitive, or a page object's record) or "o" (a plain
+    // object the runtime made, as [[name, primitive]...]), and only the node record for a set.
+    function captureTables() {
+      const rules = spec.runtime.rules;
+      const { slots } = runtimeState(dbg, global, baseline.names, object => ids.has(object) || nodeIds.has(object),
+        object => table.has(object));
+      const out = [];
+      const done = new Set();
+      for (const [key, list] of slots) {
+        const name = ruleKey(key);
+        if (rules[name] !== "nodes") continue;
+        for (const slot of list) {
+          const c = slot.value;
+          if (c === undefined || done.has(c)) continue;
+          if (!(c instanceof Debugger.Object) || !["WeakMap", "Map", "WeakSet", "Set"].includes(c.class)) {
+            throw new Error("runtime table " + name);
+          }
+          done.add(c);
+          const raw = c.unsafeDereference();
+          const isMap = c.class === "Map" || c.class === "WeakMap";
+          const keys = c.class === "Map" ? Array.from(Map.prototype.keys.call(raw)) :
+            c.class === "Set" ? Array.from(Set.prototype.values.call(raw)) : weakKeys(raw);
+          if (keys.length > limits.entries) throw new Error("too many entries");
+          const entries = keys.map(k => {
+            const dk = debuggee(k);
+            if (!(dk instanceof Debugger.Object) || !nodeIds.has(dk)) throw new Error("runtime table " + name + " keyed by other than a node");
+            const ref = reference(dk)[1];
+            if (!isMap) return [ref];
+            const v = debuggee(c.class === "Map" ? Map.prototype.get.call(raw, k) : WeakMap.prototype.get.call(raw, k));
+            return [ref].concat(tableValue(v, name));
+          });
+          out.push([name, c.class, entries]);
+        }
+      }
+      return out;
+    }
+    // A runtime table's value: ["v", value] for a primitive or a page object (saved as a record), or
+    // ["o", [[name, primitive]...]] for a plain object the runtime made for the entry.
+    function tableValue(v, name) {
+      if (!(v instanceof Debugger.Object)) return ["v", value(v)];
+      const plain = v.class === "Object" && !v.isProxy && !nodeIds.has(v) && !ids.has(v) && brandOf(v) === undefined &&
+        v.proto === own(own(global, "Object"), "prototype") && v.getOwnPropertySymbols().length === 0;
+      if (!plain) return ["v", reference(v)];
+      return ["o", v.getOwnPropertyNames().map(key => {
+        const desc = v.getOwnPropertyDescriptor(key);
+        if (!("value" in desc) || desc.value instanceof Debugger.Object) throw new Error("runtime table " + name + " value");
+        if (key.length > limits.name) throw new Error("property name too long");
+        return [key, value(desc.value)];
+      })];
+    }
+
     // A reflector's record: its node ID, whether it is a legacy (proxy) one and preserved by the
     // wrapper cache, and its expandos and prototype (a legacy one's are on its target). A document's
     // DOMImplementation and the node's listener list come with it.
@@ -657,6 +767,16 @@
       }
       return [name, value(bound)];
     });
+    // The runtime's tables keyed by nodes (rule "nodes": form control state, element scroll offsets,
+    // the sheet objects of <style> and <link> elements): each entry with its node's record and its
+    // value, a primitive, a page object's record or a plain runtime object's properties. Saved before
+    // the weak fixpoint, since a value may be a page object a weak entry is keyed by.
+    const tables = captureTables();
+    const session = Array.from(sessionStorageState(), ([origin, items]) => {
+      if (origin.length > limits.name) throw new Error("origin too long");
+      if (items.length > limits.entries) throw new Error("too many sessionStorage items");
+      return [origin, Array.from(items, ([k, v]) => [value(k)[1], value(v)[1]])];
+    });
     // Weak entries whose key the walk reached, until no entry adds a key.
     for (let progress = true; progress;) {
       progress = false;
@@ -676,7 +796,7 @@
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     const { runtime, clock } = checkRuntime(isPage, object => table.has(object), lazy, spec.runtime.rules, tasks);
     return {
-      graph: { records, globals, lexicals, runtime, clock },
+      graph: { records, globals, lexicals, runtime, clock, tables, session },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

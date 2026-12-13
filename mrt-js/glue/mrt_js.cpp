@@ -9017,6 +9017,8 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "weakKeys", DebuggerGlobal_weakKeys, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;
@@ -10783,7 +10785,8 @@ size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap) {
 
 // Define `checkpointReflectors` on the page global: an [id, reflector] pair for each node whose
 // reflector is cached and alive, so the checkpoint writer can name a reflector it reaches by node ID;
-// and `checkpointAttrs`, the preserved attached Attrs (roots, as preserved reflectors are). Makes no
+// and `checkpointAttrs`, the preserved attached Attrs and lists (roots, as preserved reflectors are;
+// task 0f662 added the lists, declarations and maps the list table keeps). Makes no
 // reflector. The writer deletes both before page code runs again.
 int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
   JSContext* cx = js->cx;
@@ -10811,13 +10814,14 @@ int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
     JS_ClearPendingException(cx);
     return 0;
   }
-  // the attached Attrs the page put state on: the Attr cache holds them as it holds a preserved reflector
+  // the attached Attrs and the lists the page put state on: the list table holds them as the wrapper
+  // cache holds a preserved reflector
   JS::RootedObject attrs(cx, JS::NewArrayObject(cx, 0));
   if (!attrs) return 0;
   n = 0;
   for (auto& [key, e] : js->lists) {
     JSObject* attr = e.preserved ? e.list.get() : nullptr;
-    if (!attr || JS::GetClass(attr) != &kAttrClass) continue;
+    if (!attr || !(JS::GetClass(attr) == &kAttrClass || CheckpointListLike(JS::GetClass(attr)))) continue;
     value.setObject(*attr);
     if (!JS_SetElement(cx, attrs, n++, value)) {
       JS_ClearPendingException(cx);

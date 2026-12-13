@@ -1,9 +1,10 @@
 //! The persistent checkpoint through the runtime entry point (mrt_js::checkpoint): the fixture
 //! saved by one process and restored by fresh ones, admission refusals, publication faults and
 //! rejected images, a page script's closures, scopes and weak collections (the realm walk), and
-//! native reflectors, Attrs, factories, events, exceptions and listener lists, on a page without
-//! the bridge and on one with it (this process acting as the bridge's driver). Linux only; tasks
-//! 3b5d3, c4a7e, 7669b, 797f5, ed86e, 4d3d8 and c280b.
+//! native reflectors, Attrs, factories, events, exceptions and listener lists, and collections,
+//! declarations, form, scroll, sheet and sessionStorage state, on a page without the bridge and on
+//! one with it (this process acting as the bridge's driver). Linux only; tasks 3b5d3, c4a7e, 7669b,
+//! 797f5, ed86e, 4d3d8, c280b and 0f662.
 #[cfg(target_os = "linux")]
 mod linux {
     use mrt_js::Page;
@@ -21,6 +22,16 @@ mod linux {
     const NATIVES_HTML: &str = "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
          <p id='para'>para</p><p id='plain'>plain</p><form><input required></form>\
          <select><option>one</option></select></body>";
+    const COLLECTIONS: &str = include_str!("checkpoint/collections.js");
+    /// The collections fixture's document: a list with items, a form with controls and a label, a
+    /// scrolling box, and elements document.all names twice.
+    const COLLECTIONS_HTML: &str = "<!doctype html><html><head><style>#box { overflow: auto; height: 40px; width: 100px }\
+         #box p { height: 400px }</style></head><body style='height: 3000px'>\
+         <ul id='list' class='box items' title='list'><li class='item'>a</li><li class='item'>b</li><li>c</li></ul>\
+         <form><input name='field' id='text' value='default'><label for='text'>Text</label>\
+         <input type='checkbox' id='check'><textarea id='area'>default text</textarea>\
+         <select id='pick'><option>one</option><option>two</option><option>three</option></select></form>\
+         <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'></body></html>";
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
     /// entry, with live fetch jobs).
     const ENV: &str = include_str!("checkpoint/env.json");
@@ -119,6 +130,110 @@ mod linux {
         assert!(page.eval(NATIVES, "natives.js"));
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         page
+    }
+
+    /// The collections fixture (task 0f662), on a page without the bridge or with it (`run_driven`),
+    /// its document loaded as an embedder finishes a load.
+    fn collections_fixture(bridge: bool) -> Page {
+        let mut page = Page::new(Dom::parse(COLLECTIONS_HTML));
+        if bridge {
+            page.enable_bridge();
+            assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        }
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(bridge || page.checkpoint_fixture_members());
+        assert!(page.eval(COLLECTIONS, "collections.js"));
+        if bridge {
+            assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+            // the events the fixture's changes queued (selection, scroll) fire before the save
+            let now = page.eval_number("performance.now()", "driver") as u32;
+            page.run_timers_stepwise(now + 100, 100);
+        }
+        page
+    }
+
+    /// Check the collections fixture on a page: [SameObject] identity and expandos, live lists that
+    /// follow a DOM change (made and undone here), the static snapshot that does not, the maps and
+    /// declarations over the restored DOM, and a list only its expando keeps.
+    fn verify_collections(page: &mut Page) {
+        let bridged = page.eval_number("lists.bridged ? 1 : 0", "checkpoint-kind") == 1.0;
+        assert!(bridged || page.checkpoint_fixture_members());
+        assert!(page.eval(
+            r#"{
+              const fail = what => { throw Error("collections fixture: " + what); };
+              const aid = lists.bridged ? null : checkpointFixtureMember;
+              delete globalThis.checkpointFixtureMember;
+              const member = (object, iface, name) => aid && !(name in object) ? aid(iface, name)[0] : null;
+              const get = (object, iface, name) => { const f = member(object, iface, name); return f ? f.call(object) : object[name]; };
+              const call = (object, iface, name, ...args) => { const f = member(object, iface, name); return f ? f.apply(object, args) : object[name](...args); };
+              const list = document.getElementById("list");
+              const e = lists.expected;
+              if (list.childNodes !== lists.childNodes || lists.childNodes.note !== "childNodes expando" ||
+                  !(lists.childNodes instanceof NodeList)) fail("childNodes identity");
+              if (list.children !== lists.children || !(lists.children instanceof HTMLCollection)) fail("children identity");
+              if (document.getElementsByTagName("li") !== lists.byTag || document.getElementsByClassName("item") !== lists.byClass ||
+                  call(document, "Document", "getElementsByName", "field") !== lists.byName || get(document, "Document", "forms") !== lists.forms ||
+                  call(document, "Document", "getElementsByTagNameNS", "http://www.w3.org/1999/xhtml", "li") !== lists.byTagNS) fail("getElementsBy* identity");
+              if (document.body.children.note !== "kept by expando") fail("preserved list");
+              if (lists.byClass.custom() !== "custom 2" || Object.getPrototypeOf(lists.byClass) !== lists.proto) fail("list prototype");
+              // live lists follow the DOM; the snapshot does not
+              const li = document.createElement("li");
+              li.className = "item";
+              list.appendChild(li);
+              if (lists.childNodes.length !== e.items + 1 || lists.byTag.length !== e.li + 1 || lists.byClass.length !== 3 ||
+                  lists.byTagNS.length !== e.li + 1 || lists.children[e.items] !== li || lists.all.length !== e.all + 1) fail("live lists");
+              if (lists.snapshot.length !== e.snapshot || lists.snapshot.note !== "snapshot expando" ||
+                  !(lists.snapshot instanceof NodeList) || lists.snapshot[0] !== list.firstChild) fail("static list");
+              li.remove();
+              if (lists.childNodes.length !== e.items || lists.byTag.length !== e.li) fail("live lists after removal");
+              if (lists.byName.length !== 1 || lists.byName[0].id !== "text" || lists.forms.length !== 1) fail("byName or forms");
+              // token list, dataset, attributes, document.all, declarations
+              if (list.classList !== lists.classList || !lists.classList.contains("box") || lists.classList.length !== 2) fail("classList");
+              lists.classList.add("added");
+              if (list.className !== "box items added") fail("classList write");
+              lists.classList.remove("added");
+              if (get(list, "HTMLElement", "dataset") !== lists.dataset || lists.dataset.saved !== "yes" || lists.dataset.note !== "dataset expando") fail("dataset");
+              if (get(list, "Element", "attributes") !== lists.attributes || lists.attributes.getNamedItem("title").value !== "list") fail("attributes");
+              if (get(document, "Document", "all") !== lists.all || typeof lists.all !== "undefined" || lists.all.length !== e.all || lists.all.twin.length !== 2) fail("document.all");
+              if (lists.named.length !== 2 || lists.named[1].localName !== "img") fail("document.all named list");
+              if (list.style !== lists.style || lists.style.color !== "rgb(255, 0, 0)") fail("inline style");
+              if (lists.computed.color !== "rgb(255, 0, 0)" || lists.computed.display !== "block") fail("computed style");
+              lists.style.color = "rgb(0, 0, 255)";
+              if (lists.computed.color !== "rgb(0, 0, 255)") fail("computed style is live");
+              lists.style.color = "rgb(255, 0, 0)";
+              if (lists.bridged) {
+                const form = document.querySelector("form");
+                if (form.elements !== lists.elements || lists.elements.note !== "elements expando" ||
+                    !(lists.elements instanceof HTMLFormControlsCollection) || lists.elements.length !== 4 ||
+                    lists.elements.namedItem("field") !== document.getElementById("text")) fail("form.elements");
+                const select = document.querySelector("select");
+                if (select.options !== lists.options || !(lists.options instanceof HTMLOptionsCollection) || lists.options.length !== 3) fail("select.options");
+                if (document.getElementById("text").labels !== lists.labels || lists.labels.length !== 1) fail("labels");
+                if (document.styleSheets !== lists.sheets || lists.sheets.length !== 1) fail("styleSheets");
+                if (lists.attr.childNodes !== lists.attrChildren || lists.attrChildren.length !== 0) fail("Attr childNodes");
+                // form state outside the DOM, and the arena's form bits that :checked and :invalid match
+                const text = document.getElementById("text"), check = document.getElementById("check");
+                if (text.value !== "typed value" || text.selectionStart !== 2 || text.selectionEnd !== 5) fail("input value " + text.value);
+                if (text.validationMessage !== "custom error" || !text.validity.customError || document.querySelector("input:invalid") !== text) fail("custom validity");
+                if (!check.checked || document.querySelector("input:checked") !== check) fail("checkedness");
+                if (document.getElementById("area").value !== "typed\ntext") fail("textarea value");
+                if (select.selectedIndex !== 2 || select.value !== "three" || lists.options.selectedIndex !== 2 ||
+                    document.querySelector("option:checked").textContent !== "three") fail("selectedness");
+                // sheet identity and the rule script added
+                if (document.querySelector("style").sheet !== lists.sheet || lists.sheet.note !== "sheet expando" || lists.sheets[0] !== lists.sheet) fail("sheet identity");
+                if (getComputedStyle(document.querySelector("li")).marginLeft !== "7px") fail("inserted rule");
+                // scrolling
+                const box = document.getElementById("box");
+                if (scrollY !== 120 || document.documentElement.scrollTop !== 120 || box.scrollTop !== 30) fail("scroll offsets " + scrollY + " " + box.scrollTop);
+                if (box.firstElementChild.getBoundingClientRect().top - box.getBoundingClientRect().top !== e.boxChildTop ||
+                    list.getBoundingClientRect().top !== e.listTop) fail("scrolled layout");
+                // sessionStorage
+                if (sessionStorage.length !== 2 || sessionStorage.getItem("saved") !== "session value" ||
+                    sessionStorage.getItem("unicode") !== "\u00e9\u4e2d\ud83d\ude00" || sessionStorage.key(0) !== "saved") fail("sessionStorage");
+              }
+            }"#,
+            "checkpoint-collections-verify",
+        ));
     }
 
     /// The driver's reply to a bridge request: the environment, a live fetch job that never ends, a
@@ -358,7 +473,7 @@ mod linux {
         let published = std::fs::read(path).ok();
         let cases = [
             ("globalThis.held = new AbortController();", "unsupported native state: AbortController (task e39c6)"),
-            ("globalThis.held = document.querySelectorAll('button');", "unsupported native state: NodeList (task 0f662)"),
+            ("globalThis.held = new (__mrt.nativeInterface('Range'))();", "unsupported native state: Range (task 67c73)"),
             ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
             ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
             // Listener entries the list record does not save: an event handler's place, one with a signal.
@@ -403,7 +518,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections (task 7cf87), objects of interfaces written in JS and the runtime's state no rule
-    /// covers (task b7da4), session state (task 0f662). Each save is refused by name before anything
+    /// covers (task b7da4), session history (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -412,10 +527,16 @@ mod linux {
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("natives.held = new URL('http://localhost:8000/x');", "runtime object URL (task b7da4)"),
-            ("natives.held = location;", "Location (task 0f662)"),
+            ("natives.held = location;", "Location (task 0f663)"),
+            ("natives.held = history;", "History (task 0f663)"),
             ("natives.held = document.fonts.check;", "runtime function check (task b7da4)"),
-            ("document.querySelector('input').setCustomValidity('bad');", "bridge.js customValidity (task b7da4)"),
-            ("history.pushState({ n: 1 }, '', '#pushed');", "document URL changed by history or location (task 0f662)"),
+            ("natives.held = new Headers();", "runtime object Headers (task b7da4)"),
+            // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
+            (
+                "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
+                "RadioNodeList over a runtime query (task b7da4)",
+            ),
+            ("history.pushState({ n: 1 }, '', '#pushed');", "document URL changed by history or location (task 0f663)"),
         ];
         for (setup, expected) in cases {
             let mut page = bridge_natives_fixture();
@@ -445,6 +566,18 @@ mod linux {
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
     /// restored page there after one click.
     fn verify_restored(page: &mut Page, recapture: Option<&Path>) -> [usize; 4] {
+        if page.eval_number("typeof lists === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_collections(page);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_collections(page);
+            page.shrink_gc();
+            verify_collections(page);
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("collections recapture");
+            }
+            return [0; 4];
+        }
         if page.eval_number("typeof natives === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             verify_natives(page, false);
             // The census runs a minor collection; the shrinking full GC compacts.
@@ -819,6 +952,61 @@ mod linux {
         rejects(&changed(&field(first(checkpoint::types::VALIDITY_STATE), "element"), json!(object)), "invalid graph");
         println!("fresh-process natives checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
 
+        // Lists, element maps and declarations across two fresh-process restores, on a page without
+        // the bridge and on one with it (task 0f662).
+        let collections = dir.0.join("collections.json");
+        let collections_next = dir.0.join("collections-next.json");
+        let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-collections", &collections, None)).unwrap();
+        run("restore", &collections, Some(&collections_next));
+        run("restore", &collections_next, None);
+        println!("fresh-process collections checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        // Changed list records, runtime tables, sessionStorage and Host state are refused.
+        let image: Value = serde_json::from_slice(&std::fs::read(&collections).unwrap()).unwrap();
+        let records = image["graph"]["records"].as_array().unwrap();
+        let find = |make: &str| records.iter().position(|r| r["make"] == make).unwrap();
+        let (keyed, query_like, static_list, computed) = (find("keyed"), find("arena"), find("static"), find("computed"));
+        let node = records.iter().position(|r| r["type"] == checkpoint::types::NODE).unwrap();
+        let object = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT).unwrap();
+        let changed = |pointer: &str, value: Value| {
+            let mut image = image.clone();
+            *image.pointer_mut(pointer).unwrap() = value;
+            image
+        };
+        let at = |id: usize, field: &str| format!("/graph/records/{id}/{field}");
+        rejects(&changed(&at(keyed, "make"), json!("eval")), "invalid graph");
+        rejects(&changed(&at(keyed, "node"), json!(object)), "invalid graph");
+        rejects(&changed(&at(keyed, "key"), json!(null)), "invalid graph");
+        rejects(&changed(&at(query_like, "list"), json!([99, 0, "", true, null])), "invalid graph");
+        rejects(&changed(&at(static_list, "items"), json!([["r", 99999]])), "invalid graph");
+        rejects(&changed(&at(static_list, "preserved"), json!(true)), "invalid graph");
+        rejects(&changed(&at(computed, "pseudo"), json!(7)), "invalid graph");
+        // a keyed list whose key the runtime would make as another class
+        rejects(&changed(&at(keyed, "key"), json!("attributes")), "invalid graph");
+        // a query list whose key names no getter
+        let mut query = image.clone();
+        query["graph"]["records"][keyed]["make"] = json!("query");
+        query["graph"]["records"][keyed]["list"] = json!(null);
+        query["graph"]["records"][keyed]["key"] = json!("noSuchGetter");
+        rejects(&query, "invalid graph");
+        let table = |name: &str, entry: Value| changed("/graph/tables", json!([[name, "WeakMap", [entry]]]));
+        rejects(&table("bridge.js pageURL", json!([node, "v", ["s", "x"]])), "invalid graph");
+        rejects(&table("bridge.js inputValues", json!([object, "v", ["s", "x"]])), "invalid graph");
+        rejects(&table("bridge.js inputValues", json!([node, "o", [["x", ["r", object]]]])), "invalid graph");
+        // (a page without the bridge has no such table)
+        rejects(&table("bridge.js inputValues", json!([node, "v", ["s", "x"]])), "incompatible runtime state");
+        rejects(&changed("/graph/session", json!([["http://a", [["k", 1]]]])), "invalid graph");
+        rejects(&changed("/graph/session", json!([["http://a", []], ["http://a", []]])), "invalid graph");
+        rejects(&changed("/host/elementScroll", json!([[999999, 0, 0]])), "invalid host state");
+        rejects(&changed("/host/rootScroll", json!([0])), "invalid host state");
+        rejects(&changed("/host/linkSheets", json!([[node, 5]])), "invalid host state");
+        let collections = dir.0.join("bridge-collections.json");
+        let collections_next = dir.0.join("bridge-collections-next.json");
+        let [saved, bytes, ..]: [usize; 4] =
+            serde_json::from_str(run_driven("capture-bridge-collections", &collections, None).trim()).unwrap();
+        assert!(run_driven("restore", &collections, Some(&collections_next)).trim().starts_with('['));
+        assert!(run_driven("restore", &collections_next, None).trim().starts_with('['));
+        println!("fresh-process bridge collections checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+
         // The natives fixture on a page with the bridge, without test aids, across two fresh-process
         // restores that load the bridge again; this process is the bridge's driver (task c280b).
         let bridge = dir.0.join("bridge.json");
@@ -1134,6 +1322,15 @@ mod linux {
                 verify_natives(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("bridge natives save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some(mode @ ("capture-collections" | "capture-bridge-collections")) => {
+                let mut page = collections_fixture(mode == "capture-bridge-collections");
+                verify_collections(&mut page);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("collections save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

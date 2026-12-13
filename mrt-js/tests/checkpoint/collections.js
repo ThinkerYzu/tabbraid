@@ -1,0 +1,79 @@
+// The collections fixture's page script (task 0f662): ordinary page code that holds the list,
+// element map and declaration objects the checkpoint saves. Live lists the runtime keeps for a node
+// and key (childNodes, children, getElementsBy*, document.forms, classList, dataset, attributes,
+// document.all, element.style), a static querySelectorAll snapshot, a computed declaration, an
+// Attr's childNodes, expandos on lists, and a list only its expando keeps (no page reference). On
+// a page with the bridge it also holds the bridge's query lists (form.elements, select.options, an
+// input's labels, document.styleSheets) and sets the state that lives outside the DOM: form control
+// values, checkedness and selectedness, the root and element scroll offsets and sessionStorage.
+//
+// A page without the bridge lacks some of these members (bridge.js puts them on the prototypes): it
+// takes them from the test aid checkpointFixtureMember and names the list interfaces by script, as
+// natives.js does.
+var lists = { bridged: typeof checkpointFixtureMember !== "function" };
+if (!lists.bridged) for (const name of ["NodeList", "HTMLCollection"]) __mrt.nativeInterface(name);
+{
+  const aid = lists.bridged ? null : checkpointFixtureMember;
+  const member = (object, iface, name) => aid && !(name in object) ? aid(iface, name)[0] : null;
+  const get = (object, iface, name) => { const f = member(object, iface, name); return f ? f.call(object) : object[name]; };
+  const call = (object, iface, name, ...args) => { const f = member(object, iface, name); return f ? f.apply(object, args) : object[name](...args); };
+  const list = document.getElementById("list");
+  lists.childNodes = list.childNodes;
+  lists.childNodes.note = "childNodes expando";
+  lists.children = list.children;
+  lists.byTag = document.getElementsByTagName("li");
+  lists.byTagNS = call(document, "Document", "getElementsByTagNameNS", "http://www.w3.org/1999/xhtml", "li");
+  lists.byClass = document.getElementsByClassName("item");
+  lists.byName = call(document, "Document", "getElementsByName", "field");
+  lists.forms = get(document, "Document", "forms");
+  lists.snapshot = document.querySelectorAll("li");
+  lists.snapshot.note = "snapshot expando";
+  lists.classList = list.classList;
+  lists.dataset = get(list, "HTMLElement", "dataset");
+  lists.dataset.saved = "yes";
+  lists.dataset.note = "dataset expando";
+  lists.attributes = get(list, "Element", "attributes");
+  lists.all = get(document, "Document", "all");
+  lists.style = list.style;
+  list.style.color = "rgb(255, 0, 0)";
+  lists.computed = getComputedStyle(list);
+  lists.named = lists.all.namedItem("twin");
+  // kept only by its expando: the runtime's list table preserves it
+  document.body.children.note = "kept by expando";
+  lists.expected = { items: lists.childNodes.length, li: lists.byTag.length, snapshot: lists.snapshot.length, all: lists.all.length };
+}
+delete globalThis.checkpointFixtureMember;
+// a list with a page prototype (its method closes over no test aid)
+lists.proto = Object.create(Object.getPrototypeOf(lists.children));
+lists.proto.custom = function () { return "custom " + this.length; };
+Object.setPrototypeOf(lists.byClass, lists.proto);
+if (lists.bridged) {
+  const form = document.querySelector("form");
+  const select = document.querySelector("select");
+  lists.elements = form.elements;
+  lists.elements.note = "elements expando";
+  lists.options = select.options;
+  lists.labels = document.getElementById("text").labels;
+  lists.sheets = document.styleSheets;
+  lists.attr = document.createAttribute("data-made");
+  lists.attrChildren = lists.attr.childNodes;
+  // state outside the DOM: form controls (value, selection, checkedness, selectedness, a custom
+  // error), a sheet object and a rule script added to it, the scroll offsets, sessionStorage
+  const text = document.getElementById("text");
+  text.value = "typed value";
+  text.setSelectionRange(2, 5);
+  text.setCustomValidity("custom error");
+  document.getElementById("check").checked = true;
+  document.getElementById("area").value = "typed\ntext";
+  select.selectedIndex = 2;
+  lists.sheet = document.querySelector("style").sheet;
+  lists.sheet.note = "sheet expando";
+  lists.sheet.insertRule("li { margin-left: 7px }", 0);
+  scrollTo(0, 120);
+  document.getElementById("box").scrollTop = 30;
+  sessionStorage.setItem("saved", "session value");
+  sessionStorage.setItem("unicode", "\u00e9\u4e2d\ud83d\ude00");
+  const box = document.getElementById("box");
+  lists.expected.boxChildTop = box.firstElementChild.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  lists.expected.listTop = document.getElementById("list").getBoundingClientRect().top;
+}

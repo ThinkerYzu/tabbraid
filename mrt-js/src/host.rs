@@ -441,6 +441,74 @@ impl Host {
         }
     }
 
+    /// The page state this Host keeps outside the arena, for a persistent checkpoint (task 0f662): the
+    /// root and element scroll offsets (app units), each sheet owner's sheet generation (bridge.js's
+    /// CSSStyleSheet objects are checked against it) and the text of each loaded linked sheet. The
+    /// rest of the Host is computed from the DOM (style, layout, the parsed CSSOM copies) or belongs
+    /// to the process (channels, workers).
+    pub(crate) fn checkpoint_state(&self) -> serde_json::Value {
+        let mut generations: Vec<_> = self.sheet_generations.iter().map(|(&n, &g)| [n, g]).collect();
+        generations.sort();
+        let mut links: Vec<_> = self.link_sheets.iter().map(|(&n, text)| serde_json::json!([n, &**text])).collect();
+        links.sort_by_key(|l| l[0].as_u64());
+        serde_json::json!({
+            "rootScroll": [self.root_scroll.0, self.root_scroll.1],
+            "elementScroll": self.element_scroll.iter().map(|(&n, &(x, y))| [n as i64, x as i64, y as i64]).collect::<Vec<_>>(),
+            "sheetGenerations": generations,
+            "linkSheets": links,
+        })
+    }
+
+    /// Put back what [`Host::checkpoint_state`] saved, on a Host over the restored arena, before any
+    /// script runs. False when a field is malformed or names a node the arena does not have; the
+    /// caller then refuses the image.
+    pub(crate) fn restore_checkpoint_state(&mut self, state: &serde_json::Value, max_bytes: usize) -> bool {
+        let node = |v: &serde_json::Value| v.as_u64().and_then(|n| NodeId::try_from(n).ok()).filter(|&n| n != NONE && (n as usize) < self.dom.nodes.len());
+        let coord = |v: &serde_json::Value| v.as_i64().and_then(|n| i32::try_from(n).ok());
+        let (Some(root), Some(scrolls), Some(generations), Some(links)) = (
+            state["rootScroll"].as_array().filter(|r| r.len() == 2),
+            state["elementScroll"].as_array(),
+            state["sheetGenerations"].as_array(),
+            state["linkSheets"].as_array(),
+        ) else {
+            return false;
+        };
+        let (Some(x), Some(y)) = (coord(&root[0]), coord(&root[1])) else { return false };
+        let mut element_scroll = BTreeMap::new();
+        for item in scrolls {
+            let item = item.as_array().filter(|i| i.len() == 3);
+            let Some((n, x, y)) = item.and_then(|i| Some((node(&i[0])?, coord(&i[1])?, coord(&i[2])?))) else { return false };
+            if self.dom.node(n).kind != Kind::Element || element_scroll.insert(n, (x, y)).is_some() {
+                return false;
+            }
+        }
+        let mut sheet_generations = HashMap::new();
+        for item in generations {
+            let item = item.as_array().filter(|i| i.len() == 2);
+            let Some((n, g)) = item.and_then(|i| Some((node(&i[0])?, u32::try_from(i[1].as_u64()?).ok()?))) else { return false };
+            if sheet_generations.insert(n, g).is_some() {
+                return false;
+            }
+        }
+        let mut link_sheets = HashMap::new();
+        for item in links {
+            let item = item.as_array().filter(|i| i.len() == 2);
+            let Some((n, text)) = item.and_then(|i| Some((node(&i[0])?, i[1].as_str()?))) else { return false };
+            if text.len() > max_bytes || link_sheets.insert(n, Arc::<str>::from(text)).is_some() {
+                return false;
+            }
+        }
+        self.root_scroll = (x, y);
+        if element_scroll != self.element_scroll {
+            self.element_scroll = element_scroll;
+            self.element_scroll_generation += 1;
+        }
+        self.sheet_generations = sheet_generations;
+        self.link_sheets = link_sheets;
+        self.drop_layout_cache();
+        true
+    }
+
     /// Forget the boxes of the last flushes.
     pub fn drop_layout_cache(&mut self) {
         for shell in self.shells.values_mut() {

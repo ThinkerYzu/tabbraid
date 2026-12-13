@@ -780,11 +780,10 @@ static bool DefineNamedNodeMapMembers(JSContext* cx, JS::HandleObject proto, int
 }
 
 // Element.attributes ([SameObject], made in the element's window)
-NATIVE(Element_attributes) {
-  THIS_NODE;
+static bool AttributesFor(JSContext* cx, uint32_t self, JS::MutableHandleValue rval) {
   if (JSObject* map = CachedList(self, "attributes")) {
-    args.rval().setObject(*map);
-    return JS_WrapValue(cx, args.rval());
+    rval.setObject(*map);
+    return JS_WrapValue(cx, rval);
   }
   JS::RootedValue root(cx);
   if (!Wrap(cx, self, &root)) return false;
@@ -808,6 +807,10 @@ NATIVE(Element_attributes) {
   MrtJs::ListEntry& e = tJs->lists[ListCacheKey(self, "attributes")];
   e.list = map;
   e.preserved = false;
-  args.rval().setObject(*map);
-  return JS_WrapValue(cx, args.rval());
+  rval.setObject(*map);
+  return JS_WrapValue(cx, rval);
+}
+NATIVE(Element_attributes) {
+  THIS_NODE;
+  return AttributesFor(cx, self, args.rval());
 }
