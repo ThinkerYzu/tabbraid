@@ -1,5 +1,5 @@
-//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8, c280b, 0f662, 994bc
-//! and 67c73).
+//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8, c280b, 0f662, 994bc,
+//! 67c73 and e39c6).
 //!
 //! [`save`] writes a paused page to a disk image and [`restore`] makes a page from one in a fresh
 //! process. Nothing in the runtime calls them: an embedder opts in per page by calling [`prepare`]
@@ -25,7 +25,10 @@
 //! checks every slot that changed or holds a page object against [`RUNTIME_RULES`]; the rules save
 //! some bindings, and the entries of the tables keyed by nodes (form state, element scroll offsets,
 //! sheet objects). The image also carries the Host's page state outside the arena (scroll offsets,
-//! sheet generations, linked sheet text) and the tab's sessionStorage. A bridge page's
+//! sheet generations, linked sheet text) and the tab's sessionStorage. Since task e39c6 it also
+//! carries the page's scheduled work and its holders: abort signals and controllers, the page's
+//! timers (kept on the page's clock, which restore moves to the saved time), mutation observers
+//! and records, custom element definitions, Blobs and the window's blob: URLs. A bridge page's
 //! image records the URL the bridge was loaded at; restore loads it there again, so the restored
 //! page talks to the restoring process's driver.
 
@@ -473,7 +476,10 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::MUTATION_RECORD, "MutationRecord", true, Policy::Save),
     entry(types::ABORT_SIGNAL, "AbortSignal", true, Policy::Save),
     entry(types::ABORT_CONTROLLER, "AbortController", true, Policy::Save),
-    reject(57, "CompressionAlgorithms", "compression stream (task e39c6)"),
+    // A codec is reachable only through a JS-written TransformStream (task b7da4). An unused or
+    // finished one can be made again from its format and direction (task 80601); one with input
+    // consumed and not flushed cannot (zlib's and Brotli's state is not exportable).
+    reject(57, "CompressionAlgorithms", "compression stream (task 80601)"),
 ];
 
 /// The registry entry for `class`, if any.

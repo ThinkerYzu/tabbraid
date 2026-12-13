@@ -18,7 +18,10 @@
 // (spec.runtime.rules). The graph carries what the rules save: `runtime`, [key, value] of scope
 // bindings and object properties, `clock`, the page's clock, and `tables`, the entries of the
 // runtime's tables keyed by nodes (task 0f662). It also carries `session`, the tab's sessionStorage, and
-// `selection`, the window's Selection's slots (task 67c73; the object itself is the path ["%Selection%"]). An object a JS-written interface made (brands, in
+// `selection`, the window's Selection's slots (task 67c73; the object itself is the path ["%Selection%"]),
+// and since task e39c6 `timers` (the page's timers), `observers` (the mutation observer records in
+// creation order; observers the runtime holds are roots), `customElements` (the page registry's
+// definitions and the elements that have one) and `blobURLs` (the window's live blob: URLs). An object a JS-written interface made (brands, in
 // prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
 //
 // spec: {types, limits, task, tasks, staging, preserved: [node IDs], runtime: {files, rules, interfaces}}

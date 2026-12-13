@@ -778,6 +778,11 @@ mod linux {
             ("natives.held = new Headers();", "runtime object Headers (task b7da4)"),
             // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
             ("natives.held = new TaskController();", "runtime object TaskSignal (task b7da4)"),
+            // JS-written observers, idle callbacks and compression streams (task 80601, after b7da4)
+            ("natives.held = new CompressionStream('gzip');", "compression stream (task 80601)"),
+            ("natives.held = new ResizeObserver(() => {});", "runtime state prelude.js made (task b7da4)"),
+            ("natives.held = new IntersectionObserver(() => {});", "runtime state bridge.js shared.intersectionObserverStates (task b7da4)"),
+            ("requestIdleCallback(() => {});", "runtime state bridge.js idleHandle (task b7da4)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
