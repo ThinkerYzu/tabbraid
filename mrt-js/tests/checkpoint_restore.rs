@@ -14,7 +14,13 @@ mod linux {
     const VERSION: u64 = 2;
     const MAX_IMAGE_BYTES: u64 = 96 * 1024;
 
+    /// SHA-256 digests of the test executable and the loaded SpiderMonkey library, computed once.
     fn build_id() -> String {
+        static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        ID.get_or_init(compute_build_id).clone()
+    }
+
+    fn compute_build_id() -> String {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
         let engine = maps
             .lines()
@@ -43,6 +49,12 @@ mod linux {
     }
 
     fn capture(path: &Path, with_dom: bool) -> [usize; 4] {
+        let mut page = fixture(with_dom);
+        save(&mut page, path, with_dom)
+    }
+
+    /// The source page of the fixture after its setup, ready to save.
+    fn fixture(with_dom: bool) -> Page {
         let (dom, setup) = if with_dom {
             (
                 Dom::parse("<!doctype html><button id='checkpoint-target'>Click</button>"),
@@ -79,13 +91,113 @@ mod linux {
             ),
             "checkpoint-setup",
         ));
-        save(&mut page, path, with_dom)
+        page
+    }
+
+    /// Failed saves of the DOM fixture, each followed by use of the same source page, then a save
+    /// that publishes. The first failure is an unsupported live resource (a pending timer), the
+    /// second a failure after the temporary image is written. Neither changes what `path` holds.
+    fn capture_after_failed_saves(path: &Path) -> [usize; 4] {
+        let published = std::fs::read(path).ok();
+        let unchanged = |what: &str| {
+            assert_eq!(
+                std::fs::read(path).ok(),
+                published,
+                "{what} changed the published image"
+            );
+            assert!(!temporary(path).exists(), "{what} left a temporary image");
+        };
+        let mut page = fixture(true);
+        assert!(page.eval(
+            "globalThis.checkpointTimer = setTimeout(() => {}, 60000);",
+            "driver"
+        ));
+        let error = try_save(&mut page, path, true, Fault::None).unwrap_err();
+        assert_eq!(error, "pending-tasks");
+        unchanged("an ineligible save");
+        assert!(page.eval(
+            "clearTimeout(checkpointTimer); delete globalThis.checkpointTimer;",
+            "driver"
+        ));
+        let error = try_save(&mut page, path, true, Fault::FailBeforePublish).unwrap_err();
+        assert_eq!(error, "save failed before publication");
+        unchanged("a failed save");
+        // The source keeps running: its closure, buffer, node and listener still work.
+        assert!(page.eval(
+            r#"{
+              const graph = checkpointRoot;
+              const node = document.getElementById("checkpoint-target");
+              const data = new Uint8Array(graph.buffer);
+              if (node !== graph.node || node.checkpoint !== graph || data[1] !== 24) {
+                throw Error("source state after a failed save");
+              }
+              node.dispatchEvent(new Event("click"));
+              if (data[1] !== 50) throw Error("source listener after a failed save");
+            }"#,
+            "checkpoint-source-reuse",
+        ));
+        save(&mut page, path, true)
+    }
+
+    /// Where a save stops early, for the lifecycle checks.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        /// The save fails after writing the temporary image, before publication.
+        FailBeforePublish,
+        /// The process ends without cleanup after writing the temporary image, before publication.
+        ExitBeforePublish,
+    }
+
+    /// The temporary image a save writes before publishing it at `path`.
+    fn temporary(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(".tmp");
+        path.with_file_name(name)
+    }
+
+    /// Publish a complete image at `path`, or leave whatever was published there unchanged.
+    ///
+    /// The image is written and synced under a temporary name in the same directory, then renamed
+    /// over `path`, and the directory is synced. A reader of `path` sees the old image or the new
+    /// one, never a partial one. On a failed save the temporary file is removed.
+    fn publish(path: &Path, bytes: &[u8], fault: Fault) -> Result<(), String> {
+        use std::io::Write;
+        let tmp = temporary(path);
+        let mut file = std::fs::File::create(&tmp).map_err(|err| err.to_string())?;
+        file.write_all(bytes).map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
+        drop(file);
+        match fault {
+            Fault::None => {}
+            Fault::FailBeforePublish => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("save failed before publication".into());
+            }
+            // No destructors, no engine shutdown, no atexit handlers: as if the process were killed.
+            Fault::ExitBeforePublish => unsafe { libc::_exit(86) },
+        }
+        std::fs::rename(&tmp, path).map_err(|err| err.to_string())?;
+        std::fs::File::open(path.parent().unwrap())
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| err.to_string())
     }
 
     fn save(page: &mut Page, path: &Path, with_dom: bool) -> [usize; 4] {
+        try_save(page, path, with_dom, Fault::None).expect("checkpoint save")
+    }
+
+    /// Save the fixture to `path`. An error leaves the source page running and `path` unchanged.
+    fn try_save(
+        page: &mut Page,
+        path: &Path,
+        with_dom: bool,
+        fault: Fault,
+    ) -> Result<[usize; 4], String> {
+        // A temporary image is never read. One left by an interrupted save is discarded.
+        let _ = std::fs::remove_file(temporary(path));
         // Evict the nursery before sampling source addresses.
-        page.checkpoint_fixture_census()
-            .expect("fixture eligibility");
+        page.checkpoint_fixture_census()?;
         let listener = with_dom.then(|| {
             let entry = page
                 .checkpoint_fixture_listener()
@@ -109,11 +221,26 @@ mod linux {
         let arena = with_dom.then(|| page.dom().to_bytes());
         let image =
             json!({ "version": VERSION, "build": build_id(), "graph": graph, "arena": arena });
-        std::fs::write(path, serde_json::to_vec(&image).unwrap()).unwrap();
-        addresses
+        publish(path, &serde_json::to_vec(&image).unwrap(), fault)?;
+        Ok(addresses)
     }
 
     fn restore(path: &Path, recapture: Option<&Path>) -> Result<[usize; 4], &'static str> {
+        let (dom, record, literal) = open_image(path, recapture.is_some())?;
+        let result = {
+            let mut page = Page::new(dom);
+            restore_graph(&mut page, &literal, record, recapture)
+        };
+        mrt_js::shutdown();
+        result
+    }
+
+    /// The validated parts of the image at `path`: its DOM arena, its native listener record and
+    /// its JS graph as a JS string literal. No page exists yet when this fails.
+    fn open_image(
+        path: &Path,
+        recapture: bool,
+    ) -> Result<(Dom, Option<CheckpointFixtureListener>, String), &'static str> {
         let mut input = Vec::new();
         std::fs::File::open(path)
             .map_err(|_| "open failed")?
@@ -131,7 +258,7 @@ mod linux {
         }
         let listener = &image["graph"]["listener"];
         let (dom, record) = if listener.is_null() {
-            if !image["arena"].is_null() || recapture.is_some() {
+            if !image["arena"].is_null() || recapture {
                 return Err("unexpected DOM state");
             }
             (Dom::new(), None)
@@ -162,13 +289,7 @@ mod linux {
             (dom, Some(record))
         };
         let graph = serde_json::to_string(&image["graph"]).unwrap();
-        let literal = serde_json::to_string(&graph).unwrap();
-        let result = {
-            let mut page = Page::new(dom);
-            restore_graph(&mut page, &literal, record, recapture)
-        };
-        mrt_js::shutdown();
-        result
+        Ok((dom, record, serde_json::to_string(&graph).unwrap()))
     }
 
     fn restore_graph(
@@ -348,7 +469,8 @@ mod linux {
         assert!(middle.iter().zip(last).all(|(a, b)| *a != b));
         println!("fresh-process DOM checkpoint fixture passed two restore cycles");
 
-        let mut image: Value = serde_json::from_slice(&std::fs::read(checkpoint).unwrap()).unwrap();
+        let mut image: Value =
+            serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
         let callback = image["graph"]["listener"]["callback"].take();
         image["graph"]["listener"]["callback"] = image["graph"]["listener"]["target"].clone();
         std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
@@ -373,11 +495,311 @@ mod linux {
         image["arena"][0] = json!(0);
         std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
         assert_eq!(run("restore", &invalid, None).trim(), "invalid DOM arena");
+
+        // A source process that ends after writing the temporary image leaves the published one.
+        let published = std::fs::read(&checkpoint).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([OsStr::new("capture-dom-exit"), checkpoint.as_os_str()])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        assert_eq!(std::fs::read(&checkpoint).unwrap(), published);
+        assert!(temporary(&checkpoint).exists());
+        run("restore", &checkpoint, Some(&next));
+        println!("an interrupted save left the published checkpoint restorable");
+
+        // Failed saves leave the source usable; its next save publishes the state it reached.
+        run("capture-dom-retry", &checkpoint, None);
+        assert_ne!(std::fs::read(&checkpoint).unwrap(), published);
+        assert!(!temporary(&checkpoint).exists());
+        run("restore", &checkpoint, None);
+        println!("failed saves left the source usable and its next save restored");
+    }
+
+    /// Timing and memory of the DOM fixture's three wake paths (task 7669b): in-process
+    /// hibernation, a checkpoint saved by one process and restored by a fresh one, and a cold
+    /// reload. Each path runs in its own processes, so their memory numbers do not mix.
+    mod measure {
+        use super::*;
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        /// This process's resident memory in KiB: (VmRSS, VmHWM, private resident bytes).
+        ///
+        /// The private part (Private_Clean + Private_Dirty) is what the kernel frees when the
+        /// process exits; the rest of VmRSS is shared, mostly the engine library's pages.
+        fn memory() -> (u64, u64, u64) {
+            let field = |text: &str, name: &str| -> u64 {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .and_then(|value| value.split_whitespace().next()?.parse().ok())
+                    .unwrap()
+            };
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+            (
+                field(&status, "VmRSS:"),
+                field(&status, "VmHWM:"),
+                field(&rollup, "Private_Clean:") + field(&rollup, "Private_Dirty:"),
+            )
+        }
+
+        /// Reset VmHWM to the current VmRSS, so it reports the peak of what follows.
+        fn reset_peak() {
+            std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        }
+
+        fn ms(start: Instant) -> f64 {
+            start.elapsed().as_secs_f64() * 1000.0
+        }
+
+        /// glibc configured as realsite configures it, with one malloc arena (SPEC decision 24).
+        fn production_malloc() {
+            const M_ARENA_MAX: i32 = -8;
+            unsafe { libc::mallopt(M_ARENA_MAX, 1) };
+        }
+
+        /// The page's first usable input: a layout read of the node, then a click whose listener
+        /// runs the closure.
+        fn first_input(page: &mut Page) {
+            assert!(page.eval(
+                r#"{
+                  const node = document.getElementById("checkpoint-target");
+                  if (!(node.getBoundingClientRect().width > 0)) throw Error("no layout");
+                  const data = new Uint8Array(checkpointRoot.buffer);
+                  const before = data[1];
+                  node.dispatchEvent(new Event("click"));
+                  if (data[1] === before) throw Error("the click ran no listener");
+                }"#,
+                "checkpoint-first-input",
+            ));
+        }
+
+        /// The fixture as a shown tab before it goes to the background: its layout built.
+        fn visible() -> Page {
+            let mut page = fixture(true);
+            assert!(page.eval(
+                r#"if (!(document.getElementById("checkpoint-target").getBoundingClientRect().width > 0)) {
+                    throw Error("no layout");
+                }"#,
+                "driver",
+            ));
+            page
+        }
+
+        /// In-process hibernation as realsite's interactive loop does it (Page::hibernate, then
+        /// malloc_trim), and the wake to the first input in the same process.
+        pub fn hibernate() -> Value {
+            production_malloc();
+            let mut page = visible();
+            let (visible_rss, _, visible_private) = memory();
+            let start = Instant::now();
+            page.hibernate();
+            unsafe { libc::malloc_trim(0) };
+            let pause = ms(start);
+            let (hibernated_rss, _, hibernated_private) = memory();
+            reset_peak();
+            let start = Instant::now();
+            page.wake();
+            first_input(&mut page);
+            let wake = ms(start);
+            let (_, peak, _) = memory();
+            json!({
+                "save_pause_ms": pause,
+                "wake_to_input_ms": wake,
+                "visible_rss_kib": visible_rss,
+                "visible_private_kib": visible_private,
+                "hibernated_rss_kib": hibernated_rss,
+                "hibernated_private_kib": hibernated_private,
+                "reclaimed_rss_kib": visible_rss as i64 - hibernated_rss as i64,
+                "reclaimed_private_kib": visible_private as i64 - hibernated_private as i64,
+                "wake_peak_rss_kib": peak,
+            })
+        }
+
+        /// The checkpoint's source process: the visible fixture saved to `path`, then exit. What
+        /// it holds at exit is what its exit gives back.
+        pub fn save(path: &Path) -> Value {
+            production_malloc();
+            // A source knows its build before it is asked to save.
+            build_id();
+            let mut page = visible();
+            let (visible_rss, _, visible_private) = memory();
+            let start = Instant::now();
+            try_save(&mut page, path, true, Fault::None).unwrap();
+            let pause = ms(start);
+            let (exit_rss, peak, exit_private) = memory();
+            json!({
+                "save_pause_ms": pause,
+                "bytes": std::fs::metadata(path).unwrap().len(),
+                "visible_rss_kib": visible_rss,
+                "visible_private_kib": visible_private,
+                "exit_rss_kib": exit_rss,
+                "exit_private_kib": exit_private,
+                "source_peak_rss_kib": peak,
+            })
+        }
+
+        /// The checkpoint's restore process, from its first line to the first input on the
+        /// restored page. Its VmHWM is the restore's peak, as the process does nothing else.
+        pub fn restore(path: &Path) -> Value {
+            let main = Instant::now();
+            production_malloc();
+            let start = Instant::now();
+            build_id();
+            let build = ms(start);
+            let start = Instant::now();
+            let (dom, record, literal) = open_image(path, false).unwrap();
+            let open = ms(start);
+            let start = Instant::now();
+            let mut page = Page::new(dom);
+            let runtime = ms(start);
+            let start = Instant::now();
+            assert!(page.eval(
+                &format!("{RESTORE}(JSON.parse({literal}), {FACTORY});"),
+                "checkpoint-restore"
+            ));
+            assert!(page.checkpoint_fixture_restore_listener(record.unwrap()));
+            assert!(page.eval(
+                "globalThis.checkpointRoot = checkpointStaging; delete globalThis.checkpointStaging;",
+                "driver",
+            ));
+            let graph = ms(start);
+            let start = Instant::now();
+            first_input(&mut page);
+            let input = ms(start);
+            let total = ms(main);
+            let (rss, peak, private) = memory();
+            json!({
+                "build_id_ms": build,
+                "read_validate_ms": open,
+                "runtime_ms": runtime,
+                "graph_listener_ms": graph,
+                "first_input_ms": input,
+                "main_to_input_ms": total,
+                "rss_kib": rss,
+                "private_kib": private,
+                "peak_rss_kib": peak,
+            })
+        }
+
+        /// A cold reload in a fresh process: parse the page, run its setup, first input.
+        pub fn cold() -> Value {
+            let main = Instant::now();
+            production_malloc();
+            let start = Instant::now();
+            let mut page = fixture(true);
+            let load = ms(start);
+            let start = Instant::now();
+            first_input(&mut page);
+            let input = ms(start);
+            let total = ms(main);
+            let (rss, peak, private) = memory();
+            json!({
+                "load_ms": load,
+                "first_input_ms": input,
+                "main_to_input_ms": total,
+                "rss_kib": rss,
+                "private_kib": private,
+                "peak_rss_kib": peak,
+            })
+        }
+
+        /// Run this executable in `mode`; the time from spawn to its JSON line, and the line.
+        fn timed(mode: &str, path: Option<&Path>) -> (f64, Value) {
+            let start = Instant::now();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .arg(mode)
+                .args(path)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let elapsed = ms(start);
+            assert!(child.wait().unwrap().success(), "{mode}: {line}");
+            (
+                elapsed,
+                serde_json::from_str(&line).unwrap_or_else(|err| panic!("{err}: {line}")),
+            )
+        }
+
+        /// Run the three paths `runs` times, interleaved, and print every sample and a summary.
+        pub fn parent(runs: usize) {
+            let dir =
+                std::env::temp_dir().join(format!("mrt-checkpoint-measure-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let dir = TestDir(dir);
+            let path = dir.0.join("state.json");
+            let mut samples = Vec::new();
+            for _ in 0..runs {
+                let (_, hibernate) = timed("measure-hibernate", None);
+                // `timed` waits for the source process to exit before the restore starts.
+                let (_, save) = timed("measure-save", Some(&path));
+                let (spawn, mut restore) = timed("measure-restore", Some(&path));
+                restore["spawn_to_input_ms"] = json!(spawn);
+                let (spawn, mut cold) = timed("measure-cold", None);
+                cold["spawn_to_input_ms"] = json!(spawn);
+                let sample =
+                    json!({"hibernate": hibernate, "save": save, "restore": restore, "cold": cold});
+                println!("sample {sample}");
+                samples.push(sample);
+            }
+            println!("summary over {runs} runs: min median max");
+            for (path, fields) in samples[0].as_object().unwrap() {
+                for field in fields.as_object().unwrap().keys() {
+                    let mut values: Vec<f64> = samples
+                        .iter()
+                        .map(|s| s[path][field].as_f64().unwrap())
+                        .collect();
+                    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let (min, median, max) = (
+                        values[0],
+                        values[values.len() / 2],
+                        values[values.len() - 1],
+                    );
+                    println!("{path}.{field}: {min:.1} {median:.1} {max:.1}");
+                }
+            }
+        }
     }
 
     pub fn run() {
         let mut args = std::env::args_os().skip(1);
         match args.next().as_deref().and_then(OsStr::to_str) {
+            Some("measure") => {
+                let runs = args
+                    .next()
+                    .map_or(7, |n| n.to_str().unwrap().parse().unwrap());
+                measure::parent(runs);
+            }
+            Some(
+                mode @ ("measure-hibernate" | "measure-save" | "measure-restore" | "measure-cold"),
+            ) => {
+                let path = args.next().map(PathBuf::from);
+                let result = match mode {
+                    "measure-hibernate" => measure::hibernate(),
+                    "measure-save" => measure::save(path.as_deref().unwrap()),
+                    "measure-restore" => measure::restore(path.as_deref().unwrap()),
+                    _ => measure::cold(),
+                };
+                println!("{result}");
+                mrt_js::shutdown();
+            }
+            Some("capture-dom-exit") => {
+                let mut page = fixture(true);
+                let path = PathBuf::from(args.next().unwrap());
+                let _ = try_save(&mut page, &path, true, Fault::ExitBeforePublish);
+                unreachable!("the save exits before publication");
+            }
+            Some("capture-dom-retry") => {
+                let addresses = capture_after_failed_saves(&PathBuf::from(args.next().unwrap()));
+                mrt_js::shutdown();
+                println!("{}", json!(addresses));
+            }
             Some(mode @ ("capture" | "capture-dom")) => {
                 let addresses =
                     capture(&PathBuf::from(args.next().unwrap()), mode == "capture-dom");
