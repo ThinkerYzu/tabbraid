@@ -4,20 +4,24 @@
 // debugger-realm check has parsed every function source as exactly one function expression, so
 // evaluating a source makes a function and runs nothing.
 //
-// Pass one makes a cell for each record. Functions are made by one generated program: each saved
+// Pass one makes a cell for each record: plain objects, collections and reflectors (through the
+// wrapper cache) first; then the functions, by one generated program in which each saved
 // environment becomes an arrow function scope declaring its bindings with `let`, nested as the
-// saved scopes were, holding the function expressions whose environment it is. Pass two assigns
+// saved scopes were, holding the function expressions whose environment it is; then the native
+// objects, whose makers take reflectors, records and prototypes made before. Pass two assigns
 // bindings, properties, prototypes and collection entries, then defines the page's globals and
-// global lexical bindings (declared by the Rust loader before this runs). The listener callback is
-// left in `checkpointListener` for the native hook.
+// global lexical bindings (declared by the Rust loader before this runs). Last, the listener lists
+// are attached and the wrapper cache keeps what the source's kept.
+//
+// Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program.
 //
 // graph: the validated graph; types: the registry's record type IDs
 ((graph, types) => {
-  const { records, globals, lexicals, listener } = graph;
+  const { records, globals, lexicals } = graph;
   const indirectEval = eval;
   const { defineProperty, setPrototypeOf, preventExtensions, getOwnPropertyDescriptor, getPrototypeOf } = Object;
-  const nodes = globalThis.checkpointNodes;
-  delete globalThis.checkpointNodes;
+  const natives = globalThis.checkpointNatives;
+  delete globalThis.checkpointNatives;
 
   // A bootstrap object from its path.
   const hidden = {
@@ -25,6 +29,7 @@
     "%AsyncFunction.prototype%": () => getPrototypeOf(async function () {}),
     "%AsyncGeneratorFunction.prototype%": () => getPrototypeOf(async function* () {}),
     "%TypedArray%": () => getPrototypeOf(Uint8Array),
+    "%Window%": () => globalThis,
   };
   function intrinsic(path) {
     let object = path[0] in hidden ? hidden[path[0]]() : getOwnPropertyDescriptor(globalThis, path[0]).value;
@@ -36,20 +41,21 @@
     return object;
   }
 
-  let nextNode = 0;
   const cells = records.map(entry => {
     switch (entry.type) {
     case types.object: return {};
     case types.array: return [];
-    case types.node: return nodes[nextNode++];
+    case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: return Uint8Array.from(entry.bytes).buffer;
     case types.map: return new Map();
     case types.set: return new Set();
     case types.weakmap: return new WeakMap();
     case types.weakset: return new WeakSet();
-    default: return undefined;  // functions and environments: made below
+    default: return undefined;  // functions, environments and native objects: made below
     }
   });
+  // Where a node record's expandos and prototype are: a legacy reflector keeps them on its target.
+  const holderOf = (entry, cell) => entry.type === types.node && entry.legacy ? natives.legacyTarget(cell) : cell;
   const value = v => {
     switch (v[0]) {
     case "u": return undefined;
@@ -106,6 +112,27 @@
   // `order` lists the function records as the program lists their functions.
   order.forEach((id, i) => { cells[id] = functions[i]; });
 
+  // The native objects, now that the cells they take exist.
+  const ref = id => id === null ? null : cells[id];
+  records.forEach((entry, id) => {
+    // (["d"]: the maker's own prototype)
+    const proto = () => entry.proto[0] === "d" ? undefined : value(entry.proto);
+    switch (entry.type) {
+    case types.attr:
+      cells[id] = natives.attr(ref(entry.element), ref(entry.document), entry.ns, entry.prefix, entry.local, entry.value,
+        entry.order === null ? undefined : entry.order);
+      break;
+    case types.implementation: cells[id] = natives.implementation(cells[entry.document]); break;
+    case types.DOMParser: cells[id] = natives.platform("DOMParser", proto()); break;
+    case types.XMLSerializer: cells[id] = natives.platform("XMLSerializer", proto()); break;
+    case types.EventTarget: cells[id] = natives.platform("EventTarget", proto()); break;
+    case types.validity: cells[id] = natives.validity(cells[entry.element], proto()); break;
+    case types.event: cells[id] = natives.event(entry.iface, cells[entry.record], proto()); break;
+    case types.part: cells[id] = natives.part(entry.part, entry.values[0], entry.values[1], entry.values[2], proto()); break;
+    case types.exception: cells[id] = natives.exception(entry.name, entry.message, entry.quota, entry.requested, proto()); break;
+    }
+  });
+
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {
     const f = kind === "d" ? b : flags;
@@ -120,7 +147,8 @@
     defineProperty(object, key, desc);
   };
   records.forEach((entry, id) => {
-    const cell = cells[id];
+    if (entry.type === types.listener) return;
+    const cell = holderOf(entry, cells[id]);
     if (entry.type === types.environment) {
       setters.get(id)(entry.bindings.map(([, v]) => v === null ? undefined : value(v)));
       return;
@@ -134,7 +162,7 @@
         else WeakSet.prototype.add.call(cell, value(item));
       }
     }
-    if ("proto" in entry) {
+    if ("proto" in entry && entry.proto[0] !== "d") {
       const proto = value(entry.proto);
       if (getPrototypeOf(cell) !== proto) setPrototypeOf(cell, proto);
     }
@@ -146,7 +174,12 @@
       lexicals.map(([name], i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") + "}");
     assign(lexicals.map(([, v]) => value(v)));
   }
-  if (listener) {
-    defineProperty(globalThis, "checkpointListener", { value: cells[listener.callback], configurable: true, writable: true });
+  for (const entry of records) {
+    if (entry.type !== types.listener) continue;
+    natives.listeners(value(entry.target),
+      entry.entries.map(([type, callback, flags, id, incumbent]) => [type, value(callback), flags, id, incumbent]), entry.nextId);
   }
+  records.forEach((entry, id) => {
+    if (entry.preserved) natives.preserve(cells[id]);
+  });
 })

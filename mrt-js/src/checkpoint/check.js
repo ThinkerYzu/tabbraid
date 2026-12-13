@@ -1,8 +1,9 @@
 // The checkpoint loader's check of an image against the fresh page (src/checkpoint/mod.rs). Runs
 // in the debugger realm before any saved state is made.
 //
-// The interfaces the source page resolved after its baseline must hash as the fresh page's do, so
-// a saved path into one names an unchanged object. Every function source must parse as exactly one
+// The interfaces the source page resolved or named by script after its baseline must hash as the
+// fresh page's do, so a saved path into one names an unchanged object (mod.rs has the loader make
+// the ones named by script first, with the debugger global's makeInterface). Every function source must parse as exactly one
 // function or arrow expression in the form restore.js embeds it, so evaluating it only makes the
 // function. Returns "ok", "bootstrap" or "source".
 //

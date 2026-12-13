@@ -282,6 +282,25 @@ static bool EnsureTrustedGetter(JSContext* cx, JS::HandleObject proto, JS::Handl
   return JS::SetWeakMapEntry(cx, map, key, value);
 }
 
+// Defines `event`'s [LegacyUnforgeable] isTrusted accessor: the getter of the nearest prototype of
+// `proto` that has one, else this window's Event's. (NewEventObject; the checkpoint loader's event.)
+static bool DefineIsTrusted(JSContext* cx, JS::HandleObject event, JS::HandleObject proto) {
+  JS::RootedValue getter(cx);
+  JS::RootedObject p(cx, proto);
+  while (p && getter.isUndefined()) {
+    if (!TrustedGetterOf(cx, p, &getter) || !JS_GetPrototype(cx, p, &p)) return false;
+  }
+  if (!getter.isObject()) {
+    JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx)), eventProto(cx), ctor(cx);
+    if (!EnsureInterface(cx, global, IFACE_Event, &eventProto, &ctor) || !TrustedGetterOf(cx, eventProto, &getter)) return false;
+  }
+  if (!getter.isObject()) return true;
+  JS::RootedObject getterObj(cx, &getter.toObject());
+  JS::RootedObject none(cx);
+  return JS_WrapObject(cx, &getterObj) &&
+         JS_DefineProperty(cx, event, "isTrusted", getterObj, none, JSPROP_ENUMERATE | JSPROP_PERMANENT);
+}
+
 // A new event of the current realm with prototype `proto` and interface `leaf`: the record with
 // Event's members, `bubbles`, `cancelable` and `composed` given, and its isTrusted accessor.
 static bool NewEventObject(JSContext* cx, JS::HandleObject proto, int leaf, JS::HandleString type, bool bubbles,
@@ -324,24 +343,7 @@ static bool NewEventObject(JSContext* cx, JS::HandleObject proto, int leaf, JS::
   }
   v.setUndefined();
   if (!put("_legacyTarget", v) || !putBool("_exceptionWasRaised", false) || !put("_onErrorArgs", v)) return false;
-  // isTrusted: the getter of the nearest prototype that has one, else this window's Event's
-  JS::RootedValue getter(cx);
-  JS::RootedObject p(cx, proto);
-  while (p && getter.isUndefined()) {
-    if (!TrustedGetterOf(cx, p, &getter) || !JS_GetPrototype(cx, p, &p)) return false;
-  }
-  if (!getter.isObject()) {
-    JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx)), eventProto(cx), ctor(cx);
-    if (!EnsureInterface(cx, global, IFACE_Event, &eventProto, &ctor) || !TrustedGetterOf(cx, eventProto, &getter)) return false;
-  }
-  if (getter.isObject()) {
-    JS::RootedObject getterObj(cx, &getter.toObject());
-    JS::RootedObject none(cx);
-    if (!JS_WrapObject(cx, &getterObj) ||
-        !JS_DefineProperty(cx, event, "isTrusted", getterObj, none, JSPROP_ENUMERATE | JSPROP_PERMANENT)) {
-      return false;
-    }
-  }
+  if (!DefineIsTrusted(cx, event, proto)) return false;
   rval.set(event);
   return true;
 }

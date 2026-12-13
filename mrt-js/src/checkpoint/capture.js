@@ -4,11 +4,14 @@
 // environments, and reads collections with this realm's built-ins.
 //
 // Roots: the global properties and global lexical bindings the page added after the baseline,
-// the preserved node reflectors, and the native listener's callback. Everything reachable from
-// them is saved as typed records, except built-in objects, which are saved as paths into the
-// bootstrap table. Returns JSON {graph} or {error} naming the first state it cannot save.
+// the preserved node reflectors and Attrs, the DOMImplementations of live documents, and the
+// window's listeners. Everything reachable from them is saved as typed records, except built-in
+// objects, which are saved as paths into the bootstrap table, and the window, saved as the path
+// ["%Window%"]. Native objects (reflectors, Attrs, events, listener lists...) are read through
+// nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
+// the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
-// spec: {types, limits, task, staging, preserved: [node IDs], listener: record or null}
+// spec: {types, limits, task, tasks, staging, preserved: [node IDs]}
 // baseline: what checkpoint::prepare recorded ({names, lexicals, hashes})
 // bootstrapTable: the function in bootstrap.js
 ((spec, baseline, bootstrapTable) => {
@@ -53,19 +56,33 @@
       if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name);
     }
     const lazy = late.filter(name => name in hashes);
-    if (global.getOwnPropertySymbols().length !== baseline.symbols) throw new Error("symbol-keyed global");
 
-    // Node IDs of the live reflectors, staged by the native writer hook.
+    // Node IDs of the live reflectors and the preserved Attrs, staged by the native writer hook.
     const nodeIds = new Map();
     const reflectors = new Map();
     const pairs = own(global, "checkpointReflectors");
-    if (!(pairs instanceof Debugger.Object)) throw new Error("reflectors not staged");
+    const preservedAttrs = own(global, "checkpointAttrs");
+    if (!(pairs instanceof Debugger.Object) || !(preservedAttrs instanceof Debugger.Object)) {
+      throw new Error("reflectors not staged");
+    }
     const pairCount = own(pairs, "length");
     for (let i = 0; i < pairCount; i++) {
       const pair = own(pairs, String(i));
       nodeIds.set(own(pair, "1"), own(pair, "0"));
       reflectors.set(own(pair, "0"), own(pair, "1"));
     }
+
+    // Native state, read through the debugger realm's native (no page code runs).
+    const natives = new Map();
+    const nativeOf = object => {
+      if (!natives.has(object)) natives.set(object, nativeState(object.unsafeDereference()));
+      return natives.get(object);
+    };
+    const tasks = spec.tasks;
+    const counts = {};
+    const counted = name => { counts[name] = (counts[name] || 0) + 1; };
+    const windowValue = ["i", ["%Window%"]];
+    const lists = [];
 
     const callerGetter = Object.getOwnPropertyDescriptor(Function.prototype, "caller").get;
     const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable").get;
@@ -105,9 +122,11 @@
     function reference(object) {
       if (ids.has(object)) return ["r", ids.get(object)];
       if (table.has(object)) return ["i", table.get(object)];
-      // A reflector the graph reaches: a node record, staged again by node ID on restore.
-      if (object.class === "Node" && !object.isProxy && nodeIds.has(object)) {
-        return ["r", nodeRecord(nodeIds.get(object), object)];
+      // A reflector the graph reaches (ordinary or legacy): a node record, found again by node ID.
+      if (nodeIds.has(object)) return ["r", nodeRecord(nodeIds.get(object), object)];
+      if (object === global || ((object.class === "Window" || object.class === "Proxy") &&
+          (nativeOf(object) || {}).kind === "window")) {
+        return windowValue;
       }
       if (object.isProxy) throw later("scripted Proxy");
       const id = add(null);
@@ -116,12 +135,20 @@
       return ["r", id];
     }
 
-    // Own properties as [key, "d", value, flags] or [key, "a", getter, setter, flags].
-    function properties(object, skipSymbol) {
-      const names = object.getOwnPropertyNames();
+    // Own properties as [key, "d", value, flags] or [key, "a", getter, setter, flags]. `native`
+    // is the object's nativeState: its listener list's symbol is the list record's, not a property.
+    // `skip` filters names a native record owns (an event's isTrusted).
+    function properties(object, native, skip) {
+      const names = object.getOwnPropertyNames().filter(name => !skip || !skip(object, name));
       if (names.length > limits.properties) throw new Error("too many properties");
       const symbols = object.getOwnPropertySymbols();
-      if (symbols.length > (skipSymbol ? 1 : 0)) throw later("symbol-keyed property");
+      const key = native && native.listeners ? native.listenersKey : undefined;
+      for (const symbol of symbols) {
+        const desc = symbol === key && object.getOwnPropertyDescriptor(symbol);
+        if (!desc || !(desc.value instanceof Debugger.Object) || desc.value.class !== "ListenerList") {
+          throw later("symbol-keyed property");
+        }
+      }
       return names.map(name => {
         if (name.length > limits.name) throw new Error("property name too long");
         const desc = object.getOwnPropertyDescriptor(name);
@@ -131,9 +158,66 @@
       });
     }
 
-    function common(object, type) {
-      return { type, proto: value(object.proto), extensible: object.isExtensible(), props: properties(object) };
+    // A native object's prototype is ["d"] when it is the one the loader's maker gives it, which
+    // may have no path (an interface without a global name).
+    function common(object, type, native, skip) {
+      const proto = native && native.defaultProto && object.proto === debuggee(native.defaultProto) ? ["d"] : value(object.proto);
+      return { type, proto, extensible: object.isExtensible(), props: properties(object, native, skip) };
     }
+
+    // A native object's record: its JS side (prototype, extensibility, own properties) and the
+    // fields `fill` reads from its nativeState. Counted under its census class. (reference() has
+    // given the object its record ID.)
+    function nativeRecord(object, type, census, fill, skip) {
+      const native = nativeOf(object);
+      if (!native) throw later(object.class);
+      counted(census);
+      const result = Object.assign(common(object, type, native, skip), fill(native));
+      if (native.listeners) listRecord(["r", ids.get(object)], native);
+      return result;
+    }
+
+    // A reference to a node a native object holds: its node record (null for none).
+    function nodeField(v, what) {
+      if (v === null || v === undefined) return null;
+      const ref = value(debuggee(v));
+      if (ref[0] !== "r" || records[ref[1]].type !== types.node) throw new Error(what + " is not a node");
+      return ref[1];
+    }
+
+    // The listener list of a target (`target` its value) as a record. An event handler's place, a
+    // listener with an AbortSignal and one another window added are refused by name.
+    function listRecord(target, native) {
+      const list = native.listeners;
+      counted("ListenerList");
+      const result = { type: types.listener, target, nextId: list.nextId, entries: null };
+      add(result);
+      lists.push(result);
+      result.entries = Array.from(list.entries, ([type, callback, flags, id, incumbent, signal]) => {
+        if (flags & 4) throw new Error("event handler property (task " + tasks.handlers + ")");
+        if (signal) throw new Error("listener with an AbortSignal (task " + tasks.abort + ")");
+        if (incumbent === "other") throw new Error("listener of another window (task " + tasks.frames + ")");
+        if (type.length > limits.name) throw new Error("event type too long");
+        const cb = value(debuggee(callback));
+        if (cb[0] !== "r" && cb[0] !== "i") throw new Error("listener callback is not an object");
+        return [type, cb, flags, id, incumbent === "window"];
+      });
+    }
+
+    const finiteOrNull = v => {
+      if (v !== null && !Number.isFinite(v)) throw new Error("native number field");
+      return v;
+    };
+
+    // An event's own isTrusted: the [LegacyUnforgeable] accessor its native record makes again.
+    const isTrustedAccessor = (object, name) => {
+      if (name !== "isTrusted") return false;
+      const desc = object.getOwnPropertyDescriptor(name);
+      if (!desc.get || desc.get.script || desc.get.name !== "get isTrusted" || desc.set || desc.configurable) {
+        throw later("changed isTrusted");
+      }
+      return true;
+    };
 
     function record(object) {
       switch (object.class) {
@@ -180,10 +264,46 @@
         return result;
       }
       case "BoundFunctionObject": throw later("bound function");
-      case "Node": {
-        if (object.isProxy) throw later("legacy node reflector");
-        throw new Error("node reflector without a node ID");
+      case "Node": throw new Error("node reflector without a node ID");
+      case "Attr":
+        return nativeRecord(object, types.attr, "Attr", native => {
+          if (native.childNodes !== undefined) throw new Error("Attr childNodes (task " + tasks.collections + ")");
+          const string = v => {
+            if (v !== null && typeof v !== "string") throw new Error("Attr field");
+            return v;
+          };
+          return { element: nodeField(native.element, "Attr element"), document: nodeField(native.document, "Attr document"),
+            ns: string(native.ns), prefix: string(native.prefix), local: string(native.local),
+            value: string(native.value) ?? "", order: typeof native.order === "number" ? native.order : null,
+            preserved: native.preserved };
+        });
+      case "DOMImplementation":
+        return nativeRecord(object, types.implementation, "DOMImplementation",
+          native => ({ document: nodeField(native.document, "DOMImplementation document") }));
+      case "DOMParser": case "XMLSerializer": case "EventTarget":
+        return nativeRecord(object, types[object.class], object.class, () => ({}));
+      case "ValidityState":
+        return nativeRecord(object, types.validity, "ValidityState",
+          native => ({ element: nodeField(native.element, "ValidityState element") }));
+      case "Event":
+        return nativeRecord(object, types.event, "Event", native => {
+          const ref = value(debuggee(native.record));
+          if (ref[0] !== "r" || records[ref[1]].type !== types.object) throw new Error("event record");
+          return { iface: native.iface, record: ref[1] };
+        }, isTrustedAccessor);
+      case "DevicePart":
+        return nativeRecord(object, types.part, "DevicePart", native => ({ part: native.part,
+          values: Array.from(native.values, finiteOrNull) }));
+      case "Error": {
+        const native = nativeOf(object);
+        if (!native || native.kind !== "exception") throw later("Error");
+        return nativeRecord(object, types.exception, "DOMExceptionState", () => {
+          const result = { name: native.name, message: native.message };
+          if (native.quota !== undefined) Object.assign(result, { quota: finiteOrNull(native.quota), requested: finiteOrNull(native.requested) });
+          return result;
+        });
       }
+      case "ListenerList": throw new Error("listener list without its target");
       default:
         throw later(object.class);
       }
@@ -348,14 +468,19 @@
       return id;
     }
 
-    // Node records for the preserved reflectors: their expandos are page state.
+    // A reflector's record: its node ID, whether it is a legacy (proxy) one and preserved by the
+    // wrapper cache, and its expandos and prototype (a legacy one's are on its target). A document's
+    // DOMImplementation and the node's listener list come with it.
     function nodeRecord(id, reflector) {
-      const result = { type: types.node, node: id, props: null };
+      const native = nativeOf(reflector);
+      if (!native || native.kind !== "node" || native.node !== id) throw new Error("node reflector " + id);
+      const result = { type: types.node, node: id, legacy: native.legacy, preserved: native.preserved };
       const index = add(result);
       ids.set(reflector, index);
-      const holder = spec.listener && spec.listener.node === id;
-      if (!reflector.isExtensible()) throw later("non-extensible node reflector");
-      result.props = properties(reflector, holder);
+      const holder = native.legacy ? global.makeDebuggeeValue(native.target) : reflector;
+      Object.assign(result, common(holder, types.node, native));
+      if (native.listeners) listRecord(["r", index], native);
+      if (native.implementation) reference(global.makeDebuggeeValue(native.implementation));
       return index;
     }
     for (const id of spec.preserved) {
@@ -363,6 +488,20 @@
       if (!reflector) throw new Error("preserved node " + id + " without a reflector");
       nodeRecord(id, reflector);
     }
+    // The Attrs the Attr cache keeps, and the DOMImplementations of live documents.
+    for (let i = 0, n = own(preservedAttrs, "length"); i < n; i++) reference(own(preservedAttrs, String(i)));
+    for (const [reflector] of nodeIds) {
+      if (!ids.has(reflector) && (nativeOf(reflector) || {}).implementation) reference(reflector);
+    }
+    // The window's listeners: the only symbol-keyed global the page may add is their holder.
+    const windowNative = nativeOf(global);
+    if (!windowNative || windowNative.kind !== "window") throw new Error("window not found");
+    const windowSymbols = global.getOwnPropertySymbols();
+    if (windowSymbols.length !== baseline.symbols + (windowNative.listeners ? 1 : 0) ||
+        (windowNative.listeners && !windowSymbols.includes(windowNative.listenersKey))) {
+      throw new Error("symbol-keyed global");
+    }
+    if (windowNative.listeners) listRecord(windowValue, windowNative);
     const globals = added.filter(name => !late.includes(name)).map(name => {
       if (name.length > limits.name) throw new Error("global name too long");
       const desc = global.getOwnPropertyDescriptor(name);
@@ -380,16 +519,6 @@
       }
       return [name, value(bound)];
     });
-    let listener = null;
-    if (spec.listener) {
-      const callback = own(global, "checkpointListener");
-      if (!(callback instanceof Debugger.Object)) throw new Error("listener not staged");
-      const target = value(reflectors.get(spec.listener.node));
-      listener = { type: types.listener, ...spec.listener, target: target[1], callback: value(callback)[1],
-        incumbent: "page-window", eventType: "click" };
-      if (value(callback)[0] !== "r") throw later("built-in listener callback");
-    }
-
     // Weak entries whose key the walk reached, until no entry adds a key.
     for (let progress = true; progress;) {
       progress = false;
@@ -405,8 +534,9 @@
     }
     if (strings > limits.strings) throw new Error("too much string data");
     return {
-      graph: { records, globals, lexicals, listener },
+      graph: { records, globals, lexicals },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
+      counts,
     };
   }
 })

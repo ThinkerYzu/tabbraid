@@ -1344,28 +1344,27 @@ static const JSFunctionSpec kDOMImplementationFns[] = {
     JS_FN("createHTMLDocument", DOMImplementation_createHTMLDocument, 0, JSPROP_ENUMERATE),
     JS_FN("hasFeature", DOMImplementation_hasFeature, 0, JSPROP_ENUMERATE), JS_FS_END};
 
-// Document.implementation: the document's DOMImplementation, made the first time in the document's
-// window (the current one for a windowless document), kept in the context's WeakMap.
-NATIVE(Document_implementation) {
-  THIS_NODE;
+// The DOMImplementation of document reflector `docObj` (unwrapped), made the first time in the
+// document's window (the current one for a windowless document) and kept in the context's WeakMap;
+// with `existing`, only one already made (rval undefined when there is none). Document.implementation
+// and the checkpoint loader and writer go through it, so a document has one.
+static bool ImplementationOf(JSContext* cx, JS::HandleObject docObj, bool existing, JS::MutableHandleValue impl) {
   MrtJs* js = tJs;
-  JS::RootedValue docValue(cx);
-  if (!Wrap(cx, self, &docValue)) return false;
-  JS::RootedObject docObj(cx, js::CheckedUnwrapStatic(&docValue.toObject()));
-  if (!docObj) return ThrowTypeError(cx, "'get implementation': no document");
+  impl.setUndefined();
   if (!js->implementations) {
+    if (existing) return true;
     JSAutoRealm ar(cx, *js->global);
     JSObject* map = JS::NewWeakMapObject(cx);
     if (!map) return false;
     js->implementations = std::make_unique<JS::PersistentRootedObject>(cx, map);
   }
   JS::RootedObject map(cx, *js->implementations);
-  JS::RootedValue key(cx, JS::ObjectValue(*docObj)), impl(cx);
+  JS::RootedValue key(cx, JS::ObjectValue(*docObj));
   {
     JSAutoRealm ar(cx, map);
-    if (!JS_WrapValue(cx, &key) || !JS::GetWeakMapEntry(cx, map, key, &impl)) return false;
+    if (!JS_WrapValue(cx, &key) || !JS::GetWeakMapEntry(cx, map, key, impl)) return false;
   }
-  if (!impl.isObject()) {
+  if (!impl.isObject() && !existing) {
     JS::RootedObject global(cx, JS::GetNonCCWObjectGlobal(docObj)), proto(cx), obj(cx);
     {
       JSAutoRealm ar(cx, global);
@@ -1377,9 +1376,20 @@ NATIVE(Document_implementation) {
     }
     impl.setObject(*obj);
     JSAutoRealm ar(cx, map);
-    if (!JS_WrapValue(cx, &key) || !JS_WrapValue(cx, &impl) || !JS::SetWeakMapEntry(cx, map, key, impl)) return false;
+    if (!JS_WrapValue(cx, &key) || !JS_WrapValue(cx, impl) || !JS::SetWeakMapEntry(cx, map, key, impl)) return false;
   }
-  args.rval().set(impl);
+  if (impl.isObject()) impl.setObject(*js::UncheckedUnwrap(&impl.toObject()));
+  return true;
+}
+
+// Document.implementation: the document's DOMImplementation ([SameObject], ImplementationOf).
+NATIVE(Document_implementation) {
+  THIS_NODE;
+  JS::RootedValue docValue(cx);
+  if (!Wrap(cx, self, &docValue)) return false;
+  JS::RootedObject docObj(cx, js::CheckedUnwrapStatic(&docValue.toObject()));
+  if (!docObj) return ThrowTypeError(cx, "'get implementation': no document");
+  if (!ImplementationOf(cx, docObj, false, args.rval())) return false;
   return JS_WrapValue(cx, args.rval());
 }
 
@@ -2172,12 +2182,11 @@ static const NodeMember kNodeMembers[] = {
 #undef MRT_PARENT_NODE
 };
 
-// __mrtNodeMember(interface, name): puts member `name` of node interface `interface` on this window's
-// prototype, as the JS glue put its own there (an operation writable, enumerable and configurable; an
-// attribute an enumerable, configurable accessor), and returns its functions as an array, which
-// prelude.js records as native members.
-static bool Global_mrtNodeMember(JSContext* cx, unsigned argc, JS::Value* vp) {
-  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+// The functions of member `name` of node interface `iface` as an array (an operation's, or an
+// attribute's getter and setter), put on this window's prototype when `install`, as the JS glue put
+// its own there (an operation writable, enumerable and configurable; an attribute an enumerable,
+// configurable accessor).
+static bool NodeMemberFunctions(JSContext* cx, const JS::CallArgs& args, bool install) {
   std::string iface, name;
   if (!ArgUTF8(cx, args.get(0), iface) || !ArgUTF8(cx, args.get(1), name)) return false;
   JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
@@ -2189,7 +2198,7 @@ static bool Global_mrtNodeMember(JSContext* cx, unsigned argc, JS::Value* vp) {
     if (!arr) return false;
     if (!m.attribute) {
       JS::RootedObject fun(cx, NewTrampoline(cx, m.fn, m.nargs, m.name, m.slot, m.required >= 0 ? m.required : m.nargs));
-      if (!fun || !JS_DefineProperty(cx, proto, m.name, fun, JSPROP_ENUMERATE) || !JS_SetElement(cx, arr, 0, fun)) return false;
+      if (!fun || (install && !JS_DefineProperty(cx, proto, m.name, fun, JSPROP_ENUMERATE)) || !JS_SetElement(cx, arr, 0, fun)) return false;
     } else {
       std::string label = std::string("get ") + m.name;
       JS::RootedObject getter(cx, NewTrampoline(cx, m.fn, 0, label.c_str(), m.slot, 0)), setter(cx);
@@ -2198,10 +2207,16 @@ static bool Global_mrtNodeMember(JSContext* cx, unsigned argc, JS::Value* vp) {
         label[0] = 's';
         if (!(setter = NewTrampoline(cx, m.setter, 1, label.c_str(), m.slot, 0)) || !JS_SetElement(cx, arr, 1, setter)) return false;
       }
-      if (!JS_DefineProperty(cx, proto, m.name, getter, setter, JSPROP_ENUMERATE)) return false;
+      if (install && !JS_DefineProperty(cx, proto, m.name, getter, setter, JSPROP_ENUMERATE)) return false;
     }
     args.rval().setObject(*arr);
     return true;
   }
   return ThrowTypeError(cx, "__mrtNodeMember: no member %s.%s", iface.c_str(), name.c_str());
+}
+
+// __mrtNodeMember(interface, name): puts member `name` of node interface `interface` on this window's
+// prototype and returns its functions as an array, which prelude.js records as native members.
+static bool Global_mrtNodeMember(JSContext* cx, unsigned argc, JS::Value* vp) {
+  return NodeMemberFunctions(cx, JS::CallArgsFromVp(argc, vp), true);
 }

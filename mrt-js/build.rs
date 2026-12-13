@@ -41,6 +41,7 @@ fn main() {
     println!("cargo:rerun-if-changed=glue/native_xpath.h");
     println!("cargo:rerun-if-changed=glue/native_xslt.h");
     println!("cargo:rerun-if-changed=glue/native_selection.h");
+    println!("cargo:rerun-if-changed=glue/native_checkpoint.h");
     println!("cargo:rerun-if-changed=glue/css_properties.h");
     println!("cargo:rerun-if-env-changed=MRT_JS_OBJDIR");
     println!("cargo:rerun-if-env-changed=CXX");

@@ -1,7 +1,8 @@
 //! The persistent checkpoint through the runtime entry point (mrt_js::checkpoint): the fixture
 //! saved by one process and restored by fresh ones, admission refusals, publication faults and
-//! rejected images, and a page script's closures, scopes and weak collections (the realm walk).
-//! Linux only; tasks 3b5d3, c4a7e, 7669b, 797f5 and ed86e.
+//! rejected images, a page script's closures, scopes and weak collections (the realm walk), and
+//! native reflectors, Attrs, factories, events, exceptions and listener lists. Linux only; tasks
+//! 3b5d3, c4a7e, 7669b, 797f5, ed86e and 4d3d8.
 #[cfg(target_os = "linux")]
 mod linux {
     use mrt_js::Page;
@@ -14,6 +15,7 @@ mod linux {
 
     const FACTORY: &str = include_str!("checkpoint/factory.js");
     const SCRIPT: &str = include_str!("checkpoint/script.js");
+    const NATIVES: &str = include_str!("checkpoint/natives.js");
     const PROFILE: &str = "checkpoint-test-profile";
 
     /// The embedder's side of the entry point: this test's profile.
@@ -87,6 +89,102 @@ mod linux {
         let mut page = prepared(Dom::parse("<!doctype html><body><p>script fixture</p></body>"));
         assert!(page.eval(SCRIPT, "script.js"));
         page
+    }
+
+    /// The natives fixture: native objects of each class task 4d3d8 saves (natives.js).
+    fn natives_fixture() -> Page {
+        let mut page = prepared(Dom::parse(
+            "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
+             <p id='para'>para</p><p id='plain'>plain</p><form><input required></form>\
+             <select><option>one</option></select></body>",
+        ));
+        assert!(page.checkpoint_fixture_members());
+        assert!(page.eval(NATIVES, "natives.js"));
+        page
+    }
+
+    /// Check the natives fixture on a page: identity, own properties, native state and listener
+    /// behavior, the once listeners included (they run at the first check after setup). With
+    /// `remove`, then remove listeners with their original callbacks (the last check of a page).
+    fn verify_natives(page: &mut Page, remove: bool) {
+        assert!(page.checkpoint_fixture_members());
+        assert!(page.eval(
+            &format!(
+                r#"{{
+              const fail = what => {{ throw Error("natives fixture: " + what); }};
+              const member = (iface, name) => checkpointFixtureMember(iface, name)[0];
+              const getAttributeNode = member("Element", "getAttributeNode");
+              const compare = member("Node", "compareDocumentPosition");
+              delete globalThis.checkpointFixtureMember;
+              const host = document.getElementById("host");
+              // Attrs
+              if (detached.value !== "kept while detached" || detached.name !== "data-detached" ||
+                  detached.ownerElement !== null || detached.ownerDocument !== document || detached.note !== "detached expando") fail("detached Attr");
+              if (removed.value !== "was here" || removed.ownerElement !== null || host.hasAttribute("data-removed")) fail("removed Attr");
+              if (compare.call(detached, removed) !== natives.expected.order) fail("Attr order");
+              if (natives.lang !== getAttributeNode.call(host, "lang") || natives.lang.ownerElement !== host || natives.lang.value !== "en") fail("attached Attr identity");
+              if (getAttributeNode.call(host, "title").note !== "attached expando") fail("preserved Attr");
+              if (host.getAttributeNames().join() !== "id,title,lang") fail("attributes " + host.getAttributeNames());
+              // Reflectors
+              if (select !== document.querySelector("select") || select.note !== "select expando" || !(select instanceof HTMLSelectElement)) fail("legacy reflector");
+              if (document.querySelector("form").note !== "form expando") fail("legacy form reflector");
+              const para = document.getElementById("para");
+              if (Object.getPrototypeOf(para) !== natives.paraProto || para.custom() !== "custom para" || para.note !== "para expando" || !(para instanceof HTMLParagraphElement)) fail("reflector prototype");
+              if (natives.plain !== document.getElementById("plain") || natives.plain.textContent !== "plain") fail("reached reflector");
+              // Factories
+              if (document.implementation !== natives.implementation || natives.implementation.note !== "implementation expando") fail("DOMImplementation");
+              if (natives.implementation.createHTMLDocument("made").querySelector("title").textContent !== "made") fail("DOMImplementation behavior");
+              if (!(natives.parser instanceof DOMParser) || natives.parser.note !== "parser expando") fail("DOMParser");
+              if (natives.parser.parseFromString("<b>x</b>", "text/html").body.firstChild.localName !== "b") fail("DOMParser behavior");
+              if (new XMLSerializer().serializeToString(natives.plain) !== natives.serializer.serializeToString(natives.plain) ||
+                  natives.serializer.serializeToString(natives.plain) !== '<p xmlns="http://www.w3.org/1999/xhtml" id="plain">plain</p>') fail("XMLSerializer");
+              if (!(natives.validity instanceof ValidityState) || natives.validity.valueMissing !== true || natives.validity.valid !== false) fail("ValidityState");
+              // Events and their parts
+              const ev = natives.event;
+              if (!(ev instanceof CustomEvent) || ev.type !== "saved" || ev.detail.n !== 1 || !ev.bubbles || !ev.cancelable ||
+                  ev.target !== document.body || ev.isTrusted !== false || ev.eventPhase !== 0) fail("CustomEvent");
+              if (!Object.getOwnPropertyDescriptor(ev, "isTrusted").get) fail("isTrusted accessor");
+              if (!(natives.mouse instanceof MouseEvent) || natives.mouse.clientX !== 5 || natives.mouse.button !== 1 || natives.mouse.note !== "event expando") fail("MouseEvent");
+              const motion = natives.motion;
+              if (motion.interval !== 16 || motion.acceleration !== natives.acceleration || natives.acceleration.y !== 2 ||
+                  motion.rotationRate.alpha !== 4 || motion.rotationRate.beta !== null) fail("DeviceMotionEvent");
+              // Exceptions
+              const ex = natives.exception;
+              if (!(ex instanceof DOMException) || ex.name !== "NotFoundError" || ex.code !== 8 || ex.message !== "saved message") fail("DOMException");
+              if (!(natives.quota instanceof QuotaExceededError) || natives.quota.quota !== 10 || natives.quota.requested !== 20) fail("QuotaExceededError");
+              if (natives.thrown.name !== "InvalidCharacterError" || !(natives.thrown instanceof DOMException)) fail("thrown DOMException");
+              // Listeners: order, flags, once, the window's, a legacy reflector's
+              const log = natives.log;
+              log.length = 0;
+              natives.target.dispatchEvent(new CustomEvent("ping", {{ detail: 1 }}));
+              natives.target.dispatchEvent(new CustomEvent("ping", {{ detail: 2 }}));
+              natives.target.dispatchEvent(new CustomEvent("pong", {{ detail: 3 }}));
+              natives.target.dispatchEvent(new CustomEvent("gone", {{ detail: 4 }}));
+              host.dispatchEvent(new Event("poke"));
+              select.dispatchEvent(new Event("change"));
+              dispatchEvent(new CustomEvent("checkpoint-window", {{ detail: 5 }}));
+              dispatchEvent(new CustomEvent("checkpoint-window", {{ detail: 6 }}));
+              // The once listeners run on the first dispatch after setup only; the flag is page state.
+              const expected = (natives.onceFired ? "ping:1,ping:2" : "ping:1,object:ping,ping:2") +
+                ",ping:3,node:poke:2,node:poke:2,node:change:2,window:checkpoint-window" +
+                (natives.onceFired ? "" : ",ping:5") + ",window:checkpoint-window";
+              if (log.join() !== expected) fail("listeners: " + log.join() + " vs " + expected);
+              natives.onceFired = true;
+              if (!(natives.target instanceof EventTarget) || natives.target.kind !== "channel" || natives.target.label !== "target") fail("EventTarget");
+              if ({remove}) {{
+                natives.target.removeEventListener("ping", natives.onPing);
+                host.removeEventListener("poke", natives.onNode, true);
+                removeEventListener("checkpoint-window", natives.onWindow);
+                log.length = 0;
+                natives.target.dispatchEvent(new CustomEvent("ping", {{ detail: 7 }}));
+                host.dispatchEvent(new Event("poke"));
+                dispatchEvent(new Event("checkpoint-window"));
+                if (log.join() !== "node:poke:2") fail("removal with the original callback: " + log.join());
+              }}
+            }}"#
+            ),
+            "checkpoint-natives-verify",
+        ));
     }
 
     /// Check the script fixture's state on a restored page and advance it. `counters.expected` is
@@ -184,17 +282,18 @@ mod linux {
         let cases = [
             ("globalThis.held = new AbortController();", "unsupported native state: AbortController (task e39c6)"),
             ("globalThis.held = document.querySelectorAll('button');", "unsupported native state: NodeList (task 0f662)"),
-            ("globalThis.held = document.implementation;", "unsupported native state: DOMImplementation (task 4d3d8)"),
-            ("globalThis.held = new Event('x');", "unsupported native state: Event (task 4d3d8)"),
             ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
             ("customElements.define('x-held', class extends HTMLElement {});", "custom-elements"),
-            // A second listener list, on the window: the codec saves one on a node reflector.
+            // Listener entries the list record does not save: an event handler's place, one with a signal.
+            // (A page without the bridge has no handler IDL attributes; dispatch places a content
+            // attribute's handler.)
             (
-                "globalThis.held = () => {}; addEventListener('click', held);",
-                "unsupported native state: 2 ListenerList objects, 1 saved or rebuilt",
+                "document.body.setAttribute('onclick', 'void 0'); document.body.dispatchEvent(new Event('click'));",
+                "unsupported JS state: event handler property (task 994bc)",
             ),
-            // Two lists on preserved reflectors: the native record holds one.
-            ("document.body.addEventListener('click', () => {});", "ListenerList objects, 0 saved or rebuilt"),
+            ("addEventListener('x', () => {}, { signal: new AbortController().signal });", "AbortSignal (task e39c6)"),
+            // An Error that is no DOMException.
+            ("checkpointRoot.held = new Error('x');", "unsupported JS state: Error (task a6bb2)"),
             // JS state the realm walk cannot save yet, reached from a global.
             ("checkpointRoot.held = new Date();", "unsupported JS state: Date (task a6bb2)"),
             ("checkpointRoot.held = function () {}.bind(null);", "unsupported JS state: bound function (task a6bb2)"),
@@ -242,6 +341,18 @@ mod linux {
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
     /// restored page there after one click.
     fn verify_restored(page: &mut Page, recapture: Option<&Path>) -> [usize; 4] {
+        if page.eval_number("typeof natives === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_natives(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_natives(page, false);
+            page.shrink_gc();
+            verify_natives(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("natives recapture");
+            }
+            return [page.eval_number("natives.log.length", "checkpoint-natives") as usize, 0, 0, 0];
+        }
         if page.eval_number("typeof counters === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             let addresses = page.checkpoint_fixture_addresses().expect("restored script addresses");
             verify_script(page);
@@ -474,17 +585,24 @@ mod linux {
             *image.pointer_mut(pointer).unwrap() = value;
             image
         };
-        let listener = &image["graph"]["listener"];
-        rejects(&changed("/graph/listener/callback", listener["target"].clone()), "invalid graph");
-        rejects(&changed("/graph/listener/flags", json!(255)), "invalid native listener");
-        rejects(&changed("/graph/listener/type", json!(checkpoint::types::OBJECT)), "invalid native listener");
-        let node = listener["node"].as_u64().unwrap();
-        rejects(&changed("/graph/listener/node", json!(node + 1)), "invalid native listener");
-        // The same node ID in the listener and the node record, but the document, not an element.
-        let target = listener["target"].as_u64().unwrap();
-        let mut moved = changed("/graph/listener/node", json!(1));
-        moved["graph"]["records"][target as usize]["node"] = json!(1);
-        rejects(&moved, "invalid node record");
+        // The listener list record: typed target and callback, flags, rising IDs within nextId.
+        let records = image["graph"]["records"].as_array().unwrap();
+        let typed = |kind: u16| records.iter().position(|record| record["type"] == kind).unwrap();
+        let list = typed(checkpoint::types::LISTENER);
+        let object = typed(checkpoint::types::OBJECT);
+        let at = |field: &str| format!("/graph/records/{list}/{field}");
+        rejects(&changed(&at("target"), json!(["r", object])), "invalid graph");
+        rejects(&changed(&at("entries/0/1"), json!(["s", "not a callback"])), "invalid graph");
+        rejects(&changed(&at("entries/0/2"), json!(4)), "invalid graph");
+        rejects(&changed(&at("entries/0/3"), json!(records[list]["nextId"].as_u64().unwrap() + 1)), "invalid graph");
+        rejects(&changed(&at("entries"), json!([])), "invalid graph");
+        // A node record: a node ID outside the arena, or the other kind of reflector.
+        let node = typed(checkpoint::types::NODE);
+        rejects(&changed(&format!("/graph/records/{node}/node"), json!(99999)), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{node}/legacy"), json!(true)), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{node}/proto"), json!(["q"])), "invalid graph");
+        // ["d"] (a native maker's prototype) is no prototype of a JS object.
+        rejects(&changed(&format!("/graph/records/{object}/proto"), json!(["d"])), "invalid graph");
         rejects(&changed("/arena", json!(null)), "invalid DOM arena");
         let mut arena = image.clone();
         arena["arena"][0] = json!(0);
@@ -534,6 +652,68 @@ mod linux {
             image["graph"]["records"].as_array().unwrap().len(),
             std::fs::metadata(&script).unwrap().len()
         );
+
+        // Native reflectors, Attrs, factories, events, exceptions and listener lists across two
+        // fresh-process restores, the second from the restored page's own save.
+        let natives = dir.0.join("natives.json");
+        let natives_next = dir.0.join("natives-next.json");
+        let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-natives", &natives, None)).unwrap();
+        run("restore", &natives, Some(&natives_next));
+        run("restore", &natives_next, None);
+        let image: Value = serde_json::from_slice(&std::fs::read(&natives).unwrap()).unwrap();
+        let records_of = |kind: u16| {
+            image["graph"]["records"].as_array().unwrap().iter().filter(|record| record["type"] == kind).count()
+        };
+        for (kind, count) in [
+            (checkpoint::types::ATTR, 4),
+            (checkpoint::types::DOM_IMPLEMENTATION, 1),
+            (checkpoint::types::DOM_PARSER, 1),
+            (checkpoint::types::XML_SERIALIZER, 1),
+            (checkpoint::types::VALIDITY_STATE, 1),
+            (checkpoint::types::EVENT_TARGET, 1),
+            (checkpoint::types::EVENT, 3),
+            (checkpoint::types::DEVICE_PART, 3),
+            (checkpoint::types::DOM_EXCEPTION, 3),
+            (checkpoint::types::LISTENER, 4),
+        ] {
+            assert_eq!(records_of(kind), count, "records of type {kind}");
+        }
+        let lazy = image["bootstrap"]["lazy"].as_array().unwrap();
+        assert!(lazy.iter().any(|name| name == "XMLSerializer") && lazy.iter().any(|name| name == "DeviceMotionEvent"), "{lazy:?}");
+        let changed = |pointer: &str, value: Value| {
+            let mut image = image.clone();
+            *image.pointer_mut(pointer).unwrap() = value;
+            image
+        };
+        let records = image["graph"]["records"].as_array().unwrap();
+        let first = |kind: u16| records.iter().position(|record| record["type"] == kind).unwrap();
+        let object = first(checkpoint::types::OBJECT);
+        let attr = first(checkpoint::types::ATTR);
+        let element = records.iter().position(|r| r["type"] == checkpoint::types::ATTR && !r["element"].is_null()).unwrap();
+        let event = first(checkpoint::types::EVENT);
+        let exception = records
+            .iter()
+            .position(|r| r["type"] == checkpoint::types::DOM_EXCEPTION && r.get("quota").is_none())
+            .unwrap();
+        let field = |record: usize, name: &str| format!("/graph/records/{record}/{name}");
+        // An Attr is attached or detached, never both; only an attached one is preserved.
+        let mut both = changed(&field(element, "document"), records[element]["element"].clone());
+        both["graph"]["records"][element]["preserved"] = json!(false);
+        rejects(&both, "invalid graph");
+        rejects(&changed(&field(attr, "element"), json!(object)), "invalid graph");
+        rejects(&changed(&field(attr, "local"), json!(7)), "invalid graph");
+        // An attached Attr whose attribute the arena does not have.
+        rejects(&changed(&field(element, "local"), json!("absent")), "invalid graph");
+        // An event's state is its own object record.
+        rejects(&changed(&field(event, "record"), json!(attr)), "invalid graph");
+        rejects(&changed(&field(event, "iface"), json!(0)), "invalid graph");
+        // A quota without its requested size.
+        let mut quota = image.clone();
+        quota["graph"]["records"][exception]["quota"] = json!(1);
+        rejects(&quota, "invalid graph");
+        rejects(&changed(&field(first(checkpoint::types::DEVICE_PART), "values"), json!([1, 2])), "invalid graph");
+        rejects(&changed(&field(first(checkpoint::types::VALIDITY_STATE), "element"), json!(object)), "invalid graph");
+        println!("fresh-process natives checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
     }
 
     /// Timing and memory of the DOM fixture's three wake paths (task 7669b): in-process
@@ -807,6 +987,16 @@ mod linux {
             Some("refuse") => {
                 refuse_unsupported(&PathBuf::from(args.next().unwrap()));
                 mrt_js::shutdown();
+            }
+            Some("capture-natives") => {
+                let mut page = natives_fixture();
+                // The source sees the same behavior the restored pages are checked against.
+                verify_natives(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("natives save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
             }
             Some("capture-script") => {
                 let mut page = script_fixture();

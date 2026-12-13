@@ -1,4 +1,4 @@
-//! Persistent page checkpoints: the opt-in entry point (tasks 797f5 and ed86e).
+//! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e and 4d3d8).
 //!
 //! [`save`] writes a paused page to a disk image and [`restore`] makes a page from one in a fresh
 //! process. Nothing in the runtime calls them: an embedder opts in per page by calling [`prepare`]
@@ -10,11 +10,13 @@
 //! the [`REGISTRY`] and the limits below before it makes the page.
 //!
 //! A save walks the page realm from its roots: the global properties and global lexical bindings
-//! the page added, the preserved node reflectors and the native listener's callback. It saves the
-//! JS objects, script functions (their source text) and the scopes they close over as typed records,
-//! and built-in objects as paths into the bootstrap (native function IDs). The registry decides, for
-//! every embedding class a page can reach, whether a save keeps it, rebuilds it, or refuses the
-//! page; a refusal names the class and the task that adds it.
+//! the page added, the preserved node reflectors and Attrs, live documents' DOMImplementations and
+//! the window's listeners. It saves the JS objects, script functions (their source text) and the
+//! scopes they close over as typed records, built-in objects as paths into the bootstrap (native
+//! function IDs), and the native objects the registry saves (reflectors, Attrs, events, listener
+//! lists...) as records of their native state. The registry decides, for every embedding class a
+//! page can reach, whether a save keeps it, rebuilds it, or refuses the page; a refusal names the
+//! class and the task that adds it.
 
 use crate::Page;
 use crate::mrt_style::mrt_dom::Dom;
@@ -26,11 +28,15 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 4;
+pub const FORMAT_VERSION: u64 = 5;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 2;
+pub const REGISTRY_VERSION: u64 = 3;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
+/// The tasks the writer names when it refuses native state it reaches: event handler properties,
+/// listeners with an AbortSignal, listeners of another window, and an Attr's childNodes list.
+const NATIVE_TASKS: &[(&str, &str)] =
+    &[("handlers", "994bc"), ("abort", "e39c6"), ("frames", "5da5c"), ("collections", "0f662")];
 
 /// Bounds checked before anything is allocated for a record.
 pub const MAX_IMAGE_BYTES: u64 = 16 << 20;
@@ -55,7 +61,7 @@ const CHECK: &str = include_str!("check.js");
 const RESTORE: &str = include_str!("restore.js");
 
 /// Page globals the writer and loader define while they run; never page state.
-const STAGING: &[&str] = &["checkpointReflectors", "checkpointListener", "checkpointNodes"];
+const STAGING: &[&str] = &["checkpointReflectors", "checkpointAttrs", "checkpointNatives"];
 
 /// The bootstrap state of a page, recorded by [`prepare`] before page code runs.
 #[derive(Clone, Debug)]
@@ -90,13 +96,15 @@ pub struct TypeEntry {
     pub policy: Policy,
 }
 
-/// Record type IDs in the image.
+/// Record type IDs in the image. A native object's record type is its class's registry ID.
 pub mod types {
     pub const OBJECT: u16 = 1;
     pub const ARRAY_BUFFER: u16 = 2;
     /// A script function: source text, scope, own properties.
     pub const FUNCTION: u16 = 3;
+    /// A reflector, ordinary or legacy: node ID, wrapper-cache preservation, prototype, expandos.
     pub const NODE: u16 = 4;
+    /// A target's listener list: the target, the ordered entries and the next entry ID.
     pub const LISTENER: u16 = 5;
     /// A scope a saved function closes over: its bindings and enclosing scope.
     pub const ENVIRONMENT: u16 = 6;
@@ -105,6 +113,19 @@ pub mod types {
     pub const SET: u16 = 9;
     pub const WEAK_MAP: u16 = 10;
     pub const WEAK_SET: u16 = 11;
+    /// An Attr: attached (its element) or detached (its document, names and value).
+    pub const ATTR: u16 = 24;
+    pub const DOM_IMPLEMENTATION: u16 = 25;
+    pub const DOM_PARSER: u16 = 26;
+    pub const XML_SERIALIZER: u16 = 27;
+    pub const VALIDITY_STATE: u16 = 28;
+    pub const EVENT_TARGET: u16 = 29;
+    /// An event: its interface and its state record (an object record).
+    pub const EVENT: u16 = 30;
+    /// A DeviceAcceleration or DeviceRotationRate.
+    pub const DEVICE_PART: u16 = 31;
+    /// A DOMException or QuotaExceededError: its name, message and quota fields.
+    pub const DOM_EXCEPTION: u16 = 32;
 }
 
 const fn entry(id: u16, class: &'static str, native: bool, policy: Policy) -> TypeEntry {
@@ -134,11 +155,24 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::SET, "Set", false, Policy::Save),
     entry(types::WEAK_MAP, "WeakMap", false, Policy::Save),
     entry(types::WEAK_SET, "WeakSet", false, Policy::Save),
-    // Ordinary reflectors: preserved ones and those the graph reaches are saved node records; the
-    // others are made again by lookup. A legacy proxy reflector is refused by the writer.
+    // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
+    // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
     entry(types::LISTENER, "ListenerList", true, Policy::Save),
-    // The page realm's bootstrap
+    // Reflectors, bindings and events (task 4d3d8)
+    entry(types::ATTR, "Attr", true, Policy::Save),
+    entry(types::DOM_IMPLEMENTATION, "DOMImplementation", true, Policy::Save),
+    entry(types::DOM_PARSER, "DOMParser", true, Policy::Save),
+    entry(types::XML_SERIALIZER, "XMLSerializer", true, Policy::Save),
+    entry(types::VALIDITY_STATE, "ValidityState", true, Policy::Save),
+    entry(types::EVENT_TARGET, "EventTarget", true, Policy::Save),
+    entry(types::EVENT, "Event", true, Policy::Save),
+    entry(types::DEVICE_PART, "DevicePart", true, Policy::Save),
+    // A DOMException is an Error whose state object is this class.
+    entry(types::DOM_EXCEPTION, "DOMExceptionState", true, Policy::Save),
+    // The page realm's bootstrap. A reference to the window is the path ["%Window%"]; its
+    // listener list is saved. RealmBindings' interfaces are bootstrap paths, those made after the
+    // baseline checked by hash on restore.
     rebuild(16, "Window", Some(1)),
     // The census names the WindowProxy apart from the class it shares with scripted proxies.
     rebuild(17, "WindowProxy", Some(1)),
@@ -154,16 +188,6 @@ pub const REGISTRY: &[TypeEntry] = &[
     reject(21, "MrtFramePolicyGlobal", "frame policy realm (task 5da5c)"),
     reject(22, "DedicatedWorkerGlobalScope", "worker (task 5da5c)"),
     reject(23, "SharedWorkerGlobalScope", "shared worker (task 5da5c)"),
-    // Reflectors, bindings and events (task 4d3d8)
-    reject(24, "Attr", "Attr (task 4d3d8)"),
-    reject(25, "DOMImplementation", "DOMImplementation (task 4d3d8)"),
-    reject(26, "DOMParser", "DOMParser (task 4d3d8)"),
-    reject(27, "XMLSerializer", "XMLSerializer (task 4d3d8)"),
-    reject(28, "ValidityState", "ValidityState (task 4d3d8)"),
-    reject(29, "EventTarget", "EventTarget (task 4d3d8)"),
-    reject(30, "Event", "Event (task 4d3d8)"),
-    reject(31, "DevicePart", "DevicePart (task 4d3d8)"),
-    reject(32, "DOMExceptionState", "DOMException (task 4d3d8)"),
     // Collections and CSS declarations (task 0f662)
     reject(33, "NodeList", "NodeList (task 0f662)"),
     reject(34, "HTMLCollection", "HTMLCollection (task 0f662)"),
@@ -356,9 +380,9 @@ pub fn prepare(page: &mut Page) -> Result<(), Error> {
     Ok(())
 }
 
-/// What the writer needs: record type IDs, limits, staging names, the preserved reflectors and
-/// the native listener record.
-fn writer_spec(preserved: &[u32], listener: Option<&crate::CheckpointFixtureListener>) -> Value {
+/// What the writer needs: record type IDs, limits, staging names, the tasks it names in
+/// refusals, and the preserved reflectors.
+fn writer_spec(preserved: &[u32]) -> Value {
     json!({
         "types": record_types(),
         "limits": {
@@ -373,11 +397,9 @@ fn writer_spec(preserved: &[u32], listener: Option<&crate::CheckpointFixtureList
             "bindings": MAX_BINDINGS,
         },
         "task": JS_TASK,
+        "tasks": NATIVE_TASKS.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "staging": STAGING,
         "preserved": preserved,
-        "listener": listener.map(|entry| json!({
-            "node": entry.node, "flags": entry.flags, "id": entry.id, "nextId": entry.next_id,
-        })),
     })
 }
 
@@ -394,6 +416,15 @@ fn record_types() -> Value {
         "set": types::SET,
         "weakmap": types::WEAK_MAP,
         "weakset": types::WEAK_SET,
+        "attr": types::ATTR,
+        "implementation": types::DOM_IMPLEMENTATION,
+        "DOMParser": types::DOM_PARSER,
+        "XMLSerializer": types::XML_SERIALIZER,
+        "validity": types::VALIDITY_STATE,
+        "EventTarget": types::EVENT_TARGET,
+        "event": types::EVENT,
+        "part": types::DEVICE_PART,
+        "exception": types::DOM_EXCEPTION,
     })
 }
 
@@ -486,40 +517,37 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     // environment proxies in the page compartment until a GC (they would count as Proxy objects).
     page.gc();
     // Native admission: task boundary, no scheduled work, no other realm, parser or bridge, and
-    // no embedding class the registry rejects. The census evicts the nursery.
+    // no embedding class the registry rejects. The census evicts the nursery. The Save classes are
+    // checked against what the writer saved, after the walk.
     let census = page.checkpoint_fixture_census().map_err(Error::Ineligible)?;
     let counts = census_counts(&census);
-    // The native listener record saves one list; the census may hold no more.
-    let listener = page.checkpoint_stage_listener();
-    let lists = usize::from(listener.is_some());
-    if let Err(error) = admit(&counts, |class| match class {
-        "Node" => None,
-        "ListenerList" => Some(lists),
-        _ => Some(0),
-    }) {
-        page.eval("delete globalThis.checkpointListener;", "checkpoint-capture");
-        return Err(error);
-    }
+    admit(&counts, |_| None)?;
 
-    // The JS realm walk, through the debugger. The native hooks stage the listener's callback and
-    // the live reflectors by node ID; page code never runs while they are defined.
+    // The JS realm walk, through the debugger. The native hook stages the live reflectors by node
+    // ID and the preserved Attrs; page code never runs while they are defined.
     let preserved = page.checkpoint_preserved_nodes();
-    if !page.checkpoint_stage_reflectors() {
-        page.eval("delete globalThis.checkpointListener;", "checkpoint-capture");
+    let staged = page.checkpoint_stage_reflectors();
+    let result = if staged {
+        let capture = format!("({CAPTURE})({}, {}, {BOOTSTRAP})", writer_spec(&preserved), baseline.json);
+        debugger_eval(page, &capture, "checkpoint-capture")
+    } else {
+        String::new()
+    };
+    page.eval("delete globalThis.checkpointReflectors; delete globalThis.checkpointAttrs;", "checkpoint-capture");
+    if !staged {
         return Err(Error::Ineligible("reflectors could not be staged".into()));
     }
-    let capture = format!(
-        "({CAPTURE})({}, {}, {BOOTSTRAP})",
-        writer_spec(&preserved, listener.as_ref()),
-        baseline.json
-    );
-    let result = debugger_eval(page, &capture, "checkpoint-capture");
-    page.eval("delete globalThis.checkpointReflectors; delete globalThis.checkpointListener;", "checkpoint-capture");
     let result: Value =
         serde_json::from_str(&result).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
     if let Some(error) = result["error"].as_str() {
         return Err(Error::Ineligible(format!("unsupported JS state: {error}")));
     }
+    // Every instance of a saved native class the census found must be one the writer saved.
+    let saved = &result["counts"];
+    admit(&counts, |class| match class {
+        "Node" => None,
+        _ => Some(saved[class].as_u64().unwrap_or(0) as usize),
+    })?;
 
     let graph = &result["graph"];
     let records = graph["records"].as_array().map_or(0, Vec::len);
@@ -555,13 +583,10 @@ struct Image {
     hashes: Value,
     /// The validated graph, as a JS string literal of its JSON.
     graph: String,
-    /// Node IDs of the node records, in record order.
-    nodes: Vec<u32>,
     /// Names of the global lexical bindings, to declare before the graph is made.
     lexicals: Vec<String>,
     /// The function sources, for the parse check.
     sources: Vec<String>,
-    listener: Option<crate::CheckpointFixtureListener>,
 }
 
 /// Restore the page saved at `path` (opt-in; in a fresh process, or any process of the same build).
@@ -574,10 +599,12 @@ struct Image {
 pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     let image = open(path, config)?;
     let mut page = Page::new(image.dom);
-    // The new page's baseline and the image check share one debugger realm.
+    // The new page's baseline and the image check share one debugger realm. Between them, the
+    // interfaces the source page named by script after its baseline are made again (makeInterface);
+    // the check then hashes them with the other names made since the baseline.
     let script = format!(
-        "(() => {{ const baseline = ({BASELINE})({BOOTSTRAP}); \
-         return JSON.stringify({{baseline, check: ({CHECK})({BOOTSTRAP}, JSON.parse(baseline), {}, {}, {})}}); }})()",
+        "(() => {{ const baseline = ({BASELINE})({BOOTSTRAP}); const lazy = {}; lazy.forEach(makeInterface); \
+         return JSON.stringify({{baseline, check: ({CHECK})({BOOTSTRAP}, JSON.parse(baseline), lazy, {}, {})}}); }})()",
         image.lazy,
         image.hashes,
         json!(image.sources)
@@ -595,20 +622,17 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         _ => return Err(Error::Rejected("incompatible bootstrap")),
     }
     page.checkpoint_baseline = Some(baseline);
-    if !page.checkpoint_stage_nodes(&image.nodes) {
-        return Err(Error::Rejected("invalid node record"));
-    }
     if !image.lexicals.is_empty() && !page.eval(&format!("let {};", image.lexicals.join(", ")), "checkpoint-restore") {
         return Err(Error::Rejected("invalid graph"));
     }
-    let script = format!("({RESTORE})(JSON.parse({}), {});", image.graph, record_types());
-    if !page.eval(&script, "checkpoint-restore") {
+    if !page.checkpoint_stage_natives() {
         return Err(Error::Rejected("invalid graph"));
     }
-    if let Some(record) = image.listener {
-        if !page.checkpoint_fixture_restore_listener(record) {
-            return Err(Error::Rejected("invalid native listener"));
-        }
+    let script = format!("({RESTORE})(JSON.parse({}), {});", image.graph, record_types());
+    let ok = page.eval(&script, "checkpoint-restore");
+    page.eval("delete globalThis.checkpointNatives;", "checkpoint-restore");
+    if !ok {
+        return Err(Error::Rejected("invalid graph"));
     }
     // The check's debugger realm and the loader's program are garbage.
     page.gc();
@@ -673,19 +697,15 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
         lazy: Value::Array(lazy.clone()),
         hashes: Value::Object(hashes.clone()),
         graph: serde_json::to_string(&graph).unwrap(),
-        nodes: checked.nodes,
         lexicals: checked.lexicals,
         sources: checked.sources,
-        listener: checked.listener,
     })
 }
 
 /// What [`validate_graph`] found.
 struct Checked {
-    nodes: Vec<u32>,
     lexicals: Vec<String>,
     sources: Vec<String>,
-    listener: Option<crate::CheckpointFixtureListener>,
 }
 
 /// Reserved words and names a restored scope may not declare.
@@ -756,8 +776,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         };
         if ok { Ok(()) } else { Err(invalid()) }
     };
-    let prototype = |v: &Value| -> Result<(), Error> {
-        if v.as_array().is_some_and(|v| v.len() == 1 && v[0] == "z") { Ok(()) } else { value(v, true) }
+    // A prototype: null, an object, or for a native object ["d"], its maker's own.
+    let prototype = |v: &Value, native: bool| -> Result<(), Error> {
+        let marker = |m: &str| v.as_array().is_some_and(|v| v.len() == 1 && v[0] == m);
+        if marker("z") || (native && marker("d")) { Ok(()) } else { value(v, true) }
     };
     // Own properties: [key, "d", value, flags] or [key, "a", getter, setter, flags], keys unique.
     let properties = |props: &Value| -> Result<(), Error> {
@@ -789,29 +811,125 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         Ok(())
     };
 
-    let mut nodes = Vec::new();
     let mut seen_nodes = HashSet::new();
+    let mut listener_targets = HashSet::new();
+    let mut event_records = HashSet::new();
     let mut sources = Vec::new();
     let mut strict_of = HashMap::new();
     for (id, record) in records.iter().enumerate() {
         let kind = types_of[id];
+        let native = kind == types::NODE || (types::ATTR..=types::DOM_EXCEPTION).contains(&kind);
         let with_object = |record: &Value| -> Result<(), Error> {
-            prototype(&record["proto"])?;
+            prototype(&record["proto"], native)?;
             if !record["extensible"].is_boolean() {
                 return Err(invalid());
             }
             properties(&record["props"])
         };
+        // A reference to a node record, or null where `nullable`.
+        let node_field = |v: &Value, nullable: bool| -> Result<(), Error> {
+            if v.is_null() && nullable { Ok(()) } else { reference(v, &|t| t == types::NODE).map(|_| ()) }
+        };
+        let text = |v: &Value, max: usize, nullable: bool| -> Result<(), Error> {
+            let ok = (nullable && v.is_null()) || v.as_str().is_some_and(|s| s.len() <= max);
+            if ok { Ok(()) } else { Err(invalid()) }
+        };
+        let number_or_null = |v: &Value| v.is_null() || v.is_number();
         match kind {
             types::OBJECT | types::ARRAY => with_object(record)?,
             types::NODE => {
                 let node = record["node"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0);
                 let node = node.ok_or(Rejected("invalid node record"))?;
-                if !seen_nodes.insert(node) {
+                if !seen_nodes.insert(node) || !record["legacy"].is_boolean() || !record["preserved"].is_boolean() {
                     return Err(Rejected("invalid node record"));
                 }
-                nodes.push(node);
-                properties(&record["props"])?;
+                with_object(record)?;
+            }
+            types::LISTENER => {
+                let target = record["target"].as_array().ok_or_else(invalid)?;
+                let key = match (target.first().and_then(Value::as_str), target.len()) {
+                    (Some("r"), 2) => {
+                        let id = reference(&target[1], &|t| t == types::NODE || t == types::EVENT_TARGET)?;
+                        Some(id)
+                    }
+                    (Some("i"), 2) if target[1] == json!(["%Window%"]) => None,
+                    _ => return Err(invalid()),
+                };
+                if !listener_targets.insert(key) {
+                    return Err(invalid());
+                }
+                let next_id = record["nextId"].as_u64().filter(|&n| (1..=u64::from(u32::MAX)).contains(&n)).ok_or_else(invalid)?;
+                let entries = record["entries"].as_array().filter(|e| !e.is_empty() && e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                let mut last = 0;
+                for item in entries {
+                    let item = item.as_array().filter(|i| i.len() == 5).ok_or_else(invalid)?;
+                    text(&item[0], MAX_NAME_BYTES, false)?;
+                    value(&item[1], true)?;
+                    // capture, once, passive
+                    let flags = item[2].as_u64().filter(|f| f & !0b1011 == 0);
+                    let id = item[3].as_u64().filter(|&id| id > last && id <= next_id);
+                    if flags.is_none() || id.is_none() || !item[4].is_boolean() {
+                        return Err(invalid());
+                    }
+                    last = id.unwrap();
+                }
+            }
+            types::ATTR => {
+                with_object(record)?;
+                node_field(&record["element"], true)?;
+                node_field(&record["document"], true)?;
+                // attached (an element) or detached (a document), and only an attached one preserved
+                let attached = !record["element"].is_null();
+                if attached == !record["document"].is_null() || !record["preserved"].is_boolean() ||
+                    (record["preserved"] == true && !attached)
+                {
+                    return Err(invalid());
+                }
+                text(&record["ns"], MAX_NAME_BYTES, true)?;
+                text(&record["prefix"], MAX_NAME_BYTES, true)?;
+                text(&record["local"], MAX_NAME_BYTES, false)?;
+                text(&record["value"], MAX_STRING_BYTES, false)?;
+                if !record["order"].is_null() && !record["order"].as_f64().is_some_and(|o| o > 0.0 && o < 1e15) {
+                    return Err(invalid());
+                }
+            }
+            types::DOM_IMPLEMENTATION => {
+                with_object(record)?;
+                node_field(&record["document"], false)?;
+            }
+            types::DOM_PARSER | types::XML_SERIALIZER | types::EVENT_TARGET => with_object(record)?,
+            types::VALIDITY_STATE => {
+                with_object(record)?;
+                node_field(&record["element"], false)?;
+            }
+            types::EVENT => {
+                with_object(record)?;
+                record["iface"].as_u64().filter(|&i| i < 1024).ok_or_else(invalid)?;
+                // its own state record, an object record no other event shares
+                let state = reference(&record["record"], &|t| t == types::OBJECT)?;
+                if !event_records.insert(state) {
+                    return Err(invalid());
+                }
+            }
+            types::DEVICE_PART => {
+                with_object(record)?;
+                record["part"].as_u64().filter(|&p| p < 1024).ok_or_else(invalid)?;
+                let values = record["values"].as_array().filter(|v| v.len() == 3).ok_or_else(invalid)?;
+                if !values.iter().all(number_or_null) {
+                    return Err(invalid());
+                }
+            }
+            types::DOM_EXCEPTION => {
+                with_object(record)?;
+                text(&record["name"], MAX_STRING_BYTES, false)?;
+                text(&record["message"], MAX_STRING_BYTES, false)?;
+                let quota = record.get("quota");
+                let requested = record.get("requested");
+                match (quota, requested) {
+                    (None, None) => {}
+                    (Some(q), Some(r)) if number_or_null(q) && number_or_null(r) => {}
+                    _ => return Err(invalid()),
+                }
             }
             types::ARRAY_BUFFER => {
                 let bytes = record["bytes"].as_array().ok_or_else(invalid)?;
@@ -902,26 +1020,5 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         lexical_names.push(name.to_string());
     }
 
-    let listener = &graph["listener"];
-    if listener.is_null() {
-        return Ok(Checked { nodes, lexicals: lexical_names, sources, listener: None });
-    }
-    if listener["type"] != types::LISTENER || listener["incumbent"] != "page-window" || listener["eventType"] != "click" {
-        return Err(Rejected("invalid native listener"));
-    }
-    let target = reference(&listener["target"], &|t| t == types::NODE)?;
-    reference(&listener["callback"], &|t| t == types::FUNCTION)?;
-    let field = |name: &str| {
-        listener[name].as_u64().and_then(|value| u32::try_from(value).ok()).ok_or(Rejected("invalid native listener"))
-    };
-    let record = crate::CheckpointFixtureListener {
-        node: field("node")?,
-        flags: field("flags")?,
-        id: field("id")?,
-        next_id: field("nextId")?,
-    };
-    if records[target]["node"].as_u64() != Some(u64::from(record.node)) {
-        return Err(Rejected("invalid native listener"));
-    }
-    Ok(Checked { nodes, lexicals: lexical_names, sources, listener: Some(record) })
+    Ok(Checked { lexicals: lexical_names, sources })
 }

@@ -66,15 +66,18 @@ int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]);
 typedef struct MrtCheckpointFixtureListener {
   uint32_t node, flags, id, next_id;
 } MrtCheckpointFixtureListener;
-// The checkpoint's one native click listener: read it from the preserved reflector that holds it and
-// stage its callback as checkpointListener, or attach it with the staged callback (restore != 0).
-int mrt_js_checkpoint_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record);
+// A test aid: the DOM fixture's one native click listener, read from the preserved reflector that
+// holds it; its callback staged as checkpointListener.
+int mrt_js_checkpoint_listener(MrtJs* js, MrtCheckpointFixtureListener* record);
 // Checkpoint writer only. Preserved reflectors' node IDs: writes up to cap, returns the total.
 size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap);
-// Checkpoint writer only. Define checkpointReflectors: [node ID, reflector] for each live cached one.
+// Checkpoint writer only. Define checkpointReflectors ([node ID, reflector] for each live cached one)
+// and checkpointAttrs (the preserved attached Attrs).
 int mrt_js_checkpoint_stage_reflectors(MrtJs* js);
-// Checkpoint loader only. Define checkpointNodes: the reflectors of element `ids` in order.
-int mrt_js_checkpoint_stage_nodes(MrtJs* js, const uint32_t* ids, size_t n);
+// Checkpoint loader only. Define checkpointNatives, the loader's makers of native objects.
+int mrt_js_checkpoint_stage_natives(MrtJs* js);
+// A test aid: define checkpointFixtureMember(interface, name), a node member's unattached functions.
+int mrt_js_checkpoint_fixture_members(MrtJs* js);
 void mrt_js_gc(MrtJs* js);
 // The page going idle: Firefox's shrinking GC when the user is inactive (the nursery shrunk, script
 // sources compressed). Returns the milliseconds spent waiting for the compressions.

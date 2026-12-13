@@ -8948,6 +8948,8 @@ NATIVE(WorkerScope_runScript) {
   return true;
 }
 
+#include "native_checkpoint.h"
+
 // __mrtDebuggerEval(source): a debugging aid (the string census, GAPS B89), as Gecko's worker
 // debugger global is one: `source` runs in a new global of its own compartment and zone, with
 // `Debugger` defined and this global as `target`; its result as a string, or the exception's text.
@@ -9008,11 +9010,14 @@ NATIVE(Global_mrtDebuggerEval) {
   {
     JSAutoRealm ar(cx, dbgGlobal);
     JS::RootedValue targetValue(cx, JS::ObjectValue(*target));
-    // Reflect.parse and weakKeys serve the checkpoint writer and loader (src/checkpoint/).
+    // Reflect.parse, weakKeys, nativeState and makeInterface serve the checkpoint writer and loader
+    // (src/checkpoint/).
     if (!JS::InitRealmStandardClasses(cx) || !JS_DefineDebuggerObject(cx, dbgGlobal) ||
         !JS_InitReflectParse(cx, dbgGlobal) ||
         !JS_DefineFunction(cx, dbgGlobal, "weakKeys", DebuggerGlobal_weakKeys, 1, 0) ||
-        !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) || !JS_WrapValue(cx, &targetValue) ||
+        !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;
     }
@@ -10711,16 +10716,12 @@ int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]) {
   return 1;
 }
 
-// The checkpoint's native listener record: the one listener list a preserved node reflector holds,
+// A test aid for the DOM checkpoint fixture: the one listener list a preserved node reflector holds,
 // with one click entry registered by the page window, no signal and no flags but capture, once and
-// passive.
-//
-// Save (`restore` 0): fills `record` and defines `checkpointListener` on the page global, the
-// entry's callback, for the writer to reference; the writer deletes it. Returns 0 when no preserved
-// reflector holds a list, or the one found is not of that form (the census then refuses the page).
-// Restore (`restore` 1): attaches the entry to node `record->node`'s reflector, an element's, with the
-// callback the loader left in `checkpointListener`, which it deletes. The node's list must be empty.
-int mrt_js_checkpoint_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record) {
+// passive. Fills `record` and defines `checkpointListener` on the page global, the entry's callback;
+// the caller deletes it. Returns 0 when no preserved reflector holds a list, or the one found is not
+// of that form. (The checkpoint writer reads every list through nativeState.)
+int mrt_js_checkpoint_listener(MrtJs* js, MrtCheckpointFixtureListener* record) {
   JSContext* cx = js->cx;
   if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth ||
       js->performingCheckpoint || !tListenerDispatches.empty()) {
@@ -10731,7 +10732,7 @@ int mrt_js_checkpoint_listener(MrtJs* js, int restore, MrtCheckpointFixtureListe
   JS::RootedObject listObj(cx), target(cx);
   JS::RootedValue value(cx);
   constexpr uint32_t flagsMask = LF_CAPTURE | LF_ONCE | LF_PASSIVE;
-  if (!restore) {
+  {
     uint32_t node = 0;
     for (size_t i = 0; i < js->cache.size(); i++) {
       JSObject* reflector = js->preserved[i] ? js->cache[i].get() : nullptr;
@@ -10765,39 +10766,6 @@ int mrt_js_checkpoint_listener(MrtJs* js, int restore, MrtCheckpointFixtureListe
     *record = {node, entry.flags, entry.id, list->nextId};
     return 1;
   }
-
-  JS::RootedValue callback(cx);
-  bool ok = JS_GetProperty(cx, *js->global, "checkpointListener", &callback) &&
-            JS_DeleteProperty(cx, *js->global, "checkpointListener");
-  if (!ok) JS_ClearPendingException(cx);
-  if (!ok || !callback.isObject() || !JS::IsCallable(&callback.toObject())) return 0;
-  if (!record->node || mrt_dom_kind(js->host, record->node) != KIND_ELEMENT || !Wrap(cx, record->node, &value) ||
-      !value.isObject()) {
-    JS_ClearPendingException(cx);
-    return 0;
-  }
-  target = &value.toObject();
-  if (!record->id || record->id > record->next_id || (record->flags & ~flagsMask)) return 0;
-  JS::RootedString name(cx, JS_NewStringCopyZ(cx, "click"));
-  JS::RootedId type(cx);
-  if (!name || !JS_StringToId(cx, name, &type) || !ListObjectOf(cx, target, true, &listObj)) {
-    JS_ClearPendingException(cx);
-    return 0;
-  }
-  ListenerList* list = ListOf(listObj);
-  if (!list->entries.empty()) return 0;
-  ListenerEntry entry;
-  entry.type = type;
-  entry.callback = callback;
-  entry.incumbent = incumbent;
-  entry.signal = nullptr;
-  entry.flags = record->flags;
-  entry.follower = 0;
-  entry.id = record->id;
-  list->entries.push_back(std::move(entry));
-  list->nextId = record->next_id;
-  AccountListenerList(list);
-  return 1;
 }
 
 // The node IDs whose cached reflector is preserved (strong: it carries expandos or native state),
@@ -10814,8 +10782,9 @@ size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap) {
 }
 
 // Define `checkpointReflectors` on the page global: an [id, reflector] pair for each node whose
-// reflector is cached and alive, so the checkpoint writer can name a reflector it reaches by node ID.
-// Makes no reflector. The writer deletes the property before page code runs again.
+// reflector is cached and alive, so the checkpoint writer can name a reflector it reaches by node ID;
+// and `checkpointAttrs`, the preserved attached Attrs (roots, as preserved reflectors are). Makes no
+// reflector. The writer deletes both before page code runs again.
 int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
   JSContext* cx = js->cx;
   if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth) return 0;
@@ -10842,30 +10811,38 @@ int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
     JS_ClearPendingException(cx);
     return 0;
   }
-  return 1;
-}
-
-// Define `checkpointNodes` on the page global: the ordinary reflectors of nodes `ids[0..n]` of the
-// restored arena, in order, so the checkpoint loader can resolve saved node records by node ID.
-// Fails, defining nothing, if an ID is not an element or its reflector is not the ordinary class
-// (a legacy proxy reflector has no checkpoint record). Lookup goes through the wrapper cache, so a
-// reflector made here is the one later DOM lookups return.
-int mrt_js_checkpoint_stage_nodes(MrtJs* js, const uint32_t* ids, size_t n) {
-  JSContext* cx = js->cx;
-  if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth) return 0;
-  JSAutoRealm realm(cx, *js->global);
-  JS::RootedObject nodes(cx, JS::NewArrayObject(cx, n));
-  if (!nodes) return 0;
-  JS::RootedValue value(cx);
-  for (size_t i = 0; i < n; i++) {
-    if (mrt_dom_kind(js->host, ids[i]) != KIND_ELEMENT || !Wrap(cx, ids[i], &value) || !value.isObject() ||
-        JS::GetClass(&value.toObject()) != &kReflectorClass || !JS_SetElement(cx, nodes, uint32_t(i), value)) {
+  // the attached Attrs the page put state on: the Attr cache holds them as it holds a preserved reflector
+  JS::RootedObject attrs(cx, JS::NewArrayObject(cx, 0));
+  if (!attrs) return 0;
+  n = 0;
+  for (auto& [key, e] : js->lists) {
+    JSObject* attr = e.preserved ? e.list.get() : nullptr;
+    if (!attr || JS::GetClass(attr) != &kAttrClass) continue;
+    value.setObject(*attr);
+    if (!JS_SetElement(cx, attrs, n++, value)) {
       JS_ClearPendingException(cx);
       return 0;
     }
   }
-  value.setObject(*nodes);
-  if (!JS_DefineProperty(cx, *js->global, "checkpointNodes", value, 0)) {
+  value.setObject(*attrs);
+  if (!JS_DefineProperty(cx, *js->global, "checkpointAttrs", value, 0)) {
+    JS_ClearPendingException(cx);
+    return 0;
+  }
+  return 1;
+}
+
+// Define `checkpointNatives` on the page global: the checkpoint loader's makers of native objects
+// (native_checkpoint.h). Only the loader's program runs while it is defined; it deletes it first.
+int mrt_js_checkpoint_stage_natives(MrtJs* js) {
+  JSContext* cx = js->cx;
+  if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth) return 0;
+  JSAutoRealm realm(cx, *js->global);
+  JS::RootedObject natives(cx, JS_NewPlainObject(cx));
+  JS::RootedValue value(cx);
+  if (natives) value.setObject(*natives);
+  if (!natives || !JS_DefineFunctions(cx, natives, kCheckpointNatives) ||
+      !JS_DefineProperty(cx, *js->global, "checkpointNatives", value, JSPROP_ENUMERATE)) {
     JS_ClearPendingException(cx);
     return 0;
   }

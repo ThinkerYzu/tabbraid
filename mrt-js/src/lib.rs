@@ -123,7 +123,7 @@ pub struct FrameGlobalRelation {
     pub same_compartment_as_earlier_frame: bool,
 }
 
-/// Native listener metadata in the controlled checkpoint fixture.
+/// The DOM checkpoint fixture's listener, as a test reads it.
 #[doc(hidden)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,10 +149,11 @@ unsafe extern "C" {
     fn mrt_js_errors(js: *mut MrtJs) -> usize;
     fn mrt_js_checkpoint_fixture_census(js: *mut MrtJs, out: *mut *const c_char) -> i32;
     fn mrt_js_checkpoint_fixture_addresses(js: *mut MrtJs, out: *mut usize) -> i32;
-    fn mrt_js_checkpoint_listener(js: *mut MrtJs, restore: i32, record: *mut CheckpointFixtureListener) -> i32;
+    fn mrt_js_checkpoint_listener(js: *mut MrtJs, record: *mut CheckpointFixtureListener) -> i32;
     fn mrt_js_checkpoint_preserved_nodes(js: *mut MrtJs, out: *mut u32, cap: usize) -> usize;
     fn mrt_js_checkpoint_stage_reflectors(js: *mut MrtJs) -> i32;
-    fn mrt_js_checkpoint_stage_nodes(js: *mut MrtJs, ids: *const u32, n: usize) -> i32;
+    fn mrt_js_checkpoint_stage_natives(js: *mut MrtJs) -> i32;
+    fn mrt_js_checkpoint_fixture_members(js: *mut MrtJs) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
     fn mrt_js_gc(js: *mut MrtJs);
@@ -432,30 +433,16 @@ impl Page {
         ok.then_some(out)
     }
 
-    /// The checkpoint's native listener record: the one click listener list that a preserved node
-    /// reflector holds, if it has the form the record supports.
+    /// A test aid for the DOM checkpoint fixture: its one click listener list on a preserved node
+    /// reflector, if the page has exactly that.
     #[doc(hidden)]
     pub fn checkpoint_fixture_listener(&mut self) -> Option<CheckpointFixtureListener> {
-        let record = self.checkpoint_stage_listener();
-        if record.is_some() {
+        let mut record = CheckpointFixtureListener::default();
+        let ok = !self.host.bridge && unsafe { mrt_js_checkpoint_listener(self.js, &mut record) != 0 };
+        if ok {
             self.eval("delete globalThis.checkpointListener;", "checkpoint-listener");
         }
-        record
-    }
-
-    /// As [`Page::checkpoint_fixture_listener`], leaving the callback in `checkpointListener` for
-    /// the checkpoint writer, which deletes it.
-    pub(crate) fn checkpoint_stage_listener(&mut self) -> Option<CheckpointFixtureListener> {
-        let mut record = CheckpointFixtureListener::default();
-        let ok = !self.host.bridge && unsafe { mrt_js_checkpoint_listener(self.js, 0, &mut record) != 0 };
         ok.then_some(record)
-    }
-
-    /// Attach a saved listener to node `record.node` with the callback the checkpoint loader left in
-    /// `checkpointListener`.
-    #[doc(hidden)]
-    pub fn checkpoint_fixture_restore_listener(&mut self, mut record: CheckpointFixtureListener) -> bool {
-        !self.host.bridge && unsafe { mrt_js_checkpoint_listener(self.js, 1, &mut record) != 0 }
     }
 
     /// Node IDs of the preserved reflectors (those carrying expandos or native state), in order.
@@ -471,14 +458,22 @@ impl Page {
         }
     }
 
-    /// Define `checkpointReflectors`, [node ID, reflector] pairs of the live cached reflectors.
+    /// Define `checkpointReflectors`, [node ID, reflector] pairs of the live cached reflectors, and
+    /// `checkpointAttrs`, the preserved attached Attrs.
     pub(crate) fn checkpoint_stage_reflectors(&mut self) -> bool {
         !self.host.bridge && unsafe { mrt_js_checkpoint_stage_reflectors(self.js) != 0 }
     }
 
-    /// Define `checkpointNodes`, the ordinary reflectors of element `ids` in order.
-    pub(crate) fn checkpoint_stage_nodes(&mut self, ids: &[u32]) -> bool {
-        !self.host.bridge && unsafe { mrt_js_checkpoint_stage_nodes(self.js, ids.as_ptr(), ids.len()) != 0 }
+    /// Define `checkpointNatives`, the checkpoint loader's makers of native objects.
+    pub(crate) fn checkpoint_stage_natives(&mut self) -> bool {
+        !self.host.bridge && unsafe { mrt_js_checkpoint_stage_natives(self.js) != 0 }
+    }
+
+    /// A test aid: define `checkpointFixtureMember(interface, name)`, which returns a node member's
+    /// functions as bridge.js would put them on its prototype, without putting them there.
+    #[doc(hidden)]
+    pub fn checkpoint_fixture_members(&mut self) -> bool {
+        unsafe { mrt_js_checkpoint_fixture_members(self.js) != 0 }
     }
 
     /// Run the timers due before `limit_ms` on the clock one per evaluation, so that the promise
