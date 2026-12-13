@@ -10641,6 +10641,64 @@ int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]) {
   return 1;
 }
 
+int mrt_js_checkpoint_fixture_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record) {
+  JSContext* cx = js->cx;
+  if (js->worker || !js->windows.empty() || !js->frames.empty() || js->callbackDepth ||
+      js->performingCheckpoint || !tListenerDispatches.empty()) {
+    return 0;
+  }
+  JSAutoRealm realm(cx, *js->global);
+  JS::RootedValue value(cx), callback(cx);
+  const char* rootName = restore ? "checkpointStaging" : "checkpointRoot";
+  if (!JS_GetProperty(cx, *js->global, rootName, &value) || !value.isObject()) return 0;
+  JS::RootedObject graph(cx, &value.toObject());
+  if (!JS_GetProperty(cx, graph, "node", &value) || !value.isObject() ||
+      !JS_GetProperty(cx, graph, "update", &callback) || !callback.isObject() ||
+      !JS::IsCallable(&callback.toObject())) {
+    return 0;
+  }
+  JS::RootedObject target(cx, &value.toObject());
+  uint32_t node = ReflectorNode(target);
+  if (!node || mrt_dom_kind(js->host, node) != KIND_ELEMENT) return 0;
+  JS::RootedObject incumbent(cx, js::ToWindowProxyIfWindow(js->global->get()));
+  JS::RootedObject listObj(cx);
+  constexpr uint32_t flagsMask = LF_CAPTURE | LF_ONCE | LF_PASSIVE;
+  if (!restore) {
+    if (!ListObjectOf(cx, target, false, &listObj) || !listObj) return 0;
+    const ListenerList* list = ListOf(listObj);
+    if (list->entries.size() != 1) return 0;
+    const ListenerEntry& entry = list->entries[0];
+    if (!entry.type.get().isString() || !JS_LinearStringEqualsAscii(entry.type.get().toLinearString(), "click") ||
+        !SameCallback(entry.callback, callback) || entry.incumbent.get() != incumbent ||
+        entry.signal || entry.follower || (entry.flags & ~flagsMask)) {
+      return 0;
+    }
+    *record = {node, entry.flags, entry.id, list->nextId};
+    return 1;
+  }
+
+  if (record->node != node || !record->id || record->id > record->next_id || (record->flags & ~flagsMask)) {
+    return 0;
+  }
+  JS::RootedString name(cx, JS_NewStringCopyZ(cx, "click"));
+  JS::RootedId type(cx);
+  if (!name || !JS_StringToId(cx, name, &type) || !ListObjectOf(cx, target, true, &listObj)) return 0;
+  ListenerList* list = ListOf(listObj);
+  if (!list->entries.empty()) return 0;
+  ListenerEntry entry;
+  entry.type = type;
+  entry.callback = callback;
+  entry.incumbent = incumbent;
+  entry.signal = nullptr;
+  entry.flags = record->flags;
+  entry.follower = 0;
+  entry.id = record->id;
+  list->entries.push_back(std::move(entry));
+  list->nextId = record->next_id;
+  AccountListenerList(list);
+  return 1;
+}
+
 // Two GCs, as Firefox's harness does: the first one purges the zone's cached code pools before it
 // finalizes the JIT code in them, so an emptied pool (64 KB) is freed only by the next one.
 void mrt_js_gc(MrtJs* js) {

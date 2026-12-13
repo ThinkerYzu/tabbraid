@@ -63,6 +63,11 @@ size_t mrt_js_errors(MrtJs* js);
 int mrt_js_checkpoint_fixture_census(MrtJs* js, const char** out);
 // Test fixture only. Record the root, closure, buffer cell and buffer storage addresses.
 int mrt_js_checkpoint_fixture_addresses(MrtJs* js, uintptr_t out[4]);
+typedef struct MrtCheckpointFixtureListener {
+  uint32_t node, flags, id, next_id;
+} MrtCheckpointFixtureListener;
+// Capture the single click listener from checkpointRoot, or attach it to checkpointStaging.
+int mrt_js_checkpoint_fixture_listener(MrtJs* js, int restore, MrtCheckpointFixtureListener* record);
 void mrt_js_gc(MrtJs* js);
 // The page going idle: Firefox's shrinking GC when the user is inactive (the nursery shrunk, script
 // sources compressed). Returns the milliseconds spent waiting for the compressions.

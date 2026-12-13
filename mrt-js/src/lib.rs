@@ -121,6 +121,17 @@ pub struct FrameGlobalRelation {
     pub same_compartment_as_earlier_frame: bool,
 }
 
+/// Native listener metadata in the controlled checkpoint fixture.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointFixtureListener {
+    pub node: u32,
+    pub flags: u32,
+    pub id: u32,
+    pub next_id: u32,
+}
+
 unsafe extern "C" {
     fn mrt_js_new(host: *mut c_void, page: *const MrtGlobalOptions) -> *mut MrtJs;
     fn mrt_js_new_frame_global(js: *mut MrtJs, frame: *const MrtGlobalOptions) -> i32;
@@ -136,6 +147,7 @@ unsafe extern "C" {
     fn mrt_js_errors(js: *mut MrtJs) -> usize;
     fn mrt_js_checkpoint_fixture_census(js: *mut MrtJs, out: *mut *const c_char) -> i32;
     fn mrt_js_checkpoint_fixture_addresses(js: *mut MrtJs, out: *mut usize) -> i32;
+    fn mrt_js_checkpoint_fixture_listener(js: *mut MrtJs, restore: i32, record: *mut CheckpointFixtureListener) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
     fn mrt_js_gc(js: *mut MrtJs);
@@ -410,6 +422,21 @@ impl Page {
         let mut out = [0; 4];
         let ok = unsafe { mrt_js_checkpoint_fixture_addresses(self.js, out.as_mut_ptr()) != 0 };
         ok.then_some(out)
+    }
+
+    /// Read the native listener corresponding to the checkpoint fixture's JS callback.
+    #[doc(hidden)]
+    pub fn checkpoint_fixture_listener(&mut self) -> Option<CheckpointFixtureListener> {
+        let mut record = CheckpointFixtureListener::default();
+        let ok = !self.host.bridge
+            && unsafe { mrt_js_checkpoint_fixture_listener(self.js, 0, &mut record) != 0 };
+        ok.then_some(record)
+    }
+
+    /// Attach a saved fixture listener to the staged JS graph.
+    #[doc(hidden)]
+    pub fn checkpoint_fixture_restore_listener(&mut self, mut record: CheckpointFixtureListener) -> bool {
+        !self.host.bridge && unsafe { mrt_js_checkpoint_fixture_listener(self.js, 1, &mut record) != 0 }
     }
 
     /// Run the timers due before `limit_ms` on the clock one per evaluation, so that the promise

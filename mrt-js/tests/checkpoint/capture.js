@@ -1,4 +1,4 @@
-(makeClosure => {
+((makeClosure, nativeListener) => {
   const debuggerInstance = new Debugger();
   const global = debuggerInstance.addDebuggee(target);
   const root = global.getOwnPropertyDescriptor("checkpointRoot").value;
@@ -7,6 +7,17 @@
   const records = [];
   const objectProto = global.getOwnPropertyDescriptor("Object").value
     .getOwnPropertyDescriptor("prototype").value;
+  const node = nativeListener ? root.getOwnPropertyDescriptor("node").value : null;
+
+  function properties(value) {
+    return value.getOwnPropertyNames().map(name => {
+      const desc = value.getOwnPropertyDescriptor(name);
+      if (!desc.writable || !desc.enumerable || !desc.configurable) {
+        throw new Error("unsupported property descriptor");
+      }
+      return [name, reference(desc.value)];
+    });
+  }
 
   function reference(value) {
     if (!(value instanceof Debugger.Object)) throw new Error("expected object reference");
@@ -21,16 +32,14 @@
       if (value.proto !== objectProto || value.getOwnPropertySymbols().length || !value.isExtensible()) {
         throw new Error("unsupported object");
       }
-      records[id] = {
-        kind: "object",
-        edges: value.getOwnPropertyNames().map(name => {
-          const desc = value.getOwnPropertyDescriptor(name);
-          if (!desc.writable || !desc.enumerable || !desc.configurable) {
-            throw new Error("unsupported property descriptor");
-          }
-          return [name, reference(desc.value)];
-        }),
-      };
+      records[id] = { kind: "object", edges: properties(value) };
+      break;
+    case "Node":
+      // The native capture checked the real listener holder. Its symbol is the sole own symbol.
+      if (value !== node || !value.isExtensible() || value.getOwnPropertySymbols().length !== 1) {
+        throw new Error("unsupported node reflector");
+      }
+      records[id] = { kind: "node", node: nativeListener.node, edges: properties(value) };
       break;
     case "ArrayBuffer": {
       if (value.getOwnPropertyNames().length || value.getOwnPropertySymbols().length) {
@@ -61,6 +70,13 @@
   }
 
   const rootId = reference(root);
+  const listener = nativeListener ? {
+    ...nativeListener,
+    target: reference(node),
+    callback: reference(root.getOwnPropertyDescriptor("update").value),
+    incumbent: "page-window",
+    type: "click",
+  } : null;
   debuggerInstance.removeAllDebuggees();
-  return JSON.stringify({ root: rootId, records });
+  return JSON.stringify({ root: rootId, records, listener });
 })
