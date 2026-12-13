@@ -32,6 +32,8 @@
   // (the runtime's own, which no page code has replaced yet)
   const brand = globalThis.__mrt.brands.brand;
   const restoreTimers = globalThis.__mrt.restoreTimers;
+  // (bridge.js's; a page without the bridge has no Blob)
+  const makeBlob = globalThis.__mrt.makeBlob;
 
   // A bootstrap object from its path.
   const hidden = {
@@ -67,6 +69,9 @@
     case types.set: return new Set();
     case types.weakmap: return new WeakMap();
     case types.weakset: return new WeakSet();
+    // a Blob or File (task e39c6), over its saved bytes
+    case types.blob: return makeBlob(Uint8Array.from(entry.bytes), entry.contentType, entry.name === null ? undefined : entry.name,
+      entry.lastModified === null ? 0 : entry.lastModified);
     default: return undefined;  // functions, environments and native objects: made below
     }
   });
@@ -356,6 +361,8 @@
     nesting: saved.nesting, timeout: saved.timeout, priority: saved.priority, order: saved.order,
     callback: saved.kind === "native" ? natives.abortTimeout(cells[saved.signal]) : value(saved.callback),
   }]));
+  // The window's blob: URLs (task e39c6), in the process's table.
+  for (const [url, bytes, type, origin] of graph.blobURLs) natives.blobURL(url, bytes, type, origin);
   // The tab's sessionStorage (task 0f662).
   for (const [origin, items] of graph.session) natives.sessionStorage(origin, items);
   // The made objects, for the runtime tables' step (tables.js), which the Rust loader runs next and

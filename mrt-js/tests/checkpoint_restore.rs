@@ -1443,6 +1443,9 @@ mod linux {
             assert_eq!([MUTATION_OBSERVER, MUTATION_RECORD].map(count), [2, 2], "observer records");
             let ce = &image["graph"]["customElements"];
             assert_eq!((ce["definitions"].as_array().unwrap().len(), ce["elements"].as_array().unwrap().len()), (1, 2), "custom elements");
+            // with the bridge: four Blobs and the two live blob: URLs (not the revoked one)
+            let urls = image["graph"]["blobURLs"].as_array().unwrap();
+            assert_eq!((count(BLOB), urls.len()), if bridged { (4, 2) } else { (0, 0) }, "blobs");
             println!("fresh-process scheduled checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
             if bridged {
                 continue;
@@ -1499,6 +1502,11 @@ mod linux {
             assert_eq!(changed("/graph/customElements/elements/0/1", json!(1)), "invalid graph");
             assert_eq!(changed("/graph/customElements/elements", json!([[1, 0]])), "invalid graph");
             assert_eq!(changed("/graph/customElements/definitions/0/1", json!(["s", "f"])), "invalid graph");
+            // blob: URLs: one of another origin than its URL says, a byte out of range, a URL twice
+            let url = json!(["blob:http://localhost:8000/x", [104, 105], "text/plain", "http://localhost:8000"]);
+            assert_eq!(changed("/graph/blobURLs", json!([["blob:http://other/x", [1], "", "http://localhost:8000"]])), "invalid graph");
+            assert_eq!(changed("/graph/blobURLs", json!([["blob:http://localhost:8000/x", [256], "", "http://localhost:8000"]])), "invalid graph");
+            assert_eq!(changed("/graph/blobURLs", json!([url, url])), "invalid graph");
         }
 
         // Ranges, traversal, selection and XML queries (task 67c73) across two fresh-process restores,

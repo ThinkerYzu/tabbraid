@@ -9021,6 +9021,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "mutationObservers", DebuggerGlobal_mutationObservers, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "customElementState", DebuggerGlobal_customElementState, 0, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "blobURLState", DebuggerGlobal_blobURLState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;

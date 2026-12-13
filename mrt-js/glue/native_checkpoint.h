@@ -605,6 +605,51 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
   return true;
 }
 
+// ---- blob: URLs (task e39c6) ----
+//
+// The process's blob: URL table holds a copy of each Blob's bytes. The page window's entries (owner
+// "": no worker's) that are not revoked are saved with their URL, bytes, type and origin; a revoked
+// one, findable for 5 s only by a load that parsed the URL before, is dropped.
+
+// blobURLState() in the debugger global: [[url, bytes (a Uint8Array), type, origin]...] of the window's
+// live entries, by URL. Reads only.
+static bool DebuggerGlobal_blobURLState(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  std::vector<std::pair<std::string, BlobURLEntry>> entries;
+  {
+    std::lock_guard<std::mutex> lock(sBlobURLMutex);
+    for (auto& [url, entry] : sBlobURLs) {
+      if (entry.owner.empty() && entry.revokedAt < 0) entries.emplace_back(url, entry);
+    }
+  }
+  std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a.first < b.first; });
+  JS::RootedValueVector list(cx);
+  for (auto& [url, entry] : entries) {
+    JS::RootedValueArray<4> item(cx);
+    JS::RootedObject bytes(cx, JS_NewUint8Array(cx, entry.bytes.size()));
+    if (!bytes) return false;
+    {
+      JS::AutoCheckCannotGC nogc;
+      bool shared;
+      size_t length;
+      uint8_t* data;
+      js::GetUint8ArrayLengthAndData(bytes, &length, &shared, &data);
+      if (length) memcpy(data, entry.bytes.data(), length);
+    }
+    item[1].setObject(*bytes);
+    if (!NewString(cx, url.data(), url.size(), item[0]) || !NewString(cx, entry.type.data(), entry.type.size(), item[2]) ||
+        !NewString(cx, entry.origin.data(), entry.origin.size(), item[3])) {
+      return false;
+    }
+    JSObject* array = JS::NewArrayObject(cx, item);
+    if (!array || !list.append(JS::ObjectValue(*array))) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, list);
+  if (!array) return false;
+  args.rval().setObject(*array);
+  return true;
+}
+
 // nativeState's description of `obj`, made in its realm (entered); null when it has no native record.
 static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandleObject result) {
   MrtJs* js = tJs;
@@ -1964,6 +2009,33 @@ static bool CheckpointNatives_elementDefinition(JSContext* cx, unsigned argc, JS
   return true;
 }
 
+// blobURL(url, bytes, type, origin): a live entry of the window's in the process's blob: URL table
+// (a "blob:" URL of `origin`, without a fragment; bytes an array of byte values).
+static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  std::string url, type, origin;
+  if (!args.get(0).isString() || !args.get(2).isString() || !args.get(3).isString() || !args.get(1).isObject() ||
+      !ArgUTF8(cx, args[0], url) || !ArgUTF8(cx, args[2], type) || !ArgUTF8(cx, args[3], origin) || origin.empty() ||
+      url.rfind("blob:" + origin + "/", 0) != 0 || url.find('#') != std::string::npos) {
+    return CheckpointFail(cx, "blob URL");
+  }
+  JS::RootedObject array(cx, &args[1].toObject());
+  uint32_t length;
+  if (!JS::GetArrayLength(cx, array, &length)) return false;
+  BlobURLEntry entry{{}, type, origin, ""};
+  entry.bytes.reserve(length);
+  JS::RootedValue v(cx);
+  for (uint32_t i = 0; i < length; i++) {
+    if (!JS_GetElement(cx, array, i, &v)) return false;
+    if (!v.isInt32() || v.toInt32() < 0 || v.toInt32() > 255) return CheckpointFail(cx, "blob URL bytes");
+    entry.bytes.push_back(uint8_t(v.toInt32()));
+  }
+  std::lock_guard<std::mutex> lock(sBlobURLMutex);
+  sBlobURLs[url] = std::move(entry);
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -2001,6 +2073,7 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("mutationRecord", CheckpointNatives_mutationRecord, 10, 0),
     JS_FN("defineElement", CheckpointNatives_defineElement, 11, 0),
     JS_FN("elementDefinition", CheckpointNatives_elementDefinition, 2, 0),
+    JS_FN("blobURL", CheckpointNatives_blobURL, 4, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

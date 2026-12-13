@@ -76,6 +76,30 @@
     if (s.log.slice(s.elementsFrom).join(",") !== "changed:parsed:n:1:2,connected:made") fail("custom element callbacks: " + s.log.slice(s.elementsFrom));
   }
 
+  // Blobs: their sizes, types, names and dates; with `last`, their bytes (read by tasks the test runs
+  // with the timers) and the blob: URLs, read by synchronous XHR
+  if (s.bridged) {
+    if (!(s.blob instanceof Blob) || s.blob instanceof File || s.blob.size !== 10 || s.blob.type !== "text/plain" ||
+        s.blob.note !== "blob expando" || !(s.file instanceof File) || s.file.name !== "a.txt" || s.file.size !== 11 ||
+        s.file.lastModified !== 1234567 || s.file.type !== "text/plain" || s.slice.size !== 4 || s.slice.type !== "" ||
+        s.empty.size !== 0 || s.empty.name !== "empty.bin" || typeof s.empty.lastModified !== "number") {
+      fail("blobs");
+    }
+    if (checkLast) {
+      s.texts = [];
+      for (const b of [s.blob, s.file, s.slice, s.empty]) b.text().then(t => s.texts.push(t));
+      const load = url => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", url, false);
+        try { xhr.send(); } catch (e) { return "error:" + e.name; }
+        return xhr.status + ":" + xhr.getResponseHeader("content-type") + ":" + xhr.responseText;
+      };
+      s.loads = [load(s.url), load(s.urlOnly), load(s.revoked)];
+      URL.revokeObjectURL(s.url);
+      s.loads.push(load(s.url));
+    }
+  }
+
   // Timers: none ran yet; ids are the source's
   if (s.log.slice(0, s.elementsFrom).some(entry => /^(frame|interval|t\d|timeout|string|cancelled)/.test(entry))) fail("a timer ran");
   const ids = [s.frame, s.interval, s.t2, s.t2b, s.cancelled, s.string, s.t1];

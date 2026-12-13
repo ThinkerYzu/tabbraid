@@ -205,6 +205,12 @@
     })();
     if (!brandEnv) throw new Error("runtime brands not found");
     const brandsRaw = brandEnv.getVariable("brands").unsafeDereference();
+    // bridge.js's reader of a Blob's state (task e39c6); none on a page without the bridge
+    const blobStateRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "blobState") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
+    })();
     const ifaceRaw = brandEnv.getVariable("interfaceOfPrototype").unsafeDereference();
     // The prototype `object` was branded with, or undefined.
     const brandOf = object => {
@@ -392,6 +398,9 @@
     // A plain object: page data, or an object a JS-written interface made (branded), saved only if
     // its interface's rule says so, with its brand and its listener list (an EventTarget's).
     function objectRecord(object) {
+      // a Blob or File (task e39c6), whose bytes are in a private field: bridge.js's blobState
+      const blob = blobStateRaw ? blobStateRaw(object.unsafeDereference()) : null;
+      if (blob !== null) return blobRecord(object, blob);
       const brand = brandOf(object);
       const native = object.getOwnPropertySymbols().length ? nativeOf(object) : null;
       if (brand === undefined) {
@@ -410,6 +419,21 @@
       result.brand = value(brand);
       if (native && native.listeners) listRecord(["r", ids.get(object)], native);
       return result;
+    }
+
+    // A Blob or File (task e39c6): its bytes, type, and a File's name and date, made again by
+    // bridge.js's makeBlob; its own properties and prototype as an object's.
+    function blobRecord(object, state) {
+      const [bytes, contentType, name, lastModified] = Array.from(state);
+      const view = Array.from(bytes);
+      if (view.length > limits.buffer) throw new Error("Blob too large");
+      if (typeof contentType !== "string" || contentType.length > limits.name || (name !== undefined && typeof name !== "string") ||
+          (name !== undefined && name.length > limits.string) || !Number.isFinite(lastModified)) {
+        throw new Error("Blob state");
+      }
+      if (object.getOwnPropertySymbols().length) throw later("symbol-keyed property of a Blob");
+      return Object.assign(common(object, types.blob), { bytes: view, contentType, name: name === undefined ? null : name,
+        lastModified: name === undefined ? null : lastModified });
     }
 
     function record(object) {
@@ -1086,6 +1110,16 @@
       }),
     };
     if (customElements.elements.length > limits.entries) throw new Error("too many entries");
+    // The window's live blob: URLs (task e39c6): the process table's entries this window made.
+    const blobURLs = Array.from(blobURLState(), entry => {
+      const [url, bytes, type, origin] = Array.from(entry);
+      const view = Array.from(bytes);
+      if (view.length > limits.buffer || url.length > limits.string || type.length > limits.name || origin.length > limits.name) {
+        throw new Error("blob URL too large");
+      }
+      return [url, view, type, origin];
+    });
+    if (blobURLs.length > limits.entries) throw new Error("too many entries");
     // The mutation observers the runtime holds (they observe a node), which the page may not reach.
     for (const observer of Array.from(mutationObservers())) reference(debuggee(observer));
     // The window's listeners: the only symbol-keyed global the page may add is their holder.
@@ -1215,7 +1249,7 @@
     // (after the runtime check, which names live connections, whose polls are such tasks)
     if (runtimeTasks.length) throw new Error("pending runtime task (task " + tasks.runtime + ")");
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements },
+      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

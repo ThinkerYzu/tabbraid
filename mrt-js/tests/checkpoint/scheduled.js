@@ -20,6 +20,10 @@
 // document is upgraded by define(), and one made by createElement is detached; a third name is used
 // in the document but never defined (it stays undefined).
 //
+// Blobs (with the bridge only: a page without it has no Blob): a Blob with an expando, a File over it
+// with a name and date, a slice, an empty File, and blob: URLs: one of the File, one revoked, and one
+// whose Blob only the URL table keeps.
+//
 // Timers (scheduled.arm, called once the document has loaded, so the load's timer runs leave them
 // pending): an animation frame, an interval that clears itself after two runs, two timeouts with one
 // delay (queue order), one with an argument, one to be cleared by its id, a string handler,
@@ -81,6 +85,21 @@ var scheduled = { bridged: typeof getSelection === "function", log: [] };
   customElements.define("x-counter", scheduled.Counter);
   scheduled.detached = document.createElement("x-counter");
   scheduled.detached.setAttribute("id", "made");
+
+  if (scheduled.bridged) {
+    // (byte parts: a string part is encoded by TextEncoder, whose first use makes prelude.js's lazy
+    // group, which the runtime rules refuse: task b7da4)
+    const bytes = text => Uint8Array.from(text, c => c.charCodeAt(0));
+    scheduled.blob = new Blob([bytes("hello "), bytes("blob")], { type: "Text/Plain" });
+    scheduled.blob.note = "blob expando";
+    scheduled.file = new File([scheduled.blob, bytes("!")], "a.txt", { type: "text/plain", lastModified: 1234567 });
+    scheduled.slice = scheduled.blob.slice(6);
+    scheduled.empty = new File([], "empty.bin");
+    scheduled.url = URL.createObjectURL(scheduled.file);
+    scheduled.revoked = URL.createObjectURL(scheduled.blob);
+    URL.revokeObjectURL(scheduled.revoked);
+    scheduled.urlOnly = URL.createObjectURL(new Blob([bytes("only in the table")], { type: "text/x-only" }));
+  }
 }
 scheduled.arm = () => {
   const log = what => scheduled.log.push(what);

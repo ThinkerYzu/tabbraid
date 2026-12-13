@@ -288,6 +288,9 @@ pub mod types {
     /// A compiled event handler content attribute (task 994bc): its element, `with` scope objects,
     /// name, argument names, body and URL, compiled again by the loader; prototype and own properties.
     pub const HANDLER_FUNCTION: u16 = 12;
+    /// A Blob or File (task e39c6; bridge.js's, its bytes in a private field): its bytes, type, a
+    /// File's name and date, prototype and own properties.
+    pub const BLOB: u16 = 13;
     /// An Attr: attached (its element) or detached (its document, names and value).
     pub const ATTR: u16 = 24;
     pub const DOM_IMPLEMENTATION: u16 = 25;
@@ -687,6 +690,7 @@ fn record_types() -> Value {
         "weakmap": types::WEAK_MAP,
         "weakset": types::WEAK_SET,
         "handlerFunction": types::HANDLER_FUNCTION,
+        "blob": types::BLOB,
         "attr": types::ATTR,
         "implementation": types::DOM_IMPLEMENTATION,
         "DOMParser": types::DOM_PARSER,
@@ -1679,6 +1683,20 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     return Err(invalid());
                 }
             }
+            types::BLOB => {
+                with_object(record)?;
+                let bytes = record["bytes"].as_array().ok_or_else(invalid)?;
+                let file = !record["name"].is_null();
+                if bytes.len() > MAX_BUFFER_BYTES
+                    || !bytes.iter().all(|b| b.as_u64().is_some_and(|b| b <= 255))
+                    || (file && !record["lastModified"].as_f64().is_some_and(f64::is_finite))
+                    || (!file && !record["lastModified"].is_null())
+                {
+                    return Err(invalid());
+                }
+                text(&record["contentType"], MAX_NAME_BYTES, false)?;
+                text(&record["name"], MAX_STRING_BYTES, true)?;
+            }
             types::ARRAY_BUFFER => {
                 let bytes = record["bytes"].as_array().ok_or_else(invalid)?;
                 if bytes.len() > MAX_BUFFER_BYTES || !bytes.iter().all(|b| b.as_u64().is_some_and(|b| b <= 255)) {
@@ -1970,6 +1988,22 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         let node = pair[0].as_u64().filter(|&n| n > last && n <= u64::from(u32::MAX)).ok_or_else(invalid)?;
         last = node;
         pair[1].as_u64().filter(|&i| (i as usize) < definitions.len()).ok_or_else(invalid)?;
+    }
+
+    // The window's blob: URLs (task e39c6): [url, bytes, type, origin], each URL once.
+    let urls = graph["blobURLs"].as_array().filter(|u| u.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut seen = HashSet::new();
+    for entry in urls {
+        let e = entry.as_array().filter(|e| e.len() == 4).ok_or_else(invalid)?;
+        let url = e[0].as_str().filter(|u| u.starts_with("blob:") && u.len() <= MAX_STRING_BYTES && seen.insert(*u)).ok_or_else(invalid)?;
+        let _ = url;
+        let bytes = e[1].as_array().filter(|b| b.len() <= MAX_BUFFER_BYTES).ok_or_else(invalid)?;
+        if !bytes.iter().all(|b| b.as_u64().is_some_and(|b| b <= 255)) {
+            return Err(invalid());
+        }
+        if !e[2].as_str().is_some_and(|t| t.len() <= MAX_NAME_BYTES) || !e[3].as_str().is_some_and(|o| !o.is_empty() && o.len() <= MAX_NAME_BYTES) {
+            return Err(invalid());
+        }
     }
 
     // The page's timers (task e39c6): {next, list: [[id, saved]...]}, ids rising below `next`; each

@@ -9180,7 +9180,9 @@
     if (typeof v !== "object" && typeof v !== "function") throw new TypeError(`${what} can't be converted to a dictionary.`);
     return v;
   };
-  const toUSVString = v => new TextDecoder().decode(new TextEncoder().encode(`${v}`));
+  // (lone surrogates to U+FFFD, as WebIDL's USVString; a leading U+FEFF stays. Not through
+  // TextEncoder, whose first use makes prelude.js's lazy group, runtime state a checkpoint refuses)
+  const toUSVString = v => `${v}`.toWellFormed();
   // long long, and [Clamp] long long (rounded half to even)
   const toLongLong = v => { const n = Number(v); return numberIsFinite(n) ? Number(BigInt.asIntN(64, BigInt(mathTrunc(n)))) : 0; };
   const toClampedLongLong = v => {
@@ -9344,6 +9346,21 @@
   }
   define(global, "Blob", Blob);
   define(global, "File", File);
+  // A persistent checkpoint's Blobs and Files (task e39c6, src/checkpoint): what one holds, for the
+  // writer ([bytes, type, a File's name or undefined, its lastModified]; null for anything that is no
+  // Blob), and a new one over saved bytes, for the loader. Run no page code.
+  global.__mrt.blobState = v => {
+    const impl = blobImplOf(v);
+    if (!impl) return null;
+    return [readBlobImpl(impl), impl.contentType, impl.isFile ? impl.name : undefined, impl.isFile ? impl.getLastModified() : 0];
+  };
+  global.__mrt.makeBlob = (bytes, type, name, lastModified) => {
+    const memory = new MemoryBlobImpl(bytes, type);
+    if (name === undefined) return createBlob(memory);
+    const impl = new MultipartBlobImpl(bytes.length ? [memory] : [], type, name);
+    impl.setLastModified(lastModified);
+    return createBlob(impl);
+  };
   pairIterable(FormData, "FormData", o => o._list);
   define(global, "FormData", FormData);
 
