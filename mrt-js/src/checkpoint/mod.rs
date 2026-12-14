@@ -61,7 +61,7 @@ mod slots;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 34;
+pub const FORMAT_VERSION: u64 = 35;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 42;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -1220,7 +1220,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::DOM_EXCEPTION, "DOMExceptionState", true, Policy::Save),
     // The page realm's bootstrap. A reference to the window is the path ["%Window%"] (a frame
     // window's ["%Window%"] with its realm, task 5da5c); its listener list is saved. RealmBindings'
-    // interfaces are bootstrap paths, those made after the baseline checked by hash on restore. Each
+    // interfaces are bootstrap paths; those made after the baseline are checked on restore, by their
+    // state as made when the window recorded one (task b9d00), else by their hash. Each
     // frame window makes one of each again (admit).
     rebuild(16, "Window", Some(1)),
     // The census names the WindowProxy apart from the class it shares with scripted proxies.
@@ -1761,6 +1762,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
             "base": captured.base,
             "lazy": result["bootstrap"]["lazy"],
             "hashes": result["bootstrap"]["hashes"],
+            "made": result["bootstrap"]["made"],
         },
         "graph": null,
         // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
@@ -1896,7 +1898,8 @@ pub(crate) fn capture_worker(page: &mut Page) -> Result<Value, Error> {
     let captured = capture(page, true)?;
     let result = captured.result;
     Ok(json!({
-        "bootstrap": { "base": captured.base, "lazy": result["bootstrap"]["lazy"], "hashes": result["bootstrap"]["hashes"] },
+        "bootstrap": { "base": captured.base, "lazy": result["bootstrap"]["lazy"], "hashes": result["bootstrap"]["hashes"],
+            "made": result["bootstrap"]["made"] },
         "graph": result["graph"],
     }))
 }
@@ -1918,6 +1921,8 @@ struct Image {
     base: String,
     lazy: Value,
     hashes: Value,
+    /// (task b9d00) the lazy names the source recorded as made, and the hash each had then
+    made: Value,
     /// The validated graph's JSON in the loader's form (slots.rs), for restore.js.
     graph: Vec<u8>,
     /// Names of the global lexical bindings, to declare before the graph is made.
@@ -2095,11 +2100,12 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
     let script = format!(
         "(() => {{ const t0 = Date.now(); const made = JSON.parse(({BASELINE})({BOOTSTRAP}, {RUNTIME})); const t1 = Date.now(); \
          const lazy = {}; lazy.forEach(makeInterface); \
-         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}, {CLASSES}, {runtime_files}); const t2 = Date.now(); \
+         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}, {}, {CLASSES}, {runtime_files}); const t2 = Date.now(); \
          const applied = check === 'ok' && ({APPLY})({RUNTIME}, made.base, {}); \
          return JSON.stringify({{base: made.base, runtime: made.runtime, check, applied, ms: [t1 - t0, t2 - t1, Date.now() - t2]}}); }})()",
         image.lazy,
         image.hashes,
+        image.made,
         json!(image.sources),
         image.runtime
     );
@@ -2161,13 +2167,14 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         }
         let script = format!(
             "(() => {{ target.__mrt.frameNavigated({}); const made = {}; const lazy = {}; lazy.forEach(makeInterface); \
-             const check = ({CHECK})({BOOTSTRAP}, made, lazy, {}, [], {CLASSES}, {runtime_files}); \
+             const check = ({CHECK})({BOOTSTRAP}, made, lazy, {}, {}, [], {CLASSES}, {runtime_files}); \
              const applied = check === 'ok' && ({APPLY})({RUNTIME}, made, {}); \
              return JSON.stringify({{check, applied}}); }})()",
             json!(frame.url),
             spec["base"],
             frame.lazy,
             frame.hashes,
+            frame.made,
             frame.window.runtime
         );
         let result: Value =
@@ -2412,6 +2419,7 @@ fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Va
     {
         return Err(Rejected("incompatible bootstrap"));
     }
+    let made = made_hashes(&bootstrap["made"], lazy).ok_or(Rejected("incompatible bootstrap"))?;
     let checked = validate_graph(&graph.rest, graph.records.as_deref())?;
     restore_lap("open_check");
     // (task 5da5c) the frame windows: one per frame state, each a frame element's window with its own
@@ -2467,6 +2475,7 @@ fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Va
         base,
         lazy: Value::Array(lazy.clone()),
         hashes: Value::Object(hashes.clone()),
+        made,
         graph,
         lexicals: checked.lexicals,
         consts: checked.consts,
@@ -2511,7 +2520,19 @@ struct FrameChecked {
     url: String,
     lazy: Value,
     hashes: Value,
+    made: Value,
     window: WindowChecked,
+}
+
+/// (task b9d00) A bootstrap's `made`: an object of names among `lazy`, each with a hash (16 hex
+/// digits, bootstrap.js's); None when it is anything else.
+fn made_hashes(made: &Value, lazy: &[Value]) -> Option<Value> {
+    let made = made.as_object()?;
+    let ok = made.iter().all(|(name, hash)| {
+        lazy.iter().any(|l| l.as_str() == Some(name.as_str()))
+            && hash.as_str().is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    ok.then(|| Value::Object(made.clone()))
 }
 
 /// A runtime slot's rule name: its key without its scope's line and depth (capture.js ruleKey).
@@ -4401,6 +4422,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         }) {
             return Err(invalid());
         }
+        let made = made_hashes(&frame["bootstrap"]["made"], lazy).ok_or_else(invalid)?;
         match &frame["selection"] {
             Value::Null => {}
             Value::Object(selection) => {
@@ -4414,7 +4436,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
             }
             _ => return Err(invalid()),
         }
-        frame_states.push(FrameChecked { url: url.to_string(), lazy: Value::Array(lazy.clone()), hashes: Value::Object(hashes.clone()), window: checked });
+        frame_states.push(FrameChecked { url: url.to_string(), lazy: Value::Array(lazy.clone()), hashes: Value::Object(hashes.clone()), made, window: checked });
     }
     // The event handler tables (task 994bc): [target, [[name, kind, payload]...]], each target once (a
     // node, an EventTarget, an object an EventTarget constructor branded, or the window), each name

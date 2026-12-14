@@ -24,6 +24,9 @@
   if (parseFloat("1.5") !== 3 || p.originalParseFloat("1.5") !== 1.5) fail("parseFloat");
   if ("escape" in globalThis || typeof unescape !== "function") fail("escape");
   if (location.expando.n !== 1 || history.expando !== 2) fail("Location and History expandos");
+  // (task b9d00) the interfaces made after the baseline, with their changes
+  if (CSSStyleProperties.prototype.late1() !== 1 || document.createElement("dialog").late2() !== 2 ||
+      document.createRange().late3 !== 3 || typeof Range.prototype.setStart !== "function") fail("interfaces made after the baseline");
   // the runtime still works over the changed built-ins
   if (document.createElement("div").tagName !== "DIV" || [3, 1, 2].sort().join() !== "1,2,3") fail("runtime");
 }

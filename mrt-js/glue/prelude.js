@@ -231,6 +231,9 @@
   // "getter" or "accessor"; `piece` the index __mrt.pieceMember gets.
   const lazyMemberNative = !isWorker ? global.__mrtLazyMember : null;
   if (!isWorker) delete global.__mrtLazyMember;
+  // (task b9d00) a checkpoint's record of a lazy group as made (CheckpointMade in native_checkpoint.h)
+  const checkpointMade = !isWorker ? global.__mrtCheckpointMade : null;
+  if (!isWorker) delete global.__mrtCheckpointMade;
   const lazyMember = (proto, name, kind, length, piece) => { for (const f of lazyMemberNative(proto, name, kind, length, piece)) nativeMembers.add(f); };
 
   // CSS animations and transitions (B81, ca52c) run in the style engine on the documents' animation
@@ -1581,6 +1584,8 @@
         const d = objectGetOwnPropertyDescriptor(global, name);
         if (d !== undefined && typeof d.value === "function" && nameInterface(d.value) !== d.value) replaceInterfaceObjects(global);
       }
+      // (task b9d00) the group as made, for a checkpoint of a window that made it after its baseline
+      if (checkpointMade) checkpointMade(names);
     };
     for (const name of names) {
       ownRealm.lazy[name] = ensure;

@@ -2824,7 +2824,10 @@ mod linux {
             let builtins = image["graph"]["builtins"].as_array().unwrap();
             let paths: Vec<String> = builtins.iter().map(|b| b["path"].to_string()).collect();
             for expected in [r#"["Math"]"#, r#"["Function","prototype"]"#, r#"["Function","prototype","toString"]"#, r#"["Array","prototype"]"#,
-                r#"["String","prototype"]"#, r#"["Reflect"]"#, r#"["%Location%"]"#, r#"["%History%"]"#, r#"["%Window%"]"#] {
+                r#"["String","prototype"]"#, r#"["Reflect"]"#, r#"["%Location%"]"#, r#"["%History%"]"#, r#"["%Window%"]"#,
+                // (task b9d00) interfaces the page made after its baseline: a lazy name, an HTML element
+                // interface, a lazy group's
+                r#"["CSSStyleProperties","prototype"]"#, r#"["HTMLDialogElement","prototype"]"#, r#"["Range","prototype"]"#] {
                 assert!(paths.iter().any(|p| p == expected), "no change of {expected}: {paths:?}");
             }
             // The image with the change of `path` edited by `edit`, written to `first`.
@@ -2850,6 +2853,16 @@ mod linux {
                 let defined = c["props"][0][0].clone();
                 c.insert("deleted".into(), json!([defined]));
             }), "invalid graph");
+            // (task b9d00) a name listed as made that is not among the names made since (refused as the
+            // image is read), and a name made after the baseline whose state as made differs from the
+            // fresh window's (refused by the loader's check, after the bridge loaded)
+            for (name, driven) in [("Math", false), ("Range", true)] {
+                let mut tampered = image.clone();
+                tampered["bootstrap"]["made"][name] = json!("0000000000000000");
+                write_image(&first, &tampered);
+                let line = if driven { run_driven("restore", &first, None) } else { run("restore", &first, None) };
+                assert_eq!(line.trim(), "incompatible bootstrap", "made {name}");
+            }
         }
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("patched") {
             return;
@@ -3544,9 +3557,18 @@ mod linux {
         let image: Value = read_image(&script);
         let lazy = image["bootstrap"]["lazy"].as_array().unwrap();
         assert!(lazy.iter().any(|name| name == "HTMLButtonElement") && lazy.iter().any(|name| name == "Intl"), "{lazy:?}");
+        // (task b9d00) the interface was recorded as made: its hash then is what the loader checks
+        let made = image["bootstrap"]["made"].as_object().unwrap();
+        assert!(made.contains_key("HTMLButtonElement"), "{made:?}");
         let mut changed = image.clone();
-        changed["bootstrap"]["hashes"]["HTMLButtonElement"] = json!("0000000000000000");
+        changed["bootstrap"]["made"]["HTMLButtonElement"] = json!("0000000000000000");
         rejects(&changed, "incompatible bootstrap");
+        // and a name made without such a record is checked by its hash
+        if let Some(name) = lazy.iter().filter_map(Value::as_str).find(|name| !made.contains_key(*name)) {
+            let mut changed = image.clone();
+            changed["bootstrap"]["hashes"][name] = json!("0000000000000000");
+            rejects(&changed, "incompatible bootstrap");
+        }
         let records = image["graph"]["records"].as_array().unwrap();
         let changed = |pointer: &str, value: Value| {
             let mut changed = image.clone();

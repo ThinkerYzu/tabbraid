@@ -12,8 +12,9 @@
 // Each seed also gets a hash of its table entries' own properties: key, attributes, and a tag of
 // the value (primitives as text, objects by class, functions also as native or script and by
 // name). A page that changes a built-in changes its seed's hash. (Since task 15e1b a save finds what
-// the page changed through the baseline's store, baseline.js, and saves it; the hashes still check
-// the names made after the baseline, which the loader makes again.)
+// the page changed through the baseline's store, baseline.js, and saves it; since task b9d00 a name
+// made after the baseline is compared with its state as made, readMade below, and the hashes check only
+// the names made without such a record, which the loader makes again.)
 //
 // A seed global that does not exist yet (a standard class the global makes on first use) is left
 // out, so building the table makes nothing; the names in `force` are made and added. A seed that is
@@ -249,5 +250,76 @@ bootstrapTable.lines = lines;
 // (task 15e1b) one object's lines as one hash, in the key order of `lines`
 bootstrapTable.linesHash = object => hash(Object.keys(object).sort().map(key => key + " " + object[key]).join("\n"));
 bootstrapTable.symbolKey = symbolKey;
+// (task b9d00) The built-in globals a window made after its baseline, from the records CheckpointMade
+// keeps (checkpointMade(global): layout in native_checkpoint.h), `global` the window's Debugger.Object:
+// per name, its objects in walk order (an object's first record only), their paths (a getter's
+// segment ["get", key], a value under a well-known symbol's ["@@", name]), their properties as made
+// ({proxy, proto, extensible, props: [[key, flags, value or getter, setter]]}), and a hash of that
+// state, by the same lines as the table's hashes. [] for undefined.
+bootstrapTable.readMade = (records, global) => {
+  const out = [];
+  if (records === undefined) return out;
+  const wrap = v => v !== null && (typeof v === "object" || typeof v === "function") ? global.makeDebuggeeValue(v) : v;
+  const tag = value => !(value instanceof Debugger.Object) ?
+    (typeof value === "symbol" ? "symbol:" + String(value.description) : typeof value + ":" + String(value)) :
+    !value.callable ? "object:" + value.class : "function:" + (value.script ? "script:" : "native:") + value.name;
+  const keyText = key => typeof key === "symbol" ? "@@" + String(key.description) : JSON.stringify(String(key));
+  const flagText = flags => (flags & 1 ? "w" : "") + (flags & 2 ? "e" : "") + (flags & 4 ? "c" : "");
+  const parts = ["get", "set", "@@", "get@@", "set@@"];
+  for (let r = 0; r < records.length; r++) {
+    const list = records[r];
+    const length = list.length;
+    const name = list[0];
+    const objects = [], paths = [], copies = [], kept = [], seen = new Set();
+    let at = 1;
+    while (at < length) {
+      const object = wrap(list[at]), parent = list[at + 1], kind = list[at + 2], segment = list[at + 3];
+      const proto = wrap(list[at + 4]), extensible = list[at + 5], count = list[at + 6];
+      at += 7;
+      const props = [];
+      for (let k = 0; k < count; k++, at += 4) props.push([typeof list[at] === "number" ? String(list[at]) : list[at], list[at + 1], wrap(list[at + 2]), wrap(list[at + 3])]);
+      if (seen.has(object) || (parent >= 0 && kept[parent] < 0)) {
+        kept.push(-1);
+        continue;
+      }
+      seen.add(object);
+      kept.push(objects.length);
+      paths.push(parent < 0 ? [name] : paths[kept[parent]].concat([kind === 0 ? String(segment) : [parts[kind - 1], segment]]));
+      objects.push(object);
+      copies.push({ proxy: count < 0, proto, extensible, props });
+    }
+    const lines = [];
+    copies.forEach((copy, i) => {
+      if (copy.proxy) {
+        lines.push(JSON.stringify(paths[i]) + " proxy");
+        return;
+      }
+      lines.push(JSON.stringify(paths[i]) + " " + objects[i].class + " " + copy.extensible + " " + tag(copy.proto));
+      lines.push(...copy.props.map(([key, flags, a, b]) => " " + keyText(key) + " " + flagText(flags) + " " +
+        (flags & 8 ? "get " + tag(a) + " set " + tag(b) : tag(a))).sort());
+    });
+    out.push({ name, objects, paths, copies, hash: hash(lines.join("\n")) });
+  }
+  return out;
+};
+// (task b9d00) Whether `object` (a Debugger.Object) differs from `copy`, its state as made
+// (readMade): its prototype, extensibility, or any own property's key, attributes or value (by
+// identity). A proxy is not compared.
+bootstrapTable.madeChanged = (object, copy) => {
+  if (copy.proxy) return false;
+  if (object.proto !== copy.proto || object.isExtensible() !== copy.extensible) return true;
+  const keys = object.getOwnPropertyNames().concat(object.getOwnPropertySymbols());
+  if (keys.length !== copy.props.length) return true;
+  const made = new Map(copy.props.map(prop => [prop[0], prop]));
+  for (const key of keys) {
+    const prop = made.get(key);
+    const desc = object.getOwnPropertyDescriptor(key);
+    if (!prop || !desc) return true;
+    const accessor = !("value" in desc);
+    const flags = (desc.writable && !accessor ? 1 : 0) | (desc.enumerable ? 2 : 0) | (desc.configurable ? 4 : 0) | (accessor ? 8 : 0);
+    if (flags !== prop[1] || (accessor ? desc.get !== prop[2] || desc.set !== prop[3] : !Object.is(desc.value, prop[2]))) return true;
+  }
+  return false;
+};
 return bootstrapTable;
 })()

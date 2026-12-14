@@ -322,7 +322,7 @@
     });
     // Seeds: those the baseline hashed, in its order, then those made since (standard classes the
     // page first used, interfaces it resolved). The image lists the latter; restore makes them on
-    // the fresh page and compares their hashes.
+    // the fresh page and compares their hashes, or their state as made (`made` below, task b9d00).
     const seeds = baseline.names.filter(name => name in baseline.hashes && !resolved.includes(name));
     const raw = global.unsafeDereference();
     const late = baseline.names.filter(name => !(name in baseline.hashes) && isDefined(raw, name))
@@ -364,11 +364,35 @@
     const lines = bootstrapTable.lines(global, identity, false, symbolKey, windowKeys);
     const windowChanged = windowKeys.filter(name => lines[JSON.stringify(name)] !== meta.window[JSON.stringify(name)]);
     const table = new Map(objects.map((object, i) => [object, paths[i]]));
-    const madeLater = new Set(lazy);
+    // (task b9d00) The built-in globals the window recorded as made (CheckpointMade): one whose name
+    // still holds the object it recorded is compared as the baseline's objects are, against its state
+    // as made, so the page's changes to it are saved, and its objects are named by their paths then
+    // (the original of a method the page wrapped too); the image lists its hash as made (`made`),
+    // which the loader's check compares with the fresh window's own record. A name made without one
+    // (a class the engine made itself, an object made once) is still compared whole by its hash at
+    // restore.
+    const made = {};
+    for (const record of bootstrapTable.readMade(checkpointMade(raw), global)) {
+      const desc = lazy.includes(record.name) && global.getOwnPropertyDescriptor(record.name);
+      if (!desc || desc.value !== record.objects[0]) continue;
+      made[record.name] = record.hash;
+      record.objects.forEach((object, i) => {
+        if (bootstrapTable.madeChanged(object, record.copies[i])) changed.push({ object, path: record.paths[i], typesOnly: false });
+        if (!table.has(object)) table.set(object, record.paths[i]);
+        // (a unique symbol of the runtime's, a key the fresh window makes again)
+        for (const [key] of record.copies[i].props) {
+          if (typeof key === "symbol" && Symbol.keyFor(key) === undefined && !symbols.includes(key) &&
+              !Object.getOwnPropertyNames(Symbol).some(name => Symbol[name] === key)) {
+            symbols.push(key);
+          }
+        }
+      });
+    }
+    const madeLater = new Set(lazy.filter(name => !(name in made)));
     for (const [object, path] of current.table) {
       if (!table.has(object) && madeLater.has(current.seedOf.get(object))) table.set(object, path);
     }
-    return { table, hashes, lazy, added, late, changed, windowChanged, symbols };
+    return { table, hashes, lazy, made, added, late, changed, windowChanged, symbols };
     }
 
     // Node IDs of the live reflectors and the preserved Attrs, staged by the native writer hook.
@@ -4129,14 +4153,14 @@
     const frames = realms.slice(1).map(realm => ({ globals: realm.globals, lexicals: realm.lexicals, runtime: realm.runtime,
       clock: realm.clock, tables: realm.tables, selection: realm.selectionState, url: realm.frameURL, name: realm.name,
       history: realm.history, focus: realm.focus, builtins: realm.builtins,
-      bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
+      bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])), made: realm.made } }));
     const shapes = compact(records);
     return {
       graph: { records, shapes, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
         resizeObservers, intersectionObservers, webTasks, animations,
         frames, name: realms[0].name, history: realms[0].history, builtins: realms[0].builtins, focus: realms[0].focus, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
-      bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
+      bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])), made: realms[0].made },
       counts,
     };
   }

@@ -694,6 +694,192 @@ static bool DebuggerGlobal_checkpointStore(JSContext* cx, unsigned argc, JS::Val
   return true;
 }
 
+// (task b9d00) Window `global` just made the built-in globals `names` after its checkpoint baseline: an
+// interface or a standard class first named, or a lazy group, from the places that make one and
+// return to the code that named it (Global_resolve, DefineNativeInterfaceName, the lazy names of
+// native_interfaces.h, EnsureHTMLInterface, prelude.js's lazyGlobals). Each name not recorded yet
+// whose global is an object gets a record of its objects as made, which is how a fresh window makes
+// them: a save compares the page's objects against it to find what the page changed (capture.js),
+// as it compares the baseline's built-ins against the baseline's store, and the loader's check
+// compares the fresh window's own record against the source's.
+//
+// The records are kept, out of the page's reach, in an array in the global's SLOT_CHECKPOINT_MADE
+// (checkpointMade in the debugger global), one array per name: [name, then one record per object,
+// in bootstrapTable's walk order from that seed]. A record is [object, parent (the index of the
+// record its path extends, -1 for the seed), segment kind (0 a property, 1 its getter, 2 its setter,
+// 3 a value under a well-known symbol, 4 and 5 such a getter and setter), segment (a key, or the
+// symbol's name), prototype, extensible, count (-1 for a proxy), then for each own property: key,
+// flags (1 writable, 2 enumerable, 4 configurable, 8 an accessor), value or getter, setter]. The walk
+// is bootstrapTable's: the seed, its own values, and its `prototype`'s (with Intl's and Temporal's
+// constructors and their prototypes); and, for each of those, values under well-known symbol keys,
+// as baseline.js adds them. An object may come again; the reader takes its first record. Only
+// property descriptors are read: no page code runs.
+//
+// Nothing when the window has no checkpoint store (no baseline yet, or the page is not opted in),
+// with an exception pending, or while a record is being made.
+static thread_local bool sCheckpointMadeRunning = false;
+static bool CheckpointMadeRecord(JSContext* cx, JS::HandleObject global, const std::string& name, JS::HandleObject seed,
+                                 JS::MutableHandleObject out) {
+  JS::RootedObject list(cx, JS::NewArrayObject(cx, 0));
+  if (!list) return false;
+  uint32_t at = 0;
+  auto push = [&](JS::HandleValue v) { return JS_SetElement(cx, list, at++, v); };
+  JS::RootedValue v(cx);
+  if (!NewString(cx, name.data(), name.size(), &v) || !push(v)) return false;
+  // the walk's queue: each object with its record's parent, segment, path length and whether its own
+  // values are walked; `symbols`: whether its values under well-known symbols are added
+  struct Item { int parent; int kind; int length; bool expand; bool symbols; };
+  JS::RootedVector<JSObject*> objects(cx);
+  JS::RootedVector<JS::Value> segments(cx);
+  std::vector<Item> items;
+  if (!objects.append(seed) || !segments.append(v)) return false;
+  items.push_back({-1, 0, 1, true, true});
+  bool namespaced = name == "Intl" || name == "Temporal";
+  JS::RootedObject obj(cx), proto(cx), fn(cx);
+  JS::RootedIdVector ids(cx);
+  JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
+  JS::RootedValue key(cx), a(cx), b(cx), segment(cx);
+  for (size_t i = 0; i < items.size(); i++) {
+    if (i > 20000) return true;  // (bounded: an interface has far fewer)
+    Item item = items[i];
+    obj = objects[i];
+    segment = segments[i];
+    v.setObject(*obj);
+    if (!push(v)) return false;
+    JS::RootedValue n(cx, JS::Int32Value(item.parent));
+    if (!push(n)) return false;
+    n.setInt32(item.kind);
+    if (!push(n) || !push(segment)) return false;
+    if (js::IsProxy(obj)) {
+      a.setNull();
+      n.setInt32(-1);
+      if (!push(a) || !push(a) || !push(n)) return false;
+      continue;
+    }
+    bool extensible = false;
+    if (!JS_GetPrototype(cx, obj, &proto) || !JS_IsExtensible(cx, obj, &extensible)) return false;
+    a = proto ? JS::ObjectValue(*proto) : JS::NullValue();
+    b.setBoolean(extensible);
+    ids.clear();
+    if (!push(a) || !push(b) || !js::GetPropertyKeys(cx, obj, JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS, &ids)) return false;
+    n.setInt32(int32_t(ids.length()));
+    if (!push(n)) return false;
+    for (size_t k = 0; k < ids.length(); k++) {
+      JS::RootedId id(cx, ids[k]);
+      if (!JS_GetOwnPropertyDescriptorById(cx, obj, id, &desc)) return false;
+      key = id.isSymbol() ? JS::SymbolValue(id.toSymbol()) : JS::UndefinedValue();
+      if (!id.isSymbol() && !JS_IdToValue(cx, id, &key)) return false;
+      if (desc.isNothing()) {
+        // (gone while read: recorded as an undefined data property, which no fresh one is)
+        a.setUndefined();
+        n.setInt32(0);
+        if (!push(key) || !push(n) || !push(a) || !push(a)) return false;
+        continue;
+      }
+      bool accessor = desc->isAccessorDescriptor();
+      int flags = (desc->writable() && !accessor ? 1 : 0) | (desc->enumerable() ? 2 : 0) | (desc->configurable() ? 4 : 0) | (accessor ? 8 : 0);
+      if (accessor) {
+        a = desc->getter() ? JS::ObjectValue(*desc->getter()) : JS::UndefinedValue();
+        b = desc->setter() ? JS::ObjectValue(*desc->setter()) : JS::UndefinedValue();
+      } else {
+        a = desc->value();
+        b.setUndefined();
+      }
+      n.setInt32(flags);
+      if (!push(key) || !push(n) || !push(a) || !push(b)) return false;
+      // what the walk goes on to: a property value (or accessor) under a string key, when this
+      // object's own values are walked; one under a well-known symbol, as baseline.js adds them
+      JS::RootedSymbol keySymbol(cx, id.isSymbol() ? id.toSymbol() : nullptr);
+      bool wellKnown = keySymbol && JS::GetSymbolCode(keySymbol) < JS::SymbolCode::Limit;
+      if (wellKnown ? !item.symbols : (!item.expand || !id.isString())) continue;
+      JS::RootedValue seg(cx, key);
+      if (wellKnown) {
+        JS::RootedString description(cx, JS::GetSymbolDescription(keySymbol));
+        std::string text;
+        JS::RootedValue dv(cx, description ? JS::StringValue(description) : JS::UndefinedValue());
+        if (!description || !ArgUTF8(cx, dv, text) || text.compare(0, 7, "Symbol.") != 0) continue;
+        text = text.substr(7);
+        if (!NewString(cx, text.data(), text.size(), &seg)) return false;
+      }
+      for (int part = 0; part < 3; part++) {
+        JS::Value target = part == 0 ? (accessor ? JS::UndefinedValue() : a.get()) : !accessor ? JS::UndefinedValue() : part == 1 ? a.get() : b.get();
+        if (!target.isObject()) continue;
+        bool expand = false;
+        if (part == 0 && !wellKnown) {
+          bool isPrototype = false;
+          if (id.isString()) {
+            if (!JS_StringEqualsAscii(cx, id.toString(), "prototype", &isPrototype)) return false;
+          }
+          expand = (item.length == 1 && isPrototype) ||
+                   (namespaced && ((item.length == 1 && JS::IsCallable(&target.toObject())) || (item.length == 2 && isPrototype)));
+        }
+        if (!objects.append(&target.toObject()) || !segments.append(seg)) return false;
+        items.push_back({int(i), (wellKnown ? 3 : 0) + part, item.length + 1, expand, !wellKnown});
+      }
+    }
+  }
+  out.set(list);
+  return true;
+}
+
+static void CheckpointMade(JSContext* cx, JS::HandleObject global, const std::vector<std::string>& names) {
+  if (sCheckpointMadeRunning || names.empty() || JS_IsExceptionPending(cx) || JS::GetClass(global) != &kGlobalClass ||
+      !JS::GetReservedSlot(global, SLOT_CHECKPOINT_BASELINE).isObject()) {
+    return;
+  }
+  sCheckpointMadeRunning = true;
+  JSAutoRealm ar(cx, global);
+  JS::RootedObject made(cx);
+  JS::Value slot = JS::GetReservedSlot(global, SLOT_CHECKPOINT_MADE);
+  if (slot.isObject()) {
+    made = &slot.toObject();
+  } else {
+    made = JS::NewArrayObject(cx, 0);
+    if (made) JS::SetReservedSlot(global, SLOT_CHECKPOINT_MADE, JS::ObjectValue(*made));
+  }
+  uint32_t length = 0;
+  bool ok = made && JS::GetArrayLength(cx, made, &length);
+  for (const std::string& name : names) {
+    if (!ok) break;
+    // (one recorded already: a name the page deleted and named again is not made as fresh)
+    bool recorded = false;
+    for (uint32_t k = 0; ok && k < length && !recorded; k++) {
+      JS::RootedValue entry(cx), first(cx);
+      ok = JS_GetElement(cx, made, k, &entry) && entry.isObject();
+      JS::RootedObject entryObj(cx, ok ? &entry.toObject() : nullptr);
+      ok = ok && JS_GetElement(cx, entryObj, 0, &first);
+      std::string text;
+      ok = ok && first.isString() && ArgUTF8(cx, first, text);
+      recorded = ok && text == name;
+    }
+    if (!ok || recorded) continue;
+    JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
+    ok = JS_GetOwnPropertyDescriptor(cx, global, name.c_str(), &desc);
+    if (!ok || desc.isNothing() || !desc->isDataDescriptor() || !desc->value().isObject()) continue;
+    JS::RootedObject seed(cx, &desc->value().toObject()), record(cx);
+    ok = CheckpointMadeRecord(cx, global, name, seed, &record);
+    if (ok && record) ok = JS_SetElement(cx, made, length++, record);
+  }
+  if (!ok) JS_ClearPendingException(cx);
+  sCheckpointMadeRunning = false;
+}
+
+// checkpointMade(global) in the debugger global (task b9d00): the records CheckpointMade keeps in a
+// window's global, `global` (a wrapper of it), wrapped into the debugger's compartment; undefined when
+// it has none.
+static bool DebuggerGlobal_checkpointMade(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* global = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (global) global = js::ToWindowIfWindowProxy(global);
+  args.rval().setUndefined();
+  if (!global || JS::GetClass(global) != &kGlobalClass) return true;
+  JS::RootedValue v(cx, JS::GetReservedSlot(global, SLOT_CHECKPOINT_MADE));
+  if (!v.isObject()) return true;
+  if (!JS_WrapValue(cx, &v)) return false;
+  args.rval().set(v);
+  return true;
+}
+
 // checkpointWindows() in the debugger global: the frame windows' globals, in realm order (realm i + 1
 // is element i), wrapped into the debugger's compartment. Reads only.
 static bool DebuggerGlobal_checkpointWindows(JSContext* cx, unsigned argc, JS::Value* vp) {

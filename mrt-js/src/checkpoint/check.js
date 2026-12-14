@@ -11,11 +11,13 @@
 // null for any other, which the loader then never constructs). Returns "ok", "bootstrap" or "source".
 //
 // bootstrapTable: the function in bootstrap.js; baseline: the fresh page's baseline; lazy, hashes:
-// the globals the source made after its baseline, in order, and their hashes; sources: the
-// function sources
+// the globals the source made after its baseline, in order, and their hashes; made (task b9d00): those
+// of them the source recorded as made (CheckpointMade), with the hash each had then, which the fresh window's
+// own record of it, taken as the loader makes it, must equal (the source's changes to them are in the
+// graph's built-ins, which the loader applies later); sources: the function sources
 // classes: the functions in classes.js (task a6bb2); files: the runtime's own scripts (mod.rs
 // RUNTIME_FILES)
-((bootstrapTable, baseline, lazy, hashes, sources, classes, files) => {
+((bootstrapTable, baseline, lazy, hashes, made, sources, classes, files) => {
   const dbg = new Debugger();
   try {
     const global = dbg.addDebuggee(target);
@@ -42,7 +44,12 @@
       const seeds = baseline.names.filter(name => name in baseline.hashes && !String(baseline.hashes[name]).startsWith("lazy:"));
       if (lazy.some(name => seeds.includes(name))) return "bootstrap";
       const fresh = bootstrapTable(dbg, global, seeds.concat(lazy), lazy).hashes;
-      if (lazy.some(name => fresh[name] !== hashes[name])) return "bootstrap";
+      if (lazy.some(name => !(name in made) && fresh[name] !== hashes[name])) return "bootstrap";
+      const names = Object.keys(made);
+      if (names.length) {
+        const recorded = new Map(bootstrapTable.readMade(checkpointMade(target), global).map(record => [record.name, record.hash]));
+        if (names.some(name => recorded.get(name) !== made[name])) return "bootstrap";
+      }
     }
     for (const [source, kind, key, derived, stampArgs] of sources) {
       // (a class, task a6bb2: text whose evaluation runs no page code, with the saved members; one

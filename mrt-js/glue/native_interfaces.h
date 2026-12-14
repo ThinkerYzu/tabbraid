@@ -681,11 +681,16 @@ static bool DefineNativeInterfaceName(JSContext* cx, JS::HandleObject global, in
   if (r->named[i]) return true;
   // (set first: defining the name asks the resolve hook, which then leaves it alone)
   r->named[i] = 1;
+  // (made now, not before through an object of it: CheckpointMade's state as made)
+  bool made = !r->ctors[i];
   JS::RootedObject ctor(cx);
   if (!EnsureInterfaceObject(cx, global, i, &ctor)) return false;
-  JSAutoRealm ar(cx, global);
-  if (!JS_DefineProperty(cx, global, kNativeInterfaces[i].name, ctor, 0)) return false;
+  {
+    JSAutoRealm ar(cx, global);
+    if (!JS_DefineProperty(cx, global, kNativeInterfaces[i].name, ctor, 0)) return false;
+  }
   *aDefined = true;
+  if (made) CheckpointMade(cx, global, {kNativeInterfaces[i].name});
   return true;
 }
 
@@ -792,13 +797,17 @@ static bool ResolveLazyGroup(JSContext* cx, JS::HandleObject global, uint8_t gro
       k++;
     }
   }
+  std::vector<std::string> made;
   for (int m : members) {
     JS::RootedObject ctor(cx);
+    if (!r->ctors[m]) made.push_back(kNativeInterfaces[m].name);
     if (!EnsureInterfaceObject(cx, global, m, &ctor)) return false;
     r->named[m] = 1;
     JSAutoRealm ar(cx, global);
     if (!JS_DefineProperty(cx, global, kNativeInterfaces[m].name, ctor, 0)) return false;
   }
+  // (task b9d00) the group's names made now, as made
+  CheckpointMade(cx, global, made);
   return true;
 }
 // After interface i is made in global's realm: its group's names, when it has one still pending.
@@ -826,6 +835,7 @@ static bool LazyInterfaceName_get(JSContext* cx, unsigned argc, JS::Value* vp) {
       break;
     }
   }
+  bool made = !r->ctors[i];
   if (!EnsureInterfaceObject(cx, global, i, &ctor)) return false;
   TakeLazyName(r, i);
   r->named[i] = 1;
@@ -833,6 +843,8 @@ static bool LazyInterfaceName_get(JSContext* cx, unsigned argc, JS::Value* vp) {
     JSAutoRealm ar(cx, global);
     if (!JS_DefineProperty(cx, global, kNativeInterfaces[i].name, ctor, 0)) return false;
   }
+  // (task b9d00) as made, when made now
+  if (made) CheckpointMade(cx, global, {kNativeInterfaces[i].name});
   args.rval().setObject(*ctor);
   return JS_WrapValue(cx, args.rval());
 }

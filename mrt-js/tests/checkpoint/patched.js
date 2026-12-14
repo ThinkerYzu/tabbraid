@@ -29,5 +29,10 @@
   history.expando = 2;
   // an expando on a built-in the page keeps after taking it off its place
   originalToString.mark = "original";
+  // (task b9d00) changes to interfaces made after the baseline: a lazy name, an HTML element
+  // interface first named, a lazy group's member
+  CSSStyleProperties.prototype.late1 = function late1() { return 1; };
+  HTMLDialogElement.prototype.late2 = function late2() { return 2; };
+  Range.prototype.late3 = 3;
   globalThis.patched = { originalToString, originalParseFloat, mine, count: () => calls, seen: 0 };
 }

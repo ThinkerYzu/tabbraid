@@ -129,6 +129,9 @@ enum ProtoSlot {
   // not a prototype: the checkpoint baseline's bootstrap objects (task 15e1b, checkpointStore in
   // native_checkpoint.h), which no page code can reach
   SLOT_CHECKPOINT_BASELINE,
+  // not a prototype: the built-in globals the window made after its checkpoint baseline, as made (task
+  // b9d00, CheckpointMade in native_checkpoint.h)
+  SLOT_CHECKPOINT_MADE,
   SLOT_COUNT
 };
 
@@ -604,6 +607,8 @@ static bool SameOriginGlobals(JSObject* aFirst, JSObject* aSecond);
 
 // JS::DefaultGlobalClassOps, with a resolve hook that also makes the HTML element interfaces on first use.
 static bool Global_resolve(JSContext* cx, JS::HandleObject obj, JS::HandleId id, bool* resolvedp);
+static void CheckpointMade(JSContext* cx, JS::HandleObject global, const std::vector<std::string>& names);
+static bool Global_mrtCheckpointMade(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mayResolve(const JSAtomState& names, jsid id, JSObject* maybeObj);
 static bool Global_enumerate(JSContext* cx, JS::HandleObject obj, JS::MutableHandleIdVector properties, bool enumerableOnly);
 static const JSClassOps kGlobalClassOps = {nullptr, nullptr, nullptr, Global_enumerate, Global_resolve,
@@ -7286,6 +7291,8 @@ static bool EnsureHTMLInterface(JSContext* cx, JS::HandleObject global, int i) {
   args[0].setString(name);
   args[1].set(ctor);
   CallWindowHook(cx, global, "htmlInterfaceMade", args);
+  // (task b9d00) its state as made, for a checkpoint of a window that made it after its baseline
+  CheckpointMade(cx, global, {kHTMLInterfaceNames[i]});
   return true;
 }
 
@@ -7369,6 +7376,14 @@ static bool Global_resolve(JSContext* cx, JS::HandleObject obj, JS::HandleId id,
     }
   }
   if (!JS_ResolveStandardClass(cx, obj, id, resolvedp)) return false;
+  // (task b9d00) a standard class first named: its state as made, for a checkpoint
+  if (*resolvedp && id.isString()) {
+    std::string made;
+    JSLinearString* name = id.toLinearString();
+    for (size_t k = 0; k < JS::GetLinearStringLength(name); k++) made += char(JS::GetLinearStringCharAt(name, k));
+    CheckpointMade(cx, obj, {made});
+    return true;
+  }
   // the registry's interfaces (native_interfaces.h), the first time their name is asked for
   if (!*resolvedp && id.isString()) {
     if (!ResolveNativeInterface(cx, obj, id.toLinearString(), resolvedp)) return false;
@@ -7996,6 +8011,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtEventHandlers", Global_mrtEventHandlers, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtReflect", Global_mrtReflect, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtLazyMember", Global_mrtLazyMember, 5, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtCheckpointMade", Global_mrtCheckpointMade, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtValidity", Global_mrtValidity, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtLegacyFactory", Global_mrtLegacyFactory, 3, 0) ||
       !DefineAbortAdapters(cx, global) || !DefineEventAdapters(cx, global)) {
@@ -9375,6 +9391,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "checkpointWindows", DebuggerGlobal_checkpointWindows, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "checkpointRealmOf", DebuggerGlobal_checkpointRealmOf, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "checkpointStore", DebuggerGlobal_checkpointStore, 2, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "checkpointMade", DebuggerGlobal_checkpointMade, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;
@@ -9395,6 +9412,29 @@ NATIVE(Global_mrtDebuggerEval) {
   }
   if (!JS_WrapValue(cx, &result)) return false;
   args.rval().set(result);
+  return true;
+}
+
+// __mrtCheckpointMade(names): CheckpointMade for this window's lazy group `names` (prelude.js's
+// lazyGlobals, which takes it off the global)
+NATIVE(Global_mrtCheckpointMade) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
+  bool isArray = false;
+  if (!args.get(0).isObject() || !JS::IsArrayObject(cx, args[0], &isArray) || !isArray) return true;
+  JS::RootedObject list(cx, &args[0].toObject());
+  uint32_t length = 0;
+  if (!JS::GetArrayLength(cx, list, &length)) return false;
+  std::vector<std::string> names;
+  for (uint32_t k = 0; k < length && k < 64; k++) {
+    JS::RootedValue v(cx);
+    std::string name;
+    if (!JS_GetElement(cx, list, k, &v)) return false;
+    if (!v.isString() || !ArgUTF8(cx, v, name)) return true;
+    names.push_back(name);
+  }
+  CheckpointMade(cx, global, names);
   return true;
 }
 
