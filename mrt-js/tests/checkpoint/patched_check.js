@@ -27,6 +27,10 @@
   // (task b9d00) the interfaces made after the baseline, with their changes
   if (CSSStyleProperties.prototype.late1() !== 1 || document.createElement("dialog").late2() !== 2 ||
       document.createRange().late3 !== 3 || typeof Range.prototype.setStart !== "function") fail("interfaces made after the baseline");
+  // (task d1db6) and those changed before they were named
+  if (TreeWalker.prototype.late4 !== 4 || document.createTreeWalker(document).late4 !== 4 || document.body.style.late5() !== 5 ||
+      CSSStyleProperties.prototype.late5 !== document.body.style.late5 || scheduler.late6 !== 6 ||
+      typeof scheduler.postTask !== "function") fail("built-ins changed before they were named");
   // the runtime still works over the changed built-ins
   if (document.createElement("div").tagName !== "DIV" || [3, 1, 2].sort().join() !== "1,2,3") fail("runtime");
 }

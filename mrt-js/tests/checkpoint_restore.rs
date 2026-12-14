@@ -219,6 +219,15 @@ mod linux {
         page
     }
 
+    /// (task d1db6) The built-ins fixture's image holds RangeError, which the engine made itself after
+    /// the baseline, as made, with the page's change to its prototype.
+    fn engine_made_class(path: &Path) {
+        let image = read_image(path);
+        assert!(image["bootstrap"]["made"]["RangeError"].is_string(), "RangeError not made: {}", image["bootstrap"]["made"]);
+        let builtins = image["graph"]["builtins"].as_array().unwrap();
+        assert!(builtins.iter().any(|b| b["path"] == json!(["RangeError", "prototype"])), "no change of RangeError.prototype");
+    }
+
     /// Run the page's timers that are due (the rejection events' tasks).
     fn run_due(page: &mut Page) {
         let next = page.eval_number("__mrt.nextTimerTime()", "driver");
@@ -247,6 +256,8 @@ mod linux {
               if (b.bytes.join() !== "1,2,3,4,5,6,7,8" || b.halves.length !== 2 || b.halves.byteOffset !== 2 || b.halves[0] !== (3 | 4 << 8)) fail("typed arrays");
               if (b.view.byteOffset !== 4 || b.view.byteLength !== 4 || b.view.getUint8(0) !== 5) fail("DataView");
               if (b.bytes.label !== "expando on a view" || Object.keys(b.bytes).length !== 9) fail("view expando");
+              // (task d1db6) a class the engine made itself, changed through its error
+              if (!(b.engineError instanceof RangeError) || RangeError.prototype.late !== 7 || new RangeError("x").late !== 7) fail("engine-made class");
               if (b.wide[1] !== -5n || b.wide[0] !== 0n) fail("BigInt64Array");
               if (!b.gone.detached || b.goneView.length !== 0 || b.moved.byteLength !== 8 || b.moved.detached) fail("detached buffer");
               if (b.when.getTime() !== Date.UTC(2026, 11, 13, 1, 2, 3, 4) || !Number.isNaN(b.never.getTime())) fail("Date");
@@ -2804,6 +2815,7 @@ mod linux {
             restored(run("restore", &builtins, Some(&builtins_next)));
             restored(run("restore", &builtins_next, None));
             println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            engine_made_class(&builtins);
             dead_zone_cycles(&dir.0, &builtins, &run, &restored);
             return;
         }
@@ -2827,8 +2839,15 @@ mod linux {
                 r#"["String","prototype"]"#, r#"["Reflect"]"#, r#"["%Location%"]"#, r#"["%History%"]"#, r#"["%Window%"]"#,
                 // (task b9d00) interfaces the page made after its baseline: a lazy name, an HTML element
                 // interface, a lazy group's
-                r#"["CSSStyleProperties","prototype"]"#, r#"["HTMLDialogElement","prototype"]"#, r#"["Range","prototype"]"#] {
+                r#"["CSSStyleProperties","prototype"]"#, r#"["HTMLDialogElement","prototype"]"#, r#"["Range","prototype"]"#,
+                // (task d1db6) changed before they were named: an interface made through an object of
+                // it, an object made once
+                r#"["TreeWalker","prototype"]"#, r#"["%made.scheduler%"]"#] {
                 assert!(paths.iter().any(|p| p == expected), "no change of {expected}: {paths:?}");
+            }
+            // (task d1db6) each recorded as made, so the loader compares records, not whole hashes
+            for name in ["TreeWalker", "CSSStyleProperties", "%made.scheduler%"] {
+                assert!(image["bootstrap"]["made"][name].is_string(), "{name} not made: {}", image["bootstrap"]["made"]);
             }
             // The image with the change of `path` edited by `edit`, written to `first`.
             let edited = |path: Value, edit: &dyn Fn(&mut serde_json::Map<String, Value>)| {
@@ -3604,6 +3623,7 @@ mod linux {
         restored(run("restore", &builtins, Some(&builtins_next)));
         restored(run("restore", &builtins_next, None));
         println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        engine_made_class(&builtins);
         dead_zone_cycles(&dir.0, &builtins, &run, &restored);
         // (task a6bb2) a class text or a method key whose evaluation would run code, a member index
         // past its class's members, a const binding without a value: refused before anything runs

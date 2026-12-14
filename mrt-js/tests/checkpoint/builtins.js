@@ -212,3 +212,12 @@ builtins.mixed = { u: undefined, z: null, t: true, f: false, n: 1.5, big: 2 ** 6
   s: "\u00e9\u2028\"", empty: "", surrogate: "a\ud800", n12: 12n, sym: Symbol.iterator, reg: Symbol.for("app.key"), fn: Math.max, self: null };
 builtins.mixed.self = builtins.mixed;
 builtins.mixedList = Object.values(builtins.mixed);
+// (task d1db6) A standard class the engine made for itself after the baseline: on a page without the
+// bridge no RangeError is made until the engine throws one. Its prototype, changed through the error,
+// is saved as a change to a built-in made after the baseline.
+try {
+  new Array(-1);
+} catch (e) {
+  builtins.engineError = e;
+  Object.getPrototypeOf(e).late = 7;
+}

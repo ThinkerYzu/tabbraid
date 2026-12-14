@@ -687,6 +687,16 @@ static bool DebuggerGlobal_checkpointStore(JSContext* cx, unsigned argc, JS::Val
       if (!array) return false;
     }
     JS::SetReservedSlot(g, SLOT_CHECKPOINT_BASELINE, JS::ObjectValue(*array));
+    // (task d1db6) a window's registry interfaces the bootstrap made through an object but did not
+    // name: the baseline does not see them, and the page may name one after changing it, so they are
+    // recorded as made now (CheckpointMade), as the restored window's bootstrap makes them
+    JS::Value bindings = JS::GetClass(g) == &kGlobalClass ? JS::GetReservedSlot(g, SLOT_NATIVE_BINDINGS) : JS::UndefinedValue();
+    RealmBindings* r = bindings.isObject() ? JS::GetMaybePtrFromReservedSlot<RealmBindings>(&bindings.toObject(), 0) : nullptr;
+    for (int i = 0; r && i < kNativeInterfaceCount; i++) {
+      if (!r->ctors[i] || r->named[i] || (kNativeInterfaces[i].flags & NI_NO_INTERFACE_OBJECT)) continue;
+      JS::RootedObject ctor(cx, r->ctors[i]);
+      CheckpointMade(cx, g, {kNativeInterfaces[i].name}, ctor);
+    }
   }
   JS::RootedValue v(cx, JS::GetReservedSlot(g, SLOT_CHECKPOINT_BASELINE));
   if (!JS_WrapValue(cx, &v)) return false;
@@ -695,13 +705,16 @@ static bool DebuggerGlobal_checkpointStore(JSContext* cx, unsigned argc, JS::Val
 }
 
 // (task b9d00) Window `global` just made the built-in globals `names` after its checkpoint baseline: an
-// interface or a standard class first named, or a lazy group, from the places that make one and
-// return to the code that named it (Global_resolve, DefineNativeInterfaceName, the lazy names of
-// native_interfaces.h, EnsureHTMLInterface, prelude.js's lazyGlobals). Each name not recorded yet
-// whose global is an object gets a record of its objects as made, which is how a fresh window makes
+// interface or a standard class, a lazy group or an object the window makes once, from the places that
+// make one (an interface when EnsureInterfaceMade or EnsureHTMLInterface makes it, through its name or
+// through an object of it; a standard class when it is put on the global, Global_addProperty, which
+// sees the engine's own too; prelude.js's lazyGlobals, with the objects its group's make made). Each
+// name not recorded yet gets a record of its objects as made, which is how a fresh window makes
 // them: a save compares the page's objects against it to find what the page changed (capture.js),
 // as it compares the baseline's built-ins against the baseline's store, and the loader's check
-// compares the fresh window's own record against the source's.
+// compares the fresh window's own record against the source's. The seed of a name is its global's
+// value, or `seed` (one name only): an interface object not named on the global yet, an object made
+// once ("%made.<name>%", bootstrap.js MADE_ONCE).
 //
 // The records are kept, out of the page's reach, in an array in the global's SLOT_CHECKPOINT_MADE
 // (checkpointMade in the debugger global), one array per name: [name, then one record per object,
@@ -822,8 +835,9 @@ static bool CheckpointMadeRecord(JSContext* cx, JS::HandleObject global, const s
   return true;
 }
 
-static void CheckpointMade(JSContext* cx, JS::HandleObject global, const std::vector<std::string>& names) {
-  if (sCheckpointMadeRunning || names.empty() || JS_IsExceptionPending(cx) || JS::GetClass(global) != &kGlobalClass ||
+static void CheckpointMade(JSContext* cx, JS::HandleObject global, const std::vector<std::string>& names,
+                           JS::HandleObject seedObject) {
+  if (sCheckpointMadeRunning || names.empty() || (seedObject && names.size() != 1) || JS_IsExceptionPending(cx) || JS::GetClass(global) != &kGlobalClass ||
       !JS::GetReservedSlot(global, SLOT_CHECKPOINT_BASELINE).isObject()) {
     return;
   }
@@ -853,10 +867,13 @@ static void CheckpointMade(JSContext* cx, JS::HandleObject global, const std::ve
       recorded = ok && text == name;
     }
     if (!ok || recorded) continue;
-    JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
-    ok = JS_GetOwnPropertyDescriptor(cx, global, name.c_str(), &desc);
-    if (!ok || desc.isNothing() || !desc->isDataDescriptor() || !desc->value().isObject()) continue;
-    JS::RootedObject seed(cx, &desc->value().toObject()), record(cx);
+    JS::RootedObject seed(cx, seedObject), record(cx);
+    if (!seed) {
+      JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
+      ok = JS_GetOwnPropertyDescriptor(cx, global, name.c_str(), &desc);
+      if (!ok || desc.isNothing() || !desc->isDataDescriptor() || !desc->value().isObject()) continue;
+      seed = &desc->value().toObject();
+    }
     ok = CheckpointMadeRecord(cx, global, name, seed, &record);
     if (ok && record) ok = JS_SetElement(cx, made, length++, record);
   }

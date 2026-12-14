@@ -29,6 +29,12 @@
   history.expando = 2;
   // an expando on a built-in the page keeps after taking it off its place
   originalToString.mark = "original";
+  // (task d1db6) changes to built-ins made after the baseline before they were named: a traversal
+  // interface made through a TreeWalker (its group named later), CSSStyleProperties through an
+  // element's style (named below), and an expando on scheduler, an object the window makes once
+  Object.getPrototypeOf(document.createTreeWalker(document)).late4 = 4;
+  Object.getPrototypeOf(document.createElement("p").style).late5 = function late5() { return 5; };
+  scheduler.late6 = 6;
   // (task b9d00) changes to interfaces made after the baseline: a lazy name, an HTML element
   // interface first named, a lazy group's member
   CSSStyleProperties.prototype.late1 = function late1() { return 1; };

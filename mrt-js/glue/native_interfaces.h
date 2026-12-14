@@ -580,6 +580,8 @@ static bool EnsureInterfaceMade(JSContext* cx, JS::HandleObject global, int i, J
                                 JS::MutableHandleObject aCtor) {
   RealmBindings* r = RealmBindingsOf(cx, global);
   if (!r) return false;
+  // (task d1db6) made in this call, so recorded as made for a checkpoint below
+  bool madeNow = !r->protos[i];
   if (!r->protos[i] && (kNativeInterfaces[i].flags & NI_CALLBACK_INTERFACE)) {
     const NativeInterface& e = kNativeInterfaces[i];
     JSAutoRealm ar(cx, global);
@@ -664,6 +666,10 @@ static bool EnsureInterfaceMade(JSContext* cx, JS::HandleObject global, int i, J
   }
   aProto.set(r->protos[i]);
   aCtor.set(r->ctors[i]);
+  // (task d1db6) its state as made, for a checkpoint of a window that makes it after its baseline,
+  // keyed by its name whether a name or an object of it made it: the name may come later, with the
+  // page's changes made through the object
+  if (madeNow && !(kNativeInterfaces[i].flags & NI_NO_INTERFACE_OBJECT)) CheckpointMade(cx, global, {kNativeInterfaces[i].name}, aCtor);
   return true;
 }
 // Interface `i`'s interface object in `global`'s realm, made if it is not yet.
@@ -681,8 +687,6 @@ static bool DefineNativeInterfaceName(JSContext* cx, JS::HandleObject global, in
   if (r->named[i]) return true;
   // (set first: defining the name asks the resolve hook, which then leaves it alone)
   r->named[i] = 1;
-  // (made now, not before through an object of it: CheckpointMade's state as made)
-  bool made = !r->ctors[i];
   JS::RootedObject ctor(cx);
   if (!EnsureInterfaceObject(cx, global, i, &ctor)) return false;
   {
@@ -690,7 +694,6 @@ static bool DefineNativeInterfaceName(JSContext* cx, JS::HandleObject global, in
     if (!JS_DefineProperty(cx, global, kNativeInterfaces[i].name, ctor, 0)) return false;
   }
   *aDefined = true;
-  if (made) CheckpointMade(cx, global, {kNativeInterfaces[i].name});
   return true;
 }
 
@@ -797,17 +800,13 @@ static bool ResolveLazyGroup(JSContext* cx, JS::HandleObject global, uint8_t gro
       k++;
     }
   }
-  std::vector<std::string> made;
   for (int m : members) {
     JS::RootedObject ctor(cx);
-    if (!r->ctors[m]) made.push_back(kNativeInterfaces[m].name);
     if (!EnsureInterfaceObject(cx, global, m, &ctor)) return false;
     r->named[m] = 1;
     JSAutoRealm ar(cx, global);
     if (!JS_DefineProperty(cx, global, kNativeInterfaces[m].name, ctor, 0)) return false;
   }
-  // (task b9d00) the group's names made now, as made
-  CheckpointMade(cx, global, made);
   return true;
 }
 // After interface i is made in global's realm: its group's names, when it has one still pending.
@@ -835,7 +834,6 @@ static bool LazyInterfaceName_get(JSContext* cx, unsigned argc, JS::Value* vp) {
       break;
     }
   }
-  bool made = !r->ctors[i];
   if (!EnsureInterfaceObject(cx, global, i, &ctor)) return false;
   TakeLazyName(r, i);
   r->named[i] = 1;
@@ -843,8 +841,6 @@ static bool LazyInterfaceName_get(JSContext* cx, unsigned argc, JS::Value* vp) {
     JSAutoRealm ar(cx, global);
     if (!JS_DefineProperty(cx, global, kNativeInterfaces[i].name, ctor, 0)) return false;
   }
-  // (task b9d00) as made, when made now
-  if (made) CheckpointMade(cx, global, {kNativeInterfaces[i].name});
   args.rval().setObject(*ctor);
   return JS_WrapValue(cx, args.rval());
 }

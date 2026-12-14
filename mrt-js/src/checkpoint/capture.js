@@ -368,13 +368,17 @@
     // still holds the object it recorded is compared as the baseline's objects are, against its state
     // as made, so the page's changes to it are saved, and its objects are named by their paths then
     // (the original of a method the page wrapped too); the image lists its hash as made (`made`),
-    // which the loader's check compares with the fresh window's own record. A name made without one
-    // (a class the engine made itself, an object made once) is still compared whole by its hash at
-    // restore.
+    // which the loader's check compares with the fresh window's own record. Since task d1db6 the
+    // window records each interface and standard class it makes, however made, and the objects it
+    // makes once (`%made.<name>%`, whose current object is the runtime reader's); a name made
+    // without a record is still compared whole by its hash at restore.
     const made = {};
     for (const record of bootstrapTable.readMade(checkpointMade(raw), global)) {
-      const desc = lazy.includes(record.name) && global.getOwnPropertyDescriptor(record.name);
-      if (!desc || desc.value !== record.objects[0]) continue;
+      if (!lazy.includes(record.name)) continue;
+      const desc = !record.name.startsWith("%") && global.getOwnPropertyDescriptor(record.name);
+      const object = record.name.startsWith("%made.") ? bootstrapTable.madeOnceObject(global, record.name.slice(6, -1)) :
+        desc && desc.value;
+      if (object !== record.objects[0]) continue;
       made[record.name] = record.hash;
       record.objects.forEach((object, i) => {
         if (bootstrapTable.madeChanged(object, record.copies[i])) changed.push({ object, path: record.paths[i], typesOnly: false });

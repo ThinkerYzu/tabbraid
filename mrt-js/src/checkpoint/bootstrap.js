@@ -215,23 +215,31 @@ function bootstrapTable(dbg, global, seeds, force) {
   // permissions and storage, made when the bridge loads. Each is read through the runtime's reader,
   // which makes nothing; one not made yet is left out. As the window's attribute objects, primitives
   // are hashed by type. restore.js resolves "%made.<name>%" through the same entry's maker.
+  // (prelude.js's MADE_ONCE_NAMES lists the same names)
   const MADE_ONCE = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage",
     "cssRuleListHandler", "adoptedHandler"];
-  const mrt = global.getOwnPropertyDescriptor("__mrt");
-  const madeOnce = mrt && mrt.value instanceof Debugger.Object && mrt.value.getOwnPropertyDescriptor("madeOnce");
   for (const name of MADE_ONCE) {
-    const entry = madeOnce && madeOnce.value instanceof Debugger.Object && madeOnce.value.getOwnPropertyDescriptor(name);
-    const pair = entry && entry.value instanceof Debugger.Object ? entry.value : null;
-    const read = pair && pair.getOwnPropertyDescriptor("0");
-    const fn = read && read.value;
-    if (!(fn instanceof Debugger.Object) || !fn.callable || !fn.script || !["prelude.js", "bridge.js"].includes(fn.script.url)) continue;
-    const got = fn.call(undefined);
-    if (!got || !(got.return instanceof Debugger.Object) || got.return.callable) continue;
+    const object = madeOnceObject(global, name);
+    if (!object) continue;
     typesOnly = true;
-    addSeed("%made." + name + "%", got.return);
+    addSeed("%made." + name + "%", object);
     typesOnly = false;
   }
   return { table, hashes, seedOf };
+}
+// The object the window `global` (a Debugger.Object) made once under `name` (prelude.js's
+// __mrt.madeOnce), read through the runtime's reader, which makes nothing; null when it is not made
+// yet or the reader is not the runtime's.
+function madeOnceObject(global, name) {
+  const mrt = global.getOwnPropertyDescriptor("__mrt");
+  const madeOnce = mrt && mrt.value instanceof Debugger.Object && mrt.value.getOwnPropertyDescriptor("madeOnce");
+  const entry = madeOnce && madeOnce.value instanceof Debugger.Object && madeOnce.value.getOwnPropertyDescriptor(name);
+  const pair = entry && entry.value instanceof Debugger.Object ? entry.value : null;
+  const read = pair && pair.getOwnPropertyDescriptor("0");
+  const fn = read && read.value;
+  if (!(fn instanceof Debugger.Object) || !fn.callable || !fn.script || !["prelude.js", "bridge.js"].includes(fn.script.url)) return null;
+  const got = fn.call(undefined);
+  return got && got.return instanceof Debugger.Object && !got.return.callable ? got.return : null;
 }
 // A symbol key's text in lines (task 15e1b): a well-known symbol's name, a registered one's key, or
 // "@@u" and its index in `symbols` (the baseline's unique symbols, added to with `add`); "@@?" for one
@@ -250,6 +258,8 @@ bootstrapTable.lines = lines;
 // (task 15e1b) one object's lines as one hash, in the key order of `lines`
 bootstrapTable.linesHash = object => hash(Object.keys(object).sort().map(key => key + " " + object[key]).join("\n"));
 bootstrapTable.symbolKey = symbolKey;
+// (task d1db6) for capture.js: a %made.<name>% seed's current object
+bootstrapTable.madeOnceObject = madeOnceObject;
 // (task b9d00) The built-in globals a window made after its baseline, from the records CheckpointMade
 // keeps (checkpointMade(global): layout in native_checkpoint.h), `global` the window's Debugger.Object:
 // per name, its objects in walk order (an object's first record only), their paths (a getter's

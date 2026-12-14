@@ -1571,12 +1571,31 @@
   };
   // `guarded`: more names whose members are guarded once made (bridge.js's GUARDED_INTERFACES).
   // Returns the maker, which a caller runs itself when something other than a name needs the group.
+  // (task d1db6) the names of __mrt.madeOnce (below), as checkpoint bootstrap.js MADE_ONCE lists them
+  const MADE_ONCE_NAMES = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions",
+    "navigator.storage", "cssRuleListHandler", "adoptedHandler"];
+  // The object the window made once under `key`, or null when it is not made yet. The table is read
+  // through __mrt, its only path: a binding of it here would be a second one, which a checkpoint's
+  // walk of the runtime's state (runtime.js) would name differently at the baseline and at a save.
+  const madeOnceObject = key => {
+    const mrt = objectGetOwnPropertyDescriptor(global, "__mrt");
+    const table = mrt && mrt.value ? objectGetOwnPropertyDescriptor(mrt.value, "madeOnce") : undefined;
+    const entry = table && table.value ? objectGetOwnPropertyDescriptor(table.value, key) : undefined;
+    const object = entry && entry.value && typeof entry.value[0] === "function" ? entry.value[0]() : null;
+    return object !== null && typeof object === "object" ? object : null;
+  };
   const lazyGlobals = (names, make, guarded = []) => {
     let made = false;
     // the members of those whose objects are registered (GUARDED_LAZY_INTERFACES) are guarded once made
     const ensure = () => {
       if (made) return;
       made = true;
+      // (task d1db6) the objects the window makes once (__mrt.madeOnce) not made yet: those `make`
+      // makes are recorded with the group (plain loops: the page may have changed Array's methods)
+      const madeOnceBefore = [];
+      for (let k = 0; checkpointMade && k < MADE_ONCE_NAMES.length; k++) {
+        if (!madeOnceObject(MADE_ONCE_NAMES[k])) madeOnceBefore[madeOnceBefore.length] = MADE_ONCE_NAMES[k];
+      }
       make();
       for (const name of names) {
         const C = GUARDED_LAZY_INTERFACES[name] === true || guarded.includes(name) ? global[name] : undefined;
@@ -1584,8 +1603,15 @@
         const d = objectGetOwnPropertyDescriptor(global, name);
         if (d !== undefined && typeof d.value === "function" && nameInterface(d.value) !== d.value) replaceInterfaceObjects(global);
       }
-      // (task b9d00) the group as made, for a checkpoint of a window that made it after its baseline
-      if (checkpointMade) checkpointMade(names);
+      // (task b9d00) the group as made, for a checkpoint of a window that made it after its baseline,
+      // and (task d1db6) the objects made once it made, by their checkpoint names
+      if (checkpointMade) {
+        checkpointMade(names);
+        for (let k = 0; k < madeOnceBefore.length; k++) {
+          const object = madeOnceObject(madeOnceBefore[k]);
+          if (object) checkpointMade(["%made." + madeOnceBefore[k] + "%"], object);
+        }
+      }
     };
     for (const name of names) {
       ownRealm.lazy[name] = ensure;
@@ -4056,7 +4082,8 @@
     // (task cdad1) The objects a window makes once and keeps, by name: [read, make]. read() gives the
     // object or null without making it; make() makes it (and its group) if it is not made yet. A
     // checkpoint saves a page's reference to one as a path the restored window makes again
-    // (checkpoint bootstrap.js MADE_ONCE lists the names). bridge.js adds its own.
+    // (checkpoint bootstrap.js MADE_ONCE lists the names, as MADE_ONCE_NAMES does; task d1db6
+    // records each as made, lazyGlobals). bridge.js adds its own.
     madeOnce: { __proto__: null, trustedTypes: [() => tt.factory, () => { ensureTrustedTypes(); }] },
     // a document's parser's script nesting level, and its ignore-destructive-writes counter, as
     // bridge.js runs scripts (document.write above)

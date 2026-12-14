@@ -607,11 +607,13 @@ static bool SameOriginGlobals(JSObject* aFirst, JSObject* aSecond);
 
 // JS::DefaultGlobalClassOps, with a resolve hook that also makes the HTML element interfaces on first use.
 static bool Global_resolve(JSContext* cx, JS::HandleObject obj, JS::HandleId id, bool* resolvedp);
-static void CheckpointMade(JSContext* cx, JS::HandleObject global, const std::vector<std::string>& names);
+static bool Global_addProperty(JSContext* cx, JS::HandleObject obj, JS::HandleId id, JS::HandleValue v);
+static void CheckpointMade(JSContext* cx, JS::HandleObject global, const std::vector<std::string>& names,
+                           JS::HandleObject seedObject = nullptr);
 static bool Global_mrtCheckpointMade(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mayResolve(const JSAtomState& names, jsid id, JSObject* maybeObj);
 static bool Global_enumerate(JSContext* cx, JS::HandleObject obj, JS::MutableHandleIdVector properties, bool enumerableOnly);
-static const JSClassOps kGlobalClassOps = {nullptr, nullptr, nullptr, Global_enumerate, Global_resolve,
+static const JSClassOps kGlobalClassOps = {Global_addProperty, nullptr, nullptr, Global_enumerate, Global_resolve,
                                            Global_mayResolve, nullptr, nullptr, nullptr, JS_GlobalObjectTraceHook};
 static const JSClass kGlobalClass = {"Window", JSCLASS_GLOBAL_FLAGS_WITH_SLOTS(SLOT_COUNT - JSCLASS_GLOBAL_SLOT_COUNT), &kGlobalClassOps};
 
@@ -7362,6 +7364,22 @@ static bool FrameIndexGetter(JSContext* cx, unsigned argc, JS::Value* vp) {
   return ViewOfWindow(cx, *frames[i]->global, args.rval());
 }
 
+// (task d1db6) A property just added to a window's global: when it is a standard class put there after
+// the window's checkpoint baseline, its state as made (CheckpointMade). The engine puts a class there
+// as it makes it, whether the page named it (Global_resolve) or the engine needed it itself (the
+// RangeError it throws), with the class complete. Nothing but a slot test for a window without a
+// checkpoint store.
+static bool Global_addProperty(JSContext* cx, JS::HandleObject obj, JS::HandleId id, JS::HandleValue v) {
+  if (!v.isObject() || !id.isAtom() || !JS::GetReservedSlot(obj, SLOT_CHECKPOINT_BASELINE).isObject()) return true;
+  if (JS_IdToProtoKey(cx, id) == JSProto_Null) return true;
+  std::string name;
+  JSLinearString* text = id.toLinearString();
+  for (size_t k = 0; k < JS::GetLinearStringLength(text); k++) name += char(JS::GetLinearStringCharAt(text, k));
+  JS::RootedObject seed(cx, &v.toObject());
+  CheckpointMade(cx, obj, {name}, seed);
+  return true;
+}
+
 static bool Global_resolve(JSContext* cx, JS::HandleObject obj, JS::HandleId id, bool* resolvedp) {
   if (id.isInt() && id.toInt() >= 0 && tJs && !tJs->windows.empty()) {
     MrtJs::FrameWindow* w = FrameWindowOf(obj);
@@ -7376,14 +7394,8 @@ static bool Global_resolve(JSContext* cx, JS::HandleObject obj, JS::HandleId id,
     }
   }
   if (!JS_ResolveStandardClass(cx, obj, id, resolvedp)) return false;
-  // (task b9d00) a standard class first named: its state as made, for a checkpoint
-  if (*resolvedp && id.isString()) {
-    std::string made;
-    JSLinearString* name = id.toLinearString();
-    for (size_t k = 0; k < JS::GetLinearStringLength(name); k++) made += char(JS::GetLinearStringCharAt(name, k));
-    CheckpointMade(cx, obj, {made});
-    return true;
-  }
+  // (a standard class first named: recorded as made by Global_addProperty, as it was put on the global)
+  if (*resolvedp && id.isString()) return true;
   // the registry's interfaces (native_interfaces.h), the first time their name is asked for
   if (!*resolvedp && id.isString()) {
     if (!ResolveNativeInterface(cx, obj, id.toLinearString(), resolvedp)) return false;
@@ -9415,8 +9427,9 @@ NATIVE(Global_mrtDebuggerEval) {
   return true;
 }
 
-// __mrtCheckpointMade(names): CheckpointMade for this window's lazy group `names` (prelude.js's
-// lazyGlobals, which takes it off the global)
+// __mrtCheckpointMade(names, seed): CheckpointMade for this window's lazy group `names`, or for one
+// name with its object `seed`, an object the window makes once (prelude.js's lazyGlobals, which takes
+// it off the global)
 NATIVE(Global_mrtCheckpointMade) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   args.rval().setUndefined();
@@ -9434,7 +9447,9 @@ NATIVE(Global_mrtCheckpointMade) {
     if (!v.isString() || !ArgUTF8(cx, v, name)) return true;
     names.push_back(name);
   }
-  CheckpointMade(cx, global, names);
+  JS::RootedObject seed(cx, args.get(1).isObject() ? &args[1].toObject() : nullptr);
+  if (seed && names.size() != 1) return true;
+  CheckpointMade(cx, global, names, seed);
   return true;
 }
 
