@@ -11,7 +11,8 @@
 //   (its idle task runs first and cancels it), one whose timeout is due now (it runs first, timed
 //   out), and one cancelled; the page keeps their handles. And scheduler.postTask tasks queued,
 //   their promises dropped: user-visible, background and user-blocking ones, one delayed 20 s, one
-//   following an AbortSignal and one following a signal the last check aborts (it never runs).
+//   following an AbortSignal and one following a signal the last check aborts (it never runs); and
+//   three whose promise the page holds or reacted to (task 750b8).
 //   And a CompressionStream (gzip, with an expando) and a DecompressionStream (deflate-raw) the page
 //   holds and has not used yet.
 document.body.insertAdjacentHTML("beforeend",
@@ -61,6 +62,13 @@ var observersFixture = (() => {
     post("signal", { signal: fx.controller.signal });
     fx.aborted = new AbortController();
     post("aborted", { signal: fx.aborted.signal });
+    // (task 750b8) tasks whose promise the page sees: one held with a reaction, one with only a
+    // reaction (rejected by its callback), one held following the signal the last check aborts
+    fx.held = scheduler.postTask(() => { tasks.push("held"); return 7; });
+    fx.held.then(v => tasks.push("held then " + v));
+    scheduler.postTask(() => { throw new Error("boom"); }, { priority: "background" }).catch(e => tasks.push("caught " + e.message));
+    fx.heldAborted = scheduler.postTask(() => tasks.push("never"), { signal: fx.aborted.signal });
+    fx.heldAborted.catch(e => tasks.push("abort " + e.name));
     fx.gzip = new CompressionStream("gzip");
     fx.gzip.expando = "kept";
     fx.inflate = new DecompressionStream("deflate-raw");

@@ -978,9 +978,11 @@
     graph.webTasks.list.forEach((task, i) => { if (task[0] === realm) indexes.push(i); });
     if (!indexes.length) return;
     const made = g.__mrt.restoreWebTasks(indexes.map(i => {
-      const [, order, priority, scheduled, callback, signal] = graph.webTasks.list[i];
+      const [, order, priority, scheduled, callback, signal, promise] = graph.webTasks.list[i];
       // (task cdad1: a priority, or the task's TaskSignal, whose record it names)
-      return [order, typeof priority === "string" ? priority : value(priority), scheduled, value(callback), signal === null ? null : value(signal)];
+      // (task 750b8: the task's promise the page sees, made with `new Promise` above, and its pair)
+      const seen = promise === null ? null : [cells[promise[1]], pairs.get(promise[1]).resolve, pairs.get(promise[1]).reject];
+      return [order, typeof priority === "string" ? priority : value(priority), scheduled, value(callback), signal === null ? null : value(signal), seen];
     }), graph.webTasks.order);
     indexes.forEach((i, j) => { webTasks[i] = made[j]; });
   });

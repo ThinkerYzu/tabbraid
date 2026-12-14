@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 35;
+pub const REGISTRY_VERSION: u64 = 36;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -3979,14 +3979,24 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     }
 
     // (task 80601) The scheduler's queued postTask tasks: {order, list: [[realm, order, priority,
-    // scheduled, callback, signal (an AbortSignal record or null)]...]}, each order once and below the
-    // loop's next.
+    // scheduled, callback, signal (an AbortSignal record or null), promise (a record or null)]...]},
+    // each order once and below the loop's next.
     let web = graph["webTasks"].as_object().ok_or_else(invalid)?;
     let web_next = web.get("order").and_then(Value::as_u64).filter(|&n| n <= 1 << 53).ok_or_else(invalid)?;
     let web_list = web.get("list").and_then(Value::as_array).filter(|l| l.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut web_orders = HashSet::new();
+    let mut web_promises = HashSet::new();
     for task in web_list {
-        let t = task.as_array().filter(|t| t.len() == 6).ok_or_else(invalid)?;
+        let t = task.as_array().filter(|t| t.len() == 7).ok_or_else(invalid)?;
+        // (task 750b8) the task's promise the page sees: a pending promise `new Promise` makes, one
+        // task's only
+        if !t[6].is_null() {
+            let r = t[6].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+            let id = reference(&r[1], &|ty| ty == types::PROMISE)?;
+            if records[id]["pending"] != true || records[id]["made"] != "executor" || !web_promises.insert(id) {
+                return Err(invalid());
+            }
+        }
         t[0].as_u64().filter(|&realm| realm <= frame_count).ok_or_else(invalid)?;
         t[1].as_u64().filter(|&o| o >= 1 && o <= web_next && web_orders.insert(o)).ok_or_else(invalid)?;
         // (task cdad1) a priority, or the task's own signal, a TaskSignal it follows

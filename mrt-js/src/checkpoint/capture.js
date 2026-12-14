@@ -2745,12 +2745,14 @@
     }
     // The scheduler's queued postTask tasks (task 80601), from the loop all the windows share
     // (bridge.js webTaskLoop): {order (the next enqueue order), list: [[realm, order, priority,
-    // scheduled, callback, signal]...]} in the loop's order. A task is saved when nothing can see its
-    // promise: pending, with no reactions, not reached by the walk. Its abort algorithm, which follows
-    // its signal, is made again with it (webTaskFollowers). Refused: a scheduler.yield continuation
-    // and a promise something waits on (task 06b7b), a task whose priority follows a TaskSignal.
+    // scheduled, callback, signal, promise]...]} in the loop's order. The task's promise is its record
+    // when the page holds it or reacted to it (task 750b8), else null (made again by the task). Its
+    // abort algorithm, which follows its signal, is made again with it (webTaskFollowers). Refused: a
+    // scheduler.yield continuation (task 5a535).
     const webTaskFollowers = new Set();
     const webTaskIndex = new Map();
+    // (task 750b8) the records of the tasks' promises the page sees, which the restored tasks settle
+    const webTaskPromises = new Set();
     function captureWebTasks() {
       const out = { order: 0, list: [] };
       const mrt = own(global, "__mrt");
@@ -2773,9 +2775,10 @@
         }
         // (task cdad1) a task whose priority follows its TaskSignal: the signal's record
         if (typeof source !== "string" && !(source instanceof Debugger.Object && brandName(source) === "TaskSignal")) throw new Error("postTask task");
-        if (promise.promiseState !== "pending" || ids.has(promise) || promise.getPromiseReactions().length) {
-          throw new Error("postTask promise awaited or with reactions (task " + tasks.runtime + ")");
-        }
+        if (promise.promiseState !== "pending") throw new Error("postTask task");
+        // (task 750b8) a promise the page holds or reacted to: saved as a pending promise `new Promise`
+        // makes, whose pair the restored task settles; one nothing sees is made by the task again
+        const seen = ids.has(promise) || promise.getPromiseReactions().length > 0;
         const realm = realmOf(run);
         const taskOrder = own(t, "order"), scheduled = own(t, "scheduled");
         if (!realm || !Number.isInteger(taskOrder) || taskOrder < 1 || taskOrder > order || typeof scheduled !== "boolean") {
@@ -2789,8 +2792,16 @@
         }
         webTaskIndex.set(t, out.list.length);
         if (typeof source !== "string" && source !== signal) throw new Error("postTask task");
+        let promiseRef = null;
+        if (seen) {
+          promiseRef = value(promise);
+          if (promiseRef[0] !== "r" || records[promiseRef[1]].type !== types.promise || !records[promiseRef[1]].pending) {
+            throw new Error("postTask promise");
+          }
+          webTaskPromises.add(promiseRef[1]);
+        }
         out.list.push([realm.index, taskOrder, typeof source === "string" ? source : value(source), scheduled, value(callback),
-          signal === null ? null : value(signal)]);
+          signal === null ? null : value(signal), promiseRef]);
       }
       return out;
     }
@@ -3572,6 +3583,11 @@
     for (const [id, flags] of pendingPromises) {
       const origin = promiseOrigins.get(id);
       if (origin && origin[1] === "whenDefined") continue;
+      // (task 750b8) a postTask task's promise, settled by the restored task
+      if (webTaskPromises.has(id)) {
+        if (records[id].made !== "executor" || flags.byDefault || flags.async) throw new Error("postTask promise");
+        continue;
+      }
       if (origin) {
         if (origin[1] === "then" && !flags.byDefault) throw later("Promise reaction of a Promise subclass");
         records[id].made = "reaction";
@@ -3589,7 +3605,7 @@
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     for (const realm of realms) {
       Object.assign(realm, checkRuntime(realm, isPage, object => table.has(object), realm.lazy, spec.runtime.rules, tasks,
-        promise => pendingPromises.has(ids.get(promise))));
+        promise => pendingPromises.has(ids.get(promise)) && !webTaskPromises.has(ids.get(promise))));
       // (task 5da5c) the window's name, through its own getter (bridge.js's; a page's replaces it with
       // a page function, which is not called)
       realm.name = "";

@@ -1863,10 +1863,8 @@ mod linux {
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
-            // scheduler.postTask tasks whose promise something can see, a
-            // scheduler.yield continuation (task 80601 saves the others)
-            ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task 750b8)"),
-            ("natives.held = scheduler.postTask(() => {});", "(task 750b8)"),
+            // a scheduler.yield continuation (task 80601 saves postTask tasks, task 750b8 those whose
+            // promise the page sees)
             ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 5a535)"),
             // a compression stream whose codec took input it has not flushed (task 11b1a saves the others):
             // refused for good, zlib's state cannot be saved
@@ -2414,15 +2412,21 @@ mod linux {
             assert_eq!(graph["intersectionObservers"][0][1].as_array().map(Vec::len), Some(2), "{}", graph["intersectionObservers"]);
             let delivery = list.iter().position(|t| t[1]["kind"] == "intersections").expect("an intersection delivery");
             let first_io = graph["intersectionObservers"][0][1][0].clone();
-            // the postTask tasks: six queued (one delayed); refused when changed: an order past the
-            // loop's next, an unknown priority, a delayed task's timer pointing at a dispatched task
+            // the postTask tasks: nine queued (one delayed, three with a promise the page sees);
+            // refused when changed: an order past the loop's next, an unknown priority, a delayed
+            // task's timer pointing at a dispatched task, (task 750b8) a promise two tasks give, a
+            // promise of another kind
             let web = graph["webTasks"]["list"].as_array().unwrap();
-            assert_eq!(web.len(), 6, "{}", graph["webTasks"]);
+            assert_eq!(web.len(), 9, "{}", graph["webTasks"]);
+            let seen: Vec<usize> = web.iter().enumerate().filter(|(_, t)| !t[6].is_null()).map(|(i, _)| i).collect();
+            assert_eq!(seen.len(), 3, "{}", graph["webTasks"]);
             let delay = list.iter().position(|t| t[1]["kind"] == "webTaskDelay").expect("a delayed task's timer");
             let dispatched = web.iter().position(|t| t[3] == true).unwrap();
             assert_eq!(changed("/graph/webTasks/list/0/1", json!(graph["webTasks"]["order"].as_u64().unwrap() + 1)), "invalid graph");
             assert_eq!(changed("/graph/webTasks/list/0/2", json!("urgent")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{delay}/1/task"), json!(dispatched)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/webTasks/list/{}/6", seen[1]), web[seen[0]][6].clone()), "invalid graph");
+            assert_eq!(changed(&format!("/graph/webTasks/list/{}/6", seen[0]), web[seen[0]][4].clone()), "invalid graph");
             // the compression streams: two records with their format and direction; refused when
             // changed: an unknown format, a brand beside it
             let records = image["graph"]["records"].as_array().unwrap();

@@ -8741,19 +8741,24 @@
     // A persistent checkpoint's postTask tasks (task 80601, src/checkpoint/restore.js), made again
     // before any page code runs: each [order, priority, scheduled, callback, signal] in the loop's
     // order, under this window's scheduler, following its signal (an AbortSignal, or null) again;
-    // `order` is the loop's next enqueue order then. A dispatched task's runnables and a delayed
+    // `order` is the loop's next enqueue order then; (task 750b8) a sixth item, a promise the page
+    // sees with its resolve and reject, given to the task. A dispatched task's runnables and a delayed
     // task's timer are put back with the timers (runNext, delay). Returns the tasks made.
     schedulerHooks.restore = (tasks, order) => {
       const sched = schedulerData.get(schedulerBox.scheduler);
       // (task cdad1: `priority` may be the task's TaskSignal, whose priority it follows; the signal's
       // state is put back after this, with the runtime's tables)
-      const made = tasks.map(([taskOrder, priority, scheduled, callback, signal]) => {
+      // (task 750b8: `seen`, a promise the page sees, which the restore made, and its resolve and
+      // reject functions; null for one the task makes)
+      const made = tasks.map(([taskOrder, priority, scheduled, callback, signal, seen = null]) => {
         if (!numberIsInteger(taskOrder) || taskOrder < 1 || !(PRIORITIES.includes(priority) || (priority === signal && signal !== null)) ||
-            typeof scheduled !== "boolean" || typeof callback !== "function" || (signal !== null && !isAbortSignal(signal))) {
+            typeof scheduled !== "boolean" || typeof callback !== "function" || (signal !== null && !isAbortSignal(signal)) ||
+            (seen !== null && !(seen[0] instanceof Promise && typeof seen[1] === "function" && typeof seen[2] === "function"))) {
           throw new TypeError("checkpoint postTask task");
         }
-        let taskResolve, taskReject;
-        const promise = new Promise((onResolve, onReject) => { taskResolve = onResolve; taskReject = onReject; });
+        let taskResolve, taskReject, promise;
+        if (seen !== null) [promise, taskResolve, taskReject] = seen;
+        else promise = new Promise((onResolve, onReject) => { taskResolve = onResolve; taskReject = onReject; });
         const t = createTask(sched, signal, priority, false, callback, { abortSource: signal, prioritySource: priority }, taskResolve, taskReject, promise);
         t.order = taskOrder;
         t.scheduled = scheduled;
