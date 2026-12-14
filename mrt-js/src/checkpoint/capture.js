@@ -2172,6 +2172,19 @@
     // message from its parent (bridge.js workerMessageTask: `workerMessage`, the envelope's JSON); on the
     // page, the task giving a saved Worker what its worker handed over (workerItemTask: `workerItem`,
     // `madeWorker`). Fills `saved` and returns true for one; a message carrying ports is refused.
+    // Whether `v` (a debuggee value) is plain JSON data: primitives (finite numbers), arrays and plain
+    // objects of data properties, as a message's envelope is unless it holds a Blob or a buffer.
+    function plainData(v, depth) {
+      if (v === null || typeof v === "string" || typeof v === "boolean") return true;
+      if (typeof v === "number") return Number.isFinite(v);
+      if (!(v instanceof Debugger.Object) || depth > 64 || (v.class !== "Object" && v.class !== "Array") || v.callable) return false;
+      const proto = v.proto;
+      if (!(proto instanceof Debugger.Object) || (proto.class !== "Object" && proto.class !== "Array") || v.getOwnPropertySymbols().length) return false;
+      return v.getOwnPropertyNames().every(name => {
+        const desc = v.getOwnPropertyDescriptor(name);
+        return name === "length" && v.class === "Array" ? true : desc && "value" in desc && plainData(desc.value, depth + 1);
+      });
+    }
     function workerTask(callback, saved) {
       if (!(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) || !callback.environment) {
         return false;
@@ -2186,6 +2199,32 @@
         if (data === null || typeof data !== "object" || carriesPorts(data)) throw new Error("message carrying a port to a worker (task " + tasks.frames + ")");
         saved.kind = "workerMessage";
         saved.message = text;
+        return true;
+      }
+      // (a window message, posted by a window of the page and not delivered yet: its envelope must be
+      // plain data, its caller a window of the page)
+      const windowScope = spec.worker ? null : env.find("windowMessage");
+      if (windowScope) {
+        const message = windowScope.getVariable("windowMessage");
+        const caller = windowScope.getVariable("windowCaller");
+        const targetOrigin = windowScope.getVariable("targetOrigin");
+        const callerOrigin = windowScope.getVariable("callerOrigin");
+        if (!(message instanceof Debugger.Object) || typeof targetOrigin !== "string" || typeof callerOrigin !== "string" ||
+            targetOrigin.length > limits.name || callerOrigin.length > limits.name) {
+          throw new Error("window message");
+        }
+        if (!plainData(message, 0)) throw new Error("window message of data a checkpoint cannot save (task " + tasks.frames + ")");
+        const raw = message.unsafeDereference();
+        if (carriesPorts(raw)) throw new Error("window message carrying a port (task " + tasks.frames + ")");
+        const text = JSON.stringify(raw);
+        const from = value(caller);
+        if (typeof text !== "string" || text.length > limits.string || from[0] !== "i" || from[1][0] !== "%Window%") {
+          throw new Error("window message");
+        }
+        saved.kind = "windowMessage";
+        saved.message = text;
+        saved.origins = [targetOrigin, callerOrigin];
+        saved.caller = from;
         return true;
       }
       const itemScope = spec.worker ? null : env.find("workerItem");
@@ -2280,6 +2319,9 @@
       }
       const next = own(clockObject, "next");
       if (!Number.isInteger(next) || next < 1) throw new Error("timer clock");
+      // (by id, as the image lists them: a restored page's queue has each window's timers together,
+      // put back window by window; `order` keeps the queue's order)
+      list.sort((a, b) => a[0] - b[0]);
       return { timers: { next, list }, runtimeTasks };
     }
 

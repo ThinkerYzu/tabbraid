@@ -619,8 +619,16 @@ mod linux {
         // Messages in flight at the save (stage 2): the worker answered a message and the page has
         // not run the task delivering the answer; a message to the worker waits for its task.
         assert!(page.eval("{ const fx = workersFixture; fx.log.length = 0; fx.expected += 1; fx.bumps++; fx.bump(1); }", "workers.js"));
-        let next = page.eval_number("__mrt.nextTimerTime()", "driver");
-        page.run_timers_stepwise(next as u32 + 1, 1);
+        // (one task at a time until the page's queue holds the task delivering the answer: the page has
+        // no timers of its own here, and a worker's task is not one of its timers)
+        for _ in 0..8 {
+            if page.eval_number("__mrt.shared.timers.size", "driver") == 1.0 {
+                break;
+            }
+            let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+            page.run_timers_stepwise(next as u32 + 1, 1);
+        }
+        assert_eq!(page.eval_number("__mrt.shared.timers.size", "driver"), 1.0, "the answer's task");
         assert_eq!(page.eval_number("workersFixture.log.length", "workers.js"), 0.0, "delivered before the save");
         assert!(page.eval("{ const fx = workersFixture; fx.inFlight = [fx.expected, fx.bumps]; fx.expected += 5; fx.bumps++; fx.bump(5); }", "workers.js"));
         page
@@ -820,7 +828,11 @@ mod linux {
         // timeout
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 2500, 100);
-        assert_eq!(page.eval_string("framesFixture.log.join()", "checkpoint-frames-verify"), "p1:hello,frame timer");
+        // (task 355af) the window messages waiting at the saves, each once, in order, before the port's
+        assert_eq!(
+            page.eval_string("framesFixture.log.join() + '|' + frames[0].eval('state.seen.join()')", "checkpoint-frames-verify"),
+            r#"win-self:true,win-up:true,p1:hello,frame timer|frame:click,msg:{"greet":"top","list":[1,"two"]}:true:true"#
+        );
         // the waiting port started gets its two messages in order; a message back reaches the frame's port
         assert!(page.eval(
             "{ const fx = framesFixture; fx.log.length = 0; frames[0].eval('state.seen.length = 0');\
@@ -1401,8 +1413,9 @@ mod linux {
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
                 "RadioNodeList over a runtime query (task cdad1)",
             ),
-            // a port sent to a window, its message not delivered yet (task 5da5c)
-            ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "pending runtime task (task cdad1)"),
+            // a port sent to a window, its message not delivered yet (task 5da5c; saved without the port
+            // since task 355af)
+            ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "window message carrying a port (task 355af)"),
             // a frame removed: its window is closed, and stays (task 5da5c)
             ("const f = document.createElement('iframe'); document.body.append(f); f.remove();", "closed-window"),
             // an XSLT stylesheet whose next compile would load another (task 67c73)
@@ -2469,7 +2482,10 @@ mod linux {
             let in_realm = |realm: u64| records.iter().filter(|r| r["realm"] == realm).count();
             assert!(in_realm(1) > 0 && in_realm(2) > 0, "records of the frames' realms");
             let timers = image["graph"]["timers"]["list"].as_array().unwrap();
-            assert_eq!(timers.iter().filter(|t| t[1]["realm"] == 1).count(), 1, "the frame's timer");
+            assert_eq!(timers.iter().filter(|t| t[1]["realm"] == 1 && t[1]["kind"] == "function").count(), 1, "the frame's timer");
+            // (task 355af) the three window messages waiting, one to the frame
+            let messages: Vec<&Value> = timers.iter().filter(|t| t[1]["kind"] == "windowMessage").collect();
+            assert_eq!((messages.len(), messages.iter().filter(|t| t[1]["realm"] == 1).count()), (3, 1), "window messages");
             // four live ports, one in the frame's realm, and the page's port2 shipped to the frame (its
             // channel keeps the dead object); two channels; the started port's message queued
             let ports: Vec<&Value> = records.iter().filter(|r| r.get("port").is_some()).collect();
@@ -2522,6 +2538,10 @@ mod linux {
             assert_eq!(changed(&format!("/graph/records/{page_object}/port"), records[live[0]]["port"].clone()), "invalid graph");
             assert_eq!(changed(&format!("/graph/records/{}/port/2", live[0]), json!("{}")), "invalid graph");
             assert_eq!(changed(&format!("/graph/records/{channel}/channel/0"), json!(["r", page_object])), "invalid graph");
+            // (task 355af) a window message whose caller is no window, or whose envelope is no object
+            let message = timers.iter().position(|t| t[1]["kind"] == "windowMessage").unwrap();
+            assert_eq!(changed(&format!("/graph/timers/list/{message}/1/caller"), json!(["i", ["%Object.prototype%"]])), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{message}/1/message"), json!("\"x\"")), "invalid graph");
             // the frames swapped: each window's bootstrap hash is checked against the window made
             assert_eq!(changed("/windows/0/base", json!("0000000000000000")), "incompatible bootstrap");
         }

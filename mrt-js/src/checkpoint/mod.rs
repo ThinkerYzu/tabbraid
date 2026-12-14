@@ -248,6 +248,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js madeWorker", "workers"),
     ("bridge.js workerSt", "workers"),
     ("bridge.js workerItem", "workers"),
+    // (a window message's task, saved as a timer of its own kind: capture.js workerTask)
+    ("bridge.js windowMessage", "workers"),
+    ("bridge.js windowCaller", "workers"),
     ("bridge.js workerHooks", "rebuild"),
     ("bridge.js shared.nextWorkerTag", "save"),
     ("bridge.js nested", "busy:nested worker (task 355af)"),
@@ -3376,6 +3379,17 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 if !no_callback || records[worker].get("worker").is_none() || !item.is_some_and(|i| i.is_object()) || saved["every"] != 0 {
                     return Err(invalid());
                 }
+            }
+            // (task 355af) a window message not delivered yet: its envelope's JSON, the target and
+            // caller origins, the caller window (a path into a window's bootstrap)
+            Some("windowMessage") => {
+                let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
+                let origins = saved["origins"].as_array().filter(|o| o.len() == 2 && o.iter().all(|o| o.as_str().is_some_and(|o| o.len() <= MAX_NAME_BYTES)));
+                let caller = saved["caller"].as_array().is_some_and(|c| c.first() == Some(&json!("i")) && c.get(1).and_then(|p| p.get(0)) == Some(&json!("%Window%")));
+                if !no_callback || !message.is_some_and(|m| m.is_object()) || origins.is_none() || !caller || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+                value(&saved["caller"], false)?;
             }
             Some("native") => {
                 let signal = reference(&saved["signal"], &|t| t == types::ABORT_SIGNAL)?;

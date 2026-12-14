@@ -4508,9 +4508,20 @@
     }
     // the ports go with it to this window, on this thread
     const env = encodeMessage(message, list, "local");
-    global.__mrt.queueTask(() => {
-      if (targetOrigin === "*" || targetOrigin === global.origin) global.__mrt.receiveMessage(env, callerOrigin, caller);
-    });
+    global.__mrt.queueTask(windowMessageTask(env, targetOrigin, callerOrigin, caller));
+  };
+  // The task that gives this window a message (`windowMessage`, the envelope) from `windowCaller`.
+  // Its bindings are named so that a persistent checkpoint finds it and saves the task (task 355af),
+  // and __mrt.windowMessageTask makes it again.
+  const windowMessageTask = (windowMessage, targetOrigin, callerOrigin, windowCaller) => () => {
+    if (targetOrigin === "*" || targetOrigin === global.origin) global.__mrt.receiveMessage(windowMessage, callerOrigin, windowCaller);
+  };
+  global.__mrt.windowMessageTask = (json, targetOrigin, callerOrigin, caller) => {
+    const env = jsonParse(json);
+    if (env === null || typeof env !== "object" || typeof targetOrigin !== "string" || typeof callerOrigin !== "string") {
+      throw new TypeError("checkpoint window message");
+    }
+    return windowMessageTask(env, targetOrigin, callerOrigin, caller);
   };
   // window.postMessage's transfer list: (message, targetOrigin, transfer) or (message, {transfer})
   const windowTransferList = (options, transfer) =>

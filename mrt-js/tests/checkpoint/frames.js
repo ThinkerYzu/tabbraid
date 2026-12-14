@@ -16,7 +16,8 @@ globalThis.framesFixture = (() => {
     " document.getElementById('p').addEventListener('click', e => state.seen.push('frame:' + e.type));" +
     " setTimeout(() => parent.framesFixture.log.push('frame timer'), 2000); window.name = 'renamed';" +
     " addEventListener('message', e => { if (e.ports.length) { window.port = e.ports[0];" +
-    " port.onmessage = m => state.seen.push('port:' + m.data); } });<\/script>";
+    " port.onmessage = m => state.seen.push('port:' + m.data); } else state.seen.push('msg:' + JSON.stringify(e.data) + ':' +" +
+    " (e.source === parent) + ':' + (e.origin === parent.origin)); });<\/script>";
   document.body.append(inner);
   const blank = document.createElement("iframe");
   blank.id = "blank";
@@ -35,10 +36,19 @@ globalThis.framesFixture = (() => {
     fixture.channel.port1.onmessage = e => log.push("p1:" + e.data);
     win.postMessage("take", "*", [fixture.channel.port2]);
     fixture.waiting = new MessageChannel();
+    // window messages (task 355af): the page's to itself, the frame's to the page
+    addEventListener("message", e => {
+      if (typeof e.data === "string" && e.data.startsWith("win")) log.push(e.data + ":" + (e.source === (e.data === "win-up" ? win : window)));
+    });
   };
   // (once the frame has its port) a message to the started port, whose delivery task is queued at the
   // save, and two to the port not started
+  // (task 355af) first, window messages not delivered at the save: the page's to the frame and to
+  // itself, the frame's to the page; each delivered once after a restore, in order, before the port's
   fixture.post = () => {
+    inner.contentWindow.postMessage({ greet: "top", list: [1, "two"] }, "*");
+    postMessage("win-self", "/");
+    inner.contentWindow.eval("parent.postMessage('win-up', '*')");
     inner.contentWindow.port.postMessage("hello");
     fixture.waiting.port2.postMessage("w1");
     fixture.waiting.port2.postMessage({ n: 2 });
