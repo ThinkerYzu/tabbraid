@@ -8,6 +8,15 @@
   const delivered = "ro1:one=100,two=50 ro2:three io1:one=true";
   if (fx.seen.join(" ") !== delivered) fail("delivered " + fx.seen.join(" "));
   if (fx.log.length !== 0) fail("ran before its time: " + fx.log.join(" "));
+  if (fx.tasks.length !== 0) fail("postTask ran before its time: " + fx.tasks.join(" "));
+  if (fx.controller.signal.aborted || fx.aborted.signal.aborted) fail("signals");
+  // (called by the test before it runs the page's tasks: one signal aborted, its task with it, and a
+  // new user-visible task, which runs after the restored ones of its priority)
+  fx.beforeRun = () => {
+    fx.aborted.abort();
+    scheduler.postTask(() => fx.tasks.push("new")).catch(() => fail("new task"));
+    return true;
+  };
   const { a, b, c, d } = fx.handles;
   if (!(a >= 1 && b === a + 1 && c === a + 2 && d === a + 3)) fail("handles " + [a, b, c, d]);
   // the entries the page kept, with their interfaces' state
@@ -37,6 +46,7 @@
     cancelIdleCallback(next);
     if (next !== d + 1) fail("next idle handle " + next);
     if (fx.seen.join(" ") !== delivered + " io2:two=true ro3:four") fail("pending deliveries " + fx.seen.join(" "));
+    if (fx.tasks.join(" ") !== "ub v1 signal new b delayed") fail("postTask tasks " + fx.tasks.join(" "));
     document.getElementById("one").style.width = "120px";
     return true;
   };

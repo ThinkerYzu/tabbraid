@@ -256,13 +256,25 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js cryptoBox.subtle", "firstUse"),
     ("bridge.js schedulerBox.scheduler", "firstUse"),
     ("bridge.js lockLink.manager", "firstUse"),
-    // the scheduler's queue of postTask tasks (bridge.js webTaskLoop): its order counter starts again
-    // with no task queued; a queued task refuses the page (task 80601)
+    // the scheduler's queue of postTask tasks (bridge.js webTaskLoop): the queued tasks and the order
+    // counter are the graph's webTasks (task 80601), made again through bridge.js's restoreWebTasks
     ("bridge.js shared.webTaskLoop", "rebuild"),
     // (the Scheduler's state, by the window's scheduler: the scheduling state of the task running,
     // none between tasks; made again with the scheduler)
     ("bridge.js shared.schedulerData", "rebuild"),
-    ("bridge.js shared.webTaskLoop.tasks", "busy:scheduled postTask task (task 80601)"),
+    ("bridge.js shared.webTaskLoop.tasks", "rebuild"),
+    // (a delayed task's timer's closure over its task, which the timers save: kind webTaskDelay)
+    ("bridge.js delayedTask", "timers"),
+    // (a queued task's closure: its signal, callback, scheduling state, promise and resolving
+    // functions, which the graph's webTasks save or make again)
+    ("bridge.js webTask", "timers"),
+    ("bridge.js webTaskSignal", "timers"),
+    ("bridge.js webTaskCallback", "timers"),
+    ("bridge.js webTaskState", "timers"),
+    ("bridge.js webTaskResolve", "timers"),
+    ("bridge.js webTaskReject", "timers"),
+    ("bridge.js webTaskPromise", "timers"),
+    ("bridge.js schedulerHooks", "rebuild"),
     ("bridge.js shared.calls", "rebuild"),
     ("bridge.js histories", "rebuild"),
     ("bridge.js shared.histories", "rebuild"),
@@ -3513,6 +3525,28 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
+    // (task 80601) The scheduler's queued postTask tasks: {order, list: [[realm, order, priority,
+    // scheduled, callback, signal (an AbortSignal record or null)]...]}, each order once and below the
+    // loop's next.
+    let web = graph["webTasks"].as_object().ok_or_else(invalid)?;
+    let web_next = web.get("order").and_then(Value::as_u64).filter(|&n| n <= 1 << 53).ok_or_else(invalid)?;
+    let web_list = web.get("list").and_then(Value::as_array).filter(|l| l.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut web_orders = HashSet::new();
+    for task in web_list {
+        let t = task.as_array().filter(|t| t.len() == 6).ok_or_else(invalid)?;
+        t[0].as_u64().filter(|&realm| realm <= frame_count).ok_or_else(invalid)?;
+        t[1].as_u64().filter(|&o| o >= 1 && o <= web_next && web_orders.insert(o)).ok_or_else(invalid)?;
+        if !t[2].as_str().is_some_and(|p| ["user-blocking", "user-visible", "background"].contains(&p)) || !t[3].is_boolean() {
+            return Err(invalid());
+        }
+        value(&t[4], true)?;
+        if !t[5].is_null() {
+            let signal = t[5].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+            reference(&signal[1], &|ty| ty == types::ABORT_SIGNAL)?;
+        }
+    }
+    let mut delayed = HashSet::new();
+
     // Custom element definitions (task e39c6): [name, constructor, five callbacks (an object or null),
     // observed attribute names, three flags], names unique; elements [node ID, definition index] by
     // node, each once.
@@ -3705,6 +3739,19 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 value(&saved["callback"], true)?;
                 let handle = saved["handle"].as_u64().filter(|&h| h >= 1 && h <= 1 << 53);
                 if handle.is_none() || !saved["idle"].is_boolean() || saved["every"] != 0 || saved["timeout"] != true {
+                    return Err(invalid());
+                }
+            }
+            // (task 80601) a dispatched postTask task's runnable (it runs the scheduler's next task)
+            Some("webTask") => {
+                if !no_callback || saved["every"] != 0 || saved["timeout"] != false {
+                    return Err(invalid());
+                }
+            }
+            // (task 80601) a delayed postTask task's timer: a task not dispatched yet, once
+            Some("webTaskDelay") => {
+                let task = saved["task"].as_u64().map(|t| t as usize).filter(|&t| t < web_list.len()).ok_or_else(invalid)?;
+                if !no_callback || saved["every"] != 0 || saved["timeout"] != false || web_list[task][3] != false || !delayed.insert(task) {
                     return Err(invalid());
                 }
             }

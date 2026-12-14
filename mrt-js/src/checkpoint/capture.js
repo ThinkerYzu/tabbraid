@@ -2468,7 +2468,76 @@
       }
       return out;
     }
+    // The scheduler's queued postTask tasks (task 80601), from the loop all the windows share
+    // (bridge.js webTaskLoop): {order (the next enqueue order), list: [[realm, order, priority,
+    // scheduled, callback, signal]...]} in the loop's order. A task is saved when nothing can see its
+    // promise: pending, with no reactions, not reached by the walk. Its abort algorithm, which follows
+    // its signal, is made again with it (webTaskFollowers). Refused: a scheduler.yield continuation
+    // and a promise something waits on (task 06b7b), a task whose priority follows a TaskSignal.
+    const webTaskFollowers = new Set();
+    const webTaskIndex = new Map();
+    function captureWebTasks() {
+      const out = { order: 0, list: [] };
+      const mrt = own(global, "__mrt");
+      const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
+      const loop = shared instanceof Debugger.Object ? own(shared, "webTaskLoop") : undefined;
+      if (spec.worker || !(loop instanceof Debugger.Object)) return out;
+      const order = own(loop, "order"), set = own(loop, "tasks");
+      if (!Number.isInteger(order) || order < 0 || !(set instanceof Debugger.Object) || set.class !== "Set") throw new Error("postTask tasks");
+      out.order = order;
+      const entries = Array.from(Set.prototype.values.call(set.unsafeDereference()), debuggee);
+      if (entries.length > limits.entries) throw new Error("too many entries");
+      for (const t of entries) {
+        if (!(t instanceof Debugger.Object)) throw new Error("postTask task");
+        if (own(t, "continuation") === true) throw new Error("scheduler.yield continuation (task " + tasks.resume + ")");
+        const run = own(t, "run"), promise = own(t, "promise"), abort = own(t, "abort"), source = own(t, "source");
+        const scope = run instanceof Debugger.Object && run.script && isRuntimeScript(run.script) && run.environment ?
+          run.environment.find("webTaskCallback") : null;
+        if (!scope || !(promise instanceof Debugger.Object) || promise.class !== "Promise" || own(t, "settled") !== false) {
+          throw new Error("postTask task");
+        }
+        if (typeof source !== "string") throw new Error("postTask task following a TaskSignal (task " + tasks.runtime + ")");
+        if (promise.promiseState !== "pending" || ids.has(promise) || promise.getPromiseReactions().length) {
+          throw new Error("postTask promise awaited or with reactions (task " + tasks.resume + ")");
+        }
+        const realm = realmOf(run);
+        const taskOrder = own(t, "order"), scheduled = own(t, "scheduled");
+        if (!realm || !Number.isInteger(taskOrder) || taskOrder < 1 || taskOrder > order || typeof scheduled !== "boolean") {
+          throw new Error("postTask task");
+        }
+        const callback = scope.getVariable("webTaskCallback"), signal = scope.getVariable("webTaskSignal");
+        if (!(callback instanceof Debugger.Object) || !callback.callable) throw new Error("postTask task");
+        if (signal !== null) {
+          if (!(abort instanceof Debugger.Object)) throw new Error("postTask task");
+          webTaskFollowers.add(abort);
+        }
+        webTaskIndex.set(t, out.list.length);
+        out.list.push([realm.index, taskOrder, source, scheduled, value(callback), signal === null ? null : value(signal)]);
+      }
+      return out;
+    }
+    // A timer of the scheduler's (task 80601): a dispatched task's runnable (runNextTask), saved as
+    // kind "webTask", or a delayed task's timer (delayedDispatch's), as kind "webTaskDelay" with its
+    // task's index; a settled task's (a no-op) is left out (kind null). False for any other.
+    function webTaskTimer(callback, saved) {
+      if (spec.worker || !(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script)) return false;
+      // (an arrow function: its name is the binding's, which the Debugger gives as displayName)
+      if ((callback.name || callback.displayName) === "runNextTask" && callback.environment && callback.environment.find("loop")) {
+        saved.kind = "webTask";
+        return true;
+      }
+      const scope = callback.environment && callback.environment.find("delayedTask");
+      if (!scope) return false;
+      const t = scope.getVariable("delayedTask");
+      if (!(t instanceof Debugger.Object)) throw new Error("delayed postTask task");
+      if (own(t, "settled") === true) return true;
+      if (!webTaskIndex.has(t)) throw new Error("delayed postTask task");
+      saved.kind = "webTaskDelay";
+      saved.task = webTaskIndex.get(t);
+      return true;
+    }
     function captureTimers() {
+      const webTasks = captureWebTasks();
       const mrt = own(global, "__mrt");
       const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
       const queue = shared instanceof Debugger.Object ? own(shared, "timers") : undefined;
@@ -2532,6 +2601,9 @@
           // a document's IntersectionObserver entries queued for delivery (task 80601): its task
           // queued again by the loader, the entries saved with the observers' states
           saved.kind = "intersections";
+        } else if (webTaskTimer(callback, saved)) {
+          // a postTask task's runnable or a delayed task's timer (task 80601)
+          if (saved.kind === null) continue;
         } else if (idleTask(callback, field, saved)) {
           // an idle request's idle task or its timeout's (task 80601): made again by bridge.js over
           // the page's callback, under the same handle
@@ -2564,7 +2636,7 @@
       // (by id, as the image lists them: a restored page's queue has each window's timers together,
       // put back window by window; `order` keeps the queue's order)
       list.sort((a, b) => a[0] - b[0]);
-      return { timers: { next, list }, runtimeTasks };
+      return { timers: { next, list }, runtimeTasks, webTasks };
     }
 
     // The entries of the runtime's tables that a "nodes" rule names: [[name, [[node record, kind,
@@ -2835,7 +2907,7 @@
     const { globals, lexicals, tables } = realms[0];
     // (task 1db3e) the modules, whose exports are roots
     const modules = captureModules();
-    const { timers, runtimeTasks } = captureTimers();
+    const { timers, runtimeTasks, webTasks } = captureTimers();
     // The event handler table (task 994bc): prelude.js's eventHandlers, by target, a null-prototype
     // object of handler name -> value, found through __mrt.handlerGet's scope. A node's and the
     // window's entries are saved now, another target's (an EventTarget) when the walk reaches it.
@@ -3020,6 +3092,8 @@
     for (const [self, saved, followers] of signalRecords) {
       for (const follower of Array.from(followers)) {
         const [listObject, id] = Array.from(follower);
+        // (task 80601: a saved postTask task's abort algorithm, which the loader makes again with it)
+        if (listObject === "other" && webTaskFollowers.has(debuggee(id))) continue;
         if (listObject === "other") throw new Error("abort algorithm of a runtime object (task " + tasks.runtime + ")");
         const list = listIndex.get(debuggee(listObject));
         if (list === undefined) throw new Error("abort follower of a listener list the walk did not reach");
@@ -3094,7 +3168,7 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        resizeObservers, intersectionObservers,
+        resizeObservers, intersectionObservers, webTasks,
         frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },

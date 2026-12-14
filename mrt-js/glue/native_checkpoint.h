@@ -440,7 +440,7 @@ static bool CheckpointObjectArray(JSContext* cx, const std::vector<JS::Heap<JSOb
 
 // nativeState's description of an AbortSignal, in `out`: aborted, lazy (aborted without a reason
 // made yet), reason, dependent, sources, dependents, followers ([list object, entry id] for a
-// listener's, ["other"] for anything else), running (followers its abort steps are running).
+// listener's, ["other", function] for anything else), running (followers its abort steps are running).
 static bool CheckpointAbortSignalState(JSContext* cx, JS::HandleObject signal, JS::HandleObject out) {
   AbortSignalState* st = AbortStateOf(signal);
   JS::RootedValue v(cx);
@@ -468,7 +468,9 @@ static bool CheckpointAbortSignalState(JSContext* cx, JS::HandleObject signal, J
       JSString* other = JS_NewStringCopyZ(cx, "other");
       if (!other) return false;
       pair[0].setString(other);
-      pair[1].setUndefined();
+      // (the follower's function, which the writer may know: a postTask task's abort algorithm,
+      // task 80601)
+      pair[1].setObject(*fn);
     }
     JSObject* item = JS::NewArrayObject(cx, pair);
     if (!item || !followers.append(JS::ObjectValue(*item))) return false;

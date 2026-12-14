@@ -8328,6 +8328,10 @@
   // window reads it first.
   {
     const schedulerBox = { __proto__: null, scheduler: null };
+    // (task 80601) what the piece gives a persistent checkpoint's loader: `restore` (the queued tasks
+    // made again), `delay` (a delayed task's timer callback) and `runNext` (a dispatched task's
+    // runnable)
+    const schedulerHooks = { __proto__: null, restore: null, delay: null, runNext: null };
     const makeScheduler = lazyGlobals(["Scheduler", "TaskController", "TaskSignal", "TaskPriorityChangeEvent"], () => {
     // @PIECE scheduler
     const PRIORITIES = ["user-blocking", "user-visible", "background"];
@@ -8507,19 +8511,21 @@
       return d;
     };
     const rejectWithReason = (signal, reject) => { reject(abortNative.reason(signal)); };
-    // CreateTask: queued in the loop, following its abort source; `callback` absent for a yield
-    const createTask = (sched, abortSource, source, continuation, callback, state, resolve, reject) => {
-      const t = { order: ++loop.order, source, continuation, scheduled: false, settled: false };
-      t.run = () => {
-        loop.tasks.delete(t);
-        if (t.settled) return;
-        if (!callback) { t.settled = true; resolve(undefined); return; }
+    // CreateTask: queued in the loop, following its abort source; `callback` absent for a yield.
+    // (`promise`, the task's promise, and `abort`, its abort algorithm, are kept for a persistent
+    // checkpoint, task 80601)
+    const createTask = (sched, webTaskSignal, source, continuation, webTaskCallback, webTaskState, webTaskResolve, webTaskReject, webTaskPromise) => {
+      const webTask = { order: ++loop.order, source, continuation, scheduled: false, settled: false, promise: webTaskPromise, abort: null };
+      webTask.run = () => {
+        loop.tasks.delete(webTask);
+        if (webTask.settled) return;
+        if (!webTaskCallback) { webTask.settled = true; webTaskResolve(undefined); return; }
         const outer = sched.state;
-        sched.state = state;
+        sched.state = webTaskState;
         let value, threw = false;
         global.__mrt.enterCallback();
         try {
-          value = callback.call(undefined);
+          value = webTaskCallback.call(undefined);
         } catch (e) {
           threw = true;
           value = e;
@@ -8530,23 +8536,27 @@
         // page queued before this task must not inherit the task's.
         sched.state = outer;
         global.__mrt.leaveCallback();
-        if (!t.settled) {
-          t.settled = true;
-          (threw ? reject : resolve)(value);
+        if (!webTask.settled) {
+          webTask.settled = true;
+          (threw ? webTaskReject : webTaskResolve)(value);
         }
       };
-      loop.tasks.add(t);
-      if (abortSource) {
+      loop.tasks.add(webTask);
+      if (webTaskSignal) {
         // WebTask::RunAbortAlgorithm: a no-op once the promise is settled
-        followAbort(abortSource, () => {
-          if (t.settled) return;
-          t.settled = true;
-          loop.tasks.delete(t);
-          rejectWithReason(abortSource, reject);
-        });
+        webTask.abort = () => {
+          if (webTask.settled) return;
+          webTask.settled = true;
+          loop.tasks.delete(webTask);
+          rejectWithReason(webTaskSignal, webTaskReject);
+        };
+        followAbort(webTaskSignal, webTask.abort);
       }
-      return t;
+      return webTask;
     };
+    // a delayed task's timer: dispatched when it fires, unless settled meanwhile (a persistent
+    // checkpoint finds the task by this scope: task 80601)
+    const delayedDispatch = delayedTask => () => { if (!delayedTask.settled) dispatch(delayedTask); };
     const ulonglong = (v, what) => {
       const n = Number(v);
       if (!numberIsFinite(n)) throw new TypeError(`Scheduler.postTask: ${what} is not a finite value, so is out of range for unsigned long long.`);
@@ -8579,16 +8589,17 @@
       } catch (e) {
         return promiseReject(e);
       }
-      return new Promise((resolve, reject) => {
-        // an aborted signal: rejected with its reason
-        if (signal && abortNative.aborted(signal)) { rejectWithReason(signal, reject); return; }
-        // the priority source: the option, else a TaskSignal's, else user-visible
-        const source = priority !== undefined ? priority : signal && signalData.has(signal) ? signal : "user-visible";
-        const state = { abortSource: signal || null, prioritySource: source };
-        const t = createTask(sched, signal || null, source, false, callback, state, resolve, reject);
-        if (delay > 0) global.__mrt.queuePriorityTask(() => { if (!t.settled) dispatch(t); }, 1, delay);
-        else dispatch(t);
-      });
+      let taskResolve, taskReject;
+      const promise = new Promise((onResolve, onReject) => { taskResolve = onResolve; taskReject = onReject; });
+      // an aborted signal: rejected with its reason
+      if (signal && abortNative.aborted(signal)) { rejectWithReason(signal, taskReject); return promise; }
+      // the priority source: the option, else a TaskSignal's, else user-visible
+      const source = priority !== undefined ? priority : signal && signalData.has(signal) ? signal : "user-visible";
+      const state = { abortSource: signal || null, prioritySource: source };
+      const t = createTask(sched, signal || null, source, false, callback, state, taskResolve, taskReject, promise);
+      if (delay > 0) global.__mrt.queuePriorityTask(delayedDispatch(t), 1, delay);
+      else dispatch(t);
+      return promise;
     } }.postTask, writable: true, enumerable: true, configurable: true });
     defineOwn(Scheduler.prototype, "yield", { value: { yield() {
       let sched;
@@ -8611,8 +8622,38 @@
     // the global's scheduler
     schedulerBox.scheduler = objectCreate(Scheduler.prototype);
     schedulerData.set(schedulerBox.scheduler, { state: null });
+    // A persistent checkpoint's postTask tasks (task 80601, src/checkpoint/restore.js), made again
+    // before any page code runs: each [order, priority, scheduled, callback, signal] in the loop's
+    // order, under this window's scheduler, following its signal (an AbortSignal, or null) again;
+    // `order` is the loop's next enqueue order then. A dispatched task's runnables and a delayed
+    // task's timer are put back with the timers (runNext, delay). Returns the tasks made.
+    schedulerHooks.restore = (tasks, order) => {
+      const sched = schedulerData.get(schedulerBox.scheduler);
+      const made = tasks.map(([taskOrder, priority, scheduled, callback, signal]) => {
+        if (!numberIsInteger(taskOrder) || taskOrder < 1 || !PRIORITIES.includes(priority) || typeof scheduled !== "boolean" ||
+            typeof callback !== "function" || (signal !== null && !isAbortSignal(signal)) || (signal !== null && signalData.has(signal))) {
+          throw new TypeError("checkpoint postTask task");
+        }
+        let taskResolve, taskReject;
+        const promise = new Promise((onResolve, onReject) => { taskResolve = onResolve; taskReject = onReject; });
+        const t = createTask(sched, signal, priority, false, callback, { abortSource: signal, prioritySource: priority }, taskResolve, taskReject, promise);
+        t.order = taskOrder;
+        t.scheduled = scheduled;
+        return t;
+      });
+      if (!numberIsInteger(order) || made.some(t => t.order > order)) throw new TypeError("checkpoint postTask tasks");
+      loop.order = mathMax(loop.order, order);
+      return made;
+    };
+    schedulerHooks.delay = delayedDispatch;
+    schedulerHooks.runNext = runNextTask;
     // @END scheduler
     });
+    if (!isWorker) {
+      global.__mrt.restoreWebTasks = (tasks, order) => { makeScheduler(); return schedulerHooks.restore(tasks, order); };
+      global.__mrt.webTaskDelay = t => { makeScheduler(); return schedulerHooks.delay(t); };
+      global.__mrt.webTaskRunner = () => { makeScheduler(); return schedulerHooks.runNext; };
+    }
 
     // the global's scheduler: [Replaceable, SameObject], an own accessor of a window, on
     // WorkerGlobalScope.prototype in a worker. The shared table gives each global's maker of it.

@@ -835,6 +835,19 @@
   // its order (their states are put in the runtime's tables by the tables step, after this).
   for (const [realm, list] of graph.resizeObservers) realmGlobals[realm].__mrt.restoreResizeObservers(list.map(id => cells[id]));
   for (const [realm, list] of graph.intersectionObservers) realmGlobals[realm].__mrt.restoreIntersectionObservers(list.map(id => cells[id]));
+  // (task 80601) The scheduler's queued postTask tasks, made again by each one's window in the loop's
+  // order, following their signals; their runnables and delay timers are put back with the timers.
+  const webTasks = [];
+  realmGlobals.forEach((g, realm) => {
+    const indexes = [];
+    graph.webTasks.list.forEach((task, i) => { if (task[0] === realm) indexes.push(i); });
+    if (!indexes.length) return;
+    const made = g.__mrt.restoreWebTasks(indexes.map(i => {
+      const [, order, priority, scheduled, callback, signal] = graph.webTasks.list[i];
+      return [order, priority, scheduled, value(callback), signal === null ? null : value(signal)];
+    }), graph.webTasks.order);
+    indexes.forEach((i, j) => { webTasks[i] = made[j]; });
+  });
   // The page's timers (task e39c6), with their ids, due times and order; the clock is moved to the
   // saved time before this runs, so each has the time it had left.
   // (task 5da5c: a frame window's clock, as the Rust loader moves the page's)
@@ -861,9 +874,12 @@
         saved.kind === "idle" ? g.__mrt.idleTask(saved.handle, value(saved.callback), id, !saved.idle) :
         // (task 80601) a document's IntersectionObserver entries queued for delivery
         saved.kind === "intersections" ? g.__mrt.intersectionDelivery :
+        // (task 80601) a dispatched postTask task's runnable, a delayed task's timer
+        saved.kind === "webTask" ? g.__mrt.webTaskRunner() :
+        saved.kind === "webTaskDelay" ? g.__mrt.webTaskDelay(webTasks[saved.task]) :
         value(saved.callback),
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids

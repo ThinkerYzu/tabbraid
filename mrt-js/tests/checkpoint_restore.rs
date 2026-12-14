@@ -1055,7 +1055,8 @@ mod linux {
         if !last {
             return;
         }
-        wait_for(page, "observersFixture.log.length >= 3 && observersFixture.seen.length >= 5");
+        assert_eq!(page.eval_number("observersFixture.beforeRun() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers beforeRun");
+        wait_for(page, "observersFixture.log.length >= 3 && observersFixture.seen.length >= 5 && observersFixture.tasks.length >= 5");
         // (past the far timeout, which its request's run cancelled)
         page.run_timers_stepwise(31_000, 500);
         assert_eq!(page.eval_number("observersFixture.finish() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers finish");
@@ -1676,6 +1677,12 @@ mod linux {
             ),
             // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
             ("natives.held = new TaskController();", "runtime object TaskSignal (task cdad1)"),
+            // scheduler.postTask tasks whose promise something can see or that follow a TaskSignal, a
+            // scheduler.yield continuation (task 80601 saves the others)
+            ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task 06b7b)"),
+            ("natives.held = scheduler.postTask(() => {});", "(task 06b7b)"),
+            ("scheduler.postTask(() => {}, { signal: new TaskController().signal });", "postTask task following a TaskSignal (task cdad1)"),
+            ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 06b7b)"),
             // compression streams (task 80601)
             ("natives.held = new CompressionStream('gzip');", "compression stream (task 80601)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
@@ -2136,6 +2143,15 @@ mod linux {
             assert_eq!(graph["intersectionObservers"][0][1].as_array().map(Vec::len), Some(2), "{}", graph["intersectionObservers"]);
             let delivery = list.iter().position(|t| t[1]["kind"] == "intersections").expect("an intersection delivery");
             let first_io = graph["intersectionObservers"][0][1][0].clone();
+            // the postTask tasks: six queued (one delayed); refused when changed: an order past the
+            // loop's next, an unknown priority, a delayed task's timer pointing at a dispatched task
+            let web = graph["webTasks"]["list"].as_array().unwrap();
+            assert_eq!(web.len(), 6, "{}", graph["webTasks"]);
+            let delay = list.iter().position(|t| t[1]["kind"] == "webTaskDelay").expect("a delayed task's timer");
+            let dispatched = web.iter().position(|t| t[3] == true).unwrap();
+            assert_eq!(changed("/graph/webTasks/list/0/1", json!(graph["webTasks"]["order"].as_u64().unwrap() + 1)), "invalid graph");
+            assert_eq!(changed("/graph/webTasks/list/0/2", json!("urgent")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{delay}/1/task"), json!(dispatched)), "invalid graph");
             assert_eq!(changed("/graph/resizeObservers/0/0", json!(1)), "invalid graph");
             assert_eq!(changed("/graph/intersectionObservers/0/1", json!([first_io, first_io])), "invalid graph");
             assert_eq!(changed("/graph/intersectionObservers/0/1", json!([])), "invalid graph");

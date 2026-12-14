@@ -9,13 +9,15 @@
 // - C (`phaseC()`): ro3 (runtime only) observes #four, not looked at yet (a tick is asked for); and
 //   idle callbacks requested and not run yet: one without a timeout, one whose timeout is far off
 //   (its idle task runs first and cancels it), one whose timeout is due now (it runs first, timed
-//   out), and one cancelled; the page keeps their handles.
+//   out), and one cancelled; the page keeps their handles. And scheduler.postTask tasks queued,
+//   their promises dropped: user-visible, background and user-blocking ones, one delayed 20 s, one
+//   following an AbortSignal and one following a signal the last check aborts (it never runs).
 document.body.insertAdjacentHTML("beforeend",
   "<div id=one style='width:100px;height:20px;padding:5px'></div><div id=two style='width:50px;height:10px;border:2px solid'></div>" +
   "<div id=three style='width:30px;height:30px'></div><div id=four style='width:40px;height:4px'></div>");
 var observersFixture = (() => {
-  const log = [], seen = [];
-  const fx = { log, seen };
+  const log = [], seen = [], tasks = [];
+  const fx = { log, seen, tasks };
   const ids = entries => entries.map(e => e.target.id).join(",");
   fx.ro1 = new ResizeObserver(entries => {
     seen.push("ro1:" + entries.map(e => e.target.id + "=" + e.contentRect.width).join(","));
@@ -48,6 +50,15 @@ var observersFixture = (() => {
       d: requestIdleCallback(idle("d"), { timeout: 0 }),
     };
     cancelIdleCallback(fx.handles.c);
+    const post = (name, options) => { scheduler.postTask(() => tasks.push(name), options); };
+    post("v1");
+    post("b", { priority: "background" });
+    post("ub", { priority: "user-blocking" });
+    post("delayed", { delay: 20000 });
+    fx.controller = new AbortController();
+    post("signal", { signal: fx.controller.signal });
+    fx.aborted = new AbortController();
+    post("aborted", { signal: fx.aborted.signal });
   };
   return fx;
 })();
