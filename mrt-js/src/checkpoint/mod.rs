@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 23;
+pub const FORMAT_VERSION: u64 = 24;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 18;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
@@ -158,6 +158,12 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // looks for frames by; each frame element's navigation state (prelude.js) and count of document
     // loads (bridge.js), saved by element.
     ("bridge.js hasFrames", "save"),
+    // (task 64af4) realsite's embedder state: when the load event ran, on the page's clock
+    ("bridge.js shared.loadedAt", "save"),
+    // (task 64af4) the executor run a timeout started: it only holds timeouts back while scheduler
+    // tasks are queued (webTasks.scheduled), whose pending tasks a save refuses (task 80601); the next
+    // task sets it again
+    ("prelude.js webTasks.run", "rebuild"),
     // the counts of the scripts a window's document ran (its frame's parsed ones, task 5da5c)
     ("bridge.js scripts.inline", "save"),
     ("bridge.js scripts.external", "save"),
@@ -1269,6 +1275,8 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         "profile": config.profile,
         "partition": config.partition,
         "bridge": page.bridge_url,
+        // (task 64af4) what the page's global was made from: its origin, secure context and isolation
+        "global": { "origin": page.global.origin, "secure": page.global.secure_context, "isolated": page.global.cross_origin_isolated },
         "bootstrap": {
             "base": captured.base,
             "lazy": result["bootstrap"]["lazy"],
@@ -1400,6 +1408,8 @@ pub(crate) fn capture_worker(page: &mut Page) -> Result<Value, Error> {
 struct Image {
     /// The URL the source page loaded the bridge at; None for a page without the bridge.
     bridge: Option<String>,
+    /// (task 64af4) what the source page's global was made from
+    global: crate::GlobalOptions,
     /// The runtime bindings the "save" rules saved, as JSON [[key, value]...], and the page's clock.
     runtime: Value,
     /// The runtime tables' entries the "nodes" rules saved (tables.js), as JSON.
@@ -1441,7 +1451,7 @@ struct Image {
 /// more; no page code ran. The restored page can be saved again.
 pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     let (dom, image) = open(path, config)?;
-    let mut page = Page::new(dom);
+    let mut page = Page::with_global(dom, &image.global);
     // A bridge page's runtime is made again by loading the bridge at the source's URL; its requests
     // go to this process's driver.
     if let Some(url) = &image.bridge {
@@ -1684,8 +1694,15 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         return Err(Rejected("invalid DOM arena"));
     }
     let dom = Dom::from_bytes(&bytes).ok_or(Rejected("invalid DOM arena"))?;
+    let global = &image["global"];
+    let global = crate::GlobalOptions {
+        origin: global["origin"].as_str().filter(|o| !o.is_empty() && o.len() <= MAX_NAME_BYTES).ok_or(Rejected("invalid image"))?.to_string(),
+        secure_context: global["secure"].as_bool().ok_or(Rejected("invalid image"))?,
+        cross_origin_isolated: global["isolated"].as_bool().ok_or(Rejected("invalid image"))?,
+    };
     let mut body = read_body(&image["bootstrap"], &image["graph"], Some(&image["windows"]), &image["host"])?;
     body.bridge = bridge;
+    body.global = global;
     // (task 355af) the workers: each one's start and its own image, validated now as the page's is,
     // before any page or thread is made; ids unique and below the list's length
     let listed = image["workers"].as_array().filter(|w| w.len() <= MAX_WORKERS).ok_or(Rejected("invalid image"))?;
@@ -1766,6 +1783,7 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
     let graph = serde_json::to_string(graph).unwrap();
     Ok(Image {
         bridge: None,
+        global: crate::GlobalOptions::localhost(),
         runtime: checked.runtime,
         tables: checked.tables,
         host: host.clone(),

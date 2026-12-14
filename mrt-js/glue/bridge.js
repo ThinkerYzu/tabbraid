@@ -4569,6 +4569,9 @@
   const postToWorker = (workerId, item) => __mrtWorker(1, workerId, jsonStringify(item), clockNow());
   // (made here, so a persistent checkpoint's loader finds the property to set: task 5da5c)
   if (!Object.prototype.hasOwnProperty.call(shared, "nextPortId")) shared.nextPortId = 0;
+  // (realsite's: when the load event ran, null before; defined here so a checkpoint's loader finds
+  // it, task 64af4)
+  if (!isWorker && !Object.prototype.hasOwnProperty.call(shared, "loadedAt")) shared.loadedAt = null;
   // (and the next worker's tag: task 355af)
   if (!Object.prototype.hasOwnProperty.call(shared, "nextWorkerTag")) shared.nextWorkerTag = 0;
   const portScope = env.portScope || "";

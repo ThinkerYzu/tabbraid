@@ -353,16 +353,16 @@ fn run_tasks(page: &mut Page, limit: u32, frame: bool) -> usize {
 /// The answer also says whether the tab is hidden (task e83d): the page hibernates while it is and
 /// wakes when it is shown (see `Hibernation`). Returns how many tasks ran, and the hibernations and
 /// wakes as JSON objects.
-fn run_interactive(page: &mut Page) -> (usize, Vec<String>, String) {
+fn run_interactive(page: &mut Page, checkpoints: Option<&Checkpoints>) -> (usize, Vec<String>, String) {
     let mut hib = Hibernation::default();
     let mut upkeep = Upkeep::from_env();
     let mut profile = LoopProfile::from_env(page);
-    let (ran, stopped) = run_interactive_loop(page, &mut hib, &mut upkeep, &mut profile);
+    let (ran, stopped) = run_interactive_loop(page, &mut hib, &mut upkeep, &mut profile, checkpoints);
     eprintln!("interactive: stopped after {ran} tasks, at {stopped:.0} ms");
     (ran, hib.log, format!("{{\"runs\":[{}],\"profile\":{}}}", upkeep.log.join(","), profile.to_json()))
 }
 
-fn run_interactive_loop(page: &mut Page, hib: &mut Hibernation, upkeep: &mut Upkeep, profile: &mut LoopProfile) -> (usize, f64) {
+fn run_interactive_loop(page: &mut Page, hib: &mut Hibernation, upkeep: &mut Upkeep, profile: &mut LoopProfile, checkpoints: Option<&Checkpoints>) -> (usize, f64) {
     let mut ran = 0;
     let mut warned_frames = false;
     let mut asked = Instant::now();
@@ -372,6 +372,9 @@ fn run_interactive_loop(page: &mut Page, hib: &mut Hibernation, upkeep: &mut Upk
             profile.flush(page, false);
             let reply = profile.wait(|| page.bridge_raw(&format!("{{\"op\":\"wait\",\"until\":{now},\"now\":{now},\"busy\":true}}")));
             asked = Instant::now();
+            if take_checkpoint(page, &reply, checkpoints) {
+                continue;
+            }
             profile.trace_input(page, &reply, now);
             if profile.input(|| take_input(page, &reply, hib, upkeep, now)) {
                 page.eval("__mrt.mirrorCheck(); __mrt.mirrorStop()", "driver");
@@ -400,6 +403,9 @@ fn run_interactive_loop(page: &mut Page, hib: &mut Hibernation, upkeep: &mut Upk
         let until = if next < 0.0 { "null".to_string() } else { format!("{next}") };
         let reply = profile.wait(|| page.bridge_raw(&format!("{{\"op\":\"wait\",\"until\":{until},\"now\":{now}}}")));
         asked = Instant::now();
+        if take_checkpoint(page, &reply, checkpoints) {
+            continue;
+        }
         profile.trace_input(page, &reply, now);
         if profile.input(|| take_input(page, &reply, hib, upkeep, now)) {
             // the tab's copy checked, then its bookkeeping dropped before the page is measured
@@ -757,9 +763,62 @@ fn take_input(page: &mut Page, reply: &str, hib: &mut Hibernation, upkeep: &mut 
     page.eval_number(&format!("(({reply}).ok || {{}}).stop ? 1 : 0"), "driver") == 1.0
 }
 
-fn run(html: String, encoding: String, url: String, content_type: Option<String>, global: GlobalOptions, echo: bool, timer_limit: u32, max_flushes: usize, render: bool, frame: Option<f64>, interactive: bool) {
+/// (task 64af4) How this runtime's page takes part in persistent checkpoints: the profile and
+/// partition its images belong to, and the image it is made from, if any.
+struct Checkpoints {
+    config: mrt_js::checkpoint::Config,
+    restore: Option<std::path::PathBuf>,
+}
+
+/// (task 64af4) The page made from a checkpoint image, set up as `run` sets up a loaded page (the
+/// console, the flush budget, the window's prototype chain locked, a frame runtime's role), ready
+/// for the interactive loop. None for a refused image, its reason on stderr: the process then ends
+/// with status 4, having asked the driver nothing more.
+static RESTORE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn restored_page(path: &std::path::Path, config: &mrt_js::checkpoint::Config, echo: bool, max_flushes: usize, frame: bool) -> Option<Page> {
+    let mut page = match mrt_js::checkpoint::restore(path, config) {
+        Ok(page) => page,
+        Err(e) => {
+            eprintln!("realsite: checkpoint refused: {}", e.reason());
+            RESTORE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    };
+    page.echo_console(echo);
+    page.set_max_flushes(max_flushes);
+    page.eval("__mrt.lockPrototypes()", "driver");
+    if frame {
+        page.eval("__mrt.becomeFrameRuntime()", "driver");
+    }
+    eprintln!("realsite: restored from {}", path.display());
+    Some(page)
+}
+
+/// (task 64af4) A wait's answer that asks the page to save itself (`{"ok": {"checkpoint": PATH}}`):
+/// saved at this task boundary (checkpoint::save publishes the image at PATH, or nothing), then the
+/// outcome goes to the driver (`checkpointSaved`: the records and bytes, or the error). The page goes
+/// on either way; the driver holds it at its next wait while the other runtimes save. False when
+/// the answer asks nothing of the kind.
+fn take_checkpoint(page: &mut Page, reply: &str, checkpoints: Option<&Checkpoints>) -> bool {
+    let Ok(answer) = serde_json::from_str::<serde_json::Value>(reply) else { return false };
+    let Some(path) = answer["ok"]["checkpoint"].as_str() else { return false };
+    let outcome = match checkpoints {
+        None => serde_json::json!({ "op": "checkpointSaved", "path": path, "error": "not prepared for checkpoints" }),
+        Some(c) => match mrt_js::checkpoint::save(page, std::path::Path::new(path), &c.config) {
+            Ok(report) => serde_json::json!({ "op": "checkpointSaved", "path": path, "records": report.records, "bytes": report.bytes }),
+            Err(e) => serde_json::json!({ "op": "checkpointSaved", "path": path, "error": e.reason() }),
+        },
+    };
+    page.bridge_raw(&outcome.to_string());
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(html: String, encoding: String, url: String, content_type: Option<String>, global: GlobalOptions, echo: bool, timer_limit: u32, max_flushes: usize, render: bool, frame: Option<f64>, interactive: bool, checkpoints: Option<Checkpoints>) {
     let t0 = Instant::now();
     let mut steps = vec![step("start")];
+    let restore = checkpoints.as_ref().and_then(|c| c.restore.clone());
     // the document starts empty: it is parsed at its scripts' pace below (Firefox's parser stops at
     // each script, which runs where the parser is); a response of an XML MIME type is an XML
     // document (HTML #read-xml), built by the XML parser
@@ -779,66 +838,90 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
     if mrt_js::mrt_style::mrt_dom::xml_document_flags(&essence).is_some_and(|f| mrt_js::mrt_style::mrt_dom::CONTENT_TYPES[(f >> 1) as usize & 7] != essence) {
         dom.set_content_type(mrt_js::mrt_style::mrt_dom::DOCUMENT, &essence);
     }
-    let mut page = Page::with_global(dom, &global);
-    page.begin_parse(parser);
-    page.echo_console(echo);
-    page.enable_bridge();
-    page.set_max_flushes(max_flushes);
-    assert!(page.load_bridge(&url), "bridge.js threw");
-    // the missing-API log only for a measurement run (bench/mini_realsites.py): its proxies sit in the
-    // prototype chains, after EventTarget.prototype and navigator, where a script sees them (GAPS B141)
-    if std::env::var_os("MRT_MISSING_LOG").is_some() {
-        page.eval("__mrt.installMissingLog()", "driver");
-    }
-    // then the window's prototype chain is immutable (Web IDL)
-    page.eval("__mrt.lockPrototypes()", "driver");
-    // interactive: the page runs until the driver says stop
-    if interactive {
-        // the bridge tab shows the document as it is built and changed (bridge.js mirrorFlush); a
-        // frame runtime's document is not copied there, nor any with MRT_NO_MIRROR=1 (a lean bridge
-        // that renders nothing, SPEC decision 14: the background driver's default, task 9ccca)
-        if std::env::var_os("VIEWER_HTTP").is_none() && frame.is_none() && std::env::var_os("MRT_NO_MIRROR").is_none() {
-            page.eval("__mrt.mirrorStart()", "driver");
+    let mut page = match &restore {
+        Some(path) => match restored_page(path, &checkpoints.as_ref().unwrap().config, echo, max_flushes, frame.is_some()) {
+            Some(page) => page,
+            None => return,
+        },
+        None => Page::with_global(dom, &global),
+    };
+    if restore.is_none() {
+        // (a page prepared for checkpoints gets its parser once its baseline is recorded: the census
+        // refuses a page whose parser is active)
+        let parser = if checkpoints.is_none() {
+            page.begin_parse(parser);
+            None
+        } else {
+            Some(parser)
+        };
+        page.echo_console(echo);
+        page.enable_bridge();
+        page.set_max_flushes(max_flushes);
+        assert!(page.load_bridge(&url), "bridge.js threw");
+        // (task 64af4) its baseline, before any page code: what a checkpoint compares the page against
+        if checkpoints.is_some() {
+            if let Err(e) = mrt_js::checkpoint::prepare(&mut page) {
+                eprintln!("realsite: not prepared for checkpoints: {}", e.reason());
+            }
         }
-    }
-    // a frame runtime's load is a task of the merged loop, at its parent's time when the frame opened;
-    // with --interactive (the HTTP viewer's frames, B201, or a bridge driver's with
-    // MRT_FRAME_REAL_CLOCK=1, task 9ccca) it runs on the real clock beside the page's,
-    // as Firefox's frame process does, and its messages come with its waits' answers
-    if let (Some(_), true) = (frame, interactive) {
-        page.eval("__mrt.becomeFrameRuntime()", "driver");
-    } else if let Some(start) = frame {
-        page.eval("__mrt.becomeFrameRuntime()", "driver");
-        page.eval(&format!("__mrt.setClock({start})"), "driver");
-        if !take_turn(&mut page, start, timer_limit) {
-            return;
+        if let Some(parser) = parser {
+            page.begin_parse(parser);
         }
-    }
-
-    // the document parsed with its scripts, then DOMContentLoaded and load, then the timers
-    steps.push(step("bridge_loaded"));
-    // MRT_EVAL_BEFORE=FILE: a script run before the page's own, for watching what they do
-    if let Some(path) = std::env::var_os("MRT_EVAL_BEFORE") {
-        let src = std::fs::read_to_string(&path).expect("MRT_EVAL_BEFORE: cannot read the file");
-        page.eval(&src, "eval-before");
-    }
-    while page.parse_step() {
+        // the missing-API log only for a measurement run (bench/mini_realsites.py): its proxies sit in the
+        // prototype chains, after EventTarget.prototype and navigator, where a script sees them (GAPS B141)
+        if std::env::var_os("MRT_MISSING_LOG").is_some() {
+            page.eval("__mrt.installMissingLog()", "driver");
+        }
+        // then the window's prototype chain is immutable (Web IDL)
+        page.eval("__mrt.lockPrototypes()", "driver");
+        // interactive: the page runs until the driver says stop
         if interactive {
-            page.eval("__mrt.mirrorFlush(false)", "driver");
+            // the bridge tab shows the document as it is built and changed (bridge.js mirrorFlush); a
+            // frame runtime's document is not copied there, nor any with MRT_NO_MIRROR=1 (a lean bridge
+            // that renders nothing, SPEC decision 14: the background driver's default, task 9ccca)
+            if std::env::var_os("VIEWER_HTTP").is_none() && frame.is_none() && std::env::var_os("MRT_NO_MIRROR").is_none() {
+                page.eval("__mrt.mirrorStart()", "driver");
+            }
         }
+        // a frame runtime's load is a task of the merged loop, at its parent's time when the frame opened;
+        // with --interactive (the HTTP viewer's frames, B201, or a bridge driver's with
+        // MRT_FRAME_REAL_CLOCK=1, task 9ccca) it runs on the real clock beside the page's,
+        // as Firefox's frame process does, and its messages come with its waits' answers
+        if let (Some(_), true) = (frame, interactive) {
+            page.eval("__mrt.becomeFrameRuntime()", "driver");
+        } else if let Some(start) = frame {
+            page.eval("__mrt.becomeFrameRuntime()", "driver");
+            page.eval(&format!("__mrt.setClock({start})"), "driver");
+            if !take_turn(&mut page, start, timer_limit) {
+                return;
+            }
+        }
+
+        // the document parsed with its scripts, then DOMContentLoaded and load, then the timers
+        steps.push(step("bridge_loaded"));
+        // MRT_EVAL_BEFORE=FILE: a script run before the page's own, for watching what they do
+        if let Some(path) = std::env::var_os("MRT_EVAL_BEFORE") {
+            let src = std::fs::read_to_string(&path).expect("MRT_EVAL_BEFORE: cannot read the file");
+            page.eval(&src, "eval-before");
+        }
+        while page.parse_step() {
+            if interactive {
+                page.eval("__mrt.mirrorFlush(false)", "driver");
+            }
+        }
+        page.eval("__mrt.parsingDone()", "driver");
+        steps.push(step("scripts_run"));
+        // (parsingDone set readyState "interactive" before the deferred scripts, as Firefox does)
+        // DOMContentLoaded, with the stylesheet links' events around it (bridge.js)
+        page.eval("__mrt.domContentLoaded()", "driver");
+        // readyState complete and load, now or once what the document started loading is done (bridge.js
+        // documentLoaded: Gecko's onload blockers); a frame runtime's load then reaches its frame element
+        // in the parent (bridge.js tells the driver, which passes it on)
+        // (the load event's time on the clock: run_tasks counts its limit from it)
+        page.eval("__mrt.documentLoaded(() => { __mrt.shared.loadedAt = __mrt.clockNow(); })", "driver");
     }
-    page.eval("__mrt.parsingDone()", "driver");
-    steps.push(step("scripts_run"));
-    // (parsingDone set readyState "interactive" before the deferred scripts, as Firefox does)
-    // DOMContentLoaded, with the stylesheet links' events around it (bridge.js)
-    page.eval("__mrt.domContentLoaded()", "driver");
-    // readyState complete and load, now or once what the document started loading is done (bridge.js
-    // documentLoaded: Gecko's onload blockers); a frame runtime's load then reaches its frame element
-    // in the parent (bridge.js tells the driver, which passes it on)
-    // (the load event's time on the clock: run_tasks counts its limit from it)
-    page.eval("__mrt.documentLoaded(() => { __mrt.shared.loadedAt = __mrt.clockNow(); })", "driver");
     let (timers, interactive_hibernations) = if interactive {
-        let (ran, log, idle) = run_interactive(&mut page);
+        let (ran, log, idle) = run_interactive(&mut page, checkpoints.as_ref());
         (ran, format!(",\"interactive_hibernations\":[{}],\"interactive_idle\":{idle}", log.join(",")))
     } else {
         (run_tasks(&mut page, timer_limit, frame.is_some()), String::new())
@@ -1187,7 +1270,21 @@ fn main() {
     // MRT_DIRECT_DOCUMENT, tasks b8ab4 and 4df38), taken over the direct channel with the grant in
     // MRT_DOCUMENT_GRANT instead of read from the file; they are decoded as --bytes are
     let held = text_opt("--held-document");
+    // (task 64af4) persistent checkpoints, on the interactive path: --checkpoint-profile ID and
+    // --checkpoint-partition KEY prepare the page so the driver can have it saved at a wait
+    // (`checkpoint` in the answer); with --restore IMAGE too, the page is made from that image
+    // instead of the document, and goes on where its source stopped
+    let checkpoints = match (text_opt("--checkpoint-profile"), text_opt("--checkpoint-partition")) {
+        (Some(profile), Some(partition)) => Some(Checkpoints {
+            config: mrt_js::checkpoint::Config { profile, partition, ..Default::default() },
+            restore: text_opt("--restore").map(std::path::PathBuf::from),
+        }),
+        _ => None,
+    };
+    assert!(checkpoints.is_none() || interactive, "checkpoints need --interactive");
+    let restoring = checkpoints.as_ref().is_some_and(|c| c.restore.is_some());
     let raw = match &held {
+        _ if restoring => Vec::new(),
         Some(id) => {
             let grant = std::env::var("MRT_DOCUMENT_GRANT").unwrap_or_default();
             let bytes = mrt_js::take_held_document(&grant, id).unwrap_or_else(|e| {
@@ -1207,8 +1304,16 @@ fn main() {
     };
     drop(raw);
     // a thread with a big stack, as jscount: the page nests deeply, and the JS context belongs to it
-    std::thread::Builder::new().stack_size(2 << 30).spawn(move || run(html, encoding, url, content_type, global, echo, timer_limit, max_flushes, render, frame, interactive)).unwrap().join().unwrap();
+    std::thread::Builder::new()
+        .stack_size(2 << 30)
+        .spawn(move || run(html, encoding, url, content_type, global, echo, timer_limit, max_flushes, render, frame, interactive, checkpoints))
+        .unwrap()
+        .join()
+        .unwrap();
     mrt_js::shutdown();
+    if RESTORE_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+        std::process::exit(4);
+    }
 }
 
 /// Tell the launcher that the held document was taken (task 4df38), when it passed a pipe for that.
