@@ -116,4 +116,10 @@ scheduled.arm = () => {
   scheduled.timeoutSignal.addEventListener("abort", () => log("timeout:" + scheduled.timeoutSignal.reason.name));
   scheduled.string = setTimeout("scheduled.log.push('string')", 1500);
   scheduled.t1 = setTimeout(() => log("t1"), 2000);
+  // (task 30f05) an inserted module script, which runs in a task of the runtime's: prelude.js's own
+  // on the page without the bridge, bridge.js's on the other
+  const module = document.createElement("script");
+  module.setAttribute("type", "module");
+  module.textContent = "scheduled.log.push('module:ran')";
+  document.body.appendChild(module);
 };

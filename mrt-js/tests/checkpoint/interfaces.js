@@ -158,6 +158,9 @@ var interfacesFixture = (() => {
   cachedImage.src = "http://localhost:8000/pixel.png";
   const storageFrame = document.createElement("iframe");
   document.body.append(storageFrame);
+  // (task 30f05) a frame whose document the page opens, writes and closes at the save
+  const writtenFrame = document.createElement("iframe");
+  document.body.append(writtenFrame);
   // (task 9f3f1) a Web Locks request, granted and released before the save: its client id stays
   navigator.locks.request("fixture", () => "held").then(v => { runtimeLog.lock = v; });
   const queueRuntimeTasks = () => {
@@ -241,6 +244,13 @@ var interfacesFixture = (() => {
     // (task 30f05) a Web Locks query and indexedDB.databases(), their answers on their way
     navigator.locks.query().then(s => runtimeLog.push("locks query " + s.held.length + " " + s.pending.length));
     indexedDB.databases().then(list => runtimeLog.push("databases " + list.map(d => d.name + "@" + d.version)));
+    // (task 30f05) a frame's document opened, written and closed: its load events in a task
+    const writtenDoc = writtenFrame.contentDocument;
+    writtenDoc.open();
+    writtenDoc.write("<p>written</p>");
+    writtenDoc.close();
+    writtenFrame.addEventListener("load", () => runtimeLog.push("written load " + writtenFrame.contentDocument.body.textContent + " " +
+      writtenFrame.contentDocument.readyState));
     // (task 30f05) permission and geolocation answers on their way: a permissions query, the storage
     // estimate and persist(), Notification.requestPermission with a callback, a position for
     // getCurrentPosition and for a watch, and a watch cleared before its answer (which does nothing)

@@ -10160,26 +10160,26 @@
     }
     const last = st.pending || st.current;
     if (!force && last && last.url === url) return;
-    const request = { url, status: "loading", width: 0, height: 0 };
+    const imageRequest = { url, status: "loading", width: 0, height: 0 };
     const cached = url ? imageCache.get(url) : undefined;
     if (cached) {
       // from Firefox's cache: current and complete now, its load event still a task
-      objectAssign(request, { status: "loaded", width: cached.width, height: cached.height });
+      objectAssign(imageRequest, { status: "loaded", width: cached.width, height: cached.height });
       st.pending = null;
-      makeCurrent(st, request);
-      global.__mrt.queueTask(imageEventTask(el, request, "load"));
+      makeCurrent(st, imageRequest);
+      global.__mrt.queueTask(imageEventTask(el, imageRequest, "load"));
       return;
     }
     // the new request is current unless the current one has its size (PrepareNextRequest)
-    if (url && st.current && st.current.status === "loaded") st.pending = request;
+    if (url && st.current && st.current.status === "loaded") st.pending = imageRequest;
     else {
       st.pending = null;
-      makeCurrent(st, request);
+      makeCurrent(st, imageRequest);
     }
     // an empty or invalid src fails, with an error event (LoadImage's empty URI)
     if (!url) {
-      request.status = "broken";
-      global.__mrt.queueTask(imageEventTask(el, request, "error"));
+      imageRequest.status = "broken";
+      global.__mrt.queueTask(imageEventTask(el, imageRequest, "error"));
       return;
     }
     const unblock = blockOnload("image " + url);
@@ -10200,14 +10200,14 @@
     } catch (e) { r = { ok: false, ms: 0 }; }
     if (r && r.job) {
       // (a request replaced meanwhile is cancelled at its next poll)
-      receiveResponse(r, () => st.current !== request && st.pending !== request, "image")
-        .then(response => { if (response) finishImage(el, st, request, response); }, () => finishImage(el, st, request, { ok: false }))
+      receiveResponse(r, () => st.current !== imageRequest && st.pending !== imageRequest, "image")
+        .then(response => { if (response) finishImage(el, st, imageRequest, response); }, () => finishImage(el, st, imageRequest, { ok: false }))
         .finally(unblock);
       return;
     }
     // still loading in Firefox (mini_realsites.py PENDING_MS): it stays loading, no event
     if (r && r.pending) { unblock(); return; }
-    afterNetwork(r, () => { try { finishImage(el, st, request, r); } finally { unblock(); } });
+    afterNetwork(r, () => { try { finishImage(el, st, imageRequest, r); } finally { unblock(); } });
   }
   // The request ended (OnLoadComplete): a pending one becomes current, then load or error at the element
   function finishImage(el, st, request, r) {

@@ -3084,6 +3084,16 @@
         saved.insertedModule = [value(el)];
         return true;
       }
+      // (task 30f05) prelude.js's: a written document's load events ("writtenLoad": [document]); an
+      // inserted module script's run on a page without the bridge ("moduleRun": [element])
+      if (names.includes("writtenLoadDocument") || names.includes("moduleRunElement")) {
+        const written = names.includes("writtenLoadDocument");
+        const node = get(written ? "writtenLoadDocument" : "moduleRunElement");
+        if (!(node instanceof Debugger.Object) || !nodeIds.has(node)) throw new Error(written ? "written document task" : "module script task");
+        saved.kind = written ? "writtenLoad" : "moduleRun";
+        saved[saved.kind] = [value(node)];
+        return true;
+      }
       if (names.includes("frameTaskElement")) {
         const el = get("frameTaskElement"), html = get("frameTaskHTML"), url = get("frameTaskURL");
         if (!(el instanceof Debugger.Object) || !nodeIds.has(el) || !(html === null || (typeof html === "string" && html.length <= limits.string)) ||
@@ -3127,7 +3137,7 @@
           }
           return ref;
         });
-        const answer = plainData(get("permissionAnswer"), 0);
+        const answer = answerData(get("permissionAnswer"), 0);
         if (answer === null || typeof answer !== "object" || Array.isArray(answer)) throw new Error("permission answer task");
         saved.kind = "permission";
         saved.permission = [site, answer, pageSide];
@@ -3147,7 +3157,7 @@
     const settledByTasks = new Set();
     // (task 30f05) a bridge answer as plain data: primitives, and arrays and plain objects of them,
     // at most four levels deep
-    function plainData(v, depth) {
+    function answerData(v, depth) {
       if (v === null || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) return v;
       if (typeof v === "string") {
         if (v.length > limits.string) throw new Error("permission answer task");
@@ -3159,7 +3169,7 @@
       const item = key => {
         const desc = v.getOwnPropertyDescriptor(key);
         if (!desc || !("value" in desc)) throw new Error("permission answer task");
-        return plainData(desc.value, depth + 1);
+        return answerData(desc.value, depth + 1);
       };
       if (v.class === "Array") return Array.from({ length: own(v, "length") }, (_, i) => item(String(i)));
       if (v.class !== "Object" || keys.some(k => k === "__proto__" || k.length > limits.name)) throw new Error("permission answer task");

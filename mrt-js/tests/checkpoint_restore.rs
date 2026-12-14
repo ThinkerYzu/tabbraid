@@ -1117,7 +1117,7 @@ mod linux {
         }
         for _ in 0..8 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 32 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 33 ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -1139,8 +1139,8 @@ mod linux {
         const ANSWERS: &str = "/^(permission|estimate|persist|notification|position|watch|cleared)/";
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => !{ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,image error true true,\
-             locks query 0 0,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
+             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,\
+             written load written complete,image error true true,locks query 0 0,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => {ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
             "permission geolocation prompt true,estimate 1000 10,persist true,notification callback denied,notification denied,position 1.5 1000 true,watch 2.5");
@@ -1472,6 +1472,8 @@ mod linux {
             (Some("permissions"), Some("estimate")) => json!({ "ok": { "value": { "quota": 1000, "usage": 10 }, "ms": 0 } }),
             (Some("permissions"), Some("persisted" | "persist")) => json!({ "ok": { "value": true, "ms": 0 } }),
             (Some("permissions"), Some("requestNotification")) => json!({ "ok": { "value": "denied", "ms": 0 } }),
+            // (task 30f05) an image whose answer takes 50 ms: still loading at a refusal case's save
+            (Some("image"), _) if request["url"] == "http://localhost:8000/slow.png" => json!({ "ok": { "ok": true, "width": 5, "height": 4, "ms": 50 } }),
             (Some("image"), _) if request["url"] == PIXEL_URL => json!({ "ok": { "ok": true, "width": 3, "height": 2, "ms": 0 } }),
             _ => json!({ "ok": null }),
         }
@@ -2064,10 +2066,12 @@ mod linux {
               s.textContent = \"1\"; document.head.append(s);</' + 'script>'; document.body.append(f); __mrt.runNextTimer(1e9);",
              "document still loading (Firefox keeps a loading page out of the bfcache)"),
             ("navigator.locks.request('a', () => {});", "Web Locks lock held or requested (Firefox keeps a page with a lock out of the bfcache)"),
-            // (task 30f05) a lock request waiting behind another's held lock, and a lock stolen from
-            // the page (its abort on its way): live requests, refused for good
+            // (task 30f05) a lock request waiting behind another one's held lock: live requests,
+            // refused for good
             ("navigator.locks.request('b', () => new Promise(() => {})); navigator.locks.request('b', () => {});",
              "Web Locks lock held or requested (Firefox keeps a page with a lock out of the bfcache)"),
+            // (task 30f05) an image still loading, a decode() waiting for it: a load in flight
+            ("const i = new Image(); i.src = 'http://localhost:8000/slow.png'; natives.held = i.decode();", "in-flight network request"),
             // (task 30f05) a closure the driver queued
             ("__mrt.queueTimeout(() => {}, 1000);", "task the driver queued (a closure of the driver's, which it queues again itself)"),
             ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
@@ -2094,7 +2098,7 @@ mod linux {
             ),
             (
                 "natives.held = Promise.resolve().then(() => ({ then(res) { __mrt.shared.probeHold = res; } }));",
-                "pending Promise settled outside the page: a resolving function not saved (task 30f05)",
+                "pending Promise settled outside the page: a resolving function not saved (task 23270)",
             ),
             // a scheduler.yield continuation (task 80601 saves postTask tasks, task 750b8 those whose
             // promise the page sees)
@@ -2593,6 +2597,110 @@ mod linux {
         let restored = |output: String| -> [usize; 4] {
             serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
         };
+        // (task 30f05) the scheduled fixture's part as a closure: CHECKPOINT_ONLY=scheduled runs only it
+        let scheduled_cycles = || {
+            // Scheduled work, observers, abort graphs and blobs (task e39c6) across two fresh-process
+            // restores, on a page without the bridge and on one with it.
+            for bridged in [false, true] {
+                let first = dir.0.join(format!("scheduled-{bridged}.json"));
+                let next = dir.0.join(format!("scheduled-{bridged}-next.json"));
+                let child = |mode: &str, path: &Path, recapture: Option<&Path>| {
+                    if bridged { run_driven(mode, path, recapture) } else { run(mode, path, recapture) }
+                };
+                let line = child(if bridged { "capture-bridge-scheduled" } else { "capture-scheduled" }, &first, None);
+                let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+                let restored = child("restore", &first, Some(&next));
+                assert!(restored.trim().starts_with('['), "{restored}");
+                let restored = child("restore", &next, None);
+                assert!(restored.trim().starts_with('['), "{restored}");
+                let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+                let records = image["graph"]["records"].as_array().unwrap();
+                let count = |kind: u16| records.iter().filter(|r| r["type"] == kind).count();
+                use checkpoint::types::*;
+                assert_eq!([ABORT_SIGNAL, ABORT_CONTROLLER].map(count), [8, 4], "abort records");
+                let timers = image["graph"]["timers"]["list"].as_array().unwrap();
+                let kinds = |kind: &str| timers.iter().filter(|t| t[1]["kind"] == kind).count();
+                assert_eq!(["function", "string", "frame", "native"].map(kinds), [5, 1, 1, 1], "timers");
+                // (task 30f05) the inserted module script's run: prelude.js's task without the bridge,
+                // bridge.js's with it
+                assert_eq!(["moduleRun", "insertedModule"].map(kinds), if bridged { [0, 1] } else { [1, 0] }, "module script run");
+                assert_eq!([MUTATION_OBSERVER, MUTATION_RECORD].map(count), [2, 2], "observer records");
+                let ce = &image["graph"]["customElements"];
+                assert_eq!((ce["definitions"].as_array().unwrap().len(), ce["elements"].as_array().unwrap().len()), (1, 2), "custom elements");
+                // with the bridge: four Blobs and the two live blob: URLs (not the revoked one)
+                let urls = image["graph"]["blobURLs"].as_array().unwrap();
+                assert_eq!((count(BLOB), urls.len()), if bridged { (4, 2) } else { (0, 0) }, "blobs");
+                println!("fresh-process scheduled checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
+                if bridged {
+                    continue;
+                }
+                // Changed abort records are refused.
+                let signal = records.iter().position(|r| r["type"] == ABORT_SIGNAL && !r["followers"].as_array().unwrap().is_empty()).unwrap();
+                let controller = records.iter().position(|r| r["type"] == ABORT_CONTROLLER).unwrap();
+                let changed = |pointer: &str, value: Value| {
+                    let mut image = image.clone();
+                    *image.pointer_mut(pointer).unwrap() = value;
+                    let path = dir.0.join("scheduled-changed.json");
+                    std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                    let line = run("restore", &path, None);
+                    assert!(!line.trim().starts_with('['), "{pointer}: {line}");
+                    line.trim().to_string()
+                };
+                let at = |id: usize, field: &str| format!("/graph/records/{id}/{field}");
+                // a reason on a signal not aborted, a lazy reason on one not aborted
+                assert_eq!(changed(&at(signal, "reason"), json!(["s", "x"])), "invalid graph");
+                assert_eq!(changed(&at(signal, "lazy"), json!(true)), "invalid graph");
+                // a follower that is no listener entry, one listed twice, sources on an independent signal
+                assert_eq!(changed(&at(signal, "followers"), json!([[signal, 1]])), "invalid graph");
+                let follower = records[signal]["followers"][0].clone();
+                assert_eq!(changed(&at(signal, "followers"), json!([follower, follower])), "invalid graph");
+                assert_eq!(changed(&at(signal, "sources"), json!([signal])), "invalid graph");
+                // a controller over a record that is no signal; an entry the follower names that is not there
+                assert_eq!(changed(&at(controller, "signal"), json!(controller)), "invalid graph");
+                assert_eq!(changed(&at(signal, "followers"), json!([[follower[0], 999]])), "invalid graph");
+                // timers: an id not below the clock's next, one out of order, a string with a callback, a
+                // browser timeout whose signal is aborted or that repeats, an unknown kind
+                let next = image["graph"]["timers"]["next"].as_u64().unwrap();
+                let index = |kind: &str| timers.iter().position(|t| t[1]["kind"] == kind).unwrap();
+                let timer = |i: usize, field: &str| format!("/graph/timers/list/{i}/{field}");
+                assert_eq!(changed(&format!("/graph/timers/list/{}/0", timers.len() - 1), json!(next)), "invalid graph");
+                assert_eq!(changed("/graph/timers/list/1/0", timers[0][0].clone()), "invalid graph");
+                assert_eq!(changed(&timer(index("string"), "1/callback"), json!(["r", signal])), "invalid graph");
+                let timed = timers[index("native")][1]["signal"].as_u64().unwrap() as usize;
+                assert_eq!(changed(&at(timed, "aborted"), json!(true)), "invalid graph");
+                assert_eq!(changed(&timer(index("native"), "1/every"), json!(10)), "invalid graph");
+                assert_eq!(changed(&timer(index("frame"), "1/kind"), json!("idle")), "invalid graph");
+                // (task 30f05) an inserted module script's run of no node, or of two
+                assert_eq!(changed(&timer(index("moduleRun"), "1/moduleRun/0"), json!(["u"])), "invalid graph");
+                let module = timers[index("moduleRun")][1]["moduleRun"][0].clone();
+                assert_eq!(changed(&timer(index("moduleRun"), "1/moduleRun"), json!([module, module])), "invalid graph");
+                // observers: one left out of the creation order, a registration twice on a node, one with
+                // no kind of mutation; a record of an unknown type
+                let observer = records.iter().position(|r| r["type"] == MUTATION_OBSERVER && r["receivers"].as_array().unwrap().len() == 2).unwrap();
+                let record = records.iter().position(|r| r["type"] == MUTATION_RECORD).unwrap();
+                assert_eq!(changed("/graph/observers", json!([observer])), "invalid graph");
+                let receiver = records[observer]["receivers"][0].clone();
+                assert_eq!(changed(&at(observer, "receivers"), json!([receiver, receiver])), "invalid graph");
+                assert_eq!(changed(&at(observer, "receivers/0"), json!([receiver[0], false, false, false, false, false, false, true, []])), "invalid graph");
+                assert_eq!(changed(&at(record, "slots/0"), json!(["s", "load"])), "invalid graph");
+                // custom elements: a name defined twice, an element of no definition, an element whose state
+                // is not custom (node 1, the document), a constructor that is no object
+                let definition = image["graph"]["customElements"]["definitions"][0].clone();
+                assert_eq!(changed("/graph/customElements/definitions", json!([definition, definition])), "invalid graph");
+                assert_eq!(changed("/graph/customElements/elements/0/1", json!(1)), "invalid graph");
+                assert_eq!(changed("/graph/customElements/elements", json!([[1, 0]])), "invalid graph");
+                assert_eq!(changed("/graph/customElements/definitions/0/1", json!(["s", "f"])), "invalid graph");
+                // blob: URLs: one of another origin than its URL says, a byte out of range, a URL twice
+                let url = json!(["blob:http://localhost:8000/x", [104, 105], "text/plain", "http://localhost:8000"]);
+                assert_eq!(changed("/graph/blobURLs", json!([["blob:http://other/x", [1], "", "http://localhost:8000"]])), "invalid graph");
+                assert_eq!(changed("/graph/blobURLs", json!([["blob:http://localhost:8000/x", [256], "", "http://localhost:8000"]])), "invalid graph");
+                assert_eq!(changed("/graph/blobURLs", json!([url, url])), "invalid graph");
+            }
+        };
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("scheduled") {
+            scheduled_cycles();
+            return;
+        }
         // (task 602f2) CHECKPOINT_ONLY=refusals runs only the bridge and worker refusal cases, the
         // last part.
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("refusals") {
@@ -2954,10 +3062,11 @@ mod linux {
             // inserted module script's run and a frame's srcdoc load, a SourceBuffer's updatestart and the
             // end of its append
             // (task 30f05) and indexedDB.databases()'s answer and a Web Locks query's, each a settle task,
-            // and seven permission and geolocation answers (a cleared watch's among them)
+            // a written frame document's load events (and that frame's window's storage event), and seven
+            // permission and geolocation answers (a cleared watch's among them)
             assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
-                "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle",
-                "permission", "permission", "permission", "permission", "permission", "permission", "permission", "image", "settle"], "{}", image["graph"]["timers"]);
+                "storage", "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle",
+                "writtenLoad", "permission", "permission", "permission", "permission", "permission", "permission", "permission", "image", "settle"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry
             assert!(image["graph"]["focus"][0][0] == "r" && image["graph"]["focus"][1].as_u64() > Some(0), "{}", image["graph"]["focus"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
@@ -3825,96 +3934,7 @@ mod linux {
             assert_eq!(changed("/windows/0/base", json!("0000000000000000")), "incompatible bootstrap");
         }
 
-        // Scheduled work, observers, abort graphs and blobs (task e39c6) across two fresh-process
-        // restores, on a page without the bridge and on one with it.
-        for bridged in [false, true] {
-            let first = dir.0.join(format!("scheduled-{bridged}.json"));
-            let next = dir.0.join(format!("scheduled-{bridged}-next.json"));
-            let child = |mode: &str, path: &Path, recapture: Option<&Path>| {
-                if bridged { run_driven(mode, path, recapture) } else { run(mode, path, recapture) }
-            };
-            let line = child(if bridged { "capture-bridge-scheduled" } else { "capture-scheduled" }, &first, None);
-            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
-            let restored = child("restore", &first, Some(&next));
-            assert!(restored.trim().starts_with('['), "{restored}");
-            let restored = child("restore", &next, None);
-            assert!(restored.trim().starts_with('['), "{restored}");
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
-            let records = image["graph"]["records"].as_array().unwrap();
-            let count = |kind: u16| records.iter().filter(|r| r["type"] == kind).count();
-            use checkpoint::types::*;
-            assert_eq!([ABORT_SIGNAL, ABORT_CONTROLLER].map(count), [8, 4], "abort records");
-            let timers = image["graph"]["timers"]["list"].as_array().unwrap();
-            let kinds = |kind: &str| timers.iter().filter(|t| t[1]["kind"] == kind).count();
-            assert_eq!(["function", "string", "frame", "native"].map(kinds), [5, 1, 1, 1], "timers");
-            assert_eq!([MUTATION_OBSERVER, MUTATION_RECORD].map(count), [2, 2], "observer records");
-            let ce = &image["graph"]["customElements"];
-            assert_eq!((ce["definitions"].as_array().unwrap().len(), ce["elements"].as_array().unwrap().len()), (1, 2), "custom elements");
-            // with the bridge: four Blobs and the two live blob: URLs (not the revoked one)
-            let urls = image["graph"]["blobURLs"].as_array().unwrap();
-            assert_eq!((count(BLOB), urls.len()), if bridged { (4, 2) } else { (0, 0) }, "blobs");
-            println!("fresh-process scheduled checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
-            if bridged {
-                continue;
-            }
-            // Changed abort records are refused.
-            let signal = records.iter().position(|r| r["type"] == ABORT_SIGNAL && !r["followers"].as_array().unwrap().is_empty()).unwrap();
-            let controller = records.iter().position(|r| r["type"] == ABORT_CONTROLLER).unwrap();
-            let changed = |pointer: &str, value: Value| {
-                let mut image = image.clone();
-                *image.pointer_mut(pointer).unwrap() = value;
-                let path = dir.0.join("scheduled-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
-                let line = run("restore", &path, None);
-                assert!(!line.trim().starts_with('['), "{pointer}: {line}");
-                line.trim().to_string()
-            };
-            let at = |id: usize, field: &str| format!("/graph/records/{id}/{field}");
-            // a reason on a signal not aborted, a lazy reason on one not aborted
-            assert_eq!(changed(&at(signal, "reason"), json!(["s", "x"])), "invalid graph");
-            assert_eq!(changed(&at(signal, "lazy"), json!(true)), "invalid graph");
-            // a follower that is no listener entry, one listed twice, sources on an independent signal
-            assert_eq!(changed(&at(signal, "followers"), json!([[signal, 1]])), "invalid graph");
-            let follower = records[signal]["followers"][0].clone();
-            assert_eq!(changed(&at(signal, "followers"), json!([follower, follower])), "invalid graph");
-            assert_eq!(changed(&at(signal, "sources"), json!([signal])), "invalid graph");
-            // a controller over a record that is no signal; an entry the follower names that is not there
-            assert_eq!(changed(&at(controller, "signal"), json!(controller)), "invalid graph");
-            assert_eq!(changed(&at(signal, "followers"), json!([[follower[0], 999]])), "invalid graph");
-            // timers: an id not below the clock's next, one out of order, a string with a callback, a
-            // browser timeout whose signal is aborted or that repeats, an unknown kind
-            let next = image["graph"]["timers"]["next"].as_u64().unwrap();
-            let index = |kind: &str| timers.iter().position(|t| t[1]["kind"] == kind).unwrap();
-            let timer = |i: usize, field: &str| format!("/graph/timers/list/{i}/{field}");
-            assert_eq!(changed(&format!("/graph/timers/list/{}/0", timers.len() - 1), json!(next)), "invalid graph");
-            assert_eq!(changed("/graph/timers/list/1/0", timers[0][0].clone()), "invalid graph");
-            assert_eq!(changed(&timer(index("string"), "1/callback"), json!(["r", signal])), "invalid graph");
-            let timed = timers[index("native")][1]["signal"].as_u64().unwrap() as usize;
-            assert_eq!(changed(&at(timed, "aborted"), json!(true)), "invalid graph");
-            assert_eq!(changed(&timer(index("native"), "1/every"), json!(10)), "invalid graph");
-            assert_eq!(changed(&timer(index("frame"), "1/kind"), json!("idle")), "invalid graph");
-            // observers: one left out of the creation order, a registration twice on a node, one with
-            // no kind of mutation; a record of an unknown type
-            let observer = records.iter().position(|r| r["type"] == MUTATION_OBSERVER && r["receivers"].as_array().unwrap().len() == 2).unwrap();
-            let record = records.iter().position(|r| r["type"] == MUTATION_RECORD).unwrap();
-            assert_eq!(changed("/graph/observers", json!([observer])), "invalid graph");
-            let receiver = records[observer]["receivers"][0].clone();
-            assert_eq!(changed(&at(observer, "receivers"), json!([receiver, receiver])), "invalid graph");
-            assert_eq!(changed(&at(observer, "receivers/0"), json!([receiver[0], false, false, false, false, false, false, true, []])), "invalid graph");
-            assert_eq!(changed(&at(record, "slots/0"), json!(["s", "load"])), "invalid graph");
-            // custom elements: a name defined twice, an element of no definition, an element whose state
-            // is not custom (node 1, the document), a constructor that is no object
-            let definition = image["graph"]["customElements"]["definitions"][0].clone();
-            assert_eq!(changed("/graph/customElements/definitions", json!([definition, definition])), "invalid graph");
-            assert_eq!(changed("/graph/customElements/elements/0/1", json!(1)), "invalid graph");
-            assert_eq!(changed("/graph/customElements/elements", json!([[1, 0]])), "invalid graph");
-            assert_eq!(changed("/graph/customElements/definitions/0/1", json!(["s", "f"])), "invalid graph");
-            // blob: URLs: one of another origin than its URL says, a byte out of range, a URL twice
-            let url = json!(["blob:http://localhost:8000/x", [104, 105], "text/plain", "http://localhost:8000"]);
-            assert_eq!(changed("/graph/blobURLs", json!([["blob:http://other/x", [1], "", "http://localhost:8000"]])), "invalid graph");
-            assert_eq!(changed("/graph/blobURLs", json!([["blob:http://localhost:8000/x", [256], "", "http://localhost:8000"]])), "invalid graph");
-            assert_eq!(changed("/graph/blobURLs", json!([url, url])), "invalid graph");
-        }
+        scheduled_cycles();
 
         // Ranges, traversal, selection and XML queries (task 67c73) across two fresh-process restores,
         // on a page without the bridge and on one with it (the window's Selection and XSLT).

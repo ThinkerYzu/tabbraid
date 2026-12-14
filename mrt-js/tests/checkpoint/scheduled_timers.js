@@ -14,7 +14,10 @@
       throw Error("scheduled fixture: blob URL loads " + loads);
     }
   }
-  const ran = s.log.slice(s.timersFrom).filter(entry => !/^([AB]|changed|connected):/.test(entry)).join(",");
+  // (task 30f05) the module script inserted at the save ran once, after the restore
+  const modules = s.log.filter(entry => /^module:/.test(entry)).join(",");
+  if (modules !== "module:ran") throw Error("scheduled fixture: module script runs " + modules);
+  const ran = s.log.slice(s.timersFrom).filter(entry => !/^([AB]|changed|connected|module):/.test(entry)).join(",");
   if (ran !== "frame:number,interval,interval,t2:a,t2b,timeout:TimeoutError,string,t1") {
     throw Error("scheduled fixture: timers ran " + ran);
   }

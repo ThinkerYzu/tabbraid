@@ -96,8 +96,11 @@ pub const FRAMES_TASK: &str = "355af";
 /// images' load and error tasks, details toggles, text selection events, FileReader steps and Blob
 /// reads, and 9f3f1, which covered storage events, a pending navigation, the focused element, the
 /// image cache, module scripts and frames loaded after the document's load, SourceBuffer's update
-/// tasks and an idle lock hub).
-pub const RUNTIME_TASK: &str = "30f05";
+/// tasks and an idle lock hub, and 30f05, which covered permission and geolocation answers, a lock
+/// query's and databases()'s answers, a written document's load events and prelude.js's module
+/// timer, and refused for good a loading document, a held or requested lock, a loading image and a
+/// driver's closure). What is left is found by task 4726a's pages.
+pub const RUNTIME_TASK: &str = "23270";
 /// The task that would resume a suspended generator or async generator, an async function in flight,
 /// an iterator helper or a module awaiting at its top level with engine support: refused in the
 /// pinned engine (task 06b7b, which saves pending promises).
@@ -371,6 +374,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // insertedModule, frameLoad: saved once the document's load fired)
     ("bridge.js moduleTaskNode", "timers"),
     ("bridge.js moduleTaskUnblock", "timers"),
+    // (task 30f05) the scopes of prelude.js's writtenLoadTask (a written document's load events) and
+    // moduleRunTask (an inserted module script's run on a page without the bridge)
+    ("prelude.js writtenLoadDocument", "timers"),
+    ("prelude.js moduleRunElement", "timers"),
     ("prelude.js frameTaskElement", "timers"),
     ("prelude.js frameTaskHTML", "timers"),
     ("prelude.js frameTaskURL", "timers"),
@@ -552,6 +559,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (the window's History is the path ["%History%"]; this one holds a page object only when the page
     // replaced the window's `history` accessor, so the walk saved it as an object)
     ("bridge.js pageHistory", "reject:History not reached through the window's history accessor"),
+    // (task 30f05) an image still loading (runImageTask's request, held by the task that ends its
+    // load or by its job's poll): a load in flight, which Gecko's load group keeps out of the bfcache
+    // (BFCacheStatus::REQUEST); a decode() waits only while its image loads
+    ("bridge.js imageRequest", "reject:in-flight network request"),
     // The animations (task 7858b): each animation's and effect's state, saved for the objects the
     // walk saved (a running animation's finish timer is its state's `timer`, saved with the timers);
     // the animations in effect, in their order, are the graph's `animations` (roots), put back by
@@ -4581,8 +4592,9 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     return Err(invalid());
                 }
             }
-            Some("insertedModule") => {
-                let t = saved["insertedModule"].as_array().filter(|t| t.len() == 1).ok_or_else(invalid)?;
+            Some("insertedModule") | Some("moduleRun") | Some("writtenLoad") => {
+                let kind = saved["kind"].as_str().unwrap_or_default();
+                let t = saved[kind].as_array().filter(|t| t.len() == 1).ok_or_else(invalid)?;
                 let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
                 reference(&r[1], &|t| t == types::NODE)?;
                 if !no_callback || saved["every"] != 0 {

@@ -1042,6 +1042,9 @@
         saved.kind === "sourceBufferAppend" ? g.__mrt.savedTask("sourceBufferAppend", value(saved.sourceBufferAppend[0]), value(saved.sourceBufferAppend[1])) :
         saved.kind === "sourceBufferRemove" ? g.__mrt.savedTask("sourceBufferRemove", value(saved.sourceBufferRemove[0])) :
         saved.kind === "insertedModule" ? g.__mrt.savedTask("insertedModule", value(saved.insertedModule[0])) :
+        // (task 30f05) a written document's load events; an inserted module script's run without the bridge
+        saved.kind === "writtenLoad" ? g.__mrt.writtenLoadTask(value(saved.writtenLoad[0])) :
+        saved.kind === "moduleRun" ? g.__mrt.moduleRunTask(value(saved.moduleRun[0])) :
         saved.kind === "frameLoad" ? g.__mrt.savedTask("frameLoad", value(saved.frameLoad[0]), saved.frameLoad[1], saved.frameLoad[2]) :
         // (task 30f05) a permission or geolocation answer
         saved.kind === "permission" ? g.__mrt.savedTask("permission", saved.permission[0], saved.permission[1], saved.permission[2].map(value)) :
@@ -1054,7 +1057,7 @@
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
     }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
       "animationFinish", "animationEvent", "event", "settle", "call", "image", "toggle", "selectionchange", "readerStep", "blobRead",
-      "storage", "navigate", "insertedModule", "frameLoad", "sourceBufferAppend", "sourceBufferRemove", "permission"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+      "storage", "navigate", "insertedModule", "frameLoad", "sourceBufferAppend", "sourceBufferRemove", "permission", "writtenLoad", "moduleRun"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids

@@ -3181,6 +3181,7 @@
       ranScripts.add(el);
     }
   }
+  const moduleRunTask = moduleRunElement => () => runModuleScript(moduleRunElement);
   function runModuleScript(el) {
     if (alreadyStarted.has(el)) return -1;
     alreadyStarted.add(el);
@@ -3250,14 +3251,17 @@
     const win = doc.defaultView;
     const mrt = win && win.__mrt;
     if (mrt && mrt.writtenParsingDone) mrt.writtenParsingDone(doc);
-    global.__mrt.queueTask(() => {
-      if (doc !== global.document) return;
-      global.__mrt.setReadyState("complete");
-      fireWindowLoad();
-      const frame = global.frameElement;
-      if (frame) frame.dispatchEvent(trustEvent(new Event("load")));
-    });
+    global.__mrt.queueTask(writtenLoadTask(doc));
   }
+  // (the task of those load events: task 30f05, a maker whose scope capture.js savedTask knows, kind
+  // "writtenLoad"; it does nothing once another document is the window's)
+  const writtenLoadTask = writtenLoadDocument => () => {
+    if (writtenLoadDocument !== global.document) return;
+    global.__mrt.setReadyState("complete");
+    fireWindowLoad();
+    const frame = global.frameElement;
+    if (frame) frame.dispatchEvent(trustEvent(new Event("load")));
+  };
 
   // A src that leaves a frame at its initial about:blank: about:blank (with a query or fragment) and
   // a javascript: URL, whose script runFrameJavascriptURL runs
@@ -4133,9 +4137,14 @@
     enterCallback,
     leaveCallback,
     callPage,
+    // (on a page without the bridge, whose bridge.js replaces it: an inserted module script runs in a
+    // task, made by moduleRunTask, whose scope capture.js savedTask knows, kind "moduleRun": task 30f05)
     insertedScript(el) {
-      if (isModuleScript(el) && !alreadyStarted.has(el)) addTimer(() => runModuleScript(el), 0, [], false);
+      if (isModuleScript(el) && !alreadyStarted.has(el)) addTimer(moduleRunTask(el), 0, [], false);
     },
+    // (task 30f05) the restore's makers of those two tasks
+    moduleRunTask: el => moduleRunTask(el),
+    writtenLoadTask: doc => writtenLoadTask(doc),
     insertedLink(el) {},
     runTimers,
     // for the driver's loops (and one that merges runtimes' event loops, DESIGN "Cross-origin frames
