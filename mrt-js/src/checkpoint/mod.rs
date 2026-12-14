@@ -83,10 +83,12 @@ pub const FRAMES_TASK: &str = "355af";
 /// The task that saves the runtime state no rule covers and the tasks the runtime queued for itself
 /// that are none of the saved kinds (after tasks b7da4 and cdad1, which covered the JS-written
 /// interface objects and the state their rules name, 750b8, which covered bridge.js's event,
-/// settle and call tasks and the runtime's pending promises the page sees, and 3c5e4, which covered
+/// settle and call tasks and the runtime's pending promises the page sees, 3c5e4, which covered
 /// images' load and error tasks, details toggles, text selection events, FileReader steps and Blob
-/// reads).
-pub const RUNTIME_TASK: &str = "9f3f1";
+/// reads, and 9f3f1, which covered storage events, a pending navigation, the focused element, the
+/// image cache, module scripts and frames loaded after the document's load, SourceBuffer's update
+/// tasks and an idle lock hub).
+pub const RUNTIME_TASK: &str = "30f05";
 /// The task that would resume a suspended generator or async generator, an async function in flight,
 /// an iterator helper or a module awaiting at its top level with engine support: refused in the
 /// pinned engine (task 06b7b, which saves pending promises).
@@ -365,7 +367,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js frameTaskURL", "timers"),
     ("prelude.js frameTaskUnblock", "timers"),
     // (task 9f3f1) what blocks the document's load, not fired yet
-    ("bridge.js onloadBlockers", "busy:document still loading (task 9f3f1)"),
+    ("bridge.js onloadBlockers", "busy:document still loading (task 30f05)"),
     // (task 9f3f1) the scopes of bridge.js's sourceBufferAppendTask and sourceBufferRemoveTask
     ("bridge.js appendTaskBuffer", "timers"),
     ("bridge.js appendTaskToken", "timers"),

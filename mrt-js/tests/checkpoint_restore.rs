@@ -1784,7 +1784,7 @@ mod linux {
         // (a page's timer is saved since task e39c6; a task of the runtime's own is not)
         assert!(page.eval("globalThis.checkpointTimer = __mrt.queueTimeout(() => {}, 60000, true);", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
-        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task 9f3f1)".into()));
+        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task 30f05)".into()));
         assert_published(path, &published, "an ineligible save");
         assert!(page.eval("__mrt.cancelTask(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::FailBeforePublish)).unwrap_err();
@@ -1864,7 +1864,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task 9f3f1 since 3c5e4), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task 30f05 since 9f3f1), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -1874,8 +1874,8 @@ mod linux {
             // client id of a global whose locks are all released is saved)
             ("const f = document.createElement('iframe'); f.srcdoc = '<script>const s = document.createElement(\"script\"); s.type = \"module\"; \
               s.textContent = \"1\"; document.head.append(s);</' + 'script>'; document.body.append(f); __mrt.runNextTimer(1e9);",
-             "document still loading (task 9f3f1)"),
-            ("navigator.locks.request('a', () => {});", "Web Locks lock held or requested (task 9f3f1)"),
+             "document still loading (task 30f05)"),
+            ("navigator.locks.request('a', () => {});", "Web Locks lock held or requested (task 30f05)"),
             ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
             ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
             ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
@@ -1902,7 +1902,7 @@ mod linux {
             ),
             (
                 "natives.held = Promise.resolve().then(() => ({ then(res) { __mrt.shared.probeHold = res; } }));",
-                "pending Promise settled outside the page: a resolving function not saved (task 9f3f1)",
+                "pending Promise settled outside the page: a resolving function not saved (task 30f05)",
             ),
             // a scheduler.yield continuation (task 80601 saves postTask tasks, task 750b8 those whose
             // promise the page sees)
