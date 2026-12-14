@@ -24,6 +24,17 @@
       // know, is made by reading it through the fresh window's own lazy getter: runtime code that
       // makes the whole group, before any page state exists
       for (const name of lazy) {
+        // (task cdad1) an object the window makes once, made through its entry in the fresh
+        // window's __mrt.madeOnce (runtime script only)
+        if (name.startsWith("%made.")) {
+          const mrt = global.getOwnPropertyDescriptor("__mrt");
+          const table = mrt && mrt.value instanceof Debugger.Object && mrt.value.getOwnPropertyDescriptor("madeOnce");
+          const entry = table && table.value instanceof Debugger.Object && table.value.getOwnPropertyDescriptor(name.slice(6, -1));
+          const make = entry && entry.value instanceof Debugger.Object && entry.value.getOwnPropertyDescriptor("1");
+          if (!make || !(make.value instanceof Debugger.Object) || !make.value.script || !files.includes(make.value.script.url)) return "bootstrap";
+          make.value.call(undefined);
+          continue;
+        }
         const desc = global.getOwnPropertyDescriptor(name);
         if (desc && desc.get && desc.get.script && files.includes(desc.get.script.url)) desc.get.call(global);
       }

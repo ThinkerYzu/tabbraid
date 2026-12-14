@@ -54,7 +54,27 @@
   if (!(cp instanceof Request) || cp.url !== rq.url || cp.method !== "POST" || cp.cache !== "no-store" || cp.headers.get("x-req") !== "1") fail("Request copy");
   if (!(rs instanceof Response) || rs.status !== 201 || !rs.ok || rs.statusText !== "Made" || rs.headers.get("content-type") !== "application/json") fail("Response");
   if (rs.bodyUsed || rq.bodyUsed) fail("bodies used");
+  // (task cdad1) the objects the window makes once, the same objects as the window's
+  const m = fx.made;
+  if (m.subtle !== crypto.subtle || m.sched !== scheduler || m.locks !== navigator.locks || m.tt !== trustedTypes ||
+      m.perms !== navigator.permissions || m.storageManager !== navigator.storage) fail("objects made once");
+  if (!(m.locks instanceof LockManager) || !(m.tt instanceof TrustedTypePolicyFactory) || !(m.sched instanceof Scheduler) ||
+      !(m.perms instanceof Permissions) || !(m.storageManager instanceof StorageManager)) fail("objects made once: interfaces");
+  if (m.fonts !== document.fonts) fail("document.fonts identity");
+  if (!(m.fonts instanceof FontFaceSet) || m.fonts.status !== "loaded") fail("FontFaceSet");
+  if (m.fontsCheck !== document.fonts.check || m.fontsCheck.call(m.fonts, "1em serif") !== true) fail("FontFaceSet check");
+  if (!(fx.mql instanceof MediaQueryList) || fx.mql.media !== "(min-width: 1px)" || fx.mql.matches !== true || matchMedia("print").matches) fail("MediaQueryList");
+  if (typeof fx.mql.onchange !== "function" || fx.mqlLog.length) fail("MediaQueryList handler");
+  const entries = performance.getEntries().map(e => e.name + ":" + e.entryType + ":" + e.startTime + ":" + e.duration).join();
+  if (entries !== "b:mark:2:0,ab:measure:2:3,a:mark:5:0") fail("performance entries " + entries);
+  if (performance.getEntriesByName("a")[0] !== fx.markA || !(fx.markA instanceof PerformanceMark) || fx.markA.detail !== fx.markA.detail ||
+      fx.markA.detail.k[0] !== 1) fail("performance mark");
   if (typeof checkLast === "boolean" && checkLast) {
+    // (a change event reaches the listener addListener added, then the handler)
+    fx.mql.dispatchEvent(new Event("change"));
+    if (fx.mqlLog.join() !== "listener change,handler") fail("MediaQueryList events " + fx.mqlLog);
+    performance.mark("c", { startTime: 3 });
+    if (performance.getEntriesByType("mark").map(e => e.name).join() !== "b,c,a") fail("a new mark's place");
     Promise.all([rq.text(), rs.json()]).then(([t, j]) => { fx.bodies = t + " " + j.ok; });
   }
 }

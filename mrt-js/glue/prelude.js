@@ -4029,6 +4029,11 @@
   // ---- what the driver calls ----
 
   define(global, "__mrt", {
+    // (task cdad1) The objects a window makes once and keeps, by name: [read, make]. read() gives the
+    // object or null without making it; make() makes it (and its group) if it is not made yet. A
+    // checkpoint saves a page's reference to one as a path the restored window makes again
+    // (checkpoint bootstrap.js MADE_ONCE lists the names). bridge.js adds its own.
+    madeOnce: { __proto__: null, trustedTypes: [() => tt.factory, () => { ensureTrustedTypes(); }] },
     // a document's parser's script nesting level, and its ignore-destructive-writes counter, as
     // bridge.js runs scripts (document.write above)
     scriptNesting(doc, delta) { writeParser(6, doc, delta); },

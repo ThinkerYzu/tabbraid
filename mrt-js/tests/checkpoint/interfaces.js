@@ -57,7 +57,19 @@ var interfacesFixture = (() => {
   document.body.append(pastForm);
   const pastControl = pastForm.pn;
   pastControl.name = "renamed";
-  return { pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  // (task cdad1) a MediaQueryList with a listener and a handler; the document's FontFaceSet and one
+  // of its members; the objects the window makes once; performance marks and a measure, made out of
+  // start-time order
+  const mql = matchMedia("(min-width: 1px)");
+  const mqlLog = [];
+  mql.addListener(e => mqlLog.push("listener " + e.type));
+  mql.onchange = () => mqlLog.push("handler");
+  const markA = performance.mark("a", { startTime: 5, detail: { k: [1] } });
+  performance.mark("b", { startTime: 2 });
+  performance.measure("ab", "b", "a");
+  const made = { subtle: crypto.subtle, sched: scheduler, locks: navigator.locks, tt: trustedTypes, perms: navigator.permissions,
+    storageManager: navigator.storage, fonts: document.fonts, fontsCheck: document.fonts.check };
+  return { mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

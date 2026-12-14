@@ -110,7 +110,7 @@
 
   const raw = global.unsafeDereference();
   for (const name of seeds) {
-    if (skipped.has(name) || name.startsWith("__mrt")) continue;
+    if (skipped.has(name) || name.startsWith("__mrt") || name.startsWith("%")) continue;
     if (!force.includes(name) && !isDefined(raw, name)) continue;
     const desc = global.getOwnPropertyDescriptor(name);
     if (!desc) {
@@ -178,6 +178,26 @@
     if (!held || !(held.value instanceof Debugger.Object)) continue;
     typesOnly = true;
     addSeed("%window." + name + "%", held.value);
+    typesOnly = false;
+  }
+  // (task cdad1) The objects the window makes once and keeps (prelude.js's __mrt.madeOnce): its
+  // trustedTypes, crypto.subtle, scheduler and navigator's locks, made on first use, and navigator's
+  // permissions and storage, made when the bridge loads. Each is read through the runtime's reader,
+  // which makes nothing; one not made yet is left out. As the window's attribute objects, primitives
+  // are hashed by type. restore.js resolves "%made.<name>%" through the same entry's maker.
+  const MADE_ONCE = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage"];
+  const mrt = global.getOwnPropertyDescriptor("__mrt");
+  const madeOnce = mrt && mrt.value instanceof Debugger.Object && mrt.value.getOwnPropertyDescriptor("madeOnce");
+  for (const name of MADE_ONCE) {
+    const entry = madeOnce && madeOnce.value instanceof Debugger.Object && madeOnce.value.getOwnPropertyDescriptor(name);
+    const pair = entry && entry.value instanceof Debugger.Object ? entry.value : null;
+    const read = pair && pair.getOwnPropertyDescriptor("0");
+    const fn = read && read.value;
+    if (!(fn instanceof Debugger.Object) || !fn.callable || !fn.script || !["prelude.js", "bridge.js"].includes(fn.script.url)) continue;
+    const got = fn.call(undefined);
+    if (!got || !(got.return instanceof Debugger.Object) || got.return.callable) continue;
+    typesOnly = true;
+    addSeed("%made." + name + "%", got.return);
     typesOnly = false;
   }
   return { table, hashes };

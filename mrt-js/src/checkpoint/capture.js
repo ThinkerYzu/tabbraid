@@ -139,7 +139,10 @@
           continue;
         }
       }
-      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "handlers" || rule === "timers") continue;
+      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "list" || rule === "handlers" ||
+          rule === "timers") {
+        continue;
+      }
       // (task 355af) a worker's config and what workerStart set from it: set again by workerResume
       if (rule === "workerStart") continue;
       // (the Workers' state, saved with their records)
@@ -310,7 +313,19 @@
         throw new Error("modified built-in: " + name.slice(8, -1));
       }
     }
-    const lazy = late.filter(name => name in hashes);
+    // (task cdad1) the objects the window makes once (bootstrap.js MADE_ONCE): one the baseline had
+    // (navigator's permissions) is checked as the attribute objects are; one made since is listed
+    // with the names resolved since, so the loader makes it and compares its hash
+    const madeSince = [];
+    for (const name of new Set(Object.keys(hashes).concat(Object.keys(baseline.hashes)))) {
+      if (!name.startsWith("%made.")) continue;
+      if (name in baseline.hashes) {
+        if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name.slice(6, -1));
+      } else {
+        madeSince.push(name);
+      }
+    }
+    const lazy = late.filter(name => name in hashes).concat(madeSince);
     return { table, hashes, lazy, added, late };
     }
 
@@ -2917,7 +2932,7 @@
       const done = tablesDone;
       for (const [key, list] of slots) {
         const name = ruleKey(key);
-        if (rules[name] !== "nodes" && rules[name] !== "objects") continue;
+        if (rules[name] !== "nodes" && rules[name] !== "objects" && rules[name] !== "list") continue;
         for (const slot of list) {
           const c = slot.value;
           // (a binding optimized out, which no closure reads)
@@ -2935,6 +2950,19 @@
             const result = [name, c.class, []];
             out.push(result);
             objectTables.push({ result, isMap, realm, pending: weakKeys(raw).map(k => [k, isMap ? WeakMap.prototype.get.call(raw, k) : undefined]) });
+            continue;
+          }
+          // (task cdad1) a "list": a strong Set of the page's objects, each saved as a record, in order
+          if (rules[name] === "list") {
+            if (c.class !== "Set") throw new Error("runtime table " + name);
+            const items = Array.from(Set.prototype.values.call(raw));
+            if (items.length > limits.entries) throw new Error("too many entries");
+            const entries = items.map(k => {
+              const ref = value(debuggee(k));
+              if (ref[0] !== "r") throw new Error("runtime table " + name + " value");
+              return [ref[1]];
+            });
+            if (entries.length) out.push([name, c.class, entries]);
             continue;
           }
           const keys = c.class === "Map" ? Array.from(Map.prototype.keys.call(raw)) :

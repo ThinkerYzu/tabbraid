@@ -1868,11 +1868,12 @@ mod linux {
                  natives.held = document.getAnimations();",
                 "CSSAnimation or CSSTransition object (task cdad1)",
             ),
-            ("natives.held = matchMedia('(min-width: 1px)');", "runtime function addListener (task cdad1)"),
+            // (task cdad1: matchMedia's MediaQueryList and document.fonts are saved) a Path2D's state
+            ("natives.held = new Path2D();", "runtime state bridge.js paths (task cdad1)"),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
-            ("natives.held = document.fonts.check;", "runtime function check (task cdad1)"),
+            ("natives.held = trustedTypes.createPolicy('p', {});", "runtime state prelude.js ttCreatedNames (task cdad1)"),
             // a sheet's cssRules, a scripted Proxy of the runtime's the page read (task a6bb2: no longer refused as a Proxy)
             (
                 "document.head.append(Object.assign(document.createElement('style'), { textContent: 'p {}' })); void document.styleSheets[0].cssRules;",
@@ -2402,9 +2403,12 @@ mod linux {
             dead_zone_cycles(&dir.0, &builtins, &run, &restored);
             return;
         }
+        // (task cdad1) CHECKPOINT_ONLY=interfaces runs only the interfaces fixture's part, skipping the
+        // observers, animations, streams, remote and cross-origin parts before it.
+        let interfaces_only = std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("interfaces");
         // The runtime's observers, idle callbacks and scheduler tasks (task 80601) across two
         // fresh-process restores, on a bridge page. CHECKPOINT_ONLY=observers runs only this part.
-        {
+        if !interfaces_only {
             let first = dir.0.join("observers.json");
             let next = dir.0.join("observers-next.json");
             let line = run_driven("capture-bridge-observers", &first, None);
@@ -2464,7 +2468,7 @@ mod linux {
         }
         // The runtime's animations (task 7858b) across two fresh-process restores, on a bridge page.
         // CHECKPOINT_ONLY=animations runs only this part.
-        {
+        if !interfaces_only {
             let first = dir.0.join("animations.json");
             let next = dir.0.join("animations-next.json");
             let line = run_driven("capture-bridge-animations", &first, None);
@@ -2517,7 +2521,7 @@ mod linux {
         }
         // The runtime's streams (task 3ccb9) across two fresh-process restores, on a bridge page.
         // CHECKPOINT_ONLY=streams runs only this part.
-        {
+        if !interfaces_only {
             let first = dir.0.join("streams.json");
             let next = dir.0.join("streams-next.json");
             let line = run_driven("capture-bridge-streams", &first, None);
@@ -2559,7 +2563,7 @@ mod linux {
         }
         // A frame whose document runs in another runtime (task 64af4) across two fresh-process
         // restores. CHECKPOINT_ONLY=remote runs only this part.
-        {
+        if !interfaces_only {
             let first = dir.0.join("remote.json");
             let next = dir.0.join("remote-next.json");
             let (line, source_sent) = run_logged("capture-bridge-remote", &first, None, None);
@@ -2653,7 +2657,7 @@ mod linux {
         }
         // Frames of other origins in this runtime (task 64af4) across two fresh-process restores.
         // CHECKPOINT_ONLY=xorigin runs only this part.
-        {
+        if !interfaces_only {
             let first = dir.0.join("xorigin.json");
             let next = dir.0.join("xorigin-next.json");
             let line = run_driven("capture-bridge-xorigin", &first, None);
@@ -2730,6 +2734,13 @@ mod linux {
             let (points, readers) = (at("bridge.js shared.domPoints"), at("bridge.js fileReaderStates"));
             assert_eq!(tables[points][2].as_array().unwrap().len(), 5, "the point and the quad's four (copies): {}", tables[points]);
             assert_eq!(tables[readers][2].as_array().unwrap().len(), 2, "two readers: {}", tables[readers]);
+            // (task cdad1) the objects the window made once since its baseline, listed for the loader
+            // to make; the performance entries as a "list", in the order they were made
+            for name in ["%made.crypto.subtle%", "%made.scheduler%", "%made.navigator.locks%", "%made.trustedTypes%"] {
+                assert!(lazy.contains(&json!(name)), "{name} not in the image's lazy names: {lazy:?}");
+            }
+            let entries = at("bridge.js userEntries");
+            assert_eq!(tables[entries][2].as_array().unwrap().len(), 3, "two marks and a measure: {}", tables[entries]);
             // Changed tables are refused before the page is made: a name no rule has, a strong table, a
             // "nodes" table's name (its keys must be nodes), a value's property given a path.
             let changed = |pointer: &str, value: Value| {
@@ -2743,6 +2754,12 @@ mod linux {
             assert_eq!(changed(&format!("/graph/tables/{points}/1"), json!("Map")), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{points}/0"), json!("bridge.js inputValues")), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{points}/2/0/2/0/1"), json!(["i", ["Object"]])), "invalid graph");
+            // (task cdad1) a "list" that is not a Set, or whose entry is not a record
+            assert_eq!(changed(&format!("/graph/tables/{entries}/1"), json!("WeakSet")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/tables/{entries}/2/0/0"), json!("x")), "invalid graph");
+        }
+        if interfaces_only {
+            return;
         }
         // Module scripts (task 1db3e) across two fresh-process restores, on a bridge page.
         {

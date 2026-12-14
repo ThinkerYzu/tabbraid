@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 26;
+pub const REGISTRY_VERSION: u64 = 27;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -128,7 +128,10 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///   animations: the animations in effect (task 7858b), a Set saved in its order as the graph's
 ///     `animations` (capture.js) and put back by prelude.js's restoreAnimations
 ///   firstUse: an object the window makes once on first use (task b7da4): made again by the restored
-///     page's first use; refused by name when the page holds it
+///     page's first use; refused by name when the page holds it, unless it is one of bootstrap.js's
+///     MADE_ONCE, a seed "%made.<name>%" the page's reference is saved as (task cdad1)
+///   list: a Set of the page's objects the runtime keeps in its order (task cdad1): each saved as a
+///     record, and added in order to the fresh runtime's Set (tables.js)
 ///   busy:<why>: live work the page cannot be saved with, when its slots are not empty (a collection
 ///     with entries, a flag that is true); also checked before the census
 ///   reject:<why>: refused with this reason
@@ -198,6 +201,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // tasks are queued (webTasks.scheduled), whose pending tasks a save refuses (task 80601); the next
     // task sets it again
     ("prelude.js webTasks.run", "rebuild"),
+    // (task cdad1: the same object, reached first as __mrt's webTasks)
+    ("g.__mrt.webTasks.run", "rebuild"),
     // the counts of the scripts a window's document ran (its frame's parsed ones, task 5da5c)
     ("bridge.js scripts.inline", "save"),
     ("bridge.js scripts.external", "save"),
@@ -279,7 +284,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js bridgeLostHooks", "rebuild"),
     // the document's URL when the window first used localStorage (storage events' url)
     ("bridge.js storageURL", "save"),
-    // the window's IndexedDB factory, SubtleCrypto, Scheduler and LockManager, made on first use
+    // the window's IndexedDB factory, SubtleCrypto, Scheduler and LockManager, made on first use (since
+    // task cdad1 the last three are seeds, "%made.<name>%", which the page may hold)
     ("bridge.js idbFactory.value", "firstUse"),
     ("bridge.js cryptoBox.subtle", "firstUse"),
     ("bridge.js schedulerBox.scheduler", "firstUse"),
@@ -510,6 +516,15 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (a FileReader's state: its ready state, result or error; one reading refuses the page for its
     // pending task)
     ("bridge.js fileReaderStates", "objects"),
+    // (task cdad1) a MediaQueryList's query; a document's FontFaceSet ([SameObject]), by document, and
+    // each set's document
+    ("bridge.js mediaQueryStates", "objects"),
+    ("bridge.js fontSets", "nodes"),
+    ("bridge.js fontSetDocuments", "objects"),
+    // (task cdad1) the window's performance marks and measures, in the order they were made (read
+    // sorted by start time), and each entry's name, type, times and detail
+    ("bridge.js userEntries", "list"),
+    ("bridge.js entryStates", "objects"),
     // live connections (task 7cf87)
     ("bridge.js liveSockets", "busy:open WebSocket (task 7cf87)"),
     ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
@@ -587,6 +602,9 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("ByteLengthQueuingStrategy", "save"),
     // (an EventTarget whose state is in bridge.js's fileReaderStates, an "objects" table)
     ("FileReader", "save"),
+    // (task cdad1) EventTargets whose state is in bridge.js's mediaQueryStates and fontSets
+    ("MediaQueryList", "save"),
+    ("FontFaceSet", "save"),
     // a Request, with its internal request (a private field); a Response, whose state is its own
     // properties (a body read as a stream holds a ReadableStream)
     ("Request", "save"),
@@ -3589,12 +3607,16 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             let table = table.as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
             let name = table[0].as_str().filter(|n| names.insert(*n)).ok_or_else(invalid)?;
             // (task b7da4) an "objects" table: weak, keyed by any record, its plain values may hold records
-            let objects = match RUNTIME_RULES.iter().find(|&&(rule, _)| rule == name).map(|&(_, policy)| policy) {
-                Some("nodes") => false,
-                Some("objects") => true,
+            // (task cdad1) a "list": a strong Set of records, in order
+            let (objects, list) = match RUNTIME_RULES.iter().find(|&&(rule, _)| rule == name).map(|&(_, policy)| policy) {
+                Some("nodes") => (false, false),
+                Some("objects") => (true, false),
+                Some("list") => (false, true),
                 _ => return Err(invalid()),
             };
             let set = match table[1].as_str() {
+                Some("Set") if list => true,
+                _ if list => return Err(invalid()),
                 Some("Map" | "WeakMap") if !objects || table[1] == "WeakMap" => false,
                 Some("Set" | "WeakSet") if !objects || table[1] == "WeakSet" => true,
                 _ => return Err(invalid()),
@@ -3603,7 +3625,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             let mut keys = HashSet::new();
             for item in entries {
                 let item = item.as_array().ok_or_else(invalid)?;
-                let key = reference(item.first().unwrap_or(&Value::Null), &|t| objects || t == types::NODE)?;
+                let key = reference(item.first().unwrap_or(&Value::Null), &|t| objects || list || t == types::NODE)?;
                 if !keys.insert(key) || item.len() != if set { 1 } else { 3 } {
                     return Err(invalid());
                 }

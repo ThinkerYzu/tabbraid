@@ -4425,7 +4425,48 @@
   if (!isWorker) getter(Document.prototype, "scrollingElement", function () {
     return this.compatMode === "BackCompat" ? this.body : this.documentElement;
   });
-  if (!isWorker) getter(Document.prototype, "fonts", () => ({ ready: promiseResolve(), check: () => true, load: () => promiseResolve([]), add() {}, addEventListener() {}, status: "loaded" }));
+  // document.fonts: a FontFaceSet (Gecko's layout/style/FontFaceSet.cpp), reduced: no faces, every
+  // font loaded. [SameObject]: one per document, in fontSets (task cdad1; it was a new plain object
+  // per read). Each set keeps its document (FontFaceSet::mDocument, fontSetDocuments): a document's
+  // reflector is not kept alive by a WeakMap entry, so a page that holds the set keeps the entry.
+  // (The tables are at this file's top level, where a checkpoint's walk of the runtime's state finds
+  // them: nothing it walks closes over the block below.)
+  const fontSets = new WeakMap();
+  const fontSetDocuments = new WeakMap();
+  let fontSetMaking = false;
+  if (!isWorker) {
+    // (its members' receiver checks are guardInterface's: GUARDED_INTERFACES)
+    class FontFaceSet extends global.EventTarget {
+      constructor() {
+        if (!fontSetMaking) throw new TypeError("Illegal constructor.");
+        super();
+        brand(this, FontFaceSet);
+      }
+      get ready() { return promiseResolve(this); }
+      get status() { return "loaded"; }
+      get size() { return 0; }
+      check() { return true; }
+      load() { return promiseResolve([]); }
+      add() { return this; }
+      has() { return false; }
+      delete() { return false; }
+      clear() {}
+      forEach() {}
+    }
+    global.__mrt.defineEventHandlers(FontFaceSet.prototype, ["onloading", "onloadingdone", "onloadingerror"]);
+    defineOwn(FontFaceSet.prototype, Symbol.toStringTag, { value: "FontFaceSet", configurable: true });
+    define(global, "FontFaceSet", FontFaceSet);
+    getter(Document.prototype, "fonts", function () {
+      let set = fontSets.get(this);
+      if (set === undefined) {
+        fontSetMaking = true;
+        try { set = new FontFaceSet(); } finally { fontSetMaking = false; }
+        fontSets.set(this, set);
+        fontSetDocuments.set(set, this);
+      }
+      return set;
+    });
+  }
   if (!isWorker) define(Document.prototype, "hasStorageAccess", () => promiseResolve(true));
   if (!isWorker) define(Document.prototype, "execCommand", () => false);
   // The document's Selection (Gecko's Selection.webidl): the bridge tab's, as the owner's input
@@ -4975,11 +5016,47 @@
       return not ? !r : r;
     }));
   }
-  define(global, "matchMedia", q => {
-    const mql = { media: String(q), matches: evalMedia(q), onchange: null, addListener() {}, removeListener() {} };
-    for (const m of ["addEventListener", "removeEventListener", "dispatchEvent"]) mql[m] = () => {};
+  // MediaQueryList (Gecko's layout/style/MediaQueryList.cpp), reduced: an EventTarget whose
+  // `matches` evaluates its query at each read, as Gecko's after a flush; no change event is fired.
+  // addListener and removeListener are the "change" listener's (MediaQueryList::AddListener). Its
+  // query is in mediaQueryStates, which a checkpoint saves (task cdad1; it was a plain object with
+  // new functions per call).
+  const mediaQueryStates = new WeakMap();
+  const mediaQueryOf = (o, member) => {
+    const st = o !== null && typeof o === "object" ? mediaQueryStates.get(o) : undefined;
+    if (!st) throw new TypeError(`'${member}' called on an object that does not implement interface MediaQueryList.`);
+    return st;
+  };
+  let mediaQueryMaking = false;
+  const eventTargetProto = global.EventTarget.prototype;
+  class MediaQueryList extends global.EventTarget {
+    constructor() {
+      if (!mediaQueryMaking) throw new TypeError("Illegal constructor.");
+      super();
+      brand(this, MediaQueryList);
+    }
+    get media() { return mediaQueryOf(this, "get media").media; }
+    get matches() { return evalMedia(mediaQueryOf(this, "get matches").media); }
+    addListener(callback) {
+      mediaQueryOf(this, "addListener");
+      if (callback !== null && callback !== undefined) reflectApply(eventTargetProto.addEventListener, this, ["change", callback]);
+    }
+    removeListener(callback) {
+      mediaQueryOf(this, "removeListener");
+      if (callback !== null && callback !== undefined) reflectApply(eventTargetProto.removeEventListener, this, ["change", callback]);
+    }
+  }
+  global.__mrt.defineEventHandlers(MediaQueryList.prototype, ["onchange"]);
+  defineOwn(MediaQueryList.prototype, Symbol.toStringTag, { value: "MediaQueryList", configurable: true });
+  define(global, "MediaQueryList", MediaQueryList);
+  define(global, "matchMedia", { matchMedia(q) {
+    if (arguments.length < 1) throw new TypeError("Window.matchMedia: At least 1 argument required, but only 0 passed");
+    mediaQueryMaking = true;
+    let mql;
+    try { mql = new MediaQueryList(); } finally { mediaQueryMaking = false; }
+    mediaQueryStates.set(mql, { media: String(q) });
     return mql;
-  });
+  } }.matchMedia);
   // ---- form constraint validation (dom/html/ConstraintValidation.cpp), reduced ----
   //
   // A custom error (setCustomValidity) and `required` with an empty value; the type, pattern,
@@ -7030,8 +7107,11 @@
   // update, which drops every other pending update, and a quote page's news list never appeared
   // (task 2b4ea, B362). Not done: PerformanceObserver gets no entries (supportedEntryTypes stays
   // empty), and there are no resource or navigation entries.
-  const userEntries = [];
+  // (task cdad1) the entries in the order they were made, sorted by start time when read: a stable
+  // sort keeps InsertElementSorted's order, and a checkpoint saves the Set as a "list" table
+  const userEntries = new Set();
   const entryStates = new WeakMap();
+  const sortedUserEntries = () => arrayFrom(userEntries).sort((a, b) => entryStates.get(a).startTime - entryStates.get(b).startTime);
   const entryState = (e, member) => {
     const s = entryStates.get(e);
     if (s === undefined) throw new TypeError(`'${member}' called on an object that does not implement interface PerformanceEntry.`);
@@ -7042,13 +7122,8 @@
     entryStates.set(e, { name, entryType, startTime, duration, detail });
     return e;
   };
-  // (InsertElementSorted: after the entries that start no later)
-  const insertUserEntry = e => {
-    const t = entryStates.get(e).startTime;
-    let i = userEntries.length;
-    while (i > 0 && entryStates.get(userEntries[i - 1]).startTime > t) i--;
-    userEntries.splice(i, 0, e);
-  };
+  // (InsertElementSorted: after the entries that start no later, as sortedUserEntries reads them)
+  const insertUserEntry = e => { userEntries.add(e); };
   const cloneDetail = d => (d === undefined || d === null ? null : global.structuredClone(d));
   // (IsPerformanceTimingAttribute; toJSON is in it for bug 1047848)
   const TIMING_ATTRIBUTES = new Set(["navigationStart", "unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "fetchStart",
@@ -7067,8 +7142,9 @@
       if (t === 0) throw new DOMException(`${member}: Given PerformanceTiming attribute, ${name}, isn't available yet`, "InvalidAccessError");
       return t - timingOrigin;
     }
-    for (let i = userEntries.length - 1; i >= 0; i--) {
-      const s = entryStates.get(userEntries[i]);
+    const sorted = sortedUserEntries();
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const s = entryStates.get(sorted[i]);
       if (s.name === name && s.entryType === "mark") return s.startTime;
     }
     throw new DOMException(`${member}: Given mark name, ${name}, is unknown`, "SyntaxError");
@@ -7114,14 +7190,14 @@
     get detail() { return entryState(this, "get detail").detail; }
   }
   for (const C of [PerformanceEntry, PerformanceMark, PerformanceMeasure]) define(global, C.name, C);
-  const entriesBy = (name, type) => userEntries.filter(e => {
+  const entriesBy = (name, type) => sortedUserEntries().filter(e => {
     const s = entryStates.get(e);
     return (name === undefined || s.name === name) && (type === undefined || s.entryType === type);
   });
   const clearUserEntries = (name, type) => {
-    for (let i = userEntries.length - 1; i >= 0; i--) {
-      const s = entryStates.get(userEntries[i]);
-      if (s.entryType === type && (name === undefined || s.name === name)) userEntries.splice(i, 1);
+    for (const e of arrayFrom(userEntries)) {
+      const s = entryStates.get(e);
+      if (s.entryType === type && (name === undefined || s.name === name)) userEntries.delete(e);
     }
   };
   objectAssign(performance, {
@@ -7129,7 +7205,7 @@
     timing,
     // (a navigated document's type: 1 reload, 2 back or forward)
     navigation: { type: (!isFrameWindow && env.navigation && env.navigation.type) || 0, redirectCount: 0 },
-    getEntries: () => userEntries.slice(),
+    getEntries: () => sortedUserEntries(),
     getEntriesByType: type => (type === "mark" || type === "measure" ? entriesBy(undefined, type) : []),
     getEntriesByName: (name, type) => entriesBy(String(name), type === undefined ? undefined : String(type)),
     mark(name, options) {
@@ -8275,6 +8351,8 @@
     cryptoBox.subtle = subtle;
     // @END subtle-crypto
   });
+  // (task cdad1: what a checkpoint saves as a path, prelude.js's __mrt.madeOnce)
+  if (!isWorker) global.__mrt.madeOnce["crypto.subtle"] = [() => cryptoBox.subtle, () => { makeSubtle(); }];
   define(global, "crypto", brand(objectCreate(Crypto.prototype)));
   // for the crypto bridge case: the bridge tab forgets every key, as when the bridge is dropped
   global.__mrt.forgetBridgeKeys = () => bridge("crypto", { call: "forget" });
@@ -8647,6 +8725,7 @@
     // WorkerGlobalScope.prototype in a worker. The shared table gives each global's maker of it.
     const schedulerGlobals = share("schedulerGlobals", () => new WeakMap());
     schedulerGlobals.set(global, () => { makeScheduler(); return schedulerBox.scheduler; });
+    if (!isWorker) global.__mrt.madeOnce.scheduler = [() => schedulerBox.scheduler, () => { makeScheduler(); }];
     const scope = isWorker ? "WorkerGlobalScope" : "Window";
     // undefined or null is the global, as a [Global] interface's attribute takes it
     const globalOf = (self, what) => {
@@ -8918,6 +8997,7 @@
     // @END locks
   }, ["LockManager"]);
   if (global.isSecureContext && !isWorker) getter(navigator, "locks", () => { makeLocks(); return lockLink.manager; });
+  if (!isWorker) global.__mrt.madeOnce["navigator.locks"] = [() => lockLink.manager, () => { makeLocks(); }];
   // ---- navigator.permissions (Gecko's dom/permission) and navigator.storage (dom/quota's StorageManager) ----
   //
   // What a permission's state is and what the origin's storage holds are Firefox's (its permission
@@ -9001,6 +9081,7 @@
   define(global, "Permissions", Permissions);
   define(global, "PermissionStatus", PermissionStatus);
   if (!isWorker) getter(navigator, "permissions", () => permissions);
+  if (!isWorker) global.__mrt.madeOnce["navigator.permissions"] = [() => permissions, () => {}];
 
   // ---- navigator.geolocation (Gecko's dom/geolocation; task 09c9) ----
   //
@@ -9133,6 +9214,7 @@
   if (global.isSecureContext) {
     define(global, "StorageManager", StorageManager);
     if (!isWorker) getter(navigator, "storage", () => storageManager);
+    if (!isWorker) global.__mrt.madeOnce["navigator.storage"] = [() => storageManager, () => {}];
   }
   // ---- Notification (Gecko's dom/notification), windows and workers ----
   //
@@ -14652,9 +14734,9 @@
     "BroadcastChannel", "Location", "Navigator", "CSSRule", "CSSGroupingRule", "CSSConditionRule", "CSSMediaRule", "CSSSupportsRule",
     "CSSContainerRule", "CSSLayerBlockRule", "CSSStyleRule", "CSSImportRule", "CSSNamespaceRule", "CSSKeyframesRule",
     "CSSKeyframeRule", "CSSPageRule", "CSSScopeRule", "CSSStartingStyleRule", "CSSRuleList", "StyleSheet", "CSSStyleSheet",
-    "Crypto", "DOMStringList", "FileReader", "FormData", "Headers",
+    "Crypto", "DOMStringList", "FileReader", "FontFaceSet", "FormData", "Headers",
     "IDBCursor", "IDBCursorWithValue", "IDBDatabase", "IDBFactory", "IDBIndex", "IDBKeyRange", "IDBObjectStore", "IDBRequest",
-    "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",
+    "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaQueryList", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",
     "PerformanceObserver", "PermissionStatus", "Plugin", "PluginArray", "Request", "Response",
     "SharedWorker", "SourceBuffer", "SourceBufferList", "TextTrack", "TextTrackCue", "VTTCue", "TextTrackCueList",
     "TextTrackList", "TimeRanges", "URL", "URLSearchParams", "WebSocket", "Worker",
