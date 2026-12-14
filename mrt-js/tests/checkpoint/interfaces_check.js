@@ -69,6 +69,16 @@
   if (entries !== "b:mark:2:0,ab:measure:2:3,a:mark:5:0") fail("performance entries " + entries);
   if (performance.getEntriesByName("a")[0] !== fx.markA || !(fx.markA instanceof PerformanceMark) || fx.markA.detail !== fx.markA.detail ||
       fx.markA.detail.k[0] !== 1) fail("performance mark");
+  // (task cdad1) the video's text track and cue, its MediaSource, a TimeRanges
+  const v = fx.video, tr = fx.track;
+  if (v.textTracks.length !== 1 || v.textTracks[0] !== tr || !(v.textTracks instanceof TextTrackList)) fail("textTracks");
+  if (!(tr instanceof TextTrack) || tr.kind !== "subtitles" || tr.label !== "en" || tr.language !== "en-US" || tr.mode !== "hidden") fail("TextTrack");
+  if (tr.cues.length !== 1 || tr.cues[0] !== fx.cue || tr.cues.getCueById("c1") !== fx.cue || !(tr.cues instanceof TextTrackCueList)) fail("cues");
+  if (!(fx.cue instanceof VTTCue) || fx.cue.track !== tr || fx.cue.text !== "hello" || fx.cue.startTime !== 1 || fx.cue.endTime !== 2) fail("VTTCue");
+  if (fx.trackLog.join() !== "addtrack en,sourceopen") fail("media events " + fx.trackLog);
+  const ms = fx.mediaSource;
+  if (!(ms instanceof MediaSource) || ms.readyState !== "open" || v.src !== fx.mediaURL || ms.sourceBuffers.length !== 0) fail("MediaSource " + ms.readyState);
+  if (!(fx.buffered instanceof TimeRanges) || fx.buffered.length !== 0) fail("TimeRanges");
   // (task cdad1) the 2d context's state, the gradient, the path and the image data
   const c2 = fx.ctx2d;
   if (!(c2 instanceof CanvasRenderingContext2D) || fx.canvas.getContext("2d") !== c2 || c2.canvas !== fx.canvas || fx.canvas.width !== 20) fail("2d context");
@@ -90,6 +100,9 @@
     tc.setPriority("user-visible");
     if (fx.follower.priority !== "user-visible" || fx.taskLog.join() !== "background>user-blocking,user-blocking>user-visible") fail("setPriority " + fx.taskLog);
     tc.abort();
+    // (the MediaSource's duration reaches its element)
+    ms.duration = 5;
+    if (v.duration !== 5) fail("MediaSource duration " + v.duration);
     // (the state saved before the transform comes back)
     c2.restore();
     if (c2.lineWidth !== 1 || c2.fillStyle !== "#ff0000" || c2.getLineDash().length || c2.getTransform().e !== 0) fail("2d restore");

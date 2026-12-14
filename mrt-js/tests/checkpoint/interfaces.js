@@ -40,6 +40,22 @@ var interfacesFixture = (() => {
   const point = new DOMPoint(1, 2, 3);
   point.w = 2;
   const quad = new DOMQuad(point, { x: 10 }, { x: 10, y: 10 }, { y: 10 });
+  // (task cdad1) a video with a text track and a cue, a MediaSource attached through its URL, a
+  // TimeRanges; their events run before the save (with the readers')
+  const video = document.createElement("video");
+  document.body.append(video);
+  const trackLog = [];
+  video.textTracks.onaddtrack = e => trackLog.push("addtrack " + e.track.label);
+  const track = video.addTextTrack("subtitles", "en", "en-US");
+  track.mode = "hidden";
+  const cue = new VTTCue(1, 2, "hello");
+  cue.id = "c1";
+  track.addCue(cue);
+  const mediaSource = new MediaSource();
+  mediaSource.addEventListener("sourceopen", () => trackLog.push("sourceopen"));
+  const mediaURL = URL.createObjectURL(mediaSource);
+  video.src = mediaURL;
+  const buffered = video.buffered;
   // a reader that read a Blob (its load events run before the save), and one never used
   const reader = new FileReader();
   const readerLog = [];
@@ -96,7 +112,7 @@ var interfacesFixture = (() => {
   const imageData = new ImageData(new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]), 2);
   const perfObserver = new PerformanceObserver(() => {});
   perfObserver.observe({ entryTypes: ["mark"] });
-  return { canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

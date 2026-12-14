@@ -139,7 +139,7 @@
           continue;
         }
       }
-      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "list" || rule === "handlers" ||
+      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "list" || rule === "named" || rule === "handlers" ||
           rule === "timers") {
         continue;
       }
@@ -2942,7 +2942,7 @@
       const done = tablesDone;
       for (const [key, list] of slots) {
         const name = ruleKey(key);
-        if (rules[name] !== "nodes" && rules[name] !== "objects" && rules[name] !== "list") continue;
+        if (rules[name] !== "nodes" && rules[name] !== "objects" && rules[name] !== "list" && rules[name] !== "named") continue;
         for (const slot of list) {
           const c = slot.value;
           // (a binding optimized out, which no closure reads)
@@ -2971,6 +2971,19 @@
               const ref = value(debuggee(k));
               if (ref[0] !== "r") throw new Error("runtime table " + name + " value");
               return [ref[1]];
+            });
+            if (entries.length) out.push([name, c.class, entries]);
+            continue;
+          }
+          // (task cdad1) a "named" table: a strong Map of the page's objects by string
+          if (rules[name] === "named") {
+            if (c.class !== "Map") throw new Error("runtime table " + name);
+            const keys = Array.from(Map.prototype.keys.call(raw));
+            if (keys.length > limits.entries) throw new Error("too many entries");
+            const entries = keys.map(k => {
+              const ref = value(debuggee(Map.prototype.get.call(raw, k)));
+              if (typeof k !== "string" || k.length > limits.string || ref[0] !== "r") throw new Error("runtime table " + name + " value");
+              return [k, "n", ref[1]];
             });
             if (entries.length) out.push([name, c.class, entries]);
             continue;

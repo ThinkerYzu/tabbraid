@@ -54,6 +54,11 @@
           proto.add.call(raw, cell(key));
           continue;
         }
+        // (task cdad1) a "named" table's entry: a string key and a record
+        if (kind === "n") {
+          proto.set.call(raw, key, cell(payload));
+          continue;
+        }
         let value;
         if (kind === "v") {
           value = decode(payload);

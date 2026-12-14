@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 29;
+pub const REGISTRY_VERSION: u64 = 30;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -132,6 +132,8 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///     MADE_ONCE, a seed "%made.<name>%" the page's reference is saved as (task cdad1)
 ///   list: a Set of the page's objects the runtime keeps in its order (task cdad1): each saved as a
 ///     record, and added in order to the fresh runtime's Set (tables.js)
+///   named: a Map of the page's objects by string (task cdad1): each entry saved as its key and a
+///     record, and put in the fresh runtime's Map (tables.js)
 ///   busy:<why>: live work the page cannot be saved with, when its slots are not empty (a collection
 ///     with entries, a flag that is true); also checked before the census
 ///   reject:<why>: refused with this reason
@@ -539,6 +541,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js gradients", "objects"),
     ("bridge.js patterns", "objects"),
     ("bridge.js colorCache", "rebuild"),
+    // (task cdad1) a MediaSource's blob: URLs, which stay in the window
+    ("bridge.js objectURLs", "named"),
     // (task cdad1) the counts of the stub members a page called, for the runtime's report: the restored
     // process reports its own
     ("bridge.js stubbed", "rebuild"),
@@ -633,6 +637,16 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("FontFaceSet", "save"),
     // (task cdad1) bridge.js's stub, which keeps no state (it gets no entries)
     ("PerformanceObserver", "save"),
+    // (task cdad1) media data kept in own properties: a media element's TimeRanges, its text tracks
+    // with their cues (dom/media/webvtt as data: nothing plays), a MediaSource and its lists
+    ("TimeRanges", "save"),
+    ("TextTrackCue", "save"),
+    ("VTTCue", "save"),
+    ("TextTrack", "save"),
+    ("TextTrackList", "save"),
+    ("TextTrackCueList", "save"),
+    ("MediaSource", "save"),
+    ("SourceBufferList", "save"),
     // a Request, with its internal request (a private field); a Response, whose state is its own
     // properties (a body read as a stream holds a ReadableStream)
     ("Request", "save"),
@@ -3647,6 +3661,20 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 Some("nodes") => (false, false),
                 Some("objects") => (true, false),
                 Some("list") => (false, true),
+                // (task cdad1) a "named" table: a strong Map, [key, "n", record] by string keys
+                Some("named") => {
+                    let entries = table[2].as_array().filter(|e| table[1] == "Map" && e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    let mut keys = HashSet::new();
+                    for item in entries {
+                        let item = item.as_array().filter(|i| i.len() == 3 && i[1] == "n").ok_or_else(invalid)?;
+                        let key = item[0].as_str().filter(|k| k.len() <= MAX_STRING_BYTES).ok_or_else(invalid)?;
+                        if !keys.insert(key) {
+                            return Err(invalid());
+                        }
+                        reference(&item[2], &|_| true)?;
+                    }
+                    continue;
+                }
                 _ => return Err(invalid()),
             };
             let set = match table[1].as_str() {

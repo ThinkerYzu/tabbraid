@@ -1868,9 +1868,6 @@ mod linux {
                  natives.held = document.getAnimations();",
                 "CSSAnimation or CSSTransition object (task cdad1)",
             ),
-            // (task cdad1: matchMedia's MediaQueryList, document.fonts and the 2d canvas are saved) a
-            // MediaSource
-            ("natives.held = new MediaSource();", "runtime object MediaSource (task cdad1)"),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
@@ -1880,8 +1877,6 @@ mod linux {
                 "document.head.append(Object.assign(document.createElement('style'), { textContent: 'p {}' })); void document.styleSheets[0].cssRules;",
                 "runtime object CSSRuleList (task cdad1)",
             ),
-            // (task cdad1 saves TaskController, TaskSignal and PerformanceObserver) the media objects
-            ("natives.held = document.createElement('video').buffered;", "runtime object TimeRanges (task cdad1)"),
             // scheduler.postTask tasks whose promise something can see, a
             // scheduler.yield continuation (task 80601 saves the others)
             ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task cdad1)"),
@@ -2745,6 +2740,9 @@ mod linux {
             for name in ["bridge.js shared.taskSignalData", "bridge.js shared.taskControllers"] {
                 at(name);
             }
+            // a MediaSource's blob: URL, a "named" table
+            let urls = at("bridge.js objectURLs");
+            assert_eq!(tables[urls][2].as_array().unwrap().len(), 1, "{}", tables[urls]);
             let entries = at("bridge.js userEntries");
             assert_eq!(tables[entries][2].as_array().unwrap().len(), 3, "two marks and a measure: {}", tables[entries]);
             // Changed tables are refused before the page is made: a name no rule has, a strong table, a
@@ -2762,6 +2760,9 @@ mod linux {
             assert_eq!(changed(&format!("/graph/tables/{points}/2/0/2/0/1"), json!(["i", ["Object"]])), "invalid graph");
             // (task cdad1) a "list" that is not a Set, or whose entry is not a record
             assert_eq!(changed(&format!("/graph/tables/{entries}/1"), json!("WeakSet")), "invalid graph");
+            // a "named" table's key that is not a string, or a value that is not a record
+            assert_eq!(changed(&format!("/graph/tables/{urls}/2/0/0"), json!(1)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/tables/{urls}/2/0/2"), json!("x")), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{entries}/2/0/0"), json!("x")), "invalid graph");
         }
         if interfaces_only {
