@@ -20,5 +20,18 @@
   if (!(fx.response.body instanceof ReadableStream) || !fx.response.body.locked || fx.response.bodyUsed) fail("response body");
   if (fx.response2.body.locked || !(fx.blobStream instanceof ReadableStream)) fail("response2 body");
   if (fx.errored.locked || !(fx.errored instanceof ReadableStream)) fail("errored");
-  if (fx.log.join() !== "w2 done" || fx.out.length || fx.done) fail("log " + fx.log.join());
+  if (fx.log.join() !== "w2 done" || fx.out.length || fx.done) fail("log " + fx.log.join() + " " + fx.out.join());
+  // (task 11b1a) in flight: each waits where it waited on the source
+  if (fx.flog.join() !== "it:1,through:H1,tee1:x,from:f1,tee1:y") fail("flight log " + fx.flog.join());
+  for (const name of ["pullDone", "startDone", "writeDone", "transformDone", "fromNext", "pipeWriteDone"]) {
+    if (typeof fx[name] !== "function") fail("pending " + name);
+  }
+  if (fx.pullCount !== 1 || fx.pulling.locked || fx.slowWritten.join() !== "s1" || fx.slowWriter.desiredSize !== -1) {
+    fail("in flight " + fx.pullCount + " " + fx.slowWritten.join() + " " + fx.slowWriter.desiredSize);
+  }
+  if (fx.piped.join() !== "q1" || !fx.pipeSource.locked || !fx.tee1.locked || fx.tee2.locked || !fx.teeSource.locked) fail("pipes");
+  if (!(fx.gzip instanceof CompressionStream) || !(fx.inflate instanceof DecompressionStream) || !fx.gzip.readable.locked || !fx.inflate.writable.locked) {
+    fail("compression");
+  }
+  if (typeof fx.iterator.next !== "function" || fx.iterator[Symbol.asyncIterator]() !== fx.iterator) fail("iterator");
 }

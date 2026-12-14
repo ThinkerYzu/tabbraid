@@ -1175,7 +1175,7 @@ mod linux {
         wait_for(page, "streamsFixture.done");
         assert_eq!(
             page.eval_string("JSON.stringify([streamsFixture.log, streamsFixture.out])", "checkpoint-streams-verify"),
-            r#"[["w2 done","read:x:false","closed","writer closed"],["idle:a","idle:bb:pull|pull|pull","idle:pull|pull|pull|cancel:bye","written:w1|w2|w3|<close>","t:ONE","t:TWO","t:END","t:done=true","dec:€","enc:97","enc:240.159.152.128","body:hello body","body:done=true","response2:second","blob:blob","bytes:1.2.3.4.5:16","errored:boom"]]"#
+            r#"[["w2 done","read:x:false","closed","writer closed"],["idle:a","idle:bb:pull|pull|pull","idle:pull|pull|pull|cancel:bye","written:w1|w2|w3|<close>","t:ONE","t:TWO","t:END","t:done=true","dec:€","enc:97","enc:240.159.152.128","body:hello body","body:done=true","response2:second","blob:blob","bytes:1.2.3.4.5:16","errored:boom","pull:p1","pull:p2","start:after start","s1 done","slow:s1|s2|<close>","st:t1!","tee1:z","tee2:x|y|z","it:2","it:done=true","wait:late:false","wait:stop:true","from:f2","fromAsync:async","piped:q1|q2|<close>","through:H2","bodyText:part","inflated:hello hello hello"]]"#
         );
     }
 
@@ -1768,7 +1768,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task cdad1 since b7da4; the streams' closures 11b1a), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task cdad1 since b7da4), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -1780,16 +1780,12 @@ mod linux {
             ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
-            // (task 3ccb9: streams are saved) the closures still made for one (task 11b1a): an algorithm
-            // in flight, tee, an async iterator, a pipe, ReadableStream.from, a body being read
-            ("natives.held = new WritableStream({ write: () => new Promise(() => {}) }).getWriter(); natives.held.write('x');",
-             "stream algorithm in flight (task 11b1a)"),
-            ("natives.held = new ReadableStream({ pull: () => new Promise(() => {}) });", "stream algorithm in flight (task 11b1a)"),
-            ("natives.held = new ReadableStream().tee();", "ReadableStream.tee branch (task 11b1a)"),
-            ("natives.held = new ReadableStream().values();", "ReadableStream async iterator (task 11b1a)"),
-            ("natives.held = new ReadableStream(); natives.held.pipeTo(new WritableStream());", "pipeTo or pipeThrough in flight (task 11b1a)"),
-            ("natives.held = ReadableStream.from([1, 2]);", "ReadableStream.from stream (task 11b1a)"),
-            ("natives.held = new Response(new ReadableStream()); natives.held.text();", "Response body being read (task 11b1a)"),
+            // (task 11b1a: a stream's closures are saved as steps) a stream read by `for await`: the
+            // async function's frame (task 5a535)
+            (
+                "natives.held = new ReadableStream(); (async () => { for await (const c of natives.held) {} })();",
+                "async function in flight (task 5a535)",
+            ),
             // matchMedia's stub
             // (task 7858b: an animation is saved) getAnimations()'s object of a CSS animation, over the
             // style engine's row; a `then` on its finished promise whose result the script drops (the
@@ -1822,9 +1818,12 @@ mod linux {
             ("natives.held = scheduler.postTask(() => {});", "(task cdad1)"),
             ("scheduler.postTask(() => {}, { signal: new TaskController().signal });", "postTask task following a TaskSignal (task cdad1)"),
             ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 5a535)"),
-            // a compression stream the page used (task 80601 saves unused ones)
-            ("natives.held = new CompressionStream('gzip'); void natives.held.readable;", "CompressionStream whose streams the page used (task 11b1a)"),
-            ("natives.held = new CompressionStream('gzip').readable;", "CompressionStream whose streams the page used (task 11b1a)"),
+            // a compression stream whose codec took input it has not flushed (task 11b1a saves the others):
+            // refused for good, zlib's state cannot be saved
+            (
+                "natives.held = new CompressionStream('gzip'); natives.held.writable.getWriter().write(new Uint8Array([1]));",
+                "CompressionStream or DecompressionStream with input not flushed (its codec's state cannot be saved)",
+            ),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
@@ -2390,8 +2389,33 @@ mod linux {
             restored(run_driven("restore", &first, Some(&next)));
             restored(run_driven("restore", &next, None));
             println!("fresh-process streams checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
-            // (the image format is unchanged: a stream is branded object records, read and write
-            // requests resolving functions, checked as before)
+            // (task 11b1a) What was in flight is steps (STREAM_STEP records) of the kinds the fixture
+            // left waiting, and the compression streams the page read point at their TransformStreams.
+            // Refused when changed: an unknown kind, a compression stream over itself or a branded object.
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let records = image["graph"]["records"].as_array().unwrap();
+            let step = json!(checkpoint::types::STREAM_STEP);
+            let kinds: Vec<&str> = records.iter().filter(|r| r["type"] == step).filter_map(|r| r["kind"].as_str()).collect();
+            for kind in ["readableStarted", "pulled", "written", "transformFailed", "teePull", "teeChunk", "iteratorNext", "iteratorRead",
+                "fromPull", "fromNext", "pipeStep", "pipeChunk", "pipeDone", "bodyChunk", "bodyAs"] {
+                assert!(kinds.contains(&kind), "no {kind} step in {kinds:?}");
+            }
+            let codecs: Vec<usize> = records.iter().enumerate()
+                .filter(|(_, r)| r["compression"].as_array().is_some_and(|c| c.len() == 3)).map(|(i, _)| i).collect();
+            assert_eq!(codecs.len(), 2, "compression records over their streams");
+            let first_step = records.iter().position(|r| r["type"] == step).unwrap();
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let path = dir.0.join("streams-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                run("restore", &path, None).trim().to_string()
+            };
+            assert_eq!(changed(&format!("/graph/records/{first_step}/kind"), json!("eval")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{first_step}/args"), json!({})), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{}/compression/2", codecs[0]), json!(codecs[0])), "invalid graph");
+            let branded = records.iter().position(|r| r.get("brand").is_some()).unwrap();
+            assert_eq!(changed(&format!("/graph/records/{}/compression/2", codecs[0]), json!(branded)), "invalid graph");
         }
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("streams") {
             return;

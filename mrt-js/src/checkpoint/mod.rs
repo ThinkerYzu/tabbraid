@@ -53,9 +53,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 28;
+pub const FORMAT_VERSION: u64 = 29;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 24;
+pub const REGISTRY_VERSION: u64 = 25;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -66,7 +66,6 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
     ("frames", FRAMES_TASK),
     ("runtime", RUNTIME_TASK),
     ("resume", RESUME_TASK),
-    ("streams", STREAMS_TASK),
 ];
 // Work the runtime has outside the page that a restore can neither resume nor repeat safely (a load
 // in flight, an XHR, an event stream, a BroadcastChannel) is refused for good, by a reason that
@@ -81,10 +80,18 @@ pub const RUNTIME_TASK: &str = "cdad1";
 /// an iterator helper or a module awaiting at its top level with engine support: refused in the
 /// pinned engine (task 06b7b, which saves pending promises).
 pub const RESUME_TASK: &str = "5a535";
-/// The task that saves the streams' closures task 3ccb9 left: an algorithm in flight, pipes, tee,
-/// ReadableStream.from, async iteration, a body being read and used compression streams (each
-/// refused by its label, prelude.js `labeled`).
-pub const STREAMS_TASK: &str = "11b1a";
+/// (task 11b1a) The kinds of a stream's steps (prelude.js's streams piece, `STEPS`): the runtime
+/// closures a stream still makes, saved as STREAM_STEP records of one of these kinds.
+pub const STREAM_STEP_KINDS: &[&str] = &[
+    "undefined", "ignore", "self",
+    "readableStarted", "readableError", "pulled", "writableStarted", "writableError", "written", "writeFailed",
+    "transformFailed", "flushed", "flushFailed",
+    "teePull", "teeChunk", "teeReadFailed", "teeCancel", "teeClosed",
+    "iteratorNext", "iteratorRead", "iteratorFailed", "iteratorReturn", "iteratorReturned",
+    "fromPull", "fromNext", "fromCancel",
+    "pipeStep", "pipeChunk", "pipeWriteFailed", "pipeReadFailed", "pipeDone", "pipeFailed",
+    "bodyRead", "bodyChunk", "bodyAborted", "bodyAs",
+];
 
 /// The runtime's own scripts. Their state is made again by loading them, not saved as a graph.
 const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
@@ -140,8 +147,12 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // them again, and registers them here again
     ("prelude.js interfaceOfPrototype", "rebuild"),
     ("prelude.js ownRealm", "rebuild"),
-    // (task 3ccb9) the labels of the streams' closures a save refuses: made again with them
-    ("prelude.js streamClosures", "rebuild"),
+    // (task 11b1a) the streams' steps, by function: each saved as its kind and args (a STREAM_STEP
+    // record), and registered here again when the restored runtime makes it
+    ("prelude.js streamSteps", "rebuild"),
+    // (task 11b1a) the codecs of compression streams, native objects: made again on first use when no
+    // input reached them; a codec holding input refuses the page in the writer
+    ("prelude.js codecHandles", "rebuild"),
     ("prelude.js htmlInterfaces", "rebuild"),
     ("prelude.js htmlPending", "rebuild"),
     // (task b7da4) whether a group of interfaces written in JS (lazyGlobals: the streams and
@@ -576,7 +587,7 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // the streams (task 3ccb9): their state, the algorithms included, is their own properties (the
     // page's source, sink or transformer, a size algorithm's name, a TransformStream on its
     // controllers, read and write requests as resolving functions); the closures still made for one
-    // are refused by their labels (task 11b1a). TransformStream has no brand: a plain object.
+    // are steps, STREAM_STEP records (task 11b1a). TransformStream has no brand: a plain object.
     ("ReadableStream", "save"),
     ("ReadableStreamDefaultReader", "save"),
     ("ReadableStreamDefaultController", "save"),
@@ -833,6 +844,10 @@ pub mod types {
     /// (task 06b7b) A promise's resolve or reject function: `kind` and its pending promise's record,
     /// made by `new Promise` (the loader's pair), or null once either of the pair ran; object fields.
     pub const RESOLVER: u16 = 77;
+    /// (task 11b1a) A stream's step, a runtime closure of prelude.js's streams piece: its `kind` (one
+    /// of [`super::STREAM_STEP_KINDS`]) and `args`, the values it works on; object fields. Made again by
+    /// its window's streams piece (`__mrt.makeStreamStep`).
+    pub const STREAM_STEP: u16 = 78;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -896,6 +911,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::REMOTE_WINDOW, "RemoteWindow", false, Policy::Save),
     // (task 06b7b) a promise's resolve or reject function
     entry(types::RESOLVER, "ResolvingFunction", false, Policy::Save),
+    // (task 11b1a) a stream's step, a runtime closure saved as its kind and args
+    entry(types::STREAM_STEP, "StreamStep", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -975,11 +992,10 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::ABORT_SIGNAL, "AbortSignal", true, Policy::Save),
     entry(types::ABORT_CONTROLLER, "AbortController", true, Policy::Save),
     // A codec is reachable only through a JS-written TransformStream. One of a CompressionStream or
-    // DecompressionStream whose streams were never read is saved as that object's `compression`
-    // (format and direction) and made again by its constructor (task 80601); the writer counts it.
-    // Any other is refused: a stream the page used holds the codec's closures (task 11b1a), and a codec with
-    // input consumed and not flushed cannot be made again at all (zlib's and Brotli's state is not
-    // exportable).
+    // DecompressionStream's codec is made on its first chunk (task 11b1a): a stream no input reached
+    // has none, and the restored runtime makes it on first use. One flushed is dropped. One with input
+    // consumed and not flushed cannot be made again at all (zlib's and Brotli's state is not
+    // exportable): refused while its writable is open, counted as saved once no input can reach it.
     entry(57, "CompressionAlgorithms", true, Policy::Save),
 ];
 
@@ -1271,6 +1287,7 @@ fn record_types() -> Value {
         "revoke": types::REVOKE,
         "listIterator": types::LIST_ITERATOR,
         "resolver": types::RESOLVER,
+        "step": types::STREAM_STEP,
     });
     let mut all = types;
     all.as_object_mut().unwrap().extend(builtins.as_object().unwrap().clone());
@@ -2579,13 +2596,22 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     }
                 }
                 // (task 80601) a CompressionStream or DecompressionStream never used: [format (0
-                // deflate, 1 deflate-raw, 2 gzip, 3 brotli), decompress], on a plain object
+                // deflate, 1 deflate-raw, 2 gzip, 3 brotli), decompress], on a plain object; (task
+                // 11b1a) one whose streams the page read: also its TransformStream, a plain object of
+                // its window
                 if let Some(compression) = record.get("compression") {
-                    let c = compression.as_array().filter(|c| c.len() == 2).ok_or_else(invalid)?;
+                    let c = compression.as_array().filter(|c| c.len() == 2 || c.len() == 3).ok_or_else(invalid)?;
                     if kind != types::OBJECT || !c[0].as_u64().is_some_and(|f| f <= 3) || !c[1].is_boolean() ||
                         ["brand", "port", "channel", "request", "stamp", "meta", "worker", "sharedWorker", "nestedWorker"].iter().any(|k| record.get(k).is_some())
                     {
                         return Err(invalid());
+                    }
+                    if let Some(stream) = c.get(2) {
+                        let stream = reference(stream, &|t| t == types::OBJECT)?;
+                        let st = &records[stream];
+                        if stream == id || st.get("brand").is_some() || st.get("compression").is_some() || realm_of(&st["realm"]).ok() != Some(realm) {
+                            return Err(invalid());
+                        }
                     }
                 }
                 if let Some(channel) = record.get("channel") {
@@ -2900,7 +2926,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     if let Some(id) = record["target"].as_array().filter(|t| t[0] == "r").and_then(|t| t[1].as_u64()) {
                         let t = types_of[id as usize];
                         let target_callable = match t {
-                            types::FUNCTION | types::HANDLER_FUNCTION | types::BOUND_FUNCTION => Some(true),
+                            types::FUNCTION | types::HANDLER_FUNCTION | types::BOUND_FUNCTION | types::STREAM_STEP => Some(true),
                             types::PROXY => records[id as usize]["callable"].as_bool(),
                             _ => Some(false),
                         };
@@ -3027,6 +3053,15 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     }
                 }
             }
+            // (task 11b1a) a stream's step: a kind the streams piece has, and the values it works on
+            types::STREAM_STEP => {
+                with_object(record)?;
+                record["kind"].as_str().filter(|k| STREAM_STEP_KINDS.contains(k)).ok_or_else(invalid)?;
+                let args = record["args"].as_array().filter(|a| a.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                for arg in args {
+                    value(arg, false)?;
+                }
+            }
             // (task 06b7b) a resolving function: of a promise `new Promise` made, once per kind, or spent
             types::RESOLVER => {
                 with_object(record)?;
@@ -3045,7 +3080,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 // (a function, or a callable proxy)
                 if target[0] == "r" {
                     let id = target[1].as_u64().unwrap_or(0) as usize;
-                    let callable = matches!(types_of[id], types::FUNCTION | types::HANDLER_FUNCTION | types::BOUND_FUNCTION)
+                    let callable = matches!(types_of[id], types::FUNCTION | types::HANDLER_FUNCTION | types::BOUND_FUNCTION | types::STREAM_STEP)
                         || (types_of[id] == types::PROXY && records[id]["callable"] == true);
                     if !callable {
                         return Err(invalid());

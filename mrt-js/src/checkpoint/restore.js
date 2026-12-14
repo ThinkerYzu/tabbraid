@@ -111,9 +111,10 @@
     const g = realmOf(entry);
     switch (entry.type) {
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
-    // (task 80601) a CompressionStream or DecompressionStream never used, by its constructor
+    // (task 80601) a CompressionStream or DecompressionStream never used, by its constructor; (task
+    // 11b1a) one whose streams the page read made bare, and put over its stream below
     case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
-      entry.compression ? g.__mrt.makeCompression(...entry.compression) :
+      entry.compression ? g.__mrt.makeCompression(entry.compression[0], entry.compression[1], entry.compression.length === 3) :
       entry.worker ? g.__mrt.makeWorker(...entry.worker) : entry.sharedWorker ? g.__mrt.makeSharedWorker() :
       entry.nestedWorker ? g.__mrt.makeNestedWorker(...entry.nestedWorker) : new g.Object();
     // (task 64af4) a window's cross-origin view of another window, as its bridge.js makes it
@@ -474,7 +475,7 @@
     if (entry.type === types.promise && entry.pending) entry.reactions.forEach(reaction => promiseParents.set(reaction[3], id));
   });
   const whenDefinedNames = new Map(graph.customElements.whenDefined.map(([name, id]) => [id, name]));
-  const later = new Set([types.proxy, types.bound, types.promise, types.revoke, types.resolver]);
+  const later = new Set([types.proxy, types.bound, types.promise, types.revoke, types.resolver, types.step]);
   const making = new Set();
   function make(id) {
     const entry = records[id];
@@ -517,6 +518,11 @@
     }
     case types.bound:
       cells[id] = bind.call(of(entry.target), of(entry.this), ...entry.args.map(of));
+      break;
+    // (task 11b1a) a stream's step, made by its window's streams piece from its kind; its args are
+    // given once every object exists (below)
+    case types.step:
+      cells[id] = g.__mrt.makeStreamStep(entry.kind);
       break;
     // (task 06b7b) a resolving function: of its promise's pair, or of a pair that already ran
     case types.resolver: {
@@ -737,6 +743,12 @@
     }
   });
 
+  // (task 11b1a) The streams' steps' args, now that every object exists (an iterator ReadableStream.from
+  // reads, a native object). Nothing has called a step yet: they are reactions and sources' methods.
+  records.forEach((entry, id) => {
+    if (entry.type === types.step) realmOf(entry).__mrt.fillStreamStep(cells[id], realmOf(entry).Array.from(entry.args, value));
+  });
+
   // (task ad7a0) The private fields' saved values, by each class's helpers, before pass two replaces
   // the classes' own properties (the helpers among them).
   const helperOf = (made, name) => {
@@ -805,6 +817,12 @@
       if (getPrototypeOf(cell) !== proto) setPrototypeOf(cell, proto);
     }
     if (entry.extensible === false) preventExtensions(cell);
+  });
+  // (task 11b1a) Each CompressionStream or DecompressionStream whose streams the page read, over its
+  // saved TransformStream, whose properties are all set now
+  records.forEach((entry, id) => {
+    if (entry.type !== types.object || !entry.compression || entry.compression.length !== 3) return;
+    realmOf(entry).__mrt.setCompressionStream(cells[id], entry.compression[0], entry.compression[1], value(["r", entry.compression[2]]));
   });
   // Each window's globals and global lexical bindings (task 5da5c: the frames' too), after its name,
   // set through its runtime's setter when it is not the one the window was made with.

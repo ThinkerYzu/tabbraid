@@ -1137,27 +1137,13 @@
   const freshBuffer = b => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
   // a body read from a ReadableStream (Gecko's BodyConsumer over the stream's reader): Uint8Array
   // chunks only; an errored stream gives the consumer's abort
-  const readBodyStream = stream => {
-    const reader = stream.getReader(), chunks = [];
-    // (its steps: closures a save refuses by their label, task 3ccb9)
-    const BEING_READ = "Response body being read";
-    const pump = () => reader.read().then(global.__mrt.labelStream(BEING_READ, ({ value, done }) => {
-      if (done) {
-        const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-        let at = 0;
-        for (const c of chunks) { out.set(c, at); at += c.length; }
-        return out;
-      }
-      if (!(value instanceof Uint8Array)) {
-        const e = new TypeError("Can't convert value to Uint8Array while consuming Body");
-        reader.cancel(e);
-        throw e;
-      }
-      chunks.push(value.slice());
-      return pump();
-    }), global.__mrt.labelStream(BEING_READ, () => { throw new DOMException("The operation was aborted. ", "AbortError"); }));
-    return pump();
-  };
+  // A body's bytes as a consuming method gives them (BodyConsumer). (task 11b1a) A stream body is read
+  // to its end by the streams piece's steps, which a save keeps, and converted by a step that calls
+  // this (`__mrt.bodyAs`), so a Response being read goes on after a restore.
+  const bodyAs = (method, b, response) => method === "text" ? bodyAsText(b) : method === "json" ? jsonParse(bodyAsText(b)) :
+    method === "arrayBuffer" ? freshBuffer(bodyAsBytes(b)) : method === "bytes" ? new Uint8Array(freshBuffer(bodyAsBytes(b))) :
+    bodyBlob(bodyAsBytes(b), response.headers);
+  global.__mrt.bodyAs = bodyAs;
   class Response {
     constructor(body = null, init = {}) {
       brand(this, Response);
@@ -1194,13 +1180,13 @@
         return promiseReject(new TypeError(`Response.${method}: Body has already been consumed.`));
       }
       this.bodyUsed = true;
-      return this._fromStream ? readBodyStream(this._stream) : promiseResolve(this._body);
+      return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, this) : promiseResolve(this._body).then(b => bodyAs(method, b, this));
     }
-    text() { return this._consume("text").then(bodyAsText); }
-    json() { return this._consume("json").then(b => jsonParse(bodyAsText(b))); }
-    arrayBuffer() { return this._consume("arrayBuffer").then(b => freshBuffer(bodyAsBytes(b))); }
-    bytes() { return this._consume("bytes").then(b => new Uint8Array(freshBuffer(bodyAsBytes(b)))); }
-    blob() { return this._consume("blob").then(b => bodyBlob(bodyAsBytes(b), this.headers)); }
+    text() { return this._consume("text"); }
+    json() { return this._consume("json"); }
+    arrayBuffer() { return this._consume("arrayBuffer"); }
+    bytes() { return this._consume("bytes"); }
+    blob() { return this._consume("blob"); }
     clone() {
       let body = this._body;
       if (this._fromStream) [this._stream, body] = this._stream.tee();

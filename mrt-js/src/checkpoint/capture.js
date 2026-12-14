@@ -750,23 +750,34 @@
         const ports = hooks.channel ? hooks.channel(object.unsafeDereference()) : null;
         if (ports) result.channel = [value(debuggee(ports[0])), value(debuggee(ports[1]))];
         // a CompressionStream or DecompressionStream (task 80601): one whose streams were never read is
-        // made again by its constructor from its format and direction (its codec, a native object,
-        // counted as saved); one whose streams the page used holds its codec's closures (task 11b1a)
+        // made again by its constructor from its format and direction; (task 11b1a) one whose streams
+        // the page read is made over its TransformStream, saved as any (its codec is checked there)
         const mrt = own(realmOf(object).global, "__mrt");
         const stateOf = mrt instanceof Debugger.Object ? own(mrt, "compressionState") : undefined;
         if (stateOf instanceof Debugger.Object && stateOf.callable && stateOf.script && isRuntimeScript(stateOf.script)) {
           const st = stateOf.unsafeDereference()(object.unsafeDereference());
-          if (st !== null) {
-            const [format, decompress, read, controller] = Array.from(st);
-            if (read) throw new Error((decompress ? "DecompressionStream" : "CompressionStream") + " whose streams the page used (task " + tasks.streams + ")");
+          if (st !== null && st[0] === "codec") {
+            // (task 11b1a) a compression TransformStream: its codec, a native object, cannot be made
+            // again once it took input it has not flushed (zlib's and Brotli's state is not exportable).
+            // One no input can reach any more (its writable errored or closed) is counted as saved.
+            const [, held, open] = Array.from(st);
+            if (held && open) throw new Error("CompressionStream or DecompressionStream with input not flushed (its codec's state cannot be saved)");
+            if (held) counted("CompressionAlgorithms");
+          } else if (st !== null) {
+            const [format, decompress, read, controller, stream] = Array.from(st);
             if (!Number.isInteger(format) || typeof decompress !== "boolean") throw new Error("compression stream state");
-            result.compression = [format, decompress];
-            counted("CompressionAlgorithms");
-            // (its writable's AbortController and signal, native objects the constructor makes again)
-            const made = debuggee(controller);
-            if (made instanceof Debugger.Object && !ids.has(made) && made.class === "AbortController") {
-              counted("AbortController");
-              counted("AbortSignal");
+            if (read) {
+              const ref = value(debuggee(stream));
+              if (ref[0] !== "r") throw new Error("compression stream state");
+              result.compression = [format, decompress, ref[1]];
+            } else {
+              result.compression = [format, decompress];
+              // (its writable's AbortController and signal, native objects the constructor makes again)
+              const made = debuggee(controller);
+              if (made instanceof Debugger.Object && !ids.has(made) && made.class === "AbortController") {
+                counted("AbortController");
+                counted("AbortSignal");
+              }
             }
           }
         }
@@ -778,11 +789,6 @@
       // rule objects, read again from the arena)
       if (typeof rule !== "string" || !/^save(; omit [\w,]+)?$/.test(rule)) {
         throw new Error(rule || ("runtime object " + iface + " (task " + tasks.runtime + ")"));
-      }
-      // (task 3ccb9) a stream controller whose algorithm's promise has not settled (task 11b1a)
-      if (iface === "ReadableStreamDefaultController" || iface === "WritableStreamDefaultController") {
-        const busy = streamHook(object, "streamBusy");
-        if (busy !== null) throw new Error(busy + " (task " + tasks.streams + ")");
       }
       const omitted = rule.startsWith("save; omit ") ? rule.slice(11).split(",") : [];
       const result = common(object, types.object, native, (o, name) => omitted.includes(name));
@@ -1334,9 +1340,9 @@
       if (object.script && !object.isArrowFunction && isClassMember(object.script)) return memberRecord(object);
       if (!object.script) return nativeFunctionRecord(object);
       if (isRuntimeScript(object.script)) {
-        // (task 3ccb9) a closure the runtime made for a stream: refused by its label (task 11b1a)
-        const label = streamHook(object, "streamFunction");
-        if (label !== null) throw new Error(label + " (task " + tasks.streams + ")");
+        // (task 11b1a) a closure the runtime made for a stream: a step, saved as its kind and args
+        const made = streamStep(object);
+        if (made !== null) return made;
         throw new Error("runtime function " + (object.name || object.displayName || "(anonymous)") + " (task " + tasks.runtime + ")");
       }
       const source = Function.prototype.toString.call(object.unsafeDereference());
@@ -1407,15 +1413,22 @@
       return result;
     }
 
-    // (task 3ccb9) What the object's window's prelude.js refuses a runtime closure of a stream
-    // (`streamFunction`: its label) or a stream controller with an algorithm in flight (`streamBusy`)
-    // as, or null for any other.
-    function streamHook(object, name) {
+    // (task 11b1a) A step of a stream (prelude.js's streams piece): a runtime closure that runs one kind
+    // of step over its args, the objects it works on. Saved as its kind and args: the loader makes it
+    // again from its kind with the promises (`makeStreamStep`) and gives it its args once every object
+    // exists (`fillStreamStep`), so they may be any values. Null for any other runtime function.
+    function streamStep(object) {
       const mrt = own(realmOf(object).global, "__mrt");
-      const hook = mrt instanceof Debugger.Object ? own(mrt, name) : undefined;
+      const hook = mrt instanceof Debugger.Object ? own(mrt, "streamStep") : undefined;
       if (!(hook instanceof Debugger.Object && hook.callable && hook.script && isRuntimeScript(hook.script))) return null;
-      const label = hook.unsafeDereference()(object.unsafeDereference());
-      return typeof label === "string" ? label : null;
+      const made = hook.unsafeDereference()(object.unsafeDereference());
+      if (made === null) return null;
+      const [kind, args] = Array.from(made);
+      const list = Array.from(args);
+      if (typeof kind !== "string" || kind.length > limits.name || list.length > limits.entries) throw new Error("stream step");
+      const result = Object.assign(common(object, types.step), { kind, args: [] });
+      result.args = list.map(arg => value(debuggee(arg)));
+      return result;
     }
 
     // A pending promise (task 06b7b): how the loader makes it and its reactions in order, from the
@@ -3324,7 +3337,7 @@
     // what they take must be a JS object, a node or another of them.
     const early = new Set([types.object, types.array, types.node, types.buffer, types.map, types.set, types.weakmap,
       types.weakset, types.blob, types.symbol, types.date, types.regexp, types.error, types.wrapper, types.typed,
-      types.dataView, types.function, types.proxy, types.bound, types.promise, types.class, types.member]);
+      types.dataView, types.function, types.proxy, types.bound, types.promise, types.class, types.member, types.step]);
     // (task ad7a0) a settled promise's value the loader makes with methods, which could be a thenable
     // then: a class, a home object, an instance its classes construct (refused for good: making the
     // promise later would let the page's properties' getters and `then` run)
