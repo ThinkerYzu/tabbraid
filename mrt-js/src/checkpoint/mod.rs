@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 27;
+pub const REGISTRY_VERSION: u64 = 28;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -303,6 +303,11 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // functions, which the graph's webTasks save or make again)
     ("bridge.js webTask", "timers"),
     ("bridge.js webTaskSignal", "timers"),
+    // (task cdad1) a TaskSignal's priority, whether it is changing, its source and dependents; the
+    // TaskControllers; a TaskPriorityChangeEvent's previous priority
+    ("bridge.js shared.taskSignalData", "objects"),
+    ("bridge.js shared.taskControllers", "objects"),
+    ("bridge.js shared.taskPriorityChangeEvents", "objects"),
     ("bridge.js webTaskCallback", "timers"),
     ("bridge.js webTaskState", "timers"),
     ("bridge.js webTaskResolve", "timers"),
@@ -605,6 +610,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // (task cdad1) EventTargets whose state is in bridge.js's mediaQueryStates and fontSets
     ("MediaQueryList", "save"),
     ("FontFaceSet", "save"),
+    // (task cdad1) bridge.js's stub, which keeps no state (it gets no entries)
+    ("PerformanceObserver", "save"),
     // a Request, with its internal request (a private field); a Response, whose state is its own
     // properties (a body read as a stream holds a ReadableStream)
     ("Request", "save"),
@@ -2841,6 +2848,13 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             }
             types::ABORT_SIGNAL => {
                 with_object(record)?;
+                // (task cdad1) a TaskSignal: the prototype bridge.js branded it with, a path
+                if let Some(brand) = record.get("brand") {
+                    if brand.get(0) != Some(&json!("i")) {
+                        return Err(invalid());
+                    }
+                    value(brand, true)?;
+                }
                 let flag = |key: &str| record[key].as_bool().ok_or_else(invalid);
                 let (aborted, lazy, dependent) = (flag("aborted")?, flag("lazy")?, flag("dependent")?);
                 // a reason only when aborted, none while lazy
@@ -3841,7 +3855,9 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         let t = task.as_array().filter(|t| t.len() == 6).ok_or_else(invalid)?;
         t[0].as_u64().filter(|&realm| realm <= frame_count).ok_or_else(invalid)?;
         t[1].as_u64().filter(|&o| o >= 1 && o <= web_next && web_orders.insert(o)).ok_or_else(invalid)?;
-        if !t[2].as_str().is_some_and(|p| ["user-blocking", "user-visible", "background"].contains(&p)) || !t[3].is_boolean() {
+        // (task cdad1) a priority, or the task's own signal, a TaskSignal it follows
+        let follows = !t[2].is_string() && t[2] == t[5] && !t[5].is_null();
+        if !(t[2].as_str().is_some_and(|p| ["user-blocking", "user-visible", "background"].contains(&p)) || follows) || !t[3].is_boolean() {
             return Err(invalid());
         }
         value(&t[4], true)?;

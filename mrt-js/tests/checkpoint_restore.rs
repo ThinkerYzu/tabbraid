@@ -1879,13 +1879,12 @@ mod linux {
                 "document.head.append(Object.assign(document.createElement('style'), { textContent: 'p {}' })); void document.styleSheets[0].cssRules;",
                 "runtime object CSSRuleList (task cdad1)",
             ),
-            // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
-            ("natives.held = new TaskController();", "runtime object TaskSignal (task cdad1)"),
-            // scheduler.postTask tasks whose promise something can see or that follow a TaskSignal, a
+            // (task cdad1 saves TaskController, TaskSignal and PerformanceObserver) the media objects
+            ("natives.held = document.createElement('video').buffered;", "runtime object TimeRanges (task cdad1)"),
+            // scheduler.postTask tasks whose promise something can see, a
             // scheduler.yield continuation (task 80601 saves the others)
             ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task cdad1)"),
             ("natives.held = scheduler.postTask(() => {});", "(task cdad1)"),
-            ("scheduler.postTask(() => {}, { signal: new TaskController().signal });", "postTask task following a TaskSignal (task cdad1)"),
             ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 5a535)"),
             // a compression stream whose codec took input it has not flushed (task 11b1a saves the others):
             // refused for good, zlib's state cannot be saved
@@ -2738,6 +2737,12 @@ mod linux {
             // to make; the performance entries as a "list", in the order they were made
             for name in ["%made.crypto.subtle%", "%made.scheduler%", "%made.navigator.locks%", "%made.trustedTypes%"] {
                 assert!(lazy.contains(&json!(name)), "{name} not in the image's lazy names: {lazy:?}");
+            }
+            // a postTask task following its TaskSignal: the signal's record as its priority
+            let web = image["graph"]["webTasks"]["list"].as_array().unwrap();
+            assert!(web.len() == 1 && web[0][2].is_array() && web[0][2] == web[0][5], "{web:?}");
+            for name in ["bridge.js shared.taskSignalData", "bridge.js shared.taskControllers"] {
+                at(name);
             }
             let entries = at("bridge.js userEntries");
             assert_eq!(tables[entries][2].as_array().unwrap().len(), 3, "two marks and a measure: {}", tables[entries]);

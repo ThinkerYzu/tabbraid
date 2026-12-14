@@ -8398,6 +8398,11 @@
     // made again), `delay` (a delayed task's timer callback) and `runNext` (a dispatched task's
     // runnable)
     const schedulerHooks = { __proto__: null, restore: null, delay: null, runNext: null };
+    // TaskSignal's onprioritychange, as an event handler attribute is, made with the bridge: a
+    // checkpoint's baseline then counts it (task cdad1: a TaskSignal's brand leads a save's walk of the
+    // runtime's state to TaskSignal.prototype's accessors, which use it)
+    const taskSignalHandlers = {};
+    global.__mrt.defineEventHandlers(taskSignalHandlers, ["onprioritychange"]);
     const makeScheduler = lazyGlobals(["Scheduler", "TaskController", "TaskSignal", "TaskPriorityChangeEvent"], () => {
     // @PIECE scheduler
     const PRIORITIES = ["user-blocking", "user-visible", "background"];
@@ -8488,9 +8493,7 @@
       enumerable: true, configurable: true,
     });
     {
-      const handlers = {};
-      global.__mrt.defineEventHandlers(handlers, ["onprioritychange"]);
-      const inner = objectGetOwnPropertyDescriptor(handlers, "onprioritychange");
+      const inner = objectGetOwnPropertyDescriptor(taskSignalHandlers, "onprioritychange");
       const accessors = {
         get onprioritychange() { taskSignalOf(this, "get onprioritychange"); return inner.get.call(this); },
         set onprioritychange(value) { taskSignalOf(this, "set onprioritychange"); inner.set.call(this, value); },
@@ -8695,9 +8698,11 @@
     // task's timer are put back with the timers (runNext, delay). Returns the tasks made.
     schedulerHooks.restore = (tasks, order) => {
       const sched = schedulerData.get(schedulerBox.scheduler);
+      // (task cdad1: `priority` may be the task's TaskSignal, whose priority it follows; the signal's
+      // state is put back after this, with the runtime's tables)
       const made = tasks.map(([taskOrder, priority, scheduled, callback, signal]) => {
-        if (!numberIsInteger(taskOrder) || taskOrder < 1 || !PRIORITIES.includes(priority) || typeof scheduled !== "boolean" ||
-            typeof callback !== "function" || (signal !== null && !isAbortSignal(signal)) || (signal !== null && signalData.has(signal))) {
+        if (!numberIsInteger(taskOrder) || taskOrder < 1 || !(PRIORITIES.includes(priority) || (priority === signal && signal !== null)) ||
+            typeof scheduled !== "boolean" || typeof callback !== "function" || (signal !== null && !isAbortSignal(signal))) {
           throw new TypeError("checkpoint postTask task");
         }
         let taskResolve, taskReject;

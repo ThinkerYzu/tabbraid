@@ -69,7 +69,17 @@ var interfacesFixture = (() => {
   performance.measure("ab", "b", "a");
   const made = { subtle: crypto.subtle, sched: scheduler, locks: navigator.locks, tt: trustedTypes, perms: navigator.permissions,
     storageManager: navigator.storage, fonts: document.fonts, fontsCheck: document.fonts.check };
-  return { mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  // (task cdad1) a TaskController whose priority changed (its signal's listener logged it), a
+  // TaskSignal.any following its signal, and a delayed postTask task following it too
+  const taskLog = [];
+  const controller = new TaskController({ priority: "background" });
+  controller.signal.addEventListener("prioritychange", e => taskLog.push(e.previousPriority + ">" + controller.signal.priority));
+  controller.setPriority("user-blocking");
+  const follower = TaskSignal.any([controller.signal], { priority: controller.signal });
+  scheduler.postTask(() => taskLog.push("task"), { signal: controller.signal, delay: 1e7 });
+  const perfObserver = new PerformanceObserver(() => {});
+  perfObserver.observe({ entryTypes: ["mark"] });
+  return { perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

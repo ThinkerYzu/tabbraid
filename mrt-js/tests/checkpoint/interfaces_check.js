@@ -69,7 +69,18 @@
   if (entries !== "b:mark:2:0,ab:measure:2:3,a:mark:5:0") fail("performance entries " + entries);
   if (performance.getEntriesByName("a")[0] !== fx.markA || !(fx.markA instanceof PerformanceMark) || fx.markA.detail !== fx.markA.detail ||
       fx.markA.detail.k[0] !== 1) fail("performance mark");
+  if (!(fx.perfObserver instanceof PerformanceObserver) || fx.perfObserver.takeRecords().length !== 0) fail("PerformanceObserver");
+  // (task cdad1) the TaskController, its signal's priority, and a signal following it
+  const tc = fx.controller;
+  if (!(tc instanceof TaskController) || !(tc.signal instanceof TaskSignal) || tc.signal.priority !== "user-blocking" || tc.signal.aborted) fail("TaskController");
+  if (!(fx.follower instanceof TaskSignal) || fx.follower.priority !== "user-blocking" || fx.follower.aborted) fail("TaskSignal.any");
+  if (fx.taskLog.join() !== "background>user-blocking") fail("TaskSignal events " + fx.taskLog);
   if (typeof checkLast === "boolean" && checkLast) {
+    // (a priority change reaches the listener and the signal following it; an abort reaches both)
+    tc.setPriority("user-visible");
+    if (fx.follower.priority !== "user-visible" || fx.taskLog.join() !== "background>user-blocking,user-blocking>user-visible") fail("setPriority " + fx.taskLog);
+    tc.abort();
+    if (!tc.signal.aborted || !fx.follower.aborted) fail("TaskController abort");
     // (a change event reaches the listener addListener added, then the handler)
     fx.mql.dispatchEvent(new Event("change"));
     if (fx.mqlLog.join() !== "listener change,handler") fail("MediaQueryList events " + fx.mqlLog);

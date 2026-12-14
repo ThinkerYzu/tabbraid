@@ -966,7 +966,8 @@
     if (!indexes.length) return;
     const made = g.__mrt.restoreWebTasks(indexes.map(i => {
       const [, order, priority, scheduled, callback, signal] = graph.webTasks.list[i];
-      return [order, priority, scheduled, value(callback), signal === null ? null : value(signal)];
+      // (task cdad1: a priority, or the task's TaskSignal, whose record it names)
+      return [order, typeof priority === "string" ? priority : value(priority), scheduled, value(callback), signal === null ? null : value(signal)];
     }), graph.webTasks.order);
     indexes.forEach((i, j) => { webTasks[i] = made[j]; });
   });

@@ -1205,15 +1205,18 @@
       // Abort graphs (task e39c6): a signal's state, sources and dependents; its followers are
       // resolved to listener entries after the walk (resolveFollowers)
       case "AbortSignal": {
-        // (the scheduler's TaskSignal and TaskController are native signals and controllers that
-        // bridge.js branded, with state of its own)
-        unbranded(object);
+        // (the scheduler's TaskSignal is a native signal bridge.js branded: since task cdad1 saved
+        // with its brand, its priority and dependents in bridge.js's taskSignalData, an "objects"
+        // table; any other branded signal is refused)
+        const taskSignal = brandName(object) === "TaskSignal" ? brandOf(object) : undefined;
+        if (taskSignal === undefined) unbranded(object);
         return nativeRecord(object, types.AbortSignal, "AbortSignal", native => {
           if (native.running) throw new Error("AbortSignal during its abort steps");
           const signals = (array, what) => Array.from(array, s => signalRef(s, what));
           const result = { aborted: native.aborted, lazy: native.lazy, reason: native.lazy ? ["u"] : value(debuggee(native.reason)),
             dependent: native.dependent, sources: signals(native.sources, "AbortSignal source"),
             dependents: signals(native.dependents, "AbortSignal dependent"), followers: [] };
+          if (taskSignal !== undefined) result.brand = value(taskSignal);
           signalRecords.push([ids.get(object), result.followers, native.followers]);
           return result;
         });
@@ -1321,12 +1324,16 @@
     // A native object a JS-written interface branded (task e39c6: TaskSignal, TaskController) is
     // refused as that interface's runtime object.
     function unbranded(object) {
+      if (brandOf(object) === undefined) return;
+      throw new Error("runtime object " + (brandName(object) || "an unnamed interface") + " (task " + tasks.runtime + ")");
+    }
+    // The interface a native object was branded as, named by its prototype's constructor (these
+    // prototypes are not in the interface table); undefined for one not branded.
+    function brandName(object) {
       const brand = brandOf(object);
-      if (brand === undefined) return;
-      // (named by its prototype's constructor: these prototypes are not in the interface table)
+      if (brand === undefined) return undefined;
       const ctor = brand instanceof Debugger.Object ? own(brand, "constructor") : undefined;
-      const name = ctor instanceof Debugger.Object && typeof ctor.name === "string" ? ctor.name : interfaceOf(brand);
-      throw new Error("runtime object " + (name || "an unnamed interface") + " (task " + tasks.runtime + ")");
+      return ctor instanceof Debugger.Object && typeof ctor.name === "string" ? ctor.name : interfaceOf(brand);
     }
 
     // A range boundary (task 67c73): ["n", node ID], which needs no reflector, or ["r", the Attr's record].
@@ -2725,7 +2732,8 @@
         if (!scope || !(promise instanceof Debugger.Object) || promise.class !== "Promise" || own(t, "settled") !== false) {
           throw new Error("postTask task");
         }
-        if (typeof source !== "string") throw new Error("postTask task following a TaskSignal (task " + tasks.runtime + ")");
+        // (task cdad1) a task whose priority follows its TaskSignal: the signal's record
+        if (typeof source !== "string" && !(source instanceof Debugger.Object && brandName(source) === "TaskSignal")) throw new Error("postTask task");
         if (promise.promiseState !== "pending" || ids.has(promise) || promise.getPromiseReactions().length) {
           throw new Error("postTask promise awaited or with reactions (task " + tasks.runtime + ")");
         }
@@ -2741,7 +2749,9 @@
           webTaskFollowers.add(abort);
         }
         webTaskIndex.set(t, out.list.length);
-        out.list.push([realm.index, taskOrder, source, scheduled, value(callback), signal === null ? null : value(signal)]);
+        if (typeof source !== "string" && source !== signal) throw new Error("postTask task");
+        out.list.push([realm.index, taskOrder, typeof source === "string" ? source : value(source), scheduled, value(callback),
+          signal === null ? null : value(signal)]);
       }
       return out;
     }
