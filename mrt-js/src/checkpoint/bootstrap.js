@@ -185,7 +185,8 @@
   // permissions and storage, made when the bridge loads. Each is read through the runtime's reader,
   // which makes nothing; one not made yet is left out. As the window's attribute objects, primitives
   // are hashed by type. restore.js resolves "%made.<name>%" through the same entry's maker.
-  const MADE_ONCE = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage"];
+  const MADE_ONCE = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage",
+    "cssRuleListHandler"];
   const mrt = global.getOwnPropertyDescriptor("__mrt");
   const madeOnce = mrt && mrt.value instanceof Debugger.Object && mrt.value.getOwnPropertyDescriptor("madeOnce");
   for (const name of MADE_ONCE) {

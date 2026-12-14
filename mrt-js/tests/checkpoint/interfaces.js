@@ -115,9 +115,21 @@ var interfacesFixture = (() => {
   const policy = trustedTypes.createPolicy("p", { createScriptURL: s => "/x/" + s });
   const trustedHTML = defaultPolicy.createHTML("hi");
   const emptyHTML = trustedTypes.emptyHTML;
+  // (task cdad1) a sheet's rule list, a style rule, a media rule and its own list and child rule
+  const styleEl = document.createElement("style");
+  styleEl.textContent = "p { color: red } @media (min-width: 1px) { a { color: blue } }";
+  document.head.append(styleEl);
+  const sheet = styleEl.sheet;
+  const cssRules = sheet.cssRules;
+  const styleRule = cssRules[0], mediaRule = cssRules[1];
+  const mediaRules = mediaRule.cssRules, innerRule = mediaRules[0];
+  // (a style rule's declaration, with an expando)
+  const mediaRuleList = mediaRule.media;
+  const ruleStyle = styleRule.style;
+  ruleStyle.expando = 1;
   const perfObserver = new PerformanceObserver(() => {});
   perfObserver.observe({ entryTypes: ["mark"] });
-  return { defaultPolicy, policy, trustedHTML, emptyHTML, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

@@ -2932,41 +2932,61 @@
   };
   // WebIDL's unsigned long
   const unsignedLong = v => Number(v) >>> 0;
-  // CSSRuleList: a live list over its owner's rule objects (`rules()`), indexed as Gecko's
+  // CSSRuleList: a live list over its owner's rule objects (a sheet's, or a grouping rule's
+  // children), indexed as Gecko's. Every list's proxy has the one handler below, made with the
+  // bridge, and the list keeps its owner (task cdad1: a checkpoint saves the proxy with the handler
+  // as a path, %made.cssRuleListHandler%, and the list's state, its own properties).
+  const ruleListRules = t => t._owner instanceof CSSStyleSheet ? t._owner._ruleObjects() : childRules(t._owner);
+  const cssRuleListHandler = objectFreeze({
+    __proto__: null,
+    get(t, k, r) {
+      if (typeof k === "string" && /^(0|[1-9]\d*)$/.test(k)) return ruleListRules(t)[Number(k)];
+      return reflectGet(t, k, r);
+    },
+    has(t, k) {
+      if (typeof k === "string" && /^(0|[1-9]\d*)$/.test(k)) return Number(k) < ruleListRules(t).length;
+      return reflectHas(t, k);
+    },
+    ownKeys(t) { return [...ruleListRules(t).keys()].map(String).concat(reflectOwnKeys(t)); },
+    getOwnPropertyDescriptor(t, k) {
+      if (typeof k === "string" && /^(0|[1-9]\d*)$/.test(k)) {
+        const rule = ruleListRules(t)[Number(k)];
+        return rule ? { value: rule, writable: false, enumerable: true, configurable: true } : undefined;
+      }
+      return reflectGetOwnPropertyDescriptor(t, k);
+    },
+  });
+  if (!isWorker) global.__mrt.madeOnce.cssRuleListHandler = [() => cssRuleListHandler, () => {}];
   class CSSRuleList {
-    constructor(token, rules) {
+    constructor(token, owner) {
       brand(this, CSSRuleList);
       if (token !== internal) illegal();
-      this._rules = rules;
+      this._owner = owner;
       // (the page holds the proxy, so it is registered too)
-      return brand(new Proxy(this, {
-        get(t, k, r) {
-          if (typeof k === "string" && /^(0|[1-9]\d*)$/.test(k)) return t._rules()[Number(k)];
-          return reflectGet(t, k, r);
-        },
-        has(t, k) {
-          if (typeof k === "string" && /^(0|[1-9]\d*)$/.test(k)) return Number(k) < t._rules().length;
-          return reflectHas(t, k);
-        },
-        ownKeys(t) { return [...t._rules().keys()].map(String).concat(reflectOwnKeys(t)); },
-        getOwnPropertyDescriptor(t, k) {
-          if (typeof k === "string" && /^(0|[1-9]\d*)$/.test(k)) {
-            const rule = t._rules()[Number(k)];
-            return rule ? { value: rule, writable: false, enumerable: true, configurable: true } : undefined;
-          }
-          return reflectGetOwnPropertyDescriptor(t, k);
-        },
-      }));
+      return brand(new Proxy(this, cssRuleListHandler));
     }
-    get length() { return this._rules().length; }
-    item(index) { return this._rules()[unsignedLong(index)] || null; }
-    [Symbol.iterator]() { return this._rules()[Symbol.iterator](); }
+    get length() { return ruleListRules(this).length; }
+    item(index) { return ruleListRules(this)[unsignedLong(index)] || null; }
+    [Symbol.iterator]() { return ruleListRules(this)[Symbol.iterator](); }
   }
   // a MediaList for reading: its text (Stylo's serialization, or the attribute's for an owner)
-  const mediaList = text => {
-    const list = text ? text.split(/\s*,\s*/) : [];
-    return { mediaText: text, length: list.length, item: i => list[i] || null, toString: () => text };
-  };
+  // (task cdad1: an interface, its text its own property, so a checkpoint saves it; it was a plain
+  // object with new functions per read)
+  const mediaItems = text => (text ? text.split(/\s*,\s*/) : []);
+  class MediaList {
+    constructor(token, text) {
+      brand(this, MediaList);
+      if (token !== internal) illegal();
+      this._text = text;
+    }
+    get mediaText() { return this._text; }
+    get length() { return mediaItems(this._text).length; }
+    item(index) { return mediaItems(this._text)[unsignedLong(index)] ?? null; }
+    toString() { return this._text; }
+  }
+  defineOwn(MediaList.prototype, Symbol.toStringTag, { value: "MediaList", configurable: true });
+  define(global, "MediaList", MediaList);
+  const mediaList = text => new MediaList(internal, text);
   // css::Rule's subclasses, made from the runtime's JSON for a rule (mrt_style::cssom's rule_json)
   const ruleClasses = {};
   const makeRule = (data, sheet, parent) => new (ruleClasses[data.i] || CSSRule)(internal, data, sheet, parent);
@@ -2993,7 +3013,7 @@
   // the child rules of a grouping rule or of @keyframes, made once
   const childRules = rule => rule._kids || (rule._kids = (rule._d.r || []).map(d => makeRule(d, rule._sheet, rule)));
   class CSSGroupingRule extends CSSRule {
-    get cssRules() { return this._list || (this._list = new CSSRuleList(internal, () => childRules(this))); }
+    get cssRules() { return this._list || (this._list = new CSSRuleList(internal, this)); }
     insertRule(rule, index = 0) { stub("CSSGroupingRule.insertRule"); return unsignedLong(index); }
     deleteRule(index) { stub("CSSGroupingRule.deleteRule"); }
   }
@@ -3033,6 +3053,8 @@
       setText: text => call(7, "", text),
     });
   }
+  // (task cdad1) a persistent checkpoint's loader makes a rule's declaration again for its rule
+  if (!isWorker) global.__mrt.ruleDeclaration = rule => ruleDeclaration(rule);
   class CSSStyleRule extends CSSGroupingRule {
     get style() { return this._style || (this._style = ruleDeclaration(this)); }
     set style(text) { reflectSet(this.style, "cssText", text); }
@@ -3059,7 +3081,7 @@
   }
   class CSSKeyframesRule extends CSSRule {
     get name() { return this._d.n; }
-    get cssRules() { return this._list || (this._list = new CSSRuleList(internal, () => childRules(this))); }
+    get cssRules() { return this._list || (this._list = new CSSRuleList(internal, this)); }
     get length() { return childRules(this).length; }
   }
   class CSSKeyframeRule extends CSSRule { get keyText() { return this._d.k; } }
@@ -3200,7 +3222,7 @@
       if (!this._rules) this._rules = jsonParse(__mrtCssom(CSSOM.rules, this._target)).map(d => makeRule(d, this, null));
       return this._rules;
     }
-    get cssRules() { this._live(); return this._list || (this._list = new CSSRuleList(internal, () => this._ruleObjects())); }
+    get cssRules() { this._live(); return this._list || (this._list = new CSSRuleList(internal, this)); }
     get rules() { return this.cssRules; }
     get ownerRule() { return null; }
     insertRule(rule, index = 0) {
@@ -14741,7 +14763,7 @@
     "CSSKeyframeRule", "CSSPageRule", "CSSScopeRule", "CSSStartingStyleRule", "CSSRuleList", "StyleSheet", "CSSStyleSheet",
     "Crypto", "DOMStringList", "FileReader", "FontFaceSet", "FormData", "Headers",
     "IDBCursor", "IDBCursorWithValue", "IDBDatabase", "IDBFactory", "IDBIndex", "IDBKeyRange", "IDBObjectStore", "IDBRequest",
-    "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaQueryList", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",
+    "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaList", "MediaQueryList", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",
     "PerformanceObserver", "PermissionStatus", "Plugin", "PluginArray", "Request", "Response",
     "SharedWorker", "SourceBuffer", "SourceBufferList", "TextTrack", "TextTrackCue", "VTTCue", "TextTrackCueList",
     "TextTrackList", "TimeRanges", "URL", "URLSearchParams", "WebSocket", "Worker",

@@ -79,6 +79,15 @@
   const ms = fx.mediaSource;
   if (!(ms instanceof MediaSource) || ms.readyState !== "open" || v.src !== fx.mediaURL || ms.sourceBuffers.length !== 0) fail("MediaSource " + ms.readyState);
   if (!(fx.buffered instanceof TimeRanges) || fx.buffered.length !== 0) fail("TimeRanges");
+  // (task cdad1) the sheet's rule objects: the same objects as the sheet's, live over its rules
+  if (fx.styleEl.sheet !== fx.sheet || fx.sheet.cssRules !== fx.cssRules || !(fx.cssRules instanceof CSSRuleList)) fail("CSSRuleList");
+  if (fx.cssRules.length !== 2 || fx.cssRules[0] !== fx.styleRule || fx.cssRules.item(1) !== fx.mediaRule || !(1 in fx.cssRules) || 2 in fx.cssRules) fail("CSSRuleList items");
+  if (!(fx.styleRule instanceof CSSStyleRule) || fx.styleRule.selectorText !== "p" || fx.styleRule.parentStyleSheet !== fx.sheet) fail("CSSStyleRule");
+  if (!(fx.mediaRule instanceof CSSMediaRule) || fx.mediaRule.cssRules !== fx.mediaRules || fx.mediaRules[0] !== fx.innerRule) fail("CSSMediaRule");
+  if (fx.innerRule.parentRule !== fx.mediaRule || fx.innerRule.selectorText !== "a" || fx.mediaRule.conditionText !== "(min-width: 1px)") fail("child rule");
+  if (!(fx.mediaRuleList instanceof MediaList) || fx.mediaRuleList.mediaText !== "(min-width: 1px)" || fx.mediaRuleList.length !== 1 ||
+      fx.mediaRuleList.item(0) !== "(min-width: 1px)") fail("MediaList");
+  if (fx.styleRule.style !== fx.ruleStyle || fx.ruleStyle.color !== "red" || fx.ruleStyle.expando !== 1 || fx.ruleStyle.parentRule !== fx.styleRule) fail("rule style");
   // (task cdad1) trusted types: the policies, their callbacks, the Trusted objects
   if (trustedTypes.defaultPolicy !== fx.defaultPolicy || !(fx.policy instanceof TrustedTypePolicy) || fx.policy.name !== "p" ||
       fx.defaultPolicy.name !== "default") fail("trusted types policies");
@@ -106,6 +115,13 @@
     tc.setPriority("user-visible");
     if (fx.follower.priority !== "user-visible" || fx.taskLog.join() !== "background>user-blocking,user-blocking>user-visible") fail("setPriority " + fx.taskLog);
     tc.abort();
+    // (the rule's declaration writes through to the rule)
+    fx.ruleStyle.color = "green";
+    if (fx.styleRule.cssText !== "p { color: green; }") fail("rule style set " + fx.styleRule.cssText);
+    // (a rule inserted before them: the held rules move along)
+    fx.sheet.insertRule("div { color: green }", 0);
+    if (fx.cssRules.length !== 3 || fx.cssRules[1] !== fx.styleRule || fx.cssRules[2] !== fx.mediaRule) fail("insertRule");
+    if (getComputedStyle(document.body).color === "") fail("style after insertRule");
     // (the MediaSource's duration reaches its element)
     ms.duration = 5;
     if (v.duration !== 5) fail("MediaSource duration " + v.duration);

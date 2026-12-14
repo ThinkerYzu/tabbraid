@@ -1308,7 +1308,12 @@
       counted("Proxy");
       const target = object.proxyTarget;
       if (target === null) return { type: types.proxy, target: null, handler: null, callable: object.callable };
-      return { type: types.proxy, target: value(target), handler: value(object.proxyHandler), callable: object.callable };
+      const result = { type: types.proxy, target: value(target), handler: value(object.proxyHandler), callable: object.callable };
+      // (task cdad1) a proxy a JS-written interface branded (a CSSRuleList's): the prototype it was
+      // branded with, which the loader registers again
+      const brand = brandOf(object);
+      if (brand !== undefined) result.brand = value(brand);
+      return result;
     }
 
     // The record of an AbortSignal a native object holds (it may be one whose record is being made:
@@ -1381,7 +1386,21 @@
       const native = nativeOf(object);
       if (!native || native.kind !== "list") throw later(cls);
       switch (native.make) {
-      case "rule": throw new Error("CSS rule declaration (task " + tasks.runtime + ")");
+      case "rule": {
+        // (task cdad1) a CSS rule's declaration: its rule, from the backend's parentRule (bridge.js's
+        // ruleDeclaration), which the loader makes it again for
+        const backend = debuggee(native.owner);
+        const rule = backend instanceof Debugger.Object ? own(backend, "parentRule") : undefined;
+        if (!(rule instanceof Debugger.Object) || brandOf(rule) === undefined) throw new Error("CSS rule declaration");
+        counted(cls);
+        const result = common(global.makeDebuggeeValue(native.target), types.lists[cls], native);
+        Object.assign(result, { make: "rule", node: null, key: null, list: null, supported: null, iface: null, items: null, pseudo: null,
+          preserved: native.preserved });
+        const ref = value(rule);
+        if (ref[0] !== "r") throw new Error("CSS rule declaration");
+        result.rule = ref[1];
+        return result;
+      }
       case "unkeyed-query": throw new Error(cls + " over a runtime query (task " + tasks.runtime + ")");
       case "keyed": case "query": case "arena": case "static": case "computed": break;
       default: throw new Error(cls + " without its owner");

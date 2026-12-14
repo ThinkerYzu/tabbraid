@@ -1871,11 +1871,6 @@ mod linux {
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
-            // a sheet's cssRules, a scripted Proxy of the runtime's the page read (task a6bb2: no longer refused as a Proxy)
-            (
-                "document.head.append(Object.assign(document.createElement('style'), { textContent: 'p {}' })); void document.styleSheets[0].cssRules;",
-                "runtime object CSSRuleList (task cdad1)",
-            ),
             // scheduler.postTask tasks whose promise something can see, a
             // scheduler.yield continuation (task 80601 saves the others)
             ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task cdad1)"),

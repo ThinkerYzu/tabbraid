@@ -93,7 +93,8 @@
   const WINDOW_VALUES = ["performance", "navigator", "clientInformation", "screen", "crypto", "localStorage", "sessionStorage"];
   for (const name of WINDOW_VALUES) hidden["%window." + name + "%"] = g => getOwnPropertyDescriptor(g, name).get.call(g);
   // (task cdad1) the objects a window makes once (bootstrap.js MADE_ONCE), made by the check already
-  for (const name of ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage"]) {
+  for (const name of ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage",
+    "cssRuleListHandler"]) {
     hidden["%made." + name + "%"] = g => { const entry = g.__mrt.madeOnce[name]; entry[1](); return entry[0](); };
   }
   function intrinsic(path, realm = 0) {
@@ -684,6 +685,8 @@
     case "keyed": cells[id] = natives.keyed(node, cls, entry.key, list[0], list[1], list[2], list[3], list[4], entry.supported); break;
     case "arena": cells[id] = natives.arena(node, list[0], list[1], list[2], list[3], list[4]); break;
     case "computed": cells[id] = natives.computed(node, entry.pseudo); break;
+    // (task cdad1) a CSS rule's declaration, for its rule (made, its properties not set yet)
+    case "rule": cells[id] = realmOf(entry).__mrt.ruleDeclaration(cells[entry.rule]); break;
     case "static":
       cells[id] = natives.staticList(entry.iface, entry.items.map(value), entry.iface < 0 ? value(entry.proto) : undefined);
       break;
@@ -900,6 +903,10 @@
     // them by a script of the window's own and deletes the staging name
     const consts = state.lexicals.filter(binding => binding[2] === true);
     if (consts.length) defineProperty(g, "$mrtCheckpointConsts", { value: consts.map(([, v]) => value(v)), configurable: true });
+  });
+  // (task cdad1) Branded proxies (a CSSRuleList's), now that their targets have their prototypes.
+  records.forEach((entry, id) => {
+    if (entry.type === types.proxy && entry.brand) brand(cells[id]);
   });
   // Detached buffers (task a6bb2), now that their views exist.
   records.forEach((entry, id) => {

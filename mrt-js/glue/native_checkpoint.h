@@ -155,7 +155,9 @@ static uint32_t CheckpointListEntry(JSObject* obj, std::string& key, bool& prese
 // nativeState's description of a list or declaration (CheckpointListLike), in `out`: class; make,
 // how the loader makes it again ("keyed": the node's key through the runtime's path, "query": the
 // getter named by the key on the node, "arena": a new list over the node, "static": its members,
-// "computed": a computed declaration, "rule" and "unkeyed-query": refused by the writer); node, key,
+// "computed": a computed declaration, "rule": a CSS rule's declaration, made again for its rule (task
+// cdad1; owner is its backend object, whose parentRule the writer reads), "unkeyed-query": refused by
+// the writer); node, key,
 // preserved; the list's state (listKind, iface, a, html, ns, supported) or its members (items), a
 // computed declaration's pseudo; and target, the proxy's expando holder.
 static bool CheckpointListState(JSContext* cx, JS::HandleObject obj, JS::HandleObject out) {
@@ -171,7 +173,7 @@ static bool CheckpointListState(JSContext* cx, JS::HandleObject obj, JS::HandleO
   if (clasp == &kDeclarationClass) {
     DeclKind kind = DeclKindOf(obj);
     make = kind == DK_INLINE ? (node ? "keyed" : nullptr) : kind == DK_COMPUTED ? "computed" : "rule";
-    if (kind != DK_RULE && !CheckpointPut(cx, out, "owner", (v = js::GetProxyReservedSlot(obj, DS_OWNER)))) return false;
+    if (!CheckpointPut(cx, out, "owner", (v = js::GetProxyReservedSlot(obj, DS_OWNER)))) return false;
     if (kind == DK_COMPUTED && !CheckpointPut(cx, out, "pseudo", (v = js::GetProxyReservedSlot(obj, DS_PSEUDO)))) return false;
   } else if (clasp == &kNamedNodeMapClass || clasp == &kDOMStringMapClass || clasp == &kNativeAllCollectionClass) {
     make = node ? "keyed" : nullptr;

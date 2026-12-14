@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 31;
+pub const REGISTRY_VERSION: u64 = 32;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -619,9 +619,38 @@ pub const MAX_WORKER_IDS: usize = 4096;
 /// those own properties, caches the runtime makes again); otherwise the reason it is refused. Interfaces not listed are refused for task [`RUNTIME_TASK`].
 pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("EventTarget", "save"),
-    // a sheet (its rules are in the arena), kept for its owner (task 0f662); its rule objects are a
-    // cache read again from the arena (a page that holds one is refused: CSSStyleRule, task cdad1)
-    ("CSSStyleSheet", "save; omit _rules"),
+    // a sheet (its rules are in the arena), kept for its owner (task 0f662), with its rule objects
+    // (task cdad1: a cache of the arena's rules, kept so a rule the page holds stays the sheet's)
+    ("CSSStyleSheet", "save"),
+    // (task cdad1) a rule list, its own properties (its owner: a sheet or a grouping rule), behind a
+    // proxy whose handler is the path %made.cssRuleListHandler%; the rules, their own properties (the
+    // arena's data, sheet, parent, children; a rule's declaration is refused)
+    ("CSSRuleList", "save"),
+    ("MediaList", "save"),
+    ("CSSRule", "save"),
+    ("CSSGroupingRule", "save"),
+    ("CSSConditionRule", "save"),
+    ("CSSStyleRule", "save"),
+    ("CSSMediaRule", "save"),
+    ("CSSSupportsRule", "save"),
+    ("CSSContainerRule", "save"),
+    ("CSSMozDocumentRule", "save"),
+    ("CSSLayerBlockRule", "save"),
+    ("CSSScopeRule", "save"),
+    ("CSSStartingStyleRule", "save"),
+    ("CSSPageRule", "save"),
+    ("CSSImportRule", "save"),
+    ("CSSNamespaceRule", "save"),
+    ("CSSKeyframesRule", "save"),
+    ("CSSKeyframeRule", "save"),
+    ("CSSFontFaceRule", "save"),
+    ("CSSCounterStyleRule", "save"),
+    ("CSSFontFeatureValuesRule", "save"),
+    ("CSSFontPaletteValuesRule", "save"),
+    ("CSSPropertyRule", "save"),
+    ("CSSLayerStatementRule", "save"),
+    ("CSSPositionTryRule", "save"),
+    ("CSSMarginRule", "save"),
     // a port (task 5da5c), with its state: made again by bridge.js's makePort for its id
     ("MessagePort", "save"),
     // (task 355af) its state is bridge.js's, read by workerState and made again by makeWorker
@@ -2267,6 +2296,13 @@ fn validate_list(
                 return Err(invalid());
             }
         }
+        // (task cdad1) a CSS rule's declaration, made again for its rule (an object record)
+        "rule" if kind == types::CSS_STYLE_PROPERTIES => {
+            reference(&record["rule"], &|t| t == types::OBJECT)?;
+            if has("node") || has("key") || has("list") {
+                return Err(invalid());
+            }
+        }
         "computed" if kind == types::CSS_STYLE_PROPERTIES => {
             node(false)?;
             text(&record["pseudo"], MAX_NAME_BYTES, false)?;
@@ -2276,7 +2312,7 @@ fn validate_list(
         }
         _ => return Err(invalid()),
     }
-    if make != "static" && has("items") || make != "computed" && has("pseudo") || !record["preserved"].is_boolean() {
+    if make != "static" && has("items") || make != "computed" && has("pseudo") || make != "rule" && has("rule") || !record["preserved"].is_boolean() {
         return Err(invalid());
     }
     if has("supported") {
@@ -3095,6 +3131,13 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             types::SYMBOL => text(&record["description"], MAX_STRING_BYTES, true)?,
             types::PROXY => {
                 let callable = record["callable"].as_bool().ok_or_else(invalid)?;
+                // (task cdad1) a branded proxy: the prototype it was branded with, a path
+                if let Some(brand) = record.get("brand") {
+                    if brand.get(0) != Some(&json!("i")) || record["target"].is_null() {
+                        return Err(invalid());
+                    }
+                    value(brand, true)?;
+                }
                 if record["target"].is_null() != record["handler"].is_null() {
                     return Err(invalid());
                 }
