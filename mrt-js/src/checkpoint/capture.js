@@ -3107,6 +3107,32 @@
         saved[saved.kind] = append ? [buffer, token] : [buffer];
         return true;
       }
+      // (task 30f05) a permission or geolocation answer ("permission": [call site, the answer as plain
+      // data, the page's side]): a promise's resolving functions, which the task settles, or the
+      // geolocation callbacks and the watch ({id, live}, a record)
+      if (names.includes("permissionSite")) {
+        const site = get("permissionSite"), args = get("permissionArgs");
+        if (!["query", "storage", "persist", "geolocation", "requestNotification"].includes(site) || !(args instanceof Debugger.Object) ||
+            args.class !== "Array") {
+          throw new Error("permission answer task");
+        }
+        const length = own(args, "length");
+        if (!Number.isInteger(length) || length > 3) throw new Error("permission answer task");
+        const pageSide = Array.from({ length }, (_, i) => {
+          const v = own(args, String(i));
+          const ref = value(v);
+          if (v instanceof Debugger.Object && !v.script && v.callable && resolvingFunction(v.unsafeDereference())) {
+            if (ref[0] !== "r" || records[ref[1]].type !== types.resolver) throw new Error("permission answer task");
+            if (records[ref[1]].promise !== null) settledByTasks.add(records[ref[1]].promise);
+          }
+          return ref;
+        });
+        const answer = plainData(get("permissionAnswer"), 0);
+        if (answer === null || typeof answer !== "object" || Array.isArray(answer)) throw new Error("permission answer task");
+        saved.kind = "permission";
+        saved.permission = [site, answer, pageSide];
+        return true;
+      }
       // (task 9f3f1) a storage event at the window whose task it is ("storage": [key, old value, new
       // value, url], each a string or null but the url)
       if (names.includes("storageTaskKey")) {
@@ -3119,6 +3145,26 @@
       return false;
     }
     const settledByTasks = new Set();
+    // (task 30f05) a bridge answer as plain data: primitives, and arrays and plain objects of them,
+    // at most four levels deep
+    function plainData(v, depth) {
+      if (v === null || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) return v;
+      if (typeof v === "string") {
+        if (v.length > limits.string) throw new Error("permission answer task");
+        return v;
+      }
+      if (!(v instanceof Debugger.Object) || depth >= 4 || v.getOwnPropertySymbols().length) throw new Error("permission answer task");
+      const keys = v.getOwnPropertyNames().filter(k => !(v.class === "Array" && k === "length"));
+      if (keys.length > limits.entries) throw new Error("too many entries");
+      const item = key => {
+        const desc = v.getOwnPropertyDescriptor(key);
+        if (!desc || !("value" in desc)) throw new Error("permission answer task");
+        return plainData(desc.value, depth + 1);
+      };
+      if (v.class === "Array") return Array.from({ length: own(v, "length") }, (_, i) => item(String(i)));
+      if (v.class !== "Object" || keys.some(k => k === "__proto__" || k.length > limits.name)) throw new Error("permission answer task");
+      return Object.fromEntries(keys.map(k => [k, item(k)]));
+    }
     function captureTimers() {
       const webTasks = captureWebTasks();
       const mrt = own(global, "__mrt");

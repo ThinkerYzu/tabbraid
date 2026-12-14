@@ -97,6 +97,12 @@
     // (task 9f3f1) the end of a SourceBuffer's append (its token) or remove, with no media link
     if (kind === "sourceBufferAppend" && a && typeof a === "object" && b && typeof b === "object" && !isWorker) return sourceBufferAppendTask(a, b);
     if (kind === "sourceBufferRemove" && a && typeof a === "object" && !isWorker) return sourceBufferRemoveTask(a);
+    // (task 30f05) a permission or geolocation answer: its site, the answer, the page's side; a
+    // geolocation watch put back in its table while the task waits
+    if (kind === "permission" && typeof a === "string" && a in permissionSettlers && b && typeof b === "object" && arrayIsArray(c)) {
+      if (a === "geolocation" && c[2] && c[2].live) global.__mrt.restoreGeoWatch(c[2]);
+      return permissionAnswerTask(a, b, c);
+    }
     if (kind === "navigate" && (a === null || (a && typeof a === "object")) && !isWorker) {
       navigation.pending = a;
       navigation.queued = true;
@@ -9236,10 +9242,17 @@
   // a bridge answer, settled after Firefox's time for it. The bridge tab's clock counts whole
   // milliseconds, and most answers take under one; Gecko's answer comes back through several
   // MozPromise hops, after a 0 ms timeout the page set after the call, so at least 1 ms here.
-  const permissionsBridge = (args, settle) => {
+  // The answer's task calls its call site's settler (permissionSettlers, by the site's name) with
+  // the answer and what the page gave the call (a promise's resolving functions, its callbacks): a
+  // persistent checkpoint saves the task as those (task 30f05) and makes it again through savedTask.
+  const permissionSettlers = { __proto__: null };
+  const permissionAnswerTask = (permissionSite, permissionAnswer, permissionArgs) => function deliverPermissionAnswer() {
+    permissionSettlers[permissionSite](permissionAnswer, permissionArgs[0], permissionArgs[1], permissionArgs[2]);
+  };
+  const permissionsBridge = (args, site, pageArgs) => {
     let answer;
     try { answer = bridge("permissions", args); } catch (e) { answer = { error: { name: "UnknownError", message: String(e.message) } }; }
-    global.__mrt.queueAt(() => settle(answer), clockNow() + mathMax(answer.ms || 0, 1));
+    global.__mrt.queueAt(permissionAnswerTask(site, answer, pageArgs), clockNow() + mathMax(answer.ms || 0, 1));
   };
   const permissionError = e => (e.name === "TypeError" ? new TypeError(e.message) : new DOMException(e.message, e.name));
 
@@ -9286,13 +9299,14 @@
       return promiseReject(e);
     }
     return new Promise((resolve, reject) => {
-      permissionsBridge({ call: "query", desc: name === "midi" ? { name, sysex } : { name } }, answer => {
-        if (answer.error) { reject(permissionError(answer.error)); return; }
-        const status = brand(objectCreate(PermissionStatus.prototype));
-        permissionStatusData.set(status, { name: answer.value.name, state: answer.value.state });
-        resolve(status);
-      });
+      permissionsBridge({ call: "query", desc: name === "midi" ? { name, sysex } : { name } }, "query", [resolve, reject]);
     });
+  };
+  permissionSettlers.query = (answer, resolve, reject) => {
+    if (answer.error) { reject(permissionError(answer.error)); return; }
+    const status = brand(objectCreate(PermissionStatus.prototype));
+    permissionStatusData.set(status, { name: answer.value.name, state: answer.value.state });
+    resolve(status);
   };
   defineOwn(Permissions.prototype, "query", {
     value: { query(permission) { return permissionsQuery(this, arguments); } }.query, writable: true, configurable: true, enumerable: true,
@@ -9353,7 +9367,9 @@
     };
     const geolocation = make(Geolocation, {});
     let lastWatchId = 1;
-    const clearedWatches = new Set();
+    // a watch whose first answer has not come yet, by its id: {id, live}, live false once clearWatch
+    // cleared it; the entry goes when its answer's task runs (task 30f05: the restored task puts it back)
+    const geoWatches = new Map();
     // the PositionCallback and PositionErrorCallback conversions, then the request
     const geoRequest = (member, args, watchId) => {
       if (args.length < 1) throw new TypeError(`Geolocation.${member}: At least 1 argument required, but only 0 passed`);
@@ -9361,19 +9377,29 @@
       if (typeof onSuccess !== "function") throw new TypeError(`Geolocation.${member}: Argument 1 is not callable.`);
       if (onError !== undefined && onError !== null && typeof onError !== "function")
         throw new TypeError(`Geolocation.${member}: Argument 2 is not ${typeof onError === "object" ? "callable" : "an object"}.`);
-      const answer = value => {
-        if (watchId && clearedWatches.has(watchId)) return;
-        if (value.position) {
-          const p = value.position;
-          global.__mrt.callPage(onSuccess, undefined, [make(GeolocationPosition, { timestamp: p.timestamp, coords: make(GeolocationCoordinates, { values: p.coords }) })]);
-        } else if (typeof onError === "function") global.__mrt.callPage(onError, undefined, [make(GeolocationPositionError, { code: value.code })]);
-      };
-      if (!global.isSecureContext) { global.__mrt.queueTask(() => answer({ code: GEO_CODES.PERMISSION_DENIED })); return; }
-      permissionsBridge({ call: "geolocation" }, r => {
-        if (r.error) answer({ code: GEO_CODES.POSITION_UNAVAILABLE });
-        else if (!r.pending) answer(r.value);
-      });
+      const watch = watchId ? { id: watchId, live: true } : null;
+      if (watch) geoWatches.set(watchId, watch);
+      if (!global.isSecureContext) {
+        global.__mrt.queueTask(permissionAnswerTask("geolocation", { value: { code: GEO_CODES.PERMISSION_DENIED } }, [onSuccess, onError, watch]));
+        return;
+      }
+      permissionsBridge({ call: "geolocation" }, "geolocation", [onSuccess, onError, watch]);
     };
+    // a request's answer: a position or an error's code, unless its watch was cleared meanwhile
+    permissionSettlers.geolocation = (r, onSuccess, onError, watch) => {
+      if (watch) {
+        if (geoWatches.get(watch.id) === watch) geoWatches.delete(watch.id);
+        if (!watch.live) return;
+      }
+      const value = r.error ? { code: GEO_CODES.POSITION_UNAVAILABLE } : r.pending ? null : r.value;
+      if (value === null) return;
+      if (value.position) {
+        const p = value.position;
+        global.__mrt.callPage(onSuccess, undefined, [make(GeolocationPosition, { timestamp: p.timestamp, coords: make(GeolocationCoordinates, { values: p.coords }) })]);
+      } else if (typeof onError === "function") global.__mrt.callPage(onError, undefined, [make(GeolocationPositionError, { code: value.code })]);
+    };
+    // (task 30f05) a restored answer's watch, put back while its task waits
+    global.__mrt.restoreGeoWatch = watch => { geoWatches.set(watch.id, watch); };
     const geoMembers = {
       getCurrentPosition(successCallback, errorCallback = null, options = {}) {
         if (geoData.get(this) !== geoData.get(geolocation)) throw brandError("getCurrentPosition", "Geolocation");
@@ -9390,7 +9416,8 @@
         if (geoData.get(this) !== geoData.get(geolocation)) throw brandError("clearWatch", "Geolocation");
         if (arguments.length < 1) throw new TypeError("Geolocation.clearWatch: At least 1 argument required, but only 0 passed");
         const id = Number(watchId) | 0;
-        if (id >= 1) clearedWatches.add(id);
+        const watch = geoWatches.get(id);
+        if (watch) { watch.live = false; geoWatches.delete(id); }
       },
     };
     for (const [name, fn] of objectEntries(geoMembers)) {
@@ -9404,12 +9431,17 @@
   const isStorageManager = new WeakSet();
   const storageCall = (self, call) => new Promise((resolve, reject) => {
     if (self === null || typeof self !== "object" || !isStorageManager.has(self)) { reject(brandError(call, "StorageManager")); return; }
-    permissionsBridge({ call }, answer => {
-      if (answer.error) reject(permissionError(answer.error));
-      // StorageEstimate's members in WebIDL's (alphabetical) order
-      else resolve(call === "estimate" ? { quota: answer.value.quota, usage: answer.value.usage } : answer.value);
-    });
+    permissionsBridge({ call }, "storage", [call, resolve, reject]);
   });
+  permissionSettlers.storage = (answer, call, resolve, reject) => {
+    if (answer.error) reject(permissionError(answer.error));
+    // StorageEstimate's members in WebIDL's (alphabetical) order
+    else resolve(call === "estimate" ? { quota: answer.value.quota, usage: answer.value.usage } : answer.value);
+  };
+  permissionSettlers.persist = (answer, resolve, reject) => {
+    if (answer.error) reject(permissionError(answer.error));
+    else if (!answer.pending) resolve(answer.value);
+  };
   const storageMembers = {
     persisted() { return storageCall(this, "persisted"); },
     // PersistentStoragePermissionRequest: with the persistent-storage permission allowed for the
@@ -9419,10 +9451,7 @@
     persist() {
       if (this === null || typeof this !== "object" || !isStorageManager.has(this)) return promiseReject(brandError("persist", "StorageManager"));
       return new Promise((resolve, reject) => {
-        permissionsBridge({ call: "persist" }, answer => {
-          if (answer.error) reject(permissionError(answer.error));
-          else if (!answer.pending) resolve(answer.value);
-        });
+        permissionsBridge({ call: "persist" }, "persist", [resolve, reject]);
       });
     },
     estimate() { return storageCall(this, "estimate"); },
@@ -9571,20 +9600,22 @@
             return promiseReject(new TypeError(`Notification.requestPermission: Argument 1 ${what}.`));
           }
           return new Promise(resolve => {
-            permissionsBridge({ call: "requestNotification" }, answer => {
-              if (answer.pending) return;
-              const value = answer.error ? notificationPermission() : (permission = answer.value);
-              if (callback !== undefined) {
-                // the callback's exception is reported (CallbackObject's eReportExceptions), the promise resolves
-                try { global.__mrt.callPage(callback, undefined, [value]); } catch (e) { global.__mrt.queueTask(() => { throw e; }); }
-              }
-              resolve(value);
-            });
+            permissionsBridge({ call: "requestNotification" }, "requestNotification", [callback, resolve]);
           });
         } }.requestPermission,
         writable: true, enumerable: true, configurable: true,
       });
     }
+    // (task 30f05) requestPermission's answer: the permission replaced, the callback, then the promise
+    permissionSettlers.requestNotification = (answer, callback, resolve) => {
+      if (answer.pending) return;
+      const value = answer.error ? notificationPermission() : (permission = answer.value);
+      if (callback !== undefined) {
+        // the callback's exception is reported (CallbackObject's eReportExceptions), the promise resolves
+        try { global.__mrt.callPage(callback, undefined, [value]); } catch (e) { global.__mrt.queueTask(() => { throw e; }); }
+      }
+      resolve(value);
+    };
     defineOwn(Notification, "permission", {
       get: objectGetOwnPropertyDescriptor({ get permission() { return notificationPermission(); } }, "permission").get,
       enumerable: true, configurable: true,

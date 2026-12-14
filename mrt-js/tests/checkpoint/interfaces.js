@@ -241,6 +241,18 @@ var interfacesFixture = (() => {
     // (task 30f05) a Web Locks query and indexedDB.databases(), their answers on their way
     navigator.locks.query().then(s => runtimeLog.push("locks query " + s.held.length + " " + s.pending.length));
     indexedDB.databases().then(list => runtimeLog.push("databases " + list.map(d => d.name + "@" + d.version)));
+    // (task 30f05) permission and geolocation answers on their way: a permissions query, the storage
+    // estimate and persist(), Notification.requestPermission with a callback, a position for
+    // getCurrentPosition and for a watch, and a watch cleared before its answer (which does nothing)
+    navigator.permissions.query({ name: "geolocation" })
+      .then(s => runtimeLog.push("permission " + s.name + " " + s.state + " " + (s instanceof PermissionStatus)));
+    navigator.storage.estimate().then(e => runtimeLog.push("estimate " + e.quota + " " + e.usage));
+    navigator.storage.persist().then(v => runtimeLog.push("persist " + v));
+    Notification.requestPermission(p => runtimeLog.push("notification callback " + p)).then(p => runtimeLog.push("notification " + p));
+    navigator.geolocation.getCurrentPosition(p => runtimeLog.push("position " + p.coords.latitude + " " + p.timestamp + " " +
+      (p instanceof GeolocationPosition)));
+    navigator.geolocation.watchPosition(p => runtimeLog.push("watch " + p.coords.longitude));
+    navigator.geolocation.clearWatch(navigator.geolocation.watchPosition(() => runtimeLog.push("cleared watch")));
     return runtimeLog.length === 0;
   };
   return { runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,

@@ -1117,7 +1117,7 @@ mod linux {
         }
         for _ in 0..8 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 25 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 32 ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -1132,12 +1132,18 @@ mod linux {
         assert_eq!(page.eval_string("String(document.activeElement === interfacesFixture.runtimeLog.focused)", "checkpoint-interfaces-verify"), "true");
         assert_eq!(page.eval_string("{ const i = new Image(); i.src = interfacesFixture.cachedImage.src; i.complete + ' ' + i.naturalWidth; }",
             "checkpoint-interfaces-verify"), "true 3");
-        // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
-        assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
+        // (task 750b8) the runtime's tasks pending at the save ran once each, in their order. (task
+        // 30f05) The permission and geolocation answers are due 1 ms after their calls on the page's
+        // clock, which follows wall time, so where they fall among the others varies: they are
+        // checked in their own order.
+        const ANSWERS: &str = "/^(permission|estimate|persist|notification|position|watch|cleared)/";
+        assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => !{ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
              toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,image error true true,\
              locks query 0 0,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
+        assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => {ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
+            "permission geolocation prompt true,estimate 1000 10,persist true,notification callback denied,notification denied,position 1.5 1000 true,watch 2.5");
     }
 
     /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
@@ -2947,10 +2953,11 @@ mod linux {
             // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation, an
             // inserted module script's run and a frame's srcdoc load, a SourceBuffer's updatestart and the
             // end of its append
-            // (task 30f05) and indexedDB.databases()'s answer and a Web Locks query's, each a settle task
+            // (task 30f05) and indexedDB.databases()'s answer and a Web Locks query's, each a settle task,
+            // and seven permission and geolocation answers (a cleared watch's among them)
             assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
-                "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle", "image",
-                "settle"], "{}", image["graph"]["timers"]);
+                "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle",
+                "permission", "permission", "permission", "permission", "permission", "permission", "permission", "image", "settle"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry
             assert!(image["graph"]["focus"][0][0] == "r" && image["graph"]["focus"][1].as_u64() > Some(0), "{}", image["graph"]["focus"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
@@ -3042,6 +3049,13 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{append}/1/sourceBufferAppend/1"), json!(["n", 1])), "invalid graph");
             let node = image["graph"]["timers"]["list"][module][1]["insertedModule"][0].clone();
             assert_eq!(changed(&format!("/graph/timers/list/{append}/1/sourceBufferAppend/0"), node), "invalid graph");
+            // (task 30f05) a permission answer of no known call site, one whose answer is no object or
+            // is nested five levels deep, or with four values of the page's side
+            let permission = timer("permission");
+            assert_eq!(changed(&format!("/graph/timers/list/{permission}/1/permission/0"), json!("camera")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{permission}/1/permission/1"), json!("granted")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{permission}/1/permission/1"), json!({ "a": { "b": { "c": { "d": { "e": 1 } } } } })), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{permission}/1/permission/2"), json!([["u"], ["u"], ["u"], ["u"]])), "invalid graph");
             assert_eq!(changed("/graph/focus/0", call_callback.clone()), "invalid graph");
             assert_eq!(changed("/graph/focus", json!([["z"], -1])), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{cache}/2/0/2/0/1"), call_callback), "invalid graph");

@@ -386,6 +386,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js lockClientId", "save"),
     ("bridge.js lockOrigins", "lockHub"),
     // (task 9f3f1) the scope of bridge.js's storageEventTask (kind storage)
+    // (task 30f05) the scope of bridge.js's permissionAnswerTask, saved with the timers (kind
+    // "permission"); geolocation's watches waiting for their answer (put back by the restored
+    // tasks) and its next watch id
+    ("bridge.js permissionSite", "timers"),
+    ("bridge.js permissionAnswer", "timers"),
+    ("bridge.js permissionArgs", "timers"),
+    ("bridge.js geoWatches", "timers"),
+    ("bridge.js lastWatchId", "save"),
     ("bridge.js storageTaskKey", "timers"),
     ("bridge.js storageTaskOld", "timers"),
     ("bridge.js storageTaskNew", "timers"),
@@ -2352,6 +2360,21 @@ const RESERVED: &[&str] = &[
 /// A binding name the loader can declare with `let` in generated code: an identifier, not
 /// reserved, not the loader's own but for the `this` binding of a rebuilt call scope (task ad7a0),
 /// which the saved sources of its arrow functions name.
+/// (task 30f05) Plain data as a bridge answer is: null, a boolean, a number, a string, an array or an
+/// object of such, at most four levels deep, within the image's limits.
+fn plain_data(v: &Value, depth: usize) -> bool {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => s.len() <= MAX_STRING_BYTES,
+        Value::Array(items) => depth < 4 && items.len() <= MAX_ENTRIES && items.iter().all(|item| plain_data(item, depth + 1)),
+        Value::Object(entries) => {
+            depth < 4
+                && entries.len() <= MAX_ENTRIES
+                && entries.iter().all(|(k, item)| k.len() <= MAX_NAME_BYTES && k != "__proto__" && plain_data(item, depth + 1))
+        }
+    }
+}
+
 fn binding_name(name: &str) -> bool {
     let mut chars = name.chars();
     // (task 602f2) Unicode names: no alphabetic or numeric character is punctuation, a quote or white
@@ -4589,6 +4612,23 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     }
                 }
                 if !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 30f05) a permission or geolocation answer: [call site, the answer (plain data), the
+            // page's side: up to three values]
+            Some("permission") => {
+                let p = saved["permission"].as_array().filter(|p| p.len() == 3).ok_or_else(invalid)?;
+                let args = p[2].as_array().filter(|a| a.len() <= 3).ok_or_else(invalid)?;
+                for arg in args {
+                    value(arg, false)?;
+                }
+                if !matches!(p[0].as_str(), Some("query" | "storage" | "persist" | "geolocation" | "requestNotification"))
+                    || !p[1].is_object()
+                    || !plain_data(&p[1], 0)
+                    || !no_callback
+                    || saved["every"] != 0
+                {
                     return Err(invalid());
                 }
             }
