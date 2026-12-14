@@ -111,7 +111,8 @@
     switch (entry.type) {
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
     case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
-      entry.worker ? g.__mrt.makeWorker(...entry.worker) : entry.sharedWorker ? g.__mrt.makeSharedWorker() : new g.Object();
+      entry.worker ? g.__mrt.makeWorker(...entry.worker) : entry.sharedWorker ? g.__mrt.makeSharedWorker() :
+      entry.nestedWorker ? g.__mrt.makeNestedWorker(...entry.nestedWorker) : new g.Object();
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: {
@@ -848,6 +849,8 @@
         value(saved.callback),
     }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   });
+  // (task 355af) the hub's nested workers, registered again under their ids
+  for (const [tag, id, parent, ended] of graph.nestedWorkers) globalThis.__mrt.restoreNested(tag, id, parent, ended);
   // (task 355af) each SharedWorker's port and shared worker, now that its port exists
   records.forEach((entry, id) => {
     if (!entry.sharedWorker) return;

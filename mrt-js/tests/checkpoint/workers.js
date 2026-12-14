@@ -46,5 +46,13 @@ var workersFixture = (() => {
   };
   fx.sharedA = fx.connect("a");
   fx.sharedB = fx.connect("b");
+  // (task 355af) a worker that starts a nested worker and passes messages to it and its answers back:
+  // the child counts what it got, the parent what came back
+  const child = "let n = 0; onmessage = e => postMessage(e.data + ':' + (++n));";
+  fx.nestedLog = [];
+  fx.parent = new Worker(url("const child = new Worker('data:text/javascript,' + encodeURIComponent(" + JSON.stringify(child) + "));" +
+    " let got = 0; child.onmessage = e => postMessage({ fromChild: e.data, got: ++got }); onmessage = e => child.postMessage(e.data);"));
+  fx.parent.onmessage = e => fx.nestedLog.push(JSON.stringify(e.data));
+  fx.nestedRounds = 0;
   return fx;
 })();

@@ -4842,11 +4842,14 @@
   // (task 355af) the Worker hooks of a persistent checkpoint, which the workers piece sets when it is
   // made: a Worker's state, and a Worker made again (bridge.js's workers piece, attachWorker)
   // (an object: the piece is a function of its own, given the top level's names)
-  const workerHooks = { state: null, make: null, itemTask: null, sharedState: null, makeShared: null, attachShared: null };
+  const workerHooks = { state: null, make: null, itemTask: null, sharedState: null, makeShared: null, attachShared: null, nestedList: null,
+    restoreNested: null };
   objectAssign(global.__mrt, {
     workerState: v => (workerHooks.state ? workerHooks.state(v) : null),
     makeWorker: (id, terminated, portTag) => workerHooks.make(id, terminated, portTag),
     workerItemTask: (w, json) => workerHooks.itemTask(w, json),
+    nestedWorkers: () => (workerHooks.nestedList ? workerHooks.nestedList() : []),
+    restoreNested: (tag, id, parent, ended) => workerHooks.restoreNested(tag, id, parent, ended),
     sharedWorkerState: v => (workerHooks.sharedState ? workerHooks.sharedState(v) : null),
     makeSharedWorker: () => workerHooks.makeShared(),
     attachSharedWorker: (v, port, key, id, type, credentials, portTag) => workerHooks.attachShared(v, port, key, id, type, credentials, portTag),
@@ -13841,17 +13844,33 @@
     const nested = share("nestedWorkers", () => new Map());
     const startNested = (parentId, spawn, at) => {
       const id = __mrtWorker(0, jsonStringify(spawn.config), spawn.origin, global.isSecureContext, global.crossOriginIsolated, at);
-      workerOfTag.set(spawn.config.portTag, id);
-      const c = { id, parent: parentId, tag: spawn.config.portTag, ended: false };
-      nested.set(c.tag, c);
+      attachNested({ id, parent: parentId, tag: spawn.config.portTag, ended: false });
+    };
+    // A nested worker `nestedC` registered with the hub: what it hands over goes to its parent. Also
+    // how a persistent checkpoint's loader registers a saved one again (task 355af: restoreNested).
+    const attachNested = nestedC => {
+      const id = nestedC.id, parentId = nestedC.parent;
+      workerOfTag.set(nestedC.tag, id);
+      nested.set(nestedC.tag, nestedC);
+      if (nestedC.ended) return;
       shared.workers.set(id, items => {
         for (const item of items) {
-          if (fromWorker(item, id) || c.ended) continue;
+          if (fromWorker(item, id) || nestedC.ended) continue;
           if ("m" in item) portsToWorker(parentId, item.m);
-          __mrtWorker(1, parentId, jsonStringify({ child: c.tag, item }), item.at);
+          __mrtWorker(1, parentId, jsonStringify({ child: nestedC.tag, item }), item.at);
         }
       });
     };
+    // (task 355af) the hub's nested workers, [tag, id, parent id, ended], and one registered again
+    objectAssign(workerHooks, {
+      nestedList: () => arrayFrom(nested.values(), c => [c.tag, c.id, c.parent, c.ended]),
+      restoreNested(tag, id, parent, ended) {
+        if (typeof tag !== "string" || typeof id !== "number" || typeof parent !== "number" || typeof ended !== "boolean" || nested.has(tag)) {
+          throw new TypeError("checkpoint nested worker");
+        }
+        attachNested({ id, parent, tag, ended });
+      },
+    });
     const endNested = c => {
       if (c.ended) return;
       c.ended = true;
@@ -14322,6 +14341,21 @@
         if (w.dispatchEvent(ev)) out({ error: e });
       } else if ("load" in item) w.dispatchEvent(trustEvent(new Event("error")));
     };
+    // (task 355af) a persistent checkpoint's hooks for this worker's Worker objects: one's state [its
+    // tag, terminated] (null for anything else), and one made again with it
+    objectAssign(global.__mrt, {
+      nestedWorkerState(v) {
+        const st = v !== null && typeof v === "object" ? nestedStates.get(v) : undefined;
+        return st ? [st.tag, st.terminated] : null;
+      },
+      makeNestedWorker(tag, terminated) {
+        if (typeof tag !== "string" || typeof terminated !== "boolean" || (!terminated && nestedWorkers.has(tag))) throw new TypeError("checkpoint nested worker");
+        const w = brand(objectCreate(NestedWorker.prototype), NestedWorker);
+        nestedStates.set(w, { tag, terminated });
+        if (!terminated) nestedWorkers.set(tag, w);
+        return w;
+      },
+    });
     objectSetPrototypeOf(NestedWorker, EventTarget);
     objectSetPrototypeOf(NestedWorker.prototype, EventTarget.prototype);
     for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors({

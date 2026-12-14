@@ -331,6 +331,18 @@
       const fn = mrt instanceof Debugger.Object ? own(mrt, "requestState") : undefined;
       return fn instanceof Debugger.Object && fn.callable && fn.script && spec.runtime.files.includes(fn.script.url) ? fn.unsafeDereference() : null;
     })();
+    // (task 355af) in a worker, the state of a Worker it started: bridge.js's nestedWorkerState
+    const nestedStateRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "nestedWorkerState") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
+    })();
+    // (task 355af) the hub's nested workers: bridge.js's nestedWorkers
+    const nestedListRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "nestedWorkers") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
+    })();
     // (task 355af) a SharedWorker's state: bridge.js's sharedWorkerState
     const sharedWorkerStateRaw = (() => {
       const mrt = own(global, "__mrt");
@@ -681,7 +693,15 @@
       }
       // a Worker (task 355af): its worker's id, whether terminate() was called, its port tag; the
       // worker itself is saved by its own thread, and the loader makes the Worker again for it
-      if (iface === "Worker") {
+      // (in a worker, task 355af: a Worker it started, a nested worker the hub runs: its tag, whether
+      // it was terminated)
+      if (iface === "Worker" && spec.worker) {
+        const state = nestedStateRaw ? nestedStateRaw(object.unsafeDereference()) : null;
+        if (!state) throw new Error("Worker without its state");
+        const [tag, terminated] = Array.from(state);
+        if (typeof tag !== "string" || tag.length > limits.name) throw new Error("Worker state");
+        result.nestedWorker = [tag, !!terminated];
+      } else if (iface === "Worker") {
         const state = workerStateRaw ? workerStateRaw(object.unsafeDereference()) : null;
         if (!state) throw new Error("Worker without its state");
         const [id, terminated, tag] = Array.from(state);
@@ -2215,6 +2235,15 @@
         return name === "length" && v.class === "Array" ? true : desc && "value" in desc && plainData(desc.value, depth + 1);
       });
     }
+    // (task 355af) the hub's nested workers: [tag, id, parent's id, ended] each
+    function nestedWorkerList() {
+      const list = nestedListRaw && !spec.worker ? Array.from(nestedListRaw(), entry => Array.from(entry)) : [];
+      if (list.length > limits.entries || !list.every(([tag, id, parent, ended]) => typeof tag === "string" && tag.length <= limits.name &&
+          Number.isSafeInteger(id) && id >= 0 && Number.isSafeInteger(parent) && parent >= 0 && typeof ended === "boolean")) {
+        throw new Error("nested workers");
+      }
+      return list;
+    }
     function workerTask(callback, saved) {
       if (!(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) || !callback.environment) {
         return false;
@@ -2853,7 +2882,8 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut },
+        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut,
+        nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

@@ -258,8 +258,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js portMessage", "ports"),
     ("bridge.js workerHooks", "rebuild"),
     ("bridge.js shared.nextWorkerTag", "save"),
-    ("bridge.js nested", "busy:nested worker (task 355af)"),
-    ("bridge.js shared.nestedWorkers", "busy:nested worker (task 355af)"),
+    // (nested workers: the hub's list, saved as the graph's nestedWorkers; in a worker, its Worker
+    // objects, saved with their records, and the count its next one's tag continues)
+    ("bridge.js nested", "workers"),
+    ("bridge.js shared.nestedWorkers", "workers"),
+    ("bridge.js nestedC", "workers"),
+    ("bridge.js nestedWorkers", "workers"),
+    ("bridge.js nestedStates", "workers"),
+    ("bridge.js nestedCount", "save"),
     // (shared workers: the registry by script URL and name, each SharedWorker's port, and the handler
     // of what each shared worker hands back, saved with the SharedWorker records)
     ("bridge.js sharedWorkers", "workers"),
@@ -2328,6 +2334,15 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         return Err(invalid());
                     }
                 }
+                // (task 355af) a worker's Worker object of a nested worker: its tag, terminated
+                if let Some(nested) = record.get("nestedWorker") {
+                    let n = nested.as_array().filter(|n| n.len() == 2).ok_or_else(invalid)?;
+                    if record.get("brand").is_none() || realm != 0 || !n[0].as_str().is_some_and(|t| !t.is_empty() && t.len() <= MAX_NAME_BYTES) ||
+                        !n[1].is_boolean() || ["port", "request", "channel", "worker", "sharedWorker"].iter().any(|k| record.get(k).is_some())
+                    {
+                        return Err(invalid());
+                    }
+                }
                 // (task 355af) a SharedWorker: its port's record, and its shared worker's key, id,
                 // type, credentials and port tag (or null: connected to none)
                 if let Some(shared) = record.get("sharedWorker") {
@@ -3379,6 +3394,16 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     for route in routes {
         let pair = route.as_array().filter(|p| p.len() == 2 && port_id(&p[0])).ok_or_else(invalid)?;
         if pair[1] != "page" && !pair[1].as_u64().is_some_and(|id| (id as usize) < MAX_WORKER_IDS) {
+            return Err(invalid());
+        }
+    }
+    // (task 355af) the hub's nested workers: [tag, id, parent's id, ended], tags once each
+    let nested = graph["nestedWorkers"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut nested_tags = HashSet::new();
+    for entry in nested {
+        let n = entry.as_array().filter(|n| n.len() == 4 && port_id(&n[0])).ok_or_else(invalid)?;
+        let id = |v: &Value| v.as_u64().is_some_and(|id| (id as usize) < MAX_WORKER_IDS);
+        if !id(&n[1]) || !id(&n[2]) || !n[3].is_boolean() || !nested_tags.insert(n[0].as_str().unwrap().to_string()) {
             return Err(invalid());
         }
     }
