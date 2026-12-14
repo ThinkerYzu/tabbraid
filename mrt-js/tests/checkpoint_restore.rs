@@ -1431,6 +1431,8 @@ mod linux {
             (Some("fetch"), Some("start" | "poll")) => json!({ "ok": { "job": 1 } }),
             (Some("ws"), Some("open")) => json!({ "ok": { "id": 1, "url": request["url"], "events": [] } }),
             (Some("ws"), Some("poll")) => json!({ "ok": {} }),
+            // (task cdad1) a media type Firefox plays, for the interfaces fixture's SourceBuffer
+            (Some("mediaType"), _) => json!({ "ok": [true, "probably"] }),
             _ => json!({ "ok": null }),
         }
     }

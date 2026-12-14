@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 34;
+pub const REGISTRY_VERSION: u64 = 35;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -559,6 +559,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task cdad1) a form's radio lists by collection and name, and each one's origin: made again by
     // the loader for the lists the page holds (bridge.js radioList), and by the collection's maker
     ("bridge.js radioListOrigins", "rebuild"),
+    // (task cdad1) the media types' answers, a cache the driver answers again
+    ("bridge.js mediaTypes", "rebuild"),
     ("bridge.js formRadioLists", "rebuild"),
     // (task cdad1) a MediaSource's blob: URLs, which stay in the window
     ("bridge.js objectURLs", "named"),
@@ -695,6 +697,9 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("TextTrackCueList", "save"),
     ("MediaSource", "save"),
     ("SourceBufferList", "save"),
+    // (its state, own properties: no bytes are kept without the bridge tab's media, whose link a page
+    // with one refuses)
+    ("SourceBuffer", "save"),
     // a Request, with its internal request (a private field); a Response, whose state is its own
     // properties (a body read as a stream holds a ReadableStream)
     ("Request", "save"),

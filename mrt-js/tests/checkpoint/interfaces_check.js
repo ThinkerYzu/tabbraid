@@ -77,7 +77,9 @@
   if (!(fx.cue instanceof VTTCue) || fx.cue.track !== tr || fx.cue.text !== "hello" || fx.cue.startTime !== 1 || fx.cue.endTime !== 2) fail("VTTCue");
   if (fx.trackLog.join() !== "addtrack en,sourceopen") fail("media events " + fx.trackLog);
   const ms = fx.mediaSource;
-  if (!(ms instanceof MediaSource) || ms.readyState !== "open" || v.src !== fx.mediaURL || ms.sourceBuffers.length !== 0) fail("MediaSource " + ms.readyState);
+  if (!(ms instanceof MediaSource) || ms.readyState !== "open" || v.src !== fx.mediaURL || ms.sourceBuffers.length !== 1) fail("MediaSource " + ms.readyState);
+  const sb = fx.media.sourceBuffer;
+  if (!(sb instanceof SourceBuffer) || ms.sourceBuffers[0] !== sb || ms.activeSourceBuffers.length !== 1 || sb.updating || sb.mode !== "segments") fail("SourceBuffer");
   if (!(fx.buffered instanceof TimeRanges) || fx.buffered.length !== 0) fail("TimeRanges");
   // (task cdad1) the sheet's rule objects: the same objects as the sheet's, live over its rules
   if (fx.styleEl.sheet !== fx.sheet || fx.sheet.cssRules !== fx.cssRules || !(fx.cssRules instanceof CSSRuleList)) fail("CSSRuleList");
@@ -138,6 +140,11 @@
     fx.sheet.insertRule("div { color: green }", 0);
     if (fx.cssRules.length !== 3 || fx.cssRules[1] !== fx.styleRule || fx.cssRules[2] !== fx.mediaRule) fail("insertRule");
     if (getComputedStyle(document.body).color === "") fail("style after insertRule");
+    // (an append completes in a later task: updating until then)
+    sb.timestampOffset = 2;
+    sb.appendBuffer(new Uint8Array(4));
+    if (!sb.updating || sb.timestampOffset !== 2) fail("SourceBuffer append");
+    sb.abort();
     // (the MediaSource's duration reaches its element)
     ms.duration = 5;
     if (v.duration !== 5) fail("MediaSource duration " + v.duration);

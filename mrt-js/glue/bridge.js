@@ -11819,8 +11819,10 @@
       this.twins.delete(d);
       if (el) { el._mediaTwin = 0; if (this.twinFinalizer) this.twinFinalizer.unregister(el); }
     },
-    // a MediaSource's or SourceBuffer's id, which the tab's object has too
+    // a MediaSource's or SourceBuffer's id, which the tab's object has too; none while the link is
+    // off, whose ops are dropped (task cdad1: the object is not kept, nor marked, for nothing)
     id(obj) {
+      if (!this.on()) return 0;
       if (!obj._mediaId) { obj._mediaId = this.next++; this.objs.set(obj._mediaId, obj); }
       return obj._mediaId;
     },

@@ -52,7 +52,11 @@ var interfacesFixture = (() => {
   cue.id = "c1";
   track.addCue(cue);
   const mediaSource = new MediaSource();
-  mediaSource.addEventListener("sourceopen", () => trackLog.push("sourceopen"));
+  const media = { sourceBuffer: null };
+  mediaSource.addEventListener("sourceopen", () => {
+    trackLog.push("sourceopen");
+    try { media.sourceBuffer = mediaSource.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); } catch (e) { trackLog.push(e.name); }
+  });
   const mediaURL = URL.createObjectURL(mediaSource);
   video.src = mediaURL;
   const buffered = video.buffered;
@@ -141,7 +145,7 @@ var interfacesFixture = (() => {
   const cssAnimation = document.getElementById("spinner").getAnimations()[0];
   const perfObserver = new PerformanceObserver(() => {});
   perfObserver.observe({ entryTypes: ["mark"] });
-  return { cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();
