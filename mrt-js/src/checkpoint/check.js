@@ -6,12 +6,14 @@
 // the ones named by script first, with the debugger global's makeInterface). Every function source must parse as exactly one
 // function or arrow expression in the form restore.js embeds it, so evaluating it only makes the
 // function; a method's (task a6bb2) as an object literal of just that method, with the saved kind and
-// key, which is not computed. Returns "ok", "bootstrap" or "source".
+// key, which is not computed but for the writer's placeholder string; a class's as classes.js reads it,
+// with the saved members. Returns "ok", "bootstrap" or "source".
 //
 // bootstrapTable: the function in bootstrap.js; baseline: the fresh page's baseline; lazy, hashes:
 // the globals the source made after its baseline, in order, and their hashes; sources: the
 // function sources
-((bootstrapTable, baseline, lazy, hashes, sources) => {
+// classes: the functions in classes.js (task a6bb2)
+((bootstrapTable, baseline, lazy, hashes, sources, classes) => {
   const dbg = new Debugger();
   try {
     const global = dbg.addDebuggee(target);
@@ -23,6 +25,12 @@
       if (lazy.some(name => fresh[name] !== hashes[name])) return "bootstrap";
     }
     for (const [source, kind, key] of sources) {
+      // (a class, task a6bb2: text whose evaluation runs no page code, with the saved members)
+      if (kind === "class") {
+        const members = classes.members(source);
+        if (!members || JSON.stringify(members) !== JSON.stringify(key)) return "source";
+        continue;
+      }
       let program;
       try {
         program = Reflect.parse(kind === undefined ? "(\n" + source + "\n)" : "({\n" + source + "\n})");
@@ -37,9 +45,13 @@
       }
       // (a method, task a6bb2: an object literal of exactly that method, its key not computed)
       const property = expression.type === "ObjectExpression" && expression.properties.length === 1 && expression.properties[0];
+      // (a computed key only as the placeholder string the writer put there)
+      const computed = property && property.key.type === "ComputedName" ? property.key.name : null;
+      const name = !property ? null : computed ? (computed.type === "Literal" && typeof computed.value === "string" &&
+        computed.value.startsWith("$mrtCheckpointKey") ? computed.value : null) :
+        property.key.type === "Identifier" ? property.key.name : String(property.key.value);
       if (!property || property.type !== "Property" || property.value.type !== "FunctionExpression" || property.kind !== kind ||
-          (kind === "init" && !property.method) || property.key.type === "ComputedName" ||
-          (property.key.type === "Identifier" ? property.key.name : String(property.key.value)) !== key) {
+          (kind === "init" && !property.method) || name !== key) {
         return "source";
       }
     }

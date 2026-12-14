@@ -60,3 +60,31 @@ function makeConst() {
 }
 builtins.holder = makeConst();
 builtins.holder.bump();
+// Classes (task a6bb2, stage 2): a base and a derived class with super calls, static members, an
+// accessor pair, a field, a static block, computed and symbol keys; a method held apart from its
+// class; object-literal methods using super; a computed key in an object literal; a custom element.
+class Base {
+  constructor(n) { this.n = n; }
+  describe() { return "base " + this.n; }
+  static make(n) { return new this(n); }
+  get double() { return this.n * 2; }
+  set double(v) { this.n = v / 2; }
+}
+const tag = Symbol("tag");
+class Derived extends Base {
+  static count = 0;
+  extra = "field";
+  static { Derived.count = 10; }
+  constructor(n) { super(n); Derived.count++; }
+  describe() { return "derived/" + super.describe(); }
+  [tag]() { return "tagged"; }
+  [Symbol.iterator]() { return [this.n][Symbol.iterator](); }
+  static create(n) { return super.make(n); }
+}
+builtins.instance = new Derived(4);
+builtins.loneMethod = Derived.prototype.describe;
+builtins.unnamedClass = class { hello() { return "anonymous"; } };
+builtins.parent = { greet() { return "parent"; } };
+builtins.child = { __proto__: builtins.parent, greet() { return "child+" + super.greet(); }, get loud() { return super.greet().toUpperCase(); } };
+builtins.literalComputed = { ["comp" + "uted"]() { return 1; } };
+customElements.define("x-builtin", class extends HTMLElement { constructor() { super(); this.made = true; } });

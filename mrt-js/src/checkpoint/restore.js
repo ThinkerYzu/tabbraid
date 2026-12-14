@@ -9,8 +9,10 @@
 // buffers (task a6bb2); then the functions, by one generated program in which each saved
 // environment becomes an arrow function scope declaring its bindings with `let`, nested as the
 // saved scopes were, holding the function expressions whose environment it is (a method in an
-// object literal of its own; a scope with const bindings a generator resumed in pass two: task
-// a6bb2); then proxies, bound functions and settled promises (task a6bb2); then the native
+// object literal of its own, or with the other methods using `super` of its home object, which that
+// literal is; a class from its rewritten text, which makes its prototype and members; a scope with
+// const bindings a generator resumed in pass two: task a6bb2); then proxies, bound functions and
+// settled promises (task a6bb2); then the native
 // objects, whose makers take reflectors, records and prototypes made before; then the lists and
 // declarations, made again for their node and key (task 0f662); a compiled event handler is compiled
 // again from its body (task 994bc); then ranges, traversal and XML queries (task 67c73); then abort
@@ -146,8 +148,15 @@
     }
     throw new Error("bad value");
   };
+  // (task a6bb2) objects the program makes: a class's prototype, and the home object of methods using
+  // `super`, which is the object literal they are made in
+  const madeByProgram = new Set();
+  records.forEach(entry => {
+    if (entry.type === types.class) madeByProgram.add(entry.prototype);
+    if (entry.type === types.function && entry.home !== undefined) madeByProgram.add(entry.home);
+  });
   records.forEach((entry, id) => {
-    if (entry.type !== types.symbol) cells[id] = firstCell(entry);
+    if (entry.type !== types.symbol && !madeByProgram.has(id)) cells[id] = firstCell(entry);
   });
   // Views over the buffers just made (task a6bb2); a detached buffer is detached after its views.
   records.forEach((entry, id) => {
@@ -155,6 +164,14 @@
     if (entry.type === types.typed) cells[id] = new g[entry.kind](cells[entry.buffer], entry.offset, entry.length);
     else if (entry.type === types.dataView) cells[id] = new g.DataView(cells[entry.buffer], entry.offset, entry.length);
   });
+
+  // A method of `holder` made by the program: its value, getter or setter.
+  function take(holder, kind, key) {
+    const desc = getOwnPropertyDescriptor(holder, key);
+    const made = desc && (kind === "method" ? desc.value : kind === "get" ? desc.get : desc.set);
+    if (typeof made !== "function") throw new Error("bad method");
+    return made;
+  }
 
   // The generated program of each window (task 5da5c: a frame's functions are made by its own eval,
   // so their global scope is its window): functions at the global level, then one nested scope per
@@ -168,7 +185,7 @@
       const key = entry.parent === null ? "root:" + realm : entry.parent;
       if (!children.has(key)) children.set(key, []);
       children.get(key).push(id);
-    } else if (entry.type === types.function) {
+    } else if (entry.type === types.function || entry.type === types.class) {
       const key = entry.env === null ? (entry.strict ? "strict:" : "sloppy:") + realm : entry.env;
       if (!functionsOf.has(key)) functionsOf.set(key, []);
       functionsOf.get(key).push(id);
@@ -177,13 +194,26 @@
   const setters = new Map();
   const resumers = new Map();
   realmGlobals.forEach((g, realm) => {
-    const order = [];  // function record IDs in the order the program lists them
+    const order = [];  // the function and class record IDs of each expression of the program, in order
     const envOrder = [];  // environment record IDs in program order
-    // (a method, task a6bb2: an object literal of just that method, which the loader takes below)
-    const list = key => (functionsOf.get(key) || []).map(id => {
-      order.push(id);
-      return records[id].method ? "({\n" + records[id].source + "\n})" : "(\n" + records[id].source + "\n)";
-    }).join(",\n");
+    // (a method, task a6bb2: an object literal of just that method, or of all the methods using
+    // `super` of its home object, which the loader takes below; a class: its text)
+    const list = key => {
+      const ids = functionsOf.get(key) || [];
+      const items = [];
+      for (const id of ids) {
+        const entry = records[id];
+        if (entry.home === undefined) {
+          order.push([id]);
+          items.push(entry.method ? "({\n" + entry.source + "\n})" : "(\n" + entry.source + "\n)");
+        } else if (!order.some(item => records[item[0]].home === entry.home)) {
+          const group = ids.filter(other => records[other].home === entry.home);
+          order.push(group);
+          items.push("({\n" + group.map(other => records[other].source).join("\n,\n") + "\n})");
+        }
+      }
+      return items.join(",\n");
+    };
     // A scope with const bindings (task a6bb2) is a generator: it yields its functions and inner
     // scopes, and pass two resumes it with the const values, which initialize them (by destructuring,
     // which declares no name of the loader's in the scope). Its `this` is the program's, as an arrow
@@ -216,17 +246,30 @@
         collect(inner);
       }
     })(made[2]);
-    // `order` lists the function records as the program lists their functions.
-    order.forEach((id, i) => {
-      const method = records[id].method;
-      if (!method) {
-        cells[id] = functions[i];
-        return;
+    // `order` lists the records of each expression as the program lists them.
+    order.forEach((group, i) => {
+      for (const id of group) {
+        const entry = records[id];
+        if (entry.type === types.class) {
+          cells[id] = functions[i];
+          cells[entry.prototype] = getOwnPropertyDescriptor(functions[i], "prototype").value;
+          continue;
+        }
+        if (entry.home !== undefined) cells[entry.home] = functions[i];
+        if (!entry.method) {
+          cells[id] = functions[i];
+          continue;
+        }
+        cells[id] = take(functions[i], entry.method[0] === "init" ? "method" : entry.method[0], entry.method[1]);
       }
-      const desc = getOwnPropertyDescriptor(functions[i], method[1]);
-      cells[id] = desc && (method[0] === "init" ? desc.value : method[0] === "get" ? desc.get : desc.set);
-      if (typeof cells[id] !== "function") throw new Error("bad method");
     });
+  });
+  // (task a6bb2) the members of the classes just made, from the class or its prototype
+  records.forEach((entry, id) => {
+    if (entry.type !== types.member) return;
+    const cls = cells[entry.cls];
+    const [isStatic, kind, key] = records[entry.cls].members[entry.index];
+    cells[id] = take(isStatic ? cls : getOwnPropertyDescriptor(cls, "prototype").value, kind, key);
   });
 
   // Proxies, bound functions and settled promises (task a6bb2), in the order their targets and
@@ -444,8 +487,9 @@
       if (resumers.has(id)) resumers.get(id).next(entry.bindings.filter(binding => binding.length === 3).map(([, v]) => value(v)));
       return;
     }
-    // (an error's own properties are the saved ones only: task a6bb2)
-    if (entry.type === types.error) {
+    // (an error's own properties are the saved ones only: task a6bb2; so are a class's, its
+    // prototype's and a home object's, which the program made with its members)
+    if (entry.type === types.error || entry.type === types.class || madeByProgram.has(id)) {
       for (const key of [...getOwnPropertyNames(cell), ...getOwnPropertySymbols(cell)]) delete cell[key];
     }
     if (entry.props) for (const property of entry.props) define(cell, property);

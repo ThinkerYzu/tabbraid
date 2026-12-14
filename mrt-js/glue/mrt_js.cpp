@@ -8995,6 +8995,31 @@ NATIVE(DebuggerGlobal_promiseHandled) {
   return true;
 }
 
+// homeObject(method) in the debugger global (task a6bb2): the home object a method written with
+// method syntax keeps for `super` (FunctionExtended::METHOD_HOMEOBJECT_SLOT, extended slot 0), or
+// undefined. The Debugger does not expose it. js::GetFunctionNativeReserved reads an extended slot
+// of any function in a release engine (its assertion that the function is native is debug-only);
+// the writer calls this only for a scripted, non-arrow function whose source is method syntax.
+NATIVE(DebuggerGlobal_homeObject) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* object = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (!object || !JS_ObjectIsFunction(object)) {
+    JS_ReportErrorASCII(cx, "homeObject: not a function");
+    return false;
+  }
+#ifdef JS_DEBUG
+  return true;
+#else
+  if (!js::FunctionHasNativeReserved(object)) return true;
+  JS::RootedValue home(cx, js::GetFunctionNativeReserved(object, 0));
+  if (!home.isObject()) return true;
+  if (!JS_WrapValue(cx, &home)) return false;
+  args.rval().set(home);
+  return true;
+#endif
+}
+
 // isDefined(object, name) in the debugger global: whether `object` (of another compartment) already
 // has an own property `name`, without calling its resolve hook. The checkpoint's bootstrap table
 // walks only the globals that exist, so it never makes a lazily created one.
@@ -9040,6 +9065,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "weakKeys", DebuggerGlobal_weakKeys, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "promiseHandled", DebuggerGlobal_promiseHandled, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "homeObject", DebuggerGlobal_homeObject, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||

@@ -49,11 +49,11 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 14;
+pub const FORMAT_VERSION: u64 = 15;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 11;
+pub const REGISTRY_VERSION: u64 = 12;
 /// The task that adds the JS classes and function forms the writer refuses.
-pub const JS_TASK: &str = "a6bb2";
+pub const JS_TASK: &str = "ad7a0";
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
 /// window it does not save, ports it cannot move, and the runtime's JS-written objects and private
 /// state.
@@ -328,6 +328,7 @@ const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const BASELINE: &str = include_str!("baseline.js");
 const CAPTURE: &str = include_str!("capture.js");
 const CHECK: &str = include_str!("check.js");
+const CLASSES: &str = include_str!("classes.js");
 const RESTORE: &str = include_str!("restore.js");
 const RUNTIME: &str = include_str!("runtime.js");
 const EXTERNAL: &str = include_str!("external.js");
@@ -510,6 +511,11 @@ pub mod types {
     pub const PROMISE: u16 = 67;
     /// A bound function: target, bound this and arguments; object fields (its length and name).
     pub const BOUND_FUNCTION: u16 = 68;
+    /// A class: its text as classes.js rewrote it (evaluating it runs no page code), its members
+    /// [static, kind, key], scope, strictness, its prototype object's record; object fields.
+    pub const CLASS: u16 = 69;
+    /// A method, getter or setter of a class: its class's record and member index; object fields.
+    pub const MEMBER: u16 = 70;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -561,6 +567,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::WRAPPER, "PrimitiveWrapper", false, Policy::Save),
     entry(types::PROMISE, "Promise", false, Policy::Save),
     entry(types::BOUND_FUNCTION, "BoundFunctionObject", false, Policy::Save),
+    entry(types::CLASS, "Class", false, Policy::Save),
+    entry(types::MEMBER, "ClassMember", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -910,6 +918,8 @@ fn record_types() -> Value {
         "wrapper": types::WRAPPER,
         "promise": types::PROMISE,
         "bound": types::BOUND_FUNCTION,
+        "class": types::CLASS,
+        "member": types::MEMBER,
     });
     let mut all = types;
     all.as_object_mut().unwrap().extend(builtins.as_object().unwrap().clone());
@@ -1057,7 +1067,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     let staged = page.checkpoint_stage_reflectors();
     let result = if staged {
         let capture = format!(
-            "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME})",
+            "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME}, {CLASSES})",
             writer_spec(&preserved, &window_specs),
             baseline.json,
             baseline.runtime
@@ -1173,7 +1183,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     // bindings the image saved are set (apply.js).
     let script = format!(
         "(() => {{ const made = JSON.parse(({BASELINE})({BOOTSTRAP}, {RUNTIME})); const lazy = {}; lazy.forEach(makeInterface); \
-         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}); \
+         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}, {CLASSES}); \
          const applied = check === 'ok' && ({APPLY})({RUNTIME}, made.base, {}); \
          return JSON.stringify({{base: made.base, runtime: made.runtime, check, applied}}); }})()",
         image.lazy,
@@ -1224,7 +1234,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         }
         let script = format!(
             "(() => {{ target.__mrt.frameNavigated({}); const made = {}; const lazy = {}; lazy.forEach(makeInterface); \
-             const check = ({CHECK})({BOOTSTRAP}, made, lazy, {}, []); \
+             const check = ({CHECK})({BOOTSTRAP}, made, lazy, {}, [], {CLASSES}); \
              const applied = check === 'ok' && ({APPLY})({RUNTIME}, made, {}); \
              return JSON.stringify({{check, applied}}); }})()",
             json!(frame.url),
@@ -1854,6 +1864,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut observer_ids = Vec::new();
     let mut sources = Vec::new();
     let mut strict_of = HashMap::new();
+    // (task a6bb2) objects a class makes, members seen, and the home objects of methods using super
+    let mut made_objects = HashSet::new();
+    let mut members_seen = HashSet::new();
+    let mut homes: HashMap<usize, ((String, String, u64), Vec<(String, String)>)> = HashMap::new();
     for (id, record) in records.iter().enumerate() {
         let kind = types_of[id];
         let native = types::is_native(kind);
@@ -2254,6 +2268,45 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     value(arg, false)?;
                 }
             }
+            types::CLASS => {
+                // (task a6bb2) a class: its text, members, scope and prototype object
+                with_object(record)?;
+                let source = record["source"].as_str().filter(|s| s.len() <= MAX_SOURCE_BYTES).ok_or_else(invalid)?;
+                let members = record["members"].as_array().filter(|m| m.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                for member in members {
+                    let m = member.as_array().filter(|m| m.len() == 3).ok_or_else(invalid)?;
+                    if !m[0].is_boolean() || !matches!(m[1].as_str(), Some("method" | "get" | "set")) ||
+                        !m[2].as_str().is_some_and(|k| k.len() <= MAX_NAME_BYTES)
+                    {
+                        return Err(invalid());
+                    }
+                }
+                sources.push(json!([source, "class", members]));
+                let strict = record["strict"].as_bool().ok_or_else(invalid)?;
+                if !record["env"].is_null() {
+                    let env = reference(&record["env"], &|t| t == types::ENVIRONMENT)?;
+                    if records[env]["strict"].as_bool() != Some(strict) || realm_of(&records[env]["realm"]).ok() != Some(realm) {
+                        return Err(invalid());
+                    }
+                }
+                // its prototype object: a plain object, made by the class
+                let prototype = reference(&record["prototype"], &|t| t == types::OBJECT)?;
+                let p = &records[prototype];
+                if p.get("brand").is_some() || p.get("port").is_some() || p.get("channel").is_some() ||
+                    realm_of(&p["realm"]).ok() != Some(realm) || !made_objects.insert(prototype)
+                {
+                    return Err(invalid());
+                }
+            }
+            types::MEMBER => {
+                with_object(record)?;
+                let class = reference(&record["cls"], &|t| t == types::CLASS)?;
+                let index = record["index"].as_u64().ok_or_else(invalid)?;
+                let count = records[class]["members"].as_array().map_or(0, Vec::len) as u64;
+                if index >= count || !members_seen.insert((class, index)) || realm_of(&records[class]["realm"]).ok() != Some(realm) {
+                    return Err(invalid());
+                }
+            }
             types::FUNCTION => {
                 with_object(record)?;
                 let source = record["source"].as_str().filter(|s| s.len() <= MAX_SOURCE_BYTES).ok_or_else(invalid)?;
@@ -2266,6 +2319,24 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         let key = m[1].as_str().filter(|k| k.len() <= MAX_NAME_BYTES).ok_or_else(invalid)?;
                         sources.push(json!([source, kind, key]));
                     }
+                }
+                // (task a6bb2) a method using `super`: its home object, made as the object literal of
+                // its methods, which share a scope and have distinct keys
+                if let Some(home) = record.get("home") {
+                    let home = reference(home, &|t| t == types::OBJECT)?;
+                    let h = &records[home];
+                    if record.get("method").is_none() || h.get("brand").is_some() || h.get("port").is_some() || h.get("channel").is_some() {
+                        return Err(invalid());
+                    }
+                    let method = &record["method"];
+                    let shape = (record["env"].to_string(), record["strict"].to_string(), realm);
+                    let entry = homes.entry(home).or_insert_with(|| (shape.clone(), Vec::new()));
+                    let (kind, key) = (method[0].as_str().unwrap_or(""), method[1].as_str().unwrap_or(""));
+                    let clash = entry.1.iter().any(|(k, n): &(String, String)| n == key && (k == kind || k == "init" || kind == "init"));
+                    if entry.0 != shape || clash {
+                        return Err(invalid());
+                    }
+                    entry.1.push((kind.to_string(), key.to_string()));
                 }
                 let strict = record["strict"].as_bool().ok_or_else(invalid)?;
                 if !record["env"].is_null() {
@@ -2342,6 +2413,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             }
             _ => return Err(Rejected("unknown record type")),
         }
+    }
+    // (task a6bb2) a home object is no class's prototype
+    if homes.keys().any(|home| made_objects.contains(home)) {
+        return Err(invalid());
     }
     // A node keeps one list for a key.
     for record in records.iter().filter(|r| r["key"].is_string() && r["node"].is_u64()) {

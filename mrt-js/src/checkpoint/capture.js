@@ -17,8 +17,9 @@
 // saved as typed records, except built-in objects, which are saved as paths into the bootstrap
 // table, and the window, saved as the path ["%Window%"]. Since task a6bb2 the records include typed
 // arrays, DataViews, dates, regular expressions, JS errors, primitive wrappers, unique symbols,
-// settled promises, bound functions, scripted proxies and methods written with method syntax; a
-// symbol or BigInt is a value, and a const binding is marked as one. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
+// settled promises, bound functions, scripted proxies, methods written with method syntax (with
+// the home object of one using `super`), and classes and their members (classes.js); a symbol or
+// BigInt is a value, and a const binding is marked as one. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
@@ -38,7 +39,8 @@
 // baseline: what checkpoint::prepare recorded ({names, lexicals, hashes})
 // runtimeBaseline: the baseline's runtime fingerprint (runtime.js tags)
 // bootstrapTable, runtimeState: the functions in bootstrap.js and runtime.js
-((spec, baseline, runtimeBaseline, bootstrapTable, runtimeState) => {
+// classes: the functions in classes.js (task a6bb2)
+((spec, baseline, runtimeBaseline, bootstrapTable, runtimeState, classes) => {
   const dbg = new Debugger();
   try {
     return JSON.stringify(capture());
@@ -955,7 +957,9 @@
     function functionRecord(object, realm) {
       if (object.isBoundFunction) throw later("bound function");
       if (object.script && object.script.source.introductionType === "eventHandler") return handlerFunctionRecord(object);
-      if (object.isClassConstructor) throw later("class");
+      // (task a6bb2) a class, and a method, getter or setter of one, which its class makes
+      if (object.isClassConstructor) return classRecord(object, realm);
+      if (object.script && !object.isArrowFunction && isClassMember(object.script)) return memberRecord(object);
       if (!object.script) throw later("native function " + (object.name || "(anonymous)"));
       if (isRuntimeScript(object.script)) {
         throw new Error("runtime function " + (object.name || object.displayName || "(anonymous)") + " (task " + tasks.runtime + ")");
@@ -965,12 +969,16 @@
       // (task a6bb2) a method or accessor written with method syntax in an object literal: made again
       // in an object literal of its own, from which the loader takes it. One that uses `super` needs
       // its home object.
+      // A computed key is replaced by a placeholder string, which the loader takes the method by.
       let method = null;
+      let saved = source;
       if (!isFunctionExpression(source)) {
         method = methodForm(source);
-        if (method === "computed") throw later("method with a computed key");
-        if (!method) throw later("method or accessor function " + object.name);
-        if (/\bsuper\b/.test(source)) throw later("method using super " + object.name);
+        if (method === "computed") {
+          saved = placeholderKey(source, "$mrtCheckpointKey" + ids.get(object));
+          method = saved === null ? null : methodForm(saved);
+        }
+        if (!method || method === "computed") throw later("method or accessor function " + object.name);
       }
       const env = environment(object.environment, scriptStrict(object.script), realm.index);
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
@@ -991,9 +999,18 @@
         }
         if (actual !== (strict || ownDirective(source))) throw later("strict-mode context");
       }
-      const result = { type: types.function, source, env, strict, proto: value(object.proto),
+      const result = { type: types.function, source: saved, env, strict, proto: value(object.proto),
         extensible: object.isExtensible(), props: properties(object) };
       if (method) result.method = method;
+      // (task a6bb2) a method using `super`: its home object, which the loader makes as the object
+      // literal of all its methods (homeObject: undefined when the engine cannot tell it)
+      if (method && /\bsuper\b/.test(source)) {
+        const home = debuggee(homeObject(object.unsafeDereference()));
+        if (!(home instanceof Debugger.Object)) throw later("method using super without its home object");
+        const ref = value(home);
+        if (ref[0] !== "r") throw later("method using super whose home object is no plain object");
+        result.home = ref[1];
+      }
       if (object.isArrowFunction && /\barguments\b/.test(source)) argumentArrows.push([ids.get(object), source]);
       return result;
     }
@@ -1033,6 +1050,141 @@
         url: script.url, proto: value(object.proto), extensible: object.isExtensible(), props: properties(object) };
     }
 
+    // `source`, a method with a computed key, with the key replaced by the string `key` (task a6bb2);
+    // null if it cannot be.
+    function placeholderKey(source, key) {
+      try {
+        const text = "({\n" + source + "\n})";
+        const property = Reflect.parse(text).body[0].expression.properties[0];
+        const starts = [0];
+        for (let i = 0; i < source.length; i++) if (source[i] === "\n") starts.push(i + 1);
+        const offset = position => starts[position.line - 2] + position.column - 1;
+        const [start, end] = [offset(property.key.loc.start), offset(property.key.loc.end)];
+        if (source[start] !== "[" || source[end - 1] !== "]") return null;
+        return source.slice(0, start) + "[" + JSON.stringify(key) + "]" + source.slice(end);
+      } catch {
+        return null;
+      }
+    }
+
+    // A class (task a6bb2): its text as classes.js rewrites it so that evaluating it runs no page code,
+    // its members, its scope (outside its own class body and name scopes) and its prototype object.
+    // Its span in its source tells its members, which may be reached first, their index.
+    const classSpans = [];
+    function classRecord(object, realm) {
+      if (!object.script || isRuntimeScript(object.script)) throw new Error("runtime class (task " + tasks.runtime + ")");
+      const source = Function.prototype.toString.call(object.unsafeDereference());
+      if (source.length > limits.source) throw new Error("function source too long");
+      const rewritten = classes.rewrite(source);
+      if (rewritten.error) throw later(rewritten.error);
+      if (rewritten.members.length > limits.entries || rewritten.members.some(([, , key]) => key.length > limits.name)) {
+        throw new Error("class too large");
+      }
+      const text = object.script.source.text;
+      let start = object.script.sourceStart;
+      if (text.slice(start, start + source.length) !== source) start = text.lastIndexOf(source, start);
+      if (start < 0) throw later("class source");
+      // the class's own scopes: a hidden one, its class body and its name's, as the engine made them
+      const id = Reflect.parse("(\n" + source + "\n)").body[0].expression.id;
+      let outer = object.environment, body = null, named = false;
+      for (let i = 0; i < 4 && outer && outer.type === "declarative" && outer.scopeKind !== "global"; i++) {
+        const names = outer.scopeKind === "lexical" ? outer.names() : null;
+        if (outer.scopeKind === "class body" && !body) body = outer;
+        else if (names && !names.length && !body) {}
+        else if (names && id && !named && names.length === 1 && names[0] === id.name && outer.getVariable(names[0]) === object) named = true;
+        else break;
+        outer = outer.parent;
+      }
+      classSpans.push({ id: ids.get(object), source: object.script.source, start, end: start + source.length, offsets: rewritten.offsets,
+        body });
+      const env = environment(outer, scriptStrict(object.script), realm.index);
+      const strict = env === null ? scriptStrict(object.script) : records[env].strict;
+      const result = { type: types.class, source: rewritten.source, members: rewritten.members, env, strict, prototype: null,
+        proto: value(object.proto), extensible: object.isExtensible(), props: null };
+      const proto = own(object, "prototype");
+      const ref = proto instanceof Debugger.Object && !proto.isProxy ? value(proto) : null;
+      // (its record may still be in the making: its type is checked once the walk is done)
+      if (!ref || ref[0] !== "r") throw later("class prototype");
+      result.prototype = ref[1];
+      result.props = properties(object);
+      return result;
+    }
+
+    // Whether `script` is a method, getter or setter of a class in its source: where a member's
+    // parameters start in a class of the source's text, parsed once per source. (A member's scope is
+    // its class body only when the class has one, for fields or private names.)
+    const memberStarts = new Map();
+    function isClassMember(script) {
+      const source = script.source;
+      if (!memberStarts.has(source)) {
+        const starts = new Set();
+        const text = source.text;
+        if (/\bclass\b/.test(text)) {
+          let program = null;
+          try {
+            program = Reflect.parse(text);
+          } catch {}
+          const lines = [0];
+          for (let i = 0; i < text.length; i++) if (text[i] === "\n") lines.push(i + 1);
+          const offset = position => lines[position.line - 1] + position.column - 1;
+          const visit = node => {
+            if (Array.isArray(node)) {
+              node.forEach(visit);
+              return;
+            }
+            if (!node || typeof node !== "object") return;
+            if (node.type === "ClassMethod" && node.name && node.name.loc) starts.add(text.indexOf("(", offset(node.name.loc.end)));
+            for (const key of Object.keys(node)) if (key !== "loc") visit(node[key]);
+          };
+          visit(program);
+        }
+        memberStarts.set(source, starts);
+      }
+      return memberStarts.get(source).has(script.sourceStart);
+    }
+
+    // A method, getter or setter of a class (task a6bb2): its class and index, found once the walk is
+    // done (members are often reached before their class).
+    const pendingMembers = [];
+    function memberRecord(object) {
+      const result = { type: types.member, cls: null, index: null, proto: value(object.proto), extensible: object.isExtensible(),
+        props: properties(object) };
+      pendingMembers.push([ids.get(object), object]);
+      return result;
+    }
+    // Resolve the members whose class the walk has; a named class the page holds only through its
+    // members is reached by its name's scope. Returns whether one was resolved.
+    function resolveMembers() {
+      let progress = false;
+      for (let i = 0; i < pendingMembers.length; i++) {
+        const [id, object] = pendingMembers[i];
+        const at = object.script.sourceStart;
+        let found = classSpans.filter(span => span.source === object.script.source && span.start <= at && at < span.end);
+        if (!found.length) {
+          let scope = object.environment;
+          if (scope && scope.type === "declarative" && scope.scopeKind === "class body") scope = scope.parent;
+          const names = scope && scope.type === "declarative" && scope.scopeKind === "lexical" ? scope.names() : [];
+          const named = names.length === 1 ? scope.getVariable(names[0]) : undefined;
+          if (named instanceof Debugger.Object && named.isClassConstructor && !ids.has(named)) {
+            reference(named);
+            progress = true;
+          }
+          continue;
+        }
+        // (the innermost class; one text made more than one class: the one of this class body)
+        const size = Math.min(...found.map(span => span.end - span.start));
+        found = found.filter(span => span.end - span.start === size);
+        if (found.length > 1) found = found.filter(span => span.body === object.environment);
+        if (found.length !== 1) throw later("method of a class made more than once");
+        const index = found[0].offsets.indexOf(at - found[0].start);
+        if (index < 0) throw later("class member");
+        Object.assign(records[id], { cls: found[0].id, index });
+        pendingMembers.splice(i--, 1);
+        progress = true;
+      }
+      return progress;
+    }
+
     // A method's form (task a6bb2): [kind, key] for a method ("init"), getter or setter of an object
     // literal, "computed" for one with a computed key, null for any other source.
     function methodForm(source) {
@@ -1044,7 +1196,12 @@
             !(property.kind === "get" || property.kind === "set" || (property.kind === "init" && property.method))) {
           return null;
         }
-        if (property.key.type === "ComputedName") return "computed";
+        if (property.key.type === "ComputedName") {
+          // (a placeholder this writer put there: task a6bb2)
+          const inner = property.key.name;
+          const placed = inner && inner.type === "Literal" && typeof inner.value === "string" && inner.value.startsWith("$mrtCheckpointKey");
+          return placed ? [property.kind, inner.value] : "computed";
+        }
         const key = property.key.type === "Identifier" ? property.key.name : String(property.key.value);
         if (key.length > limits.name) throw new Error("property name too long");
         return [property.kind, key];
@@ -1585,7 +1742,7 @@
     }
     // Weak entries and handler table entries whose key the walk reached, until no entry adds a key.
     for (let progress = true; progress;) {
-      progress = false;
+      progress = resolveMembers();
       for (let i = 0; i < pendingHandlers.length; i++) {
         const [target, entries] = pendingHandlers[i];
         if (!ids.has(target)) continue;
@@ -1602,6 +1759,29 @@
           progress = true;
           return false;
         });
+      }
+    }
+    // (task a6bb2) a member whose class the page no longer holds cannot be made again
+    if (pendingMembers.length) throw later("method of a class the page does not hold");
+    // (task a6bb2) a home object is made as the object literal of its methods: a plain object no class
+    // made, whose methods share one scope
+    const homes = new Map();
+    for (const record of records) {
+      if (record && record.type === types.class && records[record.prototype].type !== types.object) throw later("class prototype");
+      if (!record || record.type !== types.function || record.home === undefined) continue;
+      const home = records[record.home];
+      if (home.type !== types.object || home.brand || home.port || home.channel || records.some(r => r && r.type === types.class && r.prototype === record.home)) {
+        throw later("method using super whose home object is no plain object");
+      }
+      const first = homes.get(record.home);
+      if (!first) homes.set(record.home, { record, keys: new Set([record.method.join(" ")]) });
+      else {
+        const clash = record.method[0] === "init" ? ["init", "get", "set"] : ["init", record.method[0]];
+        if (first.record.env !== record.env || first.record.strict !== record.strict || (first.record.realm || 0) !== (record.realm || 0) ||
+            clash.some(kind => first.keys.has(kind + " " + record.method[1]))) {
+          throw later("methods using super of one object made in different scopes");
+        }
+        first.keys.add(record.method.join(" "));
       }
     }
     // (after a GC: a target the page does not reach is the runtime's, and its handlers would be lost)
@@ -1633,7 +1813,7 @@
     // what they take must be a JS object, a node or another of them.
     const early = new Set([types.object, types.array, types.node, types.buffer, types.map, types.set, types.weakmap,
       types.weakset, types.blob, types.symbol, types.date, types.regexp, types.error, types.wrapper, types.typed,
-      types.dataView, types.function, types.proxy, types.bound, types.promise]);
+      types.dataView, types.function, types.proxy, types.bound, types.promise, types.class, types.member]);
     for (const record of records) {
       const taken = record.type === types.proxy ? [record.target, record.handler] :
         record.type === types.bound ? [record.target, record.this, ...record.args] :

@@ -208,6 +208,19 @@ mod linux {
               threw = false;
               try { (0, eval)("limit = 4"); } catch (error) { threw = error instanceof TypeError; }
               if (!threw || limit !== 3 || note !== "lexical") fail("global const");
+              // classes (stage 2)
+              const count = Derived.count;
+              if (!(b.instance instanceof Derived) || !(b.instance instanceof Base) || Object.getPrototypeOf(Derived) !== Base) fail("class chain");
+              if (b.instance.describe() !== "derived/base 4" || b.loneMethod !== Derived.prototype.describe) fail("derived method and super");
+              if (b.instance.double !== 8 || b.instance.extra !== "field" || b.instance[tag]() !== "tagged" || [...b.instance].join() !== "4") fail("members");
+              const made = Derived.create(3);
+              if (!(made instanceof Derived) || made.describe() !== "derived/base 3" || made.extra !== "field" || Derived.count !== count + 1) fail("static super and construction");
+              if (count < 11 || Derived.name !== "Derived" || typeof Base !== "function" || new b.unnamedClass().hello() !== "anonymous") fail("class values");
+              let classThrew = false;
+              try { Derived(); } catch (error) { classThrew = error instanceof TypeError; }
+              if (!classThrew) fail("class called without new");
+              if (b.child.greet() !== "child+parent" || b.child.loud !== "PARENT" || b.literalComputed.computed() !== 1) fail("object-literal methods");
+              if (document.createElement("x-builtin").made !== true) fail("custom element class");
               const free = b.holder.bump();
               if (b.free !== undefined && free !== b.free + 1) fail("let beside const " + free);
               b.free = free;
@@ -1028,23 +1041,23 @@ mod linux {
     fn refuse_unsupported(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
-            ("customElements.define('x-held', class extends HTMLElement {});", "unsupported JS state: class (task a6bb2)"),
-            // JS state the realm walk cannot save yet, reached from a global.
-            ("checkpointRoot.held = class {};", "unsupported JS state: class (task a6bb2)"),
-            ("checkpointRoot.held = ({ m() { return super.x; } }).m;", "unsupported JS state: method using super m"),
-            ("checkpointRoot.held = ({ [String(1)]() {} })['1'];", "unsupported JS state: method with a computed key"),
+            // JS state the realm walk cannot save yet, reached from a global (task ad7a0)
+            ("checkpointRoot.held = class { #secret = 1; };", "unsupported JS state: class with private elements (task ad7a0)"),
+            ("checkpointRoot.held = class { [String(1)] = 1; };", "unsupported JS state: class field with a computed key (task ad7a0)"),
+            ("checkpointRoot.held = (() => { let C = class { m() {} }; const m = C.prototype.m; C = null; return m; })();",
+             "unsupported JS state: method of a class the page does not hold (task ad7a0)"),
             ("checkpointRoot.held = (() => { const o = {}; class C { #x = 1; static make() { return new C(); } } \
               const c = C.make(); Object.setPrototypeOf(c, o); return c; })();", "unsupported JS state: private field or method"),
             ("checkpointRoot.held = (() => { const f = () => late; return f; let late; })();", "uninitialized binding late"),
             ("checkpointRoot.held = (function () { return () => this; })();", "arrow function using this or arguments"),
-            ("var held = { m() { return () => 1; } }.m();", "closure of a method or class"),
+            ("var held = { m() { return () => 1; } }.m();", "closure of a method or class (task ad7a0)"),
             // (task a6bb2) what waits on the scheduling of resumed work (task 06b7b)
             ("checkpointRoot.held = new Promise(() => {});", "unsupported JS state: pending Promise (task 06b7b)"),
             ("checkpointRoot.held = (function* () { yield 1; })();", "unsupported JS state: suspended Generator (task 06b7b)"),
             ("checkpointRoot.held = (() => { const v = {}; const p = Promise.resolve(v); v.then = 1; return p; })();",
              "unsupported JS state: Promise fulfilled with a thenable"),
             ("checkpointRoot.held = new Proxy(new Event('x'), {});", "unsupported JS state: Proxy holding a native object"),
-            ("checkpointRoot.held = new WeakRef({});", "unsupported JS state: WeakRef (task a6bb2)"),
+            ("checkpointRoot.held = new WeakRef({});", "unsupported JS state: WeakRef (task ad7a0)"),
             // A changed built-in is page state the bootstrap does not hold.
             ("Array.prototype.held = 1;", "unsupported JS state: modified built-in: Array"),
             ("Math.max = Math.min;", "unsupported JS state: modified built-in: Math"),
@@ -1553,6 +1566,37 @@ mod linux {
         run("restore", &builtins, Some(&builtins_next));
         run("restore", &builtins_next, None);
         println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        // (task a6bb2) a class text or a method key whose evaluation would run code, a member index
+        // past its class's members, a const binding without a value: refused before anything runs
+        let image: Value = serde_json::from_slice(&std::fs::read(&builtins).unwrap()).unwrap();
+        let records = image["graph"]["records"].as_array().unwrap();
+        let class = records
+            .iter()
+            .position(|r| r["type"] == checkpoint::types::CLASS && r["source"].as_str().is_some_and(|t| t.starts_with("class Derived extends null")))
+            .unwrap();
+        let tampered = |field: &str, value: Value| {
+            let mut image = image.clone();
+            image["graph"]["records"][class][field] = value;
+            image
+        };
+        let source = records[class]["source"].as_str().unwrap();
+        rejects(&tampered("source", json!(source.replacen("extends null", "extends (globalThis.ran = 1, Object)", 1))), "invalid function source");
+        rejects(&tampered("source", json!(source.replacen("static count;", "static count = (globalThis.ran = 1);", 1))), "invalid function source");
+        rejects(&tampered("source", json!(source.replacen("static {}", "static { globalThis.ran = 1; }", 1))), "invalid function source");
+        let mut members = records[class]["members"].clone();
+        members[0][2] = json!("renamed");
+        rejects(&tampered("members", members), "invalid function source");
+        let method = records.iter().position(|r| r["method"][1].as_str().is_some_and(|k| k.starts_with("$mrtCheckpointKey"))).unwrap();
+        let mut forged = image.clone();
+        let text = records[method]["source"].as_str().unwrap();
+        let key = records[method]["method"][1].as_str().unwrap();
+        forged["graph"]["records"][method]["source"] = json!(text.replacen(&format!("[\"{key}\"]"), &format!("[(globalThis.ran = \"{key}\")]"), 1));
+        rejects(&forged, "invalid function source");
+        let member = records.iter().position(|r| r["type"] == checkpoint::types::MEMBER).unwrap();
+        let mut past = image.clone();
+        past["graph"]["records"][member]["index"] = json!(1000);
+        rejects(&past, "invalid graph");
+        println!("tampered class and method texts were rejected");
 
         // Native reflectors, Attrs, factories, events, exceptions and listener lists across two
         // fresh-process restores, the second from the restored page's own save.
