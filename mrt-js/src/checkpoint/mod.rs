@@ -49,9 +49,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 12;
+pub const FORMAT_VERSION: u64 = 13;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 9;
+pub const REGISTRY_VERSION: u64 = 10;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
@@ -88,6 +88,9 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///     (capture.js) and put back by tables.js; their places are entries of the listener lists
 ///   timers: the timer queue (task e39c6), the page's timers saved as the graph's `timers`
 ///     (capture.js) and put back by prelude.js's restoreTimers
+///   history: the session history (task 0f663): the document's URL and the entries, saved per window
+///     as the graph's `history` through bridge.js's historyState (capture.js) and put back by its
+///     restoreHistory
 ///   busy:<why>: live work the page cannot be saved with; also checked before the census
 ///   reject:<why>: refused with this reason
 /// Any other change refuses the page as "runtime state <name>" (task [`RUNTIME_TASK`]).
@@ -249,11 +252,15 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // the XSLT engine's host (task 67c73), made on a window's first compile: its collator cache and
     // the last EXSLT error, which each compile and transform clears first
     ("bridge.js xsltHostBox.host", "rebuild"),
-    // the document's URL, which history.pushState and a fragment navigation move: session history,
-    // which the bridge shares with its driver (task 0f663); the bridge is loaded again at the URL it
-    // was loaded at
-    ("bridge.js pageURL", "reject:document URL changed by history or location (task 0f663)"),
-    ("bridge.js pageHistory", "reject:History (task 0f663)"),
+    // Session history (task 0f663): the document's URL, which history.pushState, replaceState, a
+    // fragment navigation and a traversal move, and the entries; the bridge is loaded again at the
+    // URL it was loaded at (the principal URL), then given these. The image's entries win over the
+    // driver's env.navigation for the restored document.
+    ("bridge.js pageURL", "history"),
+    ("bridge.js historyState", "history"),
+    // (the window's History is the path ["%History%"]; this one holds a page object only when the page
+    // replaced the window's `history` accessor, so the walk saved it as an object)
+    ("bridge.js pageHistory", "reject:History not reached through the window's history accessor"),
     // live connections (task 7cf87)
     ("bridge.js liveSockets", "busy:open WebSocket (task 7cf87)"),
     ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
@@ -291,8 +298,9 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("WebSocket", "WebSocket (task 7cf87)"),
     ("EventSource", "EventSource (an open event stream)"),
     ("BroadcastChannel", "BroadcastChannel (other documents may post to it meanwhile)"),
-    ("Location", "Location (task 0f663)"),
-    ("History", "History (task 0f663)"),
+    // (the window's Location is the path ["%Location%"], task 0f663; any other is the window's own
+    // reached in a way its path does not cover)
+    ("Location", "Location not reached through the window's location accessor"),
 ];
 
 /// Bounds checked before anything is allocated for a record.
@@ -2173,6 +2181,41 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     return Err(invalid());
                 }
             }
+        }
+        // The session history (task 0f663): null, or the document's URL, the current index, the scroll
+        // restoration mode and the entries [url, state, scroll offsets or null, another document's],
+        // the current one this document's at its URL. (bridge.js's restoreHistory checks the origins.)
+        match &state["history"] {
+            Value::Null => {}
+            Value::Object(history) => {
+                if history.len() != 4 {
+                    return Err(invalid());
+                }
+                let url = history.get("url").and_then(Value::as_str).filter(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES);
+                let entries = history.get("entries").and_then(Value::as_array).filter(|e| !e.is_empty() && e.len() <= MAX_ENTRIES);
+                let index = history.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                let mode = history.get("scrollRestoration").and_then(Value::as_str);
+                let (Some(url), Some(entries), Some(index), Some("auto" | "manual")) = (url, entries, index, mode) else {
+                    return Err(invalid());
+                };
+                for entry in entries {
+                    let entry = entry.as_array().filter(|e| e.len() == 4).ok_or_else(invalid)?;
+                    if !entry[0].as_str().is_some_and(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES) || !entry[3].is_boolean() {
+                        return Err(invalid());
+                    }
+                    value(&entry[1], false)?;
+                    match &entry[2] {
+                        Value::Null => {}
+                        Value::Array(offsets) if offsets.len() == 2 && offsets.iter().all(Value::is_number) => {}
+                        _ => return Err(invalid()),
+                    }
+                }
+                let current = entries.get(index).and_then(Value::as_array).ok_or_else(invalid)?;
+                if current[0].as_str() != Some(url) || current[3] != json!(false) {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
         }
         Ok(WindowChecked { lexicals: lexical_names, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
     };

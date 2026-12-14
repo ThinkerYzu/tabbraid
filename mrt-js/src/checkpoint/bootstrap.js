@@ -1,11 +1,13 @@
 // The checkpoint's table of bootstrap objects (src/checkpoint/mod.rs), shared by the baseline, the
 // writer and the loader's check. Runs in the debugger realm and reads the page only through
-// Debugger descriptors, so it calls no page code.
+// Debugger descriptors and the runtime's own location and history accessors, so it calls no page
+// code.
 //
 // Built-in objects are not saved: a saved value that is one is written as its path from a seed
 // (a native function ID such as ["Array", "prototype", "push"]), and the destination's bootstrap
-// resolves it again. A seed is a global the bootstrap defines, or a hidden intrinsic. The table
-// holds each seed, its own property values, and the own property values of its `prototype`.
+// resolves it again. A seed is a global the bootstrap defines, a hidden intrinsic, or the window's
+// Location or History. The table holds each seed, its own property values, and the own property
+// values of its `prototype`.
 //
 // Each seed also gets a hash of its table entries' own properties: key, attributes, and a tag of
 // the value (primitives as text, objects by class, functions also as native or script and by
@@ -120,5 +122,16 @@
   }
   const typed = isDefined(raw, "Uint8Array") && global.getOwnPropertyDescriptor("Uint8Array");
   if (typed && typed.value instanceof Debugger.Object && typed.value.proto) addSeed("%TypedArray%", typed.value.proto);
+  // The window's Location and History (task 0f663), which bridge.js's [LegacyUnforgeable] and
+  // read-only accessors return. They are read by calling the accessor, and only when that accessor
+  // is the runtime's (a page could replace `history`); the hash covers their own properties, so an
+  // expando on one changes its seed's hash.
+  for (const [seed, name] of [["%Location%", "location"], ["%History%", "history"]]) {
+    const desc = global.getOwnPropertyDescriptor(name);
+    const get = desc && desc.get;
+    if (!get || !get.script || !["prelude.js", "bridge.js"].includes(get.script.url)) continue;
+    const got = get.call(global);
+    if (got && got.return instanceof Debugger.Object && !got.return.callable) addSeed(seed, got.return);
+  }
   return { table, hashes };
 })

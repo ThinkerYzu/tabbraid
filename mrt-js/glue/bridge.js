@@ -7232,6 +7232,32 @@
   histories.set(pageHistory, historyImpl);
   const traverseHistory = History.prototype.go;
   define(global, "history", pageHistory);
+  // This window's session history for a persistent checkpoint (src/checkpoint, task 0f663). The
+  // writer reads the document's URL and the entries through historyState. The loader calls
+  // restoreHistory before any page code runs, with the saved entries ([url, state, scroll, other])
+  // whose states it has already made. A restored page's entries come from its image, so the
+  // driver's env.navigation history for the restored document is not used. Throws on entries this
+  // document could not have made: the current entry must be one of this document's, at `url`, and
+  // each of its entries must be of its origin.
+  global.__mrt.historyState = () => [pageURL.href, historyState];
+  global.__mrt.restoreHistory = (url, index, scrollRestoration, entries) => {
+    const current = new URL(url);
+    if (!numberIsSafeInteger(index) || index < 0 || index >= entries.length || entries[index][3] || entries[index][0] !== current.href ||
+        (scrollRestoration !== "auto" && scrollRestoration !== "manual")) {
+      throw new TypeError("restoreHistory: bad entries");
+    }
+    const made = entries.map(([u, state, scroll, other]) => {
+      if (!other && new URL(u).origin !== pageURL.origin) throw new TypeError("restoreHistory: entry of another origin");
+      const entry = { url: u, state };
+      if (scroll) entry.scroll = [scroll[0], scroll[1]];
+      if (other) entry.other = true;
+      return entry;
+    });
+    pageURL = current;
+    historyState.entries = made;
+    historyState.index = index;
+    historyState.scrollRestoration = scrollRestoration;
+  };
 
   // ---- navigation of the top-level document (DESIGN "Top-level navigation in the HTTP viewer", GAPS B151) ----
   //

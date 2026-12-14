@@ -27,7 +27,8 @@
 // `selection`, the window's Selection's slots (task 67c73; the object itself is the path ["%Selection%"]),
 // and since task e39c6 `timers` (the page's timers), `observers` (the mutation observer records in
 // creation order; observers the runtime holds are roots), `customElements` (the page registry's
-// definitions and the elements that have one) and `blobURLs` (the window's live blob: URLs). An object a JS-written interface made (brands, in
+// definitions and the elements that have one) and `blobURLs` (the window's live blob: URLs), and since task 0f663 `history` (the
+// window's session history; a frame window's is in its `frames` entry). An object a JS-written interface made (brands, in
 // prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
 //
 // spec: {types, limits, task, tasks, staging, preserved: [node IDs], runtime: {files, rules, interfaces}}
@@ -91,6 +92,8 @@
         }
       }
       if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "handlers" || rule === "timers") continue;
+      // (the session history, read through bridge.js's historyState below: task 0f663)
+      if (rule === "history") continue;
       // (a frame window's document URL, read below; the windows' names, read by their getters)
       if ((rule === "frameURL" || rule === "windowNames") && !holdsPage) continue;
       // (the ports' state, saved with their records: task 5da5c)
@@ -216,6 +219,11 @@
     const { table, hashes } = bootstrapTable(dbg, global, seeds.concat(late), late);
     for (const name of seeds) {
       if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name);
+    }
+    // (task 0f663) the window's Location and History: an expando on one, or a `history` the page
+    // replaced, changes its hash (or leaves it out)
+    for (const name of ["%Location%", "%History%"]) {
+      if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name.slice(1, -1));
     }
     const lazy = late.filter(name => name in hashes);
     return { table, hashes, lazy, added, late };
@@ -1347,6 +1355,41 @@
       if (items.length > limits.entries) throw new Error("too many sessionStorage items");
       return [origin, Array.from(items, ([k, v]) => [value(k)[1], value(v)[1]])];
     });
+    // Each window's session history (task 0f663), through its bridge.js's historyState: the document's
+    // URL, the entries (URL, state, the scroll offset saved when it was left, whether it is another
+    // document's), the current index and scrollRestoration. A state is a structured clone the page
+    // may also hold (history.state), saved as a value so it keeps its identity. null when the window
+    // has no bridge or its entries were never made (its URL is then the one the bridge loaded at).
+    for (const realm of realms) {
+      realm.history = null;
+      const mrt = own(realm.global, "__mrt");
+      const hook = mrt instanceof Debugger.Object ? own(mrt, "historyState") : undefined;
+      if (!(hook instanceof Debugger.Object && hook.callable && hook.script && isRuntimeScript(hook.script))) continue;
+      const pair = debuggee(hook.unsafeDereference()());
+      const url = own(pair, "0"), state = own(pair, "1");
+      const entries = own(state, "entries");
+      if (entries === null) continue;
+      const index = own(state, "index"), scrollRestoration = own(state, "scrollRestoration");
+      const length = entries instanceof Debugger.Object && entries.class === "Array" ? own(entries, "length") : -1;
+      if (typeof url !== "string" || url.length > limits.string || !(length >= 1 && length <= limits.entries) ||
+          !Number.isSafeInteger(index) || index < 0 || index >= length || (scrollRestoration !== "auto" && scrollRestoration !== "manual")) {
+        throw new Error("session history");
+      }
+      const list = [];
+      for (let i = 0; i < length; i++) {
+        const entry = own(entries, String(i));
+        const href = entry instanceof Debugger.Object ? own(entry, "url") : undefined;
+        if (typeof href !== "string" || href.length > limits.string) throw new Error("session history entry");
+        const scroll = own(entry, "scroll");
+        const offsets = scroll instanceof Debugger.Object ? [own(scroll, "0"), own(scroll, "1")] : null;
+        if (offsets && !offsets.every(Number.isFinite)) throw new Error("session history entry");
+        list.push([href, value(own(entry, "state")), offsets, own(entry, "other") === true]);
+      }
+      // (a frame window keeps its entries when its document changes: its current entry is then
+      // another document's URL, which no restore can give it)
+      if (list[index][0] !== url || list[index][3]) throw new Error("session history of an earlier document of a frame window");
+      realm.history = { url, index, scrollRestoration, entries: list };
+    }
     // Weak entries and handler table entries whose key the walk reached, until no entry adds a key.
     for (let progress = true; progress;) {
       progress = false;
@@ -1415,10 +1458,11 @@
     // (task 5da5c) each frame window's own state, and its bootstrap as restore checks it
     const frames = realms.slice(1).map(realm => ({ globals: realm.globals, lexicals: realm.lexicals, runtime: realm.runtime,
       clock: realm.clock, tables: realm.tables, selection: realm.selectionState, url: realm.frameURL, name: realm.name,
+      history: realm.history,
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        frames, name: realms[0].name },
+        frames, name: realms[0].name, history: realms[0].history },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

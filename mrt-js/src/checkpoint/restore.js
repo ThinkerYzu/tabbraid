@@ -17,8 +17,9 @@
 // interface made is branded again (prelude.js's brand, with the prototype it had when it was made).
 // Last, the listener lists are attached (an event handler's place among them too), the signals follow
 // their listeners again, and the wrapper
-// cache keeps what the source's kept; the window's Selection gets its saved slots; the page's timers
-// are queued again (task e39c6); the event handler tables are staged for tables.js.
+// cache keeps what the source's kept; the window's Selection gets its saved slots; its session
+// history is put back (task 0f663); the page's timers are queued again (task e39c6); the event
+// handler tables are staged for tables.js.
 //
 // Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program on
 // each window: a frame window's (task 5da5c) make their objects in its realm, its functions are made
@@ -62,6 +63,9 @@
       if (selection === null || typeof selection !== "object") throw new Error("bad path");
       return selection;
     },
+    // the window's Location and History (task 0f663), as its accessors return them
+    "%Location%": g => getOwnPropertyDescriptor(g, "location").get.call(g),
+    "%History%": g => getOwnPropertyDescriptor(g, "history").get.call(g),
   };
   function intrinsic(path, realm = 0) {
     const g = realmGlobals[realm];
@@ -355,7 +359,7 @@
   });
   // Each window's globals and global lexical bindings (task 5da5c: the frames' too), after its name,
   // set through its runtime's setter when it is not the one the window was made with.
-  const windowStates = [{ globals, lexicals, selection: graph.selection, name: graph.name }].concat(graph.frames || []);
+  const windowStates = [{ globals, lexicals, selection: graph.selection, name: graph.name, history: graph.history }].concat(graph.frames || []);
   windowStates.forEach((state, realm) => {
     const g = realmGlobals[realm];
     if (typeof state.name === "string" && g.name !== state.name) g.name = state.name;
@@ -408,6 +412,14 @@
     const { type, text, anchor, anchorOffset, focus, focusOffset, range } = state.selection;
     realmNatives[realm].selection(intrinsic(["%Selection%"], realm), value(type), value(anchor), value(anchorOffset), value(focus),
       value(focusOffset), value(text), value(range));
+  });
+  // Each window's session history (task 0f663): its document's URL and entries, their states the
+  // values made above (bridge.js's restoreHistory, which refuses entries its document could not have).
+  windowStates.forEach((state, realm) => {
+    const saved = state.history;
+    if (!saved) return;
+    realmGlobals[realm].__mrt.restoreHistory(saved.url, saved.index, saved.scrollRestoration,
+      saved.entries.map(([url, s, scroll, other]) => [url, value(s), scroll, other]));
   });
   // The page's timers (task e39c6), with their ids, due times and order; the clock is moved to the
   // saved time before this runs, so each has the time it had left.

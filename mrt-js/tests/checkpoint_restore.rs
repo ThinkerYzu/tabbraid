@@ -55,6 +55,12 @@ mod linux {
     const FRAMES_CHECK: &str = include_str!("checkpoint/frames_check.js");
     /// The frames fixture's document (task 5da5c): its frames are made by script.
     const FRAMES_HTML: &str = "<!doctype html><body><h1>frames</h1></body>";
+    /// The history fixture's document and scripts (task 0f663).
+    const HISTORY_HTML: &str = "<!doctype html><body><h1>history</h1><p id=frag>fragment</p><p id=fourth>fourth</p></body>";
+    const HISTORY: &str = include_str!("checkpoint/history.js");
+    const HISTORY_CHECK: &str = include_str!("checkpoint/history_check.js");
+    /// The history fixture's earlier document, an entry the driver gives its first load (env.navigation)
+    const HISTORY_EARLIER: &str = "http://localhost:8000/earlier.html";
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
     /// entry, with live fetch jobs).
     const ENV: &str = include_str!("checkpoint/env.json");
@@ -401,6 +407,51 @@ mod linux {
         page
     }
 
+    /// The history fixture (task 0f663) on a bridge page in the HTTP viewer's environment (`run_driven`
+    /// with an image named history*): its document loaded, then history.js run.
+    fn history_fixture() -> Page {
+        let mut page = Page::new(Dom::parse(HISTORY_HTML));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(HISTORY, "history.js"));
+        // (the hashchange the fragment navigation queued fires before the save)
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert!(page.eval("historyFixture.log.length = 0;", "history.js"));
+        page
+    }
+
+    /// Check the history fixture on a page (history_check.js). With `last` (the last check of a page),
+    /// also send the viewer a snapshot (its `history` op is the parent's to check), go back twice and
+    /// forward once (popstate with each entry's state, hashchange), then back to the earlier document,
+    /// a navigation the driver is asked for with the page's entries (`navigate`, refused here).
+    fn verify_history(page: &mut Page, last: bool) {
+        assert!(page.eval(HISTORY_CHECK, "checkpoint-history-verify"), "history check failed");
+        if !last {
+            return;
+        }
+        assert!(page.eval("__mrt.mirrorSnapshot(1);", "checkpoint-history-verify"));
+        let step = |page: &mut Page, script: &str| {
+            assert!(page.eval(script, "checkpoint-history-verify"), "{script}");
+            let now = page.eval_number("performance.now()", "driver") as u32;
+            page.run_timers_stepwise(now + 100, 50);
+        };
+        step(page, "history.back();");
+        step(page, "history.back();");
+        step(page, "history.forward();");
+        let log = page.eval_string("historyFixture.log.join('|') + '|' + location.href + '|' + history.length", "checkpoint-history-verify");
+        assert_eq!(
+            log,
+            "pop null true pushed?x=1#frag|hash pushed?x=1#fourth > pushed?x=1#frag|\
+             pop {\"n\":1,\"list\":[1,\"two\"],\"nested\":{\"ok\":true}} true pushed?x=1|hash pushed?x=1#frag > pushed?x=1|\
+             pop null true pushed?x=1#frag|hash pushed?x=1 > pushed?x=1#frag|http://localhost:8000/pushed?x=1#frag|5"
+        );
+        step(page, "history.go(-3);");
+        assert_eq!(page.eval_string("location.href", "checkpoint-history-verify"), "http://localhost:8000/pushed?x=1#frag");
+    }
+
     /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
     /// also run the page's clock past the frame's timeout, navigate the srcdoc frame to another
     /// document and remove the blank frame: the frame's window stays the same object with its new
@@ -560,9 +611,9 @@ mod linux {
 
     /// The driver's reply to a bridge request: the environment, a live fetch job that never ends, a
     /// WebSocket that opens with no events, and null for anything else.
-    fn driver_reply(request: &Value) -> Value {
+    fn driver_reply(request: &Value, env: &Value) -> Value {
         match (request["op"].as_str(), request["call"].as_str()) {
-            (Some("env"), _) => json!({ "ok": serde_json::from_str::<Value>(ENV).unwrap() }),
+            (Some("env"), _) => json!({ "ok": env }),
             (Some("fetch"), Some("start" | "poll")) => json!({ "ok": { "job": 1 } }),
             (Some("ws"), Some("open")) => json!({ "ok": { "id": 1, "url": request["url"], "events": [] } }),
             (Some("ws"), Some("poll")) => json!({ "ok": {} }),
@@ -638,9 +689,31 @@ mod linux {
     }
 
     /// `run_driven` with the page's profile-backed calls answered by `api` (task 7cf87).
-    fn run_served(mode: &str, path: &Path, recapture: Option<&Path>, mut api: Option<&mut Api>) -> String {
+    fn run_served(mode: &str, path: &Path, recapture: Option<&Path>, api: Option<&mut Api>) -> String {
+        run_logged(mode, path, recapture, api).0
+    }
+
+    /// The environment the driver gives a child's bridge: ENV, or for the history fixture (an image
+    /// named history*, task 0f663) the HTTP viewer's, and on its first load (`capture`) an earlier
+    /// document's entry in env.navigation. A restore gets no env.navigation: its history is the image's.
+    fn driver_env(mode: &str, path: &Path) -> Value {
+        let mut env: Value = serde_json::from_str(ENV).unwrap();
+        if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("history")) {
+            env["httpViewer"] = json!(true);
+            if mode.starts_with("capture") {
+                env["navigation"] = json!({ "referrer": "", "type": 0, "history": { "entries": [HISTORY_EARLIER, BRIDGE_URL], "index": 1 } });
+            }
+        }
+        env
+    }
+
+    /// `run_served`, also returning the bridge's `navigate` and `mirror` requests in order: what the
+    /// driver and the viewer learn of the page's session history (task 0f663).
+    fn run_logged(mode: &str, path: &Path, recapture: Option<&Path>, mut api: Option<&mut Api>) -> (String, Vec<Value>) {
         use std::io::{BufRead, BufReader, Write};
         use std::process::Stdio;
+        let env = driver_env(mode, path);
+        let mut logged = Vec::new();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([OsStr::new(mode), path.as_os_str()])
             .args(recapture)
@@ -656,7 +729,10 @@ mod linux {
             if line.starts_with("{\"op\"") {
                 requests += 1;
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let reply = api.as_deref_mut().and_then(|api| api.call(&request)).unwrap_or_else(|| driver_reply(&request));
+                let reply = api.as_deref_mut().and_then(|api| api.call(&request)).unwrap_or_else(|| driver_reply(&request, &env));
+                if matches!(request["op"].as_str(), Some("navigate" | "mirror")) {
+                    logged.push(request);
+                }
                 writeln!(input, "{reply}").and_then(|()| input.flush()).unwrap();
             } else {
                 output.push_str(&line);
@@ -666,7 +742,7 @@ mod linux {
         let status = child.wait().unwrap();
         assert!(status.success(), "{mode}: {status:?}\n{output}");
         assert!(requests > 0, "{mode}: the bridge asked the driver nothing");
-        output
+        (output, logged)
     }
 
     /// Check the natives fixture on a page: identity, own properties, native state and listener
@@ -897,7 +973,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task b7da4), session history (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task b7da4), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -910,8 +986,9 @@ mod linux {
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("natives.held = new URL('http://localhost:8000/x');", "runtime object URL (task b7da4)"),
-            ("natives.held = location;", "Location (task 0f663)"),
-            ("natives.held = history;", "History (task 0f663)"),
+            // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
+            ("location.expando = 1;", "modified built-in: Location"),
+            ("history.expando = 1;", "modified built-in: History"),
             ("natives.held = document.fonts.check;", "runtime function check (task b7da4)"),
             ("natives.held = new Headers();", "runtime object Headers (task b7da4)"),
             // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
@@ -926,7 +1003,6 @@ mod linux {
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
                 "RadioNodeList over a runtime query (task b7da4)",
             ),
-            ("history.pushState({ n: 1 }, '', '#pushed');", "document URL changed by history or location (task 0f663)"),
             // a port sent to a window, its message not delivered yet (task 5da5c)
             ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "pending runtime task (task b7da4)"),
             // a frame removed: its window is closed, and stays (task 5da5c)
@@ -1002,6 +1078,18 @@ mod linux {
             verify_frames(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("frames recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof historyFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_history(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_history(page, false);
+            page.shrink_gc();
+            verify_history(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("history recapture");
             }
             return [0; 4];
         }
@@ -1595,6 +1683,52 @@ mod linux {
             }
         }
 
+        // Session history (task 0f663) across two fresh-process restores, on a bridge page in the HTTP
+        // viewer's environment. The source's driver gave it an earlier document's entry; the restores'
+        // give none, and the page still has it: the image's history wins. After the last restore the
+        // viewer's snapshot and the driver's navigate request carry the restored history.
+        {
+            let first = dir.0.join("history.json");
+            let next = dir.0.join("history-next.json");
+            let (line, _) = run_logged("capture-bridge-history", &first, None, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            let (restored, logged) = run_logged("restore", &first, Some(&next), None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            assert!(logged.is_empty(), "{logged:?}");
+            let (restored, logged) = run_logged("restore", &next, None, None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let pushed = "http://localhost:8000/pushed?x=1";
+            let entries = json!([HISTORY_EARLIER, BRIDGE_URL, pushed, format!("{pushed}#frag"), format!("{pushed}#fourth")]);
+            // the snapshot: the URL, then the history op [index, count, acknowledged viewer task]
+            let ops = logged[0]["ops"].as_array().unwrap();
+            assert!(ops.contains(&json!(["u", format!("{pushed}#fourth")])), "{ops:?}");
+            assert!(ops.contains(&json!(["history", 4, 5, 0])), "{ops:?}");
+            let navigate = logged.iter().find(|r| r["op"] == "navigate").expect("navigate request");
+            assert_eq!((&navigate["url"], &navigate["traverse"]), (&json!(HISTORY_EARLIER), &json!(0)), "{navigate}");
+            assert_eq!(navigate["history"], json!({ "entries": entries, "index": 3 }), "{navigate}");
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let history = &image["graph"]["history"];
+            assert_eq!((&history["url"], &history["index"], &history["scrollRestoration"]),
+                (&json!(format!("{pushed}#fourth")), &json!(4), &json!("manual")));
+            // A changed history is refused: by the image check before the page exists, or (an entry of
+            // another origin) by the restored bridge's restoreHistory before any page code runs.
+            let rejects = |pointer: &str, value: Value, bridged: bool| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let invalid = dir.0.join("history-invalid.json");
+                std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
+                let line = if bridged { run_driven("restore", &invalid, None) } else { run("restore", &invalid, None) };
+                assert_eq!(line.trim(), "invalid graph", "{pointer}");
+            };
+            rejects("/graph/history/index", json!(5), false);
+            rejects("/graph/history/url", json!("http://localhost:8000/elsewhere"), false);
+            rejects("/graph/history/scrollRestoration", json!("smooth"), false);
+            rejects("/graph/history/entries/4/3", json!(true), false);
+            rejects("/graph/history/entries/1/2", json!([0]), false);
+            rejects("/graph/history/entries/2/0", json!("http://example.com/pushed"), true);
+            println!("fresh-process history checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        }
+
         // Same-origin frames (task 5da5c) across two fresh-process restores, on a bridge page.
         {
             let first = dir.0.join("frames.json");
@@ -2145,6 +2279,15 @@ mod linux {
                 let mut page = queries_fixture(mode == "capture-bridge-queries");
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("queries save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-history") => {
+                let mut page = history_fixture();
+                verify_history(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("history save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
