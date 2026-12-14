@@ -11,7 +11,8 @@
 // saved scopes were, holding the function expressions whose environment it is (a method in an
 // object literal of its own, or with the other methods using `super` of its home object, which that
 // literal is; a class from its rewritten text, which makes its prototype and members; a scope with
-// const bindings a generator resumed in pass two: task a6bb2); then proxies, bound functions and
+// const bindings a generator resumed in pass two: task a6bb2; one with bindings the source had not
+// initialized, a generator that never declares them: task ad7a0); then proxies, bound functions and
 // settled promises (task a6bb2); then the native
 // objects, whose makers take reflectors, records and prototypes made before; then the lists and
 // declarations, made again for their node and key (task 0f662); a compiled event handler is compiled
@@ -152,7 +153,8 @@
   // `super`, which is the object literal they are made in
   const madeByProgram = new Set();
   records.forEach(entry => {
-    if (entry.type === types.class) madeByProgram.add(entry.prototype);
+    // (a class the page held only through a member has no prototype record: task ad7a0)
+    if (entry.type === types.class && entry.prototype !== null) madeByProgram.add(entry.prototype);
     if (entry.type === types.function && entry.home !== undefined) madeByProgram.add(entry.home);
   });
   records.forEach((entry, id) => {
@@ -222,15 +224,19 @@
       envOrder.push(id);
       const entry = records[id];
       const names = entry.bindings.filter(binding => binding.length === 2).map(([name]) => name);
-      const consts = entry.bindings.filter(binding => binding.length === 3).map(([name]) => name);
+      const consts = entry.bindings.filter(binding => binding[2] === true).map(([name]) => name);
+      // (task ad7a0) bindings the source had not initialized yet: declared after a yield the scope
+      // is never resumed past, so they stay uninitialized
+      const unset = entry.bindings.filter(binding => binding[2] === "uninitialized").map(([name]) => name);
       const body = (entry.strict ? "\"use strict\";" : "") +
         (names.length ? "let " + names.join(", ") + ";\n" : "\n");
       const made = "[($mrtCheckpointValues) => {" + names.map((name, i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") +
         "},\n[" + list(id) + "],\n[" + (children.get(id) || []).map(scope).join(",\n") + "]]";
-      if (!consts.length) return "(() => {" + body + "return " + made + ";\n})()";
+      if (!consts.length && !unset.length) return "(() => {" + body + "return " + made + ";\n})()";
       return "(($mrtCheckpointScope) => { const $mrtCheckpointMade = $mrtCheckpointScope.next().value; " +
         "$mrtCheckpointMade.push($mrtCheckpointScope); return $mrtCheckpointMade; })((function* () {\"$mrtCheckpointScope\";" + body +
-        "const [" + consts.join(", ") + "] = yield " + made + ";\n}).call(this))";
+        (consts.length ? "const [" + consts.join(", ") + "] = " : "") + "yield " + made + ";\n" +
+        (unset.length ? "yield;\nlet " + unset.join(", ") + ";\n" : "") + "}).call(this))";
     }
     const program = "[[" + list("sloppy:" + realm) + "],\n(() => {\"use strict\"; return [" + list("strict:" + realm) + "];})(),\n[" +
       (children.get("root:" + realm) || []).map(scope).join(",\n") + "]]";
@@ -252,7 +258,7 @@
         const entry = records[id];
         if (entry.type === types.class) {
           cells[id] = functions[i];
-          cells[entry.prototype] = getOwnPropertyDescriptor(functions[i], "prototype").value;
+          if (entry.prototype !== null) cells[entry.prototype] = getOwnPropertyDescriptor(functions[i], "prototype").value;
           continue;
         }
         if (entry.home !== undefined) cells[entry.home] = functions[i];
@@ -484,7 +490,7 @@
     if (entry.type === types.environment) {
       setters.get(id)(entry.bindings.filter(binding => binding.length === 2).map(([, v]) => v === null ? undefined : value(v)));
       // (a scope with const bindings, task a6bb2: resumed with their values, which initializes them)
-      if (resumers.has(id)) resumers.get(id).next(entry.bindings.filter(binding => binding.length === 3).map(([, v]) => value(v)));
+      if (resumers.has(id)) resumers.get(id).next(entry.bindings.filter(binding => binding[2] === true).map(([, v]) => value(v)));
       return;
     }
     // (an error's own properties are the saved ones only: task a6bb2; so are a class's, its

@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 15;
+pub const FORMAT_VERSION: u64 = 16;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 12;
 /// The task that adds the JS classes and function forms the writer refuses.
@@ -1489,13 +1489,14 @@ const RESERVED: &[&str] = &[
 ];
 
 /// A binding name the loader can declare with `let` in generated code: an ASCII identifier, not
-/// reserved, not the loader's own.
+/// reserved, not the loader's own but for the `this` binding of a rebuilt call scope (task ad7a0),
+/// which the saved sources of its arrow functions name.
 fn binding_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
         && !RESERVED.contains(&name)
-        && !name.starts_with("$mrtCheckpoint")
+        && (!name.starts_with("$mrtCheckpoint") || name == "$mrtCheckpointThis")
 }
 
 /// Check a list, element map or declaration record's fields (task 0f662), beside its object fields:
@@ -2289,13 +2290,16 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         return Err(invalid());
                     }
                 }
-                // its prototype object: a plain object, made by the class
-                let prototype = reference(&record["prototype"], &|t| t == types::OBJECT)?;
-                let p = &records[prototype];
-                if p.get("brand").is_some() || p.get("port").is_some() || p.get("channel").is_some() ||
-                    realm_of(&p["realm"]).ok() != Some(realm) || !made_objects.insert(prototype)
-                {
-                    return Err(invalid());
+                // its prototype object: a plain object, made by the class; none for a class the page
+                // held only through a member (task ad7a0)
+                if !record["prototype"].is_null() {
+                    let prototype = reference(&record["prototype"], &|t| t == types::OBJECT)?;
+                    let p = &records[prototype];
+                    if p.get("brand").is_some() || p.get("port").is_some() || p.get("channel").is_some() ||
+                        realm_of(&p["realm"]).ok() != Some(realm) || !made_objects.insert(prototype)
+                    {
+                        return Err(invalid());
+                    }
                 }
             }
             types::MEMBER => {
@@ -2384,8 +2388,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let mut names = HashSet::new();
                 for binding in bindings {
                     // [name, value] or [name, value, true] for a const binding (task a6bb2), which
-                    // always has a value
-                    let pair = binding.as_array().filter(|p| p.len() == 2 || (p.len() == 3 && p[2] == true && !p[1].is_null()))
+                    // always has a value, or [name, null, "uninitialized"] for one the source had not
+                    // initialized yet (task ad7a0)
+                    let pair = binding.as_array().filter(|p| p.len() == 2 || (p.len() == 3 &&
+                        ((p[2] == true && !p[1].is_null()) || (p[2] == "uninitialized" && p[1].is_null()))))
                         .ok_or_else(invalid)?;
                     let name = pair[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
                     if !names.insert(name) {

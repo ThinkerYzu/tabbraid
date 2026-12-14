@@ -88,3 +88,35 @@ builtins.parent = { greet() { return "parent"; } };
 builtins.child = { __proto__: builtins.parent, greet() { return "child+" + super.greet(); }, get loud() { return super.greet().toUpperCase(); } };
 builtins.literalComputed = { ["comp" + "uted"]() { return 1; } };
 customElements.define("x-builtin", class extends HTMLElement { constructor() { super(); this.made = true; } });
+// Closures made by calls of methods, accessors, constructors, field initializers and static blocks,
+// arrow functions using their call's `this`, members of classes the page no longer holds, two
+// classes made from one text, and a binding not initialized yet (task ad7a0).
+class Counter {
+  step = 1;
+  bump = () => (this.count += this.step);
+  static made = 0;
+  static { let base = 100; Counter.fromBase = () => base + Counter.made; }
+  constructor(start) {
+    const first = start;
+    this.count = start;
+    this.reset = () => { this.count = first; return this; };
+    Counter.made++;
+  }
+  watch(label) { let calls = 0; return () => label + ":" + (++calls) + ":" + this.count; }
+  get adder() { const self = this; return function (n) { return [self.count + n, this]; }; }
+  static maker() { return () => new this(5); }
+}
+builtins.counter = new Counter(2);
+builtins.watcher = builtins.counter.watch("w");
+builtins.watcher();
+builtins.adder = builtins.counter.adder;
+builtins.maker = Counter.maker();
+builtins.literalClosure = { base: 10, make(n) { let total = n; return () => (total += this.base); } }.make(1);
+builtins.sloppyInLiteral = { m() { return function () { return this; }; } }.m();
+builtins.orphans = (() => {
+  const C = class { twice(n) { return n * 2 + this.k; } get one() { return 1; } };
+  return [C.prototype.twice, Object.getOwnPropertyDescriptor(C.prototype, "one").get];
+})();
+builtins.twins = [0, 1].map(() => class { who() { return "twin"; } });
+builtins.twinMethod = [0, 1].map(() => class { which() { return "second"; } })[1].prototype.which;
+builtins.early = (() => { const read = () => late; return read; let late = 1; })();

@@ -9020,6 +9020,58 @@ NATIVE(DebuggerGlobal_homeObject) {
 #endif
 }
 
+// lexicalThis(environment) in the debugger global (task ad7a0): the `this` of a finished call, for
+// the arrow functions it made that use `this`. Returns [value], "uninitialized" (a derived class's
+// constructor left before super()), or undefined when the scope keeps no `this` (no arrow function
+// or eval in it uses one, or its slot was optimized out) or is not a function call's.
+//
+// `environment` is a Debugger.Environment, whose name lookup refuses `.this`, the binding's name
+// (it is no identifier). Its reserved slot 0 holds its referent (DebuggerEnvironment::ENV_SLOT) as a
+// private pointer: a DebugEnvironmentProxy whose target is the call's CallObject (class "Call"),
+// where the engine keeps `.this` as a plain binding when a closure uses it. Both layouts are the
+// pinned engine's; the built-ins fixture checks them.
+NATIVE(DebuggerGlobal_lexicalThis) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* wrapper = args.get(0).isObject() ? &args[0].toObject() : nullptr;
+  if (!wrapper || strcmp(JS::GetClass(wrapper)->name, "Environment") != 0 || JSCLASS_RESERVED_SLOTS(JS::GetClass(wrapper)) < 2) {
+    JS_ReportErrorASCII(cx, "lexicalThis: not a Debugger.Environment");
+    return false;
+  }
+  JS::Value slot = JS::GetReservedSlot(wrapper, 0);
+  if (slot.isUndefined()) return true;
+  JSObject* referent = static_cast<JSObject*>(slot.toPrivate());
+  if (js::IsProxy(referent)) referent = js::GetProxyTargetObject(referent);
+  if (!referent || strcmp(JS::GetClass(referent)->name, "Call") != 0) return true;
+  JS::RootedObject env(cx, referent);
+  JS::RootedValue value(cx);
+  {
+    JSAutoRealm ar(cx, env);
+    JS::RootedString name(cx, JS_AtomizeAndPinString(cx, ".this"));
+    if (!name) return false;
+    JS::RootedId id(cx, JS::PropertyKey::fromPinnedString(name));
+    bool found = false;
+    if (!JS_HasOwnPropertyById(cx, env, id, &found)) return false;
+    if (!found) return true;
+    if (!JS_GetPropertyById(cx, env, id, &value)) return false;
+  }
+  // (a slot no closure reads is optimized out: as if there were none)
+  if (value.isMagic() && value.whyMagic() != JS_UNINITIALIZED_LEXICAL) return true;
+  if (value.isMagic()) {
+    JSString* text = JS_NewStringCopyZ(cx, "uninitialized");
+    if (!text) return false;
+    args.rval().setString(text);
+    return true;
+  }
+  if (!JS_WrapValue(cx, &value)) return false;
+  JS::RootedValueArray<1> items(cx);
+  items[0].set(value);
+  JSObject* array = JS::NewArrayObject(cx, items);
+  if (!array) return false;
+  args.rval().setObject(*array);
+  return true;
+}
+
 // isDefined(object, name) in the debugger global: whether `object` (of another compartment) already
 // has an own property `name`, without calling its resolve hook. The checkpoint's bootstrap table
 // walks only the globals that exist, so it never makes a lazily created one.
@@ -9066,6 +9118,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "promiseHandled", DebuggerGlobal_promiseHandled, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "homeObject", DebuggerGlobal_homeObject, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "lexicalThis", DebuggerGlobal_lexicalThis, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||

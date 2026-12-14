@@ -221,6 +221,22 @@ mod linux {
               if (!classThrew) fail("class called without new");
               if (b.child.greet() !== "child+parent" || b.child.loud !== "PARENT" || b.literalComputed.computed() !== 1) fail("object-literal methods");
               if (document.createElement("x-builtin").made !== true) fail("custom element class");
+              // closures of methods and classes, arrow functions using `this` (task ad7a0)
+              const c = b.counter;
+              if (!(c instanceof Counter) || c.bump() !== c.count || c.reset() !== c || c.count !== 2) fail("field and constructor closures");
+              const watched = b.watcher().split(":");
+              if (watched[0] !== "w" || Number(watched[1]) < 2 || watched[2] !== "2") fail("method closure " + watched);
+              const [sum, adderThis] = (0, b.adder)(3);
+              if (sum !== 5 || adderThis !== undefined) fail("accessor closure");
+              const fresh = b.maker();
+              if (!(fresh instanceof Counter) || fresh.count !== 5 || Counter.fromBase() !== 100 + Counter.made) fail("static closures");
+              const total = b.literalClosure();
+              if (total % 10 !== 1 || total < 11 || (0, b.sloppyInLiteral)() !== globalThis) fail("object-literal method closures");
+              if (b.orphans[0].call({ k: 1 }, 4) !== 9 || b.orphans[1]() !== 1 || b.twinMethod() !== "second") fail("members of classes not held");
+              if (b.twins[0] === b.twins[1] || new b.twins[0]().who() !== "twin" || b.twins[1].prototype.who === b.twins[0].prototype.who) fail("classes made from one text");
+              let early = false;
+              try { b.early(); } catch (error) { early = error instanceof ReferenceError; }
+              if (!early) fail("binding not initialized");
               const free = b.holder.bump();
               if (b.free !== undefined && free !== b.free + 1) fail("let beside const " + free);
               b.free = free;
@@ -1044,13 +1060,17 @@ mod linux {
             // JS state the realm walk cannot save yet, reached from a global (task ad7a0)
             ("checkpointRoot.held = class { #secret = 1; };", "unsupported JS state: class with private elements (task ad7a0)"),
             ("checkpointRoot.held = class { [String(1)] = 1; };", "unsupported JS state: class field with a computed key (task ad7a0)"),
-            ("checkpointRoot.held = (() => { let C = class { m() {} }; const m = C.prototype.m; C = null; return m; })();",
-             "unsupported JS state: method of a class the page does not hold (task ad7a0)"),
+            ("checkpointRoot.held = (() => { const C = class { m() { return super.x; } }; const m = C.prototype.m; \
+              delete C.prototype.m; checkpointRoot.c = C; return m; })();",
+             "unsupported JS state: method using super taken out of its class (task ad7a0)"),
+            ("checkpointRoot.held = new (class { #p = 1; m() { return () => this.#p; } })().m();",
+             "unsupported JS state: closure using its class's private names (task ad7a0)"),
             ("checkpointRoot.held = (() => { const o = {}; class C { #x = 1; static make() { return new C(); } } \
               const c = C.make(); Object.setPrototypeOf(c, o); return c; })();", "unsupported JS state: private field or method"),
-            ("checkpointRoot.held = (() => { const f = () => late; return f; let late; })();", "uninitialized binding late"),
-            ("checkpointRoot.held = (function () { return () => this; })();", "arrow function using this or arguments"),
-            ("var held = { m() { return () => 1; } }.m();", "closure of a method or class (task ad7a0)"),
+            // (refused for good, task ad7a0)
+            ("checkpointRoot.held = (function () { return () => arguments; })();", "unsupported JS state: arguments object of a call"),
+            ("var held = { m() { return () => super.x; } }.m();",
+             "unsupported JS state: arrow function using arguments, super, new.target or eval inside a function or method"),
             // (task a6bb2) what waits on the scheduling of resumed work (task 06b7b)
             ("checkpointRoot.held = new Promise(() => {});", "unsupported JS state: pending Promise (task 06b7b)"),
             ("checkpointRoot.held = (function* () { yield 1; })();", "unsupported JS state: suspended Generator (task 06b7b)"),

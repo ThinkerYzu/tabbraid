@@ -19,7 +19,10 @@
 // arrays, DataViews, dates, regular expressions, JS errors, primitive wrappers, unique symbols,
 // settled promises, bound functions, scripted proxies, methods written with method syntax (with
 // the home object of one using `super`), and classes and their members (classes.js); a symbol or
-// BigInt is a value, and a const binding is marked as one. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
+// BigInt is a value, and a const binding is marked as one. Since task ad7a0 also closures made by
+// calls of methods and classes, the `this` of a call its arrow functions use (lexicalThis, as a
+// binding their saved source names), a binding not initialized yet, and a member of a class the page
+// no longer holds (its class made again from its text). Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
@@ -978,15 +981,29 @@
           saved = placeholderKey(source, "$mrtCheckpointKey" + ids.get(object));
           method = saved === null ? null : methodForm(saved);
         }
+        // (an arrow function using `super` parses only in its method: refused for good below)
+        if (object.isArrowFunction && /\bsuper\b/.test(source)) throw new Error(ARROW_RELATIVES);
         if (!method || method === "computed") throw later("method or accessor function " + object.name);
       }
+      // (a closure that names its class's private names would parse only inside that class)
+      if (usesPrivateName(source)) throw later("closure using its class's private names");
       const env = environment(object.environment, scriptStrict(object.script), realm.index);
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       // `this` and its relatives in an arrow function come from the enclosing function, which is
-      // not restored as a function: refuse them under one.
-      if (object.isArrowFunction && /\b(this|arguments|super)\b|\bnew\s*\.\s*target\b|\beval\b/.test(source) &&
-          underFunction(object.environment)) {
-        throw later("arrow function using this or arguments");
+      // not restored as a function. Since task ad7a0 `this` is that call's, kept by its rebuilt scope
+      // as a binding the saved source names instead; the others are refused for good.
+      if (object.isArrowFunction && underFunction(object.environment)) {
+        if (/\b(arguments|super)\b|\bnew\s*\.\s*target\b|\beval\b/.test(source)) {
+          throw new Error(ARROW_RELATIVES);
+        }
+        const replaced = replaceLexicalThis(source);
+        if (replaced === null) throw later("arrow function source");
+        if (replaced !== source) {
+          let bound = false;
+          for (let e = env; e !== null && !bound; e = records[e].parent) bound = records[e].bindings.some(([name]) => name === THIS_BINDING);
+          if (!bound) throw later("arrow function using this without its call's this");
+          saved = replaced;
+        }
       }
       // Strictness is inferred from directives; check it where the engine tells (ordinary functions).
       if (!object.isArrowFunction && !object.isAsyncFunction && !object.isGeneratorFunction && !method) {
@@ -1050,6 +1067,84 @@
         url: script.url, proto: value(object.proto), extensible: object.isExtensible(), props: properties(object) };
     }
 
+    // Whether a function's or method's source names a private name (`this.#x`, `#x in o`) of a class
+    // it is not in itself (task ad7a0). One that does not parse alone does not count: it is refused
+    // as it is.
+    function usesPrivateName(source) {
+      if (!source.includes("#")) return false;
+      let program = null;
+      for (const text of ["(\n" + source + "\n)", "({\n" + source + "\n})"]) {
+        try {
+          program = Reflect.parse(text);
+          break;
+        } catch {}
+      }
+      // (Reflect.parse gives a private name as an Identifier whose name starts with "#")
+      const isPrivate = node => node && node.type === "Identifier" && String(node.name).startsWith("#");
+      let found = false;
+      const visit = (node, declared) => {
+        if (found || !node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          node.forEach(n => visit(n, declared));
+          return;
+        }
+        if (isPrivate(node)) {
+          if (!declared.has(node.name)) found = true;
+          return;
+        }
+        if (node.type === "ClassStatement" || node.type === "ClassExpression") {
+          // (a class in it declares its own)
+          const inner = new Set(declared);
+          for (const member of node.body) if (isPrivate(member.name)) inner.add(member.name.name);
+          for (const k of Object.keys(node)) if (k !== "loc") visit(node[k], inner);
+          return;
+        }
+        for (const k of Object.keys(node)) if (k !== "loc") visit(node[k], declared);
+      };
+      visit(program, new Set());
+      return found;
+    }
+
+    // `source`, an arrow function, with each `this` of its own (not of a function, method, class
+    // field or static block in it) replaced by THIS_BINDING (task ad7a0); `source` itself when it
+    // has none, null when it does not parse.
+    function replaceLexicalThis(source) {
+      let expression;
+      try {
+        expression = Reflect.parse("(\n" + source + "\n)").body[0].expression;
+      } catch {
+        return null;
+      }
+      const starts = [0];
+      for (let i = 0; i < source.length; i++) if (source[i] === "\n") starts.push(i + 1);
+      const offset = position => starts[position.line - 2] + position.column - 1;
+      const found = [];
+      const visit = node => {
+        if (Array.isArray(node)) {
+          node.forEach(visit);
+          return;
+        }
+        if (!node || typeof node !== "object" || typeof node.type !== "string") return;
+        if (node.type === "ThisExpression") {
+          found.push([offset(node.loc.start), offset(node.loc.end)]);
+          return;
+        }
+        if (node.type === "FunctionExpression" || node.type === "FunctionDeclaration") return;
+        if (node.type === "ClassStatement" || node.type === "ClassExpression") {
+          // (its heritage and computed keys are evaluated where the class is; its members are not)
+          visit(node.superClass);
+          for (const member of node.body) if (member.name && member.name.type === "ComputedName") visit(member.name);
+          return;
+        }
+        for (const key of Object.keys(node)) if (key !== "loc") visit(node[key]);
+      };
+      visit(expression.body);
+      if (found.some(([start, end]) => source.slice(start, end) !== "this")) return null;
+      let text = source;
+      for (const [start, end] of found.sort((a, b) => b[0] - a[0])) text = text.slice(0, start) + THIS_BINDING + text.slice(end);
+      return text;
+    }
+
     // `source`, a method with a computed key, with the key replaced by the string `key` (task a6bb2);
     // null if it cannot be.
     function placeholderKey(source, key) {
@@ -1084,19 +1179,9 @@
       let start = object.script.sourceStart;
       if (text.slice(start, start + source.length) !== source) start = text.lastIndexOf(source, start);
       if (start < 0) throw later("class source");
-      // the class's own scopes: a hidden one, its class body and its name's, as the engine made them
-      const id = Reflect.parse("(\n" + source + "\n)").body[0].expression.id;
-      let outer = object.environment, body = null, named = false;
-      for (let i = 0; i < 4 && outer && outer.type === "declarative" && outer.scopeKind !== "global"; i++) {
-        const names = outer.scopeKind === "lexical" ? outer.names() : null;
-        if (outer.scopeKind === "class body" && !body) body = outer;
-        else if (names && !names.length && !body) {}
-        else if (names && id && !named && names.length === 1 && names[0] === id.name && outer.getVariable(names[0]) === object) named = true;
-        else break;
-        outer = outer.parent;
-      }
-      classSpans.push({ id: ids.get(object), source: object.script.source, start, end: start + source.length, offsets: rewritten.offsets,
-        body });
+      const { outer, body } = classScopes(object.environment, source, object);
+      classSpans.push({ id: ids.get(object), cls: object, source: object.script.source, start, end: start + source.length,
+        offsets: rewritten.offsets, body });
       const env = environment(outer, scriptStrict(object.script), realm.index);
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       const result = { type: types.class, source: rewritten.source, members: rewritten.members, env, strict, prototype: null,
@@ -1110,6 +1195,71 @@
       return result;
     }
 
+    // A class's own scopes from `env` outward: a hidden empty one, its class body and its name's (whose
+    // binding is `cls`, when known), as the engine made them. Returns the scope outside them, in which
+    // the class is evaluated again, and the class body scope or null.
+    function classScopes(env, source, cls) {
+      const id = Reflect.parse("(\n" + source + "\n)").body[0].expression.id;
+      let outer = env, body = null, named = false;
+      for (let i = 0; i < 4 && outer && outer.type === "declarative" && outer.scopeKind !== "global"; i++) {
+        const names = outer.scopeKind === "lexical" ? outer.names() : null;
+        if (outer.scopeKind === "class body" && !body) body = outer;
+        else if (names && !names.length && !body) {}
+        else if (names && id && cls && !named && names.length === 1 && names[0] === id.name && outer.getVariable(names[0]) === cls) named = true;
+        else break;
+        outer = outer.parent;
+      }
+      return { outer, body };
+    }
+
+    // A class the page no longer holds, made again from its text for a member it holds (task ad7a0):
+    // its scope is the member's outside the class's own; it has no saved prototype or properties
+    // (the loader leaves both as evaluating the text made them, but for its members, which the page
+    // reaches only through the member: the class and its prototype get no own properties). One per
+    // class text and scope.
+    const phantoms = new Map();
+    function phantomClass(object) {
+      const script = object.script;
+      const span = isClassMember(script) && memberStarts.get(script.source).get(script.sourceStart);
+      if (!span) throw later("method of a class the page does not hold");
+      const source = script.source.text.slice(span[0], span[1]);
+      if (source.length > limits.source) throw new Error("function source too long");
+      const rewritten = classes.rewrite(source);
+      if (rewritten.error) throw later(rewritten.error);
+      const index = rewritten.offsets.indexOf(script.sourceStart - span[0]);
+      if (index < 0) throw later("class member");
+      const { outer } = classScopes(object.environment, source, null);
+      const realm = realmOf(object);
+      const key = [span[0], realm.index].join(" ");
+      let known = (phantoms.get(script.source) || []).find(p => p.key === key && p.outer === outer);
+      if (!known) {
+        const env = environment(outer, scriptStrict(script), realm.index);
+        const strict = env === null ? scriptStrict(script) : records[env].strict;
+        const fnProto = own(own(realm.global, "Function"), "prototype");
+        const record = { type: types.class, source: rewritten.source, members: rewritten.members, env, strict, prototype: null,
+          proto: value(fnProto), extensible: true, props: [] };
+        if (realm.index) record.realm = realm.index;
+        known = { key, outer, id: add(record) };
+        if (!phantoms.has(script.source)) phantoms.set(script.source, []);
+        phantoms.get(script.source).push(known);
+      }
+      return { cls: known.id, index };
+    }
+
+    // Whether `member` is a method, getter or setter of class `cls` as it now is: an own property of
+    // the class or its prototype (read through descriptors: no page code runs).
+    function memberOf(cls, member) {
+      const proto = own(cls, "prototype");
+      for (const holder of [cls, proto]) {
+        if (!(holder instanceof Debugger.Object)) continue;
+        for (const name of holder.getOwnPropertyNames().concat(holder.getOwnPropertySymbols())) {
+          const desc = holder.getOwnPropertyDescriptor(name);
+          if (desc.value === member || desc.get === member || desc.set === member) return true;
+        }
+      }
+      return false;
+    }
+
     // Whether `script` is a method, getter or setter of a class in its source: where a member's
     // parameters start in a class of the source's text, parsed once per source. (A member's scope is
     // its class body only when the class has one, for fields or private names.)
@@ -1117,7 +1267,9 @@
     function isClassMember(script) {
       const source = script.source;
       if (!memberStarts.has(source)) {
-        const starts = new Set();
+        // (a member's start -> its class's [start, end] in the text, the innermost class: task ad7a0)
+        const starts = new Map();
+        const classes = [];
         const text = source.text;
         if (/\bclass\b/.test(text)) {
           let program = null;
@@ -1133,8 +1285,13 @@
               return;
             }
             if (!node || typeof node !== "object") return;
-            if (node.type === "ClassMethod" && node.name && node.name.loc) starts.add(text.indexOf("(", offset(node.name.loc.end)));
+            if (node.type === "ClassMethod" && node.name && node.name.loc) {
+              starts.set(text.indexOf("(", offset(node.name.loc.end)), classes[classes.length - 1]);
+            }
+            const isClass = (node.type === "ClassStatement" || node.type === "ClassExpression") && node.loc;
+            if (isClass) classes.push([offset(node.loc.start), offset(node.loc.end)]);
             for (const key of Object.keys(node)) if (key !== "loc") visit(node[key]);
+            if (isClass) classes.pop();
           };
           visit(program);
         }
@@ -1160,6 +1317,18 @@
         const [id, object] = pendingMembers[i];
         const at = object.script.sourceStart;
         let found = classSpans.filter(span => span.source === object.script.source && span.start <= at && at < span.end);
+        // (task ad7a0) a member using `super` reaches its class through its home object: the class
+        // itself for a static member, else the prototype its class's `prototype` names
+        if (!found.length && /\bsuper\b/.test(Function.prototype.toString.call(object.unsafeDereference()))) {
+          const home = debuggee(homeObject(object.unsafeDereference()));
+          const ctor = home instanceof Debugger.Object ? (home.isClassConstructor ? home : own(home, "constructor")) : undefined;
+          if (ctor instanceof Debugger.Object && ctor.isClassConstructor && !ids.has(ctor) &&
+              (ctor === home || own(ctor, "prototype") === home)) {
+            reference(ctor);
+            progress = true;
+            continue;
+          }
+        }
         if (!found.length) {
           let scope = object.environment;
           if (scope && scope.type === "declarative" && scope.scopeKind === "class body") scope = scope.parent;
@@ -1174,8 +1343,11 @@
         // (the innermost class; one text made more than one class: the one of this class body)
         const size = Math.min(...found.map(span => span.end - span.start));
         found = found.filter(span => span.end - span.start === size);
+        // (task ad7a0) the class whose member it still is, of those one text made; none: a class the
+        // page does not hold, made again for it once the walk is done
+        found = found.filter(span => memberOf(span.cls, object));
         if (found.length > 1) found = found.filter(span => span.body === object.environment);
-        if (found.length !== 1) throw later("method of a class made more than once");
+        if (found.length !== 1) continue;
         const index = found[0].offsets.indexOf(at - found[0].start);
         if (index < 0) throw later("class member");
         Object.assign(records[id], { cls: found[0].id, index });
@@ -1281,10 +1453,36 @@
       }
       if (!expression || (expression.type !== "FunctionExpression" && expression.type !== "ArrowFunctionExpression")) {
         expression = parse("(" + body + ")");
-        if (!expression || expression.type !== "ArrowFunctionExpression") throw later("closure of a method or class");
+        if (!expression || expression.type !== "ArrowFunctionExpression") expression = methodCallee(script, body, parse);
       }
       callees.set(script, expression);
       return expression;
+    }
+
+    // The call scope of a method, getter, setter or class constructor, whose script starts at its
+    // parameters, or of a class's field initializer or static block, whose script is the field or the
+    // block (task ad7a0): a FunctionExpression node for callee(), which rebuilds it as any function's
+    // scope. `classCode` marks a class's, which is strict whatever its directives; its text is not
+    // parsed, since it may name private names, which parse only in their own class. Throws for any
+    // other text.
+    function methodCallee(script, body, parse) {
+      const classCode = { type: "FunctionExpression", body: { type: "BlockStatement", body: [] }, classCode: true };
+      if (isClassMember(script)) return classCode;
+      // an object literal's method or accessor (async or a generator too)
+      for (const prefix of ["", "async ", "*", "async *"]) {
+        const expression = parse("({\n" + prefix + "m" + body + "\n})");
+        const property = expression && expression.type === "ObjectExpression" && expression.properties[0];
+        if (property && property.type === "Property" && property.value.type === "FunctionExpression") {
+          return { type: "FunctionExpression", body: property.value.body, classCode: false };
+        }
+      }
+      // a field initializer or a static block, whose scope gives `this` as a method's does
+      if (/^(static\s*\{|[^({]*=)/.test(body)) {
+        const expression = parse("(class {\n" + body.replace(/#/g, "_") + "\n})");
+        const member = expression && expression.type === "ClassExpression" && expression.body.length === 1 && expression.body[0];
+        if (member && (member.type === "ClassField" || member.type === "StaticClassBlock")) return classCode;
+      }
+      throw later("closure of a method or class");
     }
 
     function isLoaderScope(body) {
@@ -1295,7 +1493,8 @@
 
     function calleeStrict(env) {
       const expression = callee(env);
-      return !!expression && expression.body.type === "BlockStatement" && directive(expression.body.body);
+      // (a class's code is strict: task ad7a0)
+      return !!expression && (!!expression.classCode || (expression.body.type === "BlockStatement" && directive(expression.body.body)));
     }
 
     // Whether a non-arrow function encloses `env`: it gives `this`, `arguments` and `new.target`.
@@ -1309,8 +1508,15 @@
 
     // The record of a function's environment, or null at the global level. Empty scopes are
     // skipped: a restored function gets scopes with the same bindings, not the same scope objects.
+    // (task ad7a0) a class body scope, between a member's scope and its class's: the Debugger lists
+    // none of its bindings (private names, the field initializers), so it is empty here.
     const allowedScopes = new Set(["function", "function body var", "lexical", "catch", "named lambda",
-      "strict named lambda", "function lexical", "eval", "strict eval"]);
+      "strict named lambda", "function lexical", "eval", "strict eval", "class body"]);
+    // The binding a rebuilt function scope gives the arrow functions that used its `this` (task ad7a0).
+    const THIS_BINDING = "$mrtCheckpointThis";
+    // (refused for good, task ad7a0: the rebuilt scope of the call is no function or method, so it
+    // has no arguments, home object, new.target or direct eval of that call's)
+    const ARROW_RELATIVES = "arrow function using arguments, super, new.target or eval inside a function or method";
     const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
     // (task 5da5c) `realm`: the window whose functions close over it; a scope is one window's.
     function environment(env, topStrict, realm) {
@@ -1331,12 +1537,19 @@
             (bound.missingArguments || bound.optimizedOut)) {
           return false;
         }
-        throw later("arguments object");
+        // (refused for good, task ad7a0: a sloppy function's arguments object shares its slots with
+        // the call's parameters, which no rebuilt scope can do)
+        throw new Error("arguments object of a call");
       });
+      if (env.scopeKind === "class body" && names.length) throw later("class body binding");
+      // (task ad7a0) a function call's `this`, kept because an arrow function or eval uses it
+      const callThis = env.scopeKind === "function" ? lexicalThis(env) : undefined;
+      if (callThis === "uninitialized") throw new Error("this of a derived class's constructor before super()");
+      if (callThis !== undefined && names.includes(THIS_BINDING)) throw new Error("binding name " + THIS_BINDING);
       const parent = environment(env.parent, topStrict, realm);
       const strict = (parent === null ? topStrict : records[parent].strict) || calleeStrict(env);
       // An empty scope is left out unless it makes its functions strict.
-      if (!names.length && strict === (parent === null ? topStrict : records[parent].strict)) {
+      if (!names.length && callThis === undefined && strict === (parent === null ? topStrict : records[parent].strict)) {
         envIds.set(env, parent);
         return parent;
       }
@@ -1346,15 +1559,18 @@
       const id = add(result);
       envIds.set(env, id);
       result.bindings = names.map(name => {
-        if (!identifier.test(name) || name.startsWith("$mrtCheckpoint")) throw later("binding name " + name);
+        // (a restored scope's `this` binding, task ad7a0, is an ordinary one)
+        if (!identifier.test(name) || (name.startsWith("$mrtCheckpoint") && name !== THIS_BINDING)) throw later("binding name " + name);
         const bound = env.getVariable(name);
         if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
-          if (bound.uninitialized) throw later("uninitialized binding " + name);
+          // (task ad7a0) a binding not initialized yet: declared where the rebuilt scope never runs
+          if (bound.uninitialized) return [name, null, "uninitialized"];
           return [name, null];  // optimized out: no closure reads it
         }
         // (a named function expression's own name is immutable, not const: restored as before)
         return isConst(env, name, bound) && !env.scopeKind.endsWith("named lambda") ? [name, value(bound), true] : [name, value(bound)];
       });
+      if (callThis !== undefined) result.bindings.push([THIS_BINDING, value(debuggee(callThis[0]))]);
       return id;
     }
 
@@ -1760,14 +1976,27 @@
           return false;
         });
       }
+      // (task ad7a0) once nothing else resolves them, the members whose class the page no longer
+      // holds: their class made again from its text (whose scope may reach more of the page). One
+      // using `super` is a member taken out of its class, whose `super` would then name another object.
+      if (!progress && pendingMembers.length) {
+        for (const [id, object] of pendingMembers.splice(0)) {
+          if (/\bsuper\b/.test(Function.prototype.toString.call(object.unsafeDereference()))) {
+            throw later("method using super taken out of its class");
+          }
+          Object.assign(records[id], phantomClass(object));
+        }
+        progress = true;
+      }
     }
-    // (task a6bb2) a member whose class the page no longer holds cannot be made again
-    if (pendingMembers.length) throw later("method of a class the page does not hold");
+
     // (task a6bb2) a home object is made as the object literal of its methods: a plain object no class
     // made, whose methods share one scope
     const homes = new Map();
     for (const record of records) {
-      if (record && record.type === types.class && records[record.prototype].type !== types.object) throw later("class prototype");
+      if (record && record.type === types.class && record.prototype !== null && records[record.prototype].type !== types.object) {
+        throw later("class prototype");
+      }
       if (!record || record.type !== types.function || record.home === undefined) continue;
       const home = records[record.home];
       if (home.type !== types.object || home.brand || home.port || home.channel || records.some(r => r && r.type === types.class && r.prototype === record.home)) {
@@ -1825,12 +2054,13 @@
         }
       }
     }
-    // (task a6bb2) A scope with const bindings is made again as a generator, whose own `arguments`
-    // an arrow function in it would see.
+    // (task a6bb2) A scope with const bindings, or since task ad7a0 one not initialized yet, is made
+    // again as a generator, whose own `arguments` an arrow function in it would see (refused for good:
+    // such an arrow is outside any function, where `arguments` is only a global's name).
     for (const [id, source] of argumentArrows) {
       for (let e = records[id].env; e !== null; e = records[e].parent) {
         if (records[e].bindings.some(binding => binding.length === 3)) {
-          throw later("arrow function using arguments in a scope with const bindings");
+          throw new Error("arrow function naming arguments in a scope with const or uninitialized bindings");
         }
       }
     }
