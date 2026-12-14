@@ -33,7 +33,7 @@
       const fresh = bootstrapTable(dbg, global, seeds.concat(lazy), lazy).hashes;
       if (lazy.some(name => fresh[name] !== hashes[name])) return "bootstrap";
     }
-    for (const [source, kind, key, derived] of sources) {
+    for (const [source, kind, key, derived, stampArgs] of sources) {
       // (a class, task a6bb2: text whose evaluation runs no page code, with the saved members; one
       // with private elements, task ad7a0, is also safe to construct while the loader stamps, and is
       // saved as derived or not as its text says)
@@ -41,6 +41,11 @@
         const members = classes.members(source);
         if (!members || JSON.stringify(members) !== JSON.stringify(key)) return "source";
         if ((members.privates ? members.privates.derived : null) !== derived) return "source";
+        // (task 602f2) and its stamping arguments are those its constructor's parameters take (keys
+        // compared sorted: the image's JSON has them sorted)
+        const sorted = v => JSON.stringify(v, (k, x) => x && typeof x === "object" && !Array.isArray(x) ?
+          Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x);
+        if (sorted(members.privates ? members.privates.args : null) !== sorted(stampArgs)) return "source";
         continue;
       }
       let program;

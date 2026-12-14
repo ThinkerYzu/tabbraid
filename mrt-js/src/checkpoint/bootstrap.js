@@ -53,8 +53,13 @@
     return typeof key === "symbol" ? "@@" + String(key.description) : JSON.stringify(key);
   }
 
+  // (task 602f2) Namespaces whose constructors are seeds of their own: Intl.NumberFormat and its
+  // prototype's methods, Temporal.PlainDate's, which the objects they make reach.
+  const namespaces = new Set(["Intl", "Temporal"]);
+
   // Fingerprint lines for `object`'s own properties. Returns its object values with their paths,
-  // each marked for expansion when it is a seed's `prototype`.
+  // each marked for expansion when it is a seed's `prototype` (or a namespace's constructor or its
+  // `prototype`, task 602f2).
   function walk(object, path, lines) {
     if (object.isProxy) {
       lines.push(JSON.stringify(path) + " proxy");
@@ -73,7 +78,9 @@
       if ("value" in desc) {
         own.push(" " + keyText(key) + " " + flags + " " + tag(desc.value));
         if (typeof key === "string" && desc.value instanceof Debugger.Object) {
-          found.push([path.concat([key]), desc.value, path.length === 1 && key === "prototype"]);
+          const namespaced = namespaces.has(path[0]) &&
+            ((path.length === 1 && desc.value.callable) || (path.length === 2 && key === "prototype"));
+          found.push([path.concat([key]), desc.value, (path.length === 1 && key === "prototype") || namespaced]);
         }
       } else {
         own.push(" " + keyText(key) + " " + flags + " get " + tag(desc.get) + " set " + tag(desc.set));

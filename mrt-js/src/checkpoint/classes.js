@@ -17,13 +17,15 @@
 // Private elements (task ad7a0): a class with any is made so the loader can construct its instances
 // again without running page code, with globalThis.$mrtCheckpointStamping set: each instance field
 // initializer E becomes `globalThis.$mrtCheckpointStamping ? void 0 : (E)`, an explicit constructor
-// (whose parameters must be plain names) starts with `if (globalThis.$mrtCheckpointStamping) return;`
+// (since task 602f2 with any parameters: the loader passes arguments that run none of their defaults
+// or patterns, `privates.args`) starts with `if (globalThis.$mrtCheckpointStamping) return;`
 // (`{ super(); return; }` in a derived class), static private fields lose their initializers, and
 // two static methods are appended: $mrtCheckpointPrivate(o, v), which assigns the instance private
 // fields of `o` from `v` in order, and $mrtCheckpointStatic(v), the static ones of the class.
-// rewrite() returns them as `privates`: {fields, statics, elements, derived}, the instance private
+// rewrite() returns them as `privates`: {fields, statics, elements, derived, args}, the instance private
 // fields, the static private fields, the instance private names (accessors and fields, as the engine
-// lists them on an instance) and whether the class had a heritage; members() accepts exactly these
+// lists them on an instance), whether the class had a heritage and the stamping arguments (stampArgs,
+// task 602f2); members() accepts exactly these
 // shapes and returns the same `privates` on its result's `privates` property.
 (() => {
   const PLACEHOLDER = "$mrtCheckpointKey";
@@ -87,7 +89,7 @@
     let placeholders = 0;
     // (task ad7a0) a class with private elements: what its instances and the class itself hold
     const stamped = hasPrivate(expression);
-    const privates = { fields: [], statics: [], elements: [], derived: !!expression.superClass };
+    const privates = { fields: [], statics: [], elements: [], derived: !!expression.superClass, args: [] };
     const accessors = [];
     let fieldKeys = 0;
     for (const member of expression.body) {
@@ -101,9 +103,9 @@
         if (key === "constructor" && !member.static && member.kind === "method") {
           if (stamped) {
             const fn = member.body;
-            if (fn.params.some(p => p.type !== "Identifier") || (fn.rest && fn.rest.type !== "Identifier") || fn.defaults.some(d => d)) {
-              return { error: "class with private elements whose constructor has default or destructured parameters" };
-            }
+            // (task 602f2) its parameters get arguments that run none of their defaults or patterns
+            privates.args = stampArgs(fn);
+            if (!privates.args) return { error: "class with private elements whose constructor has a computed key in a parameter pattern" };
             const at = offset(fn.body.loc.start) + 1;
             edits.push([at, at, " if (" + FLAG + ") " + (privates.derived ? "{ super(); return; }" : "return;")]);
           }
@@ -185,7 +187,7 @@
     let placeholders = 0;
     // (task ad7a0) a class with private elements: the shapes rewrite() gives it, and its helpers
     const stamped = hasPrivate(expression);
-    const privates = { fields: [], statics: [], elements: [], derived: !!expression.superClass };
+    const privates = { fields: [], statics: [], elements: [], derived: !!expression.superClass, args: [] };
     const accessors = [];
     const helpersSeen = [];
     const isVoid = node => node && node.type === "UnaryExpression" && node.operator === "void" && node.argument.type === "Literal" &&
@@ -213,6 +215,7 @@
         }
         if (key === "constructor" && !member.static && member.kind === "method") {
           if (stamped && !stampedConstructor(member.body, privates.derived)) return null;
+          if (stamped && !(privates.args = stampArgs(member.body))) return null;
           continue;
         }
         list.push([!!member.static, member.kind, key]);
@@ -262,7 +265,6 @@
   // (task ad7a0): plain parameters, and first `if (FLAG) return;`, or `{ super(); return; }` in a
   // derived class.
   function stampedConstructor(fn, derived) {
-    if (fn.params.some(p => p.type !== "Identifier") || (fn.rest && fn.rest.type !== "Identifier") || fn.defaults.some(d => d)) return false;
     const first = fn.body.type === "BlockStatement" && fn.body.body[0];
     if (!first || first.type !== "IfStatement" || !isFlag(first.test) || first.alternate) return false;
     const isReturn = node => node && node.type === "ReturnStatement" && !node.argument;
@@ -270,6 +272,52 @@
     const block = first.consequent.type === "BlockStatement" && first.consequent.body;
     return !!block && block.length === 2 && block[0].type === "ExpressionStatement" && block[0].expression.type === "CallExpression" &&
       block[0].expression.callee.type === "Super" && block[0].expression.arguments.length === 0 && isReturn(block[1]);
+  }
+
+  // The arguments the loader constructs a class with private elements with while it stamps (task
+  // 602f2), as a template: 0 for a name, an array or an object (own keys, made with defineProperty) for
+  // a pattern. None is undefined, so no default runs, and a pattern finds every key it reads on the
+  // template itself, before any page property exists. A rest parameter that is an array pattern takes
+  // its elements' templates as further arguments. Null for a computed key in a pattern, whose key is
+  // the page's code, or an object pattern as a rest parameter.
+  function stampArgs(fn) {
+    let ok = true;
+    const template = node => {
+      if (!node) return 0;
+      switch (node.type) {
+      case "Identifier": return 0;
+      case "AssignmentExpression": return template(node.left);
+      case "ArrayPattern": return node.elements.flatMap(element => {
+        if (element && element.type === "SpreadExpression") {
+          if (element.expression.type === "ArrayPattern") return template(element.expression);
+          if (element.expression.type !== "Identifier") ok = false;
+          return [];
+        }
+        return [template(element)];
+      });
+      case "ObjectPattern": {
+        const object = {};
+        for (const property of node.properties) {
+          if (property.type === "SpreadExpression") continue;
+          const key = property.key;
+          if (property.type !== "Property" || key.type === "ComputedName" ||
+              !(key.type === "Identifier" || (key.type === "Literal" && (typeof key.value === "string" || typeof key.value === "number")))) {
+            ok = false;
+            continue;
+          }
+          Object.defineProperty(object, key.type === "Identifier" ? key.name : String(key.value),
+            { value: template(property.value), enumerable: true, writable: true, configurable: true });
+        }
+        return object;
+      }
+      }
+      ok = false;
+      return 0;
+    };
+    const args = fn.params.map(template);
+    if (fn.rest && fn.rest.type === "ArrayPattern") args.push(...template(fn.rest));
+    else if (fn.rest && fn.rest.type !== "Identifier") ok = false;
+    return ok ? args : null;
   }
 
   return { rewrite, members };

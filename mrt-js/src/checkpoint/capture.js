@@ -64,7 +64,11 @@
     }
   } }))(globalThis.Reflect.parse);
   try {
-    return JSON.stringify(capture());
+    const text = JSON.stringify(capture());
+    // (task 602f2) A lone surrogate anywhere else (a property key, a name, a source) is escaped by
+    // JSON.stringify, and the image's JSON parser refuses the escape: refused here by name, for good.
+    if (/(?:^|[^\\])(?:\\\\)*\\ud[89a-f]/.test(text)) throw new Error("lone surrogate in a key, name or source");
+    return text;
   } catch (error) {
     return JSON.stringify({ error: String(error && error.message || error) });
   } finally {
@@ -519,6 +523,9 @@
       case "string":
         if (v.length > limits.string) throw new Error("string too long");
         strings += v.length;
+        // (task 602f2) a string with a lone surrogate, which JSON cannot carry: its UTF-16 code
+        // units, four hex digits each
+        if (!v.isWellFormed()) return ["S", Array.from({ length: v.length }, (_, i) => v.charCodeAt(i).toString(16).padStart(4, "0")).join("")];
         return ["s", v];
       case "object":
         if (v === null) return ["z"];
@@ -857,7 +864,8 @@
       const plain = desc => desc && "value" in desc && desc.writable && desc.enumerable && desc.configurable;
       if (!plain(url) || url.value !== moduleList[index].base || !plain(resolve) || !(resolve.value instanceof Debugger.Object) ||
           resolve.value.script || resolve.value.name !== "resolve" || object.getOwnPrivateProperties().length) {
-        throw later("import.meta's url or resolve changed");
+        // (refused for good, task 602f2: the made module's own url and resolve are the runtime's)
+        throw new Error("import.meta's url or resolve changed");
       }
       const result = common(object, types.object, null, (o, name) => name === "url" || name === "resolve");
       result.meta = index;
@@ -938,16 +946,14 @@
       case "Array": return common(object, types.array);
       case "Function": return functionRecord(object, realm);
       case "ArrayBuffer": {
-        if (object.getOwnPropertyNames().length || object.getOwnPropertySymbols().length ||
-            object.proto !== own(own(realm.global, "ArrayBuffer"), "prototype") || !object.isExtensible()) {
-          throw later("ArrayBuffer properties");
-        }
+        // (its expandos, prototype and extensibility, task 602f2: as any object's)
+        const fields = common(object, types.buffer);
         const buffer = object.unsafeDereference();
         // (a detached buffer, task a6bb2: made empty and detached again after its views)
-        if (detached.call(buffer)) return { type: types.buffer, bytes: [], detached: true };
+        if (detached.call(buffer)) return Object.assign(fields, { bytes: [], detached: true });
         const view = new Uint8Array(buffer);
         if (view.byteLength > limits.buffer) throw new Error("buffer too large");
-        const result = { type: types.buffer, bytes: Array.from(view) };
+        const result = Object.assign(fields, { bytes: Array.from(view) });
         // (a resizable one, task ad7a0: its maximum length too)
         if (resizable.call(buffer)) {
           result.max = maxByteLength.call(buffer);
@@ -1228,8 +1234,54 @@
       case "Selection": throw new Error("a Selection other than the window's");
       case "ListenerList": throw new Error("listener list without its target");
       default:
+        // (task 602f2) Intl and Temporal objects, by their options or text
+        if (object.class.startsWith("Intl.") || object.class.startsWith("Temporal.")) return intlRecord(object);
+        // (refused for good, task 602f2: a module's compiled code keeps no bytes to compile again,
+        // and an instance's memory, tables and globals are the engine's; a memory, table or global
+        // alone is only of use to an instance)
+        if (object.class.startsWith("WebAssembly.")) throw new Error(object.class);
         throw later(object.class);
       }
+    }
+
+    // An Intl or Temporal object (task 602f2): an Intl object as its locale and resolved options, an
+    // Intl.Locale and a Temporal object as their string form (with the calendar), each made again by
+    // its constructor or `from`. The writer makes it again here first and refuses for good one whose
+    // options or text do not give it back.
+    const INTL_KINDS = ["Collator", "DateTimeFormat", "DisplayNames", "DurationFormat", "ListFormat", "Locale",
+      "NumberFormat", "PluralRules", "RelativeTimeFormat", "Segmenter"];
+    const TEMPORAL_KINDS = ["Duration", "Instant", "PlainDate", "PlainDateTime", "PlainMonthDay", "PlainTime",
+      "PlainYearMonth", "ZonedDateTime"];
+    const TEMPORAL_CALENDAR = ["PlainDate", "PlainDateTime", "PlainMonthDay", "PlainYearMonth", "ZonedDateTime"];
+    function intlRecord(object) {
+      const [space, kind] = object.class.split(".");
+      const raw = object.unsafeDereference();
+      if (space === "Temporal") {
+        if (!TEMPORAL_KINDS.includes(kind) || typeof Temporal !== "object") throw later(object.class);
+        const options = TEMPORAL_CALENDAR.includes(kind) ? { calendarName: "always" } : undefined;
+        const text = Temporal[kind].prototype.toString.call(raw, options);
+        if (Temporal[kind].from(text).toString(options) !== text) throw new Error(object.class + " that its text does not give back");
+        return Object.assign(common(object, types.temporal), { kind, text });
+      }
+      if (!INTL_KINDS.includes(kind) || typeof Intl[kind] !== "function") throw later(object.class);
+      if (kind === "Locale") {
+        const text = Intl.Locale.prototype.toString.call(raw);
+        if (new Intl.Locale(text).toString() !== text) throw new Error("Intl.Locale that its text does not give back");
+        return Object.assign(common(object, types.intl), { kind, locale: text, options: null });
+      }
+      const resolved = Intl[kind].prototype.resolvedOptions.call(raw);
+      const { locale, ...options } = resolved;
+      // (hour12 is hourCycle again, and passing both lets hour12 win; a list, PluralRules'
+      // pluralCategories, is what the options give, not one)
+      if (kind === "DateTimeFormat") delete options.hour12;
+      for (const key of Object.keys(options)) if (Array.isArray(options[key])) delete options[key];
+      for (const v of Object.values(options)) {
+        if (!(typeof v === "string" || typeof v === "boolean" || Number.isFinite(v))) throw new Error(object.class + " option");
+      }
+      if (JSON.stringify(new Intl[kind](locale, options).resolvedOptions()) !== JSON.stringify(resolved)) {
+        throw new Error(object.class + " whose options do not give it back");
+      }
+      return Object.assign(common(object, types.intl), { kind, locale, options });
     }
 
     // A scripted Proxy (task a6bb2): its target and handler, or for a revoked one whether it was
@@ -1364,7 +1416,10 @@
         if (!method || method === "computed") throw later("method or accessor function " + object.name);
       }
       // (a closure that names its class's private names would parse only inside that class)
-      if (usesPrivateName(source)) throw later("closure using its class's private names");
+      // (refused for good, task 602f2: its scope is made again outside its class body, where a private
+      // name does not parse; making it inside would take evaluating the class there, which runs its
+      // field initializers and static blocks)
+      if (usesPrivateName(source)) throw new Error("closure using its class's private names");
       const env = environment(object.environment, scriptStrict(object.script), realm.index);
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       // `this` and its relatives in an arrow function come from the enclosing function, which is
@@ -1470,17 +1525,23 @@
           result.reactions.push(["follows", null, null, child(reaction, "follows")]);
           return;
         }
-        if (!(reaction.result instanceof Debugger.Object)) throw later("Promise reaction with no promise");
+        // (task 602f2) a `then` whose result the script dropped has no promise (the engine skips it):
+        // ["then", onFulfilled, onRejected, null]
         // (a handler the engine made, a native function no built-in, which no resolving function is)
         const handler = h => {
           if (h === undefined) return null;
-          if (h instanceof Debugger.Object && h.callable && !h.script && !table.has(h) && !resolvingFunction(h.unsafeDereference())) {
-            throw later("Promise reaction made by Promise.all, finally or the runtime");
+          // (a bound function has no script either, task 602f2)
+          if (h instanceof Debugger.Object && h.callable && !h.script && !h.isBoundFunction && !h.isProxy && !table.has(h) &&
+              !resolvingFunction(h.unsafeDereference())) {
+            // (refused for good, task 602f2: the engine keeps a combinator's values and count, and
+            // finally's callback, in its functions' slots, which no engine API makes again)
+            throw new Error("Promise reaction made by Promise.all, finally or the runtime");
           }
           return value(h);
         };
         const onFulfilled = handler(reaction.resolve), onRejected = handler(reaction.reject);
-        result.reactions.push(["then", onFulfilled, onRejected, child(reaction.result, "then")]);
+        result.reactions.push(["then", onFulfilled, onRejected,
+          reaction.result instanceof Debugger.Object ? child(reaction.result, "then") : null]);
       });
       return result;
     }
@@ -1693,6 +1754,8 @@
       // fields' values, which its helper assigns again
       if (rewritten.privates) {
         result.derived = rewritten.privates.derived;
+        // (task 602f2) the arguments the loader constructs it with while it stamps
+        result.stampArgs = rewritten.privates.args;
         const names = object.getOwnPrivateProperties();
         result.statics = rewritten.privates.statics.map(field => {
           const name = names.find(n => n.description === field);
@@ -2161,7 +2224,9 @@
     // (refused for good, task ad7a0: the rebuilt scope of the call is no function or method, so it
     // has no arguments, home object, new.target or direct eval of that call's)
     const ARROW_RELATIVES = "arrow function using arguments, super, new.target or eval inside a function or method";
-    const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+    // (task 602f2: a Unicode identifier, a letter-like start and letters or digits after it, as the
+    // image check's binding_name accepts: no combining mark or connector other than _)
+    const identifier = /^(?:[$_]|(?=\p{Alphabetic})\p{ID_Start})(?:[$\u200C\u200D]|(?=[\p{Alphabetic}\p{Nd}])\p{ID_Continue})*$/u;
     // (task 5da5c) `realm`: the window whose functions close over it; a scope is one window's.
     function environment(env, topStrict, realm) {
       if (!env) return null;
@@ -2366,9 +2431,11 @@
           return entry;
         case "evaluated": break;
         case "async": throw new Error("module awaiting at its top level (task " + tasks.resume + ")");
-        case "errored": throw later("module script that threw");
-        case "parse": throw later("module script that did not compile");
-        default: throw later("module script that did not run");
+        // (refused for good, task 602f2: a made module cannot be left errored, unlinked or not run
+        // without running the page's code again)
+        case "errored": throw new Error("module script that threw");
+        case "parse": throw new Error("module script that did not compile");
+        default: throw new Error("module script that did not run");
         }
         Object.assign(entry, moduleShape(index));
         entry.scope = null;
@@ -3121,8 +3188,11 @@
       realm.lexicals = lexicalEnv.names().filter(name => !baselineLexicals.has(name)).map(name => {
         if (!identifier.test(name) || name.startsWith("$mrtCheckpoint")) throw later("binding name " + name);
         const bound = lexicalEnv.getVariable(name);
+        // (task 602f2) one not initialized yet (a script threw before its declaration): declared again
+        // by a script that throws first
         if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
-          throw later("uninitialized binding " + name);
+          if (!bound.uninitialized) throw later("binding " + name);
+          return [name, null, "uninitialized"];
         }
         return isConst(lexicalEnv, name, bound) ? [name, value(bound), true] : [name, value(bound)];
       });
@@ -3333,8 +3403,8 @@
     if (followed !== entrySignals.size) throw new Error("listener signal without its follower");
     // The order the observers were made in (delivery follows it): their records' IDs, sorted.
     const observers = observerOrder.sort((a, b) => a[1] - b[1]).map(([id]) => id);
-    // (task a6bb2) The loader makes proxies, bound functions and promises before the native objects:
-    // what they take must be a JS object, a node or another of them.
+    // (task a6bb2) The loader makes proxies, bound functions and promises before the native objects,
+    // when what they take is a JS object, a node or another of them.
     const early = new Set([types.object, types.array, types.node, types.buffer, types.map, types.set, types.weakmap,
       types.weakset, types.blob, types.symbol, types.date, types.regexp, types.error, types.wrapper, types.typed,
       types.dataView, types.function, types.proxy, types.bound, types.promise, types.class, types.member, types.step]);
@@ -3348,16 +3418,50 @@
         throw new Error("Promise fulfilled with a class or an object the loader makes with its methods");
       }
     }
-    for (const record of records) {
-      const taken = record.type === types.proxy ? [record.target, record.handler] :
-        record.type === types.bound ? [record.target, record.this, ...record.args] :
-        record.type === types.promise ? [record.value] : [];
-      for (const v of taken) {
-        if (v && v[0] === "r" && !early.has(records[v[1]].type)) {
-          throw later((record.type === types.proxy ? "Proxy" : record.type === types.bound ? "bound function" : "Promise") +
-            " holding a native object");
+    // (task 602f2) One that takes a native object, or another such one, is made after every native
+    // object (restore.js `deferred`, which computes the same set). A native object, or other state the
+    // loader makes before them, must then not take it (refused for good: the loader makes those in one
+    // pass each, before these).
+    const laterTypes = new Set([types.proxy, types.bound, types.promise, types.revoke, types.resolver, types.step]);
+    // What each of those takes when the loader makes it; deferred when that is a record of no early or
+    // later type, or a deferred one. A pending promise and the promises its reactions make are made
+    // together, with those reactions' handlers.
+    const parentOf = id => promiseOrigins.has(id) && promiseOrigins.get(id)[0] !== null ? [["r", promiseOrigins.get(id)[0]]] : [];
+    const taken = (record, id) => record.type === types.proxy ? [record.target, record.handler] :
+      record.type === types.bound ? [record.target, record.this, ...record.args] :
+      record.type === types.promise && !record.pending ? [record.value] :
+      record.type === types.promise ? record.reactions.flatMap(r => [r[1], r[2], r[3] === null ? null : ["r", r[3]]]).concat(parentOf(id)) :
+      record.type === types.resolver && record.promise !== null ? [["r", record.promise]] :
+      record.type === types.revoke && record.proxy !== null ? [["r", record.proxy]] : [];
+    const deferred = new Set();
+    for (let changed = true; changed;) {
+      changed = false;
+      records.forEach((record, id) => {
+        if (deferred.has(id) || !laterTypes.has(record.type)) return;
+        if (taken(record, id).some(v => v && v[0] === "r" &&
+            (deferred.has(v[1]) || (!early.has(records[v[1]].type) && !laterTypes.has(records[v[1]].type))))) {
+          deferred.add(id);
+          changed = true;
         }
-      }
+      });
+    }
+    if (deferred.size) {
+      const after = new Set([types.listener]);
+      const takes = (v, depth) => {
+        if (depth > 64 || v === null || typeof v !== "object") return false;
+        if (Array.isArray(v) && v.length === 2 && v[0] === "r" && deferred.has(v[1])) return true;
+        return Object.values(v).some(item => takes(item, depth + 1));
+      };
+      records.forEach(record => {
+        if (early.has(record.type) || laterTypes.has(record.type) || after.has(record.type)) return;
+        for (const [key, field] of Object.entries(record)) {
+          if (key === "props" || key === "proto" || key === "realm") continue;
+          // (a native record's field may also be a bare record ID: taken as one, conservatively)
+          if ((typeof field === "number" && deferred.has(field)) || takes(field, 0)) {
+            throw new Error("native object holding a Proxy, bound function or Promise that holds a native object");
+          }
+        }
+      });
     }
     // (task a6bb2) A scope with const bindings, or since task ad7a0 one not initialized yet, is made
     // again as a generator, whose own `arguments` an arrow function in it would see (refused for good:

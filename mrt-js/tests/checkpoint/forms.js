@@ -1,0 +1,66 @@
+// The built-ins fixture's third script (task 602f2): the JS forms the realm walk saves since 602f2.
+// Strings with a lone surrogate; bindings with non-ASCII names, in a function scope and in the
+// global lexical scope; array buffers with an expando, another prototype and no extensibility; a
+// `then` whose result the script drops; a proxy, a bound function and settled promises over native
+// objects, and a pending promise whose reaction is that bound function; Intl and Temporal objects;
+// classes with private elements whose constructors have defaults and patterns. (A global `let` left
+// in its dead zone is made by a script that throws first, which the test runs after this one.)
+var forms = { log: [], effects: 0 };
+forms.lone = "chunk\ud83d";
+forms.loneMap = new Map([["k", "\udc00tail"]]);
+forms.cafe = (() => { let café = 0; return () => ++café; })();
+let naïve = 0;
+forms.bumpNaive = () => ++naïve;
+forms.buffer = new ArrayBuffer(4);
+new Uint8Array(forms.buffer)[0] = 9;
+forms.buffer.tag = "expando";
+forms.bufferProto = { kind: "custom" };
+forms.protoBuffer = Object.setPrototypeOf(new ArrayBuffer(2), forms.bufferProto);
+forms.sealedBuffer = Object.preventExtensions(new ArrayBuffer(3));
+forms.dropped = new Promise(resolve => { forms.resolveDropped = resolve; });
+forms.dropped.then(v => { forms.log.push("dropped " + v); });
+forms.event = new Event("x");
+forms.eventProxy = new Proxy(forms.event, {});
+forms.boundToEvent = function (v) { return this.type + v; }.bind(forms.event);
+forms.fulfilledNative = Promise.resolve(forms.event);
+forms.rejectedNative = Promise.reject(new DOMException("gone", "AbortError"));
+forms.rejectedNative.catch(() => {});
+forms.waiting = new Promise(resolve => { forms.resolveWaiting = resolve; });
+forms.waitingThen = forms.waiting.then(forms.boundToEvent);
+forms.number = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" });
+forms.number.label = "expando";
+forms.numberText = forms.number.format(1234.5);
+forms.date = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+forms.dateText = forms.date.format(0);
+forms.plural = new Intl.PluralRules("en", { type: "ordinal" });
+forms.collator = new Intl.Collator("en", { sensitivity: "base" });
+forms.locale = new Intl.Locale("ja-Jpan-JP", { calendar: "japanese", hourCycle: "h23" });
+forms.localeText = forms.locale.toString();
+forms.segmenter = new Intl.Segmenter("en", { granularity: "word" });
+if (typeof Temporal === "object") {
+  forms.instant = Temporal.Instant.from("2026-12-14T10:00:00.123456789Z");
+  forms.zoned = Temporal.ZonedDateTime.from("2026-03-08T01:30[America/Los_Angeles]");
+  forms.duration = Temporal.Duration.from({ days: 1, hours: 2, milliseconds: 5 });
+  forms.monthDay = Temporal.PlainMonthDay.from("--12-25");
+  forms.temporalText = [forms.instant, forms.zoned, forms.duration, forms.monthDay].map(t => t.toString()).join();
+}
+forms.sideEffect = () => ++forms.effects;
+class Options {
+  #opts;
+  constructor({ size = forms.sideEffect(), tags: [first] = [], "quoted key": quoted = 0 } = {}, label = forms.sideEffect(),
+    ...[extra = forms.sideEffect()]) {
+    this.#opts = { size, first, quoted, label, extra };
+  }
+  get opts() { return this.#opts; }
+}
+class Sub extends Options {
+  #more;
+  constructor(more = forms.sideEffect()) {
+    super({ size: 1 }, "sub", "x");
+    this.#more = more;
+  }
+  get more() { return this.#more; }
+}
+forms.options = new Options({ size: 2, tags: ["t"], "quoted key": 4 }, "L", "E");
+forms.sub = new Sub(5);
+forms.effectsAtSave = forms.effects;

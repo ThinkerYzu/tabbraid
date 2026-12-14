@@ -27,9 +27,10 @@ var animationsFixture = (() => {
 
   fx.running = el("b").animate([{ opacity: 0 }, { opacity: 1 }], { duration: 10000, fill: "forwards", id: "running" });
   fx.running.onfinish = e => log.push("running:onfinish:" + e.currentTime);
-  // (the reaction's promise kept: a `then` whose result the script drops makes none, a reaction
-  // the writer refuses, task 602f2)
+  // (one reaction's promise kept, and since task 602f2 a `then` whose result the script drops, for
+  // which the engine makes no promise on a bridge page)
   fx.runningThen = fx.running.finished.then(a => log.push("running:finished:" + (a === fx.running)));
+  fx.running.finished.then(a => log.push("running:dropped:" + (a === fx.running)));
   fx.runningFinished = fx.running.finished;
   fx.runningStart = fx.running.startTime;
 
@@ -45,9 +46,10 @@ var animationsFixture = (() => {
 
   fx.cancelled = el("e").animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, id: "cancelled" });
   fx.cancelled.oncancel = e => log.push("cancelled:oncancel:" + e.type);
-  // (the rejected promise is not kept: a settled promise holding a native object, its DOMException,
-  // is refused, task 602f2)
+  // (since task 602f2 the rejected promise is kept: a settled promise holding a native object, its
+  // DOMException, made after the native objects)
   fx.cancelledCatch = fx.cancelled.finished.catch(e => log.push("cancelled:rejected:" + e.name));
+  fx.firstFinished = fx.cancelled.finished;
   fx.cancelled.cancel();
   fx.secondFinished = fx.cancelled.finished;
 

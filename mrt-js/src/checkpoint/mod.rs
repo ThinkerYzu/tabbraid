@@ -53,12 +53,19 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 29;
+pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 25;
-/// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
+pub const REGISTRY_VERSION: u64 = 26;
+/// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
-pub const JS_TASK: &str = "602f2";
+pub const JS_TASK: &str = "a5339";
+/// (task 602f2) The Intl and Temporal classes saved by their options or text.
+const INTL_KINDS: &[&str] = &[
+    "Collator", "DateTimeFormat", "DisplayNames", "DurationFormat", "ListFormat", "Locale", "NumberFormat", "PluralRules",
+    "RelativeTimeFormat", "Segmenter",
+];
+const TEMPORAL_KINDS: &[&str] =
+    &["Duration", "Instant", "PlainDate", "PlainDateTime", "PlainMonthDay", "PlainTime", "PlainYearMonth", "ZonedDateTime"];
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
 /// window it does not save, ports it cannot move, and the runtime's JS-written objects and private
 /// state.
@@ -848,6 +855,13 @@ pub mod types {
     /// of [`super::STREAM_STEP_KINDS`]) and `args`, the values it works on; object fields. Made again by
     /// its window's streams piece (`__mrt.makeStreamStep`).
     pub const STREAM_STEP: u16 = 78;
+    /// (task 602f2) An Intl object: `kind` (one of [`super::INTL_KINDS`]), `locale` and its resolved
+    /// `options` (null for a Locale, whose `locale` is its whole text); object fields. Made again by its
+    /// window's constructor.
+    pub const INTL: u16 = 79;
+    /// (task 602f2) A Temporal object: `kind` (one of [`super::TEMPORAL_KINDS`]) and its `text`, with
+    /// its calendar; object fields. Made again by its window's `from`.
+    pub const TEMPORAL: u16 = 80;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -913,6 +927,9 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::RESOLVER, "ResolvingFunction", false, Policy::Save),
     // (task 11b1a) a stream's step, a runtime closure saved as its kind and args
     entry(types::STREAM_STEP, "StreamStep", false, Policy::Save),
+    // (task 602f2) Intl and Temporal objects, by their options or text
+    entry(types::INTL, "Intl", false, Policy::Save),
+    entry(types::TEMPORAL, "Temporal", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -1288,6 +1305,8 @@ fn record_types() -> Value {
         "listIterator": types::LIST_ITERATOR,
         "resolver": types::RESOLVER,
         "step": types::STREAM_STEP,
+        "intl": types::INTL,
+        "temporal": types::TEMPORAL,
     });
     let mut all = types;
     all.as_object_mut().unwrap().extend(builtins.as_object().unwrap().clone());
@@ -1572,6 +1591,9 @@ struct Image {
     lexicals: Vec<String>,
     /// (task a6bb2) names of the global const bindings, declared after the graph with its values
     consts: Vec<String>,
+    /// (task 602f2) names of the global lexical bindings not initialized yet, declared by a script that
+    /// throws first
+    dead: Vec<String>,
     /// The function sources, for the parse check: [source] or, for a method (task a6bb2), [source,
     /// kind, key].
     sources: Vec<Value>,
@@ -1728,6 +1750,15 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
     if !image.lexicals.is_empty() && !page.eval(&format!("let {};", image.lexicals.join(", ")), "checkpoint-restore") {
         return Err(Error::Rejected("invalid graph"));
     }
+    // (task 602f2) the global lexical bindings not initialized yet, each window's
+    if !image.dead.is_empty() && debugger_eval(page, &dead_script(&image.dead), "checkpoint-restore") != "true" {
+        return Err(Error::Rejected("invalid graph"));
+    }
+    for (i, frame) in image.frames.iter().enumerate() {
+        if !frame.window.dead.is_empty() && page.checkpoint_window_eval(i + 1, &dead_script(&frame.window.dead)) != "true" {
+            return Err(Error::Rejected("invalid graph"));
+        }
+    }
     // (a frame window's, as a script of its global: an eval's would stay in the eval)
     for (i, frame) in image.frames.iter().enumerate() {
         if !frame.window.lexicals.is_empty() &&
@@ -1786,6 +1817,33 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
 /// A debugger-realm script that runs `code` as a script of the window's global (task a6bb2): its
 /// `let` and `const` declarations are the window's global lexical bindings, which an eval's are not.
 /// Returns "true" when it ran. The names in `code` are validated binding names.
+/// Whether `v` is a stamping argument template (task 602f2): 0, or arrays and objects of templates,
+/// at most 32 deep and [`MAX_ENTRIES`] nodes in all. Keys are any names (a pattern's).
+fn stamp_template(v: &Value, depth: usize, count: &mut usize) -> bool {
+    *count += 1;
+    if depth > 32 || *count > MAX_ENTRIES {
+        return false;
+    }
+    match v {
+        Value::Number(n) => n.as_u64() == Some(0),
+        Value::Array(items) => items.iter().all(|item| stamp_template(item, depth + 1, count)),
+        Value::Object(map) => map.iter().all(|(key, item)| key.len() <= MAX_NAME_BYTES && stamp_template(item, depth + 1, count)),
+        _ => false,
+    }
+}
+
+/// A debugger-realm script that declares `names` as global `let` bindings left uninitialized (task
+/// 602f2): a script of the window's own that throws before its declarations, which global
+/// declaration instantiation made, so they stay in their dead zone as the page's did. "true" when it
+/// threw its own `null` (a name that clashes throws a SyntaxError before it runs).
+fn dead_script(names: &[String]) -> String {
+    format!(
+        "(() => {{ const dbg = new Debugger(); try {{ const done = dbg.addDebuggee(target).executeInGlobal({}); \
+         return done && 'throw' in done && done.throw === null ? 'true' : 'false'; }} finally {{ dbg.removeAllDebuggees(); }} }})()",
+        serde_json::to_string(&format!("throw null; let {};", names.join(", "))).unwrap()
+    )
+}
+
 fn global_script(code: &str) -> String {
     format!(
         "(() => {{ const dbg = new Debugger(); try {{ const done = dbg.addDebuggee(target).executeInGlobal({}); \
@@ -1955,6 +2013,7 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
         graph: serde_json::to_string(&graph).unwrap(),
         lexicals: checked.lexicals,
         consts: checked.consts,
+        dead: checked.dead,
         sources: checked.sources,
         windows,
         frames: checked.frames,
@@ -1970,6 +2029,7 @@ struct Checked {
     workers: Vec<u64>,
     lexicals: Vec<String>,
     consts: Vec<String>,
+    dead: Vec<String>,
     sources: Vec<Value>,
     runtime: Value,
     tables: Value,
@@ -1982,6 +2042,8 @@ struct WindowChecked {
     lexicals: Vec<String>,
     /// (task a6bb2) the global const bindings, declared after the graph with their values
     consts: Vec<String>,
+    /// (task 602f2) the global lexical bindings not initialized yet
+    dead: Vec<String>,
     runtime: Value,
     tables: Value,
     clock: Option<f64>,
@@ -2051,13 +2113,16 @@ const RESERVED: &[&str] = &[
     "undefined", "var", "void", "while", "with", "yield",
 ];
 
-/// A binding name the loader can declare with `let` in generated code: an ASCII identifier, not
+/// A binding name the loader can declare with `let` in generated code: an identifier, not
 /// reserved, not the loader's own but for the `this` binding of a rebuilt call scope (task ad7a0),
 /// which the saved sources of its arrow functions name.
 fn binding_name(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    // (task 602f2) Unicode names: no alphabetic or numeric character is punctuation, a quote or white
+    // space, so such a name cannot end the declaration it is put in. The writer accepts a subset (its
+    // ID_Start and ID_Continue characters among these).
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '\u{200C}' || c == '\u{200D}')
         && !RESERVED.contains(&name)
         && (!name.starts_with("$mrtCheckpoint") || name == "$mrtCheckpointThis")
 }
@@ -2349,7 +2414,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     };
     // A value: ["u"], ["z"], ["b", bool], ["n", number or special], ["s", text], ["r", object
-    // record], ["i", path], a symbol, ["N", BigInt digits]. With `object`, only a record reference or
+    // record], ["i", path], a symbol, ["N", BigInt digits], ["S", code units] (task 602f2). With `object`, only a record reference or
     // a path.
     let value = |v: &Value, object: bool| -> Result<(), Error> {
         let v = v.as_array().ok_or_else(invalid)?;
@@ -2365,6 +2430,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             (Some("b"), 2) => v[1].is_boolean(),
             (Some("n"), 2) => v[1].is_number() || matches!(v[1].as_str(), Some("NaN" | "Infinity" | "-Infinity" | "-0")),
             (Some("s"), 2) => v[1].as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES),
+            // (task 602f2) a string with a lone surrogate: its UTF-16 code units, four hex digits each
+            (Some("S"), 2) => v[1].as_str().is_some_and(|s| {
+                !s.is_empty() && s.len() % 4 == 0 && s.len() <= 4 * MAX_STRING_BYTES && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }),
             (Some("y" | "Y" | "W"), 2) => symbol(v),
             (Some("N"), 2) => v[1].as_str().is_some_and(|s| {
                 let digits = s.strip_prefix('-').unwrap_or(s);
@@ -2843,6 +2912,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 text(&record["name"], MAX_STRING_BYTES, true)?;
             }
             types::ARRAY_BUFFER => {
+                // (task 602f2) its expandos, prototype and extensibility
+                with_object(record)?;
                 let bytes = record["bytes"].as_array().ok_or_else(invalid)?;
                 if bytes.len() > MAX_BUFFER_BYTES || !bytes.iter().all(|b| b.as_u64().is_some_and(|b| b <= 255)) {
                     return Err(invalid());
@@ -2860,6 +2931,39 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 }
             }
             // (task ad7a0) a WeakRef: an object or a unique symbol, or null (cleared)
+            // (task 602f2) an Intl object: a kind, a locale tag and options of names, numbers and
+            // booleans; a Temporal object: a kind and its text, whose characters are those of the
+            // ISO 8601 form with brackets for its time zone and calendar
+            types::INTL => {
+                with_object(record)?;
+                let kind = record["kind"].as_str().filter(|k| INTL_KINDS.contains(k)).ok_or_else(invalid)?;
+                let tag = |v: &Value| v.as_str().is_some_and(|t| !t.is_empty() && t.len() <= MAX_NAME_BYTES && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+                if !tag(&record["locale"]) {
+                    return Err(invalid());
+                }
+                if kind == "Locale" {
+                    if !record["options"].is_null() {
+                        return Err(invalid());
+                    }
+                } else {
+                    let options = record["options"].as_object().filter(|o| o.len() <= 64).ok_or_else(invalid)?;
+                    for (key, v) in options {
+                        let ok = key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric())
+                            && (v.is_boolean() || v.as_f64().is_some_and(f64::is_finite) || v.as_str().is_some_and(|s| s.len() <= MAX_NAME_BYTES));
+                        if !ok {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+            types::TEMPORAL => {
+                with_object(record)?;
+                record["kind"].as_str().filter(|k| TEMPORAL_KINDS.contains(k)).ok_or_else(invalid)?;
+                let text = record["text"].as_str().ok_or_else(invalid)?;
+                if text.is_empty() || text.len() > 256 || !text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-+:.,=/[]_!".contains(&b)) {
+                    return Err(invalid());
+                }
+            }
             types::WEAK_REF => {
                 with_object(record)?;
                 if !record["target"].is_null() {
@@ -3046,6 +3150,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                             Some("follows") if r[1].is_null() && r[2].is_null() => {}
                             _ => return Err(invalid()),
                         }
+                        // (task 602f2) a `then` whose result the script dropped has none
+                        if r[3].is_null() && r[0] == "then" {
+                            continue;
+                        }
                         let child = reference(&r[3], &|t| t == types::PROMISE)?;
                         if child == id || records[child]["made"] != "reaction" || promise_parents.insert(child, id).is_some() {
                             return Err(invalid());
@@ -3107,7 +3215,14 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 }
                 // (task ad7a0: and whether it has private elements, `derived` then, which the check
                 // matches against its text: the loader constructs only such a class)
-                sources.push(json!([source, "class", members, record.get("derived").cloned().unwrap_or(Value::Null)]));
+                // (task 602f2: and the arguments it is constructed with while the loader stamps)
+                sources.push(json!([
+                    source,
+                    "class",
+                    members,
+                    record.get("derived").cloned().unwrap_or(Value::Null),
+                    record.get("stampArgs").cloned().unwrap_or(Value::Null)
+                ]));
                 // (task ad7a0) the keys of its instance fields with computed keys: strings or symbols
                 if let Some(keys) = record.get("fieldKeys") {
                     let keys = keys.as_array().filter(|k| !k.is_empty() && k.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
@@ -3123,6 +3238,11 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 if let Some(derived) = record.get("derived") {
                     let statics = record["statics"].as_array().filter(|s| s.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
                     if !derived.is_boolean() {
+                        return Err(invalid());
+                    }
+                    // (task 602f2) its stamping arguments: a template of 0s, arrays and objects
+                    let mut count = 0;
+                    if !record["stampArgs"].is_array() || !stamp_template(&record["stampArgs"], 0, &mut count) {
                         return Err(invalid());
                     }
                     for v in statics {
@@ -3416,18 +3536,29 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
         let lexicals = state["lexicals"].as_array().filter(|l| l.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
         // (the names to declare with `let` before the graph; a const binding, [name, value, true], is
-        // declared after it: task a6bb2)
+        // declared after it: task a6bb2; one not initialized yet, [name, null, "uninitialized"], before
+        // it by a script that throws first: task 602f2)
         let mut lexical_names = Vec::new();
         let mut const_names = Vec::new();
+        let mut dead_names = Vec::new();
         let mut all_names = HashSet::new();
         for binding in lexicals {
-            let pair = binding.as_array().filter(|p| p.len() == 2 || (p.len() == 3 && p[2] == true)).ok_or_else(invalid)?;
+            let pair = binding.as_array()
+                .filter(|p| p.len() == 2 || (p.len() == 3 && (p[2] == true || (p[2] == "uninitialized" && p[1].is_null()))))
+                .ok_or_else(invalid)?;
             let name = pair[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
             if !all_names.insert(name) {
                 return Err(invalid());
             }
-            value(&pair[1], false)?;
-            if pair.len() == 2 { lexical_names.push(name.to_string()) } else { const_names.push(name.to_string()) }
+            if pair.len() == 2 {
+                value(&pair[1], false)?;
+                lexical_names.push(name.to_string())
+            } else if pair[2] == true {
+                value(&pair[1], false)?;
+                const_names.push(name.to_string())
+            } else {
+                dead_names.push(name.to_string())
+            }
         }
 
         // The runtime bindings the "save" rules saved: [key, primitive], each key once, and the clock.
@@ -3526,7 +3657,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             }
             _ => return Err(invalid()),
         }
-        Ok(WindowChecked { lexicals: lexical_names, consts: const_names, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
+        Ok(WindowChecked { lexicals: lexical_names, consts: const_names, dead: dead_names, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
     };
     let top = window_state(graph, false)?;
     let mut frame_states = Vec::new();
@@ -3978,5 +4109,5 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
-    Ok(Checked { workers: worker_ids.into_iter().chain(shared_ids).collect(), lexicals: top.lexicals, consts: top.consts, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
+    Ok(Checked { workers: worker_ids.into_iter().chain(shared_ids).collect(), lexicals: top.lexicals, consts: top.consts, dead: top.dead, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
 }

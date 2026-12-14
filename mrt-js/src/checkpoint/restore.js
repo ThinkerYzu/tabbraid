@@ -140,6 +140,10 @@
     // (task a6bb2) dates, regular expressions, errors (made with no stack; their own properties are
     // replaced in pass two) and wrappers
     case types.date: return new g.Date(value(entry.time));
+    // (task 602f2) Intl and Temporal objects, by their window's own constructors (no page property is
+    // there yet)
+    case types.intl: return entry.kind === "Locale" ? new g.Intl.Locale(entry.locale) : new g.Intl[entry.kind](entry.locale, entry.options);
+    case types.temporal: return g.Temporal[entry.kind].from(entry.text);
     case types.regexp: return new g.RegExp(entry.source, entry.flags);
     case types.error: return realmNatives[entry.realm || 0].error(entry.kind);
     case types.wrapper:
@@ -157,14 +161,26 @@
   const listClass = type => types.listNames[type];
   const holderOf = (entry, cell) =>
     (entry.type === types.node && entry.legacy) || listClass(entry.type) ? natives.legacyTarget(cell) : cell;
+  // (task 602f2) the records made after every other object, below, and whether they are made yet
+  const deferred = new Set();
+  let deferredMade = false;
   const value = v => {
     switch (v[0]) {
     case "u": return undefined;
     case "z": return null;
     case "b": return v[1];
     case "s": return v[1];
+    // (task 602f2) a string with a lone surrogate, as its code units
+    case "S": {
+      let text = "";
+      for (let i = 0; i < v[1].length; i += 4) text += String.fromCharCode(parseInt(v[1].slice(i, i + 4), 16));
+      return text;
+    }
     case "n": return typeof v[1] === "number" ? v[1] : v[1] === "-0" ? -0 : Number(v[1]);
-    case "r": return cells[v[1]];
+    case "r":
+      // (task 602f2: one made late is not there for what is made before it)
+      if (cells[v[1]] === undefined && deferred.has(v[1]) && !deferredMade) throw new Error("bad record");
+      return cells[v[1]];
     case "i": return intrinsic(v[1], v[2]);
     // (task a6bb2) symbols and BigInts
     case "y": return cells[v[1]];
@@ -442,16 +458,18 @@
       let object = cells[id];
       entry.stamp.forEach(([cls], i) => {
         const made = cells[cls];
+        // (task 602f2) with the arguments that run none of its constructor's defaults or patterns
+        const args = records[cls].stampArgs;
         if (!records[cls].derived) {
           if (i !== 0) throw new Error("bad stamp");
-          object = construct(made, [], made);
+          object = construct(made, args, made);
           return;
         }
         const parent = getPrototypeOf(made);
         const target = object;
         setPrototypeOf(made, function () { return target; });
         try {
-          construct(made, [], made);
+          construct(made, args, made);
         } finally {
           setPrototypeOf(made, parent);
         }
@@ -472,14 +490,41 @@
   const pairs = new Map();
   const promiseParents = new Map();
   records.forEach((entry, id) => {
-    if (entry.type === types.promise && entry.pending) entry.reactions.forEach(reaction => promiseParents.set(reaction[3], id));
+    if (entry.type === types.promise && entry.pending) {
+      entry.reactions.forEach(reaction => reaction[3] === null || promiseParents.set(reaction[3], id));
+    }
   });
   const whenDefinedNames = new Map(graph.customElements.whenDefined.map(([name, id]) => [id, name]));
   const later = new Set([types.proxy, types.bound, types.promise, types.revoke, types.resolver, types.step]);
+  // (task 602f2) Those that take a native object, or another such one, are made after every other
+  // object (capture.js computes the same set and refuses a native object that takes one of them). A
+  // pending promise is made with the promises its reactions make, and with their handlers.
+  const earlyTypes = new Set([types.object, types.array, types.node, types.buffer, types.map, types.set, types.weakmap,
+    types.weakset, types.blob, types.symbol, types.date, types.regexp, types.error, types.wrapper, types.typed,
+    types.dataView, types.function, types.proxy, types.bound, types.promise, types.class, types.member, types.step]);
+  const takenBy = (entry, id) => entry.type === types.proxy ? [entry.target, entry.handler] :
+    entry.type === types.bound ? [entry.target, entry.this, ...entry.args] :
+    entry.type === types.promise && !entry.pending ? [entry.value] :
+    entry.type === types.promise ? entry.reactions.flatMap(r => [r[1], r[2], r[3] === null ? null : ["r", r[3]]])
+      .concat(promiseParents.has(id) ? [["r", promiseParents.get(id)]] : []) :
+    entry.type === types.resolver && entry.promise !== null ? [["r", entry.promise]] :
+    entry.type === types.revoke && entry.proxy !== null ? [["r", entry.proxy]] : [];
+  for (let changed = true; changed;) {
+    changed = false;
+    records.forEach((entry, id) => {
+      if (deferred.has(id) || !later.has(entry.type)) return;
+      if (takenBy(entry, id).some(v => v && v[0] === "r" && typeof v[1] === "number" && records[v[1]] &&
+          (deferred.has(v[1]) || (!earlyTypes.has(records[v[1]].type) && !later.has(records[v[1]].type))))) {
+        deferred.add(id);
+        changed = true;
+      }
+    });
+  }
   const making = new Set();
   function make(id) {
     const entry = records[id];
     if (cells[id] !== undefined || !later.has(entry.type)) return cells[id];
+    if (deferred.has(id) && !deferredMade) throw new Error("bad record");
     if (making.has(id)) throw new Error("cycle");
     making.add(id);
     const g = realmOf(entry);
@@ -554,8 +599,11 @@
         const react = parent => {
           const then = realmOf(records[parent]).Promise.prototype.then;
           for (const [kind, onFulfilled, onRejected, child] of records[parent].reactions) {
-            cells[child] = kind === "follows" ? then.call(cells[parent]) :
+            const made = kind === "follows" ? then.call(cells[parent]) :
               then.call(cells[parent], onFulfilled === null ? undefined : of(onFulfilled), onRejected === null ? undefined : of(onRejected));
+            // (task 602f2) a `then` whose result the script dropped: its promise is dropped again
+            if (child === null) continue;
+            cells[child] = made;
             react(child);
           }
         };
@@ -578,7 +626,7 @@
     making.delete(id);
     return cells[id];
   }
-  records.forEach((entry, id) => make(id));
+  records.forEach((entry, id) => deferred.has(id) || make(id));
 
   // The native objects, now that the cells they take exist.
   const ref = id => id === null ? null : cells[id];
@@ -743,6 +791,10 @@
     }
   });
 
+  // (task 602f2) The proxies, bound functions and promises that take a native object, now that every
+  // other object exists. They still have no property or prototype of the page's.
+  deferredMade = true;
+  records.forEach((entry, id) => deferred.has(id) && make(id));
   // (task 11b1a) The streams' steps' args, now that every object exists (an iterator ReadableStream.from
   // reads, a native object). Nothing has called a step yet: they are reactions and sources' methods.
   records.forEach((entry, id) => {
@@ -842,7 +894,7 @@
     }
     // (task a6bb2) global const bindings: their values, staged for the Rust loader, which declares
     // them by a script of the window's own and deletes the staging name
-    const consts = state.lexicals.filter(binding => binding.length === 3);
+    const consts = state.lexicals.filter(binding => binding[2] === true);
     if (consts.length) defineProperty(g, "$mrtCheckpointConsts", { value: consts.map(([, v]) => value(v)), configurable: true });
   });
   // Detached buffers (task a6bb2), now that their views exist.

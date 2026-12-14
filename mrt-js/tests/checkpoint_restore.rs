@@ -20,6 +20,7 @@ mod linux {
     const SCRIPT: &str = include_str!("checkpoint/script.js");
     const BUILTINS: &str = include_str!("checkpoint/builtins.js");
     const UNICODE: &str = include_str!("checkpoint/unicode.js");
+    const FORMS: &str = include_str!("checkpoint/forms.js");
     const NATIVES: &str = include_str!("checkpoint/natives.js");
     /// The natives fixture's document.
     const NATIVES_HTML: &str = "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
@@ -197,6 +198,8 @@ mod linux {
         let mut page = prepared(Dom::parse("<!doctype html><body><p>built-ins fixture</p></body>"));
         assert!(page.eval(BUILTINS, "builtins.js"));
         assert!(page.eval(UNICODE, "unicode.js"));
+        // (task 602f2) the forms saved since 602f2
+        assert!(page.eval(FORMS, "forms.js"));
         run_due(&mut page);
         page
     }
@@ -345,6 +348,46 @@ mod linux {
             }"#,
             "checkpoint-builtins-verify",
         ));
+        // the forms saved since task 602f2 (forms.js)
+        assert!(page.eval(
+            r#"{
+              const f = forms;
+              const fail = what => { throw Error("built-ins fixture, forms: " + what); };
+              const step = (read, what) => {
+                const first = read(), second = read();
+                if (second !== first + 1) fail(what);
+              };
+              if (f.lone !== "chunk\ud83d" || f.lone.length !== 6 || f.loneMap.get("k") !== "\udc00tail") fail("lone surrogates");
+              step(f.cafe, "non-ASCII binding in a closure");
+              step(f.bumpNaive, "non-ASCII global let");
+              if (naïve !== f.bumpNaive() - 1) fail("non-ASCII global let by name");
+              if (f.buffer.tag !== "expando" || f.buffer.byteLength !== 4 || new Uint8Array(f.buffer)[0] !== 9) fail("buffer expando");
+              if (Object.getPrototypeOf(f.protoBuffer) !== f.bufferProto || f.protoBuffer.kind !== "custom") fail("buffer prototype");
+              if (Object.isExtensible(f.sealedBuffer) || ArrayBuffer.prototype.slice.call(f.sealedBuffer).byteLength !== 3) fail("sealed buffer");
+              // (a global let in its dead zone, added to the image by dead_zone_image: a script that threw
+              // before it would refuse the source page as script-error)
+              if (f.deadExpected) {
+                let dead = false;
+                try { notYet; } catch (e) { dead = e instanceof ReferenceError; }
+                if (!dead) fail("global let in its dead zone");
+              }
+              if (Reflect.get(f.eventProxy, "type", f.event) !== "x" || Object.getPrototypeOf(f.eventProxy) !== Event.prototype || f.boundToEvent("!") !== "x!" || !(f.event instanceof Event)) fail("proxy and bound function over an Event");
+              if (!(f.number instanceof Intl.NumberFormat) || f.number.format(1234.5) !== f.numberText || f.number.label !== "expando") fail("NumberFormat");
+              if (f.date.format(0) !== f.dateText || f.plural.select(2) !== "two" || f.collator.compare("a", "A") !== 0) fail("Intl objects");
+              if (f.locale.toString() !== f.localeText || !(f.locale instanceof Intl.Locale)) fail("Locale");
+              if (Array.from(f.segmenter.segment("hi there"), s => s.segment).join("|") !== "hi| |there") fail("Segmenter");
+              if (typeof Temporal === "object" &&
+                  [f.instant, f.zoned, f.duration, f.monthDay].map(t => t.toString()).join() !== f.temporalText) fail("Temporal objects");
+              const o = f.options.opts;
+              if (o.size !== 2 || o.first !== "t" || o.quoted !== 4 || o.label !== "L" || o.extra !== "E") fail("constructor with patterns");
+              if (f.sub.more !== 5 || f.sub.opts.label !== "sub" || f.sub.opts.size !== 1 || !(f.sub instanceof Options)) fail("derived constructor with a default");
+              if (f.effects !== f.effectsAtSave) fail("a stamping default ran: " + f.effects);
+              const fresh = new Options();
+              if (fresh.opts.size !== f.effects - 2 || f.effects !== f.effectsAtSave + 3) fail("constructor defaults after restore");
+              f.effects = f.effectsAtSave;
+            }"#,
+            "checkpoint-builtins-verify",
+        ));
     }
 
     /// Check the promises of the built-ins fixture: they settle as saved, and no second
@@ -384,6 +427,22 @@ mod linux {
         let check = format!(
             r#"if (builtins.pending.log.join() !== "{expected}") throw Error("pending promises: " + builtins.pending.log);"#
         );
+        assert!(page.eval(&check, "checkpoint-pending-promises"));
+        // (task 602f2) forms.js's: pending through the first restore and its recapture; the last
+        // resolves the promise with a dropped `then` and the one the bound function over an Event
+        // reacts to, and reads the promises settled with native objects
+        let forms = if first {
+            r#"if (forms.log.length) throw Error("forms promises settled before " + forms.log);"#
+        } else {
+            r#"forms.resolveDropped("one");
+               forms.resolveWaiting("?");
+               forms.waitingThen.then(v => forms.log.push("waiting " + v));
+               forms.fulfilledNative.then(v => forms.log.push("event " + (v === forms.event)));
+               forms.rejectedNative.catch(e => forms.log.push(e.name + " " + (e instanceof DOMException)));"#
+        };
+        assert!(page.eval(forms, "checkpoint-pending-promises"));
+        let expected = if first { "" } else { "dropped one,event true,AbortError true,waiting x?" };
+        let check = format!(r#"if (forms.log.join() !== "{expected}") throw Error("forms promises: " + forms.log);"#);
         assert!(page.eval(&check, "checkpoint-pending-promises"));
     }
 
@@ -1135,6 +1194,12 @@ mod linux {
         if !last {
             return;
         }
+        // (task 602f2: the first finished promise of the cancelled animation, rejected with its
+        // DOMException, was saved)
+        assert!(page.eval(
+            "animationsFixture.firstFinished.catch(e => animationsFixture.log.push('first:' + e.name + (e instanceof DOMException ? '' : '?')));",
+            "checkpoint-animations-verify"
+        ));
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 11_000, 100);
         assert_eq!(
@@ -1143,7 +1208,7 @@ mod linux {
                    document.getAnimations().map(a => a.id), fx.paused.currentTime, fx.idle.playState]) }",
                 "checkpoint-animations-verify"
             ),
-            r#"[["finished:finished","cancelled:rejected:AbortError","finished:finish:100:true","cancelled:oncancel:cancel","running:finished:true","running:onfinish:10000"],"finished",10000,["running","paused","finished"],500,"idle"]"#
+            r#"[["finished:finished","cancelled:rejected:AbortError","first:AbortError","finished:finish:100:true","cancelled:oncancel:cancel","running:finished:true","running:dropped:true","running:onfinish:10000"],"finished",10000,["running","paused","finished"],500,"idle"]"#
         );
     }
 
@@ -1710,17 +1775,18 @@ mod linux {
     fn refuse_unsupported(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
-            // JS state the realm walk cannot save yet, reached from a global (task 602f2 since ad7a0)
-            ("checkpointRoot.held = new (class { #s = 1; constructor(a = 1) {} })();",
-             "unsupported JS state: class with private elements whose constructor has default or destructured parameters (task 602f2)"),
+            // JS state the realm walk cannot save yet, reached from a global (task a5339 since 602f2)
+            ("checkpointRoot.held = (() => { const k = 'a'; return new (class { #s = 1; constructor({ [k]: a } = {}) {} })(); })();",
+             "unsupported JS state: class with private elements whose constructor has a computed key in a parameter pattern (task a5339)"),
             ("checkpointRoot.held = (() => { const C = class { m() { return super.x; } }; const m = C.prototype.m; \
               delete C.prototype.m; checkpointRoot.c = C; return m; })();",
              "unsupported JS state: method using super taken out of its class"),
+            // (refused for good, task 602f2)
             ("checkpointRoot.held = new (class { #p = 1; m() { return () => this.#p; } })().m();",
-             "unsupported JS state: closure using its class's private names (task 602f2)"),
+             "unsupported JS state: closure using its class's private names"),
             ("checkpointRoot.held = (() => { const o = {}; class C { #x = 1; static make() { return new C(); } } \
               const c = C.make(); Object.setPrototypeOf(c, o); return c; })();",
-             "unsupported JS state: private field or method of a class not on its prototype chain (task 602f2)"),
+             "unsupported JS state: private field or method of a class not on its prototype chain (task a5339)"),
             // (refused for good, task ad7a0)
             ("checkpointRoot.held = (function () { return () => arguments; })();", "unsupported JS state: arguments object of a call"),
             ("var held = { m() { return () => super.x; } }.m();",
@@ -1731,18 +1797,24 @@ mod linux {
             ("checkpointRoot.held = (async () => { await new Promise(() => {}); })();",
              "unsupported JS state: async function in flight (task 5a535)"),
             ("checkpointRoot.held = new Promise(() => {}); Promise.all([checkpointRoot.held]);",
-             "unsupported JS state: Promise reaction made by Promise.all, finally or the runtime (task 602f2)"),
+             "unsupported JS state: Promise reaction made by Promise.all, finally or the runtime"),
             // (a `then` of a promise the page does not hold: as a runtime's native promise would be)
             ("checkpointRoot.held = new Promise(() => {}).then(() => {});", "unsupported JS state: pending Promise settled outside the page (task cdad1)"),
             ("checkpointRoot.held = Promise.resolve(new Proxy({}, {}));", "unsupported JS state: Promise fulfilled with a proxy"),
-            ("checkpointRoot.held = new Proxy(new Event('x'), {});", "unsupported JS state: Proxy holding a native object (task 602f2)"),
+            // (task 602f2: a proxy over an Event is made after the native objects; refused for good when
+            // a native object takes it)
+            ("checkpointRoot.held = new MutationObserver(function () {}.bind(new Event('x')));",
+             "unsupported JS state: native object holding a Proxy, bound function or Promise that holds a native object"),
+            // (refused for good, task 602f2)
+            ("checkpointRoot.held = new WebAssembly.Memory({ initial: 1 });", "unsupported JS state: WebAssembly.Memory"),
+            ("checkpointRoot['a\\ud83d'] = 1;", "unsupported JS state: lone surrogate in a key, name or source"),
             // (refused for good, task ad7a0)
             ("checkpointRoot.held = new FinalizationRegistry(() => {});", "unsupported JS state: FinalizationRegistry"),
             ("checkpointRoot.held = new Map().keys();", "unsupported JS state: Map Iterator"),
             ("checkpointRoot.held = [1].values().map(x => x);", "unsupported JS state: suspended Iterator Helper (task 5a535)"),
             // (task 1db3e) module scripts that did not run to their end
             ("__mrtModuleScript('data:text/javascript,export%20let%20e%20%3D%201%3B%20throw%201', null);",
-             "unsupported JS state: module script that threw (task 602f2)"),
+             "unsupported JS state: module script that threw"),
             ("__mrtModuleScript('data:text/javascript,await%20new%20Promise(()%20%3D%3E%20%7B%7D)', null);",
              "unsupported JS state: module awaiting at its top level (task 5a535)"),
             // A changed built-in is page state the bootstrap does not hold.
@@ -1788,17 +1860,13 @@ mod linux {
             ),
             // matchMedia's stub
             // (task 7858b: an animation is saved) getAnimations()'s object of a CSS animation, over the
-            // style engine's row; a `then` on its finished promise whose result the script drops (the
-            // engine makes no promise for it)
+            // style engine's row (task 602f2 saves a `then` on its finished promise whose result the
+            // script drops)
             (
                 "document.head.insertAdjacentHTML('beforeend', '<style>@keyframes k { from { opacity: 0 } to { opacity: 1 } } \
                  #k { animation: k 10s }</style>'); document.body.insertAdjacentHTML('beforeend', '<div id=k></div>'); \
                  natives.held = document.getAnimations();",
                 "CSSAnimation or CSSTransition object (task cdad1)",
-            ),
-            (
-                "(() => { natives.held = document.body.animate([{ opacity: 0 }], 1000); natives.held.finished.then(() => {}); })();",
-                "Promise reaction with no promise (task 602f2)",
             ),
             ("natives.held = matchMedia('(min-width: 1px)');", "runtime function addListener (task cdad1)"),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
@@ -2242,6 +2310,43 @@ mod linux {
         println!("registry covers {} glue classes ({descriptors} descriptors)", names.len());
     }
 
+    /// (task 602f2) A global `let` left in its dead zone, restored and saved again. Only a script that
+    /// threw before its declaration leaves one, and the runtime refuses such a page (`script-error`),
+    /// so the built-ins image gets one added: `notYet`, with `forms.deadExpected` for the check. Its
+    /// restore declares it uninitialized, the restored page saves it again, and that image restores.
+    fn dead_zone_cycles(dir: &Path, builtins: &Path, run: &dyn Fn(&str, &Path, Option<&Path>) -> String, restored: &dyn Fn(String) -> [usize; 4]) {
+        let mut image: Value = serde_json::from_slice(&std::fs::read(builtins).unwrap()).unwrap();
+        image["graph"]["lexicals"].as_array_mut().unwrap().push(json!(["notYet", null, "uninitialized"]));
+        let forms = image["graph"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| r["props"].as_array().is_some_and(|p| p.iter().any(|p| p[0] == "lone")))
+            .unwrap();
+        image["graph"]["records"][forms]["props"].as_array_mut().unwrap().push(json!(["deadExpected", "d", ["b", true], 7]));
+        let first = dir.join("dead-zone.json");
+        let next = dir.join("dead-zone-next.json");
+        std::fs::write(&first, serde_json::to_vec(&image).unwrap()).unwrap();
+        restored(run("restore", &first, Some(&next)));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&next).unwrap()).unwrap();
+        assert!(saved["graph"]["lexicals"].as_array().unwrap().contains(&json!(["notYet", null, "uninitialized"])), "dead zone saved again");
+        restored(run("restore", &next, None));
+        // (an uninitialized binding with a value, or of another kind, is refused)
+        let mut valued = image.clone();
+        let lexicals = valued["graph"]["lexicals"].as_array_mut().unwrap();
+        *lexicals.last_mut().unwrap() = json!(["notYet", ["n", 1], "uninitialized"]);
+        std::fs::write(&first, serde_json::to_vec(&valued).unwrap()).unwrap();
+        assert_eq!(run("restore", &first, None).trim(), "invalid graph");
+        println!("a global let in its dead zone passed two restore cycles");
+    }
+
+    /// `image` with one field of record `id` replaced.
+    fn tampered_at(image: &Value, id: usize, field: &str, value: Value) -> Value {
+        let mut image = image.clone();
+        image["graph"]["records"][id][field] = value;
+        image
+    }
+
     struct TestDir(PathBuf);
 
     impl Drop for TestDir {
@@ -2276,6 +2381,27 @@ mod linux {
         let restored = |output: String| -> [usize; 4] {
             serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
         };
+        // (task 602f2) CHECKPOINT_ONLY=refusals runs only the bridge and worker refusal cases, the
+        // last part.
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("refusals") {
+            let bridge = dir.0.join("bridge.json");
+            print!("{}", run_driven("refuse-bridge", &bridge, None));
+            println!("unsupported bridge state was refused");
+            print!("{}", run_driven("refuse-workers", &bridge, None));
+            println!("unsupported worker state was refused, and the source and its workers went on");
+            return;
+        }
+        // (task 602f2) CHECKPOINT_ONLY=builtins runs only the built-ins fixture's two restore cycles.
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("builtins") {
+            let builtins = dir.0.join("builtins.json");
+            let builtins_next = dir.0.join("builtins-next.json");
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-builtins", &builtins, None)).unwrap();
+            restored(run("restore", &builtins, Some(&builtins_next)));
+            restored(run("restore", &builtins_next, None));
+            println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            dead_zone_cycles(&dir.0, &builtins, &run, &restored);
+            return;
+        }
         // The runtime's observers, idle callbacks and scheduler tasks (task 80601) across two
         // fresh-process restores, on a bridge page. CHECKPOINT_ONLY=observers runs only this part.
         {
@@ -2374,6 +2500,17 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{finished}/1/type"), json!("remove")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{cancel}/1/init"), json!([0, 0])), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{finished}/1/init"), json!(["x", 0])), "invalid graph");
+            // (task 602f2) the running animation's `then` whose result the script dropped: a reaction
+            // with no promise, which only a `then` may be
+            let records = graph["records"].as_array().unwrap();
+            let (promise, at) = records
+                .iter()
+                .enumerate()
+                .find_map(|(i, r)| {
+                    r["reactions"].as_array().and_then(|rs| rs.iter().position(|r| r[0] == "then" && r[3].is_null())).map(|at| (i, at))
+                })
+                .expect("a reaction with no promise");
+            assert_eq!(changed(&format!("/graph/records/{promise}/reactions/{at}"), json!(["follows", null, null, null])), "invalid graph");
         }
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("animations") {
             return;
@@ -2809,6 +2946,7 @@ mod linux {
         restored(run("restore", &builtins, Some(&builtins_next)));
         restored(run("restore", &builtins_next, None));
         println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        dead_zone_cycles(&dir.0, &builtins, &run, &restored);
         // (task a6bb2) a class text or a method key whose evaluation would run code, a member index
         // past its class's members, a const binding without a value: refused before anything runs
         let image: Value = serde_json::from_slice(&std::fs::read(&builtins).unwrap()).unwrap();
@@ -2859,7 +2997,35 @@ mod linux {
         let mut constructed = image.clone();
         constructed["graph"]["records"][class]["derived"] = json!(true);
         constructed["graph"]["records"][class]["statics"] = json!([]);
+        constructed["graph"]["records"][class]["stampArgs"] = json!([]);
         rejects(&constructed, "invalid function source");
+        // (task 602f2) a class's stamping arguments are those its constructor's parameters take; an
+        // Intl kind or option, a Temporal text, a lone-surrogate string and a dropped `then` are checked
+        let options = records
+            .iter()
+            .position(|r| r["type"] == checkpoint::types::CLASS && r["source"].as_str().is_some_and(|t| t.starts_with("class Options")))
+            .unwrap();
+        assert_eq!(records[options]["stampArgs"], json!([{ "size": 0, "tags": [0], "quoted key": 0 }, 0, 0]));
+        let mut stamping = image.clone();
+        stamping["graph"]["records"][options]["stampArgs"] = json!([{ "size": 0 }, 0, 0]);
+        rejects(&stamping, "invalid function source");
+        stamping["graph"]["records"][options]["stampArgs"] = json!([1, 0, 0]);
+        rejects(&stamping, "invalid graph");
+        let intl = records.iter().position(|r| r["type"] == checkpoint::types::INTL && r["kind"] == "NumberFormat").unwrap();
+        rejects(&tampered_at(&image, intl, "kind", json!("Function")), "invalid graph");
+        rejects(&tampered_at(&image, intl, "options", json!({ "style": { "x": 1 } })), "invalid graph");
+        rejects(&tampered_at(&image, intl, "locale", json!("de\"); globalThis.ran = 1; (\"")), "invalid graph");
+        if let Some(temporal) = records.iter().position(|r| r["type"] == checkpoint::types::TEMPORAL) {
+            rejects(&tampered_at(&image, temporal, "text", json!("2026-01-01\"); globalThis.ran = (1")), "invalid graph");
+        }
+        let lone = records
+            .iter()
+            .position(|r| r["props"].as_array().is_some_and(|p| p.iter().any(|p| p[0] == "lone" && p[2][0] == "S")))
+            .unwrap();
+        let at = records[lone]["props"].as_array().unwrap().iter().position(|p| p[0] == "lone").unwrap();
+        let mut surrogate = image.clone();
+        surrogate["graph"]["records"][lone]["props"][at][2] = json!(["S", "d83"]);
+        rejects(&surrogate, "invalid graph");
         println!("tampered class and method texts were rejected");
 
         // Native reflectors, Attrs, factories, events, exceptions and listener lists across two
