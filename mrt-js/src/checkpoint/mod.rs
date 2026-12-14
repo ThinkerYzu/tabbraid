@@ -54,14 +54,18 @@ pub const FORMAT_VERSION: u64 = 11;
 pub const REGISTRY_VERSION: u64 = 9;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
-/// The tasks the writer names when it refuses native state it reaches: listeners of another window,
+/// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
+/// window it does not save, ports it cannot move,
 /// the runtime's JS-written objects and private state, and loads (an XSLT stylesheet that imports
 /// another).
 const NATIVE_TASKS: &[(&str, &str)] = &[
-    ("frames", "5da5c"),
+    ("frames", FRAMES_TASK),
     ("runtime", RUNTIME_TASK),
     ("external", "7cf87"),
 ];
+/// The task that adds workers, frames of other runtimes and origins, closed frame windows and
+/// window messages pending at the boundary, under one pause with the page (after task 5da5c).
+pub const FRAMES_TASK: &str = "355af";
 /// The task that saves the runtime's JS-written interface objects and the runtime state no rule
 /// covers.
 pub const RUNTIME_TASK: &str = "b7da4";
@@ -173,12 +177,12 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (a port's state and object, which its closures keep: its delivery task's, its makePort's)
     ("bridge.js portSt", "ports"),
     ("bridge.js madePort", "ports"),
-    ("bridge.js portPending", "busy:message for a port on its way (task 5da5c)"),
-    ("bridge.js shared.portPending", "busy:message for a port on its way (task 5da5c)"),
-    ("bridge.js remotePorts", "busy:port of another runtime (task 5da5c)"),
-    ("bridge.js shared.remotePorts", "busy:port of another runtime (task 5da5c)"),
-    ("bridge.js workerOfTag", "busy:port of a worker (task 5da5c)"),
-    ("bridge.js shared.workerOfTag", "busy:port of a worker (task 5da5c)"),
+    ("bridge.js portPending", "busy:message for a port on its way (task 355af)"),
+    ("bridge.js shared.portPending", "busy:message for a port on its way (task 355af)"),
+    ("bridge.js remotePorts", "busy:port of another runtime (task 355af)"),
+    ("bridge.js shared.remotePorts", "busy:port of another runtime (task 355af)"),
+    ("bridge.js workerOfTag", "busy:port of a worker (task 355af)"),
+    ("bridge.js shared.workerOfTag", "busy:port of a worker (task 355af)"),
     ("bridge.js shared.nextPortId", "save"),
     // The windows' names (window.name, the browsing context's): saved per window as the graph's
     // `name` through the window's own name getter, set again through its setter.
@@ -526,16 +530,16 @@ pub const REGISTRY: &[TypeEntry] = &[
     reject(58, "Proxy", "scripted Proxy (task a6bb2)"),
     // A page-compartment wrapper of another compartment's object. The census counts the writer's
     // debugger realm apart and refuses other origins' frames and workers, so one here is unexpected.
-    reject(59, "CrossCompartmentWrapper", "cross-realm reference (task 5da5c)"),
+    reject(59, "CrossCompartmentWrapper", "cross-realm reference (task 355af)"),
     rebuild(18, "RealmBindings", Some(1)),
     // The window's registry; its definitions are the graph's `customElements` (task e39c6). Reactions
     // waiting refuse the page in the census (custom-element-reactions).
     rebuild(19, "CustomElementRegistry", Some(1)),
     // The writer's own debugger realm: holds no page state.
     rebuild(20, "MrtDebuggerGlobal", None),
-    reject(21, "MrtFramePolicyGlobal", "frame policy realm (task 5da5c)"),
-    reject(22, "DedicatedWorkerGlobalScope", "worker (task 5da5c)"),
-    reject(23, "SharedWorkerGlobalScope", "shared worker (task 5da5c)"),
+    reject(21, "MrtFramePolicyGlobal", "frame policy realm (task 355af)"),
+    reject(22, "DedicatedWorkerGlobalScope", "worker (task 355af)"),
+    reject(23, "SharedWorkerGlobalScope", "shared worker (task 355af)"),
     // Collections, element maps and CSS declarations (task 0f662): made again for their node and
     // key, from their members, or by their getter (types::LISTS)
     entry(types::NODE_LIST, "NodeList", true, Policy::Save),
