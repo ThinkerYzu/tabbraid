@@ -142,6 +142,8 @@ class FirefoxCheckpoints(unittest.TestCase):
         out, top, frame = self.drive("source", 60, CHECKPOINT_SAVE=str(saved), CHECKPOINT_SAVE_AFTER="4", CHECKPOINT_EXIT="1", **mode)
         result = self.checkpoint_result(out)
         self.assertIn("published", result, result)
+        # (task 19e0d) the launcher refused none of the runtimes' requests, a root window's included
+        self.assertNotIn(" refused: ", out)
         self.assertEqual(sorted(r["frame"] for r in result["runtimes"] if r["frame"] is not None), [1], result)
         manifest = json.loads((saved / "manifest.json").read_text())
         self.assertEqual([f["id"] for f in manifest["frames"]], [1])
@@ -154,6 +156,7 @@ class FirefoxCheckpoints(unittest.TestCase):
 
         out, top2, frame2 = self.drive("restored", 25, CHECKPOINT_RESTORE=str(saved), **mode)
         self.assertIn("frames made again in the bridge tab", out, out[-3000:])
+        self.assertNotIn(" refused: ", out)
         for who in "ab":
             got = [l.split() for l in frame2 if l.startswith(f"FRAME {who} n ")]
             self.assertTrue(got, (who, out[-3000:], frame2[-10:]))

@@ -2173,6 +2173,10 @@ def run_op(m, req):
         return {"err": str(e).splitlines()[0][:300]}
 
 
+# the driver's ops between the runtimes of a page's frames, answered empty however they end
+FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate")
+
+
 class Runtime:
     """A mini runtime the driver serves: the page's, or a cross-origin frame's (SPEC decision 15)."""
 
@@ -2277,6 +2281,10 @@ class Frames:
         self.frame_ports = {}       # exported endpoint id -> (owning runtime, entangled id)
         self.context = None
         self.contexts = []          # the frame windows of another origin in a runtime: their URLs
+        # by context number (mrt-ctx-N): the runtime whose window opened it and the window's origin,
+        # as the driver resolved them (Frames.authorize: a request names only its own contexts)
+        self.context_owner = {}
+        self.ipc_denied = {}        # requests refused by Frames.authorize, by op (result `ipc_denied`)
         self.refused = []           # frames Firefox did not load (tracking protection)
         self.serve = None
         # how a frame's document is fetched: in the bridge tab, or by the API process (API_PROCESS fetch)
@@ -2519,6 +2527,7 @@ class Frames:
         if "err" in doc:
             return {"ok": {"loaded": False, "error": doc["err"]}}
         origin, secure, isolated = self.m.execute_script("return [window.origin, window.isSecureContext, window.crossOriginIsolated];", sandbox="bridge")
+        self.context_owner[cid] = (rt, origin)
         return {"ok": {"ctx": ctx, "url": document_url(doc["ok"]["url"], req["url"]), "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
@@ -2535,6 +2544,7 @@ class Frames:
         url = document_url(doc["ok"]["url"], req["url"])
         origin, secure, isolated = document_global(url, doc["ok"].get("headers"))
         self.context_loaded.add(cid)
+        self.context_owner[cid] = (rt, origin)
         return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
@@ -3034,6 +3044,10 @@ class Frames:
         return {"version": 1, "profile": CHECKPOINT_PROFILE, "page": dict(entry(page[0]), doc=self.page_doc),
                 "frames": [entry(rt) for rt in sorted((rt for rt in live if rt.id is not None), key=lambda rt: rt.id)],
                 "nextFrame": self.next_frame, "contexts": self.contexts, "contextLoaded": sorted(self.context_loaded),
+                # (task 19e0d) each window context of another origin: its number, the id of the runtime
+                # that opened it (null: the page's) and the window's origin; a restore authorizes only these
+                "contextOwners": [[cid, owner.id, origin] for cid, (owner, origin) in sorted(self.context_owner.items(), key=lambda c: c[0])
+                                  if any(owner is r for r in live)],
                 # the ports whose ends are in different runtimes: [endpoint, its runtime's id, its peer]
                 "framePorts": [[ident, owner.id, peer] for ident, (owner, peer) in self.frame_ports.items()],
                 # (task 5f15f) every frame the driver routes, a root window's included (the Firefox bridge
@@ -3062,6 +3076,12 @@ class Frames:
         self.next_frame = manifest["nextFrame"]
         self.contexts = list(manifest["contexts"])
         self.context_loaded = set(manifest["contextLoaded"])
+        # (task 19e0d) the contexts each runtime opened, given to it again as it is made: the page's
+        # now, a frame runtime's before it starts; one of a runtime not restored is no one's
+        owners = {}
+        for cid, owner, origin in manifest["contextOwners"]:
+            owners.setdefault(owner, []).append((cid, origin))
+        self.context_owner = {cid: (self.page, origin) for cid, origin in owners.get(None, ())}
         table = manifest.get("frameTable") or []
         self.closed_contexts = set(manifest.get("closedContexts") or [])
         self.refused = list(manifest.get("refused") or [])
@@ -3107,6 +3127,7 @@ class Frames:
                 self.frame_origin[fid] = e["origin"]
                 self.frame_url[fid] = e["url"]
                 self.frame_host[fid] = rt
+                self.context_owner.update({cid: (rt, origin) for cid, origin in owners.get(fid, ())})
                 self.runtimes.append(rt)
                 if self.viewer:
                     self.viewer.add_frame(fid)
@@ -3304,6 +3325,9 @@ class Frames:
                               self.frame_opener_origin, self.frame_url):
                     table.pop(fid, None)
                 self.frame_loaded.discard(fid)
+            # (task 19e0d) the old document's windows of other origins are no one's now
+            self.context_owner = {cid: owner for cid, owner in self.context_owner.items()
+                                  if any(owner[0] is r for r in self.runtimes)}
         # Remove stale viewer/control channels before publishing the new main document.
         # Waiting for each serving thread's finally races page.info and new input.
         if self.viewer:
@@ -3354,8 +3378,76 @@ class Frames:
             print(f"  runtime {rt.id}: {req.get('op')} failed: {e!r}"[:300], file=sys.stderr, flush=True)
             return {"err": f"{req.get('op')}: {e!r}"[:300]}
 
+    def window_origin(self, rt, ctx):
+        """The origin of the window of runtime `rt` whose requests carry bridge context `ctx`, from
+        the driver's own records, or None when `ctx` is not one of `rt`'s windows: no context is the
+        runtime's first window; mrt-frame-<id> a frame the runtime runs (its first window or a root
+        window), until the frame closes; mrt-ctx-<n> a window of another origin of its site that
+        the runtime opened (frameContext)."""
+        if ctx is None:
+            return rt.origin
+        if not isinstance(ctx, str):
+            return None
+        if ctx.startswith("mrt-frame-") and ctx[len("mrt-frame-"):].isdigit():
+            fid = int(ctx[len("mrt-frame-"):])
+            if self.frame_host.get(fid) is rt:
+                return self.frame_origin.get(fid) or (rt.origin if fid == rt.id else None)
+            return None
+        if ctx.startswith("mrt-ctx-") and ctx[len("mrt-ctx-"):].isdigit():
+            owner = self.context_owner.get(int(ctx[len("mrt-ctx-"):]))
+            if owner is not None and owner[0] is rt:
+                return owner[1]
+        return None
+
+    def authorize(self, rt, req):
+        """Why runtime `rt` may not make request `req`, or None when it may (SPEC "Runtime IPC
+        authorization"; DESIGN "Authorization for runtime IPC", task 19e0d).
+
+        A runtime is untrusted: it names its window's bridge context, its origin, the frame it
+        speaks for and the frame it addresses, and may name another runtime's. The driver's
+        records decide each of them instead:
+          - the context must be one of `rt`'s windows (window_origin); the origin of that window is
+            the request's, and a claimed origin must be it or the opaque "null", which holds less;
+            the request is rewritten to carry the window's origin;
+          - a frame a request speaks for (frameMessage, frameLoaded) must run in `rt`;
+          - a message to a frame, a resize of one, must come from the runtime that embeds it; a
+            message to "parent" goes to the embedder the driver recorded, if any;
+          - frameContext opens a window of the requesting window's own site only.
+        frameClose and framePort check their frame and port ownership themselves."""
+        ctx = req.get("ctx")
+        origin = self.window_origin(rt, ctx)
+        if origin is None:
+            return f"context {ctx!r} is not this runtime's"
+        claimed = req.get("origin")
+        if claimed is not None and claimed != origin and claimed != "null":
+            return f"origin {claimed!r} is not its window's"
+        if "origin" in req or req["op"] in ("frameMessage", "frameOpen", "frameContext", "windowMessage"):
+            req["origin"] = claimed if claimed == "null" else origin
+        op_ = req["op"]
+        if op_ in ("frameMessage", "frameLoaded"):
+            sender = req.get("frame")
+            if sender is not None and self.frame_host.get(sender) is not rt:
+                return f"frame {sender!r} does not run in this runtime"
+        if op_ == "frameMessage" and req.get("to") != "parent" and self.frame_parent.get(req.get("to")) is not rt:
+            return f"frame {req.get('to')!r} is not embedded by this runtime"
+        if op_ == "frameResize" and self.frame_parent.get(req.get("to")) is not rt:
+            return f"frame {req.get('to')!r} is not embedded by this runtime"
+        if op_ == "frameContext":
+            if origin == "null" or req["origin"] == "null":
+                return "an opaque origin opens no window of its site"
+            if self.site(req.get("url") or "") != self.site(origin + "/"):
+                return "frameContext is for a window of the requesting window's site"
+        return None
+
     def _handle(self, rt, req):
         """A request other than a step."""
+        denied = self.authorize(rt, req)
+        if denied is not None:
+            self.ipc_denied[req["op"]] = self.ipc_denied.get(req["op"], 0) + 1
+            print(f"  runtime {rt.id}: {req['op']} refused: {denied}"[:300], file=sys.stderr, flush=True)
+            # (the frame ops answer as for a frame that is gone, which they did before: a window may
+            # still post to a frame its element just lost; the page sees nothing either way)
+            return {"ok": None} if req["op"] in FRAME_OPS else {"err": "not authorized: " + denied}
         if req["op"] == "checkpointSaved":
             # (task 64af4) a runtime's save, for Frames.checkpoint
             with self.ckpt_cv:
@@ -4938,6 +5030,8 @@ def run(name, url, app=None):
             out["final_url"] = page.url
             if windows is not None:
                 out["windows"] = windows.log
+        if frames.ipc_denied:
+            out["ipc_denied"] = frames.ipc_denied
         if NO_FIREFOX:
             out["firefox_started"] = False
             out["environment_file"] = env_path

@@ -3640,6 +3640,8 @@ class Runtime(unittest.TestCase):
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual(self.proc.returncode, 0, result)
         self.assertFalse(result.get("unsupported_ops"), result.get("unsupported_ops"))
+        # (task 19e0d) messages, ports, loads and resizes between the runtimes: all authorized
+        self.assertFalse(result.get("ipc_denied"), result.get("ipc_denied"))
         self.assertEqual(result["js_errors"], 0)
         self.assertGreaterEqual(result["viewer"].get("frame_events", 0), 1)
 

@@ -301,12 +301,48 @@ fn serve(
     sockets.lock().unwrap().disconnect(&token);
 }
 
+/// Why the connection's grant does not cover the window a request names, or None when it does
+/// (task 19e0d, DESIGN "Authorization for runtime IPC"). The runtime is untrusted and names its
+/// global's `origin` itself; one connection serves all the runtime's windows, which are of the
+/// grant's site, so a named origin must be of that site, as Gecko checks a content process's
+/// principal against the site of its process. An opaque origin holds less and passes; so does a
+/// request that names none, and a non-network one (file:). `document.cookie` names its document's
+/// `url` instead: the same rule.
+fn outside_grant(req: &Value, scope: &Value) -> Option<String> {
+    // (permissions.rs refuses another site's origin itself, with the SecurityError the page sees)
+    if req["op"] == "permissions" {
+        return None;
+    }
+    let site = scope["site"].as_str().unwrap_or("");
+    let of_site = |text: &str| match url::Url::parse(text) {
+        // (a file: or other local document names no site's network data; Gecko's file: principal)
+        Ok(url) if !matches!(url.scheme(), "http" | "https") => true,
+        Ok(url) => crate::store::site_of(&url) == site || url.origin().ascii_serialization() == site,
+        Err(_) => false,
+    };
+    if let Some(origin) = req["origin"].as_str().filter(|o| !o.is_empty() && *o != "null")
+        && !of_site(origin)
+    {
+        return Some(format!("mrt-api: not authorized: origin {origin} is not of this connection's site"));
+    }
+    if req["op"] == "cookie"
+        && let Some(url) = req["url"].as_str().filter(|u| !u.is_empty())
+        && !of_site(url)
+    {
+        return Some("mrt-api: not authorized: the cookie's document is not of this connection's site".into());
+    }
+    None
+}
+
 /// A WebGL batch of the connection's document: run under the grant's site, top-level site and
 /// document (whose policies govern the images its textures load), as the launcher's forwarded
 /// batch is. No report: the runtime has the batch and sends it to the launcher itself. As on the
 /// launcher's viewer route, there is no bridge generation check: a process that ended took its
 /// contexts with it, and the batch answers them lost.
 fn webgl(mut req: Value, scope: &Value, gl: &GlThread) -> Value {
+    if let Some(error) = outside_grant(&req, scope) {
+        return json!({"err": error});
+    }
     if !sync_api::keeps_surrogates(&req["op"]) {
         surrogates::make_lossy(&mut req);
     }
@@ -368,6 +404,9 @@ fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &
     if req["op"] == "cookie" && !req["call"].is_null() {
         return json!({"err": "mrt-api: the direct channel does not take this call", "gen": scope["gen"]});
     }
+    if let Some(error) = outside_grant(&req, scope) {
+        return json!({"err": error, "gen": scope["gen"]});
+    }
     if !sync_api::keeps_surrogates(&req["op"]) {
         surrogates::make_lossy(&mut req);
     }
@@ -397,6 +436,9 @@ fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &
 fn websocket(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, net: &ws::Network, token: &str) -> (Value, Value) {
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return (Value::Null, json!({"bridgeNew": scope["gen"]}));
+    }
+    if let Some(error) = outside_grant(&req, scope) {
+        return (Value::Null, json!({"err": error, "gen": scope["gen"]}));
     }
     if !sync_api::keeps_surrogates(&req["op"]) {
         surrogates::make_lossy(&mut req);
@@ -479,6 +521,9 @@ fn dispatch(
     }
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return (Value::Null, json!({"bridgeNew": scope["gen"]}));
+    }
+    if let Some(error) = outside_grant(&req, scope) {
+        return (Value::Null, json!({"err": error, "gen": scope["gen"]}));
     }
     if !sync_api::keeps_surrogates(&req["op"]) {
         surrogates::make_lossy(&mut req);
@@ -715,6 +760,65 @@ mod tests {
         assert_eq!(sync_api::call(&forwarded, &stores, &SyncState::default()).unwrap().unwrap(), json!("f=1"));
         let first_party = json!({"op": "cookie", "url": url, "site": "http://a.test", "top": "http://a.test"});
         assert_eq!(sync_api::call(&first_party, &stores, &SyncState::default()).unwrap().unwrap(), json!("a=1; b=2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calls_naming_another_site_are_refused() {
+        // (task 19e0d) the runtime names its global's origin and its document's URL itself: one of
+        // another site than the grant's is refused before the call runs, and changes nothing; the
+        // site's other origins, an opaque origin and a request naming none are served
+        let dir = std::env::temp_dir().join(format!("mrt-direct-authz-{:032x}", rand::random::<u128>()));
+        let path = dir.join("socket");
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        stores.lock().unwrap().open_in(&dir, "http://a.test", "http://a.test", false);
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let jobs = Arc::new(Mutex::new(fetch_jobs::Jobs::default()));
+        let server = DirectFetch::listen(&path, jobs, stores.clone(), sockets, gl, SyncState::default(), ws::Network::from_env()).unwrap();
+        let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 2})).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut ask = |req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            (serde_json::from_str::<Value>(&report).unwrap(), serde_json::from_str::<Value>(&reply).unwrap())
+        };
+        let refused = |reply: &Value| reply["err"].as_str().is_some_and(|e| e.contains("not authorized"));
+        let storage = |origin: &str, call: &str, args: Value| json!({"op": "storage", "origin": origin, "area": "localStorage", "call": call, "args": args});
+        // localStorage: another site's origin is refused and stores nothing
+        let (_, reply) = ask(storage("http://b.test", "setItem", json!(["k", "v"])));
+        assert!(refused(&reply), "{reply}");
+        let (_, reply) = ask(storage("https://b.test:8443", "getItem", json!(["k"])));
+        assert!(refused(&reply), "{reply}");
+        let forwarded = json!({"op": "storage", "origin": "http://b.test", "area": "localStorage", "call": "length", "args": [],
+                               "site": "http://a.test", "top": "http://a.test"});
+        assert_eq!(sync_api::call(&forwarded, &stores, &SyncState::default()).unwrap().unwrap(), json!(0));
+        // the grant's site, another origin of it, an opaque origin: served
+        assert_eq!(ask(storage("http://a.test", "setItem", json!(["k", "v"]))).1, json!({"ok": true, "gen": 2}));
+        assert_eq!(ask(storage("http://x.a.test", "length", json!([]))).1, json!({"ok": 0, "gen": 2}));
+        assert!(!refused(&ask(storage("null", "length", json!([]))).1));
+        // document.cookie names its document's URL
+        let (_, reply) = ask(json!({"op": "cookie", "url": "http://b.test/", "value": "x=1; Path=/"}));
+        assert!(refused(&reply), "{reply}");
+        assert_eq!(ask(json!({"op": "cookie", "url": "http://a.test/"})).1, json!({"ok": "", "gen": 2}));
+        // (permissions answer the page's SecurityError, permissions.rs's own check)
+        let (_, reply) = ask(json!({"op": "permissions", "call": "query", "origin": "http://b.test", "desc": {"name": "geolocation"}, "secure": false}));
+        assert_eq!(reply["ok"]["error"]["name"], "SecurityError", "{reply}");
+        // IndexedDB, a fetch job and a WebSocket open: refused before they run (no job, no report,
+        // no connection)
+        for req in [
+            json!({"op": "idb", "call": "databases", "origin": "http://b.test", "client": 1}),
+            json!({"op": "fetch", "call": "start", "url": "http://b.test/x", "origin": "http://b.test", "method": "GET", "headers": []}),
+            json!({"op": "ws", "call": "open", "url": "ws://b.test/", "origin": "http://b.test", "protocols": []}),
+        ] {
+            let (report, reply) = ask(req.clone());
+            assert!(refused(&reply), "{req} -> {reply}");
+            assert!(report.is_null(), "{req} -> {report}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

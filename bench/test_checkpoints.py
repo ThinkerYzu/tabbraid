@@ -334,6 +334,7 @@ class Driver(unittest.TestCase):
         self.assertFalse(Path(str(saved) + ".saving").exists())
         counts = [int(l.split()[2]) for l in frame if l.startswith("FRAME n ")]
         self.assertTrue(counts, frame[-5:])
+        self.assertNotIn(" refused: ", out)
 
         out, top2, frame2 = self.drive("restored", CHECKPOINT_RESTORE=str(saved), RUN_SECONDS="6")
         got = [l.split() for l in frame2 if l.startswith("FRAME n ")]
@@ -354,6 +355,9 @@ class Driver(unittest.TestCase):
         self.assertEqual(ported, list(range(ported[0], ported[0] + len(ported))))
         self.assertIn(f"TOP port {ported[0] - 1}", top)
         self.assertTrue(manifest["framePorts"], manifest)
+        # (task 19e0d) the launcher refused none of the runtimes' requests, saved or restored
+        self.assertIn("contextOwners", manifest)
+        self.assertNotIn(" refused: ", out)
 
     def test_websocket_reconnect_after_retirement(self):
         peer = ws_echo.Server(("127.0.0.1", 0), ws_echo.Handler)

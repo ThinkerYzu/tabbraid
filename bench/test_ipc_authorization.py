@@ -1,0 +1,225 @@
+"""The launcher's authorization of runtime IPC (task 19e0d; SPEC "Runtime IPC authorization").
+
+    python3 bench/test_ipc_authorization.py
+
+Frames and Runtime are taken out of mini_realsites.py without importing it (the module runs a
+session), as test_api_processes.py does. The runtimes are records with no process: each test plays a
+runtime that is already sandboxed but untrusted, sends the launcher a request naming contexts,
+origins and frames that are not its own, and checks that it is refused and that no runtime's queue,
+port table or frame record changed. Authorized messaging between a page and its frames, transferred
+ports, resizing and the contexts of a restored checkpoint go on as before.
+
+The direct API channel's check is tested in mrt-api (direct_fetch.rs,
+calls_naming_another_site_are_refused).
+"""
+import ast
+import copy
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(names, **settings):
+    """The classes and assignments `names` of mini_realsites.py, in one namespace with `settings`."""
+    tree = ast.parse((HERE / "mini_realsites.py").read_text())
+    nodes = [n for n in tree.body
+             if (isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in names)
+             or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets))]
+    namespace = {"os": os, "sys": sys, "threading": threading, "time": time, "json": __import__("json"), "errno": __import__("errno"),
+                 "NO_FIREFOX": False, "API_ROUTED": set(), "API_SLOW_MS": 0, "BACKGROUND": False, "CHECKPOINT_PROFILE": "test",
+                 "OUT_DIR": tempfile.gettempdir(), **settings}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "mini_realsites.py", "exec"), namespace)
+    return namespace
+
+
+NS = load(("Frames", "Runtime", "FRAME_OPS"))
+
+
+def site(url):
+    """A stand-in for Firefox's site: the scheme and the last two labels of the host."""
+    scheme, _, rest = url.partition("://")
+    host = rest.split("/")[0].split(":")[0]
+    return f"{scheme}://{'.'.join(host.split('.')[-2:])}"
+
+
+def runtime(fid, origin, parent=None):
+    rt = NS["Runtime"](None, fid, origin, None, parent)
+    rt.site = site(origin)
+    return rt
+
+
+class Authorization(unittest.TestCase):
+    """A page (http://a.test) with two cross-site frames in runtimes of their own, B (frame 1) and
+    C (frame 2), siblings in one tab; frame 4 is a root window of the page's runtime that B embeds
+    (an A frame in a B frame); the page has a window of another origin of its site (mrt-ctx-0)."""
+
+    def setUp(self):
+        self.page = runtime(None, "http://a.test")
+        self.frames = NS["Frames"](None, "t", self.page, [])
+        f = self.frames
+        f.site_of = site
+        f.dropped = True             # (no bridge tab: close_frame touches no Marionette)
+        self.b = runtime(1, "http://b.test", self.page)
+        self.c = runtime(2, "http://c.test", self.page)
+        for rt in (self.b, self.c):
+            f.runtimes.append(rt)
+            f.frame_host[rt.id] = rt
+            f.frame_parent[rt.id] = self.page
+            f.frame_origin[rt.id] = rt.origin
+            f.frame_opener_origin[rt.id] = self.page.origin
+            rt.frames.append((rt.id, rt.origin + "/"))
+        f.frame_host[4], f.frame_parent[4] = self.page, self.b
+        f.frame_origin[4], f.frame_opener_origin[4] = "http://a.test", "http://b.test"
+        self.page.frames.append((4, "http://a.test/inner"))
+        f.contexts.append("http://x.a.test/")
+        f.context_owner[0] = (self.page, "http://x.a.test")
+
+    def state(self):
+        """Everything a refused request must leave as it was."""
+        f = self.frames
+        ports = {ident: (owner.id, peer) for ident, (owner, peer) in f.frame_ports.items()}
+        return copy.deepcopy(([r.queue for r in f.runtimes], ports, sorted(f.frame_loaded),
+                              sorted(f.frame_host), sorted(f.frame_parent), dict(f.frame_sizes)))
+
+    def refused(self, rt, req):
+        before, denied = self.state(), sum(self.frames.ipc_denied.values())
+        reply = self.frames.handle(rt, dict(req))
+        self.assertEqual(self.state(), before, req)
+        self.assertEqual(sum(self.frames.ipc_denied.values()), denied + 1, req)
+        return reply
+
+    def message(self, to, **fields):
+        return {"op": "frameMessage", "to": to, "data": {"v": 1}, "targetOrigin": "*", "time": 1.0, **fields}
+
+    # -- refused ------------------------------------------------------------------------------
+
+    def test_forged_origin(self):
+        # a frame runtime speaking for its own frame with another origin: refused, nothing queued
+        self.assertEqual(self.refused(self.b, self.message("parent", frame=1, origin="http://a.test")), {"ok": None})
+        self.assertEqual(self.refused(self.b, {"op": "storage", "origin": "http://a.test", "call": "getItem"})["err"][:15],
+                         "not authorized:")
+
+    def test_sibling_frame_identity(self):
+        # B speaks for its sibling C's frame, or posts to it: neither reaches anyone
+        self.refused(self.b, self.message("parent", frame=2, origin="http://b.test"))
+        self.refused(self.b, self.message(2, origin="http://b.test"))
+        self.refused(self.b, {"op": "frameLoaded", "frame": 2})
+        self.refused(self.b, {"op": "frameResize", "to": 2, "width": 10, "height": 10})
+
+    def test_other_runtime_contexts(self):
+        # another runtime's bridge context: its first window's, a root window it does not run, a
+        # window context the page opened, and a context that never existed
+        for ctx in ("mrt-frame-2", "mrt-frame-4", "mrt-ctx-0", "mrt-ctx-9", "mrt-frame-x", 7):
+            reply = self.refused(self.b, {"op": "fetch", "ctx": ctx, "url": "http://b.test/", "origin": "http://b.test"})
+            self.assertIn("not authorized", reply["err"])
+
+    def test_unrelated_tab(self):
+        # a runtime of another tab: nothing in this tab's records is its own
+        stranger = runtime(1, "http://b.test")
+        self.refused(stranger, self.message("parent", frame=1, origin="http://b.test"))
+        self.refused(stranger, self.message(2, origin="http://b.test", ctx="mrt-frame-1"))
+        self.refused(stranger, {"op": "cookie", "ctx": "mrt-frame-1", "url": "http://b.test/"})
+
+    def test_frame_context_of_another_site(self):
+        reply = self.refused(self.page, {"op": "frameContext", "url": "http://b.test/", "origin": "http://a.test"})
+        self.assertIn("not authorized", reply["err"])
+
+    def test_stale_root_window(self):
+        # B's element drops frame 4 (its root window in the page's runtime): the window's context
+        # and the messages for it go with it
+        self.assertEqual(self.frames.handle(self.b, {"op": "frameClose", "to": 4, "time": 2.0}), {"ok": None})
+        self.assertEqual([m["kind"] for m in self.page.queue], ["close"])
+        self.refused(self.page, {"op": "fetch", "ctx": "mrt-frame-4", "url": "http://a.test/", "origin": "http://a.test"})
+        self.refused(self.page, self.message("parent", frame=4, ctx="mrt-frame-4", origin="http://a.test"))
+        self.refused(self.b, self.message(4, origin="http://b.test"))
+
+    def test_stale_frame_runtime(self):
+        # the page drops C: a message to C's frame afterwards reaches no runtime, and C's own
+        # context is no one's
+        self.frames.handle(self.page, {"op": "frameClose", "to": 2, "time": 2.0})
+        self.assertTrue(self.c.done)
+        self.refused(self.page, self.message(2, origin="http://a.test"))
+        self.refused(self.c, {"op": "fetch", "url": "http://c.test/", "origin": "http://c.test"} | {"ctx": "mrt-frame-2"})
+
+    # -- authorized ---------------------------------------------------------------------------
+
+    def test_parent_and_child_messages(self):
+        f = self.frames
+        self.assertEqual(f.handle(self.b, self.message("parent", frame=1, origin="http://b.test")), {"ok": None})
+        self.assertEqual(f.handle(self.page, self.message(1, origin="http://a.test", targetOrigin="http://b.test")), {"ok": None})
+        # the page's window of another origin of its site: its own origin, from the driver's record
+        self.assertEqual(f.handle(self.page, self.message(2, ctx="mrt-ctx-0", origin="http://x.a.test")), {"ok": None})
+        # an opaque origin claims less than its window's
+        self.assertEqual(f.handle(self.page, self.message(2, origin="null")), {"ok": None})
+        # the root window 4 to its embedder B
+        self.assertEqual(f.handle(self.page, self.message("parent", frame=4, ctx="mrt-frame-4", origin="http://a.test")), {"ok": None})
+        self.assertEqual([(m["from"], m["origin"]) for m in self.page.queue], [(1, "http://b.test")])
+        self.assertEqual([(m["from"], m["origin"]) for m in self.b.queue], [("parent", "http://a.test"), (4, "http://a.test")])
+        self.assertEqual([m["origin"] for m in self.c.queue], ["http://x.a.test", "null"])
+        self.assertEqual(f.ipc_denied, {})
+
+    def test_missing_origin_is_the_window_s(self):
+        req = self.message(1)
+        self.assertIsNone(self.frames.authorize(self.page, req))
+        self.assertEqual(req["origin"], "http://a.test")
+        req = {"op": "frameOpen", "ctx": "mrt-ctx-0", "url": "http://b.test/"}
+        self.assertIsNone(self.frames.authorize(self.page, req))
+        self.assertEqual(req["origin"], "http://x.a.test")
+
+    def test_opener_messages(self):
+        # a message to a top-level window the page opened (or to its opener) carries the window's
+        # origin; a forged one is refused before the window op runs
+        sent = []
+        self.frames.window_op = lambda rt, req: sent.append(req["origin"]) or {"ok": None}
+        msg = {"op": "windowMessage", "to": 1, "data": {}, "targetOrigin": "*"}
+        self.assertIn("not authorized", self.refused(self.page, dict(msg, origin="http://b.test"))["err"])
+        self.assertEqual(self.frames.handle(self.page, dict(msg, ctx="mrt-ctx-0", origin="http://x.a.test")), {"ok": None})
+        self.assertEqual(sent, ["http://x.a.test"])
+
+    def test_transferred_ports(self):
+        f = self.frames
+        port = {"id": self.page.port_scope + "p1", "other": self.page.port_scope + "p2", "held": []}
+        self.assertEqual(f.handle(self.page, self.message(1, origin="http://a.test", data={"t": [port]})), {"ok": None})
+        self.assertIs(f.frame_ports[port["id"]][0], self.b)
+        # B sends on its end to the entangled one, the page's; the page gets it
+        self.assertEqual(f.handle(self.b, {"op": "framePort", "id": port["other"], "message": {"v": 2}, "time": 3.0}), {"ok": None})
+        self.assertEqual([m["kind"] for m in self.page.queue], ["framePort"])
+        # C cannot use B's end
+        before = self.state()
+        f.handle(self.c, {"op": "framePort", "id": port["other"], "message": {"v": 3}, "time": 3.0})
+        self.assertEqual(self.state(), before)
+
+    def test_load_resize_and_context(self):
+        f = self.frames
+        self.assertEqual(f.handle(self.b, {"op": "frameLoaded", "frame": 1}), {"ok": None})
+        self.assertIn(1, f.frame_loaded)
+        self.assertIsNone(f.authorize(self.page, {"op": "frameResize", "to": 1, "width": 5, "height": 5}))
+        self.assertIsNone(f.authorize(self.page, {"op": "frameContext", "url": "http://y.a.test/", "origin": "http://a.test"}))
+
+    def test_restored_contexts(self):
+        # a checkpoint's manifest names each context's runtime; a restore gives each its own again,
+        # and one of a runtime that is not restored to no one
+        live = [self.page, self.b, self.c]
+        for rt in live:
+            rt.ckpt_partition = rt.site
+        self.frames.context_owner[1] = (self.b, "http://w.b.test")
+        self.frames.contexts.append("http://w.b.test/")
+        manifest = self.frames.checkpoint_manifest(live, lambda rt: None)
+        self.assertEqual(manifest["contextOwners"], [[0, None, "http://x.a.test"], [1, 1, "http://w.b.test"]])
+        page = runtime(None, "http://a.test")
+        restored = NS["Frames"](None, "t", page, [])
+        restored.site_of = site
+        restored.dropped = True
+        restored.restore_frames(dict(manifest, frames=[], frameTable=[], framePorts=[]) | {"contextOwners": manifest["contextOwners"]})
+        self.assertEqual(restored.window_origin(page, "mrt-ctx-0"), "http://x.a.test")
+        self.assertIsNone(restored.window_origin(page, "mrt-ctx-1"))
+
+
+if __name__ == "__main__":
+    unittest.main()
