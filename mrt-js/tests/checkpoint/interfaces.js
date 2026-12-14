@@ -2,14 +2,50 @@
 // the runtime's interfaces written in JS. It names groups prelude.js and bridge.js make on first use
 // (the streams and encoders, animations, IndexedDB, SubtleCrypto, the scheduler) and holds one of
 // their classes, makes a Blob from a string (which the encoder group serves), and sets a cookie (the
-// document's first cookie call numbers it in the driver's bridge tab).
+// document's first cookie call numbers it in the driver's bridge tab). It holds objects of the
+// interfaces whose state is their own properties (a URL and its searchParams, a URLSearchParams,
+// Headers, FormData with a File, the encoders, a decoder part way through a character, the queuing
+// strategies) and of those whose state is in the runtime's tables (DOMRect, DOMRectReadOnly,
+// DOMPoint, a DOMQuad and its points, a FileReader that read a Blob and one never used). It holds
+// the window's Performance (and its now), Navigator, Screen, Crypto and localStorage.
 var interfacesFixture = (() => {
   const streams = ReadableStream;
-  const blob = new Blob(["héllo"], { type: "text/plain" });
+  const blob = new Blob(["h\u00e9llo"], { type: "text/plain" });
   document.cookie = "fixture=1";
   void indexedDB;
   void crypto.subtle;
   void TaskController;
   void Animation;
-  return { streams, blob };
+  const url = new URL("http://localhost:8000/a/b?x=1&y=2#frag");
+  const params = url.searchParams;
+  params.append("z", "3");
+  const query = new URLSearchParams("p=1&q=two");
+  const headers = new Headers({ "Content-Type": "text/plain" });
+  headers.append("X-Many", "a");
+  headers.append("X-Many", "b");
+  const form = new FormData();
+  form.append("name", "value");
+  form.append("file", new File(["abc"], "a.txt", { type: "text/plain", lastModified: 5 }));
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  // (the first byte of a two-byte character, kept for the next streamed call)
+  const partial = decoder.decode(new Uint8Array([0x68, 0xc3]), { stream: true });
+  const counts = new CountQueuingStrategy({ highWaterMark: 4 });
+  const lengths = new ByteLengthQueuingStrategy({ highWaterMark: 16 });
+  const rect = new DOMRect(1, 2, 3, 4);
+  rect.width = 30;
+  const readOnly = DOMRectReadOnly.fromRect({ x: -1, y: -2, width: 5, height: 6 });
+  const point = new DOMPoint(1, 2, 3);
+  point.w = 2;
+  const quad = new DOMQuad(point, { x: 10 }, { x: 10, y: 10 }, { y: 10 });
+  // a reader that read a Blob (its load events run before the save), and one never used
+  const reader = new FileReader();
+  const readerLog = [];
+  reader.onload = () => readerLog.push("load " + reader.result);
+  reader.addEventListener("loadend", () => readerLog.push("loadend"));
+  reader.readAsText(blob);
+  const idleReader = new FileReader();
+  return { streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+    storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
+    quadPoint: quad.p2 };
 })();

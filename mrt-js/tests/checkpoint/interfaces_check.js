@@ -1,17 +1,48 @@
 // The interfaces fixture's check (task b7da4), on the source page and on each restored one: the
 // groups made on first use are there and work, the held class is the window's, the Blob kept its
-// bytes, and the window's objects made on first use are made again.
+// bytes, and the window's objects made on first use are made again. Each held object is still of its
+// interface (its members' receiver checks pass) with the state the fixture gave it; the checks do
+// not change it, so every check sees the same.
 {
   const fx = interfacesFixture;
   const fail = what => { throw Error("interfaces fixture: " + what); };
   if (fx.streams !== ReadableStream || typeof ReadableStreamDefaultReader !== "function") fail("held stream class");
   const reader = new fx.streams({ start(c) { c.enqueue(1); c.close(); } }).getReader();
   if (!(reader instanceof ReadableStreamDefaultReader)) fail("stream reader");
-  const bytes = new TextEncoder().encode("é");
-  if (bytes.length !== 2 || bytes[0] !== 0xc3 || new TextDecoder().decode(bytes) !== "é") fail("encoders");
+  const bytes = new TextEncoder().encode("\u00e9");
+  if (bytes.length !== 2 || bytes[0] !== 0xc3 || new TextDecoder().decode(bytes) !== "\u00e9") fail("encoders");
   if (!(fx.blob instanceof Blob) || fx.blob.size !== 6 || fx.blob.type !== "text/plain") fail("blob " + fx.blob.size);
   if (!(crypto.subtle instanceof SubtleCrypto) || crypto.subtle !== crypto.subtle) fail("crypto.subtle");
   if (!(indexedDB instanceof IDBFactory) || indexedDB !== indexedDB) fail("indexedDB");
   if (!(new TaskController().signal instanceof TaskSignal)) fail("scheduler");
   if (typeof Animation !== "function" || typeof KeyframeEffect !== "function") fail("animations");
+  // the URL and its [SameObject] searchParams, which write through to it
+  if (!(fx.url instanceof URL) || fx.url.href !== "http://localhost:8000/a/b?x=1&y=2&z=3#frag") fail("URL " + fx.url.href);
+  if (fx.url.searchParams !== fx.params || fx.params.get("z") !== "3" || fx.url.origin !== "http://localhost:8000") fail("searchParams");
+  if (fx.url.pathname !== "/a/b" || fx.url.hash !== "#frag" || String(fx.url) !== fx.url.href) fail("URL parts");
+  if (!(fx.query instanceof URLSearchParams) || fx.query.toString() !== "p=1&q=two" || fx.query.size !== 2) fail("URLSearchParams");
+  if (!(fx.headers instanceof Headers) || fx.headers.get("content-type") !== "text/plain" || fx.headers.get("x-many") !== "a, b") fail("Headers");
+  if ([...fx.headers.keys()].join() !== "content-type,x-many") fail("Headers order");
+  if (!(fx.form instanceof FormData) || fx.form.get("name") !== "value" || [...fx.form.keys()].join() !== "name,file") fail("FormData");
+  const file = fx.form.get("file");
+  if (!(file instanceof File) || file.name !== "a.txt" || file.size !== 3 || file.lastModified !== 5) fail("FormData file");
+  if (!(fx.encoder instanceof TextEncoder) || fx.encoder.encode("h").join() !== "104" || fx.encoder.encoding !== "utf-8") fail("TextEncoder");
+  if (!(fx.decoder instanceof TextDecoder) || !fx.decoder.fatal || fx.decoder.ignoreBOM || fx.partial !== "h") fail("TextDecoder");
+  if (fx.counts.highWaterMark !== 4 || fx.counts.size() !== 1 || !(fx.counts instanceof CountQueuingStrategy)) fail("CountQueuingStrategy");
+  if (fx.lengths.highWaterMark !== 16 || fx.lengths.size(new Uint8Array(7)) !== 7) fail("ByteLengthQueuingStrategy");
+  // the rects' and points' state in the runtime's tables
+  if (!(fx.rect instanceof DOMRect) || JSON.stringify(fx.rect) !== '{"x":1,"y":2,"width":30,"height":4,"top":2,"right":31,"bottom":6,"left":1}') fail("DOMRect " + JSON.stringify(fx.rect));
+  if (fx.readOnly instanceof DOMRect || !(fx.readOnly instanceof DOMRectReadOnly) || fx.readOnly.right !== 4 || fx.readOnly.top !== -2) fail("DOMRectReadOnly");
+  try { Object.getOwnPropertyDescriptor(DOMRect.prototype, "x").set.call(fx.readOnly, 1); fail("read-only rect set"); } catch (e) { if (!(e instanceof TypeError)) throw e; }
+  if (!(fx.point instanceof DOMPoint) || JSON.stringify(fx.point) !== '{"x":1,"y":2,"z":3,"w":2}') fail("DOMPoint " + JSON.stringify(fx.point));
+  if (!(fx.quad instanceof DOMQuad) || fx.quad.p2 !== fx.quadPoint || fx.quad.p2.x !== 10 || fx.quad.p3.y !== 10) fail("DOMQuad");
+  if (JSON.stringify(fx.quad.getBounds()) !== '{"x":0,"y":0,"width":10,"height":10,"top":0,"right":10,"bottom":10,"left":0}') fail("DOMQuad bounds " + JSON.stringify(fx.quad.getBounds()));
+  // the readers: their state, listeners and handler, and the one never used
+  if (!(fx.reader instanceof FileReader) || fx.reader.readyState !== 2 || fx.reader.result !== "h\u00e9llo" || fx.reader.error !== null) fail("FileReader");
+  if (fx.readerLog.join() !== "load h\u00e9llo,loadend" || typeof fx.reader.onload !== "function") fail("FileReader events " + fx.readerLog);
+  if (fx.idleReader.readyState !== 0 || fx.idleReader.result !== null) fail("idle FileReader");
+  // the window's attribute objects, the same objects as the window's
+  if (fx.perf !== performance || fx.now !== performance.now || typeof fx.now() !== "number") fail("performance");
+  if (fx.nav !== navigator || fx.screen !== screen || fx.crypto !== crypto || fx.storage !== localStorage) fail("window attributes");
+  if (fx.crypto.getRandomValues(new Uint8Array(4)).length !== 4) fail("crypto");
 }

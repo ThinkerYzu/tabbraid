@@ -89,6 +89,9 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///   nodes: a table keyed by nodes (a WeakMap, Map, WeakSet or Set), saved entry by entry: a value
 ///     that is a primitive, a page object (saved as a record) or a plain object of primitives; the
 ///     loader puts the entries in the fresh runtime's table (tables.js)
+///   objects: a weak table of an interface's objects (task b7da4), saved entry by entry for the keys
+///     the page holds: a value as a "nodes" table's, its plain object's properties may also be
+///     records; the loader puts the entries in the fresh runtime's table (tables.js)
 ///   handlers: the event handler tables (task 994bc), saved per target as the graph's `handlers`
 ///     (capture.js) and put back by tables.js; their places are entries of the listener lists
 ///   timers: the timer queue (task e39c6), the page's timers saved as the graph's `timers`
@@ -311,6 +314,15 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.intersectionObserverStates", "reject:IntersectionObserver (task 80601)"),
     ("bridge.js idleRequests", "busy:pending idle callback (task 80601)"),
     ("bridge.js idleHandle", "save"),
+    // (task b7da4) the state of DOMRect, DOMPoint and DOMQuad objects, by object: saved for the
+    // objects the page holds, put in the fresh runtime's tables
+    ("bridge.js rectStates", "objects"),
+    ("bridge.js shared.domRects", "objects"),
+    ("bridge.js shared.domPoints", "objects"),
+    ("bridge.js shared.domQuads", "objects"),
+    // (a FileReader's state: its ready state, result or error; one reading refuses the page for its
+    // pending task)
+    ("bridge.js fileReaderStates", "objects"),
     // live connections (task 7cf87)
     ("bridge.js liveSockets", "busy:open WebSocket (task 7cf87)"),
     ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
@@ -340,6 +352,19 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("CSSStyleSheet", "save; omit _rules"),
     // a port (task 5da5c), with its state: made again by bridge.js's makePort for its id
     ("MessagePort", "save"),
+    // Interfaces written in JS whose state is the object's own data properties (task b7da4): a URL
+    // (with its URLSearchParams, [SameObject], which points back at it), headers, form data (its
+    // Files are Blob records), the encoders (a decoder's pending bytes) and the queuing strategies
+    ("URL", "save"),
+    ("URLSearchParams", "save"),
+    ("Headers", "save"),
+    ("FormData", "save"),
+    ("TextEncoder", "save"),
+    ("TextDecoder", "save"),
+    ("CountQueuingStrategy", "save"),
+    ("ByteLengthQueuingStrategy", "save"),
+    // (an EventTarget whose state is in bridge.js's fileReaderStates, an "objects" table)
+    ("FileReader", "save"),
     // Services refused for good (task 7cf87, DESIGN "External services in checkpoints"): an XHR's
     // request and response are the API process's; an event stream is a request that stays open;
     // other documents post to a BroadcastChannel while the page is saved (Gecko removes a page whose
@@ -1536,6 +1561,23 @@ fn properties_primitive(props: &Value, value: &dyn Fn(&Value, bool) -> Result<()
         prop[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && names.insert(*n)).ok_or_else(invalid)?;
         value(&prop[1], false)?;
         if prop[1].get(0) == Some(&json!("r")) || prop[1].get(0) == Some(&json!("i")) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// An "objects" table's plain value (task b7da4): [[name, value]...], each value a primitive or a
+/// record, not a path (the loader takes it from the made objects).
+fn properties_records(props: &Value, value: &dyn Fn(&Value, bool) -> Result<(), Error>) -> Result<(), Error> {
+    let invalid = || Error::Rejected("invalid graph");
+    let props = props.as_array().filter(|p| p.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+    let mut names = HashSet::new();
+    for prop in props {
+        let prop = prop.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        prop[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && names.insert(*n)).ok_or_else(invalid)?;
+        value(&prop[1], false)?;
+        if prop[1].get(0) == Some(&json!("i")) {
             return Err(invalid());
         }
     }
@@ -2803,19 +2845,22 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         for table in tables {
             let table = table.as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
             let name = table[0].as_str().filter(|n| names.insert(*n)).ok_or_else(invalid)?;
-            if !RUNTIME_RULES.iter().any(|&(rule, policy)| policy == "nodes" && rule == name) {
-                return Err(invalid());
-            }
+            // (task b7da4) an "objects" table: weak, keyed by any record, its plain values may hold records
+            let objects = match RUNTIME_RULES.iter().find(|&&(rule, _)| rule == name).map(|&(_, policy)| policy) {
+                Some("nodes") => false,
+                Some("objects") => true,
+                _ => return Err(invalid()),
+            };
             let set = match table[1].as_str() {
-                Some("Map" | "WeakMap") => false,
-                Some("Set" | "WeakSet") => true,
+                Some("Map" | "WeakMap") if !objects || table[1] == "WeakMap" => false,
+                Some("Set" | "WeakSet") if !objects || table[1] == "WeakSet" => true,
                 _ => return Err(invalid()),
             };
             let entries = table[2].as_array().filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
             let mut keys = HashSet::new();
             for item in entries {
                 let item = item.as_array().ok_or_else(invalid)?;
-                let key = reference(item.first().unwrap_or(&Value::Null), &|t| t == types::NODE)?;
+                let key = reference(item.first().unwrap_or(&Value::Null), &|t| objects || t == types::NODE)?;
                 if !keys.insert(key) || item.len() != if set { 1 } else { 3 } {
                     return Err(invalid());
                 }
@@ -2824,6 +2869,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 }
                 match item[1].as_str() {
                     Some("v") => value(&item[2], false)?,
+                    Some("o") if objects => properties_records(&item[2], &value)?,
                     Some("o") => properties_primitive(&item[2], &value)?,
                     _ => return Err(invalid()),
                 }

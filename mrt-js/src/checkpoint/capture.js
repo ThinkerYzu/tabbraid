@@ -118,7 +118,7 @@
           continue;
         }
       }
-      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "handlers" || rule === "timers") continue;
+      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "handlers" || rule === "timers") continue;
       // (the session history, read through bridge.js's historyState below: task 0f663)
       if (rule === "history") continue;
       // (a frame window's document URL, read below; the windows' names, read by their getters)
@@ -262,6 +262,13 @@
     // replaced, changes its hash (or leaves it out)
     for (const name of ["%Location%", "%History%"]) {
       if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name.slice(1, -1));
+    }
+    // (task b7da4) the objects behind the window's attributes, as for Location and History: one the
+    // page changed, or an attribute it replaced, refuses the page
+    for (const name of new Set(Object.keys(hashes).concat(Object.keys(baseline.hashes)))) {
+      if (name.startsWith("%window.") && hashes[name] !== baseline.hashes[name]) {
+        throw new Error("modified built-in: " + name.slice(8, -1));
+      }
     }
     const lazy = late.filter(name => name in hashes);
     return { table, hashes, lazy, added, late };
@@ -2082,6 +2089,8 @@
     // value]...]]...], kind "v" (a value: a primitive, or a page object's record) or "o" (a plain
     // object the runtime made, as [[name, primitive]...]), and only the node record for a set.
     const tablesDone = new Set();
+    // (task b7da4) the "objects" tables, their entries pending until the walk saves their keys
+    const objectTables = [];
     function captureTables(realm) {
       const rules = spec.runtime.rules;
       const { slots } = runtimeState(dbg, realm.global, realm.baseline.names, object => ids.has(object) || nodeIds.has(object),
@@ -2091,7 +2100,7 @@
       const done = tablesDone;
       for (const [key, list] of slots) {
         const name = ruleKey(key);
-        if (rules[name] !== "nodes") continue;
+        if (rules[name] !== "nodes" && rules[name] !== "objects") continue;
         for (const slot of list) {
           const c = slot.value;
           // (a binding optimized out, which no closure reads)
@@ -2102,6 +2111,15 @@
           done.add(c);
           const raw = c.unsafeDereference();
           const isMap = c.class === "Map" || c.class === "WeakMap";
+          // (task b7da4) a weak table of an interface's objects: its entries are saved in the weak
+          // fixpoint, for the keys the walk saved
+          if (rules[name] === "objects") {
+            if (c.class !== "WeakMap" && c.class !== "WeakSet") throw new Error("runtime table " + name);
+            const result = [name, c.class, []];
+            out.push(result);
+            objectTables.push({ result, isMap, realm, pending: weakKeys(raw).map(k => [k, isMap ? WeakMap.prototype.get.call(raw, k) : undefined]) });
+            continue;
+          }
           const keys = c.class === "Map" ? Array.from(Map.prototype.keys.call(raw)) :
             c.class === "Set" ? Array.from(Set.prototype.values.call(raw)) : weakKeys(raw);
           if (keys.length > limits.entries) throw new Error("too many entries");
@@ -2120,15 +2138,16 @@
       return out;
     }
     // A runtime table's value: ["v", value] for a primitive or a page object (saved as a record), or
-    // ["o", [[name, primitive]...]] for a plain object the runtime made for the entry.
-    function tableValue(v, name, realm) {
+    // ["o", [[name, primitive]...]] for a plain object the runtime made for the entry. An "objects"
+    // table's plain object (`objects`) may also hold objects, saved as records (a DOMQuad's points).
+    function tableValue(v, name, realm, objects = false) {
       if (!(v instanceof Debugger.Object)) return ["v", value(v)];
       const plain = v.class === "Object" && !v.isProxy && !nodeIds.has(v) && !ids.has(v) && brandOf(v) === undefined &&
         v.proto === own(own(realm.global, "Object"), "prototype") && v.getOwnPropertySymbols().length === 0;
       if (!plain) return ["v", reference(v)];
       return ["o", v.getOwnPropertyNames().map(key => {
         const desc = v.getOwnPropertyDescriptor(key);
-        if (!("value" in desc) || desc.value instanceof Debugger.Object) throw new Error("runtime table " + name + " value");
+        if (!("value" in desc) || (desc.value instanceof Debugger.Object && !objects)) throw new Error("runtime table " + name + " value");
         if (key.length > limits.name) throw new Error("property name too long");
         return [key, value(desc.value)];
       })];
@@ -2365,6 +2384,18 @@
         handlers.push(handlerEntry(["r", ids.get(target)], entries));
         progress = true;
       }
+      // (task b7da4) an "objects" table's entries whose key the walk saved
+      for (const t of objectTables) {
+        t.pending = t.pending.filter(([key, v]) => {
+          const k = debuggee(key);
+          if (!(k instanceof Debugger.Object) || !ids.has(k)) return true;
+          const ref = reference(k);
+          if (ref[0] !== "r") throw new Error("runtime table " + t.result[0] + " keyed by a built-in");
+          t.result[2].push(t.isMap ? [ref[1]].concat(tableValue(debuggee(v), t.result[0], t.realm, true)) : [ref[1]]);
+          progress = true;
+          return false;
+        });
+      }
       for (const collection of weak) {
         collection.pending = collection.pending.filter(([key, v]) => {
           // (a symbol key is reached when the walk saved it, or is well-known)
@@ -2389,6 +2420,14 @@
         progress = true;
       }
     }
+
+    // (an "objects" table none of whose keys the page holds needs nothing from the loader)
+    for (const t of objectTables) {
+      if (t.result[2].length) continue;
+      const list = t.realm.tables;
+      list.splice(list.indexOf(t.result), 1);
+    }
+    for (const t of objectTables) if (t.result[2].length > limits.entries) throw new Error("too many entries");
 
     // (task ad7a0) a proxy whose revoke function is saved is made revocable
     for (const record of records) {

@@ -37,8 +37,12 @@
     return (a >>> 0).toString(16).padStart(8, "0") + (b >>> 0).toString(16).padStart(8, "0");
   }
 
+  // (task b7da4) while hashing a window attribute's object, a primitive by its type: its values are
+  // the process's (performance.timeOrigin, the screen's size)
+  let typesOnly = false;
   function tag(value) {
     if (!(value instanceof Debugger.Object)) {
+      if (typesOnly && typeof value !== "symbol") return typeof value;
       return typeof value === "symbol" ? "symbol:" + String(value.description) : typeof value + ":" + String(value);
     }
     if (!value.callable) return "object:" + value.class;
@@ -150,6 +154,24 @@
     if (!get || !get.script || !["prelude.js", "bridge.js"].includes(get.script.url)) continue;
     const got = get.call(global);
     if (got && got.return instanceof Debugger.Object && !got.return.callable) addSeed(seed, got.return);
+  }
+  // (task b7da4) The objects behind the window's attributes that bridge.js's guardGlobal made
+  // accessors of, keeping the values in its windowValues: the window's Performance, Navigator,
+  // Screen, Crypto and storage areas, made when the bridge loads. Each is read from windowValues,
+  // found through the attribute's accessor while that is the runtime's; an attribute whose accessor
+  // only wraps another (made on first use) is not there. A page that replaced the attribute leaves
+  // its seed out. restore.js's WINDOW_VALUES lists the same names.
+  for (const name of ["performance", "navigator", "clientInformation", "screen", "crypto", "localStorage", "sessionStorage"]) {
+    const desc = global.getOwnPropertyDescriptor(name);
+    const get = desc && desc.get;
+    const env = get && get.script && ["prelude.js", "bridge.js"].includes(get.script.url) && get.environment &&
+      get.environment.find("windowValues");
+    const values = env && env.getVariable("windowValues");
+    const held = values instanceof Debugger.Object && values.getOwnPropertyDescriptor(name);
+    if (!held || !(held.value instanceof Debugger.Object)) continue;
+    typesOnly = true;
+    addSeed("%window." + name + "%", held.value);
+    typesOnly = false;
   }
   return { table, hashes };
 })

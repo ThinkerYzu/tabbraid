@@ -87,6 +87,10 @@
     "%Location%": g => getOwnPropertyDescriptor(g, "location").get.call(g),
     "%History%": g => getOwnPropertyDescriptor(g, "history").get.call(g),
   };
+  // (task b7da4) the objects behind the window's attributes (bootstrap.js lists the same names), as
+  // their accessors return them
+  const WINDOW_VALUES = ["performance", "navigator", "clientInformation", "screen", "crypto", "localStorage", "sessionStorage"];
+  for (const name of WINDOW_VALUES) hidden["%window." + name + "%"] = g => getOwnPropertyDescriptor(g, name).get.call(g);
   function intrinsic(path, realm = 0) {
     const g = realmGlobals[realm];
     if (!g) throw new Error("bad path");

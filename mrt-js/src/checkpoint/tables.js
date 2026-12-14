@@ -60,7 +60,10 @@
         } else {
           const made = global.executeInGlobal("({})").return;
           for (const [property, v] of payload) {
-            made.defineProperty(property, { value: decode(v), writable: true, enumerable: true, configurable: true });
+            // (a record, in an "objects" table's value: task b7da4)
+            const d = decode(v);
+            const own = d !== null && (typeof d === "object" || typeof d === "function") ? global.makeDebuggeeValue(d) : d;
+            made.defineProperty(property, { value: own, writable: true, enumerable: true, configurable: true });
           }
           value = made.unsafeDereference();
         }

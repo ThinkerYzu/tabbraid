@@ -661,6 +661,13 @@ mod linux {
         checkpoint::prepare(&mut page).expect("bootstrap baseline");
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(INTERFACES, "interfaces.js"));
+        // (the reader's read and its events)
+        for _ in 0..8 {
+            if page.eval_number("interfacesFixture.readerLog.length", "driver") == 2.0 {
+                break;
+            }
+            run_due(&mut page);
+        }
         page
     }
 
@@ -1244,12 +1251,12 @@ mod linux {
             ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
-            ("natives.held = new URL('http://localhost:8000/x');", "runtime object URL (task b7da4)"),
+            ("natives.held = new Response('x');", "runtime object Response (task b7da4)"),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
             ("natives.held = document.fonts.check;", "runtime function check (task b7da4)"),
-            ("natives.held = new Headers();", "runtime object Headers (task b7da4)"),
+            ("natives.held = new Request('http://localhost:8000/x');", "runtime object Request (task b7da4)"),
             // a sheet's cssRules, a scripted Proxy of the runtime's the page read (task a6bb2: no longer refused as a Proxy)
             (
                 "document.head.append(Object.assign(document.createElement('style'), { textContent: 'p {}' })); void document.styleSheets[0].cssRules;",
@@ -1613,6 +1620,25 @@ mod linux {
                 assert!(lazy.contains(&json!(name)), "{name} not in the image's lazy names: {lazy:?}");
             }
             println!("fresh-process interfaces checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
+            let tables = image["graph"]["tables"].as_array().unwrap();
+            let at = |name: &str| tables.iter().position(|t| t[0] == name).unwrap_or_else(|| panic!("no table {name}: {tables:?}"));
+            let (points, readers) = (at("bridge.js shared.domPoints"), at("bridge.js fileReaderStates"));
+            assert_eq!(tables[points][2].as_array().unwrap().len(), 5, "the point and the quad's four (copies): {}", tables[points]);
+            assert_eq!(tables[readers][2].as_array().unwrap().len(), 2, "two readers: {}", tables[readers]);
+            // Changed tables are refused before the page is made: a name no rule has, a strong table, a
+            // "nodes" table's name (its keys must be nodes), a value's property given a path.
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let path = dir.0.join("interfaces-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                run("restore", &path, None).trim().to_string()
+            };
+            assert_eq!(changed(&format!("/graph/tables/{points}/0"), json!("bridge.js shared.domPointz")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/tables/{points}/1"), json!("Map")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/tables/{points}/0"), json!("bridge.js inputValues")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/tables/{points}/2/0/2/0/1"), json!(["i", ["Object"]])), "invalid graph");
         }
         // Module scripts (task 1db3e) across two fresh-process restores, on a bridge page.
         {
