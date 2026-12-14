@@ -1396,7 +1396,8 @@
   // handler's source ("string"), an animation frame's callback ("frame"), or a native callback of the
   // browser's own timeout (AbortSignal.timeout's, "native"). Throws on anything else.
   const restoreTimers = (next, list) => {
-    if (isWorker || !numberIsInteger(next) || next < 1) throw new TypeError("checkpoint timers");
+    // (a worker's own timers too, task 355af)
+    if (!numberIsInteger(next) || next < 1) throw new TypeError("checkpoint timers");
     for (const [id, saved] of list) {
       const { kind, callback, args, source } = saved;
       if (!numberIsInteger(id) || id < 1 || id >= next || timers.has(id) || !arrayIsArray(args)) throw new TypeError("checkpoint timer");

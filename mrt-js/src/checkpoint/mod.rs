@@ -50,9 +50,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 18;
+pub const FORMAT_VERSION: u64 = 19;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 14;
+pub const REGISTRY_VERSION: u64 = 15;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -235,8 +235,24 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.portPending", "busy:message for a port on its way (task 355af)"),
     ("bridge.js remotePorts", "busy:port of another runtime (task 355af)"),
     ("bridge.js shared.remotePorts", "busy:port of another runtime (task 355af)"),
-    ("bridge.js workerOfTag", "busy:port of a worker (task 355af)"),
-    ("bridge.js shared.workerOfTag", "busy:port of a worker (task 355af)"),
+    // Workers (task 355af): each Worker's state and the handler of what its worker hands back, saved
+    // with the Worker's record and made again by bridge.js's makeWorker; the worker of each port tag,
+    // which makeWorker sets again; the next tag continues. A page holding a nested worker, a shared
+    // worker or a worker's lock client is refused.
+    ("bridge.js workerOfTag", "workers"),
+    ("bridge.js shared.workerOfTag", "workers"),
+    ("bridge.js workerStates", "workers"),
+    ("bridge.js shared.workers", "workers"),
+    ("prelude.js workers", "workers"),
+    ("prelude.js shared.workers", "workers"),
+    ("bridge.js madeWorker", "workers"),
+    ("bridge.js workerSt", "workers"),
+    ("bridge.js workerHooks", "rebuild"),
+    ("bridge.js shared.nextWorkerTag", "save"),
+    ("bridge.js nested", "busy:nested worker (task 355af)"),
+    ("bridge.js shared.nestedWorkers", "busy:nested worker (task 355af)"),
+    ("bridge.js sharedWorkers", "busy:shared worker (task 355af)"),
+    ("bridge.js workerLockClients", "busy:Web Locks client of a worker (task 355af)"),
     ("bridge.js shared.nextPortId", "save"),
     // The windows' names (window.name, the browsing context's): saved per window as the graph's
     // `name` through the window's own name getter, set again through its setter.
@@ -350,6 +366,30 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
 /// The most frame windows an image may have (task 5da5c).
 pub const MAX_WINDOWS: usize = 64;
 
+/// Rules for a worker's runtime state (task 355af), over [`RUNTIME_RULES`]. A worker's state is
+/// compared with the baseline it recorded before its script was loaded; `workerStart` then set what
+/// these name.
+///   workerStart: set again from the worker's config by bridge.js's `workerResume`, which the loader
+///     calls in place of `workerStart` (the script is not loaded again)
+pub const WORKER_RULES: &[(&str, &str)] = &[
+    ("bridge.js config", "workerStart"),
+    ("bridge.js started", "workerStart"),
+    ("bridge.js scriptURL", "workerStart"),
+    ("bridge.js pageURL", "workerStart"),
+    ("bridge.js portPrefix", "workerStart"),
+    ("bridge.js blobURLOwner", "workerStart"),
+    ("bridge.js bridgeContext", "workerStart"),
+    // (the window's Storage objects bridge.js made, which a worker's global drops: its weak table
+    // empties at the next GC, as the restored worker's does)
+    ("bridge.js storageBackend", "rebuild"),
+    ("bridge.js closing", "busy:worker closing (task 355af)"),
+    ("bridge.js early", "busy:message for a worker whose script has not run (task 355af)"),
+];
+
+/// The most live workers an image may have, and the longest worker list (task 355af).
+pub const MAX_WORKERS: usize = 64;
+pub const MAX_WORKER_IDS: usize = 4096;
+
 /// What a save does with a page-reached object a JS-written interface made (prelude.js's brands), by
 /// the interface: "save" saves it as an object record with its brand ("save; omit <names>": without
 /// those own properties, caches the runtime makes again); otherwise the reason it is refused. Interfaces not listed are refused for task [`RUNTIME_TASK`].
@@ -360,6 +400,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("CSSStyleSheet", "save; omit _rules"),
     // a port (task 5da5c), with its state: made again by bridge.js's makePort for its id
     ("MessagePort", "save"),
+    // (task 355af) its state is bridge.js's, read by workerState and made again by makeWorker
+    ("Worker", "save"),
     // Interfaces written in JS whose state is the object's own data properties (task b7da4): a URL
     // (with its URLSearchParams, [SameObject], which points back at it), headers, form data (its
     // Files are Blob records), the encoders (a decoder's pending bytes) and the queuing strategies
@@ -909,6 +951,8 @@ fn debugger_eval(page: &mut Page, script: &str, filename: &str) -> String {
 pub fn prepare(page: &mut Page) -> Result<(), Error> {
     // (task 5da5c) each window the page makes from now on records its own baseline when it is made
     page.checkpoint_set_window_script(&window_script());
+    // (task 355af) and each worker it starts records its own before its script runs
+    page.host_mut().checkpoint_workers = true;
     let result = debugger_eval(page, &format!("({BASELINE})({BOOTSTRAP}, {RUNTIME})"), "checkpoint-prepare");
     let (json, runtime) = split_baseline(&result).ok_or(Error::Ineligible("bootstrap baseline failed".into()))?;
     let hash = hash(&json);
@@ -940,8 +984,9 @@ fn bootstrap_census(page: &mut Page) -> Result<HashMap<String, usize>, Error> {
 }
 
 /// What the writer needs: record type IDs, limits, staging names, the tasks it names in
-/// refusals, the preserved reflectors, and the frame windows' baselines (task 5da5c).
-fn writer_spec(preserved: &[u32], windows: &[Value]) -> Value {
+/// refusals, the preserved reflectors, the frame windows' baselines (task 5da5c), and whether the
+/// global is a worker's (task 355af).
+fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool) -> Value {
     json!({
         "types": record_types(),
         "limits": {
@@ -959,16 +1004,19 @@ fn writer_spec(preserved: &[u32], windows: &[Value]) -> Value {
         "tasks": NATIVE_TASKS.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "staging": STAGING,
         "preserved": preserved,
-        "runtime": runtime_spec(),
+        "runtime": runtime_spec(worker),
         "windows": windows,
+        "worker": worker,
     })
 }
 
-/// The runtime rules, as the writer and the external check read them.
-fn runtime_spec() -> Value {
+/// The runtime rules, as the writer and the external check read them. A worker's (task 355af) are
+/// [`RUNTIME_RULES`] with [`WORKER_RULES`] over them.
+fn runtime_spec(worker: bool) -> Value {
+    let worker_rules: &[(&str, &str)] = if worker { WORKER_RULES } else { &[] };
     json!({
         "files": RUNTIME_FILES,
-        "rules": RUNTIME_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        "rules": RUNTIME_RULES.iter().chain(worker_rules).map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "interfaces": INTERFACE_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "frameRules": FRAME_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
     })
@@ -1135,9 +1183,80 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         return Err(Error::Ineligible("invalid profile ID".into()));
     }
     let build = build_id()?;
-    let baseline = page.checkpoint_baseline.clone().ok_or(Error::Ineligible("no bootstrap baseline".into()))?;
     // A temporary image is never read. One left by an interrupted save is discarded.
     let _ = std::fs::remove_file(temporary(path));
+    let captured = capture(page, false)?;
+    // (task 355af) The shared pause: the page is at a task boundary and its workers wait for it, so
+    // each worker saves its state now. One that cannot refuses the page's save, and nothing is
+    // published: the page and every worker go on as they were (the writers only read).
+    if !page.host_mut().worker_pending.iter().all(|(_, items)| items.is_empty()) {
+        return Err(Error::Ineligible(format!("message from a worker on its way (task {FRAMES_TASK})")));
+    }
+    let (workers, worker_ids) = page.host_mut().workers.checkpoint().map_err(|why| Error::Ineligible(format!("unsupported worker state: {why}")))?;
+    if workers.len() > MAX_WORKERS || worker_ids > MAX_WORKER_IDS {
+        return Err(Error::Ineligible("too many workers".into()));
+    }
+    let result = &captured.result;
+    let graph = &result["graph"];
+    let records = graph["records"].as_array().map_or(0, Vec::len);
+    let windows = &captured.windows;
+
+    let image = json!({
+        "format": FORMAT,
+        "version": FORMAT_VERSION,
+        "registry": REGISTRY_VERSION,
+        "build": build,
+        "profile": config.profile,
+        "partition": config.partition,
+        "bridge": page.bridge_url,
+        "bootstrap": {
+            "base": captured.base,
+            "lazy": result["bootstrap"]["lazy"],
+            "hashes": result["bootstrap"]["hashes"],
+        },
+        "graph": graph,
+        // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
+        "windows": windows.iter().zip(&captured.window_hashes).map(|(w, hash)| json!({
+            "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
+            "isolated": w.isolated, "base": hash,
+        })).collect::<Vec<_>>(),
+        // (task 355af) the live workers by id, each with what started it and its own state; the
+        // length of the page's worker list, whose ended ids stay taken
+        "workers": workers.iter().map(|(id, start, image)| {
+            let image: Value = serde_json::from_str(image).unwrap_or(Value::Null);
+            json!({
+                "id": id, "config": start.config, "origin": start.origin, "secure": start.secure, "isolated": start.isolated,
+                "bootstrap": image["bootstrap"], "graph": image["graph"],
+            })
+        }).collect::<Vec<_>>(),
+        "workerIds": worker_ids,
+        "host": page.host_mut().checkpoint_state(),
+        "arena": page.dom().to_bytes(),
+    });
+    let bytes = serde_json::to_vec(&image).unwrap();
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(Error::Ineligible("image too large".into()));
+    }
+    publish(path, &bytes, config.fault)?;
+    Ok(SaveReport { bytes: bytes.len(), records })
+}
+
+/// What [`capture`] took from a page or a worker.
+struct Captured {
+    /// capture.js's result: {graph, bootstrap, counts}
+    result: Value,
+    /// the hash of the baseline the page was checked against
+    base: String,
+    /// (task 5da5c) the frame windows the census admitted, and the hashes of their baselines
+    windows: Vec<crate::CheckpointWindow>,
+    window_hashes: Vec<String>,
+}
+
+/// Check `page` (a window's page, or a worker's: `worker`) against its baseline and the registry,
+/// and walk its realms: the part of a save before anything is written. On an error the page keeps
+/// running unchanged.
+fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
+    let baseline = page.checkpoint_baseline.clone().ok_or(Error::Ineligible("no bootstrap baseline".into()))?;
 
     // Collect first: garbage is not page state, and an earlier capture's debugger leaves debug
     // environment proxies in the page compartment until a GC (they would count as Proxy objects).
@@ -1150,7 +1269,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     // Live connections and requests in flight poll with timers: name them first (the runtime's busy
     // rules), before the writer reaches their timers or objects.
     if census.lines().any(|line| line.starts_with("Timers\t")) {
-        let script = format!("({EXTERNAL})({RUNTIME}, {}, {})", baseline.json, runtime_spec());
+        let script = format!("({EXTERNAL})({RUNTIME}, {}, {})", baseline.json, runtime_spec(worker));
         let external = debugger_eval(page, &script, "checkpoint-external");
         page.gc();
         if external != "ok" {
@@ -1159,7 +1278,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     }
     let counts = census_counts(&census);
     // (task 5da5c) the frame windows the census admitted, each with the baseline it recorded
-    let windows = page.checkpoint_windows();
+    let windows = if worker { Vec::new() } else { page.checkpoint_windows() };
     let mut window_specs = Vec::new();
     let mut window_hashes = Vec::new();
     for window in &windows {
@@ -1179,7 +1298,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     let result = if staged {
         let capture = format!(
             "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME}, {CLASSES})",
-            writer_spec(&preserved, &window_specs),
+            writer_spec(&preserved, &window_specs, worker),
             baseline.json,
             baseline.runtime
         );
@@ -1202,43 +1321,22 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         "Node" => None,
         _ => Some(saved[class].as_u64().unwrap_or(0) as usize),
     })?;
+    Ok(Captured { result, base: baseline.hash, windows, window_hashes })
+}
 
-    let graph = &result["graph"];
-    let records = graph["records"].as_array().map_or(0, Vec::len);
-
-    let image = json!({
-        "format": FORMAT,
-        "version": FORMAT_VERSION,
-        "registry": REGISTRY_VERSION,
-        "build": build,
-        "profile": config.profile,
-        "partition": config.partition,
-        "bridge": page.bridge_url,
-        "bootstrap": {
-            "base": baseline.hash,
-            "lazy": result["bootstrap"]["lazy"],
-            "hashes": result["bootstrap"]["hashes"],
-        },
-        "graph": graph,
-        // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
-        "windows": windows.iter().zip(&window_hashes).map(|(w, hash)| json!({
-            "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
-            "isolated": w.isolated, "base": hash,
-        })).collect::<Vec<_>>(),
-        "host": page.host_mut().checkpoint_state(),
-        "arena": page.dom().to_bytes(),
-    });
-    let bytes = serde_json::to_vec(&image).unwrap();
-    if bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(Error::Ineligible("image too large".into()));
-    }
-    publish(path, &bytes, config.fault)?;
-    Ok(SaveReport { bytes: bytes.len(), records })
+/// (task 355af) A worker's part of its page's checkpoint, on the worker's thread: its bootstrap and
+/// its graph, as the page's image carries them for it. The worker keeps running either way.
+pub(crate) fn capture_worker(page: &mut Page) -> Result<Value, Error> {
+    let captured = capture(page, true)?;
+    let result = captured.result;
+    Ok(json!({
+        "bootstrap": { "base": captured.base, "lazy": result["bootstrap"]["lazy"], "hashes": result["bootstrap"]["hashes"] },
+        "graph": result["graph"],
+    }))
 }
 
 /// A validated image, ready to allocate.
 struct Image {
-    dom: Dom,
     /// The URL the source page loaded the bridge at; None for a page without the bridge.
     bridge: Option<String>,
     /// The runtime bindings the "save" rules saved, as JSON [[key, value]...], and the page's clock.
@@ -1265,6 +1363,12 @@ struct Image {
     /// bootstrap, and its state
     windows: Vec<(crate::CheckpointWindow, String)>,
     frames: Vec<FrameChecked>,
+    /// (task 355af) the live workers: id, start and the JSON of their own image ({bootstrap, graph}),
+    /// and the length of the page's worker list
+    workers: Vec<(usize, crate::worker::WorkerStart, String)>,
+    worker_ids: usize,
+    /// the worker ids the graph's live Workers name
+    worker_objects: Vec<u64>,
 }
 
 /// Restore the page saved at `path` (opt-in; in a fresh process, or any process of the same build).
@@ -1275,8 +1379,8 @@ struct Image {
 /// scopes, attaches native records and defines the page's globals. On an error no page exists any
 /// more; no page code ran. The restored page can be saved again.
 pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
-    let image = open(path, config)?;
-    let mut page = Page::new(image.dom);
+    let (dom, image) = open(path, config)?;
+    let mut page = Page::new(dom);
     // A bridge page's runtime is made again by loading the bridge at the source's URL; its requests
     // go to this process's driver.
     if let Some(url) = &image.bridge {
@@ -1285,6 +1389,36 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
             return Err(Error::Rejected("bridge failed"));
         }
     }
+    restore_into(&mut page, &image, None)?;
+    // (task 355af) the workers, each on a thread of its own under its id, made again from its state;
+    // their Worker objects were made with the graph. One that fails rejects the page, whose workers
+    // end with it.
+    let echo = page.host_mut().echo_console;
+    page.host_mut().checkpoint_workers = true;
+    for (id, start, worker) in &image.workers {
+        page.host_mut().workers.restore(*id, start.clone(), worker.clone(), echo).map_err(|_| Error::Rejected("invalid worker"))?;
+    }
+    page.host_mut().workers.reserve(image.worker_ids);
+    Ok(page)
+}
+
+/// (task 355af) Make a worker's state again on its new thread from its part of its page's image
+/// (`image`, the JSON of {bootstrap, graph}), the worker made with `config` as its Worker was: its
+/// baseline recorded as `prepare` does, checked against the image's, its config given back
+/// (bridge.js's workerResume) without loading its script, then its graph. The worker can be saved again.
+pub(crate) fn restore_worker(page: &mut Page, image: &str, config: &str) -> Result<(), Error> {
+    let image: Value = serde_json::from_str(image).map_err(|_| Error::Rejected("invalid image"))?;
+    let image = read_body(&image["bootstrap"], &image["graph"], None, &Value::Null)?;
+    if !image.windows.is_empty() {
+        return Err(Error::Rejected("invalid image"));
+    }
+    page.host_mut().checkpoint_workers = true;
+    restore_into(page, &image, Some(config))
+}
+
+/// Make the state of `image` in `page`, a fresh page with its runtime loaded (a window's, or with
+/// `worker` the config of a worker's, task 355af). On an error the page must be discarded.
+fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<(), Error> {
     // (task 5da5c) the frame windows made below, as each one the restored page makes later, record
     // their baselines when made
     page.checkpoint_set_window_script(&window_script());
@@ -1303,7 +1437,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         json!(image.sources),
         image.runtime
     );
-    let result: Value = serde_json::from_str(&debugger_eval(&mut page, &script, "checkpoint-check"))
+    let result: Value = serde_json::from_str(&debugger_eval(page, &script, "checkpoint-check"))
         .map_err(|_| Error::Rejected("incompatible bootstrap"))?;
     if !result["base"].is_object() || !result["runtime"].is_object() {
         return Err(Error::Rejected("incompatible bootstrap"));
@@ -1311,7 +1445,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     let json = result["base"].to_string();
     let runtime = result["runtime"].to_string();
     let base_json = json.clone();
-    let census = bootstrap_census(&mut page).map_err(|_| Error::Rejected("incompatible bootstrap"))?;
+    let census = bootstrap_census(page).map_err(|_| Error::Rejected("incompatible bootstrap"))?;
     let baseline = Baseline { hash: hash(&json), json, census, runtime };
     if baseline.hash != image.base {
         return Err(Error::Rejected("incompatible bootstrap"));
@@ -1324,13 +1458,19 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     if result["applied"] != true {
         return Err(Error::Rejected("incompatible runtime state"));
     }
-    if !page.host_mut().restore_checkpoint_state(&image.host, MAX_STRING_BYTES) {
+    if worker.is_none() && !page.host_mut().restore_checkpoint_state(&image.host, MAX_STRING_BYTES) {
         return Err(Error::Rejected("invalid host state"));
     }
     if let Some(clock) = image.clock {
         page.eval(&format!("__mrt.setClock({clock})"), "checkpoint-restore");
     }
     page.checkpoint_baseline = Some(baseline);
+    // (task 355af) a worker's config, as workerStart set it, without loading its script again
+    if let Some(config) = worker {
+        if page.eval_string(&format!("__mrt.workerResume({})", crate::js_string(config)), "checkpoint-restore") != "true" {
+            return Err(Error::Rejected("invalid worker"));
+        }
+    }
     // (task 5da5c) The frame windows, in realm order: each made again for its frame element with the
     // document it was made with, then given its current document; its new baseline must hash as the
     // source window's did. Its document's URL goes to its runtime as a frame navigation tells it
@@ -1392,7 +1532,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
             consts.iter().enumerate().map(|(i, name)| format!("{name} = $mrtCheckpointConsts[{i}]")).collect::<Vec<_>>().join(", ")
         ))
     };
-    let mut declared = image.consts.is_empty() || debugger_eval(&mut page, &declare(&image.consts), "checkpoint-consts") == "true";
+    let mut declared = image.consts.is_empty() || debugger_eval(page, &declare(&image.consts), "checkpoint-consts") == "true";
     for (i, frame) in image.frames.iter().enumerate() {
         declared = declared && (frame.window.consts.is_empty() || page.checkpoint_window_eval(i + 1, &declare(&frame.window.consts)) == "true");
     }
@@ -1412,14 +1552,14 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         }
     }
     let script = format!("({TABLES})({RUNTIME}, {}, {}, false)", base_json, image.tables);
-    let tables = debugger_eval(&mut page, &script, "checkpoint-tables");
+    let tables = debugger_eval(page, &script, "checkpoint-tables");
     page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
     if tables != "true" {
         return Err(Error::Rejected("incompatible runtime state"));
     }
     // The check's debugger realm and the loader's program are garbage.
     page.gc();
-    Ok(page)
+    Ok(())
 }
 
 /// A debugger-realm script that runs `code` as a script of the window's global (task a6bb2): its
@@ -1434,7 +1574,7 @@ fn global_script(code: &str) -> String {
 }
 
 /// Read and validate the image at `path`. No page exists yet.
-fn open(path: &Path, config: &Config) -> Result<Image, Error> {
+fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     use Error::Rejected;
     if !check_profile(config) {
         return Err(Rejected("invalid profile ID"));
@@ -1465,7 +1605,61 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
     if image["partition"].as_str() != Some(config.partition.as_str()) {
         return Err(Rejected("other partition"));
     }
-    let bootstrap = &image["bootstrap"];
+    let bridge = match &image["bridge"] {
+        Value::Null => None,
+        Value::String(url) if !url.is_empty() && url.len() <= MAX_NAME_BYTES * 8 => Some(url.clone()),
+        _ => return Err(Rejected("invalid image")),
+    };
+    let bytes: Vec<u8> =
+        serde_json::from_value(image["arena"].clone()).map_err(|_| Rejected("invalid DOM arena"))?;
+    // Cap the arena's header counts by its size before the shared decoder allocates.
+    let counts = bytes.get(8..32).ok_or(Rejected("invalid DOM arena"))?;
+    if counts.chunks_exact(4).any(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize > bytes.len()) {
+        return Err(Rejected("invalid DOM arena"));
+    }
+    let dom = Dom::from_bytes(&bytes).ok_or(Rejected("invalid DOM arena"))?;
+    let mut body = read_body(&image["bootstrap"], &image["graph"], Some(&image["windows"]), &image["host"])?;
+    body.bridge = bridge;
+    // (task 355af) the workers: each one's start and its own image, validated now as the page's is,
+    // before any page or thread is made; ids unique and below the list's length
+    let listed = image["workers"].as_array().filter(|w| w.len() <= MAX_WORKERS).ok_or(Rejected("invalid image"))?;
+    let worker_ids = image["workerIds"].as_u64().map(|n| n as usize).filter(|&n| n <= MAX_WORKER_IDS).ok_or(Rejected("invalid image"))?;
+    let mut last = None;
+    for w in listed {
+        let id = w["id"].as_u64().map(|n| n as usize).filter(|&id| id < worker_ids && last.is_none_or(|last| id > last))
+            .ok_or(Rejected("invalid worker"))?;
+        last = Some(id);
+        let text = |key: &str| w[key].as_str().filter(|t| t.len() <= MAX_STRING_BYTES).map(str::to_string).ok_or(Rejected("invalid worker"));
+        let start = crate::worker::WorkerStart {
+            config: text("config")?,
+            origin: text("origin")?,
+            secure: w["secure"].as_bool().ok_or(Rejected("invalid worker"))?,
+            isolated: w["isolated"].as_bool().ok_or(Rejected("invalid worker"))?,
+            shared: false,
+        };
+        // (its config is bridge.js's JSON object, read by workerResume)
+        if !serde_json::from_str::<Value>(&start.config).is_ok_and(|c| c.is_object()) {
+            return Err(Rejected("invalid worker"));
+        }
+        let worker = read_body(&w["bootstrap"], &w["graph"], None, &Value::Null)?;
+        if !worker.windows.is_empty() || !worker.worker_objects.is_empty() {
+            return Err(Rejected("invalid worker"));
+        }
+        body.workers.push((id, start, json!({ "bootstrap": w["bootstrap"], "graph": w["graph"] }).to_string()));
+    }
+    body.worker_ids = worker_ids;
+    // (a live Worker names a worker of the page's list: live, or ended since)
+    if body.worker_objects.iter().any(|&id| id as usize >= worker_ids) {
+        return Err(Rejected("invalid worker"));
+    }
+    Ok((dom, body))
+}
+
+/// Read and validate the part of an image a page or a worker (task 355af) is made from: its
+/// bootstrap, its graph, its frame windows (a page's `windows`; None for a worker, which has none)
+/// and its Host state.
+fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &Value) -> Result<Image, Error> {
+    use Error::Rejected;
     let base = bootstrap["base"].as_str().ok_or(Rejected("incompatible bootstrap"))?.to_string();
     let lazy = bootstrap["lazy"].as_array().ok_or(Rejected("incompatible bootstrap"))?;
     let hashes = bootstrap["hashes"].as_object().ok_or(Rejected("incompatible bootstrap"))?;
@@ -1477,16 +1671,11 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
     {
         return Err(Rejected("incompatible bootstrap"));
     }
-    let bridge = match &image["bridge"] {
-        Value::Null => None,
-        Value::String(url) if !url.is_empty() && url.len() <= MAX_NAME_BYTES * 8 => Some(url.clone()),
-        _ => return Err(Rejected("invalid image")),
-    };
-    let graph = &image["graph"];
     let checked = validate_graph(graph)?;
     // (task 5da5c) the frame windows: one per frame state, each a frame element's window with its own
     // documents; the arena check below finds whether the nodes are such
-    let listed = image["windows"].as_array().filter(|w| w.len() == checked.frames.len()).ok_or_else(|| Rejected("invalid image"))?;
+    let empty = json!([]);
+    let listed = windows.unwrap_or(&empty).as_array().filter(|w| w.len() == checked.frames.len()).ok_or_else(|| Rejected("invalid image"))?;
     let mut windows = Vec::new();
     for w in listed {
         let node = |key: &str| w[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 1).ok_or(Rejected("invalid image"));
@@ -1504,21 +1693,12 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
         let base = w["base"].as_str().filter(|b| b.len() == 16).ok_or(Rejected("invalid image"))?.to_string();
         windows.push((window, base));
     }
-    let bytes: Vec<u8> =
-        serde_json::from_value(image["arena"].clone()).map_err(|_| Rejected("invalid DOM arena"))?;
-    // Cap the arena's header counts by its size before the shared decoder allocates.
-    let counts = bytes.get(8..32).ok_or(Rejected("invalid DOM arena"))?;
-    if counts.chunks_exact(4).any(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize > bytes.len()) {
-        return Err(Rejected("invalid DOM arena"));
-    }
-    let dom = Dom::from_bytes(&bytes).ok_or(Rejected("invalid DOM arena"))?;
     let graph = serde_json::to_string(graph).unwrap();
     Ok(Image {
-        dom,
-        bridge,
+        bridge: None,
         runtime: checked.runtime,
         tables: checked.tables,
-        host: image["host"].clone(),
+        host: host.clone(),
         clock: checked.clock,
         base,
         lazy: Value::Array(lazy.clone()),
@@ -1529,11 +1709,16 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
         sources: checked.sources,
         windows,
         frames: checked.frames,
+        workers: Vec::new(),
+        worker_ids: 0,
+        worker_objects: checked.workers,
     })
 }
 
 /// What [`validate_graph`] found.
 struct Checked {
+    /// (task 355af) the worker ids of the Workers not terminated
+    workers: Vec<u64>,
     lexicals: Vec<String>,
     consts: Vec<String>,
     sources: Vec<Value>,
@@ -1999,6 +2184,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut seen_nodes = HashSet::new();
     // (task 5da5c) the ids of the live ports, each once
     let mut port_ids = HashSet::new();
+    // (task 355af) the ids of the live Workers' workers, each once
+    let mut worker_ids: HashSet<u64> = HashSet::new();
     let mut listener_targets = HashSet::new();
     let mut event_records = HashSet::new();
     let mut attr_lists = HashSet::new();
@@ -2092,6 +2279,21 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         return Err(invalid());
                     }
                     if p[4] == false && !port_ids.insert(p[0].as_str().unwrap().to_string()) {
+                        return Err(invalid());
+                    }
+                }
+                // (task 355af) a Worker: its worker's id (one live Worker per id), whether it was
+                // terminated, its port tag; a branded object of the page's window, no port or request
+                if let Some(worker) = record.get("worker") {
+                    let w = worker.as_array().filter(|w| w.len() == 3).ok_or_else(invalid)?;
+                    let id = w[0].as_u64().filter(|&id| (id as usize) < MAX_WORKER_IDS).ok_or_else(invalid)?;
+                    if record.get("brand").is_none() || realm != 0 || !w[1].is_boolean() ||
+                        !w[2].as_str().is_some_and(|t| !t.is_empty() && t.len() <= MAX_NAME_BYTES) ||
+                        ["port", "request", "channel"].iter().any(|k| record.get(k).is_some())
+                    {
+                        return Err(invalid());
+                    }
+                    if w[1] == false && !worker_ids.insert(id) {
                         return Err(invalid());
                     }
                 }
@@ -3168,5 +3370,5 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
-    Ok(Checked { lexicals: top.lexicals, consts: top.consts, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
+    Ok(Checked { workers: worker_ids.into_iter().collect(), lexicals: top.lexicals, consts: top.consts, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
 }

@@ -311,7 +311,7 @@ static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* 
   MrtJs* js = tJs;
   JS::RootedObject obj(cx, CheckpointPageObject(args.get(0)));
   args.rval().setNull();
-  if (!obj || !js || js->worker || JS::GetCompartment(obj) != JS::GetCompartment(*js->global)) return true;
+  if (!obj || !js || JS::GetCompartment(obj) != JS::GetCompartment(*js->global)) return true;
   // (built in the page's realm, its values the page's; wrapped into the caller's at the end)
   JS::RootedObject out(cx);
   {
@@ -559,7 +559,8 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   MrtJs* js = tJs;
   args.rval().setNull();
-  if (!js || js->worker) return true;
+  // (a worker's has none: its lists are empty, task 355af)
+  if (!js) return true;
   auto it = js->ce.mRegistries.find(1);
   CustomElementRegistryData* registry = it == js->ce.mRegistries.end() ? nullptr : it->second.get();
   JS::RootedValueVector definitions(cx), elements(cx);
@@ -2475,7 +2476,7 @@ static bool DebuggerGlobal_makeInterface(JSContext* cx, unsigned argc, JS::Value
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   MrtJs* js = tJs;
   args.rval().setUndefined();
-  if (!args.get(0).isString() || !js || js->worker) return CheckpointFail(cx, "interface name");
+  if (!args.get(0).isString() || !js) return CheckpointFail(cx, "interface name");
   JS::RootedString name(cx, args[0].toString());
   JSAutoRealm realm(cx, *js->global);
   JSLinearString* linear = JS_EnsureLinearString(cx, name);

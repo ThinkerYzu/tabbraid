@@ -119,6 +119,10 @@
         }
       }
       if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "handlers" || rule === "timers") continue;
+      // (task 355af) a worker's config and what workerStart set from it: set again by workerResume
+      if (rule === "workerStart") continue;
+      // (the Workers' state, saved with their records)
+      if (rule === "workers") continue;
       // (the session history, read through bridge.js's historyState below: task 0f663)
       if (rule === "history") continue;
       // (a frame window's document URL, read below; the windows' names, read by their getters)
@@ -316,6 +320,12 @@
       const mrt = own(global, "__mrt");
       const fn = mrt instanceof Debugger.Object ? own(mrt, "requestState") : undefined;
       return fn instanceof Debugger.Object && fn.callable && fn.script && spec.runtime.files.includes(fn.script.url) ? fn.unsafeDereference() : null;
+    })();
+    // (task 355af) a Worker's state: bridge.js's workerState
+    const workerStateRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "workerState") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
     })();
     const blobStateRaw = (() => {
       const mrt = own(global, "__mrt");
@@ -651,6 +661,15 @@
           throw new Error("MessagePort state");
         }
         result.port = [id, other, messages, !!enabled, !!shipped, !!closed];
+      }
+      // a Worker (task 355af): its worker's id, whether terminate() was called, its port tag; the
+      // worker itself is saved by its own thread, and the loader makes the Worker again for it
+      if (iface === "Worker") {
+        const state = workerStateRaw ? workerStateRaw(object.unsafeDereference()) : null;
+        if (!state) throw new Error("Worker without its state");
+        const [id, terminated, tag] = Array.from(state);
+        if (!Number.isSafeInteger(id) || id < 0 || typeof tag !== "string" || tag.length > limits.name) throw new Error("Worker state");
+        result.worker = [id, !!terminated, tag];
       }
       // a Request (task b7da4): its internal request, a plain object of the runtime's, made again
       // through bridge.js's makeRequest and setRequestState

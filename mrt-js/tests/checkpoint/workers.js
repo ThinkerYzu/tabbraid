@@ -1,0 +1,31 @@
+// The workers fixture (task 355af): a bridge page with a dedicated worker whose script keeps state
+// (a counter over a `let`, a closure, a listener, an object on its global), a Worker the page holds
+// with an expando and an onmessage handler, a worker that ended by close(), and a Worker the page
+// terminated. The page talks with its worker before the save; after each restore the same exchange
+// shows the worker's state went on (workers_check.js).
+var workersFixture = (() => {
+  const src = `
+    let count = 0;
+    const seen = [];
+    const bump = n => (count += n);
+    self.state = { label: "kept", list: [1, 2] };
+    addEventListener("message", e => {
+      seen.push(e.data.op);
+      if (e.data.op === "bump") postMessage({ count: bump(e.data.n), seen: seen.filter(op => op === "bump").join(), label: self.state.label, name: self.name });
+      // (a port the page sent: kept, unused)
+      if (e.data.op === "port") self.port = e.ports[0];
+    });
+    postMessage({ ready: true });
+  `;
+  const url = text => "data:text/javascript," + encodeURIComponent(text);
+  const fx = { log: [], expected: 0 };
+  fx.worker = new Worker(url(src), { name: "fixture" });
+  fx.worker.expando = { kept: true };
+  fx.worker.onmessage = e => fx.log.push(JSON.stringify(e.data));
+  // (ends itself: its id stays taken)
+  fx.closed = new Worker(url("close();"));
+  fx.terminated = new Worker(url("postMessage('never');"));
+  fx.terminated.terminate();
+  fx.bump = n => fx.worker.postMessage({ op: "bump", n });
+  return fx;
+})();

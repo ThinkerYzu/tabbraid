@@ -459,9 +459,7 @@ impl Page {
     /// refusing the page, for the checkpoint writer to save or refuse (task e39c6).
     #[doc(hidden)]
     pub fn checkpoint_census(&mut self, timers: bool) -> Result<String, String> {
-        if self.host.workers.count() != 0 {
-            return Err("worker-created".into());
-        }
+        // (workers are saved by their own threads, at the save's shared pause: task 355af)
         if !self.host.parsers.is_empty() {
             return Err("parser-active".into());
         }

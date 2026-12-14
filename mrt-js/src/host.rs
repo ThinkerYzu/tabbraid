@@ -110,6 +110,9 @@ pub struct Host {
     pub worker_pending: Vec<(usize, Vec<String>)>,
     /// In a worker's own Host: what it hands its parent at the end of the task (`__mrtWorkerOut`).
     pub worker_out: Vec<String>,
+    /// (task 355af) the page was opted in to persistent checkpoints (`checkpoint::prepare`): each
+    /// worker it starts records its own baseline before its script runs, so a save can take it too.
+    pub checkpoint_workers: bool,
 }
 
 unsafe extern "C" {
@@ -330,6 +333,7 @@ impl Host {
             workers: Default::default(),
             worker_pending: Vec::new(),
             worker_out: Vec::new(),
+            checkpoint_workers: false,
         }
     }
 

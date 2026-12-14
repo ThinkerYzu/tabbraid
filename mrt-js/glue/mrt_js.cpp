@@ -11016,7 +11016,8 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
   if (JS::IsIncrementalGCInProgress(cx) || JS::IsGCScheduled(cx)) {
     return reject("gc-active-or-scheduled");
   }
-  if (js->worker || !js->frames.empty()) {
+  // (a worker's own global is saved by its thread since task 355af; the test frame globals are not)
+  if (!js->frames.empty()) {
     return reject("multiple-realms-or-worker");
   }
   // Frame windows (task 5da5c): the open windows of same-origin frames, in the page's compartment,
@@ -11198,7 +11199,8 @@ size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap) {
 int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
   JSContext* cx = js->cx;
   // (task 5da5c: the reflectors of every window's nodes; same-origin frames share the compartment)
-  if (js->worker || !js->frames.empty() || js->callbackDepth || CheckpointWindowsRefusal(js)) return 0;
+  // (a worker's global since task 355af: its own runtime, saved by its thread)
+  if (!js->frames.empty() || js->callbackDepth || CheckpointWindowsRefusal(js)) return 0;
   JSAutoRealm realm(cx, *js->global);
   JS::RootedObject pairs(cx, JS::NewArrayObject(cx, 0));
   if (!pairs) return 0;
@@ -11248,7 +11250,8 @@ int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
 // (native_checkpoint.h). Only the loader's program runs while it is defined; it deletes it first.
 int mrt_js_checkpoint_stage_natives(MrtJs* js) {
   JSContext* cx = js->cx;
-  if (js->worker || !js->frames.empty() || js->callbackDepth || CheckpointWindowsRefusal(js)) return 0;
+  // (a worker's global since task 355af: its own runtime, saved by its thread)
+  if (!js->frames.empty() || js->callbackDepth || CheckpointWindowsRefusal(js)) return 0;
   // (task 5da5c) on each window, made in its realm: a maker makes its objects in the realm of the
   // window whose natives are called
   std::vector<JSObject*> globals{*js->global};

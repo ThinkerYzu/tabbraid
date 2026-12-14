@@ -55,6 +55,8 @@ mod linux {
          <x-never id='never'></x-never></body>";
     const FRAMES: &str = include_str!("checkpoint/frames.js");
     const FRAMES_CHECK: &str = include_str!("checkpoint/frames_check.js");
+    const WORKERS: &str = include_str!("checkpoint/workers.js");
+    const WORKERS_CHECK: &str = include_str!("checkpoint/workers_check.js");
     /// The frames fixture's document (task 5da5c): its frames are made by script.
     const FRAMES_HTML: &str = "<!doctype html><body><h1>frames</h1></body>";
     /// The history fixture's document and scripts (task 0f663).
@@ -599,6 +601,74 @@ mod linux {
         page.run_timers_stepwise(now + 100, 50);
         assert!(page.eval("framesFixture.post();", "frames.js"));
         page
+    }
+
+    /// The workers fixture (task 355af) on a bridge page (`run_driven`): its document loaded, then
+    /// workers.js run, its worker's first message received, and one exchange with it.
+    fn workers_fixture() -> Page {
+        let mut page = Page::new(Dom::parse("<!doctype html><body><h1>workers</h1></body>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(WORKERS, "workers.js"));
+        assert!(page.eval("workersFixture.bumps = 0;", "workers.js"));
+        wait_for(&mut page, "workersFixture.log.length === 1");
+        assert_eq!(page.eval_string("workersFixture.log.join()", "workers.js"), r#"{"ready":true}"#);
+        exchange_worker(&mut page, 2);
+        page
+    }
+
+    /// Run the page's tasks, its workers' among them, until `condition` holds (at most 32 rounds).
+    fn wait_for(page: &mut Page, condition: &str) {
+        for _ in 0..32 {
+            if page.eval_number(&format!("({condition}) ? 1 : 0"), "driver") == 1.0 {
+                return;
+            }
+            run_due(page);
+        }
+        panic!("not reached: {condition}");
+    }
+
+    /// Ask the workers fixture's worker to add `n`, and check its answer: the sum of all it was asked
+    /// so far, every op it saw, its global's object and its name.
+    fn exchange_worker(page: &mut Page, n: u32) {
+        assert!(page.eval(
+            &format!("{{ const fx = workersFixture; fx.log.length = 0; fx.expected += {n}; fx.bumps++; fx.bump({n}); }}"),
+            "checkpoint-workers-verify"
+        ));
+        wait_for(page, "workersFixture.log.length === 1");
+        assert_eq!(
+            page.eval_string(
+                "{ const fx = workersFixture; const want = JSON.stringify({ count: fx.expected, seen: Array(fx.bumps).fill('bump').join(), \
+                   label: 'kept', name: 'fixture' }); fx.log[0] === want ? 'ok' : fx.log[0] + ' != ' + want }",
+                "checkpoint-workers-verify"
+            ),
+            "ok"
+        );
+    }
+
+    /// Check the workers fixture on a page (workers_check.js), then one exchange with its worker.
+    /// With `last` (the last check of a page), also start a new worker, which gets the next id and port
+    /// tag and runs, and terminate the fixture's.
+    fn verify_workers(page: &mut Page, last: bool) {
+        assert!(page.eval(WORKERS_CHECK, "checkpoint-workers-verify"), "workers check failed");
+        exchange_worker(page, 3);
+        if !last {
+            return;
+        }
+        assert!(page.eval(
+            "{ const fx = workersFixture; fx.fresh = []; fx.extra = new Worker('data:text/javascript,postMessage(self.name)', { name: 'extra' }); \
+               fx.extra.onmessage = e => fx.fresh.push(e.data); }",
+            "checkpoint-workers-verify"
+        ));
+        wait_for(page, "workersFixture.fresh.length === 1");
+        assert_eq!(page.eval_string("workersFixture.fresh.join()", "checkpoint-workers-verify"), "extra");
+        assert!(page.eval("workersFixture.worker.terminate(); workersFixture.log.length = 0; workersFixture.bump(1);", "checkpoint-workers-verify"));
+        for _ in 0..4 {
+            run_due(page);
+        }
+        assert_eq!(page.eval_number("workersFixture.log.length", "checkpoint-workers-verify"), 0.0, "terminated worker answered");
     }
 
     /// The modules fixture (task 1db3e) on a bridge page (`run_driven`, whose driver serves its
@@ -1331,6 +1401,67 @@ mod linux {
         }
     }
 
+    /// Pages with workers whose state cannot be saved yet (task 355af): each save is refused, nothing
+    /// is published, and the page and its workers go on as before: the fixture's worker still answers
+    /// with its state (the shared pause's rollback).
+    fn refuse_workers(path: &Path) {
+        let published = std::fs::read(path).ok();
+        let url = |text: &str| format!("'data:text/javascript,' + encodeURIComponent({})", json!(text));
+        // (a worker the fixture starts, waited for until it says it is ready)
+        let other = |text: &str, options: &str| {
+            format!("{{ const fx = workersFixture; fx.otherLog = []; fx.other = new Worker({}, {options}); \
+                     fx.other.onmessage = e => fx.otherLog.push(e.data); }}", url(text))
+        };
+        let cases: Vec<(String, Option<&str>, &str)> = vec![
+            // a message to the worker not run yet; then its answer not delivered to the page yet
+            ("{ const fx = workersFixture; fx.log.length = 0; fx.expected += 1; fx.bumps++; fx.bump(1); }".into(), None, "pending runtime task"),
+            // another worker holding what a worker cannot be saved with (its own refusal, by name)
+            (other("self.held = new BroadcastChannel('b'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "worker: unsupported JS state: BroadcastChannel"),
+            // a module worker, a shared worker, a nested worker
+            (other("postMessage(1);", "{ type: 'module' }"), Some("workersFixture.otherLog.length === 1"), "module worker (task 355af)"),
+            // (its port's other end is in the shared worker: the page's ports are checked first)
+            (format!("workersFixture.shared = new SharedWorker({});", url("")), None, "port of a worker (task 355af)"),
+            (other("self.child = new Worker('data:text/javascript,'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "nested worker (task 355af)"),
+            // a port whose other end went to the worker
+            ("{ const c = new MessageChannel(); workersFixture.port = c.port1; workersFixture.worker.postMessage({ op: 'port' }, [c.port2]); }".into(),
+             Some("true"), "port of a worker"),
+        ];
+        for (setup, wait, expected) in cases {
+            let mut page = workers_fixture();
+            assert!(page.eval(&setup, "checkpoint-unsupported"), "{setup}");
+            if let Some(condition) = wait {
+                wait_for(&mut page, condition);
+                for _ in 0..2 {
+                    run_due(&mut page);
+                }
+            }
+            let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
+            assert!(matches!(error, Error::Ineligible(_)), "{setup}: {error:?}");
+            assert!(error.reason().contains(expected), "{setup}: {}", error.reason());
+            assert_published(path, &published, &setup);
+            println!("refused: {}", error.reason());
+            // the source and its worker go on: a message posted before the save is answered once, and
+            // the next exchange sees the worker's state
+            if page.eval_number("workersFixture.log.length === 0 && workersFixture.bumps === 2 ? 1 : 0", "checkpoint-unsupported") == 1.0 {
+                wait_for(&mut page, "workersFixture.log.length === 1");
+            }
+            exchange_worker(&mut page, 4);
+        }
+        // the first case again, the page's side: the worker ran the message, the page has not run the
+        // delivery of its answer
+        let mut page = workers_fixture();
+        assert!(page.eval("{ const fx = workersFixture; fx.log.length = 0; fx.expected += 1; fx.bumps++; fx.bump(1); }", "checkpoint-unsupported"));
+        let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+        page.run_timers_stepwise(next as u32 + 1, 1);
+        assert_eq!(page.eval_number("workersFixture.log.length", "driver"), 0.0, "delivered too early");
+        let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
+        assert!(error.reason().contains("pending runtime task") || error.reason().contains("message from a worker"), "{}", error.reason());
+        assert_published(path, &published, "an answer on its way");
+        println!("refused: {}", error.reason());
+        wait_for(&mut page, "workersFixture.log.length === 1");
+        exchange_worker(&mut page, 4);
+    }
+
     fn save(page: &mut Page, path: &Path) -> [usize; 4] {
         checkpoint::save(page, path, &config(Fault::None)).expect("checkpoint save");
         page.checkpoint_fixture_addresses().expect("source addresses")
@@ -1382,6 +1513,18 @@ mod linux {
             verify_modules(page);
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("modules recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof workersFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_workers(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            verify_workers(page, false);
+            page.shrink_gc();
+            verify_workers(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("workers recapture");
             }
             return [0; 4];
         }
@@ -2227,6 +2370,66 @@ mod linux {
             println!("fresh-process history checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         }
 
+        // Dedicated workers (task 355af) across two fresh-process restores, on a bridge page.
+        {
+            let first = dir.0.join("workers.json");
+            let next = dir.0.join("workers-next.json");
+            let line = run_driven("capture-bridge-workers", &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            let restored = run_driven("restore", &first, Some(&next));
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let restored = run_driven("restore", &next, None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let workers = image["workers"].as_array().unwrap();
+            assert_eq!((workers.len(), image["workerIds"].as_u64()), (1, Some(3)), "live workers and ids");
+            let records = image["graph"]["records"].as_array().unwrap();
+            let held: Vec<&Value> = records.iter().filter(|r| r.get("worker").is_some()).collect();
+            assert_eq!(held.len(), 3, "Worker records");
+            assert_eq!(held.iter().filter(|r| r["worker"][1] == true).count(), 1, "terminated Worker");
+            assert!(!workers[0]["graph"]["records"].as_array().unwrap().is_empty(), "the worker's records");
+            println!("fresh-process workers checkpoint passed two restore cycles ({saved} records, {bytes} bytes, {} worker records)",
+                workers[0]["graph"]["records"].as_array().unwrap().len());
+            // Changed workers are refused before or while the page is made; a restore that fails
+            // makes no page and leaves no worker running.
+            // (`driven`: refused after the page's bridge loaded, by a worker's thread)
+            let changed = |pointer: &str, value: Value, driven: bool| {
+                let mut image = image.clone();
+                let (holder, key) = pointer.rsplit_once('/').unwrap();
+                match image.pointer_mut(holder).unwrap() {
+                    Value::Object(map) => {
+                        map.insert(key.to_string(), value);
+                    }
+                    other => other[key.parse::<usize>().unwrap()] = value,
+                }
+                let path = dir.0.join("workers-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                let line = if driven { run_driven("restore", &path, None) } else { run("restore", &path, None) };
+                assert!(!line.trim().starts_with('['), "{pointer}: {line}");
+                line.lines().last().unwrap_or_default().trim().to_string()
+            };
+            let live = records.iter().position(|r| r.get("worker").is_some() && r["worker"][1] == false).unwrap();
+            let other = records.iter().position(|r| r.get("worker").is_some() && r["worker"][1] == true).unwrap();
+            // a live Worker of an id past the list, two live Workers of one worker, a Worker record that
+            // is a port too
+            assert_eq!(changed(&format!("/graph/records/{live}/worker/0"), json!(3), false), "invalid worker");
+            assert_eq!(changed(&format!("/graph/records/{other}/worker"), records[live]["worker"].clone(), false), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{live}/port"), json!(["p9", "p8", "[]", false, false, false]), false), "invalid graph");
+            // a worker id past the list, ids out of order, a config that is no object, a worker graph
+            // holding a Worker (nested workers are not saved)
+            assert_eq!(changed("/workerIds", json!(0), false), "invalid worker");
+            assert_eq!(changed("/workers/0/id", json!(3), false), "invalid worker");
+            assert_eq!(changed("/workers", json!([workers[0], workers[0]]), false), "invalid worker");
+            assert_eq!(changed("/workers/0/config", json!("[]"), false), "invalid worker");
+            let worker_object = workers[0]["graph"]["records"].as_array().unwrap().iter().position(|r| r["type"] == checkpoint::types::OBJECT).unwrap();
+            let mut nested = workers[0]["graph"]["records"][worker_object].clone();
+            nested["brand"] = records[live]["brand"].clone();
+            nested["worker"] = json!([0, false, "w9"]);
+            assert_eq!(changed(&format!("/workers/0/graph/records/{worker_object}"), nested, false), "invalid worker");
+            // a worker's bootstrap that is not the one its new global makes
+            assert_eq!(changed("/workers/0/bootstrap/base", json!("0000000000000000"), true), "invalid worker");
+        }
+
         // Same-origin frames (task 5da5c) across two fresh-process restores, on a bridge page.
         {
             let first = dir.0.join("frames.json");
@@ -2470,6 +2673,8 @@ mod linux {
 
         print!("{}", run_driven("refuse-bridge", &bridge, None));
         println!("unsupported bridge state was refused");
+        print!("{}", run_driven("refuse-workers", &bridge, None));
+        println!("unsupported worker state was refused, and the source and its workers went on");
     }
 
     /// Timing and memory of the DOM fixture's three wake paths (task 7669b): in-process
@@ -2808,6 +3013,14 @@ mod linux {
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
             }
+            Some("capture-bridge-workers") => {
+                let mut page = workers_fixture();
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("workers save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
             Some("capture-bridge-frames") => {
                 let mut page = frames_fixture();
                 verify_frames(&mut page, false);
@@ -2825,6 +3038,10 @@ mod linux {
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("refuse-workers") => {
+                refuse_workers(&PathBuf::from(args.next().unwrap()));
+                mrt_js::shutdown();
             }
             Some("refuse-bridge") => {
                 refuse_bridge(&PathBuf::from(args.next().unwrap()));

@@ -110,7 +110,8 @@
     const g = realmOf(entry);
     switch (entry.type) {
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
-    case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() : new g.Object();
+    case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
+      entry.worker ? g.__mrt.makeWorker(...entry.worker) : new g.Object();
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: {

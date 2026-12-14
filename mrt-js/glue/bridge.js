@@ -4555,6 +4555,8 @@
   const postToWorker = (workerId, item) => __mrtWorker(1, workerId, jsonStringify(item), clockNow());
   // (made here, so a persistent checkpoint's loader finds the property to set: task 5da5c)
   if (!Object.prototype.hasOwnProperty.call(shared, "nextPortId")) shared.nextPortId = 0;
+  // (and the next worker's tag: task 355af)
+  if (!Object.prototype.hasOwnProperty.call(shared, "nextWorkerTag")) shared.nextWorkerTag = 0;
   const portScope = env.portScope || "";
   let portPrefix = isWorker ? null : portScope + "p";
   const newPortId = () => {
@@ -4823,6 +4825,14 @@
   // (a message waiting for a port on its way, a port of another runtime or of a worker; null when
   // none); for the loader, a port made again with its state (one that was shipped is dead and not
   // registered), its delivery resumed, and a channel's ports. Run no page code.
+  // (task 355af) the Worker hooks of a persistent checkpoint, which the workers piece sets when it is
+  // made: a Worker's state, and a Worker made again (bridge.js's workers piece, attachWorker)
+  // (an object: the piece is a function of its own, given the top level's names)
+  const workerHooks = { state: null, make: null };
+  objectAssign(global.__mrt, {
+    workerState: v => (workerHooks.state ? workerHooks.state(v) : null),
+    makeWorker: (id, terminated, portTag) => workerHooks.make(id, terminated, portTag),
+  });
   objectAssign(global.__mrt, {
     portState(v) {
       const st = isPort(v) ? portStates.get(v) : undefined;
@@ -4832,8 +4842,10 @@
     channelState: v => (v !== null && typeof v === "object" && channelPorts.get(v)) || null,
     portsBusy() {
       if (portPending.size) return "message for a port on its way";
-      if (remotePorts.size || workerOfTag.size) return "port of another runtime or a worker";
+      if (remotePorts.size) return "port of another runtime or a worker";
       for (const where of portWhere.values()) if (where !== "page") return "port of a worker";
+      // (task 355af: a page with workers is saved) a port whose other end is in a worker
+      for (const st of portRegistry.values()) if (portWorker(st.other) !== undefined) return "port of a worker";
       return null;
     },
     makePort(id, other, messages, enabled, shipped, closed) {
@@ -13827,30 +13839,54 @@
       const portTag = workerPortTag();
       const config = jsonStringify(objectAssign({ name, type, credentials, ctx: currentBridgeContext(), owner: global.origin, portTag }, workerScript(resolved)));
       const id = __mrtWorker(0, config, workerOrigin(resolved), global.isSecureContext, global.crossOriginIsolated, clockNow());
-      workerOfTag.set(portTag, id);
-      const st = { id, terminated: false, portTag };
-      workerStates.set(this, st);
-      brand(this, Worker);
-      // what the worker hands back, each a task of this loop at the worker's time
+      attachWorker(this, { id, terminated: false, portTag });
+    };
+    // A Worker object's side of worker `workerSt.id` (worker.rs): its state, and what the worker hands
+    // back, each a task of this loop at the worker's time. Also how a persistent checkpoint's loader
+    // makes a saved Worker again (task 355af: makeWorker); the bindings are named so that the
+    // checkpoint's rules can name them.
+    const attachWorker = (madeWorker, workerSt) => {
+      workerStates.set(madeWorker, workerSt);
+      brand(madeWorker, Worker);
+      if (workerSt.terminated) return;
+      const id = workerSt.id;
+      workerOfTag.set(workerSt.portTag, id);
       shared.workers.set(id, items => {
         for (const item of items) {
           if (fromWorker(item, id)) continue;
           global.__mrt.queueAt(() => {
-            if (st.terminated) return;
-            if ("m" in item) dispatchMessage(this, item.m);
+            if (workerSt.terminated) return;
+            if ("m" in item) dispatchMessage(madeWorker, item.m);
             else if ("error" in item) {
               // WorkerErrorReport::ReportError at the parent: cancelable; not cancelled, the console
               const e = item.error;
               const ev = new ErrorEvent("error", { message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno, error: null, cancelable: true })
               trustEvent(ev);
-              if (this.dispatchEvent(ev)) report("uncaught", "error", [e.message]);
+              if (madeWorker.dispatchEvent(ev)) report("uncaught", "error", [e.message]);
             } else if ("load" in item) {
-              this.dispatchEvent(trustEvent(new Event("error")));
+              madeWorker.dispatchEvent(trustEvent(new Event("error")));
             }
           }, item.at);
         }
       });
     };
+    // (task 355af) the persistent checkpoint's hooks (workerHooks): a Worker's state [id,
+    // terminated, port tag] (null for anything that is no Worker), and a Worker made again with it
+    objectAssign(workerHooks, {
+      state(v) {
+        const st = v !== null && typeof v === "object" ? workerStates.get(v) : undefined;
+        return st ? [st.id, st.terminated, st.portTag] : null;
+      },
+      make(id, terminated, portTag) {
+        if (typeof id !== "number" || !(id >= 0) || typeof portTag !== "string" || typeof terminated !== "boolean" ||
+            (!terminated && shared.workers.has(id))) {
+          throw new TypeError("checkpoint worker");
+        }
+        const w = objectCreate(Worker.prototype);
+        attachWorker(w, { id, terminated, portTag });
+        return w;
+      },
+    });
     objectSetPrototypeOf(Worker, EventTarget);
     objectSetPrototypeOf(Worker.prototype, EventTarget.prototype);
     for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors({
@@ -14282,6 +14318,20 @@
         const task = "connect" in data ? () => connect(data.connect) : () => dispatchMessage(global, data);
         if (!started) early.push(task);
         else global.__mrt.queueAt(() => { if (!closing) task(); }, at);
+      },
+      // (task 355af) a persistent checkpoint's loader, in place of workerStart on a worker made again
+      // from its state: what workerStart set from the config, the script not loaded again (it ran)
+      workerResume(json) {
+        if (config !== null) return false;
+        lockPrototypes();
+        config = jsonParse(json);
+        portPrefix = config.portTag;
+        blobURLOwner = config.portTag;
+        scriptURL = new URL(config.url);
+        pageURL = scriptURL;
+        bridgeContext = config.ctx;
+        started = true;
+        return true;
       },
       workerClosed: () => closing,
       // worker.rs's Memory command: the missing-API log, most read first

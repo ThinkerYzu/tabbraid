@@ -10,6 +10,11 @@
 //! worker's next task as one of its own; when it comes up, the page's thread hands it to the
 //! worker's thread and waits for the task to end. So no two threads run script at once, and the
 //! bridge's channel (stdout and stdin) is used by one thread at a time.
+//!
+//! A persistent checkpoint of the page (task 355af) saves its dedicated workers too: each worker of a
+//! page opted in records its own baseline before its script loads, and the save asks each live one
+//! for its state at the page's task boundary (`Command::Checkpoint`), the pause they share. A restore
+//! makes each again on a new thread under its old id, from its state, without loading its script.
 
 use std::ffi::{c_char, c_void};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -33,6 +38,10 @@ enum Command {
     Memory,
     /// End the worker (`terminate()`, or the page going away).
     Terminate,
+    /// (task 355af) Save the worker's state for its page's persistent checkpoint, at the page's task
+    /// boundary (the worker waits for commands between its tasks, so it is at one too). The reply's
+    /// `info` is the JSON {image} or {error}. Reads only: the worker goes on either way.
+    Checkpoint,
 }
 
 /// A worker's answer to each command.
@@ -49,12 +58,25 @@ struct Reply {
     info: String,
 }
 
+/// What a worker was started with (task 355af): its config (bridge.js's JSON), its global's origin
+/// and flags, and whether it is a shared worker. A persistent checkpoint saves it with the worker's
+/// state and makes the worker again from it.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerStart {
+    pub config: String,
+    pub origin: String,
+    pub secure: bool,
+    pub isolated: bool,
+    pub shared: bool,
+}
+
 /// One worker's thread and the two channels to it.
 struct WorkerThread {
     commands: Sender<Command>,
     replies: Receiver<Reply>,
     thread: Option<JoinHandle<()>>,
     next: Option<Instant>,
+    start: WorkerStart,
 }
 
 impl WorkerThread {
@@ -119,6 +141,76 @@ impl Workers {
     pub fn memory(&mut self) -> Vec<String> {
         self.list.iter_mut().flatten().filter_map(|w| w.ask(Command::Memory)).map(|r| r.info).collect()
     }
+
+    /// (task 355af) The shared pause of a persistent checkpoint: each live worker saves its state
+    /// (`Command::Checkpoint`) while the page's thread waits, as for any of its tasks. Returns, in id
+    /// order, each live worker's id, start and image (JSON), and the length of the list (ended
+    /// workers' ids stay taken). On the first refusal, its reason: nothing changed in any worker.
+    pub(crate) fn checkpoint(&mut self) -> Result<(Vec<(usize, WorkerStart, String)>, usize), String> {
+        let mut saved = Vec::new();
+        for (id, w) in self.list.iter_mut().enumerate() {
+            // (a worker that called close() ended its thread: an ended one, as a terminated worker)
+            let Some(w) = w.as_mut().filter(|w| w.thread.is_some()) else { continue };
+            if w.start.shared {
+                return Err(format!("shared worker (task {})", crate::checkpoint::FRAMES_TASK));
+            }
+            // (a module worker's graph is its own module loader's, which is not saved yet)
+            let config: serde_json::Value = serde_json::from_str(&w.start.config).unwrap_or_default();
+            if config["type"] != "classic" {
+                return Err(format!("module worker (task {})", crate::checkpoint::FRAMES_TASK));
+            }
+            let reply = w.ask(Command::Checkpoint).ok_or_else(|| "worker ended during the checkpoint".to_string())?;
+            let result: serde_json::Value = serde_json::from_str(&reply.info).map_err(|_| "worker checkpoint failed".to_string())?;
+            if let Some(error) = result["error"].as_str() {
+                return Err(format!("worker: {error}"));
+            }
+            saved.push((id, w.start.clone(), result["image"].to_string()));
+        }
+        Ok((saved, self.list.len()))
+    }
+
+    /// (task 355af) Make a saved worker again under its id, from its start and image (validated by
+    /// the page's loader): its thread, its global and JS half, then its state as the image has it. Its
+    /// script does not run again. Err: why the worker could not be made; its thread has ended.
+    pub(crate) fn restore(&mut self, id: usize, start: WorkerStart, image: String, echo: bool) -> Result<(), String> {
+        if self.list.get(id).is_some_and(Option::is_some) {
+            return Err("worker id taken".into());
+        }
+        let mut w = spawn(start, 0.0, echo, false, Some(image));
+        let first = w.replies.recv().map_err(|_| "worker failed".to_string())?;
+        if first.info != "ok" || first.closed {
+            w.join();
+            return Err(if first.info.is_empty() { "worker failed".into() } else { first.info });
+        }
+        w.next = first.next;
+        while self.list.len() <= id {
+            self.list.push(None);
+        }
+        self.list[id] = Some(w);
+        Ok(())
+    }
+
+    /// (task 355af) Take the length of a restored page's list to the source's: ids of workers that
+    /// had ended stay taken, so the next worker gets the id it would have had.
+    pub(crate) fn reserve(&mut self, len: usize) {
+        while self.list.len() < len {
+            self.list.push(None);
+        }
+    }
+}
+
+/// Start a worker's thread (`worker_main`), without waiting for its first reply.
+fn spawn(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<String>) -> WorkerThread {
+    let (commands, worker_commands) = channel();
+    let (worker_replies, replies) = channel();
+    let for_thread = start.clone();
+    // the main thread's size: SpiderMonkey has no stack quota set here (mrt_js_new does not set one)
+    let thread = std::thread::Builder::new()
+        .name("mrt-worker".into())
+        .stack_size(8 << 20)
+        .spawn(move || worker_main(for_thread, at, echo, prepare, image, worker_commands, worker_replies))
+        .expect("a worker's thread");
+    WorkerThread { commands, replies, thread: Some(thread), next: None, start }
 }
 
 impl Drop for Workers {
@@ -131,15 +223,34 @@ impl Drop for Workers {
 
 /// A worker's thread: its context and global, its JS half, then commands until it ends. The page's
 /// thread waits for each reply, so this thread runs script only while the page's does not.
-fn worker_main(config: String, global: GlobalOptions, shared: bool, at: f64, echo: bool, commands: Receiver<Command>, replies: Sender<Reply>) {
+/// On a page opted in to checkpoints (`prepare`) the worker records its baseline before its script
+/// is loaded (task 355af). With `image`, the worker is made again from a checkpoint instead: its
+/// state is restored and its script is not loaded; the first reply's `info` is "ok" or why not.
+fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<String>, commands: Receiver<Command>, replies: Sender<Reply>) {
+    let WorkerStart { config, origin, secure, isolated, shared } = start;
+    let global = GlobalOptions { origin, secure_context: secure, cross_origin_isolated: isolated };
     let mut page = Page::new_worker(&global, shared);
     page.enable_bridge();
     page.echo_console(echo);
     page.load_worker_bridge();
-    // (the missing-API log only with MRT_MISSING_LOG, as realsite's for a window)
-    let missing_log = std::env::var_os("MRT_MISSING_LOG").is_some();
-    page.eval(&format!("__mrt.workerStart({}, {at}, {missing_log})", crate::js_string(&config)), "worker");
     let mut info = String::new();
+    if let Some(image) = image {
+        match crate::checkpoint::restore_worker(&mut page, &image, &config) {
+            Ok(()) => info = "ok".into(),
+            Err(error) => {
+                let _ = replies.send(Reply { next: None, out: Vec::new(), console: Vec::new(), closed: true, info: error.reason() });
+                return;
+            }
+        }
+    } else {
+        // (a worker whose baseline fails is refused when its page is saved: it has none)
+        if prepare {
+            let _ = crate::checkpoint::prepare(&mut page);
+        }
+        // (the missing-API log only with MRT_MISSING_LOG, as realsite's for a window)
+        let missing_log = std::env::var_os("MRT_MISSING_LOG").is_some();
+        page.eval(&format!("__mrt.workerStart({}, {at}, {missing_log})", crate::js_string(&config)), "worker");
+    }
     let reply = |page: &mut Page, info: String| {
         // Workers have no wait exchange to carry their final fetch diagnostics.
         page.host_mut().flush_direct_fetch_reports();
@@ -156,7 +267,7 @@ fn worker_main(config: String, global: GlobalOptions, shared: bool, at: f64, ech
         let _ = replies.send(Reply { next, out, console, closed, info });
         closed
     };
-    if reply(&mut page, String::new()) {
+    if reply(&mut page, std::mem::take(&mut info)) {
         return;
     }
     while let Ok(command) = commands.recv() {
@@ -192,6 +303,12 @@ fn worker_main(config: String, global: GlobalOptions, shared: bool, at: f64, ech
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.json")), census);
                 }
             }
+            Command::Checkpoint => {
+                info = match crate::checkpoint::capture_worker(&mut page) {
+                    Ok(image) => serde_json::json!({ "image": image }).to_string(),
+                    Err(error) => serde_json::json!({ "error": error.reason() }).to_string(),
+                };
+            }
             Command::Terminate => return,
         }
         if reply(&mut page, std::mem::take(&mut info)) {
@@ -218,22 +335,14 @@ unsafe fn text<'a>(p: *const c_char, len: usize) -> &'a str {
 extern "C" fn mrt_worker_new(h: *mut c_void, config: *const c_char, config_len: usize, origin: *const c_char,
                              origin_len: usize, secure: i32, isolated: i32, at: f64, shared: i32) -> i32 {
     let h = unsafe { host(h) };
-    let config = unsafe { text(config, config_len) }.to_string();
-    let global = GlobalOptions {
+    let start = WorkerStart {
+        config: unsafe { text(config, config_len) }.to_string(),
         origin: unsafe { text(origin, origin_len) }.to_string(),
-        secure_context: secure != 0,
-        cross_origin_isolated: isolated != 0,
+        secure: secure != 0,
+        isolated: isolated != 0,
+        shared: shared != 0,
     };
-    let echo = h.echo_console;
-    let (commands, worker_commands) = channel();
-    let (worker_replies, replies) = channel();
-    // the main thread's size: SpiderMonkey has no stack quota set here (mrt_js_new does not set one)
-    let thread = std::thread::Builder::new()
-        .name("mrt-worker".into())
-        .stack_size(8 << 20)
-        .spawn(move || worker_main(config, global, shared != 0, at, echo, worker_commands, worker_replies))
-        .expect("a worker's thread");
-    let mut w = WorkerThread { commands, replies, thread: Some(thread), next: None };
+    let mut w = spawn(start, at, h.echo_console, h.checkpoint_workers, None);
     // its first reply: set up, its script's load queued
     let first = w.replies.recv().ok();
     let id = h.workers.list.len();
