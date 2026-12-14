@@ -1371,7 +1371,7 @@ RECORDED_MS = "x-mrt-recorded-ms"
 
 
 # The API process (SPEC decision 27): the op kinds mrt-api implements, and the ones API_PROCESS sends it
-API_KINDS = ("crypto", "storage", "cookie", "fetch", "ws", "env", "image", "permissions", "mediaType", "idb", "webgl")
+API_KINDS = ("crypto", "storage", "cookie", "fetch", "ws", "env", "image", "permissions", "mediaType", "idb", "webgl", "checkpointKeys")
 API_BIN = os.environ.get("API_BIN", os.path.join(HERE, "..", "mrt-api", "target", "release", "mrt-api"))
 
 
@@ -2325,6 +2325,7 @@ class Frames:
         self.threads = []
         # (task 64af4) the checkpoint under way (Frames.checkpoint), guarded by `serving`
         self.ckpt = None
+        self.checkpoint_retired = False
         self.ckpt_cv = threading.Condition(self.serving)
         self.page_doc = None
         # the frame closes of the standalone viewer, done in order by one thread (close_later), and
@@ -2915,7 +2916,7 @@ class Frames:
     # have saved: a message is in its sender's state as sent and in the manifest as not delivered, or in
     # its receiver's image. All images and the manifest are written to DIR.saving and published by
     # renaming it to DIR; one runtime that cannot save, or does not answer, and the directory is removed
-    # instead: nothing is published, and every runtime goes on as it was (a save only reads).
+    # instead: nothing is published, and every runtime goes on as it was.
 
     def checkpoint_due(self, rt):
         ck = self.ckpt
@@ -2956,7 +2957,7 @@ class Frames:
             while self.ckpt is not None and not self.stopping:
                 self.ckpt_cv.wait(0.1)
 
-    def checkpoint(self, directory, timeout=30.0):
+    def checkpoint(self, directory, timeout=30.0, retire=False):
         """Save the page and every frame runtime together to `directory`: {"published": DIR, "runtimes":
         [...]} or {"error", "runtimes"}, each runtime's report as it gave it."""
         directory = os.path.abspath(directory)
@@ -3001,6 +3002,13 @@ class Frames:
             finally:
                 if failed:
                     shutil.rmtree(saving, ignore_errors=True)
+                elif retire:
+                    self.checkpoint_retired = self.stopping = True
+                    for rt in live:
+                        if self.ws_release:
+                            self.ws_release(rt)
+                        if rt.proc.poll() is None:
+                            rt.proc.kill()
                 self.ckpt = None
                 self.ckpt_cv.notify_all()
         if failed:
@@ -3606,7 +3614,10 @@ class Frames:
                 continue
             req = self.read_request(active, line)
             if req["op"] == "wait":
-                active.reply(self.wait(req))
+                reply = self.wait(req)
+                if self.checkpoint_retired:
+                    return
+                active.reply(reply)
                 continue
             if req["op"] == "step":
                 active.steps += 1
@@ -3615,6 +3626,8 @@ class Frames:
                 active.since = self.seq
                 if self.ckpt is not None and not self.finishing:
                     self.checkpoint_steps()
+                if self.checkpoint_retired:
+                    return
                 if self.finishing:
                     active.waiting = None
                     active.reply({"ok": {"finish": True}})
@@ -4865,20 +4878,19 @@ def run(name, url, app=None):
         # (task 64af4) a page made from a checkpoint: its frame runtimes too, with their routes
         if CHECKPOINT_MANIFEST is not None:
             frames.restore_frames(CHECKPOINT_MANIFEST)
+        checkpoint_thread = None
         if CHECKPOINT_SAVE:
             def save_later():
                 time.sleep(CHECKPOINT_SAVE_AFTER)
-                result = frames.checkpoint(CHECKPOINT_SAVE)
+                result = frames.checkpoint(CHECKPOINT_SAVE, retire=os.environ.get("CHECKPOINT_EXIT") == "1")
                 print(f"CHECKPOINT {json.dumps(result)}", flush=True)
-                if os.environ.get("CHECKPOINT_EXIT") == "1" and "error" not in result:
-                    frames.stopping = True
-                    for r in list(frames.runtimes):
-                        if r.proc is not None and r.proc.poll() is None:
-                            r.proc.kill()
-            threading.Thread(target=save_later, name="checkpoint", daemon=True).start()
+            checkpoint_thread = threading.Thread(target=save_later, name="checkpoint", daemon=True)
+            checkpoint_thread.start()
         try:
             frames.drive(t0)
         finally:
+            if frames.checkpoint_retired and checkpoint_thread:
+                checkpoint_thread.join()
             # A failed driver must not keep accepting input while process cleanup runs.
             # In particular EMFILE can leave the listener alive but no runtime-serving loop.
             if frames.viewer:

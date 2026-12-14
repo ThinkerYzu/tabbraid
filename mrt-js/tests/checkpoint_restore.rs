@@ -1450,6 +1450,7 @@ mod linux {
             (Some("fetch"), Some("start" | "poll")) => json!({ "ok": { "job": 1 } }),
             (Some("ws"), Some("open")) => json!({ "ok": { "id": 1, "url": request["url"], "events": [] } }),
             (Some("ws"), Some("poll")) => json!({ "ok": {} }),
+            (Some("webgl"), _) => json!({ "ok": { "result": true } }),
             // (task cdad1) a media type Firefox plays, for the interfaces fixture's SourceBuffer
             (Some("mediaType"), _) => json!({ "ok": [true, "probably"] }),
             // (task 9f3f1) localStorage, empty, whose writes succeed (the interfaces fixture's storage
@@ -1530,7 +1531,12 @@ mod linux {
             if !API_OPS.contains(&op) {
                 return None;
             }
-            self.log.push(format!("{op} {}", request["call"].as_str().unwrap_or("")));
+            let call = if op == "cookie" {
+                if request.get("value").is_some() { "set" } else { "get" }
+            } else {
+                request["call"].as_str().unwrap_or("")
+            };
+            self.log.push(format!("{op} {call}"));
             let mut request = request.clone();
             request["site"] = json!(self.site);
             request["top"] = json!(self.top);
@@ -1557,6 +1563,9 @@ mod linux {
     /// document's entry in env.navigation. A restore gets no env.navigation: its history is the image's.
     fn driver_env(mode: &str, path: &Path) -> Value {
         let mut env: Value = serde_json::from_str(ENV).unwrap();
+        if mode == "refuse-viewer-services" {
+            env["httpViewer"] = json!(true);
+        }
         if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("history")) {
             env["httpViewer"] = json!(true);
             // (task 355af) with the operator's frame policy script installed: its realm is the
@@ -1591,10 +1600,13 @@ mod linux {
             if line.starts_with("{\"op\"") {
                 requests += 1;
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let reply = api.as_deref_mut().and_then(|api| api.call(&request)).or_else(|| module_reply(&request, mode))
+                let socket = (mode.contains("services") && request["op"] == "ws" && request["call"] == "open").then(|| {
+                    json!({"ok":{"id":1, "url":request["url"], "events":[{"type":"open","ms":0}]}})
+                });
+                let reply = api.as_deref_mut().and_then(|api| api.call(&request)).or(socket).or_else(|| module_reply(&request, mode))
                     .unwrap_or_else(|| driver_reply(&request, &env));
                 if std::env::var_os("DEBUG_REQ").is_some() && request["op"] == "frameMessage" { eprintln!("REQ {line}"); }
-                if matches!(request["op"].as_str(), Some("navigate" | "mirror" | "frameMessage" | "frameOpen" | "frameClose" | "framePort")) {
+                if matches!(request["op"].as_str(), Some("navigate" | "mirror" | "frameMessage" | "frameOpen" | "frameClose" | "framePort" | "ws")) {
                     logged.push(request);
                 }
                 writeln!(input, "{reply}").and_then(|()| input.flush()).unwrap();
@@ -1607,6 +1619,167 @@ mod linux {
         assert!(status.success(), "{mode}: {status:?}\n{output}");
         assert!(requests > 0, "{mode}: the bridge asked the driver nothing\n{output}");
         (output, logged)
+    }
+
+    fn capture_services(path: &Path) {
+        let mut page = Page::new(Dom::parse("<!doctype html><p>checkpoint services</p>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL));
+        checkpoint::prepare(&mut page).unwrap();
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(r#"
+          var services = { closes: [] };
+          function databaseClosed(event) { services.dbClosed = event.isTrusted; }
+          {
+            const open = indexedDB.open("checkpoint-services", 1);
+            open.onupgradeneeded = () => open.result.createObjectStore("items");
+            open.onsuccess = () => {
+              services.db = open.result;
+              services.db.onclose = databaseClosed;
+            };
+          }
+          crypto.subtle.importKey("raw", new Uint8Array([1,2,3,4]), {name:"HMAC",hash:"SHA-256"}, false, ["sign"])
+            .then(key => { services.key = key; });
+          localStorage.setItem("checkpoint", "saved");
+          document.cookie = "checkpoint=saved; path=/";
+          services.ws = new WebSocket("ws://localhost:8000/socket");
+          services.ws.onclose = event => {
+            services.closes.push([event.code, event.wasClean, event.isTrusted, event.target === services.ws, services.ws.readyState]);
+            services.reconnected = new WebSocket(services.ws.url);
+          };
+        "#, "services.js"));
+        for _ in 0..100 {
+            if page.eval_number("services.db && services.key && services.ws.readyState === 1 ? 1 : 0", "driver") == 1.0 {
+                assert!(page.eval(r#"
+                  {
+                    let blocked = false;
+                    try { __mrt.checkpointKeyState(services.key); } catch (e) { blocked = e instanceof TypeError; }
+                    if (!blocked || typeof __mrtBridge !== "undefined" || typeof __mrtCheckpointBridge !== "undefined") {
+                      throw Error("page accessed checkpoint storage");
+                    }
+                  }
+                "#, "services-access-check.js"));
+                let report = checkpoint::save(&mut page, path, &config(Fault::None)).expect("services save");
+                assert_eq!(page.eval_number("services.ws.readyState", "driver"), 1.0);
+                assert!(page.eval("indexedDB.open('checkpoint-services')", "services-busy-check.js"));
+                let busy_image = path.with_extension("busy");
+                let error = checkpoint::save(&mut page, &busy_image, &config(Fault::None)).unwrap_err();
+                assert!(error.reason().contains("IndexedDB"), "{error:?}");
+                assert!(!busy_image.exists());
+                assert_eq!(page.eval_number("services.ws.readyState", "driver"), 1.0);
+                println!("{}", report.records);
+                return;
+            }
+            run_due(&mut page);
+        }
+        panic!("services did not initialize: {:?}", page.console());
+    }
+
+    fn restore_services(path: &Path, database_deleted: bool) {
+        let mut page = match checkpoint::restore(path, &config(Fault::None)) {
+            Ok(page) => page,
+            Err(error) => { println!("{}", error.reason()); return; }
+        };
+        assert!(page.eval(r#"
+          if (services.ws.readyState !== WebSocket.CLOSED || services.closes.length) throw Error("socket before delivery");
+          if (services.key.extractable || services.key.usages.join() !== "sign") throw Error("key attributes");
+          if (services.db.name !== "checkpoint-services" || services.db.version !== 1 ||
+              !services.db.objectStoreNames.contains("items")) throw Error("database metadata");
+          if (localStorage.getItem("checkpoint") !== "saved" || !document.cookie.includes("checkpoint=saved")) throw Error("profile writes");
+          crypto.subtle.exportKey("raw", services.key).then(
+            () => { services.exportDenied = false; },
+            error => { services.exportDenied = error.name === "InvalidAccessError"; });
+          crypto.subtle.sign("HMAC", services.key, new Uint8Array([8]))
+            .then(bytes => { services.signed = bytes.byteLength; });
+        "#, "services-check.js"));
+        for _ in 0..30 {
+            if page.eval_number("services.signed === 32 && services.reconnected?.readyState === WebSocket.OPEN ? 1 : 0", "driver") == 1.0 { break; }
+            run_due(&mut page);
+        }
+        run_due(&mut page);
+        assert!(page.eval(r#"
+          if (services.signed !== 32 || services.exportDenied !== true || services.reconnected?.readyState !== WebSocket.OPEN ||
+              JSON.stringify(services.closes) !== '[[1001,false,true,true,3]]') throw Error("socket reconnect or key operation");
+        "#, "services-check.js"));
+        let database_check = if database_deleted {
+            r#"
+              if (services.dbClosed !== true) throw Error("missing database close");
+              try { services.db.transaction("items"); } catch (error) {
+                if (error.name === "InvalidStateError") services.dbUnusable = true;
+              }
+              if (!services.dbUnusable) throw Error("missing database still usable");
+            "#
+        } else {
+            r#"if (services.dbClosed || services.db.transaction("items").mode !== "readonly") throw Error("database handle");"#
+        };
+        assert!(page.eval(database_check, "database-check.js"));
+        drop(page);
+        println!("services restored");
+    }
+
+    fn refuse_viewer_services(path: &Path) {
+        for (script, refusal) in [
+            ("var context = document.createElement('canvas').getContext('webgl'); if (!context) throw Error('WebGL setup');",
+             "live WebGL context"),
+            ("var audio = new Audio('example.ogg'); audio.play();",
+             "active viewer media link"),
+        ] {
+            let mut page = Page::new(Dom::parse("<!doctype html><p>viewer service</p>"));
+            page.enable_bridge();
+            assert!(page.load_bridge(BRIDGE_URL));
+            checkpoint::prepare(&mut page).unwrap();
+            assert!(page.eval(script, "viewer-service.js"));
+            let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
+            assert!(error.reason().contains(refusal), "{error:?}");
+            assert!(!path.exists());
+        }
+    }
+
+    fn services_roundtrip(directory: &Path) {
+        let image = directory.join("services.json");
+        let store = directory.join("services-store");
+        let mut api = Api::start(&store, SITE, SITE);
+        let (saved, calls) = run_logged("capture-bridge-services", &image, None, Some(&mut api));
+        assert!(saved.trim().parse::<usize>().is_ok(), "{saved}");
+        assert_eq!(calls.iter().filter(|r| r["op"] == "ws" && r["call"] == "open").count(), 1);
+        let image_data: Value = serde_json::from_slice(&std::fs::read(&image).unwrap()).unwrap();
+        let records = image_data["graph"]["records"].as_array().unwrap();
+        assert_eq!(records.iter().filter(|r| r["service"][0] == "key").count(), 1);
+        assert!(!image_data.to_string().contains("\"material\""));
+        let result = run_served("restore-bridge-services", &image, None, Some(&mut api));
+        assert_eq!(result.trim(), "services restored");
+        api.stop();
+        let mut api = Api::start(&store, SITE, SITE);
+        let (result, calls) = run_logged("restore-bridge-services", &image, None, Some(&mut api));
+        assert_eq!(result.trim(), "services restored");
+        assert_eq!(calls.iter().filter(|r| r["op"] == "ws" && r["call"] == "open").count(), 1);
+        assert_eq!(api.log.iter().filter(|c| *c == "idb reopen").count(), 1, "{:?}", api.log);
+        assert!(api.log.iter().any(|c| c == "checkpointKeys take"), "{:?}", api.log);
+        assert!(!api.log.iter().any(|c| matches!(c.as_str(), "storage setItem" | "cookie set" | "idb open" | "checkpointKeys keep")));
+        let bad_image = directory.join("services-bad-key.json");
+        let key_record = records.iter().position(|r| r["service"][0] == "key").unwrap();
+        for (field, bad_value) in [(1, json!("0".repeat(32))), (3, json!(true))] {
+            let mut bad_key = image_data.clone();
+            bad_key["graph"]["records"][key_record]["service"][field] = bad_value;
+            std::fs::write(&bad_image, bad_key.to_string()).unwrap();
+            let before = api.log.len();
+            let output = run_served("restore-bridge-services", &bad_image, None, Some(&mut api));
+            assert_eq!(output.trim(), "invalid graph");
+            assert_eq!(&api.log[before..], &["checkpointKeys take"]);
+        }
+        api.stop();
+
+        let mut api = Api::start(&store, SITE, SITE);
+        let deletion = api.call(&json!({
+            "op": "idb", "call": "deleteDatabase", "name": "checkpoint-services",
+            "origin": "http://localhost:8000", "client": "test-deletion",
+        })).unwrap();
+        assert_eq!(deletion["ok"]["value"]["state"]["kind"], "success", "{deletion}");
+        let result = run_served("restore-bridge-services-deleted-db", &image, None, Some(&mut api));
+        assert_eq!(result.trim(), "services restored");
+        api.stop();
+        run_served("refuse-viewer-services", &directory.join("viewer-service.json"), None, None);
+        println!("external services restored after separate runtime and API restarts");
     }
 
     /// Check the natives fixture on a page: identity, own properties, native state and listener
@@ -1881,8 +2054,6 @@ mod linux {
             ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
             ("natives.held = new XMLHttpRequest();", "XMLHttpRequest (its request and response stay with the process that made it)"),
             ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
-            ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
-            ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             // (task 11b1a: a stream's closures are saved as steps) a stream read by `for await`: the
             // async function's frame (task 5a535)
             (
@@ -2382,6 +2553,10 @@ mod linux {
         std::fs::create_dir(&dir).unwrap();
         let dir = TestDir(dir);
         let checkpoint = dir.0.join("state.json");
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("services") {
+            services_roundtrip(&dir.0);
+            return;
+        }
 
         let run = |mode: &str, path: &Path, recapture: Option<&Path>| {
             let output = Command::new(std::env::current_exe().unwrap())
@@ -3282,6 +3457,7 @@ mod linux {
         assert!(api.log.iter().all(|call| !call.ends_with(" setItem") && !call.starts_with("idb ")), "{:?}", api.log);
         api.stop();
         println!("bridge page restored by fresh runtimes and a restarted API service ({saved_calls} calls at the save)");
+        services_roundtrip(&dir.0);
         let image: Value = serde_json::from_slice(&std::fs::read(&bridge).unwrap()).unwrap();
         assert_eq!(image["bridge"], BRIDGE_URL);
         assert_eq!(image["partition"], PARTITION);
@@ -4069,6 +4245,18 @@ mod linux {
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-services") => {
+                capture_services(&PathBuf::from(args.next().unwrap()));
+                mrt_js::shutdown();
+            }
+            Some("refuse-viewer-services") => {
+                refuse_viewer_services(&PathBuf::from(args.next().unwrap()));
+                mrt_js::shutdown();
+            }
+            Some(mode @ ("restore-bridge-services" | "restore-bridge-services-deleted-db")) => {
+                restore_services(&PathBuf::from(args.next().unwrap()), mode.ends_with("deleted-db"));
+                mrt_js::shutdown();
             }
             Some(mode @ ("capture-collections" | "capture-bridge-collections")) => {
                 let mut page = collections_fixture(mode == "capture-bridge-collections");

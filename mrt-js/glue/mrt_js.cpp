@@ -6236,18 +6236,28 @@ NATIVE(Global_mrtComputed) {
 
 // __mrtBridge(request): the request (a JSON string) to Firefox through the driver, the reply string
 // back. The JS side (glue/bridge.js) makes and reads the JSON.
-NATIVE(Global_mrtBridge) {
+static bool BridgeRequest(JSContext* cx, unsigned argc, JS::Value* vp, bool checkpoint) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   std::string req;
   if (!ArgUTF8(cx, args.get(0), req)) return false;
   const char* out = nullptr;
   size_t len = 0;
-  if (!mrt_bridge(tJs->host, req.data(), req.size(), &out, &len)) {
+  if (!mrt_bridge(tJs->host, req.data(), req.size(), checkpoint, &out, &len)) {
     JS_ReportErrorUTF8(cx, "no bridge to Firefox");
     return false;
   }
   return NewString(cx, out, len, args.rval());
 }
+
+NATIVE(Global_mrtBridge) {
+  return BridgeRequest(cx, argc, vp, false);
+}
+
+NATIVE(Global_mrtCheckpointBridge) {
+  return BridgeRequest(cx, argc, vp, true);
+}
+
+static bool Global_mrtCheckpointServicesOrigin(JSContext* cx, unsigned argc, JS::Value* vp);
 
 // ---- the tables ----
 
@@ -7914,6 +7924,8 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtStyle", Global_mrtStyle, 5, 0) ||
       !JS_DefineFunction(cx, global, "__mrtComputed", Global_mrtComputed, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtBridge", Global_mrtBridge, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtCheckpointServicesOrigin", Global_mrtCheckpointServicesOrigin, 0, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtCheckpointBridge", Global_mrtCheckpointBridge, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtMirrorTake", Global_mrtMirrorTake, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtAttrAt", Global_mrtAttrAt, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompileEventHandler", Global_mrtCompileEventHandler, 6, 0) ||
@@ -8052,6 +8064,20 @@ struct MrtPrincipals final : JSPrincipals {
 // A window's principal (its realm's)
 static MrtPrincipals* PrincipalOf(JSObject* aGlobal) {
   return static_cast<MrtPrincipals*>(JS::GetRealmPrincipals(JS::GetObjectRealmOrNull(aGlobal)));
+}
+
+NATIVE(Global_mrtCheckpointServicesOrigin) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (!mrt_checkpoint_services_allowed(tJs->host)) {
+    args.rval().setNull();
+    return true;
+  }
+  MrtPrincipals* principal = PrincipalOf(JS::CurrentGlobalOrNull(cx));
+  if (!principal) {
+    args.rval().setNull();
+    return true;
+  }
+  return NewString(cx, principal->origin.data(), principal->origin.size(), args.rval());
 }
 
 // Whether one window may reach into another's: their origins are the same origin-domain (HTML's
@@ -9731,6 +9757,8 @@ static bool InitWorkerGlobal(JSContext* cx, JS::HandleObject global, const char*
       !JS_DefineFunction(cx, global, "__mrtEnterCallback", Global_mrtEnterCallback, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtLeaveCallback", Global_mrtLeaveCallback, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtBridge", Global_mrtBridge, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtCheckpointServicesOrigin", Global_mrtCheckpointServicesOrigin, 0, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtCheckpointBridge", Global_mrtCheckpointBridge, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtMirrorTake", Global_mrtMirrorTake, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtModuleScript", Global_mrtModuleScript, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtModuleStats", Global_mrtModuleStats, 0, 0) ||

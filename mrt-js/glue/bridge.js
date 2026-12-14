@@ -32,6 +32,17 @@
     reflectGet = Reflect.get, reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor,
     reflectHas = Reflect.has, reflectOwnKeys = Reflect.ownKeys, reflectSet = Reflect.set;
   const jsonParse = JSON.parse, jsonStringify = JSON.stringify;
+  const bridgeNative = global.__mrtBridge;
+  delete global.__mrtBridge;
+  const checkpointBridge = global.__mrtCheckpointBridge;
+  delete global.__mrtCheckpointBridge;
+  const checkpointServicesOrigin = global.__mrtCheckpointServicesOrigin;
+  delete global.__mrtCheckpointServicesOrigin;
+  const requireCheckpointServices = () => {
+    const origin = checkpointServicesOrigin();
+    if (origin === null) throw new TypeError("checkpoint access required");
+    return origin;
+  };
   // Marks an event the runtime fires as trusted, just before its dispatch (prelude.js's trustEvent)
   const trustEvent = global.__mrt.events.trust;
   // Tasks of the runtime's own that a persistent checkpoint saves and makes again (task 750b8,
@@ -45,7 +56,7 @@
   const settleTask = (settleTaskFunction, settleTaskValue) => () => { settleTaskFunction(settleTaskValue); };
   const callTask = (callTaskCallback, callTaskArgs) => () => { global.__mrt.callPage(callTaskCallback, undefined, callTaskArgs); };
   global.__mrt.savedTask = (kind, a, b, c, d) => {
-    if (kind === "event" && typeof b === "string" && (c === null || typeof c === "object") && (d === "Event" || d === "HashChangeEvent" || d === "TrackEvent")) {
+    if (kind === "event" && typeof b === "string" && (c === null || typeof c === "object") && (d === "Event" || d === "HashChangeEvent" || d === "TrackEvent" || d === "CloseEvent")) {
       return eventTask(a, b, c, d);
     }
     if (kind === "settle" && typeof a === "function") return settleTask(a, b);
@@ -322,6 +333,11 @@
         ...(isWorker && !/^(blob|data):/i.test(referrerURL()) ? { docless: true } : {}) };
     }
     else if (op === "idb") req = { ...req, origin: global.origin, client: idbClient };
+    else if (op === "checkpointKeys") {
+      const origin = requireCheckpointServices();
+      if (origin === "null") throw new Error("checkpoint key has an opaque origin");
+      req = { ...req, origin };
+    }
     else if (op === "permissions") req = { ...req, origin: global.origin, secure: global.isSecureContext, worker: isWorker };
     else if (op === "env") req = { ...req, secure: global.isSecureContext, isolated: global.crossOriginIsolated };
     // the wait for the answer is not the page's time (prelude.js clockNow): Firefox answers in process
@@ -355,7 +371,7 @@
       storageCall ? "!storage-" + args.call + "/" + fetchDocument + ":" :
       idbCall ? "!idb-" + args.call + "/" + fetchDocument + ":" :
       permissionsCall ? "!permissions-" + args.call + "/" + fetchDocument + ":" : "";
-    const answer = __mrtBridge(marker + bridgeEncode(req));
+    const answer = (op === "checkpointKeys" ? checkpointBridge : bridgeNative)(marker + bridgeEncode(req));
     global.__mrt.bridgeTime(bridgeWallNow() - sent);
     const reply = bridgeParse(answer);
     if (reply && bridgeOwn(reply, "bridgeNew") && reply.bridgeNew !== undefined) {
@@ -1610,6 +1626,20 @@
   const wsStates = new WeakMap();
   const liveSockets = new Set();
   let wsPolling = false;
+  global.__mrt.checkpointLiveSockets = () => { requireCheckpointServices(); return arrayFrom(liveSockets); };
+  global.__mrt.checkpointSocketState = ws => {
+    requireCheckpointServices();
+    const st = wsStates.get(ws);
+    if (!st || st.readyState === CONNECTING || st.readyState === CLOSING) return null;
+    return [st.url, st.protocol, st.extensions, st.binaryType, st.bufferedAmount, liveSockets.has(ws)];
+  };
+  global.__mrt.restoreCheckpointSocket = (ws, data) => {
+    requireCheckpointServices();
+    const [url, protocol, extensions, binaryType, bufferedAmount, wasLive] = data;
+    wsStates.set(ws, { url, protocol, extensions, binaryType, bufferedAmount,
+      readyState: CLOSED, closedInFirefox: true, closeDispatched: true });
+    if (wasLive) global.__mrt.queueTask(eventTask(ws, "close", {code: 1001, reason: "", wasClean: false}, "CloseEvent"));
+  };
   const wsState = (ws, member) => {
     const st = wsStates.get(ws);
     if (!st) throw new TypeError(`'${member}' called on an object that does not implement interface WebSocket.`);
@@ -8344,8 +8374,39 @@
       const own = extractable && extractable(d.type);
       keyStates.set(k, { id: d.id, type: d.type, extractable: own === undefined ? d.extractable : own,
                          algorithm: decodeCryptoValue(d.algorithm), usages: objectFreeze(d.usages.slice()), material: d.material });
+      brand(k, CryptoKey);
       return k;
     }
+
+    global.__mrt.checkpointKeyState = key => {
+      requireCheckpointServices();
+      const state = keyStates.get(key);
+      if (!state || !state.material) return null;
+      if (!state.checkpointHandle) {
+        const saved = {
+          material: { ...state.material, extractable: state.extractable },
+          type: state.type,
+          extractable: state.extractable,
+          usages: state.usages,
+        };
+        const reply = bridge("checkpointKeys", {call: "keep", materials: [saved]});
+        if (typeof reply?.handles?.[0] !== "string") throw new Error("checkpoint key store unavailable");
+        state.checkpointHandle = reply.handles[0];
+      }
+      return [state.checkpointHandle, state.type, state.extractable, state.algorithm, state.usages];
+    };
+    global.__mrt.restoreCheckpointKey = (key, handle, type, extractable, algorithm, usages) => {
+      requireCheckpointServices();
+      const reply = bridge("checkpointKeys", {call: "take", handles: [handle]});
+      const saved = reply?.materials?.[0];
+      if (!saved?.material) throw new Error("checkpoint key missing");
+      if (saved.type !== type || saved.extractable !== extractable || !arrayIsArray(usages) ||
+          saved.usages.length !== usages.length || saved.usages.some((usage, i) => usage !== usages[i])) {
+        throw new Error("checkpoint key policy mismatch");
+      }
+      keyStates.set(key, {id: newKeyId(), type, extractable, algorithm, usages,
+                         material: saved.material, checkpointHandle: handle});
+    };
 
     // One operation by the bridge tab: its reply, sending the material of the keys it lacks (`keys`:
     // the states of the keys the request uses)
@@ -8487,6 +8548,7 @@
 
     define(global, "SubtleCrypto", SubtleCrypto);
     define(global, "CryptoKey", CryptoKey);
+    guardInterface(CryptoKey.prototype, "CryptoKey");
     cryptoBox.subtle = subtle;
     // @END subtle-crypto
   });
@@ -10311,11 +10373,15 @@
   // (SPEC decision 20). An answer still pending in Firefox adds nothing: it waits on this runtime.
   let idbLastMs = 0, idbLastWait = 0;
   const idbPending = v => v !== null && typeof v === "object" && (v.pending !== undefined || (v.state && v.state.kind === "pending"));
-  const afterIdb = fn => { const ms = idbLastMs; return ms > 0 ? global.__mrt.queueAt(fn, clockNow() + ms) : queueTask(fn); };
+  const idbTask = idbCallback => function idbDelivery() { idbCallback(); };
+  const afterIdb = fn => {
+    const ms = idbLastMs, task = idbTask(fn);
+    return ms > 0 ? global.__mrt.queueAt(task, clockNow() + ms) : queueTask(task);
+  };
   // asking Firefox again for an answer it does not have yet: after the time Firefox waited for it in
   // the last call (at least a millisecond), so that the clock moves on as Firefox's did, and reaches
   // the deliveries Firefox's answer may wait for (an earlier transaction's, due later)
-  const idbRetry = fn => global.__mrt.queueAt(fn, clockNow() + mathMax(1, idbLastWait));
+  const idbRetry = fn => global.__mrt.queueAt(idbTask(fn), clockNow() + mathMax(1, idbLastWait));
   // The bridge tab dropped (bridge()'s bridgeLost): the transactions it held are gone, so they are
   // aborted here without asking it (`idbLostTx`), and the open databases are opened again at their
   // version in the new tab at the next IndexedDB call (`idbReopen`), under new ids. A database whose
@@ -10330,6 +10396,36 @@
   const idbAwaited = new Set();
   const idbLostPending = new Set();
   let idbReopen = false;
+  global.__mrt.checkpointDatabases = () => {
+    requireCheckpointServices();
+    if (idbLiveTx.size || idbAwaited.size || idbCleanup.length) return null;
+    return arrayFrom(idbDatabases.values());
+  };
+  global.__mrt.restoreCheckpointDatabase = (db, name, version, closed) => {
+    requireCheckpointServices();
+    db._id = -1;
+    if (closed) return null;
+    const reply = bridge("idb", { call: "reopen", name, version });
+    if (reply?.value?.closed?.name === "VersionError") {
+      db._closed = true;
+      global.__mrt.queueTask(eventTask(db, "close", null, "Event"));
+      return null;
+    }
+    if (!numberIsSafeInteger(reply?.value?.id) || reply.value.id < 0) throw new Error("IndexedDB checkpoint reopen failed");
+    db._id = reply.value.id;
+    idbDatabases.set(db._id, db);
+    if (reply.native) {
+      idbNative = true;
+      if (!idbPollQueued) {
+        idbPollQueued = true;
+        global.__mrt.queueAt(pollNativeIdb, clockNow() + 100);
+      }
+    }
+    return () => {
+      idbDatabases.delete(reply.value.id);
+      bridge("idb", { call: "close", db: reply.value.id });
+    };
+  };
   const LOST_ANSWER = { name: "AbortError", message: "A request was aborted, for example through a call to IDBTransaction.abort." };
   bridgeLostHooks.push(() => {
     const live = [...idbLiveTx];
@@ -10869,6 +10965,7 @@
     get objectStoreNames() { return stringList(this._stores); }
     transaction(storeNames, mode, options) {
       if (arguments.length < 1) throw new TypeError("IDBDatabase.transaction: At least 1 argument required, but only 0 passed");
+      if (this._closed) throw new DOMException(IDB_MSG.InvalidStateError, "InvalidStateError");
       const stores = typeof storeNames === "string" ? [storeNames] : arrayFrom(storeNames, String);
       const args = { db: this._id, stores, mode: mode === undefined ? "readonly" : String(mode) };
       if (options && typeof options === "object" && options.durability !== undefined) args.durability = String(options.durability);
@@ -10876,6 +10973,7 @@
       return new IDBTransaction(INTERNAL, this, r.tx, r.mode, r.durability, r.stores);
     }
     close() {
+      if (this._closed) return;
       this._closePending();
       idb("close", { db: this._id });
     }
@@ -12129,6 +12227,12 @@
       }
     },
   }));
+  global.__mrt.checkpointMediaActive = () => mediaLink.queues.size !== 0 || mediaLink.inFlight.size !== 0 ||
+    mediaLink.history.size !== 0 || mediaLink.plays.size !== 0 || mediaLink.twins.size !== 0 ||
+    arrayFrom(mediaLink.els.values()).some(ref => {
+      const el = ref.deref();
+      return el && (el._paused === false || el._readyState > 0 || el._mediaSource);
+    });
   // HTTP decoder state is ephemeral; bounded source commands reconstruct it.
   global.__mrt.viewerMedia = state => {
     if (!env.httpViewer) return;
@@ -14008,7 +14112,7 @@
       if (idbRelease.run) idbRelease.run();
       if (wsRelease.run) wsRelease.run();
       if (fetchDocument) {
-        __mrtBridge("!close/" + fetchDocument + ":{}");
+        bridgeNative("!close/" + fetchDocument + ":{}");
         fetchDocument = 0;
       }
       for (const el of [...crossFrames.values()]) replaceCrossOriginFrame(el);

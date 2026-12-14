@@ -49,6 +49,7 @@
     const glObjectsById = new Map();  // id -> WeakRef of the object (objects the bridge names in an answer)
     const glExtensions = new WeakMap(); // an extension object -> { st, name }
     const glContexts = new Set();     // the window's live contexts (the bridge's loss reaches each)
+    global.__mrt.checkpointWebGLActive = () => glContexts.size !== 0;
 
     // the window's pending commands: [ctx id, extension name or 0, method, arguments, id made or 0],
     // and the bytes of the typed arrays they carry, at 8-byte aligned offsets of one buffer

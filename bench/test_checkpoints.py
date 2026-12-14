@@ -28,6 +28,8 @@ import tempfile
 import time
 import unittest
 
+import ws_echo
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 REALSITE = os.environ.get("REALSITE_BIN", str(ROOT / "mrt-js" / "target" / "release" / "realsite"))
@@ -352,6 +354,39 @@ class Driver(unittest.TestCase):
         self.assertEqual(ported, list(range(ported[0], ported[0] + len(ported))))
         self.assertIn(f"TOP port {ported[0] - 1}", top)
         self.assertTrue(manifest["framePorts"], manifest)
+
+    def test_websocket_reconnect_after_retirement(self):
+        peer = ws_echo.Server(("127.0.0.1", 0), ws_echo.Handler)
+        self.addCleanup(peer.server_close)
+        self.addCleanup(peer.shutdown)
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        endpoint = f"ws://127.0.0.1:{peer.server_address[1]}/echo?tag=checkpoint-reconnect"
+        (self.root / "site" / "top.html").write_text("""<!doctype html><script>
+          const socket = new WebSocket(ENDPOINT);
+          socket.onopen = () => console.log("socket open");
+          socket.onclose = event => {
+            console.log("socket close " + event.code + " " + event.wasClean + " " + event.isTrusted
+                        + " " + socket.readyState);
+            const replacement = new WebSocket(socket.url);
+            replacement.onmessage = event => console.log("socket echo " + event.data);
+            replacement.onopen = () => replacement.send("after restore");
+          };
+        </script>""".replace("ENDPOINT", json.dumps(endpoint)))
+        saved = self.root / "saved"
+        output, source, _ = self.drive("source", CHECKPOINT_SAVE=str(saved),
+                                      CHECKPOINT_SAVE_AFTER="2", CHECKPOINT_EXIT="1")
+        self.assertTrue((saved / "manifest.json").exists(), output[-3000:])
+        self.assertIn("socket open", source)
+        self.assertFalse(any(line.startswith("socket close") for line in source), source)
+        with ws_echo.WSLOG_LOCK:
+            source_connections = [entry for entry in ws_echo.WSLOG if entry["tag"] == "checkpoint-reconnect"]
+            self.assertEqual([entry.get("closeCode") for entry in source_connections], [1001])
+        output, restored, _ = self.drive("restored", CHECKPOINT_RESTORE=str(saved), RUN_SECONDS="4")
+        self.assertEqual([line for line in restored if line.startswith("socket close")],
+                         ["socket close 1001 false true 3"], (output[-3000:], restored))
+        self.assertIn("socket echo after restore", restored)
+        with ws_echo.WSLOG_LOCK:
+            self.assertEqual(sum(entry["tag"] == "checkpoint-reconnect" for entry in ws_echo.WSLOG), 2)
 
     def test_rollback_when_a_runtime_refuses(self):
         """A frame runtime that cannot be saved: nothing is published, the page's image is not kept, and

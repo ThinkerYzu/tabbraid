@@ -282,7 +282,8 @@ int32_t mrt_style_op(void* host, int32_t op, const char* css, size_t css_len, co
                      const char* value, size_t value_len, int32_t important, const char** out, size_t* out_len);
 // Stage 6's bridge to Firefox: sends one request line (JSON) and blocks for the reply line. Returns
 // 0 when the page has no bridge (jscount and the tests).
-int32_t mrt_bridge(void* host, const char* req, size_t len, const char** out, size_t* out_len);
+int32_t mrt_bridge(void* host, const char* req, size_t len, bool checkpoint, const char** out, size_t* out_len);
+int32_t mrt_checkpoint_services_allowed(void* host);
 // Dedicated and shared workers (DESIGN, "Workers: the build plan"; GAPS B85): a worker's context and
 // global, made on its own thread (worker.rs), a SharedWorkerGlobalScope when `shared`; the page's
 // requests to its workers (__mrtWorker: JSON in, JSON out); what a worker hands its parent at the end

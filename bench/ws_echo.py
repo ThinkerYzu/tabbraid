@@ -12,7 +12,7 @@ standard library, enough for the case.
   /wslog?tag=PREFIX  HTTP: the WebSocket requests seen with a tag starting with PREFIX (JSON, with
              CORS): the tag, when the request came and when its 101 went (ms since the server
              started), the Sec-WebSocket-Extensions offered, and for each data frame the client sent
-             whether it was compressed (RSV1) and its length on the wire
+             whether it was compressed (RSV1) and its length on the wire, plus the client's close code
   /echo-cookie  HTTP: the request's Cookie header as the body, with CORS for the requesting origin and
              credentials (the bridge-recovery case: the profile's cookies reach a new bridge tab's requests)
   /set-cookie?LINES  HTTP: one Set-Cookie header per line of the URL-encoded query, with CORS for the
@@ -216,6 +216,9 @@ class Handler(socketserver.StreamRequestHandler):
                         inflater = zlib.decompressobj(-15)
                     payload = inflater.decompress(payload + b"\0\0\xff\xff")
             if opcode == 0x8:
+                if entry is not None and len(payload) >= 2:
+                    with WSLOG_LOCK:
+                        entry["closeCode"] = struct.unpack("!H", payload[:2])[0]
                 self.wfile.write(frame(0x8, payload[:2]))
                 return
             if opcode == 0x9:

@@ -1080,6 +1080,35 @@
   for (const [url, bytes, type, origin] of graph.blobURLs) natives.blobURL(url, bytes, type, origin);
   // The tab's sessionStorage (task 0f662).
   for (const [origin, items] of graph.session) natives.sessionStorage(origin, items);
+  // Recover external services after the page's objects and listeners exist. Keys are checked
+  // before opening database handles, and the socket events run once the restored page takes a turn.
+  const services = [];
+  records.forEach((entry, id) => {
+    if (!entry.service) return;
+    const [kind, ...data] = entry.service;
+    const g = realmOf(entry);
+    const iface = {socket: "WebSocket", database: "IDBDatabase", key: "CryptoKey"}[kind];
+    if (!iface || value(entry.brand) !== g[iface].prototype) throw new Error("invalid checkpoint service brand");
+    services.push({kind, data, mrt: g.__mrt, object: cells[id]});
+  });
+  for (const {kind, data, mrt, object} of services) {
+    if (kind === "key") mrt.restoreCheckpointKey(object, ...data.slice(0, 3), value(data[3]), value(data[4]));
+  }
+  const releaseDatabases = [];
+  try {
+    for (const {kind, data, mrt, object} of services) {
+      if (kind === "socket") mrt.restoreCheckpointSocket(object, data);
+      if (kind === "database") {
+        const release = mrt.restoreCheckpointDatabase(object, ...data);
+        if (release) releaseDatabases.push(release);
+      }
+    }
+  } catch (error) {
+    for (const release of releaseDatabases) {
+      try { release(); } catch {}
+    }
+    throw error;
+  }
   // The made objects, for the runtime tables' step (tables.js), which the Rust loader runs next and
   // which deletes this staging name.
   defineProperty(globalThis, "checkpointCells", { value: cells, configurable: true });

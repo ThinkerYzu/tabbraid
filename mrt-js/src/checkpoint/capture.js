@@ -378,6 +378,12 @@
     // The runtime's scripts: a function of theirs is the runtime's, not the page's.
     const runtimeFiles = new Set(spec.runtime.files);
     const isRuntimeScript = script => runtimeFiles.has(script.url);
+    const serviceHook = (realm, name) => {
+      const mrt = own(realm.global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, name) : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ?
+        fn.unsafeDereference() : null;
+    };
     // prelude.js's brand registry: object -> the prototype it had when a JS-written interface's
     // constructor or factory made it (brand), and each guarded interface's prototype -> its name.
     const brandEnv = (() => {
@@ -777,14 +783,14 @@
 
     // A plain object: page data, or an object a JS-written interface made (branded), saved only if
     // its interface's rule says so, with its brand and its listener list (an EventTarget's).
-    function objectRecord(object) {
+    function objectRecord(object, nativeTarget = false) {
       // a module's import.meta (task 1db3e): the made module's, with the page's own properties
       if (metaIndex.has(object)) return metaRecord(object, metaIndex.get(object));
       // a Blob or File (task e39c6), whose bytes are in a private field: bridge.js's blobState
       const blob = blobStateRaw ? blobStateRaw(object.unsafeDereference()) : null;
       if (blob !== null) return blobRecord(object, blob);
       const brand = brandOf(object);
-      const native = object.getOwnPropertySymbols().length ? nativeOf(object) : null;
+      const native = nativeTarget || object.getOwnPropertySymbols().length ? nativeOf(object) : null;
       if (brand === undefined) {
         if (native && native.listeners) throw later("listener list of an object no EventTarget made");
         const result = common(object, types.object);
@@ -837,7 +843,8 @@
         throw new Error(rule || ("runtime object " + iface + " (task " + tasks.runtime + ")"));
       }
       const omitted = rule.startsWith("save; omit ") ? rule.slice(11).split(",") : [];
-      const result = common(object, types.object, native, (o, name) => omitted.includes(name));
+      const result = common(object, nativeTarget ? types.EventTarget : types.object, native, (o, name) => omitted.includes(name));
+      if (nativeTarget) counted("EventTarget");
       result.brand = value(brand);
       // a MessagePort (task 5da5c): its id, its other end's, its queued messages (JSON), its flags
       if (iface === "MessagePort") {
@@ -889,6 +896,28 @@
         const ref = st === null ? null : value(debuggee(st));
         if (!ref || ref[0] !== "r") throw new Error("Request without its internal request");
         result.request = ref;
+      }
+      if (iface === "WebSocket" || iface === "WebSocketImpl") {
+        const state = serviceHook(realmOf(object), "checkpointSocketState")?.(object.unsafeDereference());
+        if (!state) throw new Error("WebSocket connecting, closing, or missing its state");
+        result.service = ["socket", ...Array.from(state)];
+      }
+      if (iface === "IDBDatabase") {
+        const name = own(object, "_name"), version = own(object, "_version"), closed = own(object, "_closed");
+        const transactions = own(object, "_transactions");
+        if (typeof name !== "string" || !Number.isSafeInteger(version) || version < 1 ||
+            typeof closed !== "boolean" || !(transactions instanceof Debugger.Object) ||
+            transactions.class !== "Set" || own(object, "_versionChange") !== null ||
+            Array.from(Set.prototype.values.call(transactions.unsafeDereference())).length) {
+          throw new Error("active or invalid IndexedDB connection");
+        }
+        result.service = ["database", name, version, closed];
+      }
+      if (iface === "CryptoKey") {
+        const state = serviceHook(realmOf(object), "checkpointKeyState")?.(object.unsafeDereference());
+        if (!state) throw new Error("CryptoKey without recoverable material");
+        const [handle, type, extractable, algorithm, usages] = Array.from(state);
+        result.service = ["key", handle, type, extractable, value(debuggee(algorithm)), value(debuggee(usages))];
       }
       if (native && native.listeners) listRecord(["r", ids.get(object)], native);
       return result;
@@ -1142,7 +1171,12 @@
       case "DOMImplementation":
         return nativeRecord(object, types.implementation, "DOMImplementation",
           native => ({ document: nodeField(native.document, "DOMImplementation document") }));
-      case "DOMParser": case "XMLSerializer": case "EventTarget":
+      case "EventTarget": {
+        const brand = brandOf(object), iface = interfaceOf(brand);
+        if (iface === "WebSocket" || iface === "WebSocketImpl") return objectRecord(object, true);
+        return nativeRecord(object, types.EventTarget, "EventTarget", () => ({}));
+      }
+      case "DOMParser": case "XMLSerializer":
         return nativeRecord(object, types[object.class], object.class, () => ({}));
       case "ValidityState":
         return nativeRecord(object, types.validity, "ValidityState",
@@ -2904,6 +2938,7 @@
         return false;
       }
       const env = callback.environment;
+      if (callback.name === "idbDelivery" && env.find("idbCallback")) throw new Error("pending IndexedDB request delivery");
       // (task 9f3f1) the document's load task: the page is still loading, which a save refuses
       if (callback.name === "fireLoad" && env.find("loadFired")) throw new Error("document still loading (task " + tasks.runtime + ")");
       // (task 9f3f1) a navigation the window started ("navigate": its pending record, [[key,
@@ -2932,7 +2967,7 @@
       if (names.includes("eventTaskTarget")) {
         const target = get("eventTaskTarget"), type = get("eventTaskType"), init = get("eventTaskInit"), iface = get("eventTaskInterface");
         if (!(target instanceof Debugger.Object) || typeof type !== "string" || type.length > limits.name ||
-            !["Event", "HashChangeEvent", "TrackEvent"].includes(iface)) {
+            !["Event", "HashChangeEvent", "TrackEvent", "CloseEvent"].includes(iface)) {
           throw new Error("event task");
         }
         const ref = value(target);
@@ -3114,7 +3149,8 @@
         };
         const callback = field("callback");
         if (field("networkPoll")) throw new Error(spec.runtime.rules["prelude.js timers[].networkPoll"].slice(5));
-        if (callback instanceof Debugger.Object && callback.script && isRuntimeScript(callback.script) && callback.name === "refreshTick") {
+        if (callback instanceof Debugger.Object && callback.script && isRuntimeScript(callback.script) &&
+            ["refreshTick", "pollWebSockets", "pollNativeIdb"].includes(callback.name)) {
           continue;
         }
         const saved = { kind: null, callback: ["u"], args: [], source: null, at: number(field("at")), delay: number(field("delay")),
@@ -3455,6 +3491,19 @@
     // (task 64af4) every live cross-origin view, held by the page or only by the runtime's tables:
     // the census counts each, and the loader makes each again
     if (liveViewsRaw) for (const view of Array.from(liveViewsRaw())) reference(debuggee(view));
+    // Even a handle the page dropped can still have listeners on its owning window's live table.
+    for (const realm of realms) {
+      if (serviceHook(realm, "checkpointWebGLActive")?.()) throw new Error("live WebGL context");
+      if (serviceHook(realm, "checkpointMediaActive")?.()) throw new Error("active viewer media link");
+      const databases = serviceHook(realm, "checkpointDatabases");
+      if (databases) {
+        const live = databases();
+        if (live === null) throw new Error("active IndexedDB transaction or request");
+        for (const db of Array.from(live)) reference(realm.global.makeDebuggeeValue(db));
+      }
+      const sockets = serviceHook(realm, "checkpointLiveSockets");
+      if (sockets) for (const ws of Array.from(sockets())) reference(realm.global.makeDebuggeeValue(ws));
+    }
     // (task 64af4) each window's frames whose documents run in other runtimes, [the driver's id, the
     // frame element, its size, the window's realm], and every proxy of such a window it made
     const remoteFrames = [];

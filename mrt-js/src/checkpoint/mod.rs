@@ -53,9 +53,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 30;
+pub const FORMAT_VERSION: u64 = 31;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 39;
+pub const REGISTRY_VERSION: u64 = 40;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -660,8 +660,22 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js userEntries", "list"),
     ("bridge.js entryStates", "objects"),
     // live connections (task 7cf87)
-    ("bridge.js liveSockets", "busy:open WebSocket (task 7cf87)"),
-    ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
+    ("bridge.js liveSockets", "rebuild"),
+    ("bridge.js wsStates", "rebuild"),
+    ("bridge.js wsPolling", "rebuild"),
+    ("bridge.js idbDatabases", "rebuild"),
+    ("bridge.js idbClient", "rebuild"),
+    ("bridge.js idbNative", "rebuild"),
+    ("bridge.js idbPollQueued", "rebuild"),
+    ("bridge.js idbLastMs", "rebuild"),
+    ("bridge.js idbLastWait", "rebuild"),
+    ("bridge.js idbReopen", "rebuild"),
+    ("bridge.js idbLiveTx", "busy:active IndexedDB transaction"),
+    ("bridge.js idbAwaited", "busy:active IndexedDB request"),
+    ("bridge.js keyStates", "rebuild"),
+    ("bridge.js cryptoToken", "rebuild"),
+    ("bridge.js shared.cryptoToken", "rebuild"),
+    ("bridge.js shared.cryptoNextKey", "rebuild"),
 ];
 
 /// Rules that apply to a frame window's runtime state before [`RUNTIME_RULES`] (task 5da5c). A frame
@@ -807,7 +821,13 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // other documents post to a BroadcastChannel while the page is saved (Gecko removes a page whose
     // channel gets a message from the bfcache).
     ("XMLHttpRequest", "XMLHttpRequest (its request and response stay with the process that made it)"),
-    ("WebSocket", "WebSocket (task 7cf87)"),
+    ("WebSocketImpl", "save"),
+    ("WebSocket", "save"),
+    ("IDBDatabase", "save; omit _id"),
+    ("IDBTransaction", "active or retained IndexedDB transaction"),
+    ("IDBRequest", "active or retained IndexedDB request"),
+    ("IDBOpenDBRequest", "active or retained IndexedDB open request"),
+    ("CryptoKey", "save"),
     ("EventSource", "EventSource (an open event stream)"),
     ("BroadcastChannel", "BroadcastChannel (other documents may post to it meanwhile)"),
     // (the window's Location is the path ["%Location%"], task 0f663; any other is the window's own
@@ -1732,7 +1752,10 @@ fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
             baseline.json,
             baseline.runtime
         );
-        debugger_eval(page, &capture, "checkpoint-capture")
+        page.host_mut().checkpoint_services = true;
+        let result = debugger_eval(page, &capture, "checkpoint-capture");
+        page.host_mut().checkpoint_services = false;
+        result
     } else {
         String::new()
     };
@@ -1968,7 +1991,9 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         return Err(Error::Rejected("invalid graph"));
     }
     let script = format!("({RESTORE})(JSON.parse({}), {});", image.graph, record_types());
+    page.host_mut().checkpoint_services = true;
     let ok = page.eval(&script, "checkpoint-restore");
+    page.host_mut().checkpoint_services = false;
     page.eval("delete globalThis.checkpointNatives;", "checkpoint-restore");
     if !ok {
         page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
@@ -2776,6 +2801,28 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             if ok { Ok(()) } else { Err(invalid()) }
         };
         let number_or_null = |v: &Value| v.is_null() || v.is_number();
+        if let Some(service) = record.get("service") {
+            let s = service.as_array().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+            let text = |v: &Value| v.as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES);
+            if !matches!(kind, types::OBJECT | types::EVENT_TARGET) || record.get("brand").is_none() ||
+                !match s[0].as_str() {
+                    Some("socket") if s.len() == 7 && kind == types::EVENT_TARGET => s[1..4].iter().all(text) &&
+                        matches!(s[4].as_str(), Some("blob" | "arraybuffer")) &&
+                        s[5].as_f64().is_some_and(|n| n.is_finite() && n >= 0.0) && s[6].is_boolean(),
+                    Some("database") if s.len() == 4 && kind == types::OBJECT => text(&s[1]) &&
+                        s[2].as_u64().is_some_and(|n| n > 0 && n < (1 << 53)) && s[3].is_boolean(),
+                    Some("key") if s.len() == 6 && kind == types::OBJECT => {
+                        let handle = s[1].as_str().is_some_and(|h| h.len() == 32 &&
+                            h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                        handle && matches!(s[2].as_str(), Some("secret" | "private" | "public")) && s[3].is_boolean() &&
+                            value(&s[4], true).is_ok() && value(&s[5], true).is_ok()
+                    }
+                    _ => false,
+                }
+            {
+                return Err(invalid());
+            }
+        }
         match kind {
             types::OBJECT | types::ARRAY => {
                 with_object(record)?;
@@ -3003,7 +3050,14 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 with_object(record)?;
                 node_field(&record["document"], false)?;
             }
-            types::DOM_PARSER | types::XML_SERIALIZER | types::EVENT_TARGET => with_object(record)?,
+            types::EVENT_TARGET => {
+                with_object(record)?;
+                if let Some(brand) = record.get("brand") {
+                    if record.get("service").is_none() { return Err(invalid()); }
+                    value(brand, true)?;
+                }
+            }
+            types::DOM_PARSER | types::XML_SERIALIZER => with_object(record)?,
             types::VALIDITY_STATE => {
                 with_object(record)?;
                 node_field(&record["element"], false)?;
@@ -4405,7 +4459,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                             })
                     });
                 if !e[1].as_str().is_some_and(|t| t.len() <= MAX_NAME_BYTES)
-                    || !matches!(e[3].as_str(), Some("Event" | "HashChangeEvent" | "TrackEvent"))
+                    || !matches!(e[3].as_str(), Some("Event" | "HashChangeEvent" | "TrackEvent" | "CloseEvent"))
                     || !init_ok
                     || !no_callback
                     || saved["every"] != 0

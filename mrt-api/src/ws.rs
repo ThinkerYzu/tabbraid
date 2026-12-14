@@ -67,6 +67,7 @@ enum Cmd {
     Text(String),
     Binary(Vec<u8>),
     Close(Option<u16>, Option<String>),
+    Retire(Sender<()>),
 }
 
 struct Socket {
@@ -376,6 +377,19 @@ impl Sockets {
         }
     }
 
+    /// The launcher closed the API pipe. Give each live connection a bounded chance
+    /// to send Going Away before the process exits and takes its socket threads with it.
+    pub fn retire(sockets: &Mutex<Self>) {
+        let sent: Vec<_> = sockets.lock().unwrap().open.values().filter_map(|socket| {
+            let (tx, rx) = mpsc::channel();
+            socket.tx.send(Cmd::Retire(tx)).ok().map(|_| rx)
+        }).collect();
+        let deadline = Instant::now() + POLL_WAIT;
+        for rx in sent {
+            let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
     /// Stores the Set-Cookie lines of the handshakes answered since the last call (the cookies a
     /// WebSocket's 101 sets, as Firefox's parent does for any response)
     pub fn take_cookies(&mut self, stores: &mut Stores) {
@@ -596,6 +610,7 @@ impl Conn {
                             Some(d) => frame(opcode, &d, true),
                             None => frame(opcode, payload, false),
                         };
+                        let mut sent = None;
                         let frame = match cmd {
                             Cmd::Text(t) => data(0x1, t.as_bytes()),
                             Cmd::Binary(b) => data(0x2, &b),
@@ -608,9 +623,17 @@ impl Conn {
                                 }
                                 frame(0x8, &payload, false)
                             }
+                            Cmd::Retire(ack) => {
+                                closing = true;
+                                sent = Some(ack);
+                                frame(0x8, &1001u16.to_be_bytes(), false)
+                            }
                         };
                         if stream.write_all(&frame).is_err() {
                             return End::Abnormal;
+                        }
+                        if let Some(ack) = sent {
+                            let _ = ack.send(());
                         }
                     }
                     Ok(_) => {}

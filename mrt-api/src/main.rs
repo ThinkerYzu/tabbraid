@@ -213,4 +213,5 @@ fn main() {
             break;
         }
     }
+    ws::Sockets::retire(&sockets);
 }

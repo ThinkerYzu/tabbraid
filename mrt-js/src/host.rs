@@ -89,6 +89,7 @@ pub struct Host {
     resizes: Vec<NodeId>,
     /// Stage 6's bridge: requests out on stdout, replies in on stdin (one JSON line each).
     pub bridge: bool,
+    pub(crate) checkpoint_services: bool,
     fetch_channels: std::collections::HashMap<u32, crate::direct_fetch::FetchChannel>,
     fetch_reports: Vec<String>,
     /// Calls made over the direct channels since the launcher last heard: live fetch jobs, image
@@ -324,6 +325,7 @@ impl Host {
             element_scroll_generation: 0,
             resizes: Vec::new(),
             bridge: false,
+            checkpoint_services: false,
             fetch_channels: std::collections::HashMap::new(),
             fetch_reports: Vec::new(),
             direct_job_calls: [0; 8],
@@ -2939,15 +2941,29 @@ extern "C" fn mrt_console(h: *mut c_void, s: *const c_char, len: usize) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn mrt_bridge(h: *mut c_void, req: *const c_char, len: usize, out: *mut *const c_char, out_len: *mut usize) -> i32 {
+extern "C" fn mrt_bridge(h: *mut c_void, req: *const c_char, len: usize, checkpoint: bool, out: *mut *const c_char, out_len: *mut usize) -> i32 {
     let h = unsafe { host(h) };
     if !h.bridge {
         return 0;
     }
     let req = unsafe { text(req, len) };
+    // The ordinary bridge remains separate from the checkpoint capability, even while a
+    // checkpoint is in progress. The driver reads a single JSON request per line.
+    let key_op = (req.contains("checkpointKeys") || req.contains('\\')) &&
+        req.find('{').and_then(|start| serde_json::from_str::<serde_json::Value>(&req[start..]).ok())
+            .is_some_and(|value| value["op"] == "checkpointKeys");
+    if req.contains(['\r', '\n']) || key_op != checkpoint || (checkpoint && !h.checkpoint_services) {
+        h.give(r#"{"err":"invalid bridge request or insufficient access"}"#.to_owned(), out, out_len);
+        return 1;
+    }
     let reply = h.bridge_request(req);
     h.give(reply, out, out_len);
     1
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mrt_checkpoint_services_allowed(h: *mut c_void) -> i32 {
+    i32::from(unsafe { host(h) }.checkpoint_services)
 }
 
 /// The connection `env` is asked on (MRT_DIRECT_ENV, task 3ff29), one for the runtime's windows and
