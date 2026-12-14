@@ -62,7 +62,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 33;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 41;
+pub const REGISTRY_VERSION: u64 = 42;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -551,6 +551,15 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.sheets", "nodes"),
     ("bridge.js loadedLinks", "nodes"),
     ("bridge.js shared.loadedLinks", "nodes"),
+    // (task 23270) adoptedStyleSheets: each document's or shadow root's ObservableArray proxy (its
+    // handler the path %made.adoptedHandler%) and its backing array, saved as records, and the node
+    // each backing array belongs to; the adopted ids are in the arena
+    ("bridge.js adopted", "nodes"),
+    ("bridge.js shared.adopted", "nodes"),
+    ("bridge.js adoptedLists", "nodes"),
+    ("bridge.js shared.adoptedLists", "nodes"),
+    ("bridge.js adoptedOwners", "objects"),
+    ("bridge.js shared.adoptedOwners", "objects"),
     ("bridge.js cssomEdits", "rebuild"),
     ("bridge.js cssomTouched", "rebuild"),
     ("bridge.js constructedEdits", "rebuild"),
@@ -688,6 +697,13 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.stubbed", "rebuild"),
     // (the contexts the HTTP viewer's copy draws, with their journals: a mirrored page is refused for
     // its mirror, task f995c)
+    // (task 23270) the copy of the document in the bridge tab or the HTTP viewer (mirrorStart,
+    // mirrorSnapshot): its node ids and what the copy has. A restored page is not copied into a tab
+    // again yet, so a page mirrored since its baseline is refused by name (task f995c, parked); the
+    // text of the adopted sheets it sent is a cache
+    ("bridge.js mirror", "reject:page mirrored into its tab (task f995c)"),
+    ("bridge.js shared.viewerMirror", "reject:page mirrored into its tab (task f995c)"),
+    ("bridge.js mirrorAdoptedText", "rebuild"),
     ("bridge.js shared.canvas2d.ctxs", "busy:2d canvas drawn for the HTTP viewer (task f995c)"),
     ("bridge.js c2d.ctxs", "busy:2d canvas drawn for the HTTP viewer (task f995c)"),
     // (task cdad1) the window's performance marks and measures, in the order they were made (read

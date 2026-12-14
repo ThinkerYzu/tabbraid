@@ -3381,36 +3381,45 @@
   // changing it in place (push, splice) both reach the DOM; only constructed sheets are allowed.
   // The proxy's handler has no prototype: a trap it lacks is never looked up on Object.prototype,
   // where a page could read the handler and the backing list (Gecko's is a native proxy; GAPS B289).
+  // Every list's proxy has the one handler below, made with the bridge, which finds the list's node
+  // through adoptedOwners (task 23270: a checkpoint saves the proxy with the handler as a path,
+  // %made.adoptedHandler%, its backing array and the sheets as records, and the three tables by
+  // their rules; the adopted ids themselves are in the arena).
   const adopted = share("adopted", () => new WeakMap());
+  const adoptedLists = share("adoptedLists", () => new WeakMap());
+  const adoptedOwners = share("adoptedOwners", () => new WeakMap());
+  const adoptedSync = backing => __mrtSheet(2, adoptedOwners.get(backing), backing.map(sh => sh._id));
+  // (ObservableArray's conversion of the value to a CSSStyleSheet, then the set-an-indexed-value
+  // algorithm's own check)
+  const adoptedCheck = v => {
+    if (v === null || (typeof v !== "object" && typeof v !== "function")) {
+      throw new TypeError("ObservableArray SetIndexedValue: Element in ObservableArray backing list is not an object.");
+    }
+    if (!(v instanceof CSSStyleSheet)) {
+      throw new TypeError("ObservableArray SetIndexedValue: Element in ObservableArray backing list does not implement interface CSSStyleSheet.");
+    }
+    if (!v._constructed) {
+      throw new DOMException("Each adopted style sheet must be created through the Constructable StyleSheets API", "NotAllowedError");
+    }
+  };
+  const adoptedHandler = objectFreeze({
+    __proto__: null,
+    set(t, k, v) {
+      if (typeof k === "string" && /^\d+$/.test(k)) adoptedCheck(v);
+      t[k] = v;
+      adoptedSync(t);
+      return true;
+    },
+    deleteProperty(t, k) { delete t[k]; adoptedSync(t); return true; },
+  });
+  if (!isWorker) global.__mrt.madeOnce.adoptedHandler = [() => adoptedHandler, () => {}];
   const adoptedOf = node => {
-    let entry = adopted.get(node);
-    if (entry) return entry.proxy;
+    let proxy = adopted.get(node);
+    if (proxy) return proxy;
     const backing = [];
-    const sync = () => __mrtSheet(2, node, backing.map(sh => sh._id));
-    // (ObservableArray's conversion of the value to a CSSStyleSheet, then the set-an-indexed-value
-    // algorithm's own check)
-    const check = v => {
-      if (v === null || (typeof v !== "object" && typeof v !== "function")) {
-        throw new TypeError("ObservableArray SetIndexedValue: Element in ObservableArray backing list is not an object.");
-      }
-      if (!(v instanceof CSSStyleSheet)) {
-        throw new TypeError("ObservableArray SetIndexedValue: Element in ObservableArray backing list does not implement interface CSSStyleSheet.");
-      }
-      if (!v._constructed) {
-        throw new DOMException("Each adopted style sheet must be created through the Constructable StyleSheets API", "NotAllowedError");
-      }
-    };
-    const proxy = new Proxy(backing, {
-      __proto__: null,
-      set(t, k, v) {
-        if (typeof k === "string" && /^\d+$/.test(k)) check(v);
-        t[k] = v;
-        sync();
-        return true;
-      },
-      deleteProperty(t, k) { delete t[k]; sync(); return true; },
-    });
-    adopted.set(node, entry = { backing, proxy, sync });
+    adoptedOwners.set(backing, node);
+    adoptedLists.set(node, backing);
+    adopted.set(node, proxy = new Proxy(backing, adoptedHandler));
     return proxy;
   };
   if (!isWorker) for (const proto of [Document.prototype, ShadowRoot.prototype]) {
@@ -3422,10 +3431,10 @@
         }
       }
       adoptedOf(this);
-      const entry = adopted.get(this);
-      entry.backing.length = 0;
-      entry.backing.push(...sheets);
-      entry.sync();
+      const backing = adoptedLists.get(this);
+      backing.length = 0;
+      backing.push(...sheets);
+      adoptedSync(backing);
     });
   }
   define(global, "CSSStyleSheet", CSSStyleSheet);

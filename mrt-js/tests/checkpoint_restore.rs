@@ -2075,7 +2075,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task 30f05 since 9f3f1), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task 30f05 since 9f3f1), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663), a page copied into its tab (task f995c). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -2107,6 +2107,9 @@ mod linux {
                 "async function in flight (task 5a535)",
             ),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
+            // (task 23270) a page copied into its tab: the mirror's state (task f995c, parked); the
+            // adopted-sheets lists its flush reads are saved
+            ("__mrt.mirrorStart(); __mrt.mirrorFlush(true);", "page mirrored into its tab (task f995c)"),
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
             // (task 750b8) a `then`'s result whose promise is gone is saved; one a combinator or a

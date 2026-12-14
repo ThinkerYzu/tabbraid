@@ -131,6 +131,21 @@ var interfacesFixture = (() => {
   const mediaRuleList = mediaRule.media;
   const ruleStyle = styleRule.style;
   ruleStyle.expando = 1;
+  // (task 23270) adopted constructed sheets: the document's list, which the page holds, with one
+  // sheet; a shadow root's, which it does not, with that sheet and another; a list only read
+  const adoptedSheet = new CSSStyleSheet();
+  adoptedSheet.replaceSync("h1 { color: rgb(1, 2, 3) }");
+  const shadowSheet = new CSSStyleSheet();
+  shadowSheet.replaceSync("p { color: rgb(4, 5, 6) }");
+  const adoptedList = document.adoptedStyleSheets;
+  adoptedList.push(adoptedSheet);
+  const adoptedHost = document.createElement("div");
+  document.body.append(adoptedHost);
+  const adoptedRoot = adoptedHost.attachShadow({ mode: "open" });
+  adoptedRoot.innerHTML = "<p>in shadow</p>";
+  adoptedRoot.adoptedStyleSheets = [adoptedSheet, shadowSheet];
+  const readRoot = document.createElement("span").attachShadow({ mode: "closed" });
+  readRoot.adoptedStyleSheets;
   // (task cdad1) a form's RadioNodeList for a name, one radio button checked
   const radioForm = document.createElement("form");
   radioForm.innerHTML = "<input type=radio name=r value=a><input type=radio name=r value=b checked>";
@@ -265,7 +280,7 @@ var interfacesFixture = (() => {
     navigator.geolocation.clearWatch(navigator.geolocation.watchPosition(() => runtimeLog.push("cleared watch")));
     return runtimeLog.length === 0;
   };
-  return { runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

@@ -84,6 +84,17 @@
   if (!(sb instanceof SourceBuffer) || ms.sourceBuffers[0] !== sb || ms.activeSourceBuffers.length !== 1 ||
       sb.updating !== !!fx.runtimeLog.appending || sb.mode !== "segments") fail("SourceBuffer");
   if (!(fx.buffered instanceof TimeRanges) || fx.buffered.length !== 0) fail("TimeRanges");
+  // (task 23270) the adopted lists: the same proxy, an Array, its sheets, and their style applied
+  const shadowP = fx.adoptedRoot.querySelector("p");
+  if (document.adoptedStyleSheets !== fx.adoptedList || !Array.isArray(fx.adoptedList) || fx.adoptedList[0] !== fx.adoptedSheet ||
+      fx.adoptedRoot.adoptedStyleSheets !== fx.adoptedRoot.adoptedStyleSheets || fx.readRoot.adoptedStyleSheets.length !== 0) fail("adoptedStyleSheets");
+  if (fx.adoptedList.length !== 1) fail("adopted list length " + fx.adoptedList.length);
+  const shadowList = fx.adoptedRoot.adoptedStyleSheets;
+  if (shadowList.length !== 2 || shadowList[0] !== fx.adoptedSheet || shadowList[1] !== fx.shadowSheet) fail("shadow root's adopted sheets");
+  if (getComputedStyle(document.querySelector("h1")).color !== "rgb(1, 2, 3)" || getComputedStyle(shadowP).color !== "rgb(4, 5, 6)") {
+    fail("adopted style " + getComputedStyle(document.querySelector("h1")).color + " " + getComputedStyle(shadowP).color);
+  }
+  if (!fx.adoptedSheet._constructed || fx.adoptedSheet.cssRules[0].selectorText !== "h1") fail("adopted sheet");
   // (task cdad1) the sheet's rule objects: the same objects as the sheet's, live over its rules
   if (fx.styleEl.sheet !== fx.sheet || fx.sheet.cssRules !== fx.cssRules || !(fx.cssRules instanceof CSSRuleList)) fail("CSSRuleList");
   if (fx.cssRules.length !== 2 || fx.cssRules[0] !== fx.styleRule || fx.cssRules.item(1) !== fx.mediaRule || !(1 in fx.cssRules) || 2 in fx.cssRules) fail("CSSRuleList items");
@@ -136,6 +147,21 @@
     if (fx.radios.length !== 3 || fx.radios[2].value !== "c") fail("RadioNodeList live");
     fx.radios.value = "a";
     if (!fx.radios[0].checked) fail("RadioNodeList value set");
+    // (task 23270) the restored lists still reach the style: a sheet pushed on the held list, a
+    // sheet taken off the shadow root's by assignment, a sheet set on the list only read
+    const later = new CSSStyleSheet();
+    later.replaceSync("h1 { color: rgb(7, 8, 9) }");
+    fx.adoptedList.push(later);
+    fx.adoptedRoot.adoptedStyleSheets = [fx.adoptedSheet];
+    if (getComputedStyle(document.querySelector("h1")).color !== "rgb(7, 8, 9)" || getComputedStyle(shadowP).color === "rgb(4, 5, 6)") fail("adopted lists changed");
+    try {
+      fx.adoptedList.push({});
+      fail("adopted list took a non-sheet");
+    } catch (e) {
+      if (!(e instanceof TypeError)) throw e;
+    }
+    fx.readRoot.adoptedStyleSheets = [fx.shadowSheet];
+    if (fx.readRoot.adoptedStyleSheets[0] !== fx.shadowSheet) fail("read list set");
     // (the rule's declaration writes through to the rule)
     fx.ruleStyle.color = "green";
     if (fx.styleRule.cssText !== "p { color: green; }") fail("rule style set " + fx.styleRule.cssText);
