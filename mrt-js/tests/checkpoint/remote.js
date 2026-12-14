@@ -17,7 +17,13 @@ globalThis.remote = (() => {
   fixture.arm = () => {
     fixture.held = frame.contentWindow;
     fixture.byName = window.far;
+    // a channel whose second port goes to the frame: its messages come back over the first
+    fixture.channel = new MessageChannel();
+    fixture.channel.port1.onmessage = e => log.push("port " + JSON.stringify(e.data));
+    fixture.held.postMessage("take", "http://other.test", [fixture.channel.port2]);
   };
+  // (the id of the port kept here, which the frame's messages over the channel name)
+  fixture.portId = () => __mrt.portState(fixture.channel.port1)[0];
   fixture.ask = n => fixture.held.postMessage({ n }, "http://other.test");
   // what a check expects of the frame's WindowProxy: identity, origin checks, named access
   fixture.check = () => {

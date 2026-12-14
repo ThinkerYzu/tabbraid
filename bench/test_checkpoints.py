@@ -206,11 +206,19 @@ class Checkpoints(unittest.TestCase):
 TOP = """<!doctype html><p>top</p><iframe id=f src="http://127.0.0.1:{port}/frame.html"></iframe><script>
 let sent = 0; const f = document.getElementById('f');
 addEventListener('message', e => console.log('TOP got ' + e.data.count + ' ask ' + e.data.ask + ' ' + (e.source === f.contentWindow)));
+// a channel whose second port goes to the frame once it loaded: the frame answers over it too
+const ch = new MessageChannel();
+ch.port1.onmessage = e => console.log('TOP port ' + e.data.count);
+f.addEventListener('load', () => f.contentWindow.postMessage('port', '*', [ch.port2]));
 setInterval(() => { sent++; f.contentWindow.postMessage({ ask: sent }, '*'); }, 150);
 </script>"""
 FRAME_PAGE = """<!doctype html><p>frame</p><script>
-let n = 0;{hold}
-addEventListener('message', e => { n++; console.log('FRAME n ' + n + ' ask ' + e.data.ask); parent.postMessage({ count: n, ask: e.data.ask }, '*'); });
+let n = 0, port = null;{hold}
+addEventListener('message', e => {
+  if (e.ports.length) { port = e.ports[0]; return; }
+  n++; console.log('FRAME n ' + n + ' ask ' + e.data.ask); parent.postMessage({ count: n, ask: e.data.ask }, '*');
+  if (port) port.postMessage({ count: n });
+});
 </script>"""
 
 
@@ -261,6 +269,7 @@ class Driver(unittest.TestCase):
             finally:
                 timer.cancel()
                 proc.kill()
+        (logs / "driver.out").write_text(out)
         lines = lambda path: [l.split("console: ", 1)[1] for l in path.read_text(errors="replace").splitlines() if "console: " in l] if path.exists() else []
         return out, lines(logs / "demo.log"), lines(logs / "demo-frame1.log")
 
@@ -291,6 +300,12 @@ class Driver(unittest.TestCase):
         answers = [l.split() for l in top2 if l.startswith("TOP got ")]
         self.assertTrue(answers and all(a[-1] == "true" for a in answers), top2[-5:])
         self.assertEqual([int(a[2]) for a in answers], list(range(int(answers[0][2]), int(answers[0][2]) + len(answers))))
+        # and over the channel's port, whose ends are in the two runtimes: the counts go on, each once
+        ported = [int(l.split()[2]) for l in top2 if l.startswith("TOP port ")]
+        self.assertTrue(ported, top2[-5:])
+        self.assertEqual(ported, list(range(ported[0], ported[0] + len(ported))))
+        self.assertIn(f"TOP port {ported[0] - 1}", top)
+        self.assertTrue(manifest["framePorts"], manifest)
 
     def test_rollback_when_a_runtime_refuses(self):
         """A frame runtime that cannot be saved: nothing is published, the page's image is not kept, and

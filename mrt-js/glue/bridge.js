@@ -4664,6 +4664,13 @@
     remotePorts.add(other);
     portWhere.set(id, "page");
   });
+  // A message for a port of this runtime from its other end in another runtime (the driver's
+  // framePort, as it handed it over): its bindings are named so that a persistent checkpoint saves
+  // the task (task 64af4: framePortTask).
+  const framePortArrival = framePort => () => {
+    portsFromRuntime(framePort.message);
+    routePort(framePort.id, framePort.message, false, framePort.time, true);
+  };
   // A message for port `id` from this thread (`incoming`: one that came here from another thread,
   // at `at`): to the port if it is here, else to the worker that has it (the page) or to the hub (a
   // worker); one for a port on its way here waits for it.
@@ -4869,7 +4876,6 @@
     channelState: v => (v !== null && typeof v === "object" && channelPorts.get(v)) || null,
     portsBusy() {
       if (portPending.size) return "message for a port on its way";
-      if (remotePorts.size) return "port of another runtime";
       // (task 355af) a port in a worker is saved, with where it is: portRoutes
       for (const where of portWhere.values()) if (where !== "page" && !shared.workers.has(where)) return "port of a worker that ended";
       return null;
@@ -4877,6 +4883,17 @@
     // (task 355af) where the ports are, as the page's hub knows (portWhere: [id, "page" or a worker's
     // id]), and the ports a worker sent out to the hub (portShippedOut); for the loader, each set again
     portRoutes: () => arrayFrom(portWhere.entries()),
+    // (task 64af4) the ports whose other end is in another runtime, by id; for the loader, each set
+    // again, and a message for such a port the driver handed over, made again
+    remotePortIds: () => arrayFrom(remotePorts),
+    setRemotePort: id => { remotePorts.add(String(id)); },
+    framePortTask(json) {
+      const m = jsonParse(json);
+      if (m === null || typeof m !== "object" || typeof m.id !== "string" || m.message === null || typeof m.message !== "object") {
+        throw new TypeError("checkpoint port message");
+      }
+      return framePortArrival(m);
+    },
     portsShippedOut: () => arrayFrom(portShippedOut),
     setPortRoute(id, where) {
       if (typeof id !== "string" || (where !== "page" && !(typeof where === "number" && where >= 0))) throw new TypeError("checkpoint port route");
@@ -13753,10 +13770,7 @@
       const r = (reply && reply.ok) || {};
       for (const m of r.messages || []) {
         if (m.kind === "framePort") {
-          global.__mrt.queueAt(() => {
-            portsFromRuntime(m.message);
-            routePort(m.id, m.message, false, m.time, true);
-          }, m.time);
+          global.__mrt.queueAt(framePortArrival(m), m.time);
           continue;
         }
         // (the runtime's own tasks, which stay when this window closes, GAPS B257)

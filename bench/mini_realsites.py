@@ -2976,7 +2976,7 @@ class Frames:
         def entry(rt):
             e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
-                 "partition": rt.ckpt_partition, "queue": rt.queue}
+                 "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
                 e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor,
@@ -2986,7 +2986,9 @@ class Frames:
         page = [rt for rt in live if rt.id is None]
         return {"version": 1, "profile": CHECKPOINT_PROFILE, "page": dict(entry(page[0]), doc=self.page_doc),
                 "frames": [entry(rt) for rt in sorted((rt for rt in live if rt.id is not None), key=lambda rt: rt.id)],
-                "nextFrame": self.next_frame, "contexts": self.contexts, "contextLoaded": sorted(self.context_loaded)}
+                "nextFrame": self.next_frame, "contexts": self.contexts, "contextLoaded": sorted(self.context_loaded),
+                # the ports whose ends are in different runtimes: [endpoint, its runtime's id, its peer]
+                "framePorts": [[ident, owner.id, peer] for ident, (owner, peer) in self.frame_ports.items()]}
 
     def restore_frames(self, manifest):
         """Start the frame runtimes of a checkpoint's manifest from their images, each under its id and
@@ -3007,6 +3009,8 @@ class Frames:
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
             rt.queue = list(e["queue"])
             rt.loaded = e["loaded"]
+            # (its ports keep their ids, which carry its scope)
+            rt.port_scope = e["portScope"]
             log = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}.log"), "w")
             env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, f"{self.name}-mini-frame{fid}.json"))
             # (its environment as its source's came: the API process's grant, _start_standalone's)
@@ -3033,6 +3037,13 @@ class Frames:
             thread = threading.Thread(target=self.serve_frame, args=(rt,), name=f"frame{fid}", daemon=True)
             self.threads.append(thread)
             thread.start()
+        # the ports whose ends are in different runtimes, each with its runtime again
+        with self.serving:
+            for ident, owner, peer in manifest["framePorts"]:
+                host = self.page if owner is None else self.frame_host.get(owner)
+                if host is not None:
+                    self.frame_ports[ident] = host, peer
+                    host.frame_ports.add(ident)
 
     def take_messages(self, rt):
         with self.serving:
@@ -3978,6 +3989,9 @@ def run(name, url, app=None):
         fetches = open(os.path.join(OUT_DIR, name + "-requests.jsonl"), "w")
         page = Runtime(None, None, origin, fetches, None)
         page.viewport = [view_w, view_h]
+        if CHECKPOINT_MANIFEST is not None:
+            # (task 64af4) its ports keep their ids, which carry its scope
+            page.port_scope = CHECKPOINT_MANIFEST["page"]["portScope"]
         # the Trusted Types directives of its CSP: the tab's (env) or its document's, read here
         page.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final)))
         page.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final))

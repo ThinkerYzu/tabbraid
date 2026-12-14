@@ -385,7 +385,7 @@
         return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
       };
       realm.ports = { state: hook("portState"), live: hook("livePorts"), channel: hook("channelState"), busy: hook("portsBusy"),
-        routes: hook("portRoutes"), shippedOut: hook("portsShippedOut") };
+        routes: hook("portRoutes"), shippedOut: hook("portsShippedOut"), remote: hook("remotePortIds") };
       // (task 64af4) its frames whose documents run in other runtimes, and its proxies of their windows
       realm.remote = { frames: hook("remoteFrameState"), targets: hook("remoteWindowTargets"), window: hook("remoteWindow"),
         target: hook("remoteWindowTarget"), roots: hook("rootWindowState") };
@@ -2308,6 +2308,19 @@
       }
       const env = callback.environment;
       const carriesPorts = envelope => envelope !== null && typeof envelope === "object" && Array.isArray(envelope.t) && envelope.t.length > 0;
+      // (task 64af4) a message for a port from its other end in another runtime
+      const framePortScope = spec.worker ? null : env.find("framePort");
+      if (framePortScope) {
+        const m = framePortScope.getVariable("framePort");
+        if (!(m instanceof Debugger.Object) || !plainData(m, 0)) throw new Error("port message of another runtime");
+        const raw = m.unsafeDereference();
+        if (carriesPorts(raw.message)) throw new Error("port message of another runtime carrying a port (task 64af4)");
+        const text = JSON.stringify(raw);
+        if (typeof text !== "string" || text.length > limits.string) throw new Error("port message of another runtime");
+        saved.kind = "framePort";
+        saved.message = text;
+        return true;
+      }
       // (task 64af4) a message of another runtime, arrived (its dispatch) or not yet (its arrival)
       const arrivalScope = spec.worker ? null : env.find("frameMessage");
       const dispatchScope = spec.worker || arrivalScope ? null : env.find("frameDispatch");
@@ -2649,6 +2662,8 @@
     // sent out to the hub, so that messages keep going where they went
     let portRoutes = [];
     let portsOut = [];
+    // (task 64af4) the ports whose other end is in another runtime
+    let remotePorts = [];
     if (portHooks.busy) {
       const busy = portHooks.busy();
       if (busy) throw new Error(busy + " (task " + tasks.frames + ")");
@@ -2656,6 +2671,8 @@
       const name = id => typeof id === "string" && id.length > 0 && id.length <= limits.name;
       portRoutes = portHooks.routes ? Array.from(portHooks.routes(), pair => Array.from(pair)) : [];
       portsOut = portHooks.shippedOut ? Array.from(portHooks.shippedOut()) : [];
+      remotePorts = portHooks.remote ? Array.from(portHooks.remote()) : [];
+      if (remotePorts.length > limits.entries || !remotePorts.every(name)) throw new Error("ports of another runtime");
       if (portRoutes.length > limits.entries || portsOut.length > limits.entries ||
           !portRoutes.every(([id, where]) => name(id) && (where === "page" || Number.isSafeInteger(where))) || !portsOut.every(name)) {
         throw new Error("port routes");
@@ -3001,7 +3018,7 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut, remoteFrames, rootWindows,
+        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,

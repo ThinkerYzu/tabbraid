@@ -53,9 +53,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 25;
+pub const FORMAT_VERSION: u64 = 26;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 19;
+pub const REGISTRY_VERSION: u64 = 20;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -214,6 +214,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // the root windows this runtime runs, by their embedders' frame ids: the graph's rootWindows,
     // which bridge.js's restoreRootWindow (becomeRootFrame) fills again
     ("bridge.js shared.rootWindows", "remote"),
+    // the ports whose other end is in another runtime: the graph's remotePorts
+    ("bridge.js remotePorts", "ports"),
+    ("bridge.js shared.remotePorts", "ports"),
     ("bridge.js rootFrameId", "remote"),
     // (task 64af4) a frame runtime's role, which its embedder gives it again on restore (realsite
     // --frame: becomeFrameRuntime)
@@ -289,8 +292,6 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js portShippedOut", "ports"),
     ("bridge.js portPending", "busy:message for a port on its way (task 355af)"),
     ("bridge.js shared.portPending", "busy:message for a port on its way (task 355af)"),
-    ("bridge.js remotePorts", "busy:port of another runtime (task 355af)"),
-    ("bridge.js shared.remotePorts", "busy:port of another runtime (task 355af)"),
     // Workers (task 355af): each Worker's state and the handler of what its worker hands back, saved
     // with the Worker's record and made again by bridge.js's makeWorker; the worker of each port tag,
     // which makeWorker sets again; the next tag continues. A page holding a nested worker, a shared
@@ -3533,6 +3534,11 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     if !shipped.iter().all(port_id) {
         return Err(invalid());
     }
+    // (task 64af4) the ports whose other end is in another runtime
+    let remote_ports = graph["remotePorts"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    if !remote_ports.iter().all(port_id) {
+        return Err(invalid());
+    }
     // (task 64af4) the frames whose documents run in other runtimes: [the driver's id, the frame
     // element's node record, its size, the realm of the window that opened it], each id once
     let remote = graph["remoteFrames"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
@@ -3615,6 +3621,14 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let port = reference(&saved["port"], &|t| t == types::OBJECT)?;
                 let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
                 if !no_callback || records[port].get("port").is_none() || !message.is_some_and(|m| m.is_object()) || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 64af4) a message for a port from its other end in another runtime: the driver's
+            // framePort (JSON), its port's id and the message
+            Some("framePort") => {
+                let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
+                if !no_callback || !message.is_some_and(|m| port_id(&m["id"]) && m["message"].is_object()) || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

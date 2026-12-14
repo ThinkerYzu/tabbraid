@@ -852,8 +852,9 @@
         saved.kind === "portMessage" ? realmOf(records[saved.port]).__mrt.portMessageTask(cells[saved.port], saved.message) :
         // (task 64af4) a message of another runtime, routed again when it runs
         saved.kind === "frameMessage" ? g.__mrt.frameMessageTask(saved.message, saved.arrived) :
+        saved.kind === "framePort" ? g.__mrt.framePortTask(saved.message) :
         value(saved.callback),
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids
@@ -870,6 +871,8 @@
   // (task 355af) where the ports are, as the page's hub knew, and the ports a worker sent out
   for (const [id, where] of graph.portRoutes) globalThis.__mrt.setPortRoute(id, where);
   for (const id of graph.portsOut) globalThis.__mrt.setPortShippedOut(id);
+  // (task 64af4) the ports whose other end is in another runtime
+  for (const id of graph.remotePorts) globalThis.__mrt.setRemotePort(id);
   // The ports' deliveries (task 5da5c): a started port with messages queued gets its next delivery task
   // again, after the saved timers.
   records.forEach((entry, id) => {

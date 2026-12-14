@@ -653,10 +653,20 @@ mod linux {
         remote_message(&mut page, &root_ask(1));
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 100, 50);
-        // a message each for the page and the root window, not arrived at the save
+        // a message over the channel, then a message each for the page, the root window and the
+        // channel's port, not arrived at the save
+        remote_message(&mut page, &port_message(1));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
         remote_message(&mut page, &format!("{{ data: {} }}", remote_answer(2)));
         remote_message(&mut page, &root_ask(2));
+        remote_message(&mut page, &port_message(2));
         page
+    }
+
+    /// The frame's message `n` over the channel's port it has, for the port the page keeps (framePort).
+    fn port_message(n: u32) -> String {
+        format!("{{ kind: 'framePort', id: remote.portId(), message: {{ d: ['o', 0, {{ viaPort: {n} }}], t: [] }} }}")
     }
 
     /// The root window's embedder's message `n`.
@@ -681,6 +691,8 @@ mod linux {
         assert!(page.eval("remote.ask(3);", "checkpoint-remote-verify"));
         remote_message(page, &format!("{{ data: {} }}", remote_answer(3)));
         remote_message(page, &root_ask(3));
+        assert!(page.eval("remote.channel.port1.postMessage({ back: 3 });", "checkpoint-remote-verify"));
+        remote_message(page, &port_message(3));
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 100, 50);
         assert_eq!(page.eval_string("remote.log.join('|')", "checkpoint-remote-verify"), REMOTE_LOG);
@@ -693,8 +705,8 @@ mod linux {
         assert!(page.eval("document.getElementById('far').remove();", "checkpoint-remote-verify"));
     }
     /// What the remote frames fixture's page received after three exchanges.
-    const REMOTE_LOG: &str = "load|from far {\"answer\":1} http://other.test true|from far {\"answer\":2} http://other.test true|\
-         from far {\"answer\":3} http://other.test true";
+    const REMOTE_LOG: &str = "load|from far {\"answer\":1} http://other.test true|port {\"viaPort\":1}|\
+         from far {\"answer\":2} http://other.test true|port {\"viaPort\":2}|from far {\"answer\":3} http://other.test true|port {\"viaPort\":3}";
 
     /// The other-origin frames fixture (task 64af4) on a bridge page (`run_driven`): its frames loaded
     /// and armed, one exchange with each, then a message to each not delivered at the save.
@@ -1328,7 +1340,7 @@ mod linux {
                 let reply = api.as_deref_mut().and_then(|api| api.call(&request)).or_else(|| module_reply(&request, mode))
                     .unwrap_or_else(|| driver_reply(&request, &env));
                 if std::env::var_os("DEBUG_REQ").is_some() && request["op"] == "frameMessage" { eprintln!("REQ {line}"); }
-                if matches!(request["op"].as_str(), Some("navigate" | "mirror" | "frameMessage" | "frameOpen" | "frameClose")) {
+                if matches!(request["op"].as_str(), Some("navigate" | "mirror" | "frameMessage" | "frameOpen" | "frameClose" | "framePort")) {
                     logged.push(request);
                 }
                 writeln!(input, "{reply}").and_then(|()| input.flush()).unwrap();
@@ -2049,10 +2061,13 @@ mod linux {
             let ops = |log: &[Value], op: &str| log.iter().filter(|r| r["op"] == op).cloned().collect::<Vec<_>>();
             assert_eq!(ops(&source_sent, "frameOpen").len(), 1, "frame opened once");
             let summary = |log: &[Value]| -> Vec<String> {
-                ops(log, "frameMessage").iter().map(|m| format!("{}/{}:{}", m["to"], m["frame"], m["data"]["d"][2])).collect()
+                ops(log, "frameMessage").iter().map(|m| format!("{}/{}:{}", m["to"], m["frame"], m["data"]["d"])).collect()
             };
             // the page's message to its frame; the root window's answer to its embedder
-            assert_eq!(summary(&source_sent), [r#"7/null:{"n":1}"#, r#""parent"/9:{"ask":1,"root":1,"same":true}"#]);
+            assert_eq!(summary(&source_sent), [r#"7/null:"take""#, r#"7/null:["o",0,{"n":1}]"#, r#""parent"/9:["o",0,{"ask":1,"root":1,"same":true}]"#]);
+            // the page's message over the channel after the last restore, to the frame's port
+            let ported: Vec<String> = ops(&sent, "framePort").iter().map(|m| format!("{}", m["message"]["d"][2])).collect();
+            assert_eq!(ported, [r#"{"back":3}"#], "port messages after the restore");
             // a restore opens no frame: the last one opened only the frame's next document, after it
             // closed the restored one; then its removal closed that one
             let opened: Vec<String> = ops(&sent, "frameOpen").iter().map(|r| r["url"].as_str().unwrap().to_string()).collect();
@@ -2061,8 +2076,8 @@ mod linux {
             assert_eq!(closed, [Some(REMOTE_ID), Some(REMOTE_ID)], "frames closed after the restore");
             // after the last restore: the root window's answer to the message waiting at the save, then
             // the page's and the root window's next ones, the root window's count going on
-            assert_eq!(summary(&sent), [r#""parent"/9:{"ask":2,"root":2,"same":true}"#, r#"7/null:{"n":3}"#,
-                r#""parent"/9:{"ask":3,"root":3,"same":true}"#]);
+            assert_eq!(summary(&sent), [r#""parent"/9:["o",0,{"ask":2,"root":2,"same":true}]"#, r#"7/null:["o",0,{"n":3}]"#,
+                r#""parent"/9:["o",0,{"ask":3,"root":3,"same":true}]"#]);
             let posted = ops(&sent, "frameMessage");
             assert_eq!(posted[1]["targetOrigin"].as_str(), Some("http://other.test"));
             let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
@@ -2084,6 +2099,9 @@ mod linux {
             let timers = image["graph"]["timers"]["list"].as_array().unwrap();
             let messages: Vec<&Value> = timers.iter().filter(|t| t[1]["kind"] == "frameMessage").collect();
             assert_eq!(messages.len(), 2, "frame messages");
+            let ported: Vec<&Value> = timers.iter().filter(|t| t[1]["kind"] == "framePort").collect();
+            assert_eq!(ported.len(), 1, "port messages of another runtime");
+            assert_eq!(image["graph"]["remotePorts"].as_array().map(Vec::len), Some(1), "ports of another runtime");
             assert!(messages.iter().all(|m| m[1]["arrived"] == false));
             println!("fresh-process remote frame checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // Changed remote frames are refused.
