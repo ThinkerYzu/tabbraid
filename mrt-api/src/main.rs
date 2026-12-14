@@ -16,6 +16,7 @@
 // `mrt-api --site URL...` prints each URL's site (Services.eTLD.getSite's form, store.rs site_of),
 // one a line, for a driver that has no Firefox to ask.
 
+mod checkpoint_keys;
 mod cookie;
 mod crypto;
 mod direct_fetch;

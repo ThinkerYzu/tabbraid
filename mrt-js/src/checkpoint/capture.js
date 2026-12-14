@@ -652,7 +652,9 @@
       case "XSLTProcessor":
         return nativeRecord(object, types.XSLTProcessor, "XSLTProcessor", native => {
           if (native.state !== 0) throw new Error("XSLTProcessor during a transform");
-          if (native.imports) throw new Error("XSLTProcessor whose stylesheet imports or includes another (task " + tasks.external + ")");
+          // (refused for good, task 7cf87: the imported stylesheets are not saved, and compiling again
+          // would load them again through a synchronous XHR)
+          if (native.imports) throw new Error("XSLTProcessor whose stylesheet imports or includes another (its next compile would load them again)");
           const params = [];
           Map.prototype.forEach.call(native.params, entry => {
             const [ns, local, kind, v] = Array.from(entry);

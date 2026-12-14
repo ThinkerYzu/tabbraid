@@ -60,10 +60,14 @@ mod linux {
     const ENV: &str = include_str!("checkpoint/env.json");
     const BRIDGE_URL: &str = "http://localhost:8000/natives.html";
     const PROFILE: &str = "checkpoint-test-profile";
+    /// The partition the test's pages and its API service use (task 7cf87): the bridge URL's site,
+    /// as its own top-level site.
+    const SITE: &str = "http://localhost";
+    const PARTITION: &str = "http://localhost^http://localhost";
 
     /// The embedder's side of the entry point: this test's profile.
     fn config(fault: Fault) -> Config {
-        Config { profile: PROFILE.into(), fault }
+        Config { profile: PROFILE.into(), partition: PARTITION.into(), fault }
     }
 
     /// A page opted in to checkpoints: its bootstrap recorded before its scripts run.
@@ -570,6 +574,71 @@ mod linux {
     /// launcher's driver does: a request on the child's stdout, the reply on its stdin. Returns the
     /// child's other output lines.
     fn run_driven(mode: &str, path: &Path, recapture: Option<&Path>) -> String {
+        run_served(mode, path, recapture, None)
+    }
+
+    /// An API service process (mrt-api, task 7cf87) on a profile store directory, which the driver
+    /// forwards the page's profile-backed calls to, as the launcher does: each request with the
+    /// partition (`site`, `top`) of the runtime that made it. `API_BIN` names the binary (default:
+    /// mrt-api/target/release/mrt-api, built with `cargo build --release` in mrt-api).
+    pub struct Api {
+        child: std::process::Child,
+        input: std::process::ChildStdin,
+        output: std::io::BufReader<std::process::ChildStdout>,
+        pub site: String,
+        pub top: String,
+        /// Every forwarded request, in order: its op and call.
+        pub log: Vec<String>,
+    }
+
+    /// The ops the API service answers for the page in these tests: its profile data and keys.
+    const API_OPS: &[&str] = &["idb", "crypto", "storage", "cookie", "permissions", "checkpointKeys"];
+
+    impl Api {
+        pub fn start(store: &Path, site: &str, top: &str) -> Api {
+            use std::process::Stdio;
+            let bin = std::env::var_os("API_BIN").map(PathBuf::from).unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../mrt-api/target/release/mrt-api")
+            });
+            let mut child = Command::new(&bin)
+                .env("API_STORE", store)
+                .env_remove("API_PROFILE")
+                .env_remove("API_FETCH_SOCKET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| panic!("mrt-api at {bin:?} (build it in mrt-api, or set API_BIN): {e}"));
+            let input = child.stdin.take().unwrap();
+            let output = std::io::BufReader::new(child.stdout.take().unwrap());
+            Api { child, input, output, site: site.into(), top: top.into(), log: vec![] }
+        }
+
+        /// The service's reply to `request`, or None when its op is not the service's.
+        fn call(&mut self, request: &Value) -> Option<Value> {
+            use std::io::{BufRead, Write};
+            let op = request["op"].as_str()?;
+            if !API_OPS.contains(&op) {
+                return None;
+            }
+            self.log.push(format!("{op} {}", request["call"].as_str().unwrap_or("")));
+            let mut request = request.clone();
+            request["site"] = json!(self.site);
+            request["top"] = json!(self.top);
+            writeln!(self.input, "{request}").and_then(|()| self.input.flush()).unwrap();
+            let mut line = String::new();
+            self.output.read_line(&mut line).unwrap();
+            Some(serde_json::from_str(&line).unwrap())
+        }
+
+        /// End the process, as a restart of the API service does.
+        pub fn stop(mut self) {
+            drop(self.input);
+            let _ = self.child.wait();
+        }
+    }
+
+    /// `run_driven` with the page's profile-backed calls answered by `api` (task 7cf87).
+    fn run_served(mode: &str, path: &Path, recapture: Option<&Path>, mut api: Option<&mut Api>) -> String {
         use std::io::{BufRead, BufReader, Write};
         use std::process::Stdio;
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -586,7 +655,8 @@ mod linux {
             let line = line.unwrap();
             if line.starts_with("{\"op\"") {
                 requests += 1;
-                let reply = driver_reply(&serde_json::from_str(&line).unwrap());
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let reply = api.as_deref_mut().and_then(|api| api.call(&request)).unwrap_or_else(|| driver_reply(&request));
                 writeln!(input, "{reply}").and_then(|()| input.flush()).unwrap();
             } else {
                 output.push_str(&line);
@@ -832,7 +902,11 @@ mod linux {
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
-            ("fetch('http://localhost:8000/data.json');", "in-flight network request (task 7cf87)"),
+            ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
+            ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
+            ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
+            ("natives.held = new XMLHttpRequest();", "XMLHttpRequest (its request and response stay with the process that made it)"),
+            ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("natives.held = new URL('http://localhost:8000/x');", "runtime object URL (task b7da4)"),
@@ -863,7 +937,7 @@ mod linux {
                  \"<xsl:stylesheet version='1.0' xmlns:xsl='\" + ns + \"'><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>\", \
                  'application/xml'); natives.held = new XSLTProcessor(); natives.held.importStylesheet(xsl); \
                  xsl.documentElement.prepend(xsl.createElementNS(ns, 'xsl:import'));",
-                "XSLTProcessor whose stylesheet imports or includes another (task 7cf87)",
+                "XSLTProcessor whose stylesheet imports or includes another (its next compile would load them again)",
             ),
         ];
         for (setup, expected) in cases {
@@ -1153,6 +1227,7 @@ mod linux {
         rejects(&changed("/format", json!("other")), "incompatible format");
         rejects(&changed("/registry", json!(0)), "incompatible type registry");
         rejects(&changed("/profile", json!("another-profile")), "other profile");
+        rejects(&changed("/partition", json!("http://localhost^http://example.com")), "other partition");
         let records = image["graph"]["records"].as_array().unwrap();
         let typed = |kind: u16| records.iter().position(|record| record["type"] == kind).unwrap();
         let object = typed(checkpoint::types::OBJECT);
@@ -1392,8 +1467,25 @@ mod linux {
             serde_json::from_str(run_driven("capture-bridge-natives", &bridge, None).trim()).unwrap();
         assert!(run_driven("restore", &bridge, Some(&bridge_next)).trim().starts_with('['));
         assert!(run_driven("restore", &bridge_next, None).trim().starts_with('['));
+        // Task 7cf87: the same page with its profile calls answered by an API service on a profile
+        // store, restored by a fresh runtime while that service runs, and by another after the
+        // service was restarted on the same store. A restore sends the service nothing that changes
+        // the profile.
+        let store = dir.0.join("api-store");
+        let served = dir.0.join("served.json");
+        let mut api = Api::start(&store, SITE, SITE);
+        run_served("capture-bridge-natives", &served, None, Some(&mut api));
+        let saved_calls = api.log.len();
+        assert!(run_served("restore", &served, None, Some(&mut api)).trim().starts_with('['));
+        api.stop();
+        let mut api = Api::start(&store, SITE, SITE);
+        assert!(run_served("restore", &served, None, Some(&mut api)).trim().starts_with('['));
+        assert!(api.log.iter().all(|call| !call.ends_with(" setItem") && !call.starts_with("idb ")), "{:?}", api.log);
+        api.stop();
+        println!("bridge page restored by fresh runtimes and a restarted API service ({saved_calls} calls at the save)");
         let image: Value = serde_json::from_slice(&std::fs::read(&bridge).unwrap()).unwrap();
         assert_eq!(image["bridge"], BRIDGE_URL);
+        assert_eq!(image["partition"], PARTITION);
         let runtime = image["graph"]["runtime"].as_array().unwrap();
         assert!(runtime.iter().any(|pair| pair[0].as_str().unwrap().ends_with(" readyState") && pair[1] == "complete"), "{runtime:?}");
         assert!(image["graph"]["clock"].as_f64().is_some());

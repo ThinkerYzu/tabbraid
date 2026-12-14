@@ -49,20 +49,21 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 11;
+pub const FORMAT_VERSION: u64 = 12;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 9;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
-/// window it does not save, ports it cannot move,
-/// the runtime's JS-written objects and private state, and loads (an XSLT stylesheet that imports
-/// another).
+/// window it does not save, ports it cannot move, and the runtime's JS-written objects and private
+/// state.
 const NATIVE_TASKS: &[(&str, &str)] = &[
     ("frames", FRAMES_TASK),
     ("runtime", RUNTIME_TASK),
-    ("external", "7cf87"),
 ];
+// Work the runtime has outside the page that a restore can neither resume nor repeat safely (a load
+// in flight, an XHR, an event stream, a BroadcastChannel) is refused for good, by a reason that
+// names no task (task 7cf87, DESIGN "External services in checkpoints").
 /// The task that adds workers, frames of other runtimes and origins, closed frame windows and
 /// window messages pending at the boundary, under one pause with the page (after task 5da5c).
 pub const FRAMES_TASK: &str = "355af";
@@ -107,7 +108,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js ownRealm", "rebuild"),
     ("prelude.js htmlInterfaces", "rebuild"),
     ("prelude.js htmlPending", "rebuild"),
-    ("prelude.js timers[].networkPoll", "busy:in-flight network request (task 7cf87)"),
+    // a load in flight (fetch, XHR, sendBeacon, EventSource): its request may have reached the
+    // server, so a restore can neither send it again nor deliver its answer (Gecko's BFCacheStatus
+    // REQUEST keeps such a page out of the bfcache). Refused for good (task 7cf87).
+    ("prelude.js timers[].networkPoll", "busy:in-flight network request"),
     // the layout generation the observers' last update saw (task 0f662: a scroll moves it with no
     // observer): -1 or any other value makes the next update look again
     ("prelude.js intersectionObservers.generation", "rebuild"),
@@ -279,10 +283,14 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("CSSStyleSheet", "save; omit _rules"),
     // a port (task 5da5c), with its state: made again by bridge.js's makePort for its id
     ("MessagePort", "save"),
-    ("XMLHttpRequest", "XMLHttpRequest (task 7cf87)"),
+    // Services refused for good (task 7cf87, DESIGN "External services in checkpoints"): an XHR's
+    // request and response are the API process's; an event stream is a request that stays open;
+    // other documents post to a BroadcastChannel while the page is saved (Gecko removes a page whose
+    // channel gets a message from the bfcache).
+    ("XMLHttpRequest", "XMLHttpRequest (its request and response stay with the process that made it)"),
     ("WebSocket", "WebSocket (task 7cf87)"),
-    ("EventSource", "EventSource (task 7cf87)"),
-    ("BroadcastChannel", "BroadcastChannel (task 7cf87)"),
+    ("EventSource", "EventSource (an open event stream)"),
+    ("BroadcastChannel", "BroadcastChannel (other documents may post to it meanwhile)"),
     ("Location", "Location (task 0f663)"),
     ("History", "History (task 0f663)"),
 ];
@@ -298,6 +306,7 @@ pub const MAX_STRING_BYTES: usize = 1 << 20;
 pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 pub const MAX_BUFFER_BYTES: usize = 1 << 20;
 pub const MAX_PROFILE_BYTES: usize = 128;
+pub const MAX_PARTITION_BYTES: usize = 1024;
 /// Bindings of one scope, scopes from a function to the global level, segments of a path.
 pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_SCOPE_DEPTH: usize = 256;
@@ -600,6 +609,11 @@ pub enum Fault {
 pub struct Config {
     /// The profile the page belongs to. An image restores only into the same profile.
     pub profile: String,
+    /// The storage partition the page's profile data is under (task 7cf87): the key the embedder's
+    /// API service files the page's cookies, storage, IndexedDB and protected keys by, such as its
+    /// site, top-level site and foreign-ancestor bit. An image restores only into the same one, so
+    /// a restored page never reads another partition's data. Up to [`MAX_PARTITION_BYTES`].
+    pub partition: String,
     #[doc(hidden)]
     pub fault: Fault,
 }
@@ -704,8 +718,8 @@ fn gnu_build_id(mut notes: &[u8]) -> Option<String> {
     None
 }
 
-fn check_profile(profile: &str) -> bool {
-    !profile.is_empty() && profile.len() <= MAX_PROFILE_BYTES
+fn check_profile(config: &Config) -> bool {
+    !config.profile.is_empty() && config.profile.len() <= MAX_PROFILE_BYTES && config.partition.len() <= MAX_PARTITION_BYTES
 }
 
 /// FNV-1a, 64 bits, as hex: a stable hash for comparing bootstraps across processes.
@@ -928,7 +942,7 @@ fn admit(
 /// running unchanged, nothing new is published, and an image already at `path` is left as it was.
 /// An [`Error::Ineligible`] page can still hibernate in process.
 pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport, Error> {
-    if !check_profile(&config.profile) {
+    if !check_profile(config) {
         return Err(Error::Ineligible("invalid profile ID".into()));
     }
     let build = build_id()?;
@@ -1009,6 +1023,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         "registry": REGISTRY_VERSION,
         "build": build,
         "profile": config.profile,
+        "partition": config.partition,
         "bridge": page.bridge_url,
         "bootstrap": {
             "base": baseline.hash,
@@ -1194,7 +1209,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
 /// Read and validate the image at `path`. No page exists yet.
 fn open(path: &Path, config: &Config) -> Result<Image, Error> {
     use Error::Rejected;
-    if !check_profile(&config.profile) {
+    if !check_profile(config) {
         return Err(Rejected("invalid profile ID"));
     }
     let build = build_id()?;
@@ -1219,6 +1234,9 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
     }
     if image["profile"].as_str() != Some(config.profile.as_str()) {
         return Err(Rejected("other profile"));
+    }
+    if image["partition"].as_str() != Some(config.partition.as_str()) {
+        return Err(Rejected("other partition"));
     }
     let bootstrap = &image["bootstrap"];
     let base = bootstrap["base"].as_str().ok_or(Rejected("incompatible bootstrap"))?.to_string();
