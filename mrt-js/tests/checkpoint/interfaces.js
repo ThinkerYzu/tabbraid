@@ -135,9 +135,13 @@ var interfacesFixture = (() => {
   // (and the list a form's named getter gives for two images of a name)
   radioForm.insertAdjacentHTML("beforeend", "<img name=pic><img name=pic>");
   const imageRadios = radioForm.pic;
+  // (task cdad1) getAnimations()'s CSSAnimation of a running CSS animation
+  document.head.insertAdjacentHTML("beforeend", "<style>@keyframes spin { from { opacity: 0 } to { opacity: 1 } } #spinner { animation: spin 100s }</style>");
+  document.body.insertAdjacentHTML("beforeend", "<div id=spinner></div>");
+  const cssAnimation = document.getElementById("spinner").getAnimations()[0];
   const perfObserver = new PerformanceObserver(() => {});
   perfObserver.observe({ entryTypes: ["mark"] });
-  return { radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

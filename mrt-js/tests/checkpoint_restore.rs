@@ -1858,16 +1858,6 @@ mod linux {
                 "natives.held = new ReadableStream(); (async () => { for await (const c of natives.held) {} })();",
                 "async function in flight (task 5a535)",
             ),
-            // matchMedia's stub
-            // (task 7858b: an animation is saved) getAnimations()'s object of a CSS animation, over the
-            // style engine's row (task 602f2 saves a `then` on its finished promise whose result the
-            // script drops)
-            (
-                "document.head.insertAdjacentHTML('beforeend', '<style>@keyframes k { from { opacity: 0 } to { opacity: 1 } } \
-                 #k { animation: k 10s }</style>'); document.body.insertAdjacentHTML('beforeend', '<div id=k></div>'); \
-                 natives.held = document.getAnimations();",
-                "CSSAnimation or CSSTransition object (task cdad1)",
-            ),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),

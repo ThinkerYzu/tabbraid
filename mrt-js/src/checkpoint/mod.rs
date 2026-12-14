@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 33;
+pub const REGISTRY_VERSION: u64 = 34;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -484,11 +484,18 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js finishingAnimation", "timers"),
     ("prelude.js eventAnimation", "timers"),
     ("prelude.js eventTask", "timers"),
-    // getAnimations()'s CSSAnimation and CSSTransition objects, over the style engine's rows
-    ("prelude.js cssAnimationRows", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
-    ("prelude.js shared.cssAnimationRows", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
-    ("prelude.js cssAnimationObjects", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
-    ("prelude.js shared.cssAnimationObjects", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
+    // (task cdad1) when the refresh tick runs: the queued tick is not saved (capture.js timers), and
+    // the restored runtime queues one when a frame is wanted (a running CSS animation's)
+    ("prelude.js refresh.at", "rebuild"),
+    ("prelude.js shared.refresh.at", "rebuild"),
+    // getAnimations()'s CSSAnimation and CSSTransition objects (task cdad1): each one's row from the
+    // style engine as of the last getAnimations() (read again at the next) and whether it was
+    // canceled; by element, each one's object by pseudo-element, kind and name (a Map), so the next
+    // getAnimations() gives the same objects
+    ("prelude.js cssAnimationRows", "objects"),
+    ("prelude.js shared.cssAnimationRows", "objects"),
+    ("prelude.js cssAnimationObjects", "nodes"),
+    ("prelude.js shared.cssAnimationObjects", "nodes"),
     // JS-written observers (task 80601): an observer's state by observer (its callback, its
     // observations or targets with what was last reported, an IntersectionObserver's queued entries),
     // and an entry's state (ResizeObserverEntry, its sizes, IntersectionObserverEntry), saved for the

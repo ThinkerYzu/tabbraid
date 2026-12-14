@@ -92,6 +92,10 @@
   if (!(fx.radios instanceof RadioNodeList) || fx.radioForm.elements.namedItem("r") !== fx.radios || fx.radioForm.elements.r !== fx.radios ||
       fx.radios.length !== 2 || fx.radios.value !== "b") fail("RadioNodeList " + fx.radios.length);
   if (!(fx.imageRadios instanceof RadioNodeList) || fx.imageRadios.length !== 2 || fx.imageRadios[0].localName !== "img") fail("image RadioNodeList");
+  // (task cdad1) the CSSAnimation: getAnimations() gives the same object, over the running animation
+  const spinner = document.getElementById("spinner");
+  if (!(fx.cssAnimation instanceof CSSAnimation) || fx.cssAnimation.animationName !== "spin" || spinner.getAnimations()[0] !== fx.cssAnimation ||
+      fx.cssAnimation.effect.target !== spinner || fx.cssAnimation.playState !== "running") fail("CSSAnimation " + (fx.cssAnimation && fx.cssAnimation.playState));
   // (task cdad1) trusted types: the policies, their callbacks, the Trusted objects
   if (trustedTypes.defaultPolicy !== fx.defaultPolicy || !(fx.policy instanceof TrustedTypePolicy) || fx.policy.name !== "p" ||
       fx.defaultPolicy.name !== "default") fail("trusted types policies");
@@ -119,6 +123,9 @@
     tc.setPriority("user-visible");
     if (fx.follower.priority !== "user-visible" || fx.taskLog.join() !== "background>user-blocking,user-blocking>user-visible") fail("setPriority " + fx.taskLog);
     tc.abort();
+    // (canceled: idle, and no longer listed)
+    fx.cssAnimation.cancel();
+    if (fx.cssAnimation.playState !== "idle" || spinner.getAnimations().includes(fx.cssAnimation)) fail("CSSAnimation cancel");
     // (a third radio button joins the live list)
     fx.radioForm.insertAdjacentHTML("beforeend", "<input type=radio name=r value=c>");
     if (fx.radios.length !== 3 || fx.radios[2].value !== "c") fail("RadioNodeList live");
