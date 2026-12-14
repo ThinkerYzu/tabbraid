@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 32;
+pub const REGISTRY_VERSION: u64 = 33;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -549,6 +549,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js gradients", "objects"),
     ("bridge.js patterns", "objects"),
     ("bridge.js colorCache", "rebuild"),
+    // (task cdad1) a form's radio lists by collection and name, and each one's origin: made again by
+    // the loader for the lists the page holds (bridge.js radioList), and by the collection's maker
+    ("bridge.js radioListOrigins", "rebuild"),
+    ("bridge.js formRadioLists", "rebuild"),
     // (task cdad1) a MediaSource's blob: URLs, which stay in the window
     ("bridge.js objectURLs", "named"),
     // (task cdad1) the counts of the stub members a page called, for the runtime's report: the restored
@@ -2296,6 +2300,22 @@ fn validate_list(
                 return Err(invalid());
             }
         }
+        // (task cdad1) a form's RadioNodeList of the images of a name: the form and the name
+        "images" if kind == types::RADIO_NODE_LIST => {
+            node(false)?;
+            text(&record["key"], MAX_NAME_BYTES, false)?;
+            if has("list") {
+                return Err(invalid());
+            }
+        }
+        // (task cdad1) a form's RadioNodeList for a name: its HTMLFormControlsCollection and the name
+        "radio" if kind == types::RADIO_NODE_LIST => {
+            reference(&record["collection"], &|t| t == types::HTML_FORM_CONTROLS_COLLECTION)?;
+            text(&record["key"], MAX_NAME_BYTES, false)?;
+            if has("node") || has("list") {
+                return Err(invalid());
+            }
+        }
         // (task cdad1) a CSS rule's declaration, made again for its rule (an object record)
         "rule" if kind == types::CSS_STYLE_PROPERTIES => {
             reference(&record["rule"], &|t| t == types::OBJECT)?;
@@ -2312,7 +2332,7 @@ fn validate_list(
         }
         _ => return Err(invalid()),
     }
-    if make != "static" && has("items") || make != "computed" && has("pseudo") || make != "rule" && has("rule") || !record["preserved"].is_boolean() {
+    if make != "static" && has("items") || make != "computed" && has("pseudo") || make != "rule" && has("rule") || make != "radio" && has("collection") || !record["preserved"].is_boolean() {
         return Err(invalid());
     }
     if has("supported") {
@@ -2322,7 +2342,7 @@ fn validate_list(
         }
     }
     // only a kept list can be preserved
-    if record["preserved"] == true && !has("key") {
+    if record["preserved"] == true && (!has("key") || make == "radio" || make == "images") {
         return Err(invalid());
     }
     Ok(())

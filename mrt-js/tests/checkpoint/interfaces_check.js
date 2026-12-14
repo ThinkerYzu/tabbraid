@@ -88,6 +88,10 @@
   if (!(fx.mediaRuleList instanceof MediaList) || fx.mediaRuleList.mediaText !== "(min-width: 1px)" || fx.mediaRuleList.length !== 1 ||
       fx.mediaRuleList.item(0) !== "(min-width: 1px)") fail("MediaList");
   if (fx.styleRule.style !== fx.ruleStyle || fx.ruleStyle.color !== "red" || fx.ruleStyle.expando !== 1 || fx.ruleStyle.parentRule !== fx.styleRule) fail("rule style");
+  // (task cdad1) the RadioNodeList: the collection's list for the name, live
+  if (!(fx.radios instanceof RadioNodeList) || fx.radioForm.elements.namedItem("r") !== fx.radios || fx.radioForm.elements.r !== fx.radios ||
+      fx.radios.length !== 2 || fx.radios.value !== "b") fail("RadioNodeList " + fx.radios.length);
+  if (!(fx.imageRadios instanceof RadioNodeList) || fx.imageRadios.length !== 2 || fx.imageRadios[0].localName !== "img") fail("image RadioNodeList");
   // (task cdad1) trusted types: the policies, their callbacks, the Trusted objects
   if (trustedTypes.defaultPolicy !== fx.defaultPolicy || !(fx.policy instanceof TrustedTypePolicy) || fx.policy.name !== "p" ||
       fx.defaultPolicy.name !== "default") fail("trusted types policies");
@@ -115,6 +119,11 @@
     tc.setPriority("user-visible");
     if (fx.follower.priority !== "user-visible" || fx.taskLog.join() !== "background>user-blocking,user-blocking>user-visible") fail("setPriority " + fx.taskLog);
     tc.abort();
+    // (a third radio button joins the live list)
+    fx.radioForm.insertAdjacentHTML("beforeend", "<input type=radio name=r value=c>");
+    if (fx.radios.length !== 3 || fx.radios[2].value !== "c") fail("RadioNodeList live");
+    fx.radios.value = "a";
+    if (!fx.radios[0].checked) fail("RadioNodeList value set");
     // (the rule's declaration writes through to the rule)
     fx.ruleStyle.color = "green";
     if (fx.styleRule.cssText !== "p { color: green; }") fail("rule style set " + fx.styleRule.cssText);

@@ -1882,11 +1882,6 @@ mod linux {
                 "natives.held = new CompressionStream('gzip'); natives.held.writable.getWriter().write(new Uint8Array([1]));",
                 "CompressionStream or DecompressionStream with input not flushed (its codec's state cannot be saved)",
             ),
-            // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
-            (
-                "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
-                "RadioNodeList over a runtime query (task cdad1)",
-            ),
             // a port sent to a window, its message not delivered yet (task 5da5c; saved without the port
             // since task 355af)
             ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "window message carrying a port (task 355af)"),

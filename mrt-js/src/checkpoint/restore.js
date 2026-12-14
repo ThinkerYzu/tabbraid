@@ -685,6 +685,9 @@
     case "keyed": cells[id] = natives.keyed(node, cls, entry.key, list[0], list[1], list[2], list[3], list[4], entry.supported); break;
     case "arena": cells[id] = natives.arena(node, list[0], list[1], list[2], list[3], list[4]); break;
     case "computed": cells[id] = natives.computed(node, entry.pseudo); break;
+    // (task cdad1) a form's RadioNodeList, below, once its collection is made
+    case "radio": break;
+    case "images": cells[id] = realmOf(entry).__mrt.imageRadioList(node, entry.key); break;
     // (task cdad1) a CSS rule's declaration, for its rule (made, its properties not set yet)
     case "rule": cells[id] = realmOf(entry).__mrt.ruleDeclaration(cells[entry.rule]); break;
     case "static":
@@ -697,6 +700,9 @@
       break;
     }
     }
+  });
+  records.forEach((entry, id) => {
+    if (entry.make === "radio" && listClass(entry.type)) cells[id] = realmOf(entry).__mrt.radioList(cells[entry.collection], entry.key);
   });
   records.forEach((entry, id) => {
     const natives = nativesOf(entry);

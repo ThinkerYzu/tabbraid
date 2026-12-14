@@ -1401,7 +1401,27 @@
         result.rule = ref[1];
         return result;
       }
-      case "unkeyed-query": throw new Error(cls + " over a runtime query (task " + tasks.runtime + ")");
+      case "unkeyed-query": {
+        // (task cdad1) a form's RadioNodeList for a name: its collection and the name (bridge.js's
+        // radioListOrigin), which the loader makes it again for
+        const mrt = own(global, "__mrt");
+        const hook = mrt instanceof Debugger.Object ? own(mrt, "radioListOrigin") : undefined;
+        const origin = hook instanceof Debugger.Object && hook.script && isRuntimeScript(hook.script) ? hook.call(undefined, object).return : null;
+        if (cls !== "RadioNodeList" || !(origin instanceof Debugger.Object)) throw new Error(cls + " over a runtime query (task " + tasks.runtime + ")");
+        // (a form's images of a name: [form, name, true], made again over the form)
+        const images = own(origin, "2") === true;
+        const owner = value(own(origin, "0")), name = own(origin, "1");
+        // (the owner's type is checked by the image check)
+        if (owner[0] !== "r" || typeof name !== "string" || name === "" || name.length > limits.name) {
+          throw new Error("RadioNodeList origin");
+        }
+        counted(cls);
+        const result = common(global.makeDebuggeeValue(native.target), types.lists[cls], native);
+        Object.assign(result, { make: images ? "images" : "radio", node: images ? owner[1] : null, key: name, list: null, supported: null,
+          iface: null, items: null, pseudo: null, preserved: native.preserved });
+        if (!images) result.collection = owner[1];
+        return result;
+      }
       case "keyed": case "query": case "arena": case "static": case "computed": break;
       default: throw new Error(cls + " without its owner");
       }

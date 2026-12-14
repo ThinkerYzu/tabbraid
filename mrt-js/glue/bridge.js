@@ -3879,12 +3879,37 @@
     // of them (the collection filtered by the name; one per name, as Gecko keeps them) when there
     // are several
     const formRadioLists = new WeakMap();
+    // (task cdad1) each radio list's collection and name, which a persistent checkpoint saves it as;
+    // its loader makes the list again through radioList
+    const radioListOrigins = new WeakMap();
+    const radioList = (list, name) => {
+      const lists = listLengthOf(formRadioLists, list);
+      if (!lists[name]) {
+        lists[name] = liveList(RadioNodeList, () => controlsNamed(itemsOf(list), name));
+        radioListOrigins.set(lists[name], [list, name]);
+      }
+      return lists[name];
+    };
+    // (a form's images of a name, a new list at each read: its form, name and true)
+    const imageRadioList = (form, name) => {
+      const l = liveList(RadioNodeList, () => nameTable(form).images.get(name) || []);
+      radioListOrigins.set(l, [form, name, true]);
+      return l;
+    };
+    global.__mrt.radioListOrigin = l => radioListOrigins.get(l) || null;
+    global.__mrt.imageRadioList = (form, name) => {
+      if (!(form instanceof HTMLFormElement) || typeof name !== "string" || name === "") throw new TypeError("checkpoint radio list");
+      return imageRadioList(form, name);
+    };
+    global.__mrt.radioList = (list, name) => {
+      if (!listLengthHas(formRadioLists, list) || typeof name !== "string" || name === "") throw new TypeError("checkpoint radio list");
+      return radioList(list, name);
+    };
     const formControlNamed = (list, items, name) => {
       if (typeof name !== "string" || name === "") return undefined;
       const found = controlsNamed(items, name);
       if (found.length < 2) return found[0];
-      const lists = listLengthOf(formRadioLists, list);
-      return lists[name] || (lists[name] = liveList(RadioNodeList, () => controlsNamed(itemsOf(list), name)));
+      return radioList(list, name);
     };
     const LISTED = "button, fieldset, input, object, output, select, textarea";
     // (through Node's own members: a form's named properties shadow its built-ins)
@@ -3959,7 +3984,7 @@
       let found = table.controls.has(name) ? reflectApply(formElements, form, []).namedItem(name) : null;
       if (found === null && table.images.has(name)) {
         const images = table.images.get(name);
-        found = images.length === 1 ? images[0] : liveList(RadioNodeList, () => nameTable(form).images.get(name) || []);
+        found = images.length === 1 ? images[0] : imageRadioList(form, name);
       }
       let past = pastNames.get(form);
       if (found !== null) {
