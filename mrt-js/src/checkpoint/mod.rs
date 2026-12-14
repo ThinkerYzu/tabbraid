@@ -1870,7 +1870,9 @@ struct Image {
 /// scopes, attaches native records and defines the page's globals. On an error no page exists any
 /// more; no page code ran. The restored page can be saved again.
 pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
+    RESTORE_PHASES.with(|p| *p.borrow_mut() = (Some(std::time::Instant::now()), Vec::new()));
     let (dom, image) = open(path, config)?;
+    restore_lap("open");
     let mut page = Page::with_global(dom, &image.global);
     // A bridge page's runtime is made again by loading the bridge at the source's URL; its requests
     // go to this process's driver.
@@ -1880,6 +1882,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
             return Err(Error::Rejected("bridge failed"));
         }
     }
+    restore_lap("bootstrap");
     restore_into(&mut page, &image, None)?;
     // (task 355af) the workers, each on a thread of its own under its id, made again from its state;
     // their Worker objects were made with the graph. One that fails rejects the page, whose workers
@@ -1890,7 +1893,44 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         page.host_mut().workers.restore(*id, start.clone(), worker.clone(), echo).map_err(|_| Error::Rejected("invalid worker"))?;
     }
     page.host_mut().workers.reserve(image.worker_ids);
+    restore_lap("workers");
     Ok(page)
+}
+
+thread_local! {
+    /// (task c91fd) Where the last [`restore`] on this thread spent its time: each phase's name and
+    /// its milliseconds, in order. See [`restore_phases`].
+    static RESTORE_PHASES: std::cell::RefCell<(Option<std::time::Instant>, Vec<(&'static str, f64)>)> =
+        const { std::cell::RefCell::new((None, Vec::new())) };
+}
+
+/// (task c91fd) Close the restore's current phase as `name`: the time since the last one closed (or
+/// since `restore` began).
+fn restore_lap(name: &'static str) {
+    RESTORE_PHASES.with(|p| {
+        let mut p = p.borrow_mut();
+        let now = std::time::Instant::now();
+        if let Some(last) = p.0 {
+            p.1.push((name, now.duration_since(last).as_secs_f64() * 1000.0));
+        }
+        p.0 = Some(now);
+    })
+}
+
+/// (task c91fd) A part of the current phase timed on its own (inside a script): listed, but not
+/// taken from the phase's time.
+fn restore_note(name: &'static str, ms: f64) {
+    RESTORE_PHASES.with(|p| p.borrow_mut().1.push((name, ms)))
+}
+
+/// (task c91fd) The phases of the last [`restore`] on this thread, in order, as (name, milliseconds):
+/// `open` (read, parse and validate the image, decode the DOM arena), `bootstrap` (the new page's
+/// runtime and bridge), `check` (its baseline, checked against the image's, the runtime bindings
+/// applied), `windows` (host state, frame windows and global bindings), `graph` (restore.js makes
+/// the records), `tables` (const bindings and the runtime's node-keyed tables), `gc` (the loader's
+/// garbage collected) and `workers`. Empty before the first restore; partial after a refused one.
+pub fn restore_phases() -> Vec<(&'static str, f64)> {
+    RESTORE_PHASES.with(|p| p.borrow().1.clone())
 }
 
 /// (task 355af) Make a worker's state again on its new thread from its part of its page's image
@@ -1919,24 +1959,33 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
     // bindings the image saved are set (apply.js).
     let runtime_files = json!(RUNTIME_FILES);
     let script = format!(
-        "(() => {{ const made = JSON.parse(({BASELINE})({BOOTSTRAP}, {RUNTIME})); const lazy = {}; lazy.forEach(makeInterface); \
-         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}, {CLASSES}, {runtime_files}); \
+        "(() => {{ const t0 = Date.now(); const made = JSON.parse(({BASELINE})({BOOTSTRAP}, {RUNTIME})); const t1 = Date.now(); \
+         const lazy = {}; lazy.forEach(makeInterface); \
+         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}, {CLASSES}, {runtime_files}); const t2 = Date.now(); \
          const applied = check === 'ok' && ({APPLY})({RUNTIME}, made.base, {}); \
-         return JSON.stringify({{base: made.base, runtime: made.runtime, check, applied}}); }})()",
+         return JSON.stringify({{base: made.base, runtime: made.runtime, check, applied, ms: [t1 - t0, t2 - t1, Date.now() - t2]}}); }})()",
         image.lazy,
         image.hashes,
         json!(image.sources),
         image.runtime
     );
+    restore_lap("check_compile");
     let result: Value = serde_json::from_str(&debugger_eval(page, &script, "checkpoint-check"))
         .map_err(|_| Error::Rejected("incompatible bootstrap"))?;
     if !result["base"].is_object() || !result["runtime"].is_object() {
         return Err(Error::Rejected("incompatible bootstrap"));
     }
+    // (task c91fd) the script's own split: the new page's baseline walk, the image's check (lazy
+    // interfaces and function sources), the runtime bindings applied
+    for (i, name) in ["check_baseline", "check_sources", "check_apply"].into_iter().enumerate() {
+        restore_note(name, result["ms"][i].as_f64().unwrap_or(0.0));
+    }
+    restore_lap("check_eval");
     let json = result["base"].to_string();
     let runtime = result["runtime"].to_string();
     let base_json = json.clone();
     let census = bootstrap_census(page).map_err(|_| Error::Rejected("incompatible bootstrap"))?;
+    restore_lap("check_census");
     let baseline = Baseline { hash: hash(&json), json, census, runtime };
     if baseline.hash != image.base {
         return Err(Error::Rejected("incompatible bootstrap"));
@@ -1949,6 +1998,7 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
     if result["applied"] != true {
         return Err(Error::Rejected("incompatible runtime state"));
     }
+    restore_lap("check_rest");
     if worker.is_none() && !page.host_mut().restore_checkpoint_state(&image.host, MAX_STRING_BYTES) {
         return Err(Error::Rejected("invalid host state"));
     }
@@ -2023,6 +2073,7 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
     if !page.checkpoint_stage_natives() {
         return Err(Error::Rejected("invalid graph"));
     }
+    restore_lap("windows");
     let script = format!("({RESTORE})(JSON.parse({}), {});", image.graph, record_types());
     page.host_mut().checkpoint_services = true;
     let ok = page.eval(&script, "checkpoint-restore");
@@ -2032,6 +2083,7 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
         return Err(Error::Rejected("invalid graph"));
     }
+    restore_lap("graph");
     // (task a6bb2) each window's global const bindings, with the values restore.js staged
     let declare = |consts: &[String]| {
         global_script(&format!(
@@ -2064,8 +2116,10 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
     if tables != "true" {
         return Err(Error::Rejected("incompatible runtime state"));
     }
+    restore_lap("tables");
     // The check's debugger realm and the loader's program are garbage.
     page.gc();
+    restore_lap("gc");
     Ok(())
 }
 
@@ -2144,8 +2198,14 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         Value::String(url) if !url.is_empty() && url.len() <= MAX_NAME_BYTES * 8 => Some(url.clone()),
         _ => return Err(Rejected("invalid image")),
     };
-    let bytes: Vec<u8> =
-        serde_json::from_value(image["arena"].clone()).map_err(|_| Rejected("invalid DOM arena"))?;
+    // (read from the parsed value in place: a clone of the arena's array costs a Value per byte)
+    let bytes: Vec<u8> = image["arena"]
+        .as_array()
+        .ok_or(Rejected("invalid DOM arena"))?
+        .iter()
+        .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+        .collect::<Option<_>>()
+        .ok_or(Rejected("invalid DOM arena"))?;
     // Cap the arena's header counts by its size before the shared decoder allocates.
     let counts = bytes.get(8..32).ok_or(Rejected("invalid DOM arena"))?;
     if counts.chunks_exact(4).any(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize > bytes.len()) {

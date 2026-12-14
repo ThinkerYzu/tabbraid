@@ -836,6 +836,8 @@ struct Checkpoints {
 static RESTORE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn restored_page(path: &std::path::Path, config: &mrt_js::checkpoint::Config, echo: bool, max_flushes: usize, frame: bool) -> Option<Page> {
+    let main_ms = MAIN_STARTED.get().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let main_epoch_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0) - main_ms;
     let mut page = match mrt_js::checkpoint::restore(path, config) {
         Ok(page) => page,
         Err(e) => {
@@ -850,7 +852,37 @@ fn restored_page(path: &std::path::Path, config: &mrt_js::checkpoint::Config, ec
     if frame {
         page.eval("__mrt.becomeFrameRuntime()", "driver");
     }
-    eprintln!("realsite: restored from {}", path.display());
+    // (task c91fd) The restore's garbage given back before the page takes its first input: the
+    // image's parse, the loader's scripts and the check's debugger realm are dead now, but the
+    // restore's full GC leaves the JS heap's emptied arenas and the nursery at their peak, and glibc
+    // keeps the freed malloc pages resident. The idle upkeep's cleanup (a shrinking GC, then
+    // malloc_trim) would give them back only after 5 s without input; here it runs once, now.
+    // MRT_RESTORE_CLEANUP=0 leaves it to the upkeep.
+    let (uss_before, cleanup_ms) = if std::env::var("MRT_RESTORE_CLEANUP").as_deref() != Ok("0") {
+        let (uss, t) = (uss_pss().0, Instant::now());
+        page.shrink_gc();
+        unsafe { malloc_trim(0) };
+        (Some(uss), t.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        (None, 0.0)
+    };
+    let phases = mrt_js::checkpoint::restore_phases();
+    let uss = uss_pss().0;
+    eprintln!(
+        "realsite: restored from {} (main at {main_ms:.1} ms; {}; cleanup {cleanup_ms:.1} ms; USS {} MB)",
+        path.display(),
+        phases.iter().map(|(name, ms)| format!("{name} {ms:.1}")).collect::<Vec<_>>().join(", "),
+        uss_before.map_or(format!("{:.1}", mb(uss)), |b| format!("{:.1} -> {:.1}", mb(b), mb(uss)))
+    );
+    // one line for a driver to read (bench/checkpoint_pages.py): the phases in ms
+    let mut json = serde_json::json!({
+        "main_epoch_ms": main_epoch_ms, "main_ms": main_ms, "cleanup_ms": cleanup_ms, "uss_after_kib": uss / 1024,
+        "uss_before_cleanup_kib": uss_before.map(|b| b / 1024),
+    });
+    for (name, ms) in &phases {
+        json[*name] = serde_json::json!(ms);
+    }
+    eprintln!("realsite: restore phases {json}");
     Some(page)
 }
 
@@ -1275,7 +1307,12 @@ fn is_potentially_trustworthy(url: &str) -> bool {
     }
 }
 
+/// (task c91fd) When main began: the restore's phases are logged from it, and the wall-clock time
+/// lets a driver tell how long the process took to reach main from its spawn.
+static MAIN_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    MAIN_STARTED.get_or_init(Instant::now);
     // before SpiderMonkey starts: its wasm signal handlers keep this one as the handler to chain to
     #[cfg(target_os = "linux")]
     crash_report::install();

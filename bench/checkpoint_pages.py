@@ -25,13 +25,16 @@ For every page:
 - measured, RUNS times each in their own processes: in-process hibernation (USS visible and hidden,
   wake to the first input), the checkpoint (save pause, image bytes, restore from spawn to the first
   input, USS and peak RSS of the restored process, and its USS after the runtime's cleanup: a
-  shrinking GC and malloc_trim), and a cold reload (spawn to the first input after the page settles,
+  shrinking GC and malloc_trim; realsite also runs that cleanup once right after a restore, task
+  c91fd, and reports the restore's phases, recorded as restore_*_ms), and a cold reload (spawn to the first input after the page settles,
   USS and peak RSS, and USS after the same cleanup).
 
 usage:
   python3 -S bench/checkpoint_pages.py [page ...]   default: every page below
   CHECKPOINT_PAGES_OUT=FILE   results JSON (default: bench/checkpoint_pages.json)
   CYCLES=N (default 5)  RUNS=N (default 5)  FLIPS=N single-bit flips per page (default 40)
+  MEASURE_ONLY=1   only the three paths' measurements (no cycles, killed saves or damaged images)
+  MRT_RESTORE_CLEANUP=0   (passed to realsite) no cleanup after a restore, as before task c91fd
 """
 import hashlib
 import json
@@ -54,6 +57,7 @@ OUT = Path(os.environ.get("CHECKPOINT_PAGES_OUT", HERE / "checkpoint_pages.json"
 CYCLES = int(os.environ.get("CYCLES", "5"))
 RUNS = int(os.environ.get("RUNS", "5"))
 FLIPS = int(os.environ.get("FLIPS", "40"))
+MEASURE_ONLY = os.environ.get("MEASURE_ONLY") == "1"
 ORIGIN = "https://pages.test"
 
 # The probe: run before the page's scripts. __probeDigest() is what the driver's control records call.
@@ -231,6 +235,7 @@ class Runtime:
         if restore:
             args += ["--restore", str(restore)]
         self.spawned = time.perf_counter()
+        self.spawned_epoch_ms = time.time() * 1000
         self.stderr_file = tempfile.TemporaryFile(mode="w+")
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr_file, text=True,
                                   env=dict(os.environ, MRT_IDLE_GC_S="0", VIEWER_HTTP="1"))
@@ -327,6 +332,17 @@ class Runtime:
         if self.p.poll() is None:
             self.p.kill()
         self.p.wait()
+
+    def restore_phases(self):
+        """(task c91fd) The restore's phases in ms, from realsite's `restore phases` line, with
+        `spawn_to_main` (from this side's spawn to realsite's main) added; None without the line."""
+        self.stderr_file.seek(0)
+        for line in self.stderr_file.read().splitlines():
+            if line.startswith("realsite: restore phases "):
+                phases = json.loads(line.split("realsite: restore phases ", 1)[1])
+                phases["spawn_to_main"] = round(phases.pop("main_epoch_ms") - self.spawned_epoch_ms, 1)
+                return {k: round(v, 1) if isinstance(v, float) else v for k, v in phases.items()}
+        return None
 
     def tail(self, n=3000):
         self.stderr_file.seek(0)
@@ -590,6 +606,8 @@ def measure_once(page, image):
         sample["checkpoint"] = {"source_private_kib": visible, "save_pause_ms": round(pause, 1), "image_bytes": report.get("bytes"),
                                 "records": report.get("records"), "spawn_to_ready_ms": round(first, 1), "spawn_to_input_ms": round(to_input, 1),
                                 "restored_private_kib": private_kib(rt.p.pid), "restored_peak_rss_kib": status_kib(rt.p.pid, "VmHWM")}
+        phases = rt.restore_phases() or {}
+        sample["checkpoint"].update({"restore_" + k.removesuffix("_ms") + "_ms": v for k, v in phases.items() if not k.endswith("_kib")})
         rt.answer({"cleanup": True})
         sample["checkpoint"]["restored_private_after_cleanup_kib"] = private_kib(rt.p.pid)
     finally:
@@ -631,13 +649,14 @@ def main():
             page = Page(name, work)
             entry = {}
             print(f"== {name}", flush=True)
-            entry["cycles"] = cycles(page)
+            entry["cycles"] = cycles(page) if not MEASURE_ONLY else {"ok": True, "skipped": True}
             print(f"   cycles ok={entry['cycles']['ok']} {entry['cycles'].get('refused', '')}", flush=True)
             if "refused" not in entry["cycles"]:
-                entry["interrupted"] = interrupted(page)
-                print(f"   interrupted ok={entry['interrupted']['ok']}", flush=True)
-                entry["malformed"] = malformed(page)
-                print(f"   malformed ok={entry['malformed']['ok']}", flush=True)
+                if not MEASURE_ONLY:
+                    entry["interrupted"] = interrupted(page)
+                    print(f"   interrupted ok={entry['interrupted']['ok']}", flush=True)
+                    entry["malformed"] = malformed(page)
+                    print(f"   malformed ok={entry['malformed']['ok']}", flush=True)
                 samples = [measure_once(page, page.dir / f"measure{i}.ckpt") for i in range(RUNS)]
                 entry["samples"] = samples
                 entry["summary"] = summarize(samples)
