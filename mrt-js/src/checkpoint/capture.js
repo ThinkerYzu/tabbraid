@@ -75,11 +75,15 @@
   // saved, the reflectors, and functions of page scripts. Returns what the rules save.
   // (task 5da5c) once per window: `realm` its global, baseline and runtime fingerprint.
   // (task 06b7b) `savedPending(promise)`: whether the walk saved a pending promise, which a resolving
-  // function in the runtime's slots would settle (a restore would not give the runtime that function).
+  // function in the runtime's slots would settle (a restore would not give the runtime that function,
+  // unless an "objects" table entry saves it: task 7858b).
   function checkRuntime(realm, isPage, isBuiltin, lazy, rules, tasks, savedPending) {
     const { baseline, runtimeBaseline } = realm;
     const { tags, slots } = runtimeState(dbg, realm.global, baseline.names, isPage, isBuiltin);
-    for (const list of slots.values()) {
+    for (const [key, list] of slots) {
+      // (task 7858b) an "objects" table's values are saved with its entries, resolving functions as
+      // RESOLVER records, and put in the restored runtime's table
+      if (ruleOf(rules, key) === "objects") continue;
       for (const slot of list) {
         const v = slot.value;
         if (!(v instanceof Debugger.Object) || !v.callable || v.script) continue;
@@ -145,6 +149,8 @@
       // (task 64af4) the frames of other runtimes and the proxies of their windows, saved as the
       // graph's remoteFrames and with their records
       if (rule === "remote") continue;
+      // (task 7858b) the animations in effect, saved as the graph's animations
+      if (rule === "animations") continue;
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -2645,6 +2651,52 @@
       saved.task = webTaskIndex.get(t);
       return true;
     }
+    // An animation's task (task 7858b): a running animation's finish task (prelude.js finishTask, a
+    // closure over `finishingAnimation`), saved as kind "animationFinish" with the animation; or the
+    // task that fires its finish or cancel event (playbackEventTask, over `eventAnimation` and
+    // `eventTask`, {type, init, event}), as kind "animationEvent" with the animation, the type and the
+    // finish event's currentTime and timelineTime. False for any other.
+    function animationTask(callback, saved) {
+      if (spec.worker || !(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) ||
+          !callback.environment) {
+        return false;
+      }
+      const finishing = callback.environment.find("finishingAnimation");
+      const eventScope = callback.environment.find("eventAnimation");
+      if (!finishing && !eventScope) return false;
+      const animation = (finishing || eventScope).getVariable(finishing ? "finishingAnimation" : "eventAnimation");
+      const r = animation instanceof Debugger.Object ? reference(animation) : null;
+      if (!r || r[0] !== "r" || records[r[1]].type !== types.object) throw new Error("animation task");
+      saved.animation = r[1];
+      if (finishing) {
+        saved.kind = "animationFinish";
+        return true;
+      }
+      // (the task record is a body binding: a scope of its own, inside the parameters')
+      const taskScope = callback.environment.find("eventTask");
+      const task = taskScope ? taskScope.getVariable("eventTask") : undefined;
+      if (!(task instanceof Debugger.Object)) throw new Error("animation event");
+      const type = own(task, "type"), init = own(task, "init");
+      if (type === "cancel" && init === null) {
+        saved.init = null;
+      } else if (type === "finish" && init instanceof Debugger.Object) {
+        const time = name => {
+          const v = own(init, name);
+          if (v !== null && !Number.isFinite(v)) throw new Error("animation event");
+          return v;
+        };
+        saved.init = [time("currentTime"), time("timelineTime")];
+      } else {
+        throw new Error("animation event");
+      }
+      // (the event not dispatched yet, which the loader makes again: counted as saved in the census)
+      const event = own(task, "event");
+      if (!(event instanceof Debugger.Object) || ids.has(event)) throw new Error("animation event");
+      counted(event.class);
+      saved.kind = "animationEvent";
+      saved.type = type;
+      return true;
+    }
     function captureTimers() {
       const webTasks = captureWebTasks();
       const mrt = own(global, "__mrt");
@@ -2713,6 +2765,9 @@
         } else if (webTaskTimer(callback, saved)) {
           // a postTask task's runnable or a delayed task's timer (task 80601)
           if (saved.kind === null) continue;
+        } else if (animationTask(callback, saved)) {
+          // an animation's finish task, or its finish or cancel event's (task 7858b): made again by
+          // prelude.js over the animation
         } else if (idleTask(callback, field, saved)) {
           // an idle request's idle task or its timeout's (task 80601): made again by bridge.js over
           // the page's callback, under the same handle
@@ -2923,6 +2978,25 @@
         if (resize.length) resizeObservers.push([realm.index, resize]);
         const intersection = registeredObservers(realm, "intersectionObservers", "update", "intersectionDocObservers");
         if (intersection.length) intersectionObservers.push([realm.index, intersection]);
+      }
+    }
+    // (task 7858b) The animations in effect (prelude.js's animations, a Set the windows share), in its
+    // order, which is getAnimations' and the composite order: the runtime holds them while they are
+    // in effect (running, paused, or finished and filling forwards), so the page may not reach them.
+    const animations = [];
+    if (!spec.worker) {
+      const mrt = own(global, "__mrt");
+      const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
+      const set = shared instanceof Debugger.Object ? own(shared, "animations") : undefined;
+      if (set !== undefined) {
+        if (!(set instanceof Debugger.Object) || set.class !== "Set") throw new Error("runtime animations");
+        const members = Array.from(Set.prototype.values.call(set.unsafeDereference()), debuggee);
+        if (members.length > limits.entries) throw new Error("too many entries");
+        for (const animation of members) {
+          const r = animation instanceof Debugger.Object ? reference(animation) : null;
+          if (!r || r[0] !== "r" || records[r[1]].type !== types.object) throw new Error("runtime animation");
+          animations.push(r[1]);
+        }
       }
     }
     // The live ports (task 5da5c), which the runtime's registry keeps whether the page holds them or not
@@ -3311,7 +3385,7 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        resizeObservers, intersectionObservers, webTasks,
+        resizeObservers, intersectionObservers, webTasks, animations,
         frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },

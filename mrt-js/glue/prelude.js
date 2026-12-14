@@ -2304,6 +2304,8 @@
   // animate never looks them up (task c5403)
   // (set by the group's maker, a piece, which cannot assign this file's bindings)
   const nativeAnimationClasses = { __proto__: null, KeyframeEffect: null, Animation: null };
+  // (and the tasks a persistent checkpoint makes again, task 7858b)
+  const animationHooks = { __proto__: null, finishTask: null, eventTask: null };
   const ensureAnimations = lazyGlobals(["KeyframeEffect", "Animation", "CSSAnimation", "CSSTransition"], () => {
     // @PIECE animations
     // ---- Element.animate (dom/animation): the timing, and some properties' values ----
@@ -2355,7 +2357,30 @@
     };
     const newFinished = s => {
       s.finished = new Promise((resolve, reject) => { s.resolve = resolve; s.reject = reject; });
+    };
+    // The finished promise rejected, and marked handled, as Gecko's Animation::ResetFinishedPromise
+    // does after MaybeReject (SetSettledPromiseIsHandled): the reaction is added only once the promise
+    // is rejected, so a pending finished promise has only the page's reactions, which a persistent
+    // checkpoint saves (task 7858b)
+    const rejectFinished = (s, error) => {
+      s.reject(error);
       s.finished.catch(() => {});
+    };
+    // A running animation's finish task, and the task that fires its finish or cancel event: closures
+    // over bindings of their own, which a persistent checkpoint's writer finds (capture.js
+    // animationTask) and the loader makes again through __mrt.animationTask and animationEventTask
+    // (task 7858b)
+    const finishTask = finishingAnimation => () => {
+      animationOf(finishingAnimation).timer = null;
+      finishingAnimation.finish();
+    };
+    // (the event's type and init kept beside it, which the writer saves: the closure reads only the
+    // event)
+    const playbackEventTask = (eventAnimation, type, init) => {
+      const event = init === null ? new Event(type) :
+        global.AnimationPlaybackEvent ? new global.AnimationPlaybackEvent(type, init) : setEventFields(new Event(type), init);
+      const eventTask = { type, init, event };
+      return () => eventAnimation.dispatchEvent(trustEvent(eventTask.event));
     };
     const schedule = (a, s) => {
       if (s.timer !== null) timers.delete(s.timer);
@@ -2363,7 +2388,7 @@
       const end = endOf(s);
       if (!isFinite(end) || s.playbackRate <= 0) return;
       const left = mathMax(0, (end - currentTimeOf(s)) / s.playbackRate);
-      s.timer = addTimer(() => { s.timer = null; a.finish(); }, left, [], false);
+      s.timer = addTimer(finishTask(a), left, [], false);
     };
     // an AnimationEffect? argument (only the runtime's KeyframeEffect is one)
     const effectArgument = (e, label) => {
@@ -2435,9 +2460,7 @@
         s.resolve(this);
         // the finish event is a task of its own (Animation::QueuePlaybackEvent), after the promise's
         // reactions
-        const init = { currentTime: s.held, timelineTime: clock.taskAt };
-        const event = global.AnimationPlaybackEvent ? new global.AnimationPlaybackEvent("finish", init) : setEventFields(new Event("finish"), init);
-        addTimer(() => this.dispatchEvent(trustEvent(event)), 0, [], false);
+        addTimer(playbackEventTask(this, "finish", { currentTime: s.held, timelineTime: clock.taskAt }), 0, [], false);
       }
       cancel() {
         const s = animationOf(this);
@@ -2445,14 +2468,14 @@
         if (s.timer !== null) { timers.delete(s.timer); s.timer = null; }
         if (s.state !== "finished") {
           const message = "The operation was aborted. ";
-          s.reject(new DOMException(message, "AbortError"));
+          rejectFinished(s, new DOMException(message, "AbortError"));
         }
         s.state = "idle";
         s.held = null;
         s.start = null;
         animations.delete(this);
         newFinished(s);
-        addTimer(() => this.dispatchEvent(trustEvent(new Event("cancel"))), 0, [], false);
+        addTimer(playbackEventTask(this, "cancel", null), 0, [], false);
       }
       reverse() { const s = animationOf(this); s.playbackRate = -s.playbackRate; }
       updatePlaybackRate(r) { animationOf(this).playbackRate = Number(r); }
@@ -2462,6 +2485,8 @@
     defineEventHandlers(Animation.prototype, ["onfinish", "oncancel", "onremove"]);
     nativeAnimationClasses.KeyframeEffect = KeyframeEffect;
     nativeAnimationClasses.Animation = Animation;
+    animationHooks.finishTask = finishTask;
+    animationHooks.eventTask = playbackEventTask;
     define(global, "KeyframeEffect", KeyframeEffect);
     define(global, "Animation", Animation);
 
@@ -2493,7 +2518,7 @@
           if (now) { nativeComputed(8, null, "", `${doc},${now[8]}`); break; }
         }
         row.canceled = true;
-        animationOf(this).reject(new DOMException("The operation was aborted. ", "AbortError"));
+        rejectFinished(animationOf(this), new DOMException("The operation was aborted. ", "AbortError"));
       });
       define(C.prototype, "commitStyles", function commitStyles() {
         const row = cssRow(this);
@@ -3927,6 +3952,31 @@
     // restore.js): an object's [format, decompress, streams read] or null, and a new one
     compressionState(object) { return compressionHooks.state ? compressionHooks.state(object) : null; },
     makeCompression(format, decompress) { makeStreams(); return compressionHooks.make(format, decompress); },
+    // A persistent checkpoint's animations (task 7858b, src/checkpoint/capture.js and restore.js): a
+    // running animation's finish task and the task of its finish or cancel event, made again before
+    // the animations' states are put back (the tasks read them when they run), and the animations in
+    // effect, in their order (getAnimations' and the composite order)
+    animationTask(animation) {
+      ensureAnimations();
+      if (animation === null || typeof animation !== "object") throw new TypeError("checkpoint animation task");
+      return animationHooks.finishTask(animation);
+    },
+    animationEventTask(animation, type, init) {
+      ensureAnimations();
+      const finish = type === "finish" && init !== null && typeof init === "object" && objectEntries(init).length === 2 &&
+        [init.currentTime, init.timelineTime].every(t => t === null || (typeof t === "number" && numberIsFinite(t)));
+      if (animation === null || typeof animation !== "object" || !(finish || (type === "cancel" && init === null))) {
+        throw new TypeError("checkpoint animation event");
+      }
+      return animationHooks.eventTask(animation, type, finish ? { currentTime: init.currentTime, timelineTime: init.timelineTime } : null);
+    },
+    restoreAnimations(list) {
+      if (!arrayIsArray(list) || animations.size) throw new TypeError("checkpoint animations");
+      for (const animation of list) {
+        if (animation === null || typeof animation !== "object" || animations.has(animation)) throw new TypeError("checkpoint animations");
+        animations.add(animation);
+      }
+    },
     // The JS adapters of the C++ layer's AbortSignal (native_abort.h, task c925a) until dispatch and
     // listener storage are native: its trusted abort event, through this window's dispatch; an event
     // handler attribute of a native interface (onabort), as defineEventHandlers' accessors on a

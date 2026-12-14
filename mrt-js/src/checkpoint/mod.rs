@@ -53,9 +53,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 27;
+pub const FORMAT_VERSION: u64 = 28;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 22;
+pub const REGISTRY_VERSION: u64 = 23;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -106,6 +106,8 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///   history: the session history (task 0f663): the document's URL and the entries, saved per window
 ///     as the graph's `history` through bridge.js's historyState (capture.js) and put back by its
 ///     restoreHistory
+///   animations: the animations in effect (task 7858b), a Set saved in its order as the graph's
+///     `animations` (capture.js) and put back by prelude.js's restoreAnimations
 ///   firstUse: an object the window makes once on first use (task b7da4): made again by the restored
 ///     page's first use; refused by name when the page holds it
 ///   busy:<why>: live work the page cannot be saved with, when its slots are not empty (a collection
@@ -422,10 +424,25 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (the window's History is the path ["%History%"]; this one holds a page object only when the page
     // replaced the window's `history` accessor, so the walk saved it as an object)
     ("bridge.js pageHistory", "reject:History not reached through the window's history accessor"),
-    // the animations' state (task 7858b): the animations made, each animation's and effect's state
-    ("prelude.js animations", "reject:Animation (task 7858b)"),
-    ("prelude.js animationStates", "reject:Animation (task 7858b)"),
-    ("prelude.js effectStates", "reject:KeyframeEffect (task 7858b)"),
+    // The animations (task 7858b): each animation's and effect's state, saved for the objects the
+    // walk saved (a running animation's finish timer is its state's `timer`, saved with the timers);
+    // the animations in effect, in their order, are the graph's `animations` (roots), put back by
+    // prelude.js's restoreAnimations. The closures of an animation's finish task and of its finish or
+    // cancel event's task are saved with the timers (kinds animationFinish and animationEvent).
+    ("prelude.js animations", "animations"),
+    ("prelude.js shared.animations", "animations"),
+    ("prelude.js animationStates", "objects"),
+    ("prelude.js shared.animationStates", "objects"),
+    ("prelude.js effectStates", "objects"),
+    ("prelude.js shared.effectStates", "objects"),
+    ("prelude.js finishingAnimation", "timers"),
+    ("prelude.js eventAnimation", "timers"),
+    ("prelude.js eventTask", "timers"),
+    // getAnimations()'s CSSAnimation and CSSTransition objects, over the style engine's rows
+    ("prelude.js cssAnimationRows", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
+    ("prelude.js shared.cssAnimationRows", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
+    ("prelude.js cssAnimationObjects", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
+    ("prelude.js shared.cssAnimationObjects", "busy:CSSAnimation or CSSTransition object (task cdad1)"),
     // JS-written observers (task 80601): an observer's state by observer (its callback, its
     // observations or targets with what was last reported, an IntersectionObserver's queued entries),
     // and an entry's state (ResizeObserverEntry, its sizes, IntersectionObserverEntry), saved for the
@@ -558,9 +575,10 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("WritableStreamDefaultWriter", "WritableStreamDefaultWriter (task 3ccb9)"),
     ("WritableStreamDefaultController", "WritableStreamDefaultController (task 3ccb9)"),
     ("TransformStreamDefaultController", "TransformStreamDefaultController (task 3ccb9)"),
-    // the animations (task 7858b): their state is in prelude.js's tables, and a running one's timers
-    ("Animation", "Animation (task 7858b)"),
-    ("KeyframeEffect", "KeyframeEffect (task 7858b)"),
+    // the animations (task 7858b): their state is in prelude.js's animationStates and effectStates,
+    // "objects" tables (an Animation is an EventTarget, with its listeners)
+    ("Animation", "save"),
+    ("KeyframeEffect", "save"),
     // Services refused for good (task 7cf87, DESIGN "External services in checkpoints"): an XHR's
     // request and response are the API process's; an event stream is a request that stays open;
     // other documents post to a BroadcastChannel while the page is saved (Gecko removes a page whose
@@ -3606,6 +3624,15 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
+    // (task 7858b) The animations in effect, in their order: object records, each once.
+    let mut animation_ids = HashSet::new();
+    for v in graph["animations"].as_array().filter(|l| l.len() <= MAX_ENTRIES).ok_or_else(invalid)? {
+        let id = reference(v, &|t| t == types::OBJECT)?;
+        if !animation_ids.insert(id) {
+            return Err(invalid());
+        }
+    }
+
     // (task 80601) The scheduler's queued postTask tasks: {order, list: [[realm, order, priority,
     // scheduled, callback, signal (an AbortSignal record or null)]...]}, each order once and below the
     // loop's next.
@@ -3865,6 +3892,27 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             Some("webTaskDelay") => {
                 let task = saved["task"].as_u64().map(|t| t as usize).filter(|&t| t < web_list.len()).ok_or_else(invalid)?;
                 if !no_callback || saved["every"] != 0 || saved["timeout"] != false || web_list[task][3] != false || !delayed.insert(task) {
+                    return Err(invalid());
+                }
+            }
+            // (task 7858b) a running animation's finish task: the animation, never repeating
+            Some("animationFinish") => {
+                reference(&saved["animation"], &|t| t == types::OBJECT)?;
+                if !no_callback || saved["every"] != 0 || saved["timeout"] != false {
+                    return Err(invalid());
+                }
+            }
+            // (task 7858b) the task of an animation's finish event (its currentTime and timelineTime,
+            // each a number or null) or cancel event (no init)
+            Some("animationEvent") => {
+                reference(&saved["animation"], &|t| t == types::OBJECT)?;
+                let time = |v: &Value| v.is_null() || v.as_f64().is_some_and(f64::is_finite);
+                let init_ok = match saved["type"].as_str() {
+                    Some("finish") => saved["init"].as_array().is_some_and(|i| i.len() == 2 && i.iter().all(time)),
+                    Some("cancel") => saved["init"].is_null(),
+                    _ => false,
+                };
+                if !init_ok || !no_callback || saved["every"] != 0 || saved["timeout"] != false {
                     return Err(invalid());
                 }
             }

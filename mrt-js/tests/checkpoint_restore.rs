@@ -88,6 +88,9 @@ mod linux {
     /// The observers fixture's scripts (task 80601).
     const OBSERVERS: &str = include_str!("checkpoint/observers.js");
     const OBSERVERS_CHECK: &str = include_str!("checkpoint/observers_check.js");
+    /// The animations fixture's scripts (task 7858b).
+    const ANIMATIONS: &str = include_str!("checkpoint/animations.js");
+    const ANIMATIONS_CHECK: &str = include_str!("checkpoint/animations_check.js");
     const HISTORY_EARLIER: &str = "http://localhost:8000/earlier.html";
     /// The modules fixture (task 1db3e): its setup and check, and the module files the test's driver
     /// serves under MODULES_URL while the source page loads (a restore fetches none).
@@ -1105,6 +1108,42 @@ mod linux {
         assert_eq!(page.eval_number("observersFixture.resized() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers resized");
     }
 
+    /// The animations fixture (task 7858b) on a bridge page: its document loaded and its load's tasks
+    /// run, then animations.js, whose finish and cancel events stay queued until the last check.
+    fn animations_fixture() -> Page {
+        let mut page = Page::new(Dom::parse("<!doctype html><body><h1>animations</h1></body>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        for _ in 0..4 {
+            run_due(&mut page);
+        }
+        assert!(page.eval(ANIMATIONS, "animations.js"));
+        page
+    }
+
+    /// Check the animations fixture on a page (animations_check.js). With `last` (the last check of a
+    /// page), also run the page's clock past the running animation's end: the queued events fire
+    /// once, then the running one finishes once at its saved end, and the dropped one leaves the
+    /// animations in effect.
+    fn verify_animations(page: &mut Page, last: bool) {
+        assert!(page.eval(&format!("{{\n{ANIMATIONS_CHECK}\n}}"), "checkpoint-animations-verify"), "animations check failed");
+        if !last {
+            return;
+        }
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 11_000, 100);
+        assert_eq!(
+            page.eval_string(
+                "{ const fx = animationsFixture; JSON.stringify([fx.log, fx.running.playState, fx.running.currentTime, \
+                   document.getAnimations().map(a => a.id), fx.paused.currentTime, fx.idle.playState]) }",
+                "checkpoint-animations-verify"
+            ),
+            r#"[["finished:finished","cancelled:rejected:AbortError","finished:finish:100:true","cancelled:oncancel:cancel","running:finished:true","running:onfinish:10000"],"finished",10000,["running","paused","finished"],500,"idle"]"#
+        );
+    }
+
     /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
     /// also run the page's clock past the frame's timeout, navigate the srcdoc frame to another
     /// document and remove the blank frame: the frame's window stays the same object with its new
@@ -1694,7 +1733,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task cdad1 since b7da4; streams 3ccb9, animations 7858b), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task cdad1 since b7da4; streams 3ccb9), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -1706,9 +1745,21 @@ mod linux {
             ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
-            // a Response's body read as a stream (task 3ccb9), an animation (task 7858b), matchMedia's stub
+            // a Response's body read as a stream (task 3ccb9), matchMedia's stub
             ("natives.held = new Response('x'); void natives.held.body;", "ReadableStream (task 3ccb9)"),
-            ("natives.held = document.body.animate([{ opacity: 0 }], 1000);", "(task 7858b)"),
+            // (task 7858b: an animation is saved) getAnimations()'s object of a CSS animation, over the
+            // style engine's row; a `then` on its finished promise whose result the script drops (the
+            // engine makes no promise for it)
+            (
+                "document.head.insertAdjacentHTML('beforeend', '<style>@keyframes k { from { opacity: 0 } to { opacity: 1 } } \
+                 #k { animation: k 10s }</style>'); document.body.insertAdjacentHTML('beforeend', '<div id=k></div>'); \
+                 natives.held = document.getAnimations();",
+                "CSSAnimation or CSSTransition object (task cdad1)",
+            ),
+            (
+                "(() => { natives.held = document.body.animate([{ opacity: 0 }], 1000); natives.held.finished.then(() => {}); })();",
+                "Promise reaction with no promise (task 602f2)",
+            ),
             ("natives.held = matchMedia('(min-width: 1px)');", "runtime function addListener (task cdad1)"),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
@@ -1911,6 +1962,18 @@ mod linux {
             verify_observers(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("observers recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof animationsFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_animations(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            verify_animations(page, false);
+            page.shrink_gc();
+            verify_animations(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("animations recapture");
             }
             return [0; 4];
         }
@@ -2215,6 +2278,48 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{delivery}/1/callback"), json!(["r", 0])), "invalid graph");
         }
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("observers") {
+            return;
+        }
+        // The runtime's animations (task 7858b) across two fresh-process restores, on a bridge page.
+        // CHECKPOINT_ONLY=animations runs only this part.
+        {
+            let first = dir.0.join("animations.json");
+            let next = dir.0.join("animations-next.json");
+            let line = run_driven("capture-bridge-animations", &first, None);
+            let [saved, bytes, ..]: [usize; 4] =
+                serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("animations capture: {line}"));
+            restored(run_driven("restore", &first, Some(&next)));
+            restored(run_driven("restore", &next, None));
+            println!("fresh-process animations checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // The animations in effect (running, paused, finished, dropped), the running one's finish
+            // task and the two events' tasks; refused when changed: an animation listed twice, a
+            // finish task or an event's task over no object, an unknown event type, a cancel event
+            // with an init, a finish task repeating.
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let graph = &image["graph"];
+            let list = graph["timers"]["list"].as_array().unwrap();
+            assert_eq!(graph["animations"].as_array().map(Vec::len), Some(4), "{}", graph["animations"]);
+            let finish = list.iter().position(|t| t[1]["kind"] == "animationFinish").expect("a finish task");
+            let kinds: Vec<&str> = list.iter().filter_map(|t| t[1]["kind"].as_str()).collect();
+            assert_eq!(kinds.iter().filter(|&&k| k == "animationFinish").count(), 2, "{kinds:?}");
+            let event = |ty: &str| list.iter().position(|t| t[1]["kind"] == "animationEvent" && t[1]["type"] == ty).expect(ty);
+            let (finished, cancel) = (event("finish"), event("cancel"));
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let path = dir.0.join("animations-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                run("restore", &path, None).trim().to_string()
+            };
+            let first_animation = graph["animations"][0].clone();
+            assert_eq!(changed("/graph/animations/1", first_animation), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{finish}/1/animation"), json!(1u64 << 40)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{finish}/1/every"), json!(10)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{finished}/1/type"), json!("remove")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{cancel}/1/init"), json!([0, 0])), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{finished}/1/init"), json!(["x", 0])), "invalid graph");
+        }
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("animations") {
             return;
         }
         // A frame whose document runs in another runtime (task 64af4) across two fresh-process
@@ -3630,6 +3735,15 @@ mod linux {
                 verify_observers(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("observers save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-animations") => {
+                let mut page = animations_fixture();
+                verify_animations(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("animations save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

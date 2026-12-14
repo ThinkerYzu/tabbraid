@@ -896,6 +896,9 @@
     }), graph.webTasks.order);
     indexes.forEach((i, j) => { webTasks[i] = made[j]; });
   });
+  // (task 7858b) The animations in effect, in their order (prelude.js's set, which the windows share;
+  // their states are put in the runtime's tables by the tables step, after this).
+  if (graph.animations.length) globalThis.__mrt.restoreAnimations(graph.animations.map(id => cells[id]));
   // The page's timers (task e39c6), with their ids, due times and order; the clock is moved to the
   // saved time before this runs, so each has the time it had left.
   // (task 5da5c: a frame window's clock, as the Rust loader moves the page's)
@@ -925,9 +928,14 @@
         // (task 80601) a dispatched postTask task's runnable, a delayed task's timer
         saved.kind === "webTask" ? g.__mrt.webTaskRunner() :
         saved.kind === "webTaskDelay" ? g.__mrt.webTaskDelay(webTasks[saved.task]) :
+        // (task 7858b) an animation's finish task, its finish or cancel event's task
+        saved.kind === "animationFinish" ? realmOf(records[saved.animation]).__mrt.animationTask(cells[saved.animation]) :
+        saved.kind === "animationEvent" ? realmOf(records[saved.animation]).__mrt.animationEventTask(cells[saved.animation], saved.type,
+          saved.init === null ? null : { currentTime: saved.init[0], timelineTime: saved.init[1] }) :
         value(saved.callback),
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
+      "animationFinish", "animationEvent"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids
