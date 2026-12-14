@@ -51,7 +51,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 18;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 13;
+pub const REGISTRY_VERSION: u64 = 14;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -96,7 +96,10 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///   history: the session history (task 0f663): the document's URL and the entries, saved per window
 ///     as the graph's `history` through bridge.js's historyState (capture.js) and put back by its
 ///     restoreHistory
-///   busy:<why>: live work the page cannot be saved with; also checked before the census
+///   firstUse: an object the window makes once on first use (task b7da4): made again by the restored
+///     page's first use; refused by name when the page holds it
+///   busy:<why>: live work the page cannot be saved with, when its slots are not empty (a collection
+///     with entries, a flag that is true); also checked before the census
 ///   reject:<why>: refused with this reason
 /// Any other change refuses the page as "runtime state <name>" (task [`RUNTIME_TASK`]).
 pub const RUNTIME_RULES: &[(&str, &str)] = &[
@@ -116,6 +119,15 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js ownRealm", "rebuild"),
     ("prelude.js htmlInterfaces", "rebuild"),
     ("prelude.js htmlPending", "rebuild"),
+    // (task b7da4) whether a group of interfaces written in JS (lazyGlobals: the streams and
+    // encoders, animations, trusted types; bridge.js's WebSocket, DOMPoint, scheduler...) was made:
+    // its names are resolved and listed in the image, and the loader makes the group again
+    ("prelude.js made", "rebuild"),
+    // the receiver checks' shared specs, a cache the interfaces made since fill (task b7da4)
+    ("prelude.js guardSpecs", "rebuild"),
+    // Objects a window makes once, on first use (task b7da4): the factory of trustedTypes, made again
+    // on the restored page's first use; a page that holds one is refused (firstUse)
+    ("prelude.js tt.factory", "firstUse"),
     // a load in flight (fetch, XHR, sendBeacon, EventSource): its request may have reached the
     // server, so a restore can neither send it again nor deliver its answer (Gecko's BFCacheStatus
     // REQUEST keeps such a page out of the bfcache). Refused for good (task 7cf87).
@@ -164,6 +176,28 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // bridge.js's count of its requests by op, for the run's report (task 1db3e: a module script's
     // fetch counts one): it counts again from zero
     ("bridge.js calls", "rebuild"),
+    // (task b7da4) the document's number in the driver's bridge tab, given on its first live fetch
+    // job, WebGL batch, cookie, crypto, socket, storage, IndexedDB or permissions call, and the
+    // counter of the windows sharing the runtime: a restored page talks to a new driver connection,
+    // and its next such call gets a number there
+    ("bridge.js fetchDocument", "rebuild"),
+    ("bridge.js shared.fetchDocuments", "rebuild"),
+    // (the hooks pieces made on first use push, made again with them)
+    ("bridge.js bridgeLostHooks", "rebuild"),
+    // the document's URL when the window first used localStorage (storage events' url)
+    ("bridge.js storageURL", "save"),
+    // the window's IndexedDB factory, SubtleCrypto, Scheduler and LockManager, made on first use
+    ("bridge.js idbFactory.value", "firstUse"),
+    ("bridge.js cryptoBox.subtle", "firstUse"),
+    ("bridge.js schedulerBox.scheduler", "firstUse"),
+    ("bridge.js lockLink.manager", "firstUse"),
+    // the scheduler's queue of postTask tasks (bridge.js webTaskLoop): its order counter starts again
+    // with no task queued; a queued task refuses the page (task 80601)
+    ("bridge.js shared.webTaskLoop", "rebuild"),
+    // (the Scheduler's state, by the window's scheduler: the scheduling state of the task running,
+    // none between tasks; made again with the scheduler)
+    ("bridge.js shared.schedulerData", "rebuild"),
+    ("bridge.js shared.webTaskLoop.tasks", "busy:scheduled postTask task (task 80601)"),
     ("bridge.js shared.calls", "rebuild"),
     ("bridge.js histories", "rebuild"),
     ("bridge.js shared.histories", "rebuild"),
@@ -270,6 +304,13 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (the window's History is the path ["%History%"]; this one holds a page object only when the page
     // replaced the window's `history` accessor, so the walk saved it as an object)
     ("bridge.js pageHistory", "reject:History not reached through the window's history accessor"),
+    // JS-written observers and idle callbacks (task 80601): an observer's state by observer; an idle
+    // callback requested and not run yet. The next idle handle continues, so a handle the page kept
+    // names no new request.
+    ("bridge.js shared.resizeObserverStates", "reject:ResizeObserver (task 80601)"),
+    ("bridge.js shared.intersectionObserverStates", "reject:IntersectionObserver (task 80601)"),
+    ("bridge.js idleRequests", "busy:pending idle callback (task 80601)"),
+    ("bridge.js idleHandle", "save"),
     // live connections (task 7cf87)
     ("bridge.js liveSockets", "busy:open WebSocket (task 7cf87)"),
     ("bridge.js wsStates", "reject:WebSocket (task 7cf87)"),
@@ -1202,9 +1243,10 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     // interfaces the source page named by script after its baseline are made again (makeInterface);
     // the check then hashes them with the other names made since the baseline. Then the runtime
     // bindings the image saved are set (apply.js).
+    let runtime_files = json!(RUNTIME_FILES);
     let script = format!(
         "(() => {{ const made = JSON.parse(({BASELINE})({BOOTSTRAP}, {RUNTIME})); const lazy = {}; lazy.forEach(makeInterface); \
-         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}, {CLASSES}); \
+         const check = ({CHECK})({BOOTSTRAP}, made.base, lazy, {}, {}, {CLASSES}, {runtime_files}); \
          const applied = check === 'ok' && ({APPLY})({RUNTIME}, made.base, {}); \
          return JSON.stringify({{base: made.base, runtime: made.runtime, check, applied}}); }})()",
         image.lazy,
@@ -1255,7 +1297,7 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
         }
         let script = format!(
             "(() => {{ target.__mrt.frameNavigated({}); const made = {}; const lazy = {}; lazy.forEach(makeInterface); \
-             const check = ({CHECK})({BOOTSTRAP}, made, lazy, {}, [], {CLASSES}); \
+             const check = ({CHECK})({BOOTSTRAP}, made, lazy, {}, [], {CLASSES}, {runtime_files}); \
              const applied = check === 'ok' && ({APPLY})({RUNTIME}, made, {}); \
              return JSON.stringify({{check, applied}}); }})()",
             json!(frame.url),

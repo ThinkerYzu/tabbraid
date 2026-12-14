@@ -102,6 +102,8 @@
       if (before === undefined && !holdsPage && list.every(slot => slot.value instanceof Debugger.Object && isBuiltin(slot.value))) {
         continue;
       }
+      // New empty tables (task b7da4): made by a piece first run since, which makes them again.
+      if (before === undefined && !holdsPage && tags[key].split(",").every(tag => /#0$/.test(tag))) continue;
       const rule = (realm.index && ruleOf(spec.runtime.frameRules, key)) || ruleOf(rules, key);
       const name = ruleKey(key);
       if (!rule && !holdsPage && before === undefined) {
@@ -132,7 +134,14 @@
         if (key.endsWith(".now")) clock = list[0].value;
         continue;
       }
-      if (typeof rule === "string" && rule.startsWith("busy:")) throw new Error(rule.slice(5));
+      // (a busy slot only when live, as external.js tells: a collection with entries, a flag that is true)
+      if (typeof rule === "string" && rule.startsWith("busy:")) {
+        if (!holdsPage && tags[key].split(",").every(tag => /#0$/.test(tag) || tag === "boolean:false" || tag === "undefined:undefined")) continue;
+        throw new Error(rule.slice(5));
+      }
+      // (an object made on first use, made again by the restored page's; one the page holds would
+      // lose its identity)
+      if (rule === "firstUse" && !holdsPage) continue;
       if (typeof rule === "string" && rule.startsWith("reject:")) throw new Error(rule.slice(7));
       throw new Error((holdsPage ? "runtime state holding a page object: " : "runtime state ") +
         name.replace(/(\{\}|\[\])+$/, "") + " (task " + tasks.runtime + ")");
@@ -227,12 +236,16 @@
     };
     const added = global.getOwnPropertyNames().filter(name => !baselineNames.has(name) && !staging.has(name));
     // A name that was an accessor at the baseline (an interface's lazy name) and now holds the
-    // native interface object of that name: resolved since, as its group's first use does (task
-    // 67c73). Any other change to it is a changed built-in.
+    // interface object of that name: resolved since, as its group's first use does. The object is
+    // native (task 67c73) or, for a group prelude.js's lazyGlobals makes, a class of the runtime's
+    // own scripts (task b7da4), which the loader makes again through the fresh window's lazy getter.
+    // Any other change to it is a changed built-in.
+    const runtimeScript = script => spec.runtime.files.includes(script.url);
     const resolved = baseline.names.filter(name => {
       if (!String(baseline.hashes[name]).startsWith("lazy:")) return false;
       const desc = global.getOwnPropertyDescriptor(name);
-      return desc && desc.value instanceof Debugger.Object && desc.value.callable && !desc.value.script && desc.value.name === name;
+      return desc && desc.value instanceof Debugger.Object && desc.value.callable && desc.value.name === name &&
+        (!desc.value.script || runtimeScript(desc.value.script));
     });
     // Seeds: those the baseline hashed, in its order, then those made since (standard classes the
     // page first used, interfaces it resolved). The image lists the latter; restore makes them on

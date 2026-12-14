@@ -13,12 +13,20 @@
 // bootstrapTable: the function in bootstrap.js; baseline: the fresh page's baseline; lazy, hashes:
 // the globals the source made after its baseline, in order, and their hashes; sources: the
 // function sources
-// classes: the functions in classes.js (task a6bb2)
-((bootstrapTable, baseline, lazy, hashes, sources, classes) => {
+// classes: the functions in classes.js (task a6bb2); files: the runtime's own scripts (mod.rs
+// RUNTIME_FILES)
+((bootstrapTable, baseline, lazy, hashes, sources, classes, files) => {
   const dbg = new Debugger();
   try {
     const global = dbg.addDebuggee(target);
     if (lazy.length) {
+      // (task b7da4) a name of a group prelude.js's lazyGlobals makes, which makeInterface does not
+      // know, is made by reading it through the fresh window's own lazy getter: runtime code that
+      // makes the whole group, before any page state exists
+      for (const name of lazy) {
+        const desc = global.getOwnPropertyDescriptor(name);
+        if (desc && desc.get && desc.get.script && files.includes(desc.get.script.url)) desc.get.call(global);
+      }
       // (a name that was an accessor at the baseline, its lazy name, is made by the loader: task 67c73)
       const seeds = baseline.names.filter(name => name in baseline.hashes && !String(baseline.hashes[name]).startsWith("lazy:"));
       if (lazy.some(name => seeds.includes(name))) return "bootstrap";

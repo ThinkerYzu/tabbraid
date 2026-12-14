@@ -61,6 +61,9 @@ mod linux {
     const HISTORY: &str = include_str!("checkpoint/history.js");
     const HISTORY_CHECK: &str = include_str!("checkpoint/history_check.js");
     /// The history fixture's earlier document, an entry the driver gives its first load (env.navigation)
+    /// The interfaces fixture's scripts (task b7da4).
+    const INTERFACES: &str = include_str!("checkpoint/interfaces.js");
+    const INTERFACES_CHECK: &str = include_str!("checkpoint/interfaces_check.js");
     const HISTORY_EARLIER: &str = "http://localhost:8000/earlier.html";
     /// The modules fixture (task 1db3e): its setup and check, and the module files the test's driver
     /// serves under MODULES_URL while the source page loads (a restore fetches none).
@@ -647,6 +650,23 @@ mod linux {
         );
         step(page, "history.go(-3);");
         assert_eq!(page.eval_string("location.href", "checkpoint-history-verify"), "http://localhost:8000/pushed?x=1#frag");
+    }
+
+    /// The interfaces fixture (task b7da4) on a bridge page (`run_driven`): its document loaded, then
+    /// interfaces.js run.
+    fn interfaces_fixture() -> Page {
+        let mut page = Page::new(Dom::parse("<!doctype html><body><h1>interfaces</h1></body>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(INTERFACES, "interfaces.js"));
+        page
+    }
+
+    /// Check the interfaces fixture on a page (interfaces_check.js).
+    fn verify_interfaces(page: &mut Page) {
+        assert!(page.eval(INTERFACES_CHECK, "checkpoint-interfaces-verify"), "interfaces check failed");
     }
 
     /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
@@ -1239,9 +1259,9 @@ mod linux {
             ("natives.held = new TaskController();", "runtime object TaskSignal (task b7da4)"),
             // JS-written observers, idle callbacks and compression streams (task 80601, after b7da4)
             ("natives.held = new CompressionStream('gzip');", "compression stream (task 80601)"),
-            ("natives.held = new ResizeObserver(() => {});", "runtime state prelude.js made (task b7da4)"),
-            ("natives.held = new IntersectionObserver(() => {});", "runtime state bridge.js shared.intersectionObserverStates (task b7da4)"),
-            ("requestIdleCallback(() => {});", "runtime state bridge.js idleHandle (task b7da4)"),
+            ("natives.held = new ResizeObserver(() => {});", "ResizeObserver (task 80601)"),
+            ("natives.held = new IntersectionObserver(() => {});", "IntersectionObserver (task 80601)"),
+            ("requestIdleCallback(() => {});", "pending idle callback (task 80601)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
@@ -1334,6 +1354,18 @@ mod linux {
             verify_frames(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("frames recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof interfacesFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_interfaces(page);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            verify_interfaces(page);
+            page.shrink_gc();
+            verify_interfaces(page);
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("interfaces recapture");
             }
             return [0; 4];
         }
@@ -1565,6 +1597,23 @@ mod linux {
         let restored = |output: String| -> [usize; 4] {
             serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
         };
+        // The runtime's interfaces written in JS (task b7da4) across two fresh-process restores, on a
+        // bridge page: groups made on first use, made again by the loader.
+        {
+            let first = dir.0.join("interfaces.json");
+            let next = dir.0.join("interfaces-next.json");
+            let line = run_driven("capture-bridge-interfaces", &first, None);
+            let [saved, bytes, ..]: [usize; 4] =
+                serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("interfaces capture: {line}"));
+            restored(run_driven("restore", &first, Some(&next)));
+            restored(run_driven("restore", &next, None));
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let lazy = image["bootstrap"]["lazy"].as_array().unwrap();
+            for name in ["ReadableStream", "TextEncoder", "SubtleCrypto", "IDBFactory", "TaskController", "Animation"] {
+                assert!(lazy.contains(&json!(name)), "{name} not in the image's lazy names: {lazy:?}");
+            }
+            println!("fresh-process interfaces checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        }
         // Module scripts (task 1db3e) across two fresh-process restores, on a bridge page.
         {
             let first = dir.0.join("modules.json");
@@ -2678,6 +2727,15 @@ mod linux {
                 verify_history(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("history save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-interfaces") => {
+                let mut page = interfaces_fixture();
+                verify_interfaces(&mut page);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("interfaces save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

@@ -58,23 +58,28 @@
     }
     const found = [];
     lines.push(JSON.stringify(path) + " " + object.class + " " + object.isExtensible() + " " + tag(object.proto));
+    // (task b7da4) the property lines in sorted order: a function's `length` and `name` are made on
+    // first use, in the order something first read them (a tag reads `name`), which differs between
+    // the source and the restored page
+    const own = [];
     const keys = object.getOwnPropertyNames().concat(object.getOwnPropertySymbols());
     for (const key of keys) {
       const desc = object.getOwnPropertyDescriptor(key);
       const flags = (desc.writable ? "w" : "") + (desc.enumerable ? "e" : "") + (desc.configurable ? "c" : "");
       if ("value" in desc) {
-        lines.push(" " + keyText(key) + " " + flags + " " + tag(desc.value));
+        own.push(" " + keyText(key) + " " + flags + " " + tag(desc.value));
         if (typeof key === "string" && desc.value instanceof Debugger.Object) {
           found.push([path.concat([key]), desc.value, path.length === 1 && key === "prototype"]);
         }
       } else {
-        lines.push(" " + keyText(key) + " " + flags + " get " + tag(desc.get) + " set " + tag(desc.set));
+        own.push(" " + keyText(key) + " " + flags + " get " + tag(desc.get) + " set " + tag(desc.set));
         if (typeof key === "string") {
           if (desc.get) found.push([path.concat([["get", key]]), desc.get, false]);
           if (desc.set) found.push([path.concat([["set", key]]), desc.set, false]);
         }
       }
     }
+    lines.push(...own.sort());
     return found;
   }
 
