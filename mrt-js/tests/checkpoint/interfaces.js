@@ -152,6 +152,12 @@ var interfacesFixture = (() => {
   // (queueRuntimeTasks), so they are pending in the image: a dialog's close event, a fullscreen and a
   // pointer lock error, an addtrack event, hashchange, a MediaCapabilities answer, toBlob's callback
   const runtimeLog = [];
+  // (task 9f3f1) an image loaded from the network, its size in the runtime's image cache; a frame of
+  // the page's origin, which gets the page's storage events
+  const cachedImage = new Image();
+  cachedImage.src = "http://localhost:8000/pixel.png";
+  const storageFrame = document.createElement("iframe");
+  document.body.append(storageFrame);
   const queueRuntimeTasks = () => {
     const dialog = document.createElement("dialog");
     document.body.append(dialog);
@@ -189,6 +195,14 @@ var interfacesFixture = (() => {
     field.addEventListener("select", e => runtimeLog.push("select " + e.bubbles));
     field.addEventListener("selectionchange", () => runtimeLog.push("selectionchange " + field.selectionStart + field.selectionEnd));
     field.setSelectionRange(0, 2);
+    // (task 9f3f1) a storage event queued at the frame's window; a javascript: URL's navigation, its
+    // script run by the navigation's task; the focus moved to the text control
+    storageFrame.contentWindow.addEventListener("storage", e => runtimeLog.push("storage " + e.key + " " + e.oldValue + " " + e.newValue + " " +
+      e.url.startsWith("http") + " " + (e.storageArea === storageFrame.contentWindow.localStorage)));
+    localStorage.setItem("runtime", "1");
+    location.href = "javascript:void interfacesFixture.runtimeLog.push('javascript')";
+    field.focus();
+    runtimeLog.focused = field;
     // (task 3c5e4) a FileReader's read, its steps to come; one aborted, whose steps do nothing; a
     // Blob's text(), its two hops to come
     const runtimeReader = new FileReader();
@@ -204,7 +218,7 @@ var interfacesFixture = (() => {
     new Blob(["abc"]).text().then(text => runtimeLog.push("blob text " + text));
     return runtimeLog.length === 0;
   };
-  return { runtimeLog, queueRuntimeTasks, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

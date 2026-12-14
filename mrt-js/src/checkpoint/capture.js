@@ -139,7 +139,7 @@
           continue;
         }
       }
-      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "list" || rule === "named" || rule === "handlers" ||
+      if (rule === "rebuild" || rule === "brands" || rule === "nodes" || rule === "objects" || rule === "list" || rule === "named" || rule === "data" || rule === "handlers" ||
           rule === "timers") {
         continue;
       }
@@ -158,6 +158,8 @@
       if (rule === "remote") continue;
       // (task 7858b) the animations in effect, saved as the graph's animations
       if (rule === "animations") continue;
+      // (task 9f3f1) the focused element and its number, saved as the window's `focus` below
+      if (rule === "focus") continue;
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -2880,6 +2882,27 @@
         return false;
       }
       const env = callback.environment;
+      // (task 9f3f1) a navigation the window started ("navigate": its pending record, [[key,
+      // primitive]...], or null when window.stop() canceled it)
+      if (callback.name === "startNavigation" && env.find("navigation")) {
+        const navigation = env.find("navigation").getVariable("navigation");
+        const pending = navigation instanceof Debugger.Object ? own(navigation, "pending") : undefined;
+        if (pending === null) {
+          saved.navigate = null;
+        } else if (pending instanceof Debugger.Object && pending.class === "Object" && !pending.getOwnPropertySymbols().length) {
+          const keys = pending.getOwnPropertyNames();
+          if (keys.length > limits.entries) throw new Error("too many entries");
+          saved.navigate = keys.map(key => {
+            const desc = pending.getOwnPropertyDescriptor(key);
+            if (!desc || !("value" in desc) || desc.value instanceof Debugger.Object || key.length > limits.name) throw new Error("navigation task");
+            return [key, value(desc.value)];
+          });
+        } else {
+          throw new Error("navigation task");
+        }
+        saved.kind = "navigate";
+        return true;
+      }
       const names = env.names();
       const get = name => env.getVariable(name);
       if (names.includes("eventTaskTarget")) {
@@ -2986,6 +3009,15 @@
         if (!(el instanceof Debugger.Object) || !nodeIds.has(el)) throw new Error("selectionchange task");
         saved.kind = "selectionchange";
         saved.selectionchange = [value(el)];
+        return true;
+      }
+      // (task 9f3f1) a storage event at the window whose task it is ("storage": [key, old value, new
+      // value, url], each a string or null but the url)
+      if (names.includes("storageTaskKey")) {
+        const fields = ["storageTaskKey", "storageTaskOld", "storageTaskNew", "storageTaskURL"].map(get);
+        if (!fields.every((v, i) => typeof v === "string" ? v.length <= limits.string : v === null && i < 3)) throw new Error("storage event task");
+        saved.kind = "storage";
+        saved.storage = fields;
         return true;
       }
       return false;
@@ -3115,7 +3147,7 @@
       const done = tablesDone;
       for (const [key, list] of slots) {
         const name = ruleKey(key);
-        if (rules[name] !== "nodes" && rules[name] !== "objects" && rules[name] !== "list" && rules[name] !== "named") continue;
+        if (rules[name] !== "nodes" && rules[name] !== "objects" && rules[name] !== "list" && rules[name] !== "named" && rules[name] !== "data") continue;
         for (const slot of list) {
           const c = slot.value;
           // (a binding optimized out, which no closure reads)
@@ -3144,6 +3176,20 @@
               const ref = value(debuggee(k));
               if (ref[0] !== "r") throw new Error("runtime table " + name + " value");
               return [ref[1]];
+            });
+            if (entries.length) out.push([name, c.class, entries]);
+            continue;
+          }
+          // (task 9f3f1) a "data" table: a strong Map of plain objects of primitives by string, each
+          // saved as [key, "d", [[name, primitive]...]] (bridge.js imageCache: the loaded images' sizes)
+          if (rules[name] === "data") {
+            if (c.class !== "Map") throw new Error("runtime table " + name);
+            const keys = Array.from(Map.prototype.keys.call(raw));
+            if (keys.length > limits.entries) throw new Error("too many entries");
+            const entries = keys.map(k => {
+              const v = tableValue(debuggee(Map.prototype.get.call(raw, k)), name, realm);
+              if (typeof k !== "string" || k.length > limits.string || v[0] !== "o") throw new Error("runtime table " + name + " value");
+              return [k, "d", v[1]];
             });
             if (entries.length) out.push([name, c.class, entries]);
             continue;
@@ -3512,6 +3558,19 @@
       if (list[index][0] !== url || list[index][3]) throw new Error("session history of an earlier document of a frame window");
       realm.history = { url, index, scrollRestoration, entries: list };
     }
+    // (task 9f3f1) Each window's focused element (a node record, or null after a blur) and its
+    // number, through its bridge.js's focusState; null when nothing moved the focus
+    for (const realm of realms) {
+      realm.focus = null;
+      const mrt = own(realm.global, "__mrt");
+      const hook = mrt instanceof Debugger.Object ? own(mrt, "focusState") : undefined;
+      if (!(hook instanceof Debugger.Object && hook.callable && hook.script && isRuntimeScript(hook.script))) continue;
+      const pair = debuggee(hook.unsafeDereference()());
+      const el = own(pair, "0"), seq = own(pair, "1");
+      if (!Number.isSafeInteger(seq) || seq < 0 || (el !== null && !(el instanceof Debugger.Object && nodeIds.has(el)))) throw new Error("focused element");
+      if (seq === 0 && el === null) continue;
+      realm.focus = [value(el), seq];
+    }
     // (task 750b8) The pending promises with the engine's resolving functions that no saved reaction
     // makes yet (a `then`'s result whose promise the walk did not reach): their parents, the pending
     // promises of the heap with a reaction making one, saved (reference), which gives each its
@@ -3802,12 +3861,12 @@
     // (task 5da5c) each frame window's own state, and its bootstrap as restore checks it
     const frames = realms.slice(1).map(realm => ({ globals: realm.globals, lexicals: realm.lexicals, runtime: realm.runtime,
       clock: realm.clock, tables: realm.tables, selection: realm.selectionState, url: realm.frameURL, name: realm.name,
-      history: realm.history,
+      history: realm.history, focus: realm.focus,
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
         resizeObservers, intersectionObservers, webTasks, animations,
-        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
+        frames, name: realms[0].name, history: realms[0].history, focus: realms[0].focus, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,

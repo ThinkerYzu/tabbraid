@@ -1098,7 +1098,8 @@ mod linux {
         assert!(page.eval(INTERFACES, "interfaces.js"));
         // (the reader's read and its events)
         for _ in 0..8 {
-            if page.eval_number("interfacesFixture.readerLog.length", "driver") == 2.0 {
+            // (task 9f3f1: and the image whose size the image cache keeps)
+            if page.eval_number("interfacesFixture.readerLog.length === 2 && interfacesFixture.cachedImage.naturalWidth === 3 ? 2 : 0", "driver") == 2.0 {
                 break;
             }
             run_due(&mut page);
@@ -1123,10 +1124,15 @@ mod linux {
             run_due(page);
         }
         assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true pending");
+        // (task 9f3f1) the focused element, and the image cache: an image of the loaded URL has its
+        // size at once
+        assert_eq!(page.eval_string("String(document.activeElement === interfacesFixture.runtimeLog.focused)", "checkpoint-interfaces-verify"), "true");
+        assert_eq!(page.eval_string("{ const i = new Image(); i.src = interfacesFixture.cachedImage.src; i.complete + ' ' + i.naturalWidth; }",
+            "checkpoint-interfaces-verify"), "true 3");
         // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
         assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,selectionchange 02,select true,reader loadstart 0/6,image error true true,reader progress 6/6,\
+             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,reader loadstart 0/6,image error true true,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
     }
 
@@ -1425,6 +1431,7 @@ mod linux {
     /// The driver's reply to a bridge request: the environment, a live fetch job that never ends, a
     /// WebSocket that opens with no events, and null for anything else.
     fn driver_reply(request: &Value, env: &Value) -> Value {
+        const PIXEL_URL: &str = "http://localhost:8000/pixel.png";
         match (request["op"].as_str(), request["call"].as_str()) {
             (Some("env"), _) => json!({ "ok": env }),
             // (task 64af4) the other-origin frames fixture's same-site frame, and its data: frame
@@ -1441,6 +1448,11 @@ mod linux {
             (Some("ws"), Some("poll")) => json!({ "ok": {} }),
             // (task cdad1) a media type Firefox plays, for the interfaces fixture's SourceBuffer
             (Some("mediaType"), _) => json!({ "ok": [true, "probably"] }),
+            // (task 9f3f1) localStorage, empty, whose writes succeed (the interfaces fixture's storage
+            // event), and a 3 x 2 image (its image cache)
+            (Some("storage"), Some("items")) => json!({ "ok": [] }),
+            (Some("storage"), Some("setItem")) => json!({ "ok": true }),
+            (Some("image"), _) if request["url"] == PIXEL_URL => json!({ "ok": { "ok": true, "width": 3, "height": 2, "ms": 0 } }),
             _ => json!({ "ok": null }),
         }
     }
@@ -1853,6 +1865,13 @@ mod linux {
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
+            // (task 9f3f1) loads the runtime queued for itself: an inserted module script, a frame's
+            // document; and a Web Locks request
+            ("const s = document.createElement('script'); s.type = 'module'; s.textContent = 'window.m = 1'; document.body.append(s);",
+             "runtime state holding a page object: bridge.js node (task 9f3f1)"),
+            ("const f = document.createElement('iframe'); f.srcdoc = '<p>x'; document.body.append(f);",
+             "runtime state holding a page object: prelude.js el (task 9f3f1)"),
+            ("navigator.locks.request('a', () => {});", "runtime state bridge.js lockClientId (task 9f3f1)"),
             ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
             ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
             ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
@@ -2731,8 +2750,11 @@ mod linux {
             // (task 3c5e4) and two details toggles (the first dropped by the second click), a
             // selectionchange, a select event, two FileReader steps (the aborted reader's doing
             // nothing), a Blob read's hop and an image's error
+            // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation
             assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
-                "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
+                "storage", "navigate", "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
+            // (task 9f3f1) the focused element, a node record, and the image cache's entry
+            assert!(image["graph"]["focus"][0][0] == "r" && image["graph"]["focus"][1].as_u64() > Some(0), "{}", image["graph"]["focus"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
             let tables = image["graph"]["tables"].as_array().unwrap();
             let at = |name: &str| tables.iter().position(|t| t[0] == name).unwrap_or_else(|| panic!("no table {name}: {tables:?}"));
@@ -2743,6 +2765,8 @@ mod linux {
             // (task 3c5e4) the image elements' states, one per <img> that set a src
             let images = at("bridge.js imageStates");
             assert!(!tables[images][2].as_array().unwrap().is_empty(), "{}", tables[images]);
+            let cache = at("bridge.js imageCache");
+            assert_eq!(tables[cache][2], json!([["http://localhost:8000/pixel.png", "d", [["width", ["n", 3]], ["height", ["n", 2]]]]]));
             // (task cdad1) the objects the window made once since its baseline, listed for the loader
             // to make; the performance entries as a "list", in the order they were made
             for name in ["%made.crypto.subtle%", "%made.scheduler%", "%made.navigator.locks%", "%made.trustedTypes%"] {
@@ -2803,7 +2827,16 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{step}/1/readerStep/2"), json!("middle")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{read}/1/blobRead/1"), json!("json")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{read}/1/blobRead/3"), json!(2)), "invalid graph");
-            assert_eq!(changed(&format!("/graph/timers/list/{read}/1/blobRead/2"), call_callback), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{read}/1/blobRead/2"), call_callback.clone()), "invalid graph");
+            // (task 9f3f1) a storage event with no url or a number for a value, a navigation holding a
+            // record, a focus on a record that is no node, an image cache entry holding a record
+            let (storage, navigate) = (timer("storage"), timer("navigate"));
+            assert_eq!(changed(&format!("/graph/timers/list/{storage}/1/storage/3"), json!(null)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{storage}/1/storage/1"), json!(1)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{navigate}/1/navigate/0/1"), call_callback.clone()), "invalid graph");
+            assert_eq!(changed("/graph/focus/0", call_callback.clone()), "invalid graph");
+            assert_eq!(changed("/graph/focus", json!([["z"], -1])), "invalid graph");
+            assert_eq!(changed(&format!("/graph/tables/{cache}/2/0/2/0/1"), call_callback), "invalid graph");
         }
         if interfaces_only {
             return;

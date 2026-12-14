@@ -54,6 +54,13 @@
           proto.add.call(raw, cell(key));
           continue;
         }
+        // (task 9f3f1) a "data" table's entry: a string key and a plain object of primitives
+        if (kind === "d") {
+          const made = global.executeInGlobal("({})").return;
+          for (const [property, v] of payload) made.defineProperty(property, { value: decode(v), writable: true, enumerable: true, configurable: true });
+          proto.set.call(raw, key, made.unsafeDereference());
+          continue;
+        }
         // (task cdad1) a "named" table's entry: a string key and a record
         if (kind === "n") {
           proto.set.call(raw, key, cell(payload));

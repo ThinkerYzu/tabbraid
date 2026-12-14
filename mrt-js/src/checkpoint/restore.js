@@ -891,7 +891,7 @@
   });
   // Each window's globals and global lexical bindings (task 5da5c: the frames' too), after its name,
   // set through its runtime's setter when it is not the one the window was made with.
-  const windowStates = [{ globals, lexicals, selection: graph.selection, name: graph.name, history: graph.history }].concat(graph.frames || []);
+  const windowStates = [{ globals, lexicals, selection: graph.selection, name: graph.name, history: graph.history, focus: graph.focus }].concat(graph.frames || []);
   windowStates.forEach((state, realm) => {
     const g = realmGlobals[realm];
     if (typeof state.name === "string" && g.name !== state.name) g.name = state.name;
@@ -966,6 +966,11 @@
     realmGlobals[realm].__mrt.restoreHistory(saved.url, saved.index, saved.scrollRestoration,
       saved.entries.map(([url, s, scroll, other]) => [url, value(s), scroll, other]));
   });
+  // (task 9f3f1) Each window's focused element (or null after a blur) and its number (bridge.js's
+  // restoreFocus), now that its nodes exist
+  windowStates.forEach((state, realm) => {
+    if (state.focus) realmGlobals[realm].__mrt.restoreFocus(value(state.focus[0]), state.focus[1]);
+  });
   // (task 80601) The ResizeObservers and IntersectionObservers each window's document registered, in
   // its order (their states are put in the runtime's tables by the tables step, after this).
   for (const [realm, list] of graph.resizeObservers) realmGlobals[realm].__mrt.restoreResizeObservers(list.map(id => cells[id]));
@@ -1032,13 +1037,18 @@
         saved.kind === "image" ? g.__mrt.savedTask("image", value(saved.image[0]), value(saved.image[1]), saved.image[2]) :
         saved.kind === "toggle" ? g.__mrt.savedTask("toggle", value(saved.toggle[0]), saved.toggle[1], saved.toggle[2], saved.toggle[3]) :
         saved.kind === "selectionchange" ? g.__mrt.savedTask("selectionchange", value(saved.selectionchange[0])) :
+        // (task 9f3f1) a storage event, a navigation the window started
+        saved.kind === "storage" ? g.__mrt.savedTask("storage", ...saved.storage) :
+        saved.kind === "navigate" ? g.__mrt.savedTask("navigate", saved.navigate === null ? null :
+          Object.fromEntries(saved.navigate.map(([key, v]) => [key, value(v)]))) :
         // (task 3c5e4) a FileReader's step, a Blob read's hop
         saved.kind === "readerStep" ? g.__mrt.savedTask("readerStep", value(saved.readerStep[0]), saved.readerStep[1], saved.readerStep[2]) :
         saved.kind === "blobRead" ? g.__mrt.savedTask("blobRead", value(saved.blobRead[0]), saved.blobRead[1], value(saved.blobRead[2]), saved.blobRead[3]) :
         value(saved.callback),
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
     }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
-      "animationFinish", "animationEvent", "event", "settle", "call", "image", "toggle", "selectionchange", "readerStep", "blobRead"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+      "animationFinish", "animationEvent", "event", "settle", "call", "image", "toggle", "selectionchange", "readerStep", "blobRead",
+      "storage", "navigate"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids

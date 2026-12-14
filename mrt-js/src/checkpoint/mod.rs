@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 38;
+pub const REGISTRY_VERSION: u64 = 39;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -138,6 +138,10 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///     record, and added in order to the fresh runtime's Set (tables.js)
 ///   named: a Map of the page's objects by string (task cdad1): each entry saved as its key and a
 ///     record, and put in the fresh runtime's Map (tables.js)
+///   data: a Map of plain objects of primitives by string (task 9f3f1): each entry saved as its key
+///     and the object's properties, and put in the fresh runtime's Map as a new object (tables.js)
+///   focus: the window's focused element and its number (task 9f3f1), saved as the window's `focus`
+///     through bridge.js's focusState (capture.js) and put back by its restoreFocus
 ///   busy:<why>: live work the page cannot be saved with, when its slots are not empty (a collection
 ///     with entries, a flag that is true); also checked before the census
 ///   reject:<why>: refused with this reason
@@ -352,6 +356,11 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js blobReadResolve", "timers"),
     ("bridge.js blobReadHop", "timers"),
     ("bridge.js detailsToggles", "timers"),
+    // (task 9f3f1) the scope of bridge.js's storageEventTask (kind storage)
+    ("bridge.js storageTaskKey", "timers"),
+    ("bridge.js storageTaskOld", "timers"),
+    ("bridge.js storageTaskNew", "timers"),
+    ("bridge.js storageTaskURL", "timers"),
     ("bridge.js selectionChangePending", "timers"),
     ("bridge.js webTaskState", "timers"),
     ("bridge.js webTaskResolve", "timers"),
@@ -606,6 +615,18 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js formRadioLists", "rebuild"),
     // (task cdad1) a MediaSource's blob: URLs, which stay in the window
     ("bridge.js objectURLs", "named"),
+    // (task 9f3f1) the loaded images' sizes by URL, which a later <img> of the same URL takes at once
+    // (Firefox's image cache): kept as data
+    ("bridge.js imageCache", "data"),
+    ("bridge.js shared.imageCache", "data"),
+    // (task 9f3f1) the focused element and its number (focus(), blur(), a text control's select(), the
+    // tab's input); the number the tab was last told is told again
+    ("bridge.js focus", "focus"),
+    // (task 9f3f1) a navigation the window started, waiting for its task (startNavigation, kind
+    // "navigate", which puts these back); when the owner's last activating input was
+    ("bridge.js navigation.pending", "timers"),
+    ("bridge.js navigation.queued", "timers"),
+    ("bridge.js navigation.activatedAt", "save"),
     // (task cdad1) the counts of the stub members a page called, for the runtime's report: the restored
     // process reports its own
     ("bridge.js stubbed", "rebuild"),
@@ -3787,6 +3808,20 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 Some("nodes") => (false, false),
                 Some("objects") => (true, false),
                 Some("list") => (false, true),
+                // (task 9f3f1) a "data" table: a strong Map, [key, "d", [[name, primitive]...]] by string keys
+                Some("data") => {
+                    let entries = table[2].as_array().filter(|e| table[1] == "Map" && e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    let mut keys = HashSet::new();
+                    for item in entries {
+                        let item = item.as_array().filter(|i| i.len() == 3 && i[1] == "d").ok_or_else(invalid)?;
+                        let key = item[0].as_str().filter(|k| k.len() <= MAX_STRING_BYTES).ok_or_else(invalid)?;
+                        if !keys.insert(key) {
+                            return Err(invalid());
+                        }
+                        properties_primitive(&item[2], &value)?;
+                    }
+                    continue;
+                }
                 // (task cdad1) a "named" table: a strong Map, [key, "n", record] by string keys
                 Some("named") => {
                     let entries = table[2].as_array().filter(|e| table[1] == "Map" && e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
@@ -3864,6 +3899,17 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let current = entries.get(index).and_then(Value::as_array).ok_or_else(invalid)?;
                 if current[0].as_str() != Some(url) || current[3] != json!(false) {
                     return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        // (task 9f3f1) The focused element: null, or [a node record or null, its number]
+        match &state["focus"] {
+            Value::Null => {}
+            Value::Array(focus) if focus.len() == 2 && focus[1].as_u64().is_some_and(|n| n <= 1 << 53) => {
+                if focus[0] != json!(["z"]) {
+                    let r = focus[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                    reference(&r[1], &|t| t == types::NODE)?;
                 }
             }
             _ => return Err(invalid()),
@@ -4397,6 +4443,32 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let t = saved["selectionchange"].as_array().filter(|t| t.len() == 1).ok_or_else(invalid)?;
                 let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
                 reference(&r[1], &|t| t == types::NODE)?;
+                if !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 9f3f1) a storage event: [key, old value, new value, url], strings or null but the
+            // url; a navigation: its pending record's [[key, primitive]...] or null
+            Some("storage") => {
+                let t = saved["storage"].as_array().filter(|t| t.len() == 4).ok_or_else(invalid)?;
+                let text = |v: &Value| v.as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES);
+                if !t[..3].iter().all(|v| v.is_null() || text(v)) || !text(&t[3]) || !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            Some("navigate") => {
+                if !saved["navigate"].is_null() {
+                    let entries = saved["navigate"].as_array().filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    let mut keys = HashSet::new();
+                    for entry in entries {
+                        let entry = entry.as_array().filter(|e| e.len() == 2).ok_or_else(invalid)?;
+                        let key = entry[0].as_str().filter(|k| k.len() <= MAX_NAME_BYTES && *k != "__proto__").ok_or_else(invalid)?;
+                        if !keys.insert(key) || entry[1].get(0) == Some(&json!("r")) || entry[1].get(0) == Some(&json!("i")) {
+                            return Err(invalid());
+                        }
+                        value(&entry[1], false)?;
+                    }
+                }
                 if !no_callback || saved["every"] != 0 {
                     return Err(invalid());
                 }

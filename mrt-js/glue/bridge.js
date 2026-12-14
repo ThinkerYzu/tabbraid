@@ -71,6 +71,17 @@
     if (kind === "blobRead" && a && typeof a === "object" && (b === "text" || b === "arrayBuffer" || b === "bytes") && typeof c === "function" && (d === 0 || d === 1)) {
       return blobReadTask(a, b, c, d);
     }
+    // (task 9f3f1) a storage event at this window; a navigation this window started, its pending
+    // record put back (null: one window.stop() canceled, which does nothing)
+    const nullableString = v => v === null || typeof v === "string";
+    if (kind === "storage" && nullableString(a) && nullableString(b) && nullableString(c) && typeof d === "string") {
+      return storageEventTask(a, b, c, d);
+    }
+    if (kind === "navigate" && (a === null || (a && typeof a === "object")) && !isWorker) {
+      navigation.pending = a;
+      navigation.queued = true;
+      return startNavigation;
+    }
     throw new TypeError("checkpoint runtime task");
   };
   // Registers a platform object this file makes with the interfaces of its prototype, for the members'
@@ -1855,13 +1866,17 @@
       try { return w.origin === global.origin && w.__mrt.foreignAncestor() === foreignAncestor; } catch (e) { return false; }
     });
   };
+  // (task 9f3f1: a maker whose scope capture.js savedTask knows, kind "storage"; each receiving
+  // window queues it with its own bridge.js, through its __mrt.queueStorageEvent)
+  const storageEventTask = (storageTaskKey, storageTaskOld, storageTaskNew, storageTaskURL) => () => {
+    global.dispatchEvent(trustEvent(new global.StorageEvent("storage",
+      { key: storageTaskKey, oldValue: storageTaskOld, newValue: storageTaskNew, url: storageTaskURL, storageArea: global.localStorage })));
+  };
+  if (!isWorker) {
+    global.__mrt.queueStorageEvent = (key, oldValue, newValue, url) => global.__mrt.queueTask(storageEventTask(key, oldValue, newValue, url));
+  }
   const notifyStorage = (receivers, key, oldValue, newValue) => {
-    for (const w of receivers) {
-      w.__mrt.queueTask(() => {
-        const e = new w.StorageEvent("storage", { key, oldValue, newValue, url: storageURL, storageArea: w.localStorage });
-        w.dispatchEvent(trustEvent(e));
-      });
-    }
+    for (const w of receivers) w.__mrt.queueStorageEvent(key, oldValue, newValue, storageURL);
   };
   const lsChange = (change, key, newValue) => {
     const receivers = storageReceivers();
@@ -4448,6 +4463,12 @@
   // A focus() or blur() of the page's numbers itself (`seq`) and goes to the tab (mirrorFlush's
   // "focus" op); until the tab has it, its input does not take the focus back (fireInput).
   const focus = { element: null, seq: 0, sent: 0 };
+  // (task 9f3f1) the focused element and its number, which a persistent checkpoint saves (capture.js)
+  // and its loader puts back once the page's nodes exist; the tab is told again at the next flush
+  if (!isWorker) {
+    global.__mrt.focusState = () => [focus.element, focus.seq];
+    global.__mrt.restoreFocus = (el, seq) => { focus.element = el; focus.seq = seq; focus.sent = -1; };
+  }
   if (!isWorker) getter(Document.prototype, "activeElement", function () {
     const el = focus.element;
     return el && this === global.document && el.isConnected && el.ownerDocument === this ? el : this.body;
