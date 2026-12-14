@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 26;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 20;
+pub const REGISTRY_VERSION: u64 = 21;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -124,6 +124,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.timers", "timers"),
     // (an animation frame timer's closure over the page's callback, which the timer saves)
     ("prelude.js timerFrameCallback", "timers"),
+    // (task 80601) an idle request's tasks' closure over its handle and the page's callback, which
+    // the timers save (kind "idle")
+    ("bridge.js idleRequest", "timers"),
+    ("bridge.js idleCallback", "timers"),
     // interfaces made since the baseline: the loader (makeInterface) or the page's first use makes
     // them again, and registers them here again
     ("prelude.js interfaceOfPrototype", "rebuild"),
@@ -404,12 +408,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js animations", "reject:Animation (task 7858b)"),
     ("prelude.js animationStates", "reject:Animation (task 7858b)"),
     ("prelude.js effectStates", "reject:KeyframeEffect (task 7858b)"),
-    // JS-written observers and idle callbacks (task 80601): an observer's state by observer; an idle
-    // callback requested and not run yet. The next idle handle continues, so a handle the page kept
-    // names no new request.
+    // JS-written observers (task 80601): an observer's state by observer.
     ("bridge.js shared.resizeObserverStates", "reject:ResizeObserver (task 80601)"),
     ("bridge.js shared.intersectionObserverStates", "reject:IntersectionObserver (task 80601)"),
-    ("bridge.js idleRequests", "busy:pending idle callback (task 80601)"),
+    // Idle callbacks requested and not run yet (task 80601): each request's tasks are saved with the
+    // timers (kind "idle"), and the loader registers the request again under them
+    // (bridge.js __mrt.idleTask). The next idle handle continues, so a handle the page kept names no
+    // new request.
+    ("bridge.js idleRequests", "rebuild"),
     ("bridge.js idleHandle", "save"),
     // (task b7da4) the state of DOMRect, DOMPoint and DOMQuad objects, by object: saved for the
     // objects the page holds, put in the fresh runtime's tables
@@ -3650,6 +3656,15 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     return Err(invalid());
                 }
                 value(&saved["caller"], false)?;
+            }
+            // (task 80601) an idle request's idle task (`idle`) or its timeout's: the request's handle
+            // and the page's callback, never repeating
+            Some("idle") => {
+                value(&saved["callback"], true)?;
+                let handle = saved["handle"].as_u64().filter(|&h| h >= 1 && h <= 1 << 53);
+                if handle.is_none() || !saved["idle"].is_boolean() || saved["every"] != 0 || saved["timeout"] != true {
+                    return Err(invalid());
+                }
             }
             Some("native") => {
                 let signal = reference(&saved["signal"], &|t| t == types::ABORT_SIGNAL)?;

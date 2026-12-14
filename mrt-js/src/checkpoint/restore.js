@@ -853,8 +853,11 @@
         // (task 64af4) a message of another runtime, routed again when it runs
         saved.kind === "frameMessage" ? g.__mrt.frameMessageTask(saved.message, saved.arrived) :
         saved.kind === "framePort" ? g.__mrt.framePortTask(saved.message) :
+        // (task 80601) an idle request's idle task or its timeout's, registered under this timer
+        saved.kind === "idle" ? g.__mrt.idleTask(saved.handle, value(saved.callback), id, !saved.idle) :
         value(saved.callback),
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+      idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids

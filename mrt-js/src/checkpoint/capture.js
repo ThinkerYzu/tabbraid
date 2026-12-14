@@ -2412,6 +2412,29 @@
       saved.item = text;
       return true;
     }
+    // An idle request's task (task 80601): a runtime closure made by bridge.js's idleTasks, whose scope
+    // holds the request's handle and the page's callback. Its timer is marked `idle` (its idle task)
+    // or `idleTimeout` (its timeout's).
+    function idleTask(callback, field, saved) {
+      if (spec.worker || !(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) ||
+          !callback.environment) {
+        return false;
+      }
+      const scope = callback.environment.find("idleCallback");
+      if (!scope) return false;
+      const handle = scope.getVariable("idleRequest");
+      const page = scope.getVariable("idleCallback");
+      const idle = field("idle") === true, timeout = field("idleTimeout") === true;
+      if (!Number.isInteger(handle) || handle < 1 || !(page instanceof Debugger.Object) || !page.callable || idle === timeout ||
+          field("every")) {
+        throw new Error("idle request");
+      }
+      saved.kind = "idle";
+      saved.handle = handle;
+      saved.idle = idle;
+      saved.callback = value(page);
+      return true;
+    }
     function captureTimers() {
       const mrt = own(global, "__mrt");
       const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
@@ -2471,6 +2494,9 @@
         } else if (isPortDelivery(callback)) {
           // a started port's next delivery (task 5da5c): its port record queues it again
           continue;
+        } else if (idleTask(callback, field, saved)) {
+          // an idle request's idle task or its timeout's (task 80601): made again by bridge.js over
+          // the page's callback, under the same handle
         } else if (workerTask(callback, saved)) {
           // a message between the page and a worker on its way (task 355af): queued again by the
           // loader with what it carries, in its place

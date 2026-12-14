@@ -7189,6 +7189,22 @@
     global.__mrt.cancelTask(request.idle);
     global.__mrt.cancelTask(request.timeout);
   };
+  // Idle request `idleRequest`'s two tasks: its idle task (given the idle period's budget) and its
+  // timeout's, each running the page's `idleCallback` once with an IdleDeadline. (A persistent
+  // checkpoint finds a pending request's tasks by this scope and makes them again: idleTasks, task
+  // 80601.)
+  const idleTasks = (idleRequest, idleCallback) => {
+    const run = (budget, didTimeout) => {
+      cancelIdleRequest(idleRequest);
+      const deadline = brand(objectCreate(IdleDeadline.prototype));
+      const end = idleWallNow() + budget;
+      idleDeadlines.set(deadline, { end, didTimeout });
+      if (!didTimeout) idlePeriodEnd = end;
+      try { global.__mrt.callPage(idleCallback, undefined, [deadline]); }
+      finally { idlePeriodEnd = 0; }
+    };
+    return [budget => run(budget, false), () => run(0, true)];
+  };
   define(global, "requestIdleCallback", (callback, options = null) => {
     if (typeof callback !== "function") throw new TypeError("Window.requestIdleCallback: Argument 1 is not callable.");
     if (options != null && typeof options !== "object" && typeof options !== "function") {
@@ -7197,21 +7213,28 @@
     const timeout = options?.timeout;
     const delay = timeout === undefined ? undefined : mathMin(timeout >>> 0, 2147483647);
     const handle = ++idleHandle;
-    const run = (budget, didTimeout) => {
-      cancelIdleRequest(handle);
-      const deadline = brand(objectCreate(IdleDeadline.prototype));
-      const end = idleWallNow() + budget;
-      idleDeadlines.set(deadline, { end, didTimeout });
-      if (!didTimeout) idlePeriodEnd = end;
-      try { global.__mrt.callPage(callback, undefined, [deadline]); }
-      finally { idlePeriodEnd = 0; }
-    };
-    const idle = global.__mrt.queueIdleTask(budget => run(budget, false), mathMax(0, idlePeriodEnd - idleWallNow()));
-    const timer = delay === undefined ? undefined : global.__mrt.queueTimeout(() => run(0, true), delay, true);
+    const [onIdle, onTimeout] = idleTasks(handle, callback);
+    const idle = global.__mrt.queueIdleTask(onIdle, mathMax(0, idlePeriodEnd - idleWallNow()));
+    const timer = delay === undefined ? undefined : global.__mrt.queueTimeout(onTimeout, delay, true);
     idleRequests.set(handle, { idle, timeout: timer });
     return handle;
   });
   define(global, "cancelIdleCallback", handle => cancelIdleRequest(handle >>> 0));
+  // A persistent checkpoint's idle request (task 80601, src/checkpoint/restore.js): the task of
+  // request `handle` that was timer `id` on the source, its timeout's when `timeout`, made again over
+  // the page's `callback`, and the request registered under that timer (both tasks share the request,
+  // so cancelIdleCallback and a run cancel both). Called before any page code runs; the loader puts
+  // the task in the queue with restoreTimers.
+  global.__mrt.idleTask = (handle, callback, id, timeout) => {
+    if (!numberIsInteger(handle) || handle < 1 || handle > idleHandle || typeof callback !== "function" || !numberIsInteger(id)) {
+      throw new TypeError("checkpoint idle request");
+    }
+    let request = idleRequests.get(handle);
+    if (!request) idleRequests.set(handle, request = { idle: undefined, timeout: undefined, callback });
+    if (request.callback !== callback || request[timeout ? "timeout" : "idle"] !== undefined) throw new TypeError("checkpoint idle request");
+    request[timeout ? "timeout" : "idle"] = id;
+    return idleTasks(handle, callback)[timeout ? 1 : 0];
+  };
 
   // custom elements: window.customElements is native (glue/mrt_js.cpp, Gecko's CustomElementRegistry)
 

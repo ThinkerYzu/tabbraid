@@ -85,6 +85,9 @@ mod linux {
     /// The interfaces fixture's scripts (task b7da4).
     const INTERFACES: &str = include_str!("checkpoint/interfaces.js");
     const INTERFACES_CHECK: &str = include_str!("checkpoint/interfaces_check.js");
+    /// The observers fixture's scripts (task 80601).
+    const OBSERVERS: &str = include_str!("checkpoint/observers.js");
+    const OBSERVERS_CHECK: &str = include_str!("checkpoint/observers_check.js");
     const HISTORY_EARLIER: &str = "http://localhost:8000/earlier.html";
     /// The modules fixture (task 1db3e): its setup and check, and the module files the test's driver
     /// serves under MODULES_URL while the source page loads (a restore fetches none).
@@ -1016,6 +1019,34 @@ mod linux {
         assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true");
     }
 
+    /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
+    /// load's tasks run, then observers.js run, whose work stays pending until the last check.
+    fn observers_fixture() -> Page {
+        let mut page = Page::new(Dom::parse("<!doctype html><body><h1>observers</h1></body>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        for _ in 0..4 {
+            run_due(&mut page);
+        }
+        assert!(page.eval(OBSERVERS, "observers.js"));
+        page
+    }
+
+    /// Check the observers fixture on a page (observers_check.js). With `last` (the last check of a
+    /// page), also run the page's tasks and the clock past the timeouts, and check what ran.
+    fn verify_observers(page: &mut Page, last: bool) {
+        assert!(page.eval(&format!("{{ const checkLast = {last};\n{OBSERVERS_CHECK}\n}}"), "checkpoint-observers-verify"), "observers check failed");
+        if !last {
+            return;
+        }
+        wait_for(page, "observersFixture.log.length >= 3");
+        // (past the far timeout, which its request's run cancelled)
+        page.run_timers_stepwise(31_000, 500);
+        assert_eq!(page.eval_number("observersFixture.finish() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers finish");
+    }
+
     /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
     /// also run the page's clock past the frame's timeout, navigate the srcdoc frame to another
     /// document and remove the blank frame: the frame's window stays the same object with its new
@@ -1626,11 +1657,10 @@ mod linux {
             ),
             // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
             ("natives.held = new TaskController();", "runtime object TaskSignal (task cdad1)"),
-            // JS-written observers, idle callbacks and compression streams (task 80601)
+            // JS-written observers and compression streams (task 80601)
             ("natives.held = new CompressionStream('gzip');", "compression stream (task 80601)"),
             ("natives.held = new ResizeObserver(() => {});", "ResizeObserver (task 80601)"),
             ("natives.held = new IntersectionObserver(() => {});", "IntersectionObserver (task 80601)"),
-            ("requestIdleCallback(() => {});", "pending idle callback (task 80601)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
@@ -1801,6 +1831,18 @@ mod linux {
             verify_frames(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("frames recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof observersFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_observers(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            verify_observers(page, false);
+            page.shrink_gc();
+            verify_observers(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("observers recapture");
             }
             return [0; 4];
         }
@@ -2045,6 +2087,34 @@ mod linux {
         let restored = |output: String| -> [usize; 4] {
             serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
         };
+        // The runtime's observers, idle callbacks and scheduler tasks (task 80601) across two
+        // fresh-process restores, on a bridge page. CHECKPOINT_ONLY=observers runs only this part.
+        {
+            let first = dir.0.join("observers.json");
+            let next = dir.0.join("observers-next.json");
+            let line = run_driven("capture-bridge-observers", &first, None);
+            let [saved, bytes, ..]: [usize; 4] =
+                serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("observers capture: {line}"));
+            restored(run_driven("restore", &first, Some(&next)));
+            restored(run_driven("restore", &next, None));
+            println!("fresh-process observers checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // An idle request's task is refused when changed: no handle, a repeating one.
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let list = image["graph"]["timers"]["list"].as_array().unwrap();
+            let idle = list.iter().position(|t| t[1]["kind"] == "idle").expect("an idle request's task");
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let path = dir.0.join("observers-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                run("restore", &path, None).trim().to_string()
+            };
+            assert_eq!(changed(&format!("/graph/timers/list/{idle}/1/handle"), json!(0)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{idle}/1/every"), json!(10)), "invalid graph");
+        }
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("observers") {
+            return;
+        }
         // A frame whose document runs in another runtime (task 64af4) across two fresh-process
         // restores. CHECKPOINT_ONLY=remote runs only this part.
         {
@@ -3449,6 +3519,15 @@ mod linux {
                 verify_history(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("history save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-observers") => {
+                let mut page = observers_fixture();
+                verify_observers(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("observers save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

@@ -1415,8 +1415,11 @@
       } else if ((kind === "native" || kind === "runtime") && typeof callback === "function") t.callback = callback;
       else throw new TypeError("checkpoint timer");
       // ("runtime": a task of the runtime's own the loader made again, as a message between the page
-      // and a worker, task 355af)
+      // and a worker, task 355af, or an idle request's task, task 80601: `idle` its idle task,
+      // `idleTimeout` its timeout's)
       if (kind !== "native" && kind !== "runtime") t.page = true;
+      if (kind === "runtime" && saved.idle === true) t.idle = true;
+      if (kind === "runtime" && saved.idleTimeout === true) t.idleTimeout = true;
       timers.set(id, t);
     }
     if (next > clock.next) clock.next = next;
