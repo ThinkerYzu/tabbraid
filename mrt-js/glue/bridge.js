@@ -4625,6 +4625,9 @@
     st.messages.push(msg);
     dispatchPort(st);
   };
+  // The task that puts a message from another thread (`portMessage`) in port `portSt`'s queue. Its
+  // bindings are named so that a persistent checkpoint saves it (task 355af: portMessageTask).
+  const portArrival = (portSt, portMessage) => () => enqueuePort(portSt, portMessage);
   // the page sends an envelope to a worker: the ports it carries are that worker's now, and what
   // waited here for them follows
   const portsToWorker = (workerId, env) => forEachCarriedPort(env, id => {
@@ -4661,7 +4664,7 @@
   function routePort(id, msg, incoming, at, fromRuntime = false) {
     const st = livePort(id);
     if (st) {
-      if (incoming) st.queueAt(() => enqueuePort(st, msg), at);
+      if (incoming) st.queueAt(portArrival(st, msg), at);
       else enqueuePort(st, msg);
       return;
     }
@@ -4854,11 +4857,28 @@
     channelState: v => (v !== null && typeof v === "object" && channelPorts.get(v)) || null,
     portsBusy() {
       if (portPending.size) return "message for a port on its way";
-      if (remotePorts.size) return "port of another runtime or a worker";
-      for (const where of portWhere.values()) if (where !== "page") return "port of a worker";
-      // (task 355af: a page with workers is saved) a port whose other end is in a worker
-      for (const st of portRegistry.values()) if (portWorker(st.other) !== undefined) return "port of a worker";
+      if (remotePorts.size) return "port of another runtime";
+      // (task 355af) a port in a worker is saved, with where it is: portRoutes
+      for (const where of portWhere.values()) if (where !== "page" && !shared.workers.has(where)) return "port of a worker that ended";
       return null;
+    },
+    // (task 355af) where the ports are, as the page's hub knows (portWhere: [id, "page" or a worker's
+    // id]), and the ports a worker sent out to the hub (portShippedOut); for the loader, each set again
+    portRoutes: () => arrayFrom(portWhere.entries()),
+    portsShippedOut: () => arrayFrom(portShippedOut),
+    setPortRoute(id, where) {
+      if (typeof id !== "string" || (where !== "page" && !(typeof where === "number" && where >= 0))) throw new TypeError("checkpoint port route");
+      portWhere.set(id, where);
+    },
+    portMessageTask(v, json) {
+      const st = isPort(v) ? portStates.get(v) : undefined;
+      const msg = jsonParse(json);
+      if (!st || msg === null || typeof msg !== "object") throw new TypeError("checkpoint port message");
+      return portArrival(st, msg);
+    },
+    setPortShippedOut(id) {
+      if (typeof id !== "string" || !isWorker) throw new TypeError("checkpoint port route");
+      portShippedOut.add(id);
     },
     makePort(id, other, messages, enabled, shipped, closed) {
       if (typeof id !== "string" || typeof other !== "string" || (!shipped && portRegistry.has(id))) throw new TypeError("checkpoint port");

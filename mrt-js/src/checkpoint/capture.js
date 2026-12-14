@@ -341,7 +341,8 @@
         const fn = mrt instanceof Debugger.Object ? own(mrt, name) : undefined;
         return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
       };
-      realm.ports = { state: hook("portState"), live: hook("livePorts"), channel: hook("channelState"), busy: hook("portsBusy") };
+      realm.ports = { state: hook("portState"), live: hook("livePorts"), channel: hook("channelState"), busy: hook("portsBusy"),
+        routes: hook("portRoutes"), shippedOut: hook("portsShippedOut") };
     }
     const portHooks = realms[0].ports;
     const portStateObjects = new Set();
@@ -2201,6 +2202,27 @@
         saved.message = text;
         return true;
       }
+      // (a message for a port of this thread that came from another thread, the page's or a
+      // worker's: its port saved, its message plain data carrying no port)
+      const portScope = env.find("portMessage");
+      if (portScope) {
+        const message = portScope.getVariable("portMessage");
+        const st = portScope.getVariable("portSt");
+        const port = st instanceof Debugger.Object ? own(st, "port") : undefined;
+        if (!(message instanceof Debugger.Object) || !(port instanceof Debugger.Object) || !ids.has(port) ||
+            !portHooks.state || portHooks.state(port.unsafeDereference()) === null) {
+          throw new Error("port message");
+        }
+        if (!plainData(message, 0)) throw new Error("port message of data a checkpoint cannot save (task " + tasks.frames + ")");
+        const raw = message.unsafeDereference();
+        if (carriesPorts(raw)) throw new Error("port message carrying a port (task " + tasks.frames + ")");
+        const text = JSON.stringify(raw);
+        if (typeof text !== "string" || text.length > limits.string) throw new Error("port message");
+        saved.kind = "portMessage";
+        saved.port = ids.get(port);
+        saved.message = text;
+        return true;
+      }
       // (a window message, posted by a window of the page and not delivered yet: its envelope must be
       // plain data, its caller a window of the page)
       const windowScope = spec.worker ? null : env.find("windowMessage");
@@ -2480,10 +2502,21 @@
     // The live ports (task 5da5c), which the runtime's registry keeps whether the page holds them or not
     // (their listeners and queued messages are the page's); none may wait on a port on its way or
     // belong to another runtime or a worker.
+    // (task 355af) where the ports are (the page's hub: in a worker or here), and the ports a worker
+    // sent out to the hub, so that messages keep going where they went
+    let portRoutes = [];
+    let portsOut = [];
     if (portHooks.busy) {
       const busy = portHooks.busy();
       if (busy) throw new Error(busy + " (task " + tasks.frames + ")");
       for (const port of Array.from(portHooks.live())) reference(debuggee(port));
+      const name = id => typeof id === "string" && id.length > 0 && id.length <= limits.name;
+      portRoutes = portHooks.routes ? Array.from(portHooks.routes(), pair => Array.from(pair)) : [];
+      portsOut = portHooks.shippedOut ? Array.from(portHooks.shippedOut()) : [];
+      if (portRoutes.length > limits.entries || portsOut.length > limits.entries ||
+          !portRoutes.every(([id, where]) => name(id) && (where === "page" || Number.isSafeInteger(where))) || !portsOut.every(name)) {
+        throw new Error("port routes");
+      }
     }
     // Each window's roots (task 5da5c: the frames' too): its listeners, the globals and global lexical
     // bindings its page added, and its runtime's tables keyed by nodes.
@@ -2791,7 +2824,7 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules) },
+        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

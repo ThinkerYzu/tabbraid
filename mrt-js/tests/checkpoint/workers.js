@@ -12,8 +12,11 @@ var workersFixture = (() => {
     addEventListener("message", e => {
       seen.push(e.data.op);
       if (e.data.op === "bump") postMessage({ count: bump(e.data.n), seen: seen.filter(op => op === "bump").join(), label: self.state.label, name: self.name });
-      // (a port the page sent: kept, unused)
-      if (e.data.op === "port") self.port = e.ports[0];
+      // a port the page sent: kept; what comes on it is echoed back with the worker's count
+      if (e.data.op === "port") {
+        self.port = e.ports[0];
+        port.onmessage = m => port.postMessage({ echo: m.data, count });
+      }
     });
     postMessage({ ready: true });
   `;
@@ -27,5 +30,10 @@ var workersFixture = (() => {
   fx.terminated = new Worker(url("postMessage('never');"));
   fx.terminated.terminate();
   fx.bump = n => fx.worker.postMessage({ op: "bump", n });
+  // (task 355af) a channel whose second port is the worker's: what the page posts on the first comes back
+  fx.portLog = [];
+  fx.channel = new MessageChannel();
+  fx.channel.port1.onmessage = e => fx.portLog.push(JSON.stringify(e.data));
+  fx.worker.postMessage({ op: "port" }, [fx.channel.port2]);
   return fx;
 })();

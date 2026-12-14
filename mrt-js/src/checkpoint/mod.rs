@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 20;
+pub const FORMAT_VERSION: u64 = 21;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 16;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
@@ -231,6 +231,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (a port's state and object, which its closures keep: its delivery task's, its makePort's)
     ("bridge.js portSt", "ports"),
     ("bridge.js madePort", "ports"),
+    // (a worker's ports it sent out to the hub, saved as the graph's portsOut: task 355af)
+    ("bridge.js portShippedOut", "ports"),
     ("bridge.js portPending", "busy:message for a port on its way (task 355af)"),
     ("bridge.js shared.portPending", "busy:message for a port on its way (task 355af)"),
     ("bridge.js remotePorts", "busy:port of another runtime (task 355af)"),
@@ -251,6 +253,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (a window message's task, saved as a timer of its own kind: capture.js workerTask)
     ("bridge.js windowMessage", "workers"),
     ("bridge.js windowCaller", "workers"),
+    ("bridge.js portMessage", "ports"),
     ("bridge.js workerHooks", "rebuild"),
     ("bridge.js shared.nextWorkerTag", "save"),
     ("bridge.js nested", "busy:nested worker (task 355af)"),
@@ -3338,6 +3341,20 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
+    // (task 355af) where the ports are, [id, "page" or a worker's id], and the ports a worker sent out
+    let routes = graph["portRoutes"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let port_id = |id: &Value| id.as_str().is_some_and(|id| !id.is_empty() && id.len() <= MAX_NAME_BYTES);
+    for route in routes {
+        let pair = route.as_array().filter(|p| p.len() == 2 && port_id(&p[0])).ok_or_else(invalid)?;
+        if pair[1] != "page" && !pair[1].as_u64().is_some_and(|id| (id as usize) < MAX_WORKER_IDS) {
+            return Err(invalid());
+        }
+    }
+    let shipped = graph["portsOut"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    if !shipped.iter().all(port_id) {
+        return Err(invalid());
+    }
+
     // The page's timers (task e39c6): {next, list: [[id, saved]...]}, ids rising below `next`; each
     // a page function, a string handler's source, an animation frame's callback or AbortSignal.timeout's
     // signal, with its arguments and its times on the page's clock.
@@ -3387,6 +3404,14 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let worker = reference(&saved["worker"], &|t| t == types::OBJECT)?;
                 let item = saved["item"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
                 if !no_callback || records[worker].get("worker").is_none() || !item.is_some_and(|i| i.is_object()) || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 355af) a message for a saved port that came from another thread: its JSON
+            Some("portMessage") => {
+                let port = reference(&saved["port"], &|t| t == types::OBJECT)?;
+                let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
+                if !no_callback || records[port].get("port").is_none() || !message.is_some_and(|m| m.is_object()) || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

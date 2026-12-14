@@ -631,7 +631,18 @@ mod linux {
         assert_eq!(page.eval_number("__mrt.shared.timers.size", "driver"), 1.0, "the answer's task");
         assert_eq!(page.eval_number("workersFixture.log.length", "workers.js"), 0.0, "delivered before the save");
         assert!(page.eval("{ const fx = workersFixture; fx.inFlight = [fx.expected, fx.bumps]; fx.expected += 5; fx.bumps++; fx.bump(5); }", "workers.js"));
+        // a message on the port whose other end is the worker's: its task waits in the worker
+        assert!(page.eval("workersFixture.channel.port1.postMessage('in flight');", "workers.js"));
         page
+    }
+
+    /// The workers fixture's port to its worker: what the page posts on it comes back from the worker,
+    /// with the worker's count.
+    fn exchange_port(page: &mut Page) {
+        assert!(page.eval("{ const fx = workersFixture; fx.portLog.length = 0; fx.channel.port1.postMessage('ping'); }", "checkpoint-workers-verify"));
+        wait_for(page, "workersFixture.portLog.length === 1");
+        assert_eq!(page.eval_string("workersFixture.portLog[0]", "checkpoint-workers-verify"),
+            page.eval_string("JSON.stringify({ echo: 'ping', count: workersFixture.expected })", "checkpoint-workers-verify"));
     }
 
     /// Run the page's tasks, its workers' among them, until `condition` holds (at most 32 rounds).
@@ -674,6 +685,17 @@ mod linux {
             for _ in 0..4 {
                 run_due(page);
             }
+            // (and the message on the port to the worker: its echo, once. A port's messages and the
+            // worker's are of different task sources, whose order HTML leaves open: the echo has the
+            // count before the worker's message or after it)
+            wait_for(page, "workersFixture.portLog.length === 1");
+            assert_eq!(
+                page.eval_string(
+                    "{ const fx = workersFixture, d = JSON.parse(fx.portLog[0]); d.echo === 'in flight' && (d.count === fx.inFlight[0] || d.count === fx.expected) ? 'ok' : fx.portLog[0] }",
+                    "checkpoint-workers-verify"
+                ),
+                "ok"
+            );
             assert_eq!(
                 page.eval_string(
                     "{ const fx = workersFixture, [count, bumps] = fx.inFlight; const answer = (c, b) => JSON.stringify({ count: c, \
@@ -686,6 +708,7 @@ mod linux {
             );
         }
         exchange_worker(page, 3);
+        exchange_port(page);
         if !last {
             return;
         }
@@ -1462,18 +1485,16 @@ mod linux {
                      fx.other.onmessage = e => fx.otherLog.push(e.data); }}", url(text))
         };
         let cases: Vec<(String, Option<&str>, &str)> = vec![
-            // a port sent to the worker, in the message's task (the page's port table names it first)
-            ("{ const c = new MessageChannel(); workersFixture.port = c.port1; workersFixture.worker.postMessage({ op: 'port' }, [c.port2]); }".into(),
-             None, "port of a worker (task 355af)"),
             // another worker holding what a worker cannot be saved with (its own refusal, by name)
             (other("self.held = new BroadcastChannel('b'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "worker: unsupported JS state: BroadcastChannel"),
             // a module worker, a shared worker, a nested worker
             (other("postMessage(1);", "{ type: 'module' }"), Some("workersFixture.otherLog.length === 1"), "module worker (task 355af)"),
             (format!("workersFixture.shared = new SharedWorker({});", url("")), None, "shared worker (task 355af)"),
             (other("self.child = new Worker('data:text/javascript,'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "nested worker (task 355af)"),
-            // a port whose other end went to the worker
-            ("{ const c = new MessageChannel(); workersFixture.port = c.port1; workersFixture.worker.postMessage({ op: 'port' }, [c.port2]); }".into(),
-             Some("true"), "port of a worker"),
+            // a port whose other end went to a worker that ended since
+            (other("onmessage = e => { self.kept = e.ports[0]; postMessage(1); };", "{}") +
+             " { const c = new MessageChannel(); workersFixture.port = c.port1; workersFixture.other.postMessage(0, [c.port2]); }",
+             Some("workersFixture.otherLog.length === 1 && (workersFixture.other.terminate(), true)"), "port of a worker that ended (task 355af)"),
         ];
         for (setup, wait, expected) in cases {
             let mut page = workers_fixture();
@@ -2457,7 +2478,8 @@ mod linux {
             assert_eq!(changed("/workers/0/id", json!(3), false), "invalid worker");
             assert_eq!(changed("/workers", json!([workers[0], workers[0]]), false), "invalid worker");
             assert_eq!(changed("/workers/0/config", json!("[]"), false), "invalid worker");
-            let worker_object = workers[0]["graph"]["records"].as_array().unwrap().iter().position(|r| r["type"] == checkpoint::types::OBJECT).unwrap();
+            let worker_object = workers[0]["graph"]["records"].as_array().unwrap().iter()
+                .position(|r| r["type"] == checkpoint::types::OBJECT && r.get("port").is_none()).unwrap();
             let mut nested = workers[0]["graph"]["records"][worker_object].clone();
             nested["brand"] = records[live]["brand"].clone();
             nested["worker"] = json!([0, false, "w9"]);
@@ -2471,6 +2493,14 @@ mod linux {
             let plain = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT && r.get("worker").is_none()).unwrap();
             assert_eq!(changed("/graph/timers/list/0/1/worker", json!(plain), false), "invalid graph");
             assert_eq!(changed("/workers/0/graph/timers/list/0/1/message", json!("[1]"), false), "invalid graph");
+            // ports into the worker (stage 3): a route to no worker id, a port message for an object
+            // that is no port
+            let routes = image["graph"]["portRoutes"].as_array().unwrap();
+            assert!(routes.iter().any(|r| r[1] == 0), "a port in the worker: {routes:?}");
+            assert_eq!(changed("/graph/portRoutes/0/1", json!("worker"), false), "invalid graph");
+            let worker_timers = workers[0]["graph"]["timers"]["list"].as_array().unwrap();
+            let port_message = worker_timers.iter().position(|t| t[1]["kind"] == "portMessage").expect("the port message on its way");
+            assert_eq!(changed(&format!("/workers/0/graph/timers/list/{port_message}/1/port"), json!(worker_object), false), "invalid graph");
             // a worker's bootstrap that is not the one its new global makes
             assert_eq!(changed("/workers/0/bootstrap/base", json!("0000000000000000"), true), "invalid worker");
         }

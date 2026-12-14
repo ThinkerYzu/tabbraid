@@ -844,9 +844,13 @@
         saved.kind === "workerMessage" ? g.__mrt.workerMessageTask(saved.message) :
         saved.kind === "workerItem" ? g.__mrt.workerItemTask(cells[saved.worker], saved.item) :
         saved.kind === "windowMessage" ? g.__mrt.windowMessageTask(saved.message, saved.origins[0], saved.origins[1], value(saved.caller)) :
+        saved.kind === "portMessage" ? realmOf(records[saved.port]).__mrt.portMessageTask(cells[saved.port], saved.message) :
         value(saved.callback),
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   });
+  // (task 355af) where the ports are, as the page's hub knew, and the ports a worker sent out
+  for (const [id, where] of graph.portRoutes) globalThis.__mrt.setPortRoute(id, where);
+  for (const id of graph.portsOut) globalThis.__mrt.setPortShippedOut(id);
   // The ports' deliveries (task 5da5c): a started port with messages queued gets its next delivery task
   // again, after the saved timers.
   records.forEach((entry, id) => {
