@@ -311,6 +311,12 @@
     if (!brandEnv) throw new Error("runtime brands not found");
     const brandsRaw = brandEnv.getVariable("brands").unsafeDereference();
     // bridge.js's reader of a Blob's state (task e39c6); none on a page without the bridge
+    // (task b7da4) a Request's internal request: bridge.js's requestState
+    const requestStateRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "requestState") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && spec.runtime.files.includes(fn.script.url) ? fn.unsafeDereference() : null;
+    })();
     const blobStateRaw = (() => {
       const mrt = own(global, "__mrt");
       const fn = mrt instanceof Debugger.Object ? own(mrt, "blobState") : undefined;
@@ -645,6 +651,14 @@
           throw new Error("MessagePort state");
         }
         result.port = [id, other, messages, !!enabled, !!shipped, !!closed];
+      }
+      // a Request (task b7da4): its internal request, a plain object of the runtime's, made again
+      // through bridge.js's makeRequest and setRequestState
+      if (iface === "Request") {
+        const st = requestStateRaw ? requestStateRaw(object.unsafeDereference()) : null;
+        const ref = st === null ? null : value(debuggee(st));
+        if (!ref || ref[0] !== "r") throw new Error("Request without its internal request");
+        result.request = ref;
       }
       if (native && native.listeners) listRecord(["r", ids.get(object)], native);
       return result;

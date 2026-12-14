@@ -7,7 +7,8 @@
 // Headers, FormData with a File, the encoders, a decoder part way through a character, the queuing
 // strategies) and of those whose state is in the runtime's tables (DOMRect, DOMRectReadOnly,
 // DOMPoint, a DOMQuad and its points, a FileReader that read a Blob and one never used). It holds
-// the window's Performance (and its now), Navigator, Screen, Crypto and localStorage.
+// the window's Performance (and its now), Navigator, Screen, Crypto and localStorage, a Request,
+// one made from it, and a Response.
 var interfacesFixture = (() => {
   const streams = ReadableStream;
   const blob = new Blob(["h\u00e9llo"], { type: "text/plain" });
@@ -45,7 +46,11 @@ var interfacesFixture = (() => {
   reader.addEventListener("loadend", () => readerLog.push("loadend"));
   reader.readAsText(blob);
   const idleReader = new FileReader();
-  return { streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  // a Request (its state a private field) with headers and a body, one made from it, and a Response
+  const request = new Request("/api?x=1", { method: "post", headers: { "X-Req": "1" }, body: "payload", mode: "same-origin" });
+  const copy = new Request(request, { cache: "no-store" });
+  const response = new Response("{\"ok\":true}", { status: 201, statusText: "Made", headers: { "Content-Type": "application/json" } });
+  return { request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

@@ -671,9 +671,20 @@ mod linux {
         page
     }
 
-    /// Check the interfaces fixture on a page (interfaces_check.js).
-    fn verify_interfaces(page: &mut Page) {
-        assert!(page.eval(INTERFACES_CHECK, "checkpoint-interfaces-verify"), "interfaces check failed");
+    /// Check the interfaces fixture on a page (interfaces_check.js). With `last` (the last check of a
+    /// page), also read the request's and the response's bodies.
+    fn verify_interfaces(page: &mut Page, last: bool) {
+        assert!(page.eval(&format!("{{ const checkLast = {last};\n{INTERFACES_CHECK}\n}}"), "checkpoint-interfaces-verify"), "interfaces check failed");
+        if !last {
+            return;
+        }
+        for _ in 0..8 {
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' ? 1 : 0", "checkpoint-interfaces-verify") == 1.0 {
+                break;
+            }
+            run_due(page);
+        }
+        assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true");
     }
 
     /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
@@ -1170,7 +1181,7 @@ mod linux {
         // (a page's timer is saved since task e39c6; a task of the runtime's own is not)
         assert!(page.eval("globalThis.checkpointTimer = __mrt.queueTimeout(() => {}, 60000, true);", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
-        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task b7da4)".into()));
+        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task cdad1)".into()));
         assert_published(path, &published, "an ineligible save");
         assert!(page.eval("__mrt.cancelTask(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::FailBeforePublish)).unwrap_err();
@@ -1239,7 +1250,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task b7da4), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task cdad1 since b7da4; streams 3ccb9, animations 7858b), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -1251,20 +1262,22 @@ mod linux {
             ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
-            ("natives.held = new Response('x');", "runtime object Response (task b7da4)"),
+            // a Response's body read as a stream (task 3ccb9), an animation (task 7858b), matchMedia's stub
+            ("natives.held = new Response('x'); void natives.held.body;", "ReadableStream (task 3ccb9)"),
+            ("natives.held = document.body.animate([{ opacity: 0 }], 1000);", "(task 7858b)"),
+            ("natives.held = matchMedia('(min-width: 1px)');", "runtime function addListener (task cdad1)"),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
-            ("natives.held = document.fonts.check;", "runtime function check (task b7da4)"),
-            ("natives.held = new Request('http://localhost:8000/x');", "runtime object Request (task b7da4)"),
+            ("natives.held = document.fonts.check;", "runtime function check (task cdad1)"),
             // a sheet's cssRules, a scripted Proxy of the runtime's the page read (task a6bb2: no longer refused as a Proxy)
             (
                 "document.head.append(Object.assign(document.createElement('style'), { textContent: 'p {}' })); void document.styleSheets[0].cssRules;",
-                "runtime object CSSRuleList (task b7da4)",
+                "runtime object CSSRuleList (task cdad1)",
             ),
             // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
-            ("natives.held = new TaskController();", "runtime object TaskSignal (task b7da4)"),
-            // JS-written observers, idle callbacks and compression streams (task 80601, after b7da4)
+            ("natives.held = new TaskController();", "runtime object TaskSignal (task cdad1)"),
+            // JS-written observers, idle callbacks and compression streams (task 80601)
             ("natives.held = new CompressionStream('gzip');", "compression stream (task 80601)"),
             ("natives.held = new ResizeObserver(() => {});", "ResizeObserver (task 80601)"),
             ("natives.held = new IntersectionObserver(() => {});", "IntersectionObserver (task 80601)"),
@@ -1272,10 +1285,10 @@ mod linux {
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
-                "RadioNodeList over a runtime query (task b7da4)",
+                "RadioNodeList over a runtime query (task cdad1)",
             ),
             // a port sent to a window, its message not delivered yet (task 5da5c)
-            ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "pending runtime task (task b7da4)"),
+            ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "pending runtime task (task cdad1)"),
             // a frame removed: its window is closed, and stays (task 5da5c)
             ("const f = document.createElement('iframe'); document.body.append(f); f.remove();", "closed-window"),
             // an XSLT stylesheet whose next compile would load another (task 67c73)
@@ -1365,12 +1378,12 @@ mod linux {
             return [0; 4];
         }
         if page.eval_number("typeof interfacesFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
-            verify_interfaces(page);
+            verify_interfaces(page, false);
             // The census runs a minor collection; the shrinking full GC compacts.
             page.checkpoint_census(true).expect("minor GC census");
-            verify_interfaces(page);
+            verify_interfaces(page, false);
             page.shrink_gc();
-            verify_interfaces(page);
+            verify_interfaces(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("interfaces recapture");
             }
@@ -2759,7 +2772,7 @@ mod linux {
             }
             Some("capture-bridge-interfaces") => {
                 let mut page = interfaces_fixture();
-                verify_interfaces(&mut page);
+                verify_interfaces(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("interfaces save");
                 drop(page);

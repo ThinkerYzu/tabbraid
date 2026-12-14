@@ -45,4 +45,14 @@
   if (fx.perf !== performance || fx.now !== performance.now || typeof fx.now() !== "number") fail("performance");
   if (fx.nav !== navigator || fx.screen !== screen || fx.crypto !== crypto || fx.storage !== localStorage) fail("window attributes");
   if (fx.crypto.getRandomValues(new Uint8Array(4)).length !== 4) fail("crypto");
+  // the requests' internal requests and the response's state (bodies are read in the last check)
+  const rq = fx.request, cp = fx.copy, rs = fx.response;
+  if (!(rq instanceof Request) || rq.url !== "http://localhost:8000/api?x=1" || rq.method !== "POST" || rq.mode !== "same-origin") fail("Request " + rq.url);
+  if (rq.headers.get("x-req") !== "1" || rq.headers !== rq.headers || rq.cache !== "default") fail("Request headers");
+  if (!(cp instanceof Request) || cp.url !== rq.url || cp.method !== "POST" || cp.cache !== "no-store" || cp.headers.get("x-req") !== "1") fail("Request copy");
+  if (!(rs instanceof Response) || rs.status !== 201 || !rs.ok || rs.statusText !== "Made" || rs.headers.get("content-type") !== "application/json") fail("Response");
+  if (rs.bodyUsed || rq.bodyUsed) fail("bodies used");
+  if (typeof checkLast === "boolean" && checkLast) {
+    Promise.all([rq.text(), rs.json()]).then(([t, j]) => { fx.bodies = t + " " + j.ok; });
+  }
 }

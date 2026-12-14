@@ -1210,10 +1210,15 @@
   // an input Request's internal request, never its JS properties: YouTube's ad-blocker check
   // fetches new Request("data:...") with url, method and mode redefined on the instance, and
   // Firefox fetches the data: URL
-  let internalRequest;
+  let internalRequest, requestStateOf, setRequestState;
   class Request {
     #request;
-    static { internalRequest = r => r.#request; }
+    static {
+      internalRequest = r => r.#request;
+      // (a persistent checkpoint's, task b7da4: below)
+      requestStateOf = v => (v !== null && typeof v === "object" && #request in v ? v.#request : null);
+      setRequestState = (r, st) => { r.#request = st; };
+    }
     constructor(input, init = {}) {
       brand(this, Request);
       const inputReq = input instanceof Request ? input.#request : null;
@@ -9434,6 +9439,15 @@
     const impl = blobImplOf(v);
     if (!impl) return null;
     return [readBlobImpl(impl), impl.contentType, impl.isFile ? impl.name : undefined, impl.isFile ? impl.getLastModified() : 0];
+  };
+  // A persistent checkpoint's Requests (task b7da4, src/checkpoint): the internal request one holds,
+  // for the writer (null for anything that is no Request); a new Request, for the loader, which then
+  // gives it its saved internal request. Run no page code.
+  global.__mrt.requestState = requestStateOf;
+  global.__mrt.makeRequest = () => new Request("about:blank");
+  global.__mrt.setRequestState = (r, st) => {
+    if (requestStateOf(r) === null || st === null || typeof st !== "object") throw new TypeError("not a Request");
+    setRequestState(r, st);
   };
   global.__mrt.makeBlob = (bytes, type, name, lastModified) => {
     const memory = new MemoryBlobImpl(bytes, type);

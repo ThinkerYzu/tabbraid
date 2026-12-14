@@ -1,5 +1,5 @@
 //! Persistent page checkpoints: the opt-in entry point (tasks 797f5, ed86e, 4d3d8, c280b, 0f662, 994bc,
-//! 67c73, e39c6 and 5da5c).
+//! 67c73, e39c6, 5da5c and b7da4).
 //!
 //! [`save`] writes a paused page to a disk image and [`restore`] makes a page from one in a fresh
 //! process. Nothing in the runtime calls them: an embedder opts in per page by calling [`prepare`]
@@ -24,7 +24,8 @@
 //! loading the runtime, so it is not saved as a graph. The baseline fingerprints it, and a save
 //! checks every slot that changed or holds a page object against [`RUNTIME_RULES`]; the rules save
 //! some bindings, and the entries of the tables keyed by nodes (form state, element scroll offsets,
-//! sheet objects). The image also carries the Host's page state outside the arena (scroll offsets,
+//! sheet objects) and, since task b7da4, of the weak tables of the JS-written interfaces' objects
+//! (DOMRect, DOMPoint, FileReader). The image also carries the Host's page state outside the arena (scroll offsets,
 //! sheet generations, linked sheet text) and the tab's sessionStorage. Since task e39c6 it also
 //! carries the page's scheduled work and its holders: abort signals and controllers, the page's
 //! timers (kept on the page's clock, which restore moves to the saved time), mutation observers
@@ -70,8 +71,8 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
 /// window messages pending at the boundary, under one pause with the page (after task 5da5c).
 pub const FRAMES_TASK: &str = "355af";
 /// The task that saves the runtime's JS-written interface objects and the runtime state no rule
-/// covers.
-pub const RUNTIME_TASK: &str = "b7da4";
+/// covers (after task b7da4, which covered those its rules name).
+pub const RUNTIME_TASK: &str = "cdad1";
 /// The task that decides how a restored page resumes a pending promise, a suspended generator or an
 /// async function in flight (after task a6bb2).
 pub const RESUME_TASK: &str = "06b7b";
@@ -307,6 +308,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (the window's History is the path ["%History%"]; this one holds a page object only when the page
     // replaced the window's `history` accessor, so the walk saved it as an object)
     ("bridge.js pageHistory", "reject:History not reached through the window's history accessor"),
+    // the animations' state (task 7858b): the animations made, each animation's and effect's state
+    ("prelude.js animations", "reject:Animation (task 7858b)"),
+    ("prelude.js animationStates", "reject:Animation (task 7858b)"),
+    ("prelude.js effectStates", "reject:KeyframeEffect (task 7858b)"),
     // JS-written observers and idle callbacks (task 80601): an observer's state by observer; an idle
     // callback requested and not run yet. The next idle handle continues, so a handle the page kept
     // names no new request.
@@ -348,7 +353,7 @@ pub const MAX_WINDOWS: usize = 64;
 pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("EventTarget", "save"),
     // a sheet (its rules are in the arena), kept for its owner (task 0f662); its rule objects are a
-    // cache read again from the arena (a page that holds one is refused: CSSStyleRule, task b7da4)
+    // cache read again from the arena (a page that holds one is refused: CSSStyleRule, task cdad1)
     ("CSSStyleSheet", "save; omit _rules"),
     // a port (task 5da5c), with its state: made again by bridge.js's makePort for its id
     ("MessagePort", "save"),
@@ -365,6 +370,22 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("ByteLengthQueuingStrategy", "save"),
     // (an EventTarget whose state is in bridge.js's fileReaderStates, an "objects" table)
     ("FileReader", "save"),
+    // a Request, with its internal request (a private field); a Response, whose state is its own
+    // properties (a body read as a stream holds a ReadableStream, refused by its own name)
+    ("Request", "save"),
+    ("Response", "save"),
+    // the streams (task 3ccb9): each holds closures the runtime made for it, and one with a reader
+    // pending promises
+    ("ReadableStream", "ReadableStream (task 3ccb9)"),
+    ("ReadableStreamDefaultReader", "ReadableStreamDefaultReader (task 3ccb9)"),
+    ("ReadableStreamDefaultController", "ReadableStreamDefaultController (task 3ccb9)"),
+    ("WritableStream", "WritableStream (task 3ccb9)"),
+    ("WritableStreamDefaultWriter", "WritableStreamDefaultWriter (task 3ccb9)"),
+    ("WritableStreamDefaultController", "WritableStreamDefaultController (task 3ccb9)"),
+    ("TransformStreamDefaultController", "TransformStreamDefaultController (task 3ccb9)"),
+    // the animations (task 7858b): their state is in prelude.js's tables, and a running one's timers
+    ("Animation", "Animation (task 7858b)"),
+    ("KeyframeEffect", "KeyframeEffect (task 7858b)"),
     // Services refused for good (task 7cf87, DESIGN "External services in checkpoints"): an XHR's
     // request and response are the API process's; an event stream is a request that stays open;
     // other documents post to a BroadcastChannel while the page is saved (Gecko removes a page whose
@@ -676,7 +697,7 @@ pub const REGISTRY: &[TypeEntry] = &[
     // The census names the WindowProxy apart from the class it shares with scripted proxies.
     rebuild(17, "WindowProxy", Some(1)),
     // A scripted Proxy (task a6bb2) the walk reaches is saved; any other (the runtime's: a sheet's
-    // cssRules, the mirror's) refuses the page in the census (task b7da4).
+    // cssRules, the mirror's) refuses the page in the census (task cdad1).
     entry(types::PROXY, "Proxy", true, Policy::Save),
     // A page-compartment wrapper of another compartment's object. The census counts the writer's
     // debugger realm apart and refuses other origins' frames and workers, so one here is unexpected.
@@ -722,7 +743,7 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::MUTATION_RECORD, "MutationRecord", true, Policy::Save),
     entry(types::ABORT_SIGNAL, "AbortSignal", true, Policy::Save),
     entry(types::ABORT_CONTROLLER, "AbortController", true, Policy::Save),
-    // A codec is reachable only through a JS-written TransformStream (task b7da4). An unused or
+    // A codec is reachable only through a JS-written TransformStream (task 3ccb9). An unused or
     // finished one can be made again from its format and direction (task 80601); one with input
     // consumed and not flushed cannot (zlib's and Brotli's state is not exportable).
     reject(57, "CompressionAlgorithms", "compression stream (task 80601)"),
@@ -2043,7 +2064,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 // (task 1db3e) a module's import.meta, which its made module gives, each once
                 if let Some(meta) = record.get("meta") {
                     let index = meta.as_u64().filter(|&i| evaluated_module(i)).ok_or_else(invalid)?;
-                    if kind != types::OBJECT || realm != 0 || ["stamp", "brand", "port", "channel"].iter().any(|k| record.get(k).is_some()) ||
+                    if kind != types::OBJECT || realm != 0 || ["stamp", "brand", "port", "channel", "request"].iter().any(|k| record.get(k).is_some()) ||
                         !metas.insert(index)
                     {
                         return Err(invalid());
@@ -2068,6 +2089,18 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         return Err(invalid());
                     }
                     if p[4] == false && !port_ids.insert(p[0].as_str().unwrap().to_string()) {
+                        return Err(invalid());
+                    }
+                }
+                // (task b7da4) a Request's internal request: a plain object of its window, on a
+                // branded object
+                if let Some(request) = record.get("request") {
+                    let r = request.as_array().filter(|r| r.len() == 2 && r[0] == "r" && record.get("brand").is_some()).ok_or_else(invalid)?;
+                    let id = reference(&r[1], &|t| t == types::OBJECT)?;
+                    let st = &records[id];
+                    if ["brand", "port", "channel", "request", "stamp", "meta"].iter().any(|k| st.get(k).is_some()) ||
+                        realm_of(&st["realm"]).ok() != Some(realm) || record.get("port").is_some()
+                    {
                         return Err(invalid());
                     }
                 }

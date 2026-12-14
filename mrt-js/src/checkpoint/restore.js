@@ -110,7 +110,7 @@
     const g = realmOf(entry);
     switch (entry.type) {
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
-    case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : new g.Object();
+    case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() : new g.Object();
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: {
@@ -742,6 +742,8 @@
       setPrototypeOf(cell, branded);
       brand(cell);
     }
+    // a Request's internal request (task b7da4)
+    if (entry.request) realmOf(entry).__mrt.setRequestState(cell, value(entry.request));
     // a MessageChannel's ports (task 5da5c), kept by its window's bridge.js
     if (entry.channel) realmOf(entry).__mrt.makeChannel(cell, value(entry.channel[0]), value(entry.channel[1]));
     if ("proto" in entry && entry.proto[0] !== "d") {
