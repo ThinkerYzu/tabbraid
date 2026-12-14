@@ -258,6 +258,13 @@ mod linux {
               if (letter !== (b.lastLetter ? String.fromCharCode(b.lastLetter.charCodeAt(0) + 1) : "a")) fail("string iterator " + letter);
               if (key !== (b.lastKey ?? 0) + 1) fail("iterator over a typed array " + key);
               Object.assign(b, { lastIndex: index, lastLetter: letter, lastKey: key });
+              // private elements (task ad7a0, stage 3)
+              const a = b.account, sv = b.savings;
+              const sumOf = list => list.reduce((x, y) => x + y, 0);
+              if (a.deposit(1) !== "ann:" + sumOf(a.history())) fail("private fields and accessor");
+              if (!(sv instanceof Savings) || sv.label !== "savings" || sv.interest() !== "bob:" + sumOf(sv.history())) fail("derived private fields");
+              if (Account.count() !== 2 || Account.registry().get("ready") !== true || !Account.has(a) || !Account.has(sv) || Account.has({})) fail("static private fields and brands");
+              if (b.branded.reveal() !== "branded") fail("private method brand");
               const free = b.holder.bump();
               if (b.free !== undefined && free !== b.free + 1) fail("let beside const " + free);
               b.free = free;
@@ -1079,7 +1086,8 @@ mod linux {
         let published = std::fs::read(path).ok();
         let cases = [
             // JS state the realm walk cannot save yet, reached from a global (task ad7a0)
-            ("checkpointRoot.held = class { #secret = 1; };", "unsupported JS state: class with private elements (task ad7a0)"),
+            ("checkpointRoot.held = new (class { #s = 1; constructor(a = 1) {} })();",
+             "unsupported JS state: class with private elements whose constructor has default or destructured parameters (task ad7a0)"),
             ("checkpointRoot.held = class { [String(1)] = 1; };", "unsupported JS state: class field with a computed key (task ad7a0)"),
             ("checkpointRoot.held = (() => { const C = class { m() { return super.x; } }; const m = C.prototype.m; \
               delete C.prototype.m; checkpointRoot.c = C; return m; })();",
@@ -1087,7 +1095,8 @@ mod linux {
             ("checkpointRoot.held = new (class { #p = 1; m() { return () => this.#p; } })().m();",
              "unsupported JS state: closure using its class's private names (task ad7a0)"),
             ("checkpointRoot.held = (() => { const o = {}; class C { #x = 1; static make() { return new C(); } } \
-              const c = C.make(); Object.setPrototypeOf(c, o); return c; })();", "unsupported JS state: private field or method"),
+              const c = C.make(); Object.setPrototypeOf(c, o); return c; })();",
+             "unsupported JS state: private field or method of a class not on its prototype chain (task ad7a0)"),
             // (refused for good, task ad7a0)
             ("checkpointRoot.held = (function () { return () => arguments; })();", "unsupported JS state: arguments object of a call"),
             ("var held = { m() { return () => super.x; } }.m();",
@@ -1645,6 +1654,27 @@ mod linux {
         let mut past = image.clone();
         past["graph"]["records"][member]["index"] = json!(1000);
         rejects(&past, "invalid graph");
+        // (task ad7a0) a class the loader constructs must keep its stamping guards, and only a class
+        // with private elements may be saved as one
+        let account = records
+            .iter()
+            .position(|r| r["type"] == checkpoint::types::CLASS && r["source"].as_str().is_some_and(|t| t.starts_with("class Account")))
+            .unwrap();
+        let guarded = records[account]["source"].as_str().unwrap();
+        for (from, to) in [
+            ("if (globalThis.$mrtCheckpointStamping) return;", ""),
+            ("globalThis.$mrtCheckpointStamping ? void 0 : (0)", "(globalThis.ran = 1)"),
+            (" o.#balance = v[0];", " o.#balance = (globalThis.ran = 1);"),
+        ] {
+            assert!(guarded.contains(from), "{from}");
+            let mut unguarded = image.clone();
+            unguarded["graph"]["records"][account]["source"] = json!(guarded.replacen(from, to, 1));
+            rejects(&unguarded, "invalid function source");
+        }
+        let mut constructed = image.clone();
+        constructed["graph"]["records"][class]["derived"] = json!(true);
+        constructed["graph"]["records"][class]["statics"] = json!([]);
+        rejects(&constructed, "invalid function source");
         println!("tampered class and method texts were rejected");
 
         // Native reflectors, Attrs, factories, events, exceptions and listener lists across two

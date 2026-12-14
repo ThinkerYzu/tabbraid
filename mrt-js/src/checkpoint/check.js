@@ -7,7 +7,8 @@
 // function or arrow expression in the form restore.js embeds it, so evaluating it only makes the
 // function; a method's (task a6bb2) as an object literal of just that method, with the saved kind and
 // key, which is not computed but for the writer's placeholder string; a class's as classes.js reads it,
-// with the saved members. Returns "ok", "bootstrap" or "source".
+// with the saved members (and since task ad7a0 the saved `derived` of a class with private elements,
+// null for any other, which the loader then never constructs). Returns "ok", "bootstrap" or "source".
 //
 // bootstrapTable: the function in bootstrap.js; baseline: the fresh page's baseline; lazy, hashes:
 // the globals the source made after its baseline, in order, and their hashes; sources: the
@@ -24,11 +25,14 @@
       const fresh = bootstrapTable(dbg, global, seeds.concat(lazy), lazy).hashes;
       if (lazy.some(name => fresh[name] !== hashes[name])) return "bootstrap";
     }
-    for (const [source, kind, key] of sources) {
-      // (a class, task a6bb2: text whose evaluation runs no page code, with the saved members)
+    for (const [source, kind, key, derived] of sources) {
+      // (a class, task a6bb2: text whose evaluation runs no page code, with the saved members; one
+      // with private elements, task ad7a0, is also safe to construct while the loader stamps, and is
+      // saved as derived or not as its text says)
       if (kind === "class") {
         const members = classes.members(source);
         if (!members || JSON.stringify(members) !== JSON.stringify(key)) return "source";
+        if ((members.privates ? members.privates.derived : null) !== derived) return "source";
         continue;
       }
       let program;

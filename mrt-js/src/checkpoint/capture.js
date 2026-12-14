@@ -482,10 +482,11 @@
     // A native object's prototype is ["d"] when it is the one the loader's maker gives it, which
     // may have no path (an interface without a global name).
     function common(object, type, native, skip) {
-      // (a page's private fields and methods are not saved, task a6bb2; the runtime's makers make
-      // their own again: a Blob's bytes, a branded object's)
-      if (type !== types.blob && object.getOwnPrivateProperties().length && brandOf(object) === undefined) {
-        throw later("private field or method");
+      // (a page's private fields and methods are saved for a plain object only, which its classes
+      // stamp again: task ad7a0; the runtime's makers make their own again: a Blob's bytes, a branded
+      // object's)
+      if (type !== types.blob && type !== types.object && object.getOwnPrivateProperties().length && brandOf(object) === undefined) {
+        throw later("private field or method of an object no class made");
       }
       const proto = native && native.defaultProto && object.proto === debuggee(native.defaultProto) ? ["d"] : value(object.proto);
       return { type, proto, extensible: object.isExtensible(), props: properties(object, native, skip) };
@@ -566,6 +567,9 @@
       if (brand === undefined) {
         if (native && native.listeners) throw later("listener list of an object no EventTarget made");
         const result = common(object, types.object);
+        // (task ad7a0) an instance of classes with private elements: stamped again by them
+        const stamp = stampOf(object);
+        if (stamp) result.stamp = stamp;
         // a MessageChannel (task 5da5c): its two ports, which its window's bridge.js keeps for it
         const hooks = realmOf(object).ports;
         const ports = hooks.channel ? hooks.channel(object.unsafeDereference()) : null;
@@ -597,6 +601,59 @@
       }
       if (native && native.listeners) listRecord(["r", ids.get(object)], native);
       return result;
+    }
+
+    // The private elements of an instance (task ad7a0): [[class record, its private field values]...]
+    // for the classes with private elements on its prototype chain, base-most first, which the loader
+    // constructs it with; null for none. Its private names (the engine lists an instance's base class
+    // first, each class's accessors before its fields) must be those classes' instance elements.
+    const privateClasses = new Map();
+    function stampOf(object) {
+      const chain = [];
+      for (let p = object.proto; p instanceof Debugger.Object; p = p.proto) {
+        const desc = p.getOwnPropertyDescriptor("constructor");
+        const ctor = desc && desc.value;
+        if (!(ctor instanceof Debugger.Object) || !ctor.isClassConstructor || !ctor.script || isRuntimeScript(ctor.script) ||
+            own(ctor, "prototype") !== p) {
+          continue;
+        }
+        if (!privateClasses.has(ctor)) {
+          const rewritten = classes.rewrite(Function.prototype.toString.call(ctor.unsafeDereference()));
+          privateClasses.set(ctor, rewritten.privates || null);
+        }
+        if (privateClasses.get(ctor)) chain.unshift([ctor, privateClasses.get(ctor)]);
+      }
+      const names = object.getOwnPrivateProperties();
+      if (!chain.length) {
+        if (names.length) throw later("private field or method of a class not on its prototype chain");
+        return null;
+      }
+      // (no instance: a subclass's prototype object, or one made by Object.create, has none of its
+      // classes' private names; one whose classes have only private methods shows none, and is taken
+      // as an instance unless it is a class's prototype object)
+      const ownCtor = object.getOwnPropertyDescriptor("constructor");
+      const isPrototype = ownCtor && ownCtor.value instanceof Debugger.Object && ownCtor.value.isClassConstructor &&
+        own(ownCtor.value, "prototype") === object;
+      if (!names.length && (isPrototype || chain.some(([, privates]) => privates.elements.length))) return null;
+      let at = 0;
+      const stamp = chain.map(([ctor, privates]) => {
+        const mine = names.slice(at, at + privates.elements.length);
+        at += privates.elements.length;
+        const sorted = list => list.slice().sort().join(" ");
+        if (sorted(mine.map(name => name.description)) !== sorted(privates.elements)) {
+          throw later("private elements that are not those of its classes");
+        }
+        const values = privates.fields.map(field => {
+          const desc = object.getOwnPropertyDescriptor(mine.find(name => name.description === field));
+          if (!desc || !("value" in desc)) throw later("private field " + field);
+          return value(desc.value);
+        });
+        const ref = value(ctor);
+        if (ref[0] !== "r") throw later("private elements of a class");
+        return [ref[1], values];
+      });
+      if (at !== names.length) throw later("private elements that are not those of its classes");
+      return stamp;
     }
 
     // A Blob or File (task e39c6): its bytes, type, and a File's name and date, made again by
@@ -1262,6 +1319,18 @@
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       const result = { type: types.class, source: rewritten.source, members: rewritten.members, env, strict, prototype: null,
         proto: value(object.proto), extensible: object.isExtensible(), props: null };
+      // (task ad7a0) a class with private elements: whether it is derived, and its static private
+      // fields' values, which its helper assigns again
+      if (rewritten.privates) {
+        result.derived = rewritten.privates.derived;
+        const names = object.getOwnPrivateProperties();
+        result.statics = rewritten.privates.statics.map(field => {
+          const name = names.find(n => n.description === field);
+          const desc = name && object.getOwnPropertyDescriptor(name);
+          if (!desc || !("value" in desc)) throw later("static private field " + field);
+          return value(desc.value);
+        });
+      }
       const proto = own(object, "prototype");
       const ref = proto instanceof Debugger.Object && !proto.isProxy ? value(proto) : null;
       // (its record may still be in the making: its type is checked once the walk is done)
@@ -1302,6 +1371,8 @@
       if (source.length > limits.source) throw new Error("function source too long");
       const rewritten = classes.rewrite(source);
       if (rewritten.error) throw later(rewritten.error);
+      // (whose static private fields the walk cannot read: task ad7a0)
+      if (rewritten.privates) throw later("method of a class with private elements the page does not hold");
       const index = rewritten.offsets.indexOf(script.sourceStart - span[0]);
       if (index < 0) throw later("class member");
       const { outer } = classScopes(object.environment, source, null);

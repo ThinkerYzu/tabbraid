@@ -42,6 +42,7 @@
   const symbolFor = Symbol.for, makeSymbol = Symbol, makeBigInt = BigInt;
   const transfer = ArrayBuffer.prototype.transfer;
   const resize = ArrayBuffer.prototype.resize;
+  const construct = Reflect.construct;
   // The windows (task 5da5c): realm 0 this one, realm i + 1 frame window i (its WindowProxy), made
   // again by the Rust loader before this runs; each with its own natives, which make their objects in
   // its realm. A record names its realm when it is not 0.
@@ -301,6 +302,37 @@
     cells[id] = take(isStatic ? cls : getOwnPropertyDescriptor(cls, "prototype").value, kind, key);
   });
 
+  // (task ad7a0) Instances of classes with private elements, constructed again by those classes while
+  // each window's globalThis.$mrtCheckpointStamping is set, which their rewritten text checks so that
+  // no constructor body or field initializer runs (classes.js): the base-most class constructs it when
+  // it has no heritage; each derived one stamps it through its constructor's super(), which a loader
+  // function returning the object stands for during that call.
+  if (records.some(entry => entry.stamp)) {
+    for (const g of realmGlobals) defineProperty(g, "$mrtCheckpointStamping", { value: true, configurable: true });
+    records.forEach((entry, id) => {
+      if (!entry.stamp) return;
+      let object = cells[id];
+      entry.stamp.forEach(([cls], i) => {
+        const made = cells[cls];
+        if (!records[cls].derived) {
+          if (i !== 0) throw new Error("bad stamp");
+          object = construct(made, [], made);
+          return;
+        }
+        const parent = getPrototypeOf(made);
+        const target = object;
+        setPrototypeOf(made, function () { return target; });
+        try {
+          construct(made, [], made);
+        } finally {
+          setPrototypeOf(made, parent);
+        }
+      });
+      cells[id] = object;
+    });
+    for (const g of realmGlobals) delete g.$mrtCheckpointStamping;
+  }
+
   // Proxies, bound functions and settled promises (task a6bb2), in the order their targets and
   // values need, before the native objects that may take them. Every object they take is still as
   // pass one made it, with no property or prototype of the page's yet, so no trap, getter or `then`
@@ -533,6 +565,20 @@
     }
   });
 
+  // (task ad7a0) The private fields' saved values, by each class's helpers, before pass two replaces
+  // the classes' own properties (the helpers among them).
+  const helperOf = (made, name) => {
+    const desc = getOwnPropertyDescriptor(made, name);
+    if (!desc || typeof desc.value !== "function") throw new Error("bad class");
+    return desc.value;
+  };
+  records.forEach((entry, id) => {
+    if (entry.type === types.class && entry.statics) helperOf(cells[id], "$mrtCheckpointStatic").call(cells[id], entry.statics.map(value));
+    if (entry.stamp) {
+      for (const [cls, values] of entry.stamp) helperOf(cells[cls], "$mrtCheckpointPrivate").call(cells[cls], cells[id], values.map(value));
+    }
+  });
+
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {
     const f = kind === "d" ? b : flags;
@@ -557,7 +603,8 @@
     }
     // (an error's own properties are the saved ones only: task a6bb2; so are a class's, its
     // prototype's and a home object's, which the program made with its members)
-    if (entry.type === types.error || entry.type === types.class || madeByProgram.has(id)) {
+    // (and a stamped instance's, whose classes' construction defined their public fields: task ad7a0)
+    if (entry.type === types.error || entry.type === types.class || madeByProgram.has(id) || entry.stamp) {
       for (const key of [...getOwnPropertyNames(cell), ...getOwnPropertySymbols(cell)]) delete cell[key];
     }
     if (entry.props) for (const property of entry.props) define(cell, property);

@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 16;
+pub const FORMAT_VERSION: u64 = 17;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 13;
 /// The task that adds the JS classes and function forms the writer refuses.
@@ -1915,6 +1915,24 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         match kind {
             types::OBJECT | types::ARRAY => {
                 with_object(record)?;
+                // (task ad7a0) an instance of classes with private elements: [class, field values] in
+                // chain order, base-most first; only the first may be a class without heritage
+                if let Some(stamp) = record.get("stamp") {
+                    let stamp = stamp.as_array().filter(|s| !s.is_empty() && s.len() <= MAX_ENTRIES && kind == types::OBJECT)
+                        .ok_or_else(invalid)?;
+                    for (i, entry) in stamp.iter().enumerate() {
+                        let pair = entry.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+                        let class = reference(&pair[0], &|t| t == types::CLASS)?;
+                        let derived = records[class]["derived"].as_bool().ok_or_else(invalid)?;
+                        let values = pair[1].as_array().filter(|v| v.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                        if (i > 0 && !derived) || realm_of(&records[class]["realm"]).ok() != Some(realm) {
+                            return Err(invalid());
+                        }
+                        for v in values {
+                            value(v, false)?;
+                        }
+                    }
+                }
                 // an object a JS-written interface made: the prototype it was branded with
                 if let Some(brand) = record.get("brand") {
                     if kind != types::OBJECT {
@@ -2359,7 +2377,20 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         return Err(invalid());
                     }
                 }
-                sources.push(json!([source, "class", members]));
+                // (task ad7a0: and whether it has private elements, `derived` then, which the check
+                // matches against its text: the loader constructs only such a class)
+                sources.push(json!([source, "class", members, record.get("derived").cloned().unwrap_or(Value::Null)]));
+                // (task ad7a0) a class with private elements: whether it is derived, and the values of
+                // its static private fields
+                if let Some(derived) = record.get("derived") {
+                    let statics = record["statics"].as_array().filter(|s| s.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    if !derived.is_boolean() {
+                        return Err(invalid());
+                    }
+                    for v in statics {
+                        value(v, false)?;
+                    }
+                }
                 let strict = record["strict"].as_bool().ok_or_else(invalid)?;
                 if !record["env"].is_null() {
                     let env = reference(&record["env"], &|t| t == types::ENVIRONMENT)?;

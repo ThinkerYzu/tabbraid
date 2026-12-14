@@ -144,3 +144,31 @@ builtins.letters.next();
 builtins.letters.next();
 builtins.overTyped = new Uint8Array(64).keys();
 builtins.overTyped.next();
+// Private elements (task ad7a0, stage 3): fields, an accessor, methods and static fields of a base
+// and a derived class, a static field initialized with an object, and a class with only a private
+// method, whose instances carry only its brand.
+class Account {
+  #balance = 0;
+  #log = [];
+  static #count = 0;
+  static #registry = new Map([["ready", true]]);
+  constructor(owner) { this.owner = owner; Account.#count++; }
+  get #summary() { return this.owner + ":" + this.#balance; }
+  #record(n) { this.#log.push(n); }
+  deposit(n) { this.#balance += n; this.#record(n); return this.#summary; }
+  history() { return this.#log.slice(); }
+  static count() { return Account.#count; }
+  static registry() { return Account.#registry; }
+  static has(o) { return #balance in o; }
+}
+class Savings extends Account {
+  #rate;
+  label = "savings";
+  constructor(owner, rate) { super(owner); this.#rate = rate; }
+  interest() { return this.deposit(this.#rate); }
+}
+builtins.account = new Account("ann");
+builtins.account.deposit(5);
+builtins.savings = new Savings("bob", 2);
+builtins.savings.interest();
+builtins.branded = new (class Brand { #secret() { return "branded"; } reveal() { return this.#secret(); } })();

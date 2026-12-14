@@ -12,7 +12,19 @@
 // members(source): for text rewrite() made, the members [static, kind, key] in order (kind "method",
 // "get" or "set"; the constructor is the class itself and not listed), or null when evaluating the
 // text could run page code: a heritage other than `null`, a computed key other than a placeholder,
-// a static initializer, a static block with statements, a private name, or anything else.
+// a static initializer, a static block with statements, or anything else.
+//
+// Private elements (task ad7a0): a class with any is made so the loader can construct its instances
+// again without running page code, with globalThis.$mrtCheckpointStamping set: each instance field
+// initializer E becomes `globalThis.$mrtCheckpointStamping ? void 0 : (E)`, an explicit constructor
+// (whose parameters must be plain names) starts with `if (globalThis.$mrtCheckpointStamping) return;`
+// (`{ super(); return; }` in a derived class), static private fields lose their initializers, and
+// two static methods are appended: $mrtCheckpointPrivate(o, v), which assigns the instance private
+// fields of `o` from `v` in order, and $mrtCheckpointStatic(v), the static ones of the class.
+// rewrite() returns them as `privates`: {fields, statics, elements, derived}, the instance private
+// fields, the static private fields, the instance private names (accessors and fields, as the engine
+// lists them on an instance) and whether the class had a heritage; members() accepts exactly these
+// shapes and returns the same `privates` on its result's `privates` property.
 (() => {
   const PLACEHOLDER = "$mrtCheckpointKey";
 
@@ -37,6 +49,17 @@
   const isStatic = (source, start) => /(^|[^\w$])static\s*$/.test(source.slice(0, start));
 
   const keyOf = name => name.type === "Identifier" ? name.name : name.type === "Literal" ? String(name.value) : null;
+  const FLAG = "globalThis.$mrtCheckpointStamping";
+  const HELPERS = ["$mrtCheckpointPrivate", "$mrtCheckpointStatic"];
+  // (the helpers' text, from the private field names)
+  const helpers = (fields, statics) => " static [\"" + HELPERS[0] + "\"](o, v) {" + fields.map((name, i) => " o." + name + " = v[" + i + "];").join("") +
+    " } static [\"" + HELPERS[1] + "\"](v) {" + statics.map((name, i) => " this." + name + " = v[" + i + "];").join("") + " } ";
+  // Whether the class expression declares a private name.
+  const hasPrivate = expression => expression.body.some(member => member.name && member.name.type !== "ComputedName" &&
+    String(keyOf(member.name)).startsWith("#"));
+  // Whether `node` is the stamping flag's test, `globalThis.$mrtCheckpointStamping`.
+  const isFlag = node => node && node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" &&
+    node.object.name === "globalThis" && node.property.type === "Identifier" && node.property.name === "$mrtCheckpointStamping";
 
   function rewrite(source) {
     const parsed = parse(source);
@@ -49,11 +72,29 @@
     }
     const offsets = [];
     let placeholders = 0;
+    // (task ad7a0) a class with private elements: what its instances and the class itself hold
+    const stamped = hasPrivate(expression);
+    const privates = { fields: [], statics: [], elements: [], derived: !!expression.superClass };
+    const accessors = [];
     for (const member of expression.body) {
       if (member.type === "ClassMethod") {
         const key = member.name.type === "ComputedName" ? null : keyOf(member.name);
-        if (key !== null && key.startsWith("#")) return { error: "class with private elements" };
-        if (key === "constructor" && !member.static && member.kind === "method") continue;
+        if (key !== null && key.startsWith("#")) {
+          // (a private method or accessor: made by the class, an instance's by its construction)
+          if (!member.static && member.kind !== "method" && !accessors.includes(key)) accessors.push(key);
+          continue;
+        }
+        if (key === "constructor" && !member.static && member.kind === "method") {
+          if (stamped) {
+            const fn = member.body;
+            if (fn.params.some(p => p.type !== "Identifier") || (fn.rest && fn.rest.type !== "Identifier") || fn.defaults.some(d => d)) {
+              return { error: "class with private elements whose constructor has default or destructured parameters" };
+            }
+            const at = offset(fn.body.loc.start) + 1;
+            edits.push([at, at, " if (" + FLAG + ") " + (privates.derived ? "{ super(); return; }" : "return;")]);
+          }
+          continue;
+        }
         if (member.name.type === "ComputedName") edits.push([...range(member.name), "[\"" + PLACEHOLDER + placeholders++ + "\"]"]);
         else if (key === null) return { error: "class member " + member.name.type };
         // (a member's script starts at its parameters, after the name)
@@ -61,16 +102,32 @@
       } else if (member.type === "ClassField") {
         if (member.name.type === "ComputedName") return { error: "class field with a computed key" };
         const key = keyOf(member.name);
-        if (key === null || key.startsWith("#")) return { error: key === null ? "class field " + member.name.type : "class with private elements" };
-        if (member.init && isStatic(source, offset(member.loc.start))) edits.push([offset(member.name.loc.end), offset(member.loc.end), ""]);
+        if (key === null) return { error: "class field " + member.name.type };
+        const isStaticField = isStatic(source, offset(member.loc.start));
+        if (key.startsWith("#")) (isStaticField ? privates.statics : privates.fields).push(key);
+        if (member.init && isStaticField) edits.push([offset(member.name.loc.end), offset(member.loc.end), ""]);
+        // (an instance field's initializer runs at construction: not while the loader stamps)
+        else if (member.init && stamped) {
+          const [start, end] = [offset(member.init.loc.start), offset(member.init.loc.end)];
+          edits.push([start, start, FLAG + " ? void 0 : ("], [end, end, ")"]);
+        }
       } else if (member.type === "StaticClassBlock") {
         edits.push([...range(member), "static {}"]);
       } else {
         return { error: "class member " + member.type };
       }
     }
+    if (stamped) {
+      privates.elements = accessors.concat(privates.fields);
+      // (the helpers go before the class body's closing brace)
+      const end = offset(expression.loc.end) - 1;
+      if (source[end] !== "}") return { error: "class source" };
+      edits.push([end, end, helpers(privates.fields, privates.statics)]);
+    }
     let text = source;
-    for (const [start, end, replacement] of edits.sort((a, b) => b[0] - a[0])) text = text.slice(0, start) + replacement + text.slice(end);
+    // (edits at one place apply in the order made: sorted stably, last place first)
+    edits.forEach((edit, i) => edit.push(i));
+    for (const [start, end, replacement] of edits.sort((a, b) => b[0] - a[0] || b[3] - a[3])) text = text.slice(0, start) + replacement + text.slice(end);
     const listed = members(text);
     if (!listed || listed.length !== offsets.length) return { error: "class source" };
     // (a member defined twice: the first is gone from the class, and cannot be found again)
@@ -82,7 +139,8 @@
       }
       seen.add(slot + " " + kind);
     }
-    return { source: text, members: listed, offsets };
+    if (stamped && JSON.stringify(listed.privates) !== JSON.stringify(privates)) return { error: "class source" };
+    return { source: text, members: listed, offsets, privates: stamped ? privates : null };
   }
 
   function members(source) {
@@ -92,31 +150,82 @@
     if (expression.superClass && !(expression.superClass.type === "Literal" && expression.superClass.value === null)) return null;
     const list = [];
     let placeholders = 0;
+    // (task ad7a0) a class with private elements: the shapes rewrite() gives it, and its helpers
+    const stamped = hasPrivate(expression);
+    const privates = { fields: [], statics: [], elements: [], derived: !!expression.superClass };
+    const accessors = [];
+    const helpersSeen = [];
+    const isVoid = node => node && node.type === "UnaryExpression" && node.operator === "void" && node.argument.type === "Literal" &&
+      node.argument.value === 0;
     for (const member of expression.body) {
       if (member.type === "ClassMethod") {
         let key;
         if (member.name.type === "ComputedName") {
           const inner = member.name.name;
+          const helper = stamped && inner && inner.type === "Literal" ? HELPERS.indexOf(inner.value) : -1;
+          if (helper >= 0) {
+            if (!member.static || member.kind !== "method" || helpersSeen.includes(helper)) return null;
+            helpersSeen.push(helper);
+            continue;
+          }
           if (!inner || inner.type !== "Literal" || inner.value !== PLACEHOLDER + placeholders++) return null;
           key = inner.value;
         } else {
           key = keyOf(member.name);
         }
-        if (key === null || key.startsWith("#") || !["method", "get", "set"].includes(member.kind)) return null;
-        if (key === "constructor" && !member.static && member.kind === "method") continue;
+        if (key === null || !["method", "get", "set"].includes(member.kind)) return null;
+        if (key.startsWith("#")) {
+          if (!member.static && member.kind !== "method" && !accessors.includes(key)) accessors.push(key);
+          continue;
+        }
+        if (key === "constructor" && !member.static && member.kind === "method") {
+          if (stamped && !stampedConstructor(member.body, privates.derived)) return null;
+          continue;
+        }
         list.push([!!member.static, member.kind, key]);
       } else if (member.type === "ClassField") {
         if (member.name.type !== "Identifier" && member.name.type !== "Literal") return null;
         const key = keyOf(member.name);
-        if (key === null || key.startsWith("#")) return null;
-        if (member.init && isStatic(source, offset(member.loc.start))) return null;
+        if (key === null) return null;
+        const isStaticField = isStatic(source, offset(member.loc.start));
+        if (member.init && isStaticField) return null;
+        if (key.startsWith("#")) (isStaticField ? privates.statics : privates.fields).push(key);
+        // (an instance field of a class with private elements: its initializer does not run while
+        // the loader stamps)
+        if (member.init && stamped && !(member.init.type === "ConditionalExpression" && isFlag(member.init.test) &&
+            isVoid(member.init.consequent))) {
+          return null;
+        }
       } else if (member.type === "StaticClassBlock") {
         if (!Array.isArray(member.body) ? member.body.body.length : member.body.length) return null;
       } else {
         return null;
       }
     }
+    if (stamped) {
+      privates.elements = accessors.concat(privates.fields);
+      // the helpers, exactly as rewrite() wrote them for these fields
+      const helpersText = helpers(privates.fields, privates.statics);
+      if (helpersSeen.length !== 2 || !source.includes(helpersText)) return null;
+      const end = offset(expression.loc.end) - 1;
+      if (source.slice(end - helpersText.length, end) !== helpersText) return null;
+      list.privates = privates;
+    }
     return list;
+  }
+
+  // Whether a constructor of a class with private elements does nothing while the loader stamps
+  // (task ad7a0): plain parameters, and first `if (FLAG) return;`, or `{ super(); return; }` in a
+  // derived class.
+  function stampedConstructor(fn, derived) {
+    if (fn.params.some(p => p.type !== "Identifier") || (fn.rest && fn.rest.type !== "Identifier") || fn.defaults.some(d => d)) return false;
+    const first = fn.body.type === "BlockStatement" && fn.body.body[0];
+    if (!first || first.type !== "IfStatement" || !isFlag(first.test) || first.alternate) return false;
+    const isReturn = node => node && node.type === "ReturnStatement" && !node.argument;
+    if (!derived) return isReturn(first.consequent);
+    const block = first.consequent.type === "BlockStatement" && first.consequent.body;
+    return !!block && block.length === 2 && block[0].type === "ExpressionStatement" && block[0].expression.type === "CallExpression" &&
+      block[0].expression.callee.type === "Super" && block[0].expression.arguments.length === 0 && isReturn(block[1]);
   }
 
   return { rewrite, members };
