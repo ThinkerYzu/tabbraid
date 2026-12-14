@@ -198,6 +198,7 @@ unsafe extern "C" {
         secure: i32,
         isolated: i32,
     ) -> i32;
+    fn mrt_js_checkpoint_close_window(js: *mut MrtJs, i: usize) -> i32;
     fn mrt_js_checkpoint_fixture_members(js: *mut MrtJs) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
@@ -576,6 +577,12 @@ impl Page {
                 i32::from(window.isolated),
             ) != 0
         }
+    }
+
+    /// Close frame window `i` of a restored page again (task 355af), as removing its frame closed it on
+    /// the source. False when it is no open frame window.
+    pub(crate) fn checkpoint_close_window(&mut self, i: usize) -> bool {
+        unsafe { mrt_js_checkpoint_close_window(self.js, i) != 0 }
     }
 
     /// A test aid: define `checkpointFixtureMember(interface, name)`, which returns a node member's

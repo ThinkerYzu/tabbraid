@@ -757,6 +757,8 @@ mod linux {
     /// a navigation the driver is asked for with the page's entries (`navigate`, refused here).
     fn verify_history(page: &mut Page, last: bool) {
         assert!(page.eval(HISTORY_CHECK, "checkpoint-history-verify"), "history check failed");
+        // (task 355af) the operator's frame policy script is installed in this process, by its bridge
+        assert_eq!(page.eval_string("JSON.stringify(__mrt.framePolicySetupError)", "checkpoint-history-verify"), "\"\"", "frame policy");
         if !last {
             return;
         }
@@ -821,6 +823,15 @@ mod linux {
     /// document, and the removed frame's window is closed.
     fn verify_frames(page: &mut Page, last: bool) {
         assert!(page.eval(FRAMES_CHECK, "checkpoint-frames-verify"), "frames check failed");
+        // (task 355af) the removed frame's window: closed, not among the frames, its realm's function runs
+        assert_eq!(
+            page.eval_string(
+                "{ const fx = framesFixture; JSON.stringify([fx.gone.closed, frames.length, fx.gone !== frames[0] && fx.gone !== frames[1], fx.goneFn(), \
+                   fx.goneFn instanceof Function]) }",
+                "checkpoint-frames-verify"
+            ),
+            "[true,2,true,7,false]"
+        );
         if !last {
             return;
         }
@@ -1086,6 +1097,9 @@ mod linux {
         let mut env: Value = serde_json::from_str(ENV).unwrap();
         if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("history")) {
             env["httpViewer"] = json!(true);
+            // (task 355af) with the operator's frame policy script installed: its realm is the
+            // process's, which the restored process makes again from its own configuration
+            env["framePolicyScript"] = json!("let decisions = 0; function decide(facts) { decisions++; return 'load'; }");
             if mode.starts_with("capture") {
                 env["navigation"] = json!({ "referrer": "", "type": 0, "history": { "entries": [HISTORY_EARLIER, BRIDGE_URL], "index": 1 } });
             }
@@ -1416,8 +1430,6 @@ mod linux {
             // a port sent to a window, its message not delivered yet (task 5da5c; saved without the port
             // since task 355af)
             ("const c = new MessageChannel(); natives.held = c; postMessage('x', '*', [c.port2]);", "window message carrying a port (task 355af)"),
-            // a frame removed: its window is closed, and stays (task 5da5c)
-            ("const f = document.createElement('iframe'); document.body.append(f); f.remove();", "closed-window"),
             // an XSLT stylesheet whose next compile would load another (task 67c73)
             (
                 "const ns = 'http://www.w3.org/1999/XSL/Transform'; const xsl = new DOMParser().parseFromString(\
@@ -2476,7 +2488,9 @@ mod linux {
             let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
             let windows = image["windows"].as_array().unwrap();
             let frames = image["graph"]["frames"].as_array().unwrap();
-            assert_eq!((windows.len(), frames.len()), (2, 2), "frame windows");
+            assert_eq!((windows.len(), frames.len()), (3, 3), "frame windows");
+            // (task 355af) the removed frame's window, closed
+            assert_eq!(windows.iter().map(|w| w["closed"] == true).collect::<Vec<_>>(), [false, false, true], "closed window");
             assert_eq!((frames[0]["url"].as_str(), frames[0]["name"].as_str()), (Some("about:srcdoc"), Some("renamed")));
             let records = image["graph"]["records"].as_array().unwrap();
             let in_realm = |realm: u64| records.iter().filter(|r| r["realm"] == realm).count();
@@ -2509,7 +2523,7 @@ mod linux {
                 let path = dir.0.join("frames-changed.json");
                 std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
                 // (an image refused before the bridge loads asks the driver nothing)
-                let early = pointer.starts_with("/graph") || pointer == "/windows";
+                let early = pointer.starts_with("/graph") || pointer == "/windows" || pointer.ends_with("/closed");
                 let line = if early { run("restore", &path, None) } else { run_driven("restore", &path, None) };
                 assert!(!line.trim().starts_with('['), "{pointer}: {line}");
                 line.lines().last().unwrap_or_default().trim().to_string()
@@ -2517,14 +2531,14 @@ mod linux {
             let function = records.iter().position(|r| r["type"] == checkpoint::types::FUNCTION && r["realm"] == 1).unwrap();
             let page_object = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT && r.get("realm").is_none()).unwrap();
             // a realm past the frames, an explicit page realm, a frame function's scope of the page's realm
-            assert_eq!(changed(&format!("/graph/records/{page_object}/realm"), json!(3)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{page_object}/realm"), json!(4)), "invalid graph");
             assert_eq!(changed(&format!("/graph/records/{page_object}/realm"), json!(0)), "invalid graph");
             if !records[function]["env"].is_null() {
                 let env = records[function]["env"].as_u64().unwrap();
                 assert_eq!(changed(&format!("/graph/records/{env}/realm"), Value::Null), "invalid graph");
             }
             // a path into a frame that is not there; a window list that does not match the frames
-            assert_eq!(changed("/graph/globals", json!([["x", "d", ["i", ["%Window%"], 3], 7]])), "invalid graph");
+            assert_eq!(changed("/graph/globals", json!([["x", "d", ["i", ["%Window%"], 4], 7]])), "invalid graph");
             assert_eq!(changed("/windows", json!([windows[0]])), "invalid image");
             // a frame window whose frame is not a frame element, or whose document is not a document
             let doc = windows[0]["doc"].clone();
@@ -2542,6 +2556,8 @@ mod linux {
             let message = timers.iter().position(|t| t[1]["kind"] == "windowMessage").unwrap();
             assert_eq!(changed(&format!("/graph/timers/list/{message}/1/caller"), json!(["i", ["%Object.prototype%"]])), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{message}/1/message"), json!("\"x\"")), "invalid graph");
+            // (task 355af) a window's closed flag that is no boolean
+            assert_eq!(changed("/windows/2/closed", json!(1)), "invalid image");
             // the frames swapped: each window's bootstrap hash is checked against the window made
             assert_eq!(changed("/windows/0/base", json!("0000000000000000")), "incompatible bootstrap");
         }

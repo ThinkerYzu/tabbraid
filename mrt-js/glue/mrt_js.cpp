@@ -10895,7 +10895,7 @@ struct FixtureCensus {
 static const char* CheckpointWindowsRefusal(MrtJs* js) {
   JS::Compartment* page = JS::GetCompartment(*js->global);
   for (auto& w : js->windows) {
-    if (w.closed) return "closed-window";
+    // (a closed frame window, which a page may hold: saved and closed again since task 355af)
     if (!w.frame) return "root-window";
     if (JS::GetCompartment(*w.global) != page) return "cross-origin-window";
     JSObject* proxy = js::ToWindowProxyIfWindow(*w.global);
@@ -10996,6 +10996,14 @@ int mrt_js_checkpoint_open_window(MrtJs* js, uint32_t doc, uint32_t initial_doc,
     mrt_dom_window_document_changed(js->host, w->doc, doc);
     w->doc = doc;
   }
+  return 1;
+}
+
+// (task 355af) Close frame window `i` again on a restored page, as removing its frame did on the
+// source (CloseWindow: its document's window closed, the frames in it closed, its windowClosed hook).
+int mrt_js_checkpoint_close_window(MrtJs* js, size_t i) {
+  if (js->worker || i >= js->windows.size() || js->windows[i].closed || !js->windows[i].frame) return 0;
+  CloseWindow(i);
   return 1;
 }
 

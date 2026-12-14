@@ -36,6 +36,13 @@ globalThis.framesFixture = (() => {
     fixture.channel.port1.onmessage = e => log.push("p1:" + e.data);
     win.postMessage("take", "*", [fixture.channel.port2]);
     fixture.waiting = new MessageChannel();
+    // (task 355af) a frame removed: its window, closed, which the page still holds, with a function of
+    // its realm
+    const gone = document.createElement("iframe");
+    document.body.append(gone);
+    fixture.gone = gone.contentWindow;
+    fixture.goneFn = gone.contentWindow.eval("(function seven() { return 7; })");
+    gone.remove();
     // window messages (task 355af): the page's to itself, the frame's to the page
     addEventListener("message", e => {
       if (typeof e.data === "string" && e.data.startsWith("win")) log.push(e.data + ":" + (e.source === (e.data === "win-up" ? win : window)));

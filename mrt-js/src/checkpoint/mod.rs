@@ -50,9 +50,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 19;
+pub const FORMAT_VERSION: u64 = 20;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 15;
+pub const REGISTRY_VERSION: u64 = 16;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -759,7 +759,11 @@ pub const REGISTRY: &[TypeEntry] = &[
     rebuild(19, "CustomElementRegistry", Some(1)),
     // The writer's own debugger realm: holds no page state.
     rebuild(20, "MrtDebuggerGlobal", None),
-    reject(21, "MrtFramePolicyGlobal", "frame policy realm (task 355af)"),
+    // (task 355af) The operator's frame policy realm: a global of the process, in a compartment of
+    // its own, which a page's bridge installs from the embedder's env before any page code runs. The
+    // restored process installs its own from its configuration; what the script kept between
+    // decisions is the operator's, not the page's, and starts again.
+    rebuild(21, "MrtFramePolicyGlobal", None),
     reject(22, "DedicatedWorkerGlobalScope", "worker (task 355af)"),
     reject(23, "SharedWorkerGlobalScope", "shared worker (task 355af)"),
     // Collections, element maps and CSS declarations (task 0f662): made again for their node and
@@ -1224,7 +1228,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
         "windows": windows.iter().zip(&captured.window_hashes).map(|(w, hash)| json!({
             "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
-            "isolated": w.isolated, "base": hash,
+            "isolated": w.isolated, "base": hash, "closed": w.closed,
         })).collect::<Vec<_>>(),
         // (task 355af) the live workers by id, each with what started it and its own state; the
         // length of the page's worker list, whose ended ids stay taken
@@ -1509,6 +1513,11 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         if result["applied"] != true {
             return Err(Error::Rejected("incompatible runtime state"));
         }
+        // (task 355af) a closed window is closed again, as its frame's removal closed it: before the
+        // next window is made, which may be the same frame element's new one
+        if window.closed && !page.checkpoint_close_window(i) {
+            return Err(Error::Rejected("invalid frame window"));
+        }
     }
     if !image.lexicals.is_empty() && !page.eval(&format!("let {};", image.lexicals.join(", ")), "checkpoint-restore") {
         return Err(Error::Rejected("invalid graph"));
@@ -1689,7 +1698,8 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
             doc: node("doc")?,
             frame: node("frame")?,
             initial_doc: node("initialDoc")?,
-            closed: false,
+            // (task 355af) a frame window the page's frame removal closed
+            closed: w["closed"].as_bool().ok_or(Rejected("invalid image"))?,
             secure: w["secure"].as_bool().ok_or(Rejected("invalid image"))?,
             isolated: w["isolated"].as_bool().ok_or(Rejected("invalid image"))?,
             creation: 0,
