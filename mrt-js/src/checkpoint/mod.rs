@@ -53,9 +53,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 24;
+pub const FORMAT_VERSION: u64 = 25;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 18;
+pub const REGISTRY_VERSION: u64 = 19;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -100,6 +100,8 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 ///     (capture.js) and put back by tables.js; their places are entries of the listener lists
 ///   timers: the timer queue (task e39c6), the page's timers saved as the graph's `timers`
 ///     (capture.js) and put back by prelude.js's restoreTimers
+///   remote: the frames whose documents run in other runtimes and the proxies of their windows (task
+///     64af4), saved as the graph's `remoteFrames` and RemoteWindow records (capture.js)
 ///   history: the session history (task 0f663): the document's URL and the entries, saved per window
 ///     as the graph's `history` through bridge.js's historyState (capture.js) and put back by its
 ///     restoreHistory
@@ -195,6 +197,33 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js crossView", "rebuild"),
     // (task 64af4) the driver's answers of each origin's site, asked again of the restoring driver
     ("bridge.js shared.sites", "rebuild"),
+    // (task 64af4) a window's frames whose documents run in other runtimes, by the driver's id, and
+    // its proxies of their windows (and of a frame runtime's embedder): the graph's remoteFrames and
+    // the RemoteWindow records, which bridge.js's restoreRemoteFrame and remoteWindow fill again
+    ("bridge.js crossFrames", "remote"),
+    ("bridge.js crossFrameSizes", "remote"),
+    ("bridge.js crossFrameOf", "remote"),
+    ("bridge.js crossOriginFaces", "remote"),
+    ("bridge.js crossOriginWindows", "remote"),
+    ("bridge.js crossOriginTargets", "remote"),
+    ("bridge.js crossOriginWindowsHeld", "remote"),
+    ("bridge.js shared.crossFrameOwners", "remote"),
+    ("bridge.js shared.crossFrames", "remote"),
+    ("bridge.js remoteTarget", "remote"),
+    ("bridge.js remoteProxy", "remote"),
+    // the root windows this runtime runs, by their embedders' frame ids: the graph's rootWindows,
+    // which bridge.js's restoreRootWindow (becomeRootFrame) fills again
+    ("bridge.js shared.rootWindows", "remote"),
+    ("bridge.js rootFrameId", "remote"),
+    // (task 64af4) a frame runtime's role, which its embedder gives it again on restore (realsite
+    // --frame: becomeFrameRuntime)
+    ("bridge.js isFrameRuntime", "rebuild"),
+    ("bridge.js shared.frameProcess", "rebuild"),
+    // (each frame element's count of document loads: it drops an open queued before a newer load,
+    // and a save refuses a queued open as a runtime task)
+    ("bridge.js crossFrameLoads", "rebuild"),
+    // (a frame of another runtime still loading holds the window's load: refused by remoteFrameState)
+    ("bridge.js crossFrameUnblocks", "busy:frame of another runtime still loading (task 64af4)"),
     ("bridge.js shared.realms", "rebuild"),
     ("prelude.js realmCount", "rebuild"),
     ("bridge.js shared.realmCount", "rebuild"),
@@ -412,6 +441,8 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
 
 /// The most frame windows an image may have (task 5da5c).
 pub const MAX_WINDOWS: usize = 64;
+/// The largest driver id of a frame of another runtime (task 64af4).
+pub const MAX_FRAME_ID: u64 = 1 << 40;
 
 /// Rules for a worker's runtime state (task 355af), over [`RUNTIME_RULES`]. A worker's state is
 /// compared with the baseline it recorded before its script was loaded; `workerStart` then set what
@@ -716,6 +747,10 @@ pub mod types {
     /// crossOriginView proxy): the viewer is the record's realm, `target` the realm of the window it
     /// shows. Made again by the viewer's bridge.js (windowView), as the C++ layer asks for it.
     pub const CROSS_ORIGIN_VIEW: u16 = 75;
+    /// (task 64af4) A window's proxy of a window of another runtime (bridge.js's crossOriginWindow):
+    /// `target` the driver's id of the frame, or "parent" (a frame runtime's embedder). Made again by
+    /// the record realm's bridge.js (remoteWindow).
+    pub const REMOTE_WINDOW: u16 = 76;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -775,6 +810,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::LIST_ITERATOR, "ListIterator", false, Policy::Save),
     // (task 64af4) a cross-origin view, a scripted Proxy of the runtime's, counted as "Proxy"
     entry(types::CROSS_ORIGIN_VIEW, "CrossOriginView", false, Policy::Save),
+    // (task 64af4) a proxy of a window of another runtime, a scripted Proxy of the runtime's
+    entry(types::REMOTE_WINDOW, "RemoteWindow", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -1131,6 +1168,7 @@ fn record_types() -> Value {
     let builtins = json!({
         "proxy": types::PROXY,
         "view": types::CROSS_ORIGIN_VIEW,
+        "remote": types::REMOTE_WINDOW,
         "symbol": types::SYMBOL,
         "typed": types::TYPED_ARRAY,
         "dataView": types::DATA_VIEW,
@@ -1287,6 +1325,8 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         "windows": windows.iter().zip(&captured.window_hashes).map(|(w, hash)| json!({
             "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
             "isolated": w.isolated, "base": hash, "closed": w.closed, "proxy": w.proxy, "creation": w.creation,
+            // (task 64af4) a root window's viewport; null for a frame's window
+            "viewport": w.viewport.map(|(width, height)| json!([width, height])),
         })).collect::<Vec<_>>(),
         // (task 355af) the live workers by id, each with what started it and its own state; the
         // length of the page's worker list, whose ended ids stay taken
@@ -1762,9 +1802,18 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
     let mut windows = Vec::new();
     for w in listed {
         let node = |key: &str| w[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 1).ok_or(Rejected("invalid image"));
+        // (task 64af4) a root window: no frame element (0), and its viewport
+        let viewport = match &w["viewport"] {
+            Value::Null => None,
+            v => {
+                let size = |i: usize| v.get(i).and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| (1..=100_000).contains(n));
+                Some((size(0).ok_or(Rejected("invalid image"))?, size(1).ok_or(Rejected("invalid image"))?))
+            }
+        };
         let window = crate::CheckpointWindow {
             doc: node("doc")?,
-            frame: node("frame")?,
+            frame: if viewport.is_some() && w["frame"] == 0 { 0 } else { node("frame")? },
+            viewport,
             initial_doc: node("initialDoc")?,
             // (task 355af) a frame window the page's frame removal closed
             closed: w["closed"].as_bool().ok_or(Rejected("invalid image"))?,
@@ -1779,6 +1828,13 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
         };
         let base = w["base"].as_str().filter(|b| b.len() == 16).ok_or(Rejected("invalid image"))?.to_string();
         windows.push((window, base));
+    }
+    // (task 64af4) the open root windows are those the graph lists, by realm (validate_graph checked
+    // each entry)
+    let listed_roots: HashSet<u64> = graph["rootWindows"].as_array().map_or(HashSet::new(), |r| r.iter().filter_map(|e| e[1].as_u64()).collect());
+    let open_roots: HashSet<u64> = windows.iter().enumerate().filter(|(_, (w, _))| w.frame == 0 && !w.closed).map(|(i, _)| i as u64 + 1).collect();
+    if listed_roots != open_roots {
+        return Err(Rejected("invalid image"));
     }
     let graph = serde_json::to_string(graph).unwrap();
     Ok(Image {
@@ -2720,6 +2776,12 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     return Err(invalid());
                 }
             }
+            // (task 64af4) a window of another runtime: the driver's id of its frame, or "parent"
+            types::REMOTE_WINDOW => {
+                if record["target"] != "parent" && !record["target"].as_u64().is_some_and(|id| id <= MAX_FRAME_ID) {
+                    return Err(invalid());
+                }
+            }
             // JS built-ins (task a6bb2)
             types::SYMBOL => text(&record["description"], MAX_STRING_BYTES, true)?,
             types::PROXY => {
@@ -3471,6 +3533,30 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     if !shipped.iter().all(port_id) {
         return Err(invalid());
     }
+    // (task 64af4) the frames whose documents run in other runtimes: [the driver's id, the frame
+    // element's node record, its size, the realm of the window that opened it], each id once
+    let remote = graph["remoteFrames"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut remote_ids = HashSet::new();
+    for entry in remote {
+        let e = entry.as_array().filter(|e| e.len() == 4).ok_or_else(invalid)?;
+        e[0].as_u64().filter(|&id| id <= MAX_FRAME_ID && remote_ids.insert(id)).ok_or_else(invalid)?;
+        let el = e[1].as_array().filter(|r| r.len() == 2 && r[0] == "r").and_then(|r| r[1].as_u64()).ok_or_else(invalid)?;
+        if (el as usize) >= count || types_of[el as usize] != types::NODE {
+            return Err(invalid());
+        }
+        e[2].as_array().filter(|s| s.len() == 2 && s.iter().all(|n| n.as_f64().is_some_and(|n| (0.0..=1e6).contains(&n)))).ok_or_else(invalid)?;
+        e[3].as_u64().filter(|&realm| realm <= frame_count).ok_or_else(invalid)?;
+    }
+    // (task 64af4) the root windows: [the driver's frame id, a frame window's realm, its context],
+    // each id and realm once
+    let roots = graph["rootWindows"].as_array().filter(|r| r.len() <= MAX_WINDOWS).ok_or_else(invalid)?;
+    let (mut root_ids, mut root_realms) = (HashSet::new(), HashSet::new());
+    for entry in roots {
+        let e = entry.as_array().filter(|e| e.len() == 3).ok_or_else(invalid)?;
+        e[0].as_u64().filter(|&id| id <= MAX_FRAME_ID && root_ids.insert(id)).ok_or_else(invalid)?;
+        e[1].as_u64().filter(|&realm| realm >= 1 && realm <= frame_count && root_realms.insert(realm)).ok_or_else(invalid)?;
+        e[2].as_str().filter(|c| c.len() <= MAX_NAME_BYTES).ok_or_else(invalid)?;
+    }
 
     // The page's timers (task e39c6): {next, list: [[id, saved]...]}, ids rising below `next`; each
     // a page function, a string handler's source, an animation frame's callback or AbortSignal.timeout's
@@ -3529,6 +3615,14 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let port = reference(&saved["port"], &|t| t == types::OBJECT)?;
                 let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
                 if !no_callback || records[port].get("port").is_none() || !message.is_some_and(|m| m.is_object()) || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 64af4) a message of another runtime, as the driver handed it over (JSON), and
+            // whether it arrived (its dispatch is queued) or not yet
+            Some("frameMessage") => {
+                let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
+                if !no_callback || !message.is_some_and(|m| m.is_object()) || !saved["arrived"].is_boolean() || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

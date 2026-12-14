@@ -115,6 +115,8 @@
       entry.nestedWorker ? g.__mrt.makeNestedWorker(...entry.nestedWorker) : new g.Object();
     // (task 64af4) a window's cross-origin view of another window, as its bridge.js makes it
     case types.view: return g.__mrt.windowView(realmGlobals[entry.target]);
+    // (task 64af4) a window's proxy of a window of another runtime
+    case types.remote: return g.__mrt.remoteWindow(entry.target);
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: {
@@ -848,8 +850,14 @@
         saved.kind === "workerItem" ? g.__mrt.workerItemTask(cells[saved.worker], saved.item) :
         saved.kind === "windowMessage" ? g.__mrt.windowMessageTask(saved.message, saved.origins[0], saved.origins[1], value(saved.caller)) :
         saved.kind === "portMessage" ? realmOf(records[saved.port]).__mrt.portMessageTask(cells[saved.port], saved.message) :
+        // (task 64af4) a message of another runtime, routed again when it runs
+        saved.kind === "frameMessage" ? g.__mrt.frameMessageTask(saved.message, saved.arrived) :
         value(saved.callback),
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+  // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
+  for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
+  // (task 64af4) the root windows, under their embedders' frame ids
+  for (const [frame, realm, context] of graph.rootWindows) globalThis.__mrt.restoreRootWindow(frame, realmGlobals[realm], context);
   });
   // (task 355af) the hub's nested workers, registered again under their ids
   for (const [tag, id, parent, ended] of graph.nestedWorkers) globalThis.__mrt.restoreNested(tag, id, parent, ended);

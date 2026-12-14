@@ -523,6 +523,12 @@ impl Host {
 
     /// A frame window's document `doc` was made (the window of frame element `frame`, or a root window
     /// when `frame` is NONE, laid out at `size`): it gets its layout.
+    /// (task 64af4) A root window's viewport (a window with no frame element, laid out at its frame's
+    /// size in its embedder's runtime): what a checkpoint makes it again at.
+    pub(crate) fn root_viewport(&self, doc: NodeId) -> Option<(i32, i32)> {
+        self.shells.get(&doc).filter(|s| s.frame == NONE).and_then(|s| s.viewport)
+    }
+
     pub fn window_opened(&mut self, doc: NodeId, frame: NodeId, size: (i32, i32)) {
         let viewport = if frame == NONE { Some(size) } else { None };
         let mut shell = PresShell::new(frame, viewport);

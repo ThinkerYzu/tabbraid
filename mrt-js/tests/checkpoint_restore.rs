@@ -57,6 +57,18 @@ mod linux {
     const FRAMES_CHECK: &str = include_str!("checkpoint/frames_check.js");
     const WORKERS: &str = include_str!("checkpoint/workers.js");
     const WORKERS_CHECK: &str = include_str!("checkpoint/workers_check.js");
+    /// The remote frames fixture (task 64af4): a frame of another site, whose document the test's
+    /// driver runs nowhere: it answers frameOpen with REMOTE_ID, and the test hands over the frame's
+    /// load and messages (each message's data an envelope of bridge.js's codec, REMOTE_ANSWER(n)).
+    const REMOTE: &str = include_str!("checkpoint/remote.js");
+    const REMOTE_ID: u64 = 7;
+    /// The root window the remote frames fixture runs (task 64af4): a frame of another runtime's page,
+    /// of this runtime's site, opened here by the driver under ROOT_ID. It counts its embedder's
+    /// messages and answers each with the count, through its `parent`.
+    const ROOT_ID: u64 = 9;
+    const ROOT_OPEN: &str = "{ kind: 'open', frame: 9, html: \"<p>root</p><script>var got = 0; const up = parent;\
+         addEventListener('message', e => { got++; up.postMessage({ root: got, ask: e.data.ask, same: e.source === up }, '*'); });<\\/script>\",\
+         origin: 'http://localhost:8000', secure: false, isolated: false, width: 320, height: 200, url: 'http://localhost:8000/root.html', name: 'rooty' }";
     /// The other-origin frames fixture (task 64af4): its setup, and the document the test's driver
     /// gives its same-site frame of another origin (frameContext).
     const XORIGIN: &str = include_str!("checkpoint/xorigin.js");
@@ -609,6 +621,74 @@ mod linux {
         page
     }
 
+    /// Hand page `page` a message of the remote frame, as the driver does: `data` the frame's message.
+    fn remote_message(page: &mut Page, message: &str) {
+        let script = format!(
+            "{{ const now = performance.now(); __mrt.takeStep({{ ok: {{ messages: [{message}].map(m => Object.assign({{ from: {REMOTE_ID}, origin: 'http://other.test', time: now }}, m)) }} }}); }}"
+        );
+        assert!(page.eval(&script, "driver"), "takeStep threw");
+    }
+
+    /// The remote frames fixture (task 64af4) on a bridge page (`run_driven`): its frame opened in
+    /// another runtime and loaded, one exchange with it, then the frame's next message handed over and
+    /// not delivered at the save.
+    fn remote_fixture() -> Page {
+        let mut page = Page::new(Dom::parse(FRAMES_HTML));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(REMOTE, "remote.js"));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 300, 50);
+        remote_message(&mut page, "{ kind: 'load' }");
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert!(page.eval("remote.arm(); remote.check(); remote.ask(1);", "remote.js"));
+        remote_message(&mut page, &format!("{{ data: {} }}", remote_answer(1)));
+        // the root window opened, and asked once
+        remote_message(&mut page, ROOT_OPEN);
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        remote_message(&mut page, &root_ask(1));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        // a message each for the page and the root window, not arrived at the save
+        remote_message(&mut page, &format!("{{ data: {} }}", remote_answer(2)));
+        remote_message(&mut page, &root_ask(2));
+        page
+    }
+
+    /// The root window's embedder's message `n`.
+    fn root_ask(n: u32) -> String {
+        format!("{{ from: 'parent', to: {ROOT_ID}, origin: 'http://localhost:8000', data: {{ d: ['o', 0, {{ ask: {n} }}], t: [] }} }}")
+    }
+
+    /// The envelope of the remote frame's answer `n` (bridge.js's codec, as frameMessage carries it).
+    fn remote_answer(n: u32) -> String {
+        format!("{{ d: ['o', 0, {{ answer: {n} }}], t: [] }}")
+    }
+
+    /// Check the remote frames fixture (task 64af4); with `last`, the message waiting at the save
+    /// delivered once, then one more exchange.
+    fn verify_remote(page: &mut Page, last: bool) {
+        assert!(page.eval("remote.check();", "checkpoint-remote-verify"), "remote check failed");
+        if !last {
+            return;
+        }
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert!(page.eval("remote.ask(3);", "checkpoint-remote-verify"));
+        remote_message(page, &format!("{{ data: {} }}", remote_answer(3)));
+        remote_message(page, &root_ask(3));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert_eq!(page.eval_string("remote.log.join('|')", "checkpoint-remote-verify"), REMOTE_LOG);
+    }
+    /// What the remote frames fixture's page received after three exchanges.
+    const REMOTE_LOG: &str = "load|from far {\"answer\":1} http://other.test true|from far {\"answer\":2} http://other.test true|\
+         from far {\"answer\":3} http://other.test true";
+
     /// The other-origin frames fixture (task 64af4) on a bridge page (`run_driven`): its frames loaded
     /// and armed, one exchange with each, then a message to each not delivered at the save.
     fn xorigin_fixture() -> Page {
@@ -1093,6 +1173,7 @@ mod linux {
         match (request["op"].as_str(), request["call"].as_str()) {
             (Some("env"), _) => json!({ "ok": env }),
             // (task 64af4) the other-origin frames fixture's same-site frame, and its data: frame
+            (Some("frameOpen"), _) => json!({ "ok": { "id": REMOTE_ID } }),
             (Some("site"), _) if request["url"].as_str().is_some_and(|url| url.starts_with("http://localhost:")) => json!({ "ok": "http://localhost" }),
             (Some("frameContext"), _) if request["url"] == ALPHA_URL => json!({ "ok": { "ctx": "mrt-ctx-0", "url": ALPHA_URL,
                 "body": ALPHA_HTML, "type": "text/html", "origin": "http://localhost:8001", "secure": false, "isolated": false } }),
@@ -1239,7 +1320,8 @@ mod linux {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let reply = api.as_deref_mut().and_then(|api| api.call(&request)).or_else(|| module_reply(&request, mode))
                     .unwrap_or_else(|| driver_reply(&request, &env));
-                if matches!(request["op"].as_str(), Some("navigate" | "mirror")) {
+                if std::env::var_os("DEBUG_REQ").is_some() && request["op"] == "frameMessage" { eprintln!("REQ {line}"); }
+                if matches!(request["op"].as_str(), Some("navigate" | "mirror" | "frameMessage" | "frameOpen" | "frameClose")) {
                     logged.push(request);
                 }
                 writeln!(input, "{reply}").and_then(|()| input.flush()).unwrap();
@@ -1622,6 +1704,16 @@ mod linux {
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
     /// restored page there after one click.
     fn verify_restored(page: &mut Page, recapture: Option<&Path>) -> [usize; 4] {
+        if page.eval_number("typeof remote === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_remote(page, false);
+            page.checkpoint_census(true).expect("minor GC census");
+            page.shrink_gc();
+            verify_remote(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("remote recapture");
+            }
+            return [0; 4];
+        }
         if page.eval_number("typeof xorigin === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             verify_xorigin(page, false);
             page.checkpoint_census(true).expect("minor GC census");
@@ -1934,6 +2026,89 @@ mod linux {
         let restored = |output: String| -> [usize; 4] {
             serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
         };
+        // A frame whose document runs in another runtime (task 64af4) across two fresh-process
+        // restores. CHECKPOINT_ONLY=remote runs only this part.
+        {
+            let first = dir.0.join("remote.json");
+            let next = dir.0.join("remote-next.json");
+            let (line, source_sent) = run_logged("capture-bridge-remote", &first, None, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            let (restored, _) = run_logged("restore", &first, Some(&next), None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let (restored, sent) = run_logged("restore", &next, None, None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            // the source opened the frame once and posted to it once; the last restore opened none
+            // and posted its message to the same frame
+            let ops = |log: &[Value], op: &str| log.iter().filter(|r| r["op"] == op).cloned().collect::<Vec<_>>();
+            assert_eq!(ops(&source_sent, "frameOpen").len(), 1, "frame opened once");
+            let summary = |log: &[Value]| -> Vec<String> {
+                ops(log, "frameMessage").iter().map(|m| format!("{}/{}:{}", m["to"], m["frame"], m["data"]["d"][2])).collect()
+            };
+            // the page's message to its frame; the root window's answer to its embedder
+            assert_eq!(summary(&source_sent), [r#"7/null:{"n":1}"#, r#""parent"/9:{"ask":1,"root":1,"same":true}"#]);
+            assert!(ops(&sent, "frameOpen").is_empty(), "a restore opens no frame");
+            // after the last restore: the root window's answer to the message waiting at the save, then
+            // the page's and the root window's next ones, the root window's count going on
+            assert_eq!(summary(&sent), [r#""parent"/9:{"ask":2,"root":2,"same":true}"#, r#"7/null:{"n":3}"#,
+                r#""parent"/9:{"ask":3,"root":3,"same":true}"#]);
+            let posted = ops(&sent, "frameMessage");
+            assert_eq!(posted[1]["targetOrigin"].as_str(), Some("http://other.test"));
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let roots = image["graph"]["rootWindows"].as_array().unwrap();
+            assert_eq!(roots.len(), 1, "root windows");
+            assert_eq!((roots[0][0].as_u64(), roots[0][2].as_str()), (Some(ROOT_ID), Some("mrt-frame-9")));
+            let root = &image["windows"][roots[0][1].as_u64().unwrap() as usize - 1];
+            assert_eq!((root["frame"].as_u64(), &root["viewport"]), (Some(0), &json!([320, 200])), "root window");
+            let remote = image["graph"]["remoteFrames"].as_array().unwrap();
+            assert_eq!(remote.len(), 1, "remote frames");
+            assert_eq!((remote[0][0].as_u64(), remote[0][3].as_u64()), (Some(REMOTE_ID), Some(0)), "remote frame");
+            let records = image["graph"]["records"].as_array().unwrap();
+            // the page's proxy of its frame's window, and the root window's of its embedder
+            let mut windows: Vec<(Value, u64)> = records.iter().filter(|r| r["type"] == checkpoint::types::REMOTE_WINDOW)
+                .map(|r| (r["target"].clone(), r["realm"].as_u64().unwrap_or(0))).collect();
+            windows.sort_by_key(|w| w.1);
+            assert_eq!(windows, [(json!(REMOTE_ID), 0), (json!("parent"), roots[0][1].as_u64().unwrap())], "remote window proxies");
+            // the frame's answer handed over before the save, not arrived yet
+            let timers = image["graph"]["timers"]["list"].as_array().unwrap();
+            let messages: Vec<&Value> = timers.iter().filter(|t| t[1]["kind"] == "frameMessage").collect();
+            assert_eq!(messages.len(), 2, "frame messages");
+            assert!(messages.iter().all(|m| m[1]["arrived"] == false));
+            println!("fresh-process remote frame checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // Changed remote frames are refused.
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let path = dir.0.join("remote-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                // (refused before the bridge loads: it asks the driver nothing)
+                let line = run("restore", &path, None);
+                line.lines().last().unwrap_or_default().trim().to_string()
+            };
+            let frame = remote[0].clone();
+            let window = records.iter().position(|r| r["type"] == checkpoint::types::REMOTE_WINDOW && r["target"] == REMOTE_ID).unwrap();
+            let object = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT).unwrap();
+            // the same frame twice, a frame element that is no node, a realm past the windows, a size
+            assert_eq!(changed("/graph/remoteFrames", json!([frame, frame])), "invalid graph");
+            assert_eq!(changed("/graph/remoteFrames/0/1", json!(["r", object])), "invalid graph");
+            assert_eq!(changed("/graph/remoteFrames/0/3", json!(99)), "invalid graph");
+            assert_eq!(changed("/graph/remoteFrames/0/2", json!([-1, 0])), "invalid graph");
+            // a proxy of no frame id, and a message that is no object
+            assert_eq!(changed(&format!("/graph/records/{window}/target"), json!("top")), "invalid graph");
+            // a root window listed twice, of the page's realm, with no viewport
+            let root = roots[0].clone();
+            assert_eq!(changed("/graph/rootWindows", json!([root, root])), "invalid graph");
+            assert_eq!(changed("/graph/rootWindows/0/1", json!(0)), "invalid graph");
+            let realm = roots[0][1].as_u64().unwrap() - 1;
+            assert_eq!(changed(&format!("/windows/{realm}/viewport"), Value::Null), "invalid image");
+            // a root window not listed, or a frame's window listed as one
+            assert_eq!(changed("/graph/rootWindows", json!([])), "invalid image");
+            assert_eq!(changed("/graph/rootWindows/0/1", json!(realm)), "invalid image");
+            let message = timers.iter().position(|t| t[1]["kind"] == "frameMessage").unwrap();
+            assert_eq!(changed(&format!("/graph/timers/list/{message}/1/message"), json!("[1]")), "invalid graph");
+        }
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("remote") {
+            return;
+        }
         // Frames of other origins in this runtime (task 64af4) across two fresh-process restores.
         // CHECKPOINT_ONLY=xorigin runs only this part.
         {
@@ -3270,6 +3445,17 @@ mod linux {
                 let mut page = workers_fixture();
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("workers save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-remote") => {
+                let mut page = remote_fixture();
+                if std::env::var_os("REMOTE_SOURCE").is_some() {
+                    verify_remote(&mut page, true);
+                }
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("remote save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

@@ -164,6 +164,8 @@ pub(crate) struct CheckpointWindow {
     /// (task 64af4) it has a WindowProxy of its own: a frame's initial window, not one a navigation to
     /// another origin made
     pub proxy: bool,
+    /// (task 64af4) a root window's viewport (no frame element): the size it is laid out at
+    pub viewport: Option<(i32, i32)>,
     pub creation: u64,
     pub origin: String,
     pub baseline: String,
@@ -203,6 +205,8 @@ unsafe extern "C" {
         isolated: i32,
         proxy: i32,
         creation: u64,
+        width: i32,
+        height: i32,
     ) -> i32;
     fn mrt_js_checkpoint_close_window(js: *mut MrtJs, i: usize) -> i32;
     fn mrt_js_checkpoint_fixture_members(js: *mut MrtJs) -> i32;
@@ -563,6 +567,7 @@ impl Page {
                     secure: raw.secure != 0,
                     isolated: raw.isolated != 0,
                     proxy: raw.proxy != 0,
+                    viewport: if raw.frame == 0 { self.host.root_viewport(raw.doc) } else { None },
                     creation: raw.creation,
                     origin: text(raw.origin, raw.origin_len),
                     baseline: text(raw.baseline, raw.baseline_len),
@@ -586,6 +591,8 @@ impl Page {
                 i32::from(window.isolated),
                 i32::from(window.proxy),
                 window.creation,
+                window.viewport.map_or(300, |v| v.0),
+                window.viewport.map_or(150, |v| v.1),
             ) != 0
         }
     }

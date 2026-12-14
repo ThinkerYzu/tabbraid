@@ -129,6 +129,9 @@
       if ((rule === "frameURL" || rule === "windowNames") && !holdsPage) continue;
       // (the ports' state, saved with their records: task 5da5c)
       if (rule === "ports") continue;
+      // (task 64af4) the frames of other runtimes and the proxies of their windows, saved as the
+      // graph's remoteFrames and with their records
+      if (rule === "remote") continue;
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -383,6 +386,9 @@
       };
       realm.ports = { state: hook("portState"), live: hook("livePorts"), channel: hook("channelState"), busy: hook("portsBusy"),
         routes: hook("portRoutes"), shippedOut: hook("portsShippedOut") };
+      // (task 64af4) its frames whose documents run in other runtimes, and its proxies of their windows
+      realm.remote = { frames: hook("remoteFrameState"), targets: hook("remoteWindowTargets"), window: hook("remoteWindow"),
+        target: hook("remoteWindowTarget"), roots: hook("rootWindowState") };
     }
     const portHooks = realms[0].ports;
     const portStateObjects = new Set();
@@ -535,6 +541,23 @@
       if (object.class === "Window" || object.class === "Proxy") {
         const native = nativeOf(object);
         if (native && native.kind === "window") return windowValue(native.realm);
+      }
+      // (task 64af4) a window's proxy of a window of another runtime (a frame's, by the driver's id,
+      // or "parent", a frame runtime's embedder): made again by that window's bridge.js
+      if (object.isProxy) {
+        const hooks = realmOf(object).remote;
+        const target = hooks && hooks.target ? hooks.target(object.unsafeDereference()) : undefined;
+        if (target !== undefined) {
+          if (!(target === "parent" || (Number.isSafeInteger(target) && target >= 0))) throw new Error("window of another runtime");
+          // (and its cross-origin Location, a proxy its closures hold)
+          counted("Proxy");
+          counted("Proxy");
+          const id = add({ type: types.remote, target });
+          ids.set(object, id);
+          const realm = realmOf(object);
+          if (realm.index) records[id].realm = realm.index;
+          return ["r", id];
+        }
       }
       // (task 64af4) a window's cross-origin view of another window of this runtime: made again by
       // the viewer's bridge.js
@@ -2285,6 +2308,22 @@
       }
       const env = callback.environment;
       const carriesPorts = envelope => envelope !== null && typeof envelope === "object" && Array.isArray(envelope.t) && envelope.t.length > 0;
+      // (task 64af4) a message of another runtime, arrived (its dispatch) or not yet (its arrival)
+      const arrivalScope = spec.worker ? null : env.find("frameMessage");
+      const dispatchScope = spec.worker || arrivalScope ? null : env.find("frameDispatch");
+      if (arrivalScope || dispatchScope) {
+        const arrived = !arrivalScope;
+        const message = arrived ? dispatchScope.getVariable("frameDispatch") : arrivalScope.getVariable("frameMessage");
+        if (!(message instanceof Debugger.Object) || !plainData(message, 0)) throw new Error("message of another runtime");
+        const raw = message.unsafeDereference();
+        if (carriesPorts(raw.data)) throw new Error("message of another runtime carrying a port (task 64af4)");
+        const text = JSON.stringify(raw);
+        if (typeof text !== "string" || text.length > limits.string) throw new Error("message of another runtime");
+        saved.kind = "frameMessage";
+        saved.message = text;
+        saved.arrived = arrived;
+        return true;
+      }
       const messageScope = spec.worker ? env.find("workerMessage") : null;
       if (messageScope) {
         const text = messageScope.getVariable("workerMessage");
@@ -2382,7 +2421,12 @@
         // (a timer of a window of another origin, task 64af4: the queue the windows share holds it
         // through a wrapper of its compartment)
         const t = entry.isProxy ? entry : entry.unwrap() || entry;
-        const field = name => own(t, name);
+        // (and its callback, when another window's runtime made it: a message of another runtime
+        // that the page's bridge.js queued for a root window of another origin)
+        const field = name => {
+          const v = own(t, name);
+          return v instanceof Debugger.Object && !v.isProxy && v.unwrap() ? v.unwrap() : v;
+        };
         const callback = field("callback");
         if (field("networkPoll")) throw new Error(spec.runtime.rules["prelude.js timers[].networkPoll"].slice(5));
         if (callback instanceof Debugger.Object && callback.script && isRuntimeScript(callback.script) && callback.name === "refreshTick") {
@@ -2620,6 +2664,37 @@
     // (task 64af4) every live cross-origin view, held by the page or only by the runtime's tables:
     // the census counts each, and the loader makes each again
     if (liveViewsRaw) for (const view of Array.from(liveViewsRaw())) reference(debuggee(view));
+    // (task 64af4) each window's frames whose documents run in other runtimes, [the driver's id, the
+    // frame element, its size, the window's realm], and every proxy of such a window it made
+    const remoteFrames = [];
+    for (const realm of realms) {
+      const hooks = realm.remote;
+      if (!hooks.frames) continue;
+      const state = hooks.frames();
+      if (state === null) throw new Error("frame of another runtime still loading (task 64af4)");
+      for (const entry of Array.from(state)) {
+        const [id, el, size] = Array.from(entry);
+        const ref = value(debuggee(el));
+        const [w, h] = Array.from(size);
+        if (!Number.isSafeInteger(id) || id < 0 || ref[0] !== "r" || !Number.isFinite(w) || !Number.isFinite(h)) throw new Error("frame of another runtime");
+        remoteFrames.push([id, ref, [w, h], realm.index]);
+      }
+      for (const target of Array.from(hooks.targets())) reference(debuggee(hooks.window(target)));
+    }
+    // (task 64af4) the root windows this runtime runs for embedders in other runtimes: [the driver's
+    // frame id, the window's realm, its requests' context]
+    const rootWindows = [];
+    const rootHook = realms[0].remote.roots;
+    if (rootHook) {
+      for (const entry of Array.from(rootHook())) {
+        const [frame, win, context] = Array.from(entry);
+        const realm = checkpointRealmOf(win);
+        if (!Number.isSafeInteger(frame) || frame < 0 || realm < 1 || !realms[realm] || typeof context !== "string" || context.length > limits.name) {
+          throw new Error("root window");
+        }
+        rootWindows.push([frame, realm, context]);
+      }
+    }
     // Each window's roots (task 5da5c: the frames' too): its listeners, the globals and global lexical
     // bindings its page added, and its runtime's tables keyed by nodes.
     for (const realm of realms) {
@@ -2926,7 +3001,7 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut,
+        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,

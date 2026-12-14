@@ -10899,15 +10899,16 @@ struct FixtureCensus {
 }  // namespace
 
 // (task 5da5c) Why the page's frame windows refuse a checkpoint, or null when each is the window of
-// a frame in this process, with a baseline recorded when it was made. A window of another origin, in
-// a compartment of its own, is saved since task 64af4; a closed one since task 355af.
+// a frame, with a baseline recorded when it was made. A window of another origin, in a compartment of
+// its own, and a frame whose document runs in another runtime are saved since task 64af4; a closed
+// window since task 355af. A root window (a frame of another runtime's page) is not yet.
 static const char* CheckpointWindowsRefusal(MrtJs* js) {
   for (auto& w : js->windows) {
-    if (!w.frame) return "root-window";
-    // (a window a navigation to another origin made, op 10, has no WindowProxy of its own: saved so,
-    // task 64af4)
-    JSObject* proxy = js::ToWindowProxyIfWindow(*w.global);
-    if (proxy != *w.global && !js::GetProxyReservedSlot(proxy, 0).isUndefined()) return "remote-frame";
+    // (a root window, a frame whose embedder runs in another runtime, is saved since task 64af4; the
+    // runtime's own main window closed while it runs root windows, B257, is not)
+    if (!w.frame && w.doc == 1) return "main-window-closed";
+    // (a frame whose document runs in another runtime, its WindowProxy pointing at bridge.js's proxy
+    // of that window, op 16, is saved with the driver's id since task 64af4)
     if (w.checkpointBaseline.empty()) return "frame-without-baseline";
   }
   return nullptr;
@@ -10986,18 +10987,20 @@ int mrt_js_checkpoint_window(MrtJs* js, size_t i, MrtCheckpointWindow* out) {
 // creation number (such a window took its frame's first one, keeping its place in the frames).
 // Returns 0 when the arguments name no such nodes.
 int mrt_js_checkpoint_open_window(MrtJs* js, uint32_t doc, uint32_t initial_doc, uint32_t frame, const char* origin, size_t origin_len,
-                                  int secure, int isolated, int proxy, uint64_t creation) {
+                                  int secure, int isolated, int proxy, uint64_t creation, int32_t width, int32_t height) {
   JSContext* cx = js->cx;
-  if (js->worker || !frame || !doc || !initial_doc || mrt_dom_kind(js->host, doc) != KIND_DOCUMENT ||
-      mrt_dom_kind(js->host, initial_doc) != KIND_DOCUMENT || !IsFrameElement(frame) || OpenWindowOfFrame(frame) ||
-      !WindowGlobalForDoc(mrt_dom_node_document(js->host, frame))) {
+  // (a root window, task 64af4: no frame element, laid out at `width` by `height`, as op 14 makes it)
+  if (js->worker || !doc || !initial_doc || mrt_dom_kind(js->host, doc) != KIND_DOCUMENT ||
+      mrt_dom_kind(js->host, initial_doc) != KIND_DOCUMENT ||
+      (frame && (!IsFrameElement(frame) || OpenWindowOfFrame(frame) || !WindowGlobalForDoc(mrt_dom_node_document(js->host, frame)))) ||
+      (!frame && (proxy || doc != initial_doc || width < 1 || height < 1 || width > 100000 || height > 100000))) {
     return 0;
   }
   for (auto& w : js->windows)
     if (w.doc == doc || w.doc == initial_doc) return 0;
   std::string o(origin, origin_len);
   if (!creation || creation > (uint64_t(1) << 40)) return 0;
-  JS::RootedObject global(cx, CreateWindowGlobal(cx, frame, initial_doc, o, secure, isolated, 300, 150, proxy != 0));
+  JS::RootedObject global(cx, CreateWindowGlobal(cx, frame, initial_doc, o, secure, isolated, frame ? 300 : width, frame ? 150 : height, proxy != 0));
   if (!global) {
     JS_ClearPendingException(cx);
     return 0;
@@ -11042,9 +11045,9 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
   if (!js->frames.empty()) {
     return reject("multiple-realms-or-worker");
   }
-  // Frame windows (task 5da5c): the windows of frames in this process are saved, of any origin
-  // (task 64af4) and closed ones (task 355af); a root window and a frame whose document runs in
-  // another process are not yet.
+  // Frame windows (task 5da5c): the windows of frames are saved, of any origin and of frames whose
+  // documents run in other runtimes (task 64af4), and closed ones (task 355af); a root window is not
+  // yet.
   if (const char* why = CheckpointWindowsRefusal(js)) return reject(why);
   if (js->errors || JS_IsExceptionPending(cx)) return reject("script-error");
   // Observers are saved (task e39c6) when nothing waits for delivery: no records, transient

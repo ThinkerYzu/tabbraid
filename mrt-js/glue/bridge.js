@@ -13045,8 +13045,8 @@
   // of this runtime's site (SPEC decision 19); the driver's id of the frame, which its requests
   // about its embedder carry (null: the runtime's first window, whose frame is the runtime's)
   let rootFrameId = null;
-  function crossOriginWindow(target) {
-    if (crossOriginWindows.has(target)) return crossOriginWindows.get(target);
+  function crossOriginWindow(remoteTarget) {
+    if (crossOriginWindows.has(remoteTarget)) return crossOriginWindows.get(remoteTarget);
     const methods = {
       postMessage(message, options = "/", transfer) {
         // targetOrigin parsed as a URL and compared by origin (Window::GetPrincipalForPostMessage), so
@@ -13058,36 +13058,36 @@
         }
         const list = transferList("Window.postMessage", typeof options === "string" ? transfer : options);
         const data = encodeMessage(message, list, "local");
-        bridge("frameMessage", { to: target, frame: rootFrameId, origin: global.origin, data,
+        bridge("frameMessage", { to: remoteTarget, frame: rootFrameId, origin: global.origin, data,
           targetOrigin, time: performance.now() });
         portsSentToRuntime(data);
       },
       close() {}, focus() {}, blur() {},
     };
-    const location = crossOriginLocation(url => bridge("frameNavigate", { to: target, url }));
-    const proxy = new Proxy(objectCreate(null), {
+    const location = crossOriginLocation(url => bridge("frameNavigate", { to: remoteTarget, url }));
+    const remoteProxy = new Proxy(objectCreate(null), {
       get(_, name) {
         if (name in methods) return methods[name];
         if (name === "closed") return false;
         if (name === "length") return 0;
-        if (name === "window" || name === "self" || name === "frames") return faceOf(proxy);
-        if (name === "top") return target === "parent" ? proxy : global.top;
-        if (name === "parent") return target === "parent" ? proxy : global;
+        if (name === "window" || name === "self" || name === "frames") return faceOf(remoteProxy);
+        if (name === "top") return remoteTarget === "parent" ? remoteProxy : global.top;
+        if (name === "parent") return remoteTarget === "parent" ? remoteProxy : global;
         if (name === "opener") return null;
         if (name === "location") return location;
         if (name === "then" || typeof name === "symbol") return undefined;
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       set(_, name, value) {
-        if (name === "location") { bridge("frameNavigate", { to: target, url: String(value) }); return true; }
+        if (name === "location") { bridge("frameNavigate", { to: remoteTarget, url: String(value) }); return true; }
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       has(_, name) { return CROSS_ORIGIN_ALLOWED.has(name); },
     });
-    crossOriginWindows.set(target, proxy);
-    crossOriginWindowsHeld.add(proxy);
-    crossOriginTargets.set(proxy, target);
-    return proxy;
+    crossOriginWindows.set(remoteTarget, remoteProxy);
+    crossOriginWindowsHeld.add(remoteProxy);
+    crossOriginTargets.set(remoteProxy, remoteTarget);
+    return remoteProxy;
   }
   // ---- top-level windows of other runtimes (DESIGN "Top-level windows in the HTTP viewer", GAPS B188) ----
   //
@@ -13605,6 +13605,44 @@
     crossFrameUnblocks.delete(id);
     if (unblock) unblock();
   }
+  // (task 64af4) for the checkpoint writer: this window's frames whose documents run in other
+  // runtimes, as [the driver's id, the frame element, its size]; null while one still loads (its
+  // load blocks this window's); and the targets of the windows of other runtimes this window made
+  // proxies for. For the loader: a frame made again with its id, and such a window's proxy.
+  function remoteFrameState() {
+    if (crossFrameUnblocks.size) return null;
+    const list = [];
+    for (const [id, el] of crossFrames) list.push([id, el, crossFrameSizes.get(id) || [0, 0]]);
+    return list;
+  }
+  function restoreRemoteFrame(id, el, size) {
+    crossFrames.set(id, el);
+    crossFrameSizes.set(id, size);
+    crossFrameOf.set(el, id);
+    if (__mrtWindows(16, el, crossOriginWindow(id))) crossOriginFaces.set(id, __mrtWindows(0, el));
+    share("crossFrameOwners", () => new Map()).set(id, { deliver: deliverFrameMessage, mrt: global.__mrt });
+    shared.crossFrames = (shared.crossFrames || 0) + 1;
+  }
+  // (task 64af4) the root windows this runtime runs for embedders in other runtimes, as [the
+  // driver's frame id, the window, its requests' context]; and one made again for its frame id
+  function rootWindowState() {
+    const list = [];
+    for (const [frame, win] of share("rootWindows", () => new Map())) list.push([frame, win, win.__mrt.bridgeContext()]);
+    return list;
+  }
+  function restoreRootWindow(frame, win, context) {
+    share("rootWindows", () => new Map()).set(frame, win);
+    win.__mrt.becomeRootFrame(frame, context);
+  }
+  objectAssign(global.__mrt, {
+    rootWindowState,
+    restoreRootWindow,
+    remoteFrameState,
+    restoreRemoteFrame,
+    remoteWindowTargets: () => Array.from(crossOriginWindows.keys()),
+    remoteWindow: target => crossOriginWindow(target),
+    remoteWindowTarget: proxy => crossOriginTargets.get(proxy),
+  });
   objectAssign(global.__mrt, {
     // (the C++ layer's RemoveChildNode, B249) a frame element left its document: its browsing
     // context is discarded (nsFrameLoader::Destroy from UnbindFromTree), so the runtime of its
@@ -13688,6 +13726,26 @@
       data: message.value, origin: m.origin, source, ports: message.ports
     })));
   }
+  // Where a message of another runtime goes (`frameMessage`, as the driver handed it over): from its
+  // embedder to a root window of this runtime, that window; from a frame, the window that opened it;
+  // else this one. Its arrival is queued at the sender's time; a message (not a load or an end) is
+  // then dispatched as a task of its own, dropped if its window closes. Each step's bindings are
+  // named, so that a persistent checkpoint finds the task and saves the message (task 64af4).
+  function frameMessageRoute(m) {
+    const owners = shared.crossFrameOwners;
+    const root = m.from === "parent" && m.to !== undefined && share("rootWindows", () => new Map()).get(m.to);
+    const owner = !root && m.from !== "parent" && owners && owners.get(m.from);
+    return {
+      deliver: root ? root.__mrt.deliverFromEmbedder : owner ? owner.deliver : deliverFrameMessage,
+      mrt: root ? root.__mrt : owner ? owner.mrt : global.__mrt,
+    };
+  }
+  const frameMessageArrival = frameMessage => () => {
+    const { deliver, mrt } = frameMessageRoute(frameMessage);
+    if (frameMessage.kind === "load" || frameMessage.kind === "gone") deliver(frameMessage);
+    else mrt.queueTask(frameMessageDispatch(frameMessage));
+  };
+  const frameMessageDispatch = frameDispatch => () => frameMessageRoute(frameDispatch).deliver(frameDispatch);
   objectAssign(global.__mrt, {
     // the driver's answer to a step (realsite's take_turn): its messages queued as tasks at their
     // senders' times; 1 to run the next task, 0 to finish
@@ -13715,17 +13773,17 @@
           global.__mrt.queueAt(() => global.__mrt.queueTask(() => deliverWindowEvent(m)), m.time);
           continue;
         }
-        const owners = shared.crossFrameOwners;
-        // from its embedder to a root window of this runtime: that window's; from a frame: the
-        // window's that opened it. A task of that window, dropped if it closes
-        const root = m.from === "parent" && m.to !== undefined && share("rootWindows", () => new Map()).get(m.to);
-        const owner = !root && m.from !== "parent" && owners && owners.get(m.from);
-        const deliver = root ? root.__mrt.deliverFromEmbedder : owner ? owner.deliver : deliverFrameMessage;
-        const mrt = root ? root.__mrt : owner ? owner.mrt : global.__mrt;
-        if (m.kind === "load" || m.kind === "gone") mrt.queueAt(() => deliver(m), m.time);
-        else mrt.queueAt(() => mrt.queueTask(() => deliver(m)), m.time);
+        const { mrt } = frameMessageRoute(m);
+        mrt.queueAt(frameMessageArrival(m), m.time);
       }
       return r.finish ? 0 : 1;
+    },
+    // (task 64af4) a message of another runtime in this one's queue, saved by a checkpoint as the
+    // message (JSON) and whether it arrived: made again here, for the window it is for now
+    frameMessageTask(json, arrived) {
+      const m = jsonParse(json);
+      if (m === null || typeof m !== "object") throw new TypeError("checkpoint frame message");
+      return arrived ? frameMessageDispatch(m) : frameMessageArrival(m);
     },
     // the messages of a wait's answer on the real clock (HTTP viewer, B201): the frame runtimes run
     // beside this one, so each is a task from now, in the order they came

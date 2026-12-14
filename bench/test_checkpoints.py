@@ -34,13 +34,27 @@ setTimeout(tick, 20);
 </script>"""
 
 
+# A frame runtime's page (realsite --frame): it holds its embedder's proxy, answers each message
+# from it with the count of messages so far, and logs each with whether its source is that proxy.
+FRAME = """<!doctype html><p>frame</p><script>
+const up = parent; const got = [];
+addEventListener('message', e => { got.push(e.data.ask); up.postMessage({ count: got.length }, '*');
+  console.log('GOT ' + e.data.ask + ' ' + (e.source === up) + ' ' + (up === parent) + ' ' + (top === up) + ' ' + got.length); });
+</script>"""
+
+
+def from_parent(ask):
+    """A message of the frame's embedder, as the driver hands it over in a wait's answer."""
+    return {"from": "parent", "origin": "https://top.test", "data": {"d": ["o", 0, {"ask": ask}], "t": []}}
+
+
 class Runtime:
     """A realsite on the interactive path, driven here: `plan(waits, request)` answers its waits
     (None: an empty answer once the time it waits for comes, at most 50 ms on)."""
 
     def __init__(self, args, plan):
         self.args, self.plan = args, plan
-        self.saved, self.code, self.stderr = [], None, ""
+        self.saved, self.posted, self.code, self.stderr = [], [], None, ""
 
     def run(self):
         with subprocess.Popen([REALSITE] + self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -67,6 +81,8 @@ class Runtime:
                         reply = {"ok": {}}
                 elif op == "checkpointSaved":
                     self.saved.append(request)
+                elif op == "frameMessage":
+                    self.posted.append(request)
                 p.stdin.write(json.dumps(reply) + "\n")
                 p.stdin.flush()
         finally:
@@ -126,6 +142,40 @@ class Checkpoints(unittest.TestCase):
         restored = Runtime(self.args() + ["--restore", str(image)], stop_after(20, save=10, path=again)).run()
         self.assertEqual(restored.code, 0, restored.stderr[-2000:])
         self.assertNotIn("error", restored.saved[0], restored.saved[0])
+
+    def test_frame_runtime(self):
+        """A frame runtime (--frame) saved and restored: its embedder's proxy keeps its identity and
+        its messages go on to the embedder, its count from the source's."""
+        (self.root / "frame.html").write_text(FRAME)
+        args = [str(self.root / "frame.html"), "https://far.test/frame.html", "--interactive", "--console", "--frame", "0",
+                "--checkpoint-profile", PROFILE, "--checkpoint-partition", "https://far.test^https://top.test"]
+        image = self.root / "frame.ckpt"
+
+        def source_plan(n, request):
+            if n in (5, 8):
+                return {"ok": {"messages": [from_parent(f"s{n}")]}}
+            if n == 15:
+                return {"ok": {"checkpoint": str(image)}}
+            if n == 18:
+                return {"ok": {"stop": True}}
+            return None
+        source = Runtime(args, source_plan).run()
+        self.assertEqual(source.code, 0, source.stderr[-2000:])
+        self.assertNotIn("error", source.saved[0], source.saved[0])
+        self.assertEqual([p["to"] for p in source.posted], ["parent", "parent"])
+
+        def restored_plan(n, request):
+            if n == 3:
+                return {"ok": {"messages": [from_parent("r3")]}}
+            if n == 8:
+                return {"ok": {"stop": True}}
+            return None
+        restored = Runtime(args + ["--restore", str(image)], restored_plan).run()
+        self.assertEqual(restored.code, 0, restored.stderr[-2000:])
+        got = [line.split("GOT ", 1)[1] for line in restored.stderr.splitlines() if "GOT " in line]
+        self.assertEqual(got, ["r3 true true true 3"], restored.stderr[-2000:])
+        self.assertEqual([(p["to"], p["targetOrigin"]) for p in restored.posted], [("parent", "*")])
+        self.assertEqual(restored.posted[0]["data"], {"d": ["o", 0, {"count": 3}], "t": []})
 
     def test_refused_image(self):
         image = self.root / "page.ckpt"
