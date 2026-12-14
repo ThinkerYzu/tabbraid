@@ -9047,10 +9047,16 @@
   // (`fromHub`, set by the piece "locks": a global that never made its LockManager has nothing to answer)
   let lockClientId = null;
   const lockClient = () => lockClientId || (lockClientId = crypto.randomUUID());
-  const lockLink = { __proto__: null, toHub: null, fromHub: null, manager: null };
+  const lockLink = { __proto__: null, toHub: null, fromHub: null, manager: null, takeQuery: null };
   const locksFromHub = msg => { if (lockLink.fromHub !== null) lockLink.fromHub(msg); };
+  // (task 30f05) a query's answer settles its promise in a task of its own, a settle task, which a
+  // persistent checkpoint saves; the query's entry is taken out of the table when it is queued
+  const lockDelivery = (m, at) => {
+    const resolve = "snapshot" in m && lockLink.takeQuery !== null ? lockLink.takeQuery(m.snapshot) : undefined;
+    global.__mrt.queueAt(resolve ? settleTask(resolve, { held: m.held, pending: m.pending }) : () => locksFromHub(m), at);
+  };
   lockLink.toHub = msg => {
-    const client = { id: lockClient(), deliver: (m, at) => global.__mrt.queueAt(() => locksFromHub(m), at) };
+    const client = { id: lockClient(), deliver: lockDelivery };
     promiseResolve().then(() => lockHub.handle(msg, client, clockNow()));
   };
   const locksToHub = msg => lockLink.toHub(msg);
@@ -9063,6 +9069,11 @@
     const lockQueries = new Map();
     let lockNextId = 1;
     // LockRequestChild::RecvResolve, Recv__delete__, and a query's answer
+    lockLink.takeQuery = id => {
+      const resolve = lockQueries.get(id);
+      lockQueries.delete(id);
+      return resolve;
+    };
     lockLink.fromHub = msg => {
       if ("snapshot" in msg) {
         const resolve = lockQueries.get(msg.snapshot);
@@ -11132,8 +11143,9 @@
     databases() {
       return new Promise((resolve, reject) => {
         let list;
-        try { list = idb("databases", {}); } catch (e) { queueTask(() => reject(e)); return; }
-        queueTask(() => resolve(list));
+        // (task 30f05) settle tasks, which a persistent checkpoint saves
+        try { list = idb("databases", {}); } catch (e) { queueTask(settleTask(reject, e)); return; }
+        queueTask(settleTask(resolve, list));
       });
     }
     cmp(a, b) {

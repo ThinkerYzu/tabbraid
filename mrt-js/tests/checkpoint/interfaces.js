@@ -238,6 +238,9 @@ var interfacesFixture = (() => {
     abortedReader.abort();
     abortedReader.addEventListener("loadstart", () => runtimeLog.push("aborted reader loadstart"));
     new Blob(["abc"]).text().then(text => runtimeLog.push("blob text " + text));
+    // (task 30f05) a Web Locks query and indexedDB.databases(), their answers on their way
+    navigator.locks.query().then(s => runtimeLog.push("locks query " + s.held.length + " " + s.pending.length));
+    indexedDB.databases().then(list => runtimeLog.push("databases " + list.map(d => d.name + "@" + d.version)));
     return runtimeLog.length === 0;
   };
   return { runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,

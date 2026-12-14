@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 31;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 40;
+pub const REGISTRY_VERSION: u64 = 41;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -77,6 +77,15 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
 // Work the runtime has outside the page that a restore can neither resume nor repeat safely (a load
 // in flight, an XHR, an event stream, a BroadcastChannel) is refused for good, by a reason that
 // names no task (task 7cf87, DESIGN "External services in checkpoints").
+/// (task 30f05) A document still loading, its own or a frame's: Gecko keeps it out of the bfcache
+/// (BFCacheStatus::PAGE_LOADING, from the document's SetScriptGlobalObject to its pageshow).
+pub const LOADING_REFUSAL: &str = "document still loading (Firefox keeps a loading page out of the bfcache)";
+/// (task 30f05) A Web Locks lock held or requested: Gecko keeps the page out of the bfcache while a
+/// LockRequestChild lives (BFCacheStatus::ACTIVE_LOCK).
+pub const LOCKS_REFUSAL: &str = "Web Locks lock held or requested (Firefox keeps a page with a lock out of the bfcache)";
+/// (task 30f05) A task a driver queued with a closure of its own (`__mrt.queueTimeout`): the
+/// restored runtime has no driver code to make it again; the driver queues its own work again.
+pub const DRIVER_TASK_REFUSAL: &str = "task the driver queued (a closure of the driver's, which it queues again itself)";
 /// The task that adds workers, frames of other runtimes and origins, closed frame windows and
 /// window messages pending at the boundary, under one pause with the page (after task 5da5c).
 pub const FRAMES_TASK: &str = "355af";
@@ -367,7 +376,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js frameTaskURL", "timers"),
     ("prelude.js frameTaskUnblock", "timers"),
     // (task 9f3f1) what blocks the document's load, not fired yet
-    ("bridge.js onloadBlockers", "busy:document still loading (task 30f05)"),
+    ("bridge.js onloadBlockers", "busy:document still loading (Firefox keeps a loading page out of the bfcache)"),
     // (task 9f3f1) the scopes of bridge.js's sourceBufferAppendTask and sourceBufferRemoveTask
     ("bridge.js appendTaskBuffer", "timers"),
     ("bridge.js appendTaskToken", "timers"),
@@ -1442,6 +1451,11 @@ fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool) -> Value {
         "task": JS_TASK,
         "tasks": NATIVE_TASKS.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "staging": STAGING,
+        // (task 30f05) refused for good, as Gecko's bfcache refuses them (PAGE_LOADING, ACTIVE_LOCK);
+        // a closure the driver queued, which only the driver can queue again
+        "loading": LOADING_REFUSAL,
+        "locks": LOCKS_REFUSAL,
+        "driverTask": DRIVER_TASK_REFUSAL,
         "preserved": preserved,
         "runtime": runtime_spec(worker),
         "windows": windows,

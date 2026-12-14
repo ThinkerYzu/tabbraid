@@ -42,7 +42,7 @@
 // window's session history; a frame window's is in its `frames` entry). An object a JS-written interface made (brands, in
 // prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
 //
-// spec: {types, limits, task, tasks, staging, preserved: [node IDs], runtime: {files, rules, interfaces}}
+// spec: {types, limits, task, tasks, staging, loading, locks, driverTask (refusals for good, task 30f05), preserved: [node IDs], runtime: {files, rules, interfaces}}
 // baseline: what checkpoint::prepare recorded ({names, lexicals, hashes})
 // runtimeBaseline: the baseline's runtime fingerprint (runtime.js tags)
 // bootstrapTable, runtimeState: the functions in bootstrap.js and runtime.js
@@ -179,7 +179,7 @@
             idle = false;
           }
         });
-        if (!idle) throw new Error("Web Locks lock held or requested (task " + tasks.runtime + ")");
+        if (!idle) throw new Error(spec.locks);
         continue;
       }
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
@@ -2939,8 +2939,9 @@
       }
       const env = callback.environment;
       if (callback.name === "idbDelivery" && env.find("idbCallback")) throw new Error("pending IndexedDB request delivery");
-      // (task 9f3f1) the document's load task: the page is still loading, which a save refuses
-      if (callback.name === "fireLoad" && env.find("loadFired")) throw new Error("document still loading (task " + tasks.runtime + ")");
+      // (task 9f3f1) the document's load task: the page is still loading, which a save refuses for
+      // good (task 30f05: Gecko's BFCacheStatus::PAGE_LOADING, until the document's pageshow)
+      if (callback.name === "fireLoad" && env.find("loadFired")) throw new Error(spec.loading);
       // (task 9f3f1) a navigation the window started ("navigate": its pending record, [[key,
       // primitive]...], or null when window.stop() canceled it)
       if (callback.name === "startNavigation" && env.find("navigation")) {
@@ -3078,7 +3079,7 @@
       if (names.includes("moduleTaskNode")) {
         const el = get("moduleTaskNode");
         if (!(el instanceof Debugger.Object) || !nodeIds.has(el)) throw new Error("module script task");
-        if (!unblocksNothing(get("moduleTaskUnblock"))) throw new Error("document still loading (task " + tasks.runtime + ")");
+        if (!unblocksNothing(get("moduleTaskUnblock"))) throw new Error(spec.loading);
         saved.kind = "insertedModule";
         saved.insertedModule = [value(el)];
         return true;
@@ -3089,7 +3090,7 @@
             typeof url !== "string" || url.length > limits.string) {
           throw new Error("frame load task");
         }
-        if (!unblocksNothing(get("frameTaskUnblock"))) throw new Error("document still loading (task " + tasks.runtime + ")");
+        if (!unblocksNothing(get("frameTaskUnblock"))) throw new Error(spec.loading);
         saved.kind = "frameLoad";
         saved.frameLoad = [value(el), html, url];
         return true;
@@ -3199,6 +3200,11 @@
         } else if (workerTask(callback, saved)) {
           // a message between the page and a worker on its way (task 355af): queued again by the
           // loader with what it carries, in its place
+        } else if (!field("page") && callback instanceof Debugger.Object && callback.callable &&
+                   !(callback.script && isRuntimeScript(callback.script)) && callback.script) {
+          // (task 30f05) a closure of neither the runtime nor a page timer: the driver's own (a
+          // __mrt.queueTimeout with its function), which only the driver can queue again
+          throw new Error(spec.driverTask);
         } else {
           runtimeTasks.push(id);
           continue;

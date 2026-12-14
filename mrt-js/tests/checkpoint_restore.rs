@@ -1117,7 +1117,7 @@ mod linux {
         }
         for _ in 0..8 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 23 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 25 ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -1135,8 +1135,8 @@ mod linux {
         // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
         assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,image error true true,\
-             sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
+             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,image error true true,\
+             locks query 0 0,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
     }
 
@@ -1457,6 +1457,15 @@ mod linux {
             // event), and a 3 x 2 image (its image cache)
             (Some("storage"), Some("items")) => json!({ "ok": [] }),
             (Some("storage"), Some("setItem")) => json!({ "ok": true }),
+            // (task 30f05) Firefox's permission answers: a query's state, a position, the storage
+            // estimate, persisted and persist, and the notification permission asked for
+            (Some("idb"), Some("databases")) => json!({ "ok": { "value": [{ "name": "db", "version": 1 }], "ms": 0 } }),
+            (Some("permissions"), Some("query")) => json!({ "ok": { "value": { "name": request["desc"]["name"], "state": "prompt" }, "ms": 0 } }),
+            (Some("permissions"), Some("geolocation")) => json!({ "ok": { "value": { "position": { "timestamp": 1000,
+                "coords": { "latitude": 1.5, "longitude": 2.5, "accuracy": 10 } } }, "ms": 0 } }),
+            (Some("permissions"), Some("estimate")) => json!({ "ok": { "value": { "quota": 1000, "usage": 10 }, "ms": 0 } }),
+            (Some("permissions"), Some("persisted" | "persist")) => json!({ "ok": { "value": true, "ms": 0 } }),
+            (Some("permissions"), Some("requestNotification")) => json!({ "ok": { "value": "denied", "ms": 0 } }),
             (Some("image"), _) if request["url"] == PIXEL_URL => json!({ "ok": { "ok": true, "width": 3, "height": 2, "ms": 0 } }),
             _ => json!({ "ok": null }),
         }
@@ -1957,7 +1966,7 @@ mod linux {
         // (a page's timer is saved since task e39c6; a task of the runtime's own is not)
         assert!(page.eval("globalThis.checkpointTimer = __mrt.queueTimeout(() => {}, 60000, true);", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
-        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task 30f05)".into()));
+        assert_eq!(error, Error::Ineligible("unsupported JS state: task the driver queued (a closure of the driver's, which it queues again itself)".into()));
         assert_published(path, &published, "an ineligible save");
         assert!(page.eval("__mrt.cancelTask(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::FailBeforePublish)).unwrap_err();
@@ -2047,8 +2056,14 @@ mod linux {
             // client id of a global whose locks are all released is saved)
             ("const f = document.createElement('iframe'); f.srcdoc = '<script>const s = document.createElement(\"script\"); s.type = \"module\"; \
               s.textContent = \"1\"; document.head.append(s);</' + 'script>'; document.body.append(f); __mrt.runNextTimer(1e9);",
-             "document still loading (task 30f05)"),
-            ("navigator.locks.request('a', () => {});", "Web Locks lock held or requested (task 30f05)"),
+             "document still loading (Firefox keeps a loading page out of the bfcache)"),
+            ("navigator.locks.request('a', () => {});", "Web Locks lock held or requested (Firefox keeps a page with a lock out of the bfcache)"),
+            // (task 30f05) a lock request waiting behind another's held lock, and a lock stolen from
+            // the page (its abort on its way): live requests, refused for good
+            ("navigator.locks.request('b', () => new Promise(() => {})); navigator.locks.request('b', () => {});",
+             "Web Locks lock held or requested (Firefox keeps a page with a lock out of the bfcache)"),
+            // (task 30f05) a closure the driver queued
+            ("__mrt.queueTimeout(() => {}, 1000);", "task the driver queued (a closure of the driver's, which it queues again itself)"),
             ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
             ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
             ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
@@ -2932,8 +2947,10 @@ mod linux {
             // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation, an
             // inserted module script's run and a frame's srcdoc load, a SourceBuffer's updatestart and the
             // end of its append
+            // (task 30f05) and indexedDB.databases()'s answer and a Web Locks query's, each a settle task
             assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
-                "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
+                "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle", "image",
+                "settle"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry
             assert!(image["graph"]["focus"][0][0] == "r" && image["graph"]["focus"][1].as_u64() > Some(0), "{}", image["graph"]["focus"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
