@@ -1161,6 +1161,29 @@ static bool CheckpointNatives_rejected(JSContext* cx, unsigned argc, JS::Value* 
   return true;
 }
 
+// iteratorIndex(iterator, index, done) (task ad7a0): set a new Array or String Iterator of the
+// current realm to the saved position: its next index (ITERATOR_SLOT_NEXT_INDEX, reserved slot 1)
+// and, for an Array Iterator that was done, no target (ITERATOR_SLOT_TARGET, slot 0, null), as the
+// engine's ArrayIteratorNext leaves one. The loader made it with the bootstrap's own method over the
+// saved target, so its kind is already right. Runs no page code.
+static bool CheckpointNatives_iteratorIndex(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* iterator = args.get(0).isObject() ? &args[0].toObject() : nullptr;
+  const char* name = iterator ? JS::GetClass(iterator)->name : "";
+  const bool array = strcmp(name, "Array Iterator") == 0;
+  if ((!array && strcmp(name, "String Iterator") != 0) || !args.get(1).isNumber() || !args.get(2).isBoolean()) {
+    return CheckpointFail(cx, "iterator");
+  }
+  double index = args[1].toNumber();
+  if (!(index >= 0 && index <= 9007199254740991.0 && index == std::floor(index)) || (!array && (index > INT32_MAX || args[2].toBoolean()))) {
+    return CheckpointFail(cx, "iterator index");
+  }
+  JS::SetReservedSlot(iterator, 1, array ? JS::NumberValue(index) : JS::Int32Value(int32_t(index)));
+  if (args[2].toBoolean()) JS::SetReservedSlot(iterator, 0, JS::NullValue());
+  return true;
+}
+
 // listeners(target, entries, nextId): `target`'s listener list (a reflector, the window, an
 // EventTarget, an AbortSignal or a plain object, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
 // CAPTURE, ONCE and PASSIVE, ids rising and at most nextId, incumbent true for the page's window or the realm
@@ -2181,6 +2204,7 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("blobURL", CheckpointNatives_blobURL, 4, 0),
     JS_FN("error", CheckpointNatives_error, 1, 0),
     JS_FN("rejected", CheckpointNatives_rejected, 2, 0),
+    JS_FN("iteratorIndex", CheckpointNatives_iteratorIndex, 3, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

@@ -41,6 +41,7 @@
   const { bind } = Function.prototype;
   const symbolFor = Symbol.for, makeSymbol = Symbol, makeBigInt = BigInt;
   const transfer = ArrayBuffer.prototype.transfer;
+  const resize = ArrayBuffer.prototype.resize;
   // The windows (task 5da5c): realm 0 this one, realm i + 1 frame window i (its WindowProxy), made
   // again by the Rust loader before this runs; each with its own natives, which make their objects in
   // its realm. A record names its realm when it is not 0.
@@ -67,6 +68,9 @@
     "%AsyncFunction.prototype%": g => getPrototypeOf(g === globalThis ? async function () {} : g.eval("(async function () {})")),
     "%AsyncGeneratorFunction.prototype%": g => getPrototypeOf(g === globalThis ? async function* () {} : g.eval("(async function* () {})")),
     "%TypedArray%": g => getPrototypeOf(getOwnPropertyDescriptor(g, "Uint8Array").value),
+    // (task ad7a0) the prototypes of new array and string iterators
+    "%ArrayIteratorPrototype%": g => getPrototypeOf(getOwnPropertyDescriptor(g.Array.prototype, "values").value.call(new g.Array())),
+    "%StringIteratorPrototype%": g => getPrototypeOf(getOwnPropertyDescriptor(g.String.prototype, makeSymbol.iterator).value.call("")),
     "%Window%": g => g,
     // the window's Selection (task 67c73), as bridge.js's getSelection returns it
     "%Selection%": g => {
@@ -100,7 +104,13 @@
     case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : new g.Object();
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
-    case types.buffer: return g.Uint8Array.from(entry.bytes).buffer;
+    case types.buffer: {
+      if (entry.max === undefined) return g.Uint8Array.from(entry.bytes).buffer;
+      // (a resizable one, task ad7a0)
+      const buffer = new g.ArrayBuffer(entry.bytes.length, { maxByteLength: entry.max });
+      new g.Uint8Array(buffer).set(entry.bytes);
+      return buffer;
+    }
     case types.map: return new g.Map();
     case types.set: return new g.Set();
     case types.weakmap: return new g.WeakMap();
@@ -160,12 +170,25 @@
   records.forEach((entry, id) => {
     if (entry.type !== types.symbol && !madeByProgram.has(id)) cells[id] = firstCell(entry);
   });
-  // Views over the buffers just made (task a6bb2); a detached buffer is detached after its views.
+  // Views over the buffers just made (task a6bb2); a detached buffer is detached after its views. A
+  // view over a resizable buffer (task ad7a0) is made with its initial offset and length, or none when
+  // it tracks the buffer's length, while its buffer has its maximum length (a view may be out of
+  // bounds at the saved one), which the buffer gets back after.
+  const grown = new Set();
+  records.forEach(entry => {
+    if ((entry.type === types.typed || entry.type === types.dataView) && entry.resizable && !grown.has(entry.buffer)) {
+      grown.add(entry.buffer);
+      resize.call(cells[entry.buffer], records[entry.buffer].max);
+    }
+  });
   records.forEach((entry, id) => {
     const g = realmOf(entry);
-    if (entry.type === types.typed) cells[id] = new g[entry.kind](cells[entry.buffer], entry.offset, entry.length);
-    else if (entry.type === types.dataView) cells[id] = new g.DataView(cells[entry.buffer], entry.offset, entry.length);
+    const make = entry.type === types.typed ? g[entry.kind] : entry.type === types.dataView ? g.DataView : null;
+    if (!make) return;
+    const [tracking, length, offset] = entry.resizable || [false, entry.length, entry.offset];
+    cells[id] = tracking ? new make(cells[entry.buffer], offset) : new make(cells[entry.buffer], offset, length);
   });
+  for (const id of grown) resize.call(cells[id], records[id].bytes.length);
 
   // A method of `holder` made by the program: its value, getter or setter.
   function take(holder, kind, key) {
@@ -282,7 +305,9 @@
   // values need, before the native objects that may take them. Every object they take is still as
   // pass one made it, with no property or prototype of the page's yet, so no trap, getter or `then`
   // of the page's runs.
-  const later = new Set([types.proxy, types.bound, types.promise]);
+  // (task ad7a0) a revocable proxy's revoke function, by the proxy's record
+  const revokes = new Map();
+  const later = new Set([types.proxy, types.bound, types.promise, types.revoke]);
   const making = new Set();
   function make(id) {
     const entry = records[id];
@@ -302,7 +327,25 @@
         cells[id] = revocable.proxy;
         break;
       }
+      if (entry.revocable) {
+        const revocable = g.Proxy.revocable(of(entry.target), of(entry.handler));
+        revokes.set(id, revocable.revoke);
+        cells[id] = revocable.proxy;
+        break;
+      }
       cells[id] = new g.Proxy(of(entry.target), of(entry.handler));
+      break;
+    }
+    // (task ad7a0) a revoke function: its proxy's, or one that already ran
+    case types.revoke: {
+      if (entry.proxy !== null) {
+        make(entry.proxy);
+        cells[id] = revokes.get(entry.proxy);
+        break;
+      }
+      const revocable = g.Proxy.revocable({}, {});
+      revocable.revoke();
+      cells[id] = revocable.revoke;
       break;
     }
     case types.bound:
@@ -470,6 +513,25 @@
     natives.defineElement(name, value(constructor), ...rest.slice(0, 5).map(value), rest[5], rest[6], rest[7], rest[8]);
   }
   for (const [node, index] of graph.customElements.elements) natives.elementDefinition(node, index);
+
+  // (task ad7a0) Weak references and array and string iterators, now that every object exists: an
+  // iterator made by the bootstrap's own method of its kind over its target, then moved to its saved
+  // position (a done Array Iterator to none).
+  records.forEach((entry, id) => {
+    const g = realmOf(entry);
+    if (entry.type === types.weakRef) {
+      // (a cleared one: over an object nothing holds, which the next collection clears)
+      cells[id] = new g.WeakRef(entry.target === null ? new g.Object() : value(entry.target));
+    } else if (entry.type === types.listIterator) {
+      if (entry.kind === "array") {
+        const method = getOwnPropertyDescriptor(g.Array.prototype, ["keys", "values", "entries"][entry.item]).value;
+        cells[id] = method.call(entry.target === null ? new g.Array() : value(entry.target));
+      } else {
+        cells[id] = getOwnPropertyDescriptor(g.String.prototype, makeSymbol.iterator).value.call(entry.target);
+      }
+      nativesOf(entry).iteratorIndex(cells[id], entry.index, entry.target === null);
+    }
+  });
 
   // Pass two.
   const define = (object, [key, kind, a, b, flags]) => {

@@ -9072,6 +9072,91 @@ NATIVE(DebuggerGlobal_lexicalThis) {
   return true;
 }
 
+// iteratorState(iterator) in the debugger global (task ad7a0): an Array Iterator's [target or null
+// (done), next index, kind (0 keys, 1 values, 2 entries)] or a String Iterator's [string, next
+// index]; undefined for any other object. Read from the iterator's reserved slots
+// (ITERATOR_SLOT_TARGET 0, ITERATOR_SLOT_NEXT_INDEX 1, ARRAY_ITERATOR_SLOT_ITEM_KIND 2 in the
+// engine's SelfHostingDefines.h), the pinned engine's layout, which the built-ins fixture checks.
+NATIVE(DebuggerGlobal_iteratorState) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* object = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (!object) return true;
+  const char* name = JS::GetClass(object)->name;
+  const bool array = strcmp(name, "Array Iterator") == 0;
+  // (an iterator prototype has the iterators' class name but no slots: undefined)
+  if ((!array && strcmp(name, "String Iterator") != 0) || JSCLASS_RESERVED_SLOTS(JS::GetClass(object)) < (array ? 3u : 2u)) return true;
+  JS::RootedValueArray<3> items(cx);
+  items[0].set(JS::GetReservedSlot(object, 0));
+  items[1].set(JS::GetReservedSlot(object, 1));
+  items[2].set(array ? JS::GetReservedSlot(object, 2) : JS::UndefinedValue());
+  if (!items[1].isNumber() || (array && !items[2].isInt32()) || (!array && !items[0].isString()) ||
+      (array && !items[0].isObject() && !items[0].isNull())) {
+    JS_ReportErrorASCII(cx, "iteratorState: unexpected slots");
+    return false;
+  }
+  if (!JS_WrapValue(cx, items[0])) return false;
+  JSObject* result = JS::NewArrayObject(cx, JS::HandleValueArray::subarray(items, 0, array ? 3 : 2));
+  if (!result) return false;
+  args.rval().setObject(*result);
+  return true;
+}
+
+// resizableView(view) in the debugger global (task ad7a0): for a typed array or DataView over a
+// resizable ArrayBuffer, [whether it tracks the buffer's length, its initial length, its initial byte
+// offset], which decide its length and bounds as the buffer resizes; undefined for any other view.
+// Read from the view's reserved slots (ArrayBufferViewObject::AUTO_LENGTH_SLOT 4, a boolean;
+// INITIAL_LENGTH_SLOT 5 and INITIAL_BYTE_OFFSET_SLOT 6, size_t values as private values), the pinned
+// engine's layout, which the built-ins fixture checks.
+NATIVE(DebuggerGlobal_resizableView) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* object = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (!object || !JS_IsArrayBufferViewObject(object) || !JS::IsResizableArrayBufferView(object)) return true;
+  // (the initial length and offset are size_t values kept as private values: their bits)
+  JS::Value tracking = JS::GetReservedSlot(object, 4);
+  JS::Value length = JS::GetReservedSlot(object, 5);
+  JS::Value offset = JS::GetReservedSlot(object, 6);
+  if (!tracking.isBoolean() || !length.isDouble() || !offset.isDouble()) {
+    JS_ReportErrorASCII(cx, "resizableView: unexpected slots");
+    return false;
+  }
+  JS::RootedValueArray<3> items(cx);
+  items[0].set(tracking);
+  items[1].setNumber(double(reinterpret_cast<uintptr_t>(length.toPrivate())));
+  items[2].setNumber(double(reinterpret_cast<uintptr_t>(offset.toPrivate())));
+  JSObject* result = JS::NewArrayObject(cx, items);
+  if (!result) return false;
+  args.rval().setObject(*result);
+  return true;
+}
+
+// revokeTarget(function) in the debugger global (task ad7a0): for a Proxy's revoke function (a native
+// function the engine made with Proxy.revocable), [its proxy] while the proxy is not revoked, [null]
+// after; undefined for any other function that keeps no scripted proxy in its extended slot 0
+// (ScriptedProxyHandler::REVOKE_SLOT). The slot is read as homeObject reads it, in a release engine
+// only. A revoke function's slot is null once it ran: the writer then also checks its name and length.
+NATIVE(DebuggerGlobal_revokeTarget) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* object = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (!object || !JS_ObjectIsFunction(object)) return true;
+#ifdef JS_DEBUG
+  return true;
+#else
+  if (!js::FunctionHasNativeReserved(object)) return true;
+  JS::RootedValue proxy(cx, js::GetFunctionNativeReserved(object, 0));
+  if (!proxy.isNull() && !(proxy.isObject() && js::IsScriptedProxy(&proxy.toObject()))) return true;
+  if (!JS_WrapValue(cx, &proxy)) return false;
+  JS::RootedValueArray<1> items(cx);
+  items[0].set(proxy);
+  JSObject* result = JS::NewArrayObject(cx, items);
+  if (!result) return false;
+  args.rval().setObject(*result);
+  return true;
+#endif
+}
+
 // isDefined(object, name) in the debugger global: whether `object` (of another compartment) already
 // has an own property `name`, without calling its resolve hook. The checkpoint's bootstrap table
 // walks only the globals that exist, so it never makes a lazily created one.
@@ -9119,6 +9204,9 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "promiseHandled", DebuggerGlobal_promiseHandled, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "homeObject", DebuggerGlobal_homeObject, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "lexicalThis", DebuggerGlobal_lexicalThis, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "iteratorState", DebuggerGlobal_iteratorState, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "revokeTarget", DebuggerGlobal_revokeTarget, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "resizableView", DebuggerGlobal_resizableView, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||

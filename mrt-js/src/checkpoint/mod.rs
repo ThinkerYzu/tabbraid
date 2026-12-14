@@ -51,7 +51,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 16;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 12;
+pub const REGISTRY_VERSION: u64 = 13;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "ad7a0";
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
@@ -516,6 +516,15 @@ pub mod types {
     pub const CLASS: u16 = 69;
     /// A method, getter or setter of a class: its class's record and member index; object fields.
     pub const MEMBER: u16 = 70;
+    /// A WeakRef (task ad7a0): its target (an object or a unique symbol), or null when the engine had
+    /// cleared it; object fields.
+    pub const WEAK_REF: u16 = 71;
+    /// A Proxy's revoke function (task ad7a0): its proxy's record, made revocable, or null once it
+    /// ran; object fields.
+    pub const REVOKE: u16 = 72;
+    /// An Array or String Iterator (task ad7a0): "array" with its item kind, target (null when done)
+    /// and next index, or "string" with its string and next index; object fields.
+    pub const LIST_ITERATOR: u16 = 73;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -569,6 +578,10 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::BOUND_FUNCTION, "BoundFunctionObject", false, Policy::Save),
     entry(types::CLASS, "Class", false, Policy::Save),
     entry(types::MEMBER, "ClassMember", false, Policy::Save),
+    // (task ad7a0) weak references, revoke functions, and array and string iterators
+    entry(types::WEAK_REF, "WeakRef", false, Policy::Save),
+    entry(types::REVOKE, "RevokeFunction", false, Policy::Save),
+    entry(types::LIST_ITERATOR, "ListIterator", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -920,6 +933,9 @@ fn record_types() -> Value {
         "bound": types::BOUND_FUNCTION,
         "class": types::CLASS,
         "member": types::MEMBER,
+        "weakRef": types::WEAK_REF,
+        "revoke": types::REVOKE,
+        "listIterator": types::LIST_ITERATOR,
     });
     let mut all = types;
     all.as_object_mut().unwrap().extend(builtins.as_object().unwrap().clone());
@@ -1868,6 +1884,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     // (task a6bb2) objects a class makes, members seen, and the home objects of methods using super
     let mut made_objects = HashSet::new();
     let mut members_seen = HashSet::new();
+    // (task ad7a0) the proxies a saved revoke function revokes
+    let mut revoked = HashSet::new();
     let mut homes: HashMap<usize, ((String, String, u64), Vec<(String, String)>)> = HashMap::new();
     for (id, record) in records.iter().enumerate() {
         let kind = types_of[id];
@@ -2156,6 +2174,53 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 if record.get("detached").is_some_and(|d| *d != true || !bytes.is_empty()) {
                     return Err(invalid());
                 }
+                // (task ad7a0) a resizable buffer: its maximum length, not below its length
+                if let Some(max) = record.get("max") {
+                    max.as_u64().filter(|&m| m as usize >= bytes.len() && m as usize <= MAX_BUFFER_BYTES).ok_or_else(invalid)?;
+                    if record.get("detached").is_some() {
+                        return Err(invalid());
+                    }
+                }
+            }
+            // (task ad7a0) a WeakRef: an object or a unique symbol, or null (cleared)
+            types::WEAK_REF => {
+                with_object(record)?;
+                if !record["target"].is_null() {
+                    weak_key(&record["target"])?;
+                }
+            }
+            // (task ad7a0) a revoke function: its proxy, which is revocable and revoked by this one only
+            types::REVOKE => {
+                with_object(record)?;
+                if !record["proxy"].is_null() {
+                    let proxy = reference(&record["proxy"], &|t| t == types::PROXY)?;
+                    if records[proxy]["revocable"] != true || records[proxy]["target"].is_null() || !revoked.insert(proxy) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            // (task ad7a0) an Array Iterator over an object (none when done) or a String Iterator
+            types::LIST_ITERATOR => {
+                with_object(record)?;
+                let index = record["index"].as_f64().filter(|i| *i >= 0.0 && i.fract() == 0.0 && *i <= 9_007_199_254_740_991.0)
+                    .ok_or_else(invalid)?;
+                match record["kind"].as_str() {
+                    Some("array") => {
+                        if !matches!(record["item"].as_u64(), Some(0..=2)) {
+                            return Err(invalid());
+                        }
+                        if !record["target"].is_null() {
+                            value(&record["target"], true)?;
+                        }
+                    }
+                    Some("string") => {
+                        text(&record["target"], MAX_STRING_BYTES, false)?;
+                        if index > i32::MAX as f64 {
+                            return Err(invalid());
+                        }
+                    }
+                    _ => return Err(invalid()),
+                }
             }
             // JS built-ins (task a6bb2)
             types::SYMBOL => text(&record["description"], MAX_STRING_BYTES, true)?,
@@ -2200,6 +2265,18 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let length = record["length"].as_u64().ok_or_else(invalid)?;
                 if offset % element != 0 || length.checked_mul(element).and_then(|n| n.checked_add(offset)).is_none_or(|end| end > size) {
                     return Err(invalid());
+                }
+                // (task ad7a0) over a resizable buffer: [tracks its length, initial length, initial
+                // offset], within the buffer's maximum length
+                if let Some(state) = record.get("resizable") {
+                    let s = state.as_array().filter(|s| s.len() == 3).ok_or_else(invalid)?;
+                    let max = records[buffer]["max"].as_u64().ok_or_else(invalid)?;
+                    let tracking = s[0].as_bool().ok_or_else(invalid)?;
+                    let (initial, start) = (s[1].as_u64().ok_or_else(invalid)?, s[2].as_u64().ok_or_else(invalid)?);
+                    let end = if tracking { Some(start) } else { initial.checked_mul(element).and_then(|n| n.checked_add(start)) };
+                    if start % element != 0 || end.is_none_or(|end| end > max) {
+                        return Err(invalid());
+                    }
                 }
             }
             types::DATE => {

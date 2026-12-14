@@ -237,6 +237,27 @@ mod linux {
               let early = false;
               try { b.early(); } catch (error) { early = error instanceof ReferenceError; }
               if (!early) fail("binding not initialized");
+              // weak references, resizable buffers, revoke functions and iterators (task ad7a0)
+              if (b.weak.deref() !== b.weakTarget || b.weakSymbol.deref() !== unique) fail("WeakRef");
+              const g = b.growable;
+              if (!g.resizable || g.maxByteLength !== 8 || g.byteLength !== 3) fail("resizable buffer");
+              if (b.tracking.length !== 2 || b.tracking[1] !== 11 || b.fixedPart.length !== 0) fail("views over a resizable buffer");
+              let outside = false;
+              try { b.beyond.getUint8(0); } catch (error) { outside = error instanceof TypeError; }
+              if (!outside) fail("DataView out of bounds");
+              g.resize(8);
+              if (b.tracking.length !== 7 || b.fixedPart.length !== 1 || b.fixedPart[0] !== 11 || b.beyond.byteLength !== 2) fail("views after growing");
+              g.resize(3);
+              if (b.revocable.proxy.inside !== 1) fail("revocable proxy");
+              b.spent();
+              // (each check takes the next item: it follows the one the last check took, across restores)
+              const [index, item] = b.entries.next().value;
+              const letter = b.letters.next().value;
+              const key = b.overTyped.next().value;
+              if (index !== item || index !== (b.lastIndex ?? 0) + 1 || b.finished.next().done !== true) fail("array iterators " + index);
+              if (letter !== (b.lastLetter ? String.fromCharCode(b.lastLetter.charCodeAt(0) + 1) : "a")) fail("string iterator " + letter);
+              if (key !== (b.lastKey ?? 0) + 1) fail("iterator over a typed array " + key);
+              Object.assign(b, { lastIndex: index, lastLetter: letter, lastKey: key });
               const free = b.holder.bump();
               if (b.free !== undefined && free !== b.free + 1) fail("let beside const " + free);
               b.free = free;
@@ -1077,7 +1098,10 @@ mod linux {
             ("checkpointRoot.held = (() => { const v = {}; const p = Promise.resolve(v); v.then = 1; return p; })();",
              "unsupported JS state: Promise fulfilled with a thenable"),
             ("checkpointRoot.held = new Proxy(new Event('x'), {});", "unsupported JS state: Proxy holding a native object"),
-            ("checkpointRoot.held = new WeakRef({});", "unsupported JS state: WeakRef (task ad7a0)"),
+            // (refused for good, task ad7a0)
+            ("checkpointRoot.held = new FinalizationRegistry(() => {});", "unsupported JS state: FinalizationRegistry"),
+            ("checkpointRoot.held = new Map().keys();", "unsupported JS state: Map Iterator"),
+            ("checkpointRoot.held = Promise.withResolvers().resolve;", "unsupported JS state: native function (anonymous) that is no built-in"),
             // A changed built-in is page state the bootstrap does not hold.
             ("Array.prototype.held = 1;", "unsupported JS state: modified built-in: Array"),
             ("Math.max = Math.min;", "unsupported JS state: modified built-in: Math"),
@@ -1437,6 +1461,11 @@ mod linux {
             assert!(output.status.success(), "{:?}", output);
             String::from_utf8(output.stdout).unwrap()
         };
+        // A restore child prints the restored addresses, or the reason it refused the image, and
+        // exits normally either way: a restore that must succeed is checked with `restored`.
+        let restored = |output: String| -> [usize; 4] {
+            serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
+        };
         // Command::output waits for the capture process to exit before restore starts.
         let before = run("capture", &checkpoint, None);
         let after = run("restore", &checkpoint, None);
@@ -1542,7 +1571,7 @@ mod linux {
         assert_eq!(status.code(), Some(86));
         assert_eq!(std::fs::read(&checkpoint).unwrap(), published);
         assert!(checkpoint::temporary(&checkpoint).exists());
-        run("restore", &checkpoint, Some(&next));
+        restored(run("restore", &checkpoint, Some(&next)));
         println!("an interrupted save left the published checkpoint restorable");
 
         // Unsupported native and JS state is refused before anything is written.
@@ -1554,7 +1583,7 @@ mod linux {
         run("capture-dom-retry", &checkpoint, None);
         assert_ne!(std::fs::read(&checkpoint).unwrap(), published);
         assert!(!checkpoint::temporary(&checkpoint).exists());
-        run("restore", &checkpoint, None);
+        restored(run("restore", &checkpoint, None));
         println!("failed saves left the source usable and its next save restored");
 
         // A page script's closures, scopes, aliases and collections across two fresh-process
@@ -1583,8 +1612,8 @@ mod linux {
         let builtins = dir.0.join("builtins.json");
         let builtins_next = dir.0.join("builtins-next.json");
         let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-builtins", &builtins, None)).unwrap();
-        run("restore", &builtins, Some(&builtins_next));
-        run("restore", &builtins_next, None);
+        restored(run("restore", &builtins, Some(&builtins_next)));
+        restored(run("restore", &builtins_next, None));
         println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         // (task a6bb2) a class text or a method key whose evaluation would run code, a member index
         // past its class's members, a const binding without a value: refused before anything runs
@@ -1623,8 +1652,8 @@ mod linux {
         let natives = dir.0.join("natives.json");
         let natives_next = dir.0.join("natives-next.json");
         let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-natives", &natives, None)).unwrap();
-        run("restore", &natives, Some(&natives_next));
-        run("restore", &natives_next, None);
+        restored(run("restore", &natives, Some(&natives_next)));
+        restored(run("restore", &natives_next, None));
         let image: Value = serde_json::from_slice(&std::fs::read(&natives).unwrap()).unwrap();
         let records_of = |kind: u16| {
             image["graph"]["records"].as_array().unwrap().iter().filter(|record| record["type"] == kind).count()
@@ -1685,8 +1714,8 @@ mod linux {
         let collections = dir.0.join("collections.json");
         let collections_next = dir.0.join("collections-next.json");
         let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-collections", &collections, None)).unwrap();
-        run("restore", &collections, Some(&collections_next));
-        run("restore", &collections_next, None);
+        restored(run("restore", &collections, Some(&collections_next)));
+        restored(run("restore", &collections_next, None));
         println!("fresh-process collections checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         // Changed list records, runtime tables, sessionStorage and Host state are refused.
         let image: Value = serde_json::from_slice(&std::fs::read(&collections).unwrap()).unwrap();

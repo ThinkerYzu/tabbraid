@@ -334,6 +334,7 @@
     const callerGetter = Object.getOwnPropertyDescriptor(Function.prototype, "caller").get;
     const argumentArrows = [];
     const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable").get;
+    const maxByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "maxByteLength").get;
     // (task a6bb2) the internal state of views, regular expressions and buffers, read with this
     // realm's getters, which run no page code
     const getter = (object, name) => Object.getOwnPropertyDescriptor(object, name).get;
@@ -349,6 +350,12 @@
       const ref = value(debuggee(raw));
       if (ref[0] !== "r" || records[ref[1]].type !== types.buffer) throw new Error("view buffer");
       return ref[1];
+    };
+    // A view over a resizable buffer (task ad7a0): { resizable: [whether it tracks the buffer's length,
+    // its initial length, its initial byte offset] }, which the loader makes it with; {} for another.
+    const resizableOf = raw => {
+      const state = resizableView(raw);
+      return state ? { resizable: [state[0], state[1], state[2]] } : {};
     };
     // Whether `object` or its prototype chain has a `then`, or is a proxy, whose traps could.
     const thenable = object => {
@@ -618,13 +625,53 @@
           throw later("ArrayBuffer properties");
         }
         const buffer = object.unsafeDereference();
-        if (resizable.call(buffer)) throw later("resizable ArrayBuffer");
         // (a detached buffer, task a6bb2: made empty and detached again after its views)
         if (detached.call(buffer)) return { type: types.buffer, bytes: [], detached: true };
         const view = new Uint8Array(buffer);
         if (view.byteLength > limits.buffer) throw new Error("buffer too large");
-        return { type: types.buffer, bytes: Array.from(view) };
+        const result = { type: types.buffer, bytes: Array.from(view) };
+        // (a resizable one, task ad7a0: its maximum length too)
+        if (resizable.call(buffer)) {
+          result.max = maxByteLength.call(buffer);
+          if (result.max > limits.buffer) throw new Error("buffer too large");
+        }
+        return result;
       }
+      // (refused for good, task ad7a0: no page here can make one, for want of cross-origin isolation,
+      // but through a shared WebAssembly memory, which is refused by its class)
+      case "SharedArrayBuffer": throw new Error("SharedArrayBuffer");
+      // (task ad7a0) a WeakRef: its target, read by the window's own WeakRef.prototype.deref (a
+      // built-in of its bootstrap, which reads it and runs no page code); saved strongly
+      case "WeakRef": {
+        const proto = own(own(realm.global, "WeakRef"), "prototype");
+        const deref = proto instanceof Debugger.Object ? own(proto, "deref") : undefined;
+        if (!(deref instanceof Debugger.Object) || deref.script || !table.has(deref)) throw new Error("modified built-in: WeakRef");
+        const got = deref.call(object);
+        if (!got || !("return" in got)) throw new Error("WeakRef target");
+        return Object.assign(common(object, types.weakRef), { target: got.return === undefined ? null : value(got.return) });
+      }
+      // (refused for good, task ad7a0: the engine keeps its registrations, their held values and
+      // tokens, where no engine API reads them)
+      case "FinalizationRegistry": throw new Error("FinalizationRegistry");
+      // (task ad7a0) an Array or String Iterator: its target and next index, read from the engine's
+      // slots (iteratorState), and an Array Iterator's kind; a done Array Iterator has no target
+      case "Array Iterator": case "String Iterator": {
+        const state = iteratorState(object.unsafeDereference());
+        if (!state) throw later(object.class);
+        const array = object.class === "Array Iterator";
+        // (a String Iterator's string as itself)
+        if (!array && state[0].length > limits.string) throw new Error("string too long");
+        const target = state[0] === null ? null : array ? value(debuggee(state[0])) : state[0];
+        return Object.assign(common(object, types.listIterator), { kind: array ? "array" : "string", target, index: state[1],
+          item: array ? state[2] : null });
+      }
+      // (refused for good, task ad7a0: a Map or Set iterator's position is the engine's pointer into its
+      // table, which no engine API reads; a matchAll iterator is held across tasks too rarely to save
+      // the engine slots of its regular expression and string)
+      case "Map Iterator": case "Set Iterator": case "RegExp String Iterator": throw new Error(object.class);
+      // (an iterator helper runs a suspended generator of the engine's)
+      case "Iterator Helper": case "Async Iterator Helper": case "Wrap For Valid Iterator": case "Async-from-Sync Iterator":
+        throw new Error("suspended " + object.class + " (task " + tasks.resume + ")");
       // Views, dates, regular expressions, errors, wrappers, promises and bound functions (task a6bb2)
       case "Int8Array": case "Uint8Array": case "Uint8ClampedArray": case "Int16Array": case "Uint16Array": case "Int32Array":
       case "Uint32Array": case "Float16Array": case "Float32Array": case "Float64Array": case "BigInt64Array": case "BigUint64Array": {
@@ -632,14 +679,23 @@
         const length = typedLength.call(raw);
         // (its elements are the buffer's bytes, not properties)
         const result = common(object, types.typed, null, (o, name) => /^(0|[1-9][0-9]*)$/.test(name) && Number(name) < length);
-        return Object.assign(result, { kind: object.class, buffer: viewBuffer(typedBuffer.call(raw)), offset: typedOffset.call(raw), length });
+        return Object.assign(result, { kind: object.class, buffer: viewBuffer(typedBuffer.call(raw)), offset: typedOffset.call(raw), length },
+          resizableOf(raw));
       }
       case "DataView": {
         const raw = object.unsafeDereference();
         const result = common(object, types.dataView);
         const buffer = viewBuffer(dataViewBuffer.call(raw));
-        const gone = records[buffer].detached === true;
-        return Object.assign(result, { buffer, offset: gone ? 0 : dataViewOffset.call(raw), length: gone ? 0 : dataViewLength.call(raw) });
+        // (a detached buffer's view, or one out of its resizable buffer's bounds, task ad7a0, whose
+        // getters throw: offset and length 0, as a typed array's read)
+        let offset = 0, length = 0;
+        try {
+          offset = dataViewOffset.call(raw);
+          length = dataViewLength.call(raw);
+        } catch {
+          offset = length = 0;
+        }
+        return Object.assign(result, { buffer, offset, length }, resizableOf(raw));
       }
       case "Date":
         return Object.assign(common(object, types.date), { time: value(Date.prototype.getTime.call(object.unsafeDereference())) });
@@ -963,7 +1019,7 @@
       // (task a6bb2) a class, and a method, getter or setter of one, which its class makes
       if (object.isClassConstructor) return classRecord(object, realm);
       if (object.script && !object.isArrowFunction && isClassMember(object.script)) return memberRecord(object);
-      if (!object.script) throw later("native function " + (object.name || "(anonymous)"));
+      if (!object.script) return nativeFunctionRecord(object);
       if (isRuntimeScript(object.script)) {
         throw new Error("runtime function " + (object.name || object.displayName || "(anonymous)") + " (task " + tasks.runtime + ")");
       }
@@ -1029,6 +1085,26 @@
         result.home = ref[1];
       }
       if (object.isArrowFunction && /\barguments\b/.test(source)) argumentArrows.push([ids.get(object), source]);
+      return result;
+    }
+
+    // A native function that is no built-in (task ad7a0). A Proxy's revoke function: its proxy, which
+    // the loader makes revocable, or none once it ran (then it must look like one: anonymous, length 0,
+    // no other properties). Any other is refused for good: a native function the engine made for one
+    // object (a promise's resolving functions, an async iterator's steps) cannot be made again apart.
+    function nativeFunctionRecord(object) {
+      const revoked = revokeTarget(object.unsafeDereference());
+      const names = object.getOwnPropertyNames();
+      const looks = object.name === undefined && own(object, "length") === 0 && names.every(n => n === "length" || n === "name") &&
+        !object.getOwnPropertySymbols().length;
+      if (!revoked || (revoked[0] === null && !looks)) throw new Error("native function " + (object.name || "(anonymous)") + " that is no built-in");
+      const result = Object.assign(common(object, types.revoke), { proxy: null });
+      if (revoked[0] !== null) {
+        const ref = value(debuggee(revoked[0]));
+        if (ref[0] !== "r") throw later("revoke function");
+        // (the proxy's record may still be in the making: marked revocable once the walk is done)
+        result.proxy = ref[1];
+      }
       return result;
     }
 
@@ -1988,6 +2064,14 @@
         }
         progress = true;
       }
+    }
+
+    // (task ad7a0) a proxy whose revoke function is saved is made revocable
+    for (const record of records) {
+      if (!record || record.type !== types.revoke || record.proxy === null) continue;
+      const proxy = records[record.proxy];
+      if (proxy.type !== types.proxy || proxy.target === null || proxy.revocable) throw later("revoke function");
+      proxy.revocable = true;
     }
 
     // (task a6bb2) a home object is made as the object literal of its methods: a plain object no class

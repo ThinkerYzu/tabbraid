@@ -120,3 +120,27 @@ builtins.orphans = (() => {
 builtins.twins = [0, 1].map(() => class { who() { return "twin"; } });
 builtins.twinMethod = [0, 1].map(() => class { which() { return "second"; } })[1].prototype.which;
 builtins.early = (() => { const read = () => late; return read; let late = 1; })();
+// Weak references, a resizable buffer and its views, revoke functions, and array and string
+// iterators part way (task ad7a0).
+builtins.weakTarget = { held: "weakly" };
+builtins.weak = new WeakRef(builtins.weakTarget);
+builtins.weakSymbol = new WeakRef(unique);
+builtins.growable = new ArrayBuffer(8, { maxByteLength: 8 });
+new Uint8Array(builtins.growable).set([7, 9, 11, 13]);
+builtins.tracking = new Uint8Array(builtins.growable, 1);
+builtins.fixedPart = new Uint16Array(builtins.growable, 2, 1);
+builtins.beyond = new DataView(builtins.growable, 4, 2);
+builtins.growable.resize(3);
+builtins.revocable = Proxy.revocable({ inside: 1 }, {});
+builtins.spent = Proxy.revocable({}, {}).revoke;
+builtins.spent();
+builtins.entries = Array.from({ length: 64 }, (_, i) => i).entries();
+builtins.entries.next();
+builtins.finished = [1].values();
+builtins.finished.next();
+builtins.finished.next();
+builtins.letters = "x\u{1F600}abcdefghijklmnopqrstuvwxyz"[Symbol.iterator]();
+builtins.letters.next();
+builtins.letters.next();
+builtins.overTyped = new Uint8Array(64).keys();
+builtins.overTyped.next();

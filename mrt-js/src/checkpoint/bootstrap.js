@@ -122,6 +122,19 @@
   }
   const typed = isDefined(raw, "Uint8Array") && global.getOwnPropertyDescriptor("Uint8Array");
   if (typed && typed.value instanceof Debugger.Object && typed.value.proto) addSeed("%TypedArray%", typed.value.proto);
+  // (task ad7a0) the prototypes of array and string iterators, the prototypes of new ones the
+  // window's own iterator methods make; only while those are the engine's natives of their name
+  for (const [seed, ctor, key, name, receiver] of [["%ArrayIteratorPrototype%", "Array", "values", "values", "[]"],
+    ["%StringIteratorPrototype%", "String", Symbol.iterator, "[Symbol.iterator]", "''"]]) {
+    const c = global.getOwnPropertyDescriptor(ctor);
+    const proto = c && c.value instanceof Debugger.Object && c.value.getOwnPropertyDescriptor("prototype");
+    const desc = proto && proto.value instanceof Debugger.Object &&
+      proto.value.getOwnPropertyDescriptor(typeof key === "symbol" ? global.makeDebuggeeValue(key) : key);
+    const fn = desc && desc.value;
+    if (!(fn instanceof Debugger.Object) || fn.script || fn.isProxy || fn.isBoundFunction || fn.name !== name) continue;
+    const made = fn.call(global.executeInGlobal(receiver).return);
+    if (made && made.return instanceof Debugger.Object && made.return.proto) addSeed(seed, made.return.proto);
+  }
   // The window's Location and History (task 0f663), which bridge.js's [LegacyUnforgeable] and
   // read-only accessors return. They are read by calling the accessor, and only when that accessor
   // is the runtime's (a page could replace `history`); the hash covers their own properties, so an
