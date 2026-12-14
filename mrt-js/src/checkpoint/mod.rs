@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 31;
+pub const FORMAT_VERSION: u64 = 32;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 41;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -865,8 +865,13 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
 
 /// Bounds checked before anything is allocated for a record.
 pub const MAX_IMAGE_BYTES: u64 = 16 << 20;
-pub const MAX_RECORDS: usize = 65536;
-/// Own properties of one object, entries of one collection.
+/// (task 55c8e) Records, and the own properties of one object or array (an array's elements
+/// included), are bounded in proportion to the image, as the writer must accept a data model of
+/// 100,000 objects in one array (pages/synthetic-js.html). The loader's work per record and per
+/// property is a few checks and a hash insert, so validation stays linear in the image's bytes.
+pub const MAX_RECORDS: usize = (MAX_IMAGE_BYTES / 32) as usize;
+pub const MAX_OBJECT_PROPERTIES: usize = (MAX_IMAGE_BYTES / 16) as usize;
+/// Entries of one of the runtime's own lists (lexical bindings, tables, handler tables, session items).
 pub const MAX_PROPERTIES: usize = 16384;
 pub const MAX_ENTRIES: usize = 65536;
 pub const MAX_NAME_BYTES: usize = 1024;
@@ -1459,6 +1464,7 @@ fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool) -> Value {
         "limits": {
             "records": MAX_RECORDS,
             "properties": MAX_PROPERTIES,
+            "objectProperties": MAX_OBJECT_PROPERTIES,
             "entries": MAX_ENTRIES,
             "name": MAX_NAME_BYTES,
             "string": MAX_STRING_BYTES,
@@ -1714,7 +1720,8 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         }).collect::<Vec<_>>(),
         "workerIds": worker_ids,
         "host": page.host_mut().checkpoint_state(),
-        "arena": page.dom().to_bytes(),
+        // (task 55c8e: base64, not a list of numbers, which took 2.7 bytes of the image per byte)
+        "arena": base64_encode(&page.dom().to_bytes()),
     });
     let bytes = serde_json::to_vec(&image).unwrap();
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
@@ -2198,14 +2205,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         Value::String(url) if !url.is_empty() && url.len() <= MAX_NAME_BYTES * 8 => Some(url.clone()),
         _ => return Err(Rejected("invalid image")),
     };
-    // (read from the parsed value in place: a clone of the arena's array costs a Value per byte)
-    let bytes: Vec<u8> = image["arena"]
-        .as_array()
-        .ok_or(Rejected("invalid DOM arena"))?
-        .iter()
-        .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
-        .collect::<Option<_>>()
-        .ok_or(Rejected("invalid DOM arena"))?;
+    let bytes = image["arena"].as_str().and_then(base64_decode).ok_or(Rejected("invalid DOM arena"))?;
     // Cap the arena's header counts by its size before the shared decoder allocates.
     let counts = bytes.get(8..32).ok_or(Rejected("invalid DOM arena"))?;
     if counts.chunks_exact(4).any(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize > bytes.len()) {
@@ -2384,6 +2384,62 @@ fn runtime_rule_name(key: &str) -> String {
         }
     }
     key.to_string()
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// `bytes` in standard base64, padded (the image's DOM arena, task 55c8e).
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { BASE64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// The bytes of padded standard base64 text; None for anything else, a non-canonical form included.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.as_bytes();
+    if text.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let last = text.len() / 4;
+    for (index, group) in text.chunks(4).enumerate() {
+        let pad = group.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && index + 1 != last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &group[..4 - pad] {
+            let sextet = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            n = n << 6 | sextet as u32;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        // (the bits padding leaves out must be zero)
+        if pad > 0 && bytes[3 - pad..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
+}
+
+/// Whether a property name has an array index's form (digits, no leading zero), as capture.js's
+/// `arrayIndex` tells (task 55c8e).
+fn array_index(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) && (name == "0" || !name.starts_with('0'))
 }
 
 /// A runtime table's plain object: [[name, primitive]...], names unique.
@@ -2813,7 +2869,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     // Own properties: [key, "d", value, flags] or [key, "a", getter, setter, flags], keys unique; a
     // key is a name or a symbol (task a6bb2).
     let properties = |props: &Value| -> Result<(), Error> {
-        let props = props.as_array().filter(|p| p.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+        let props = props.as_array().filter(|p| p.len() <= MAX_OBJECT_PROPERTIES).ok_or_else(invalid)?;
         let mut keys = HashSet::new();
         for prop in props {
             let prop = prop.as_array().ok_or_else(invalid)?;
@@ -2844,6 +2900,21 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
         Ok(())
     };
+
+    // (task 55c8e) The shapes plain objects share: [prototype, extensible, [name...]], names unique. A
+    // record naming one has a writable, enumerable, configurable data property per name, whose values
+    // are its "data", in order.
+    let shapes = graph["shapes"].as_array().filter(|s| s.len() <= MAX_RECORDS).ok_or_else(invalid)?;
+    for shape in shapes {
+        let shape = shape.as_array().filter(|s| s.len() == 3 && s[1].is_boolean()).ok_or_else(invalid)?;
+        prototype(&shape[0], false)?;
+        let names = shape[2].as_array().filter(|n| n.len() <= MAX_OBJECT_PROPERTIES).ok_or_else(invalid)?;
+        let mut seen = HashSet::new();
+        for name in names {
+            name.as_str().filter(|n| n.len() <= MAX_NAME_BYTES && seen.insert(*n)).ok_or_else(invalid)?;
+        }
+    }
+    let shape_names = |i: &Value| i.as_u64().and_then(|i| shapes.get(i as usize)).map_or(0, |s| s[2].as_array().map_or(0, Vec::len));
 
     // An event handler's name: "on" and letters.
     let handler_name = |v: &Value| -> Result<(), Error> {
@@ -2894,11 +2965,47 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             return Err(invalid());
         }
         let with_object = |record: &Value| -> Result<(), Error> {
+            // (task 55c8e) a plain object of a shared shape: one value per name of the shape
+            if let Some(shape) = record.get("shape") {
+                let data = record["data"].as_array().ok_or_else(invalid)?;
+                if kind != types::OBJECT || shape.as_u64().is_none_or(|i| i as usize >= shapes.len()) || data.len() != shape_names(shape)
+                    || ["proto", "extensible", "props", "elements"].iter().any(|k| record.get(k).is_some())
+                {
+                    return Err(invalid());
+                }
+                return data.iter().try_for_each(|v| value(v, false));
+            }
+            if record.get("data").is_some() {
+                return Err(invalid());
+            }
             prototype(&record["proto"], native)?;
             if !record["extensible"].is_boolean() {
                 return Err(invalid());
             }
-            properties(&record["props"])
+            properties(&record["props"])?;
+            // (task 55c8e) a dense array's elements, 0 to length - 1 in order, each a writable,
+            // enumerable, configurable data property: its length must be their count, and no other
+            // property may be an index
+            if let Some(elements) = record.get("elements") {
+                let elements = elements.as_array().ok_or_else(invalid)?;
+                let props = record["props"].as_array().ok_or_else(invalid)?;
+                if kind != types::ARRAY || elements.len() + props.len() > MAX_OBJECT_PROPERTIES {
+                    return Err(invalid());
+                }
+                let mut length = false;
+                for prop in props {
+                    match prop[0].as_str() {
+                        Some("length") => length = prop[1] == "d" && prop[2] == json!(["n", elements.len()]),
+                        Some(name) if array_index(name) => return Err(invalid()),
+                        _ => {}
+                    }
+                }
+                if !length {
+                    return Err(invalid());
+                }
+                elements.iter().try_for_each(|v| value(v, false))?;
+            }
+            Ok(())
         };
         // A reference to a node record, or null where `nullable`.
         let node_field = |v: &Value, nullable: bool| -> Result<(), Error> {

@@ -2529,13 +2529,24 @@ mod linux {
     fn dead_zone_cycles(dir: &Path, builtins: &Path, run: &dyn Fn(&str, &Path, Option<&Path>) -> String, restored: &dyn Fn(String) -> [usize; 4]) {
         let mut image: Value = serde_json::from_slice(&std::fs::read(builtins).unwrap()).unwrap();
         image["graph"]["lexicals"].as_array_mut().unwrap().push(json!(["notYet", null, "uninitialized"]));
-        let forms = image["graph"]["records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|r| r["props"].as_array().is_some_and(|p| p.iter().any(|p| p[0] == "lone")))
-            .unwrap();
-        image["graph"]["records"][forms]["props"].as_array_mut().unwrap().push(json!(["deadExpected", "d", ["b", true], 7]));
+        // (task 55c8e: `forms` may be a shaped object; it then gets a shape of its own, one name more)
+        let shapes = image["graph"]["shapes"].clone();
+        let named = |r: &Value| match r["shape"].as_u64() {
+            Some(shape) => shapes[shape as usize][2].as_array().is_some_and(|n| n.iter().any(|n| n == "lone")),
+            None => r["props"].as_array().is_some_and(|p| p.iter().any(|p| p[0] == "lone")),
+        };
+        let forms = image["graph"]["records"].as_array().unwrap().iter().position(named).unwrap();
+        if let Some(shape) = image["graph"]["records"][forms]["shape"].as_u64() {
+            let mut own = shapes[shape as usize].clone();
+            own[2].as_array_mut().unwrap().push(json!("deadExpected"));
+            let shapes = image["graph"]["shapes"].as_array_mut().unwrap();
+            shapes.push(own);
+            let id = shapes.len() - 1;
+            image["graph"]["records"][forms]["shape"] = json!(id);
+            image["graph"]["records"][forms]["data"].as_array_mut().unwrap().push(json!(["b", true]));
+        } else {
+            image["graph"]["records"][forms]["props"].as_array_mut().unwrap().push(json!(["deadExpected", "d", ["b", true], 7]));
+        }
         let first = dir.join("dead-zone.json");
         let next = dir.join("dead-zone-next.json");
         std::fs::write(&first, serde_json::to_vec(&image).unwrap()).unwrap();
@@ -2550,6 +2561,26 @@ mod linux {
         std::fs::write(&first, serde_json::to_vec(&valued).unwrap()).unwrap();
         assert_eq!(run("restore", &first, None).trim(), "invalid graph");
         println!("a global let in its dead zone passed two restore cycles");
+    }
+
+    /// (task 55c8e) `image` with its shaped objects in the full form, [name, "d", value, 7]
+    /// properties, which the loader takes as well: for the cases that change a plain object's
+    /// properties.
+    fn unshaped(image: &Value) -> Value {
+        let mut image = image.clone();
+        let shapes = image["graph"]["shapes"].clone();
+        for record in image["graph"]["records"].as_array_mut().unwrap() {
+            let Some(shape) = record.get("shape").and_then(Value::as_u64) else { continue };
+            let shape = &shapes[shape as usize];
+            let record = record.as_object_mut().unwrap();
+            let data = record.remove("data").unwrap();
+            record.remove("shape");
+            record.insert("proto".into(), shape[0].clone());
+            record.insert("extensible".into(), shape[1].clone());
+            let names = shape[2].as_array().unwrap();
+            record.insert("props".into(), names.iter().zip(data.as_array().unwrap()).map(|(n, v)| json!([n, "d", v, 7])).collect());
+        }
+        image
     }
 
     /// `image` with one field of record `id` replaced.
@@ -3255,8 +3286,30 @@ mod linux {
         let records = image["graph"]["records"].as_array().unwrap();
         let typed = |kind: u16| records.iter().position(|record| record["type"] == kind).unwrap();
         let object = typed(checkpoint::types::OBJECT);
-        rejects(&changed(&format!("/graph/records/{object}/props/0/2"), json!(["r", 99999])), "invalid graph");
-        rejects(&changed(&format!("/graph/records/{object}/props/0/2"), json!(["q", 1])), "invalid graph");
+        // (task 55c8e) a plain object's values are its shape's "data"
+        let values = if records[object].get("shape").is_some() { "data/0" } else { "props/0/2" };
+        rejects(&changed(&format!("/graph/records/{object}/{values}"), json!(["r", 99999])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{object}/{values}"), json!(["q", 1])), "invalid graph");
+        // (task 55c8e) A shaped object: a value per name of its shape, a shape that exists, no
+        // properties of its own beside them, names unique, and only on a plain object.
+        let shaped = records.iter().position(|record| record.get("shape").is_some()).expect("a shaped object");
+        let shape = records[shaped]["shape"].as_u64().unwrap() as usize;
+        let shapes = image["graph"]["shapes"].as_array().unwrap();
+        let data = records[shaped]["data"].as_array().unwrap();
+        assert!(!data.is_empty());
+        rejects(&changed(&format!("/graph/records/{shaped}/data"), json!(data[1..])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{shaped}/data"), json!([data.clone(), vec![json!(["u"])]].concat())), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{shaped}/shape"), json!(shapes.len())), "invalid graph");
+        let mut own = image.clone();
+        own["graph"]["records"][shaped]["props"] = json!([]);
+        rejects(&own, "invalid graph");
+        let names = shapes[shape][2].as_array().unwrap();
+        rejects(&changed(&format!("/graph/shapes/{shape}/2"), json!([names.clone(), vec![names[0].clone()]].concat())), "invalid graph");
+        rejects(&changed(&format!("/graph/shapes/{shape}/0"), json!(["d"])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{shaped}/type"), json!(checkpoint::types::ARRAY)), "invalid graph");
+        let mut shapeless = image.clone();
+        shapeless["graph"].as_object_mut().unwrap().remove("shapes");
+        rejects(&shapeless, "invalid graph");
         rejects(&changed(&format!("/graph/records/{}/type", typed(checkpoint::types::ARRAY_BUFFER)), json!(99)), "unknown record type");
         // Typed references: a function's scope must be an environment record.
         let function = typed(checkpoint::types::FUNCTION);
@@ -3270,12 +3323,17 @@ mod linux {
         rejects(&changed(&source, json!("(globalThis.ran = 1, function () {})")), "invalid function source");
         rejects(&changed(&source, json!("function () {}\n), globalThis.ran = (1")), "invalid function source");
         rejects(&changed("/bootstrap/base", json!("0000000000000000")), "incompatible bootstrap");
-        let many = vec![json!({"type": 1, "proto": ["z"], "extensible": true, "props": []}); checkpoint::MAX_RECORDS + 1];
+        // (the bare type: full records past the bound would pass the image's own limit first)
+        let many = vec![json!({"type": 1}); checkpoint::MAX_RECORDS + 1];
         rejects(&changed("/graph/records", json!(many)), "invalid graph");
         let buffer = typed(checkpoint::types::ARRAY_BUFFER);
         let big = vec![0; checkpoint::MAX_BUFFER_BYTES + 1];
         rejects(&changed(&format!("/graph/records/{buffer}/bytes"), json!(big)), "invalid graph");
         rejects(&changed("/arena", json!(vec![0; 64])), "invalid DOM arena");
+        // (task 55c8e) base64 text: not a multiple of four, padding inside, non-zero padded bits
+        rejects(&changed("/arena", json!("AAAAA")), "invalid DOM arena");
+        rejects(&changed("/arena", json!("AA==AAAA")), "invalid DOM arena");
+        rejects(&changed("/arena", json!("AB==")), "invalid DOM arena");
         std::fs::write(&invalid, b"{").unwrap();
         assert_eq!(run("restore", &invalid, None).trim(), "invalid image");
         std::fs::write(&invalid, vec![b' '; checkpoint::MAX_IMAGE_BYTES as usize + 1]).unwrap();
@@ -3315,10 +3373,16 @@ mod linux {
         rejects(&changed(&format!("/graph/records/{node}/legacy"), json!(true)), "invalid graph");
         rejects(&changed(&format!("/graph/records/{node}/proto"), json!(["q"])), "invalid graph");
         // ["d"] (a native maker's prototype) is no prototype of a JS object.
-        rejects(&changed(&format!("/graph/records/{object}/proto"), json!(["d"])), "invalid graph");
+        // (task 55c8e: a shaped object's is its shape's)
+        let proto = match records[object]["shape"].as_u64() {
+            Some(shape) => format!("/graph/shapes/{shape}/0"),
+            None => format!("/graph/records/{object}/proto"),
+        };
+        rejects(&changed(&proto, json!(["d"])), "invalid graph");
         rejects(&changed("/arena", json!(null)), "invalid DOM arena");
+        // (a header that is no arena's: its first four characters, three bytes, zero)
         let mut arena = image.clone();
-        arena["arena"][0] = json!(0);
+        arena["arena"] = json!(format!("AAAA{}", &image["arena"].as_str().unwrap()[4..]));
         rejects(&arena, "invalid DOM arena");
 
         // A source process that ends after writing the temporary image leaves the published one.
@@ -3360,6 +3424,25 @@ mod linux {
         let mut changed = image.clone();
         changed["bootstrap"]["hashes"]["HTMLButtonElement"] = json!("0000000000000000");
         rejects(&changed, "incompatible bootstrap");
+        let records = image["graph"]["records"].as_array().unwrap();
+        let changed = |pointer: &str, value: Value| {
+            let mut changed = image.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            changed
+        };
+        // (task 55c8e) A dense array's elements ([1, 2] here; the list with holes keeps its
+        // properties): its length is their count, more or fewer is
+        // refused, and no other property may be an index.
+        let dense = records.iter().position(|record| record.get("elements").is_some()).expect("a dense array");
+        let elements = records[dense]["elements"].as_array().unwrap();
+        let length = records[dense]["props"].as_array().unwrap().iter().position(|p| p[0] == "length").unwrap();
+        rejects(&changed(&format!("/graph/records/{dense}/props/{length}/2"), json!(["n", elements.len() + 1])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{dense}/props/{length}/2"), json!(["n", elements.len() - 1])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{dense}/elements"), json!(elements[1..])), "invalid graph");
+        let mut index = image.clone();
+        index["graph"]["records"][dense]["props"].as_array_mut().unwrap().push(json!([elements.len().to_string(), "d", ["u"], 7]));
+        rejects(&index, "invalid graph");
+        rejects(&changed(&format!("/graph/records/{dense}/type"), json!(checkpoint::types::OBJECT)), "invalid graph");
         println!(
             "fresh-process script checkpoint passed two restore cycles ({} records, {} bytes)",
             image["graph"]["records"].as_array().unwrap().len(),
@@ -3446,6 +3529,8 @@ mod linux {
         if let Some(temporal) = records.iter().position(|r| r["type"] == checkpoint::types::TEMPORAL) {
             rejects(&tampered_at(&image, temporal, "text", json!("2026-01-01\"); globalThis.ran = (1")), "invalid graph");
         }
+        let image = unshaped(&image);
+        let records = image["graph"]["records"].as_array().unwrap();
         let lone = records
             .iter()
             .position(|r| r["props"].as_array().is_some_and(|p| p.iter().any(|p| p[0] == "lone" && p[2][0] == "S")))

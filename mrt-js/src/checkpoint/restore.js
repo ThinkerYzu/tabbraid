@@ -39,6 +39,18 @@
 // graph: the validated graph; types: the registry's record type IDs
 ((graph, types) => {
   const { records, globals, lexicals } = graph;
+  // (task 55c8e) A plain object of a shared shape, and a dense array's elements, in the full form:
+  // [name, "d", value, 7] properties (mod.rs has checked them; capture.js `compact`)
+  for (const entry of records) {
+    if (entry.shape !== undefined) {
+      const [proto, extensible, names] = graph.shapes[entry.shape];
+      entry.proto = proto;
+      entry.extensible = extensible;
+      entry.props = names.map((name, i) => [name, "d", entry.data[i], 7]);
+    } else if (entry.elements !== undefined) {
+      entry.props = entry.elements.map((v, i) => [String(i), "d", v, 7]).concat(entry.props);
+    }
+  }
   const indirectEval = eval;
   const { defineProperty, setPrototypeOf, preventExtensions, getOwnPropertyDescriptor, getPrototypeOf, getOwnPropertyNames,
     getOwnPropertySymbols } = Object;
@@ -514,16 +526,30 @@
       .concat(promiseParents.has(id) ? [["r", promiseParents.get(id)]] : []) :
     entry.type === types.resolver && entry.promise !== null ? [["r", entry.promise]] :
     entry.type === types.revoke && entry.proxy !== null ? [["r", entry.proxy]] : [];
-  for (let changed = true; changed;) {
-    changed = false;
-    records.forEach((entry, id) => {
-      if (deferred.has(id) || !later.has(entry.type)) return;
-      if (takenBy(entry, id).some(v => v && v[0] === "r" && typeof v[1] === "number" && records[v[1]] &&
-          (deferred.has(v[1]) || (!earlyTypes.has(records[v[1]].type) && !later.has(records[v[1]].type))))) {
+  // (task 55c8e: a worklist over who takes whom, not passes until nothing changes, which a chain of
+  // records in reverse order makes quadratic in the records)
+  const takers = new Map();
+  const pending = [];
+  records.forEach((entry, id) => {
+    if (!later.has(entry.type)) return;
+    for (const v of takenBy(entry, id)) {
+      if (!v || v[0] !== "r" || typeof v[1] !== "number" || !records[v[1]]) continue;
+      if (!earlyTypes.has(records[v[1]].type) && !later.has(records[v[1]].type)) {
+        if (!deferred.has(id)) pending.push(id);
         deferred.add(id);
-        changed = true;
+      } else {
+        if (!takers.has(v[1])) takers.set(v[1], []);
+        takers.get(v[1]).push(id);
       }
-    });
+    }
+  });
+  while (pending.length) {
+    for (const taker of takers.get(pending.pop()) || []) {
+      if (!deferred.has(taker)) {
+        deferred.add(taker);
+        pending.push(taker);
+      }
+    }
   }
   const making = new Set();
   function make(id) {

@@ -456,6 +456,54 @@ struct OwnedAttr {
     prefix: Option<String>,
 }
 
+/// Whether in-range links form trees (task 55c8e), checked in time linear in the nodes: each node's
+/// children, from its first child by next sibling, name it as parent and the one before as previous
+/// sibling, and end at its last child; a node is in its parent's children exactly when it has a
+/// parent, a node without one has no siblings, the placeholder has no links, and no node is its own
+/// ancestor. A damaged arena that broke any of these would send a walk of the tree round for ever.
+fn tree_shaped(nodes: &[Node]) -> bool {
+    let Some(placeholder) = nodes.first() else { return false };
+    if [placeholder.parent, placeholder.first_child, placeholder.last_child, placeholder.next_sibling, placeholder.prev_sibling] != [NONE; 5] {
+        return false;
+    }
+    let mut child = vec![false; nodes.len()];
+    for (id, n) in nodes.iter().enumerate().skip(1) {
+        let (mut prev, mut c) = (NONE, n.first_child);
+        while c != NONE {
+            let node = &nodes[c as usize];
+            if child[c as usize] || node.parent as usize != id || node.prev_sibling != prev {
+                return false;
+            }
+            child[c as usize] = true;
+            (prev, c) = (c, node.next_sibling);
+        }
+        if n.last_child != prev {
+            return false;
+        }
+    }
+    if nodes.iter().enumerate().skip(1).any(|(id, n)| (n.parent != NONE) != child[id] || (n.parent == NONE && (n.next_sibling != NONE || n.prev_sibling != NONE))) {
+        return false;
+    }
+    // (0: not reached yet, 1: on the path being walked up, 2: its ancestors end at a root)
+    let mut state = vec![0u8; nodes.len()];
+    for start in 1..nodes.len() {
+        let mut at = start;
+        while at != NONE as usize && state[at] == 0 {
+            state[at] = 1;
+            at = nodes[at].parent as usize;
+        }
+        if at != NONE as usize && state[at] == 1 {
+            return false;
+        }
+        let mut at = start;
+        while at != NONE as usize && state[at] == 1 {
+            state[at] = 2;
+            at = nodes[at].parent as usize;
+        }
+    }
+    true
+}
+
 fn empty_node(kind: Kind) -> Node {
     Node {
         kind,
@@ -2562,6 +2610,9 @@ impl Dom {
                 return None;
             }
         }
+        if !tree_shaped(&nodes) {
+            return None;
+        }
         for a in &attrs {
             let ns_ok = (a.ns as usize) < FIXED_NAMESPACES.len() || (a.ns >= NS_FIRST_DYNAMIC && ((a.ns - NS_FIRST_DYNAMIC) as usize) < namespaces.len());
             if !ns_ok || a.prefix as usize > prefixes.len() || (a.name as usize) >= nnames || a.value_off as usize + a.value_len as usize > nt || std::str::from_utf8(&text[a.value_off as usize..(a.value_off + a.value_len) as usize]).is_err() {
@@ -3080,6 +3131,26 @@ mod tests {
         let at = 8 + 28 + 2 * 35 + 3 + 4;
         bad_link[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Dom::from_bytes(&bad_link).is_none());
+        // (task 55c8e) links in range that form no tree: a walk of either would never end
+        let link = |bytes: &mut Vec<u8>, node: NodeId, field: usize, to: NodeId| {
+            let at = 8 + 28 + node as usize * 35 + 3 + 4 * field;
+            bytes[at..at + 4].copy_from_slice(&to.to_le_bytes());
+        };
+        let (parent, first, last) = (1, 2, 3);
+        let html = d.node(DOCUMENT).last_child;
+        let mut looped = bytes.clone();
+        link(&mut looped, b, first, html);
+        assert!(Dom::from_bytes(&looped).is_none());
+        let a = d.create_element("i");
+        let c = d.create_element("u");
+        d.insert_child(a, c, NONE);
+        let bytes = d.to_bytes();
+        assert!(Dom::from_bytes(&bytes).is_some());
+        let mut cycle = bytes.clone();
+        link(&mut cycle, a, parent, c);
+        link(&mut cycle, c, first, a);
+        link(&mut cycle, c, last, a);
+        assert!(Dom::from_bytes(&cycle).is_none());
     }
 
     #[test]

@@ -677,6 +677,49 @@
       return ["r", id];
     }
 
+    // (task 55c8e) The compact form of the records a data model holds many of, once every check is
+    // done; returns the shapes. A plain object whose own properties are all writable, enumerable,
+    // configurable data properties with string names names a shape (prototype, extensibility, names)
+    // shared with the objects that have the same, and keeps only its values ("data"). A dense array
+    // (indices 0 to length - 1, no other index) keeps its elements as a list ("elements"). The
+    // loader checks both and gives the records their full form again (restore.js).
+    function compact(records) {
+      const shapes = [], shapeIds = new Map();
+      const plainField = new Set(["type", "proto", "extensible", "props", "realm"]);
+      const dataProperty = p => typeof p[0] === "string" && p[1] === "d" && p[3] === 7;
+      for (const record of records) {
+        if (record.type === types.object && record.proto[0] !== "d" && Object.keys(record).every(k => plainField.has(k)) &&
+            record.props.every(dataProperty)) {
+          const shape = [record.proto, record.extensible, record.props.map(p => p[0])];
+          const key = JSON.stringify(shape);
+          let id = shapeIds.get(key);
+          if (id === undefined) {
+            id = shapes.push(shape) - 1;
+            shapeIds.set(key, id);
+          }
+          record.shape = id;
+          record.data = record.props.map(p => p[2]);
+          delete record.proto;
+          delete record.extensible;
+          delete record.props;
+        } else if (record.type === types.array) {
+          const length = record.props.find(p => p[0] === "length");
+          const n = length && length[1] === "d" && length[2][0] === "n" && typeof length[2][1] === "number" ? length[2][1] : 0;
+          const indices = record.props.filter(p => typeof p[0] === "string" && arrayIndex(p[0]));
+          if (n === 0 || indices.length !== n || !indices.every(dataProperty)) continue;
+          const elements = new Array(n);
+          for (const p of indices) elements[Number(p[0])] = p[2];
+          record.elements = elements;
+          record.props = record.props.filter(p => !(typeof p[0] === "string" && arrayIndex(p[0])));
+        }
+      }
+      return shapes;
+    }
+    // A name of an array index's form: digits, no leading zero (mod.rs array_index).
+    function arrayIndex(name) {
+      return /^(0|[1-9][0-9]*)$/.test(name);
+    }
+
     // Own properties as [key, "d", value, flags] or [key, "a", getter, setter, flags]. `native`
     // is the object's nativeState: its listener list's symbol is the list record's, not a property.
     // `skip` filters names a native record owns (an event's isTrusted).
@@ -691,7 +734,7 @@
         if (!(desc.value instanceof Debugger.Object) || desc.value.class !== "ListenerList") throw new Error("listener list key");
         return false;
       });
-      if (names.length + symbols.length > limits.properties) throw new Error("too many properties");
+      if (names.length + symbols.length > limits.objectProperties) throw new Error("too many properties");
       const property = (name, saved) => {
         const desc = object.getOwnPropertyDescriptor(name);
         const flags = (desc.writable ? 1 : 0) | (desc.enumerable ? 2 : 0) | (desc.configurable ? 4 : 0);
@@ -4034,8 +4077,9 @@
       clock: realm.clock, tables: realm.tables, selection: realm.selectionState, url: realm.frameURL, name: realm.name,
       history: realm.history, focus: realm.focus,
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
+    const shapes = compact(records);
     return {
-      graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
+      graph: { records, shapes, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
         resizeObservers, intersectionObservers, webTasks, animations,
         frames, name: realms[0].name, history: realms[0].history, focus: realms[0].focus, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
