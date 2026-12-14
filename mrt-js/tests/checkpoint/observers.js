@@ -1,19 +1,53 @@
 // The observers fixture's page script (task 80601): ordinary page code on a bridge page with work the
-// runtime keeps for it between tasks. Idle callbacks requested and not run yet: one without a
-// timeout, one whose timeout is far off (its idle task runs first and cancels it), one whose timeout
-// is due now (it runs first, timed out), and one cancelled; the page keeps their handles.
+// runtime keeps for it between tasks. The test runs it in phases:
+// - A (this script, then the page's ticks until `phaseA()` holds): ResizeObserver ro1 (held) observes
+//   #one (content box) and #two (border box), ro2 (held by the runtime only) observes #three, and
+//   IntersectionObserver io1 (held; thresholds 0 and 1, a root margin) observes #one: each delivers
+//   its first entries; the page keeps an entry of each.
+// - B (`phaseB()`, then one task at a time until io2's entries are queued): io2 (runtime only)
+//   observes #two; the save finds its entries waiting for their delivery task.
+// - C (`phaseC()`): ro3 (runtime only) observes #four, not looked at yet (a tick is asked for); and
+//   idle callbacks requested and not run yet: one without a timeout, one whose timeout is far off
+//   (its idle task runs first and cancels it), one whose timeout is due now (it runs first, timed
+//   out), and one cancelled; the page keeps their handles.
+document.body.insertAdjacentHTML("beforeend",
+  "<div id=one style='width:100px;height:20px;padding:5px'></div><div id=two style='width:50px;height:10px;border:2px solid'></div>" +
+  "<div id=three style='width:30px;height:30px'></div><div id=four style='width:40px;height:4px'></div>");
 var observersFixture = (() => {
-  const log = [];
-  const idle = name => deadline => {
-    const remaining = deadline.timeRemaining();
-    log.push(name + ":" + deadline.didTimeout + ":" + (typeof remaining === "number" && remaining >= 0));
+  const log = [], seen = [];
+  const fx = { log, seen };
+  const ids = entries => entries.map(e => e.target.id).join(",");
+  fx.ro1 = new ResizeObserver(entries => {
+    seen.push("ro1:" + entries.map(e => e.target.id + "=" + e.contentRect.width).join(","));
+    if (!fx.roEntry) fx.roEntry = entries[0];
+  });
+  fx.ro1.observe(document.getElementById("one"));
+  fx.ro1.observe(document.getElementById("two"), { box: "border-box" });
+  new ResizeObserver(entries => seen.push("ro2:" + ids(entries))).observe(document.getElementById("three"));
+  fx.io1 = new IntersectionObserver(entries => {
+    seen.push("io1:" + entries.map(e => e.target.id + "=" + e.isIntersecting).join(","));
+    if (!fx.ioEntry) fx.ioEntry = entries[0];
+  }, { threshold: [1, 0], rootMargin: "5px" });
+  fx.thresholds = fx.io1.thresholds;
+  fx.io1.observe(document.getElementById("one"));
+  fx.phaseA = () => seen.length === 3;
+  fx.phaseB = () => {
+    new IntersectionObserver(entries => seen.push("io2:" + entries.map(e => e.target.id + "=" + e.isIntersecting).join(",")))
+      .observe(document.getElementById("two"));
   };
-  const handles = {
-    a: requestIdleCallback(idle("a")),
-    b: requestIdleCallback(idle("b"), { timeout: 30000 }),
-    c: requestIdleCallback(idle("c")),
-    d: requestIdleCallback(idle("d"), { timeout: 0 }),
+  fx.phaseC = () => {
+    new ResizeObserver(entries => seen.push("ro3:" + ids(entries))).observe(document.getElementById("four"));
+    const idle = name => deadline => {
+      const remaining = deadline.timeRemaining();
+      log.push(name + ":" + deadline.didTimeout + ":" + (typeof remaining === "number" && remaining >= 0));
+    };
+    fx.handles = {
+      a: requestIdleCallback(idle("a")),
+      b: requestIdleCallback(idle("b"), { timeout: 30000 }),
+      c: requestIdleCallback(idle("c")),
+      d: requestIdleCallback(idle("d"), { timeout: 0 }),
+    };
+    cancelIdleCallback(fx.handles.c);
   };
-  cancelIdleCallback(handles.c);
-  return { log, handles };
+  return fx;
 })();

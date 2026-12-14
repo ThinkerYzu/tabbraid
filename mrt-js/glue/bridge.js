@@ -5992,25 +5992,32 @@
   // Not done: content-visibility (layout ignores it, GAPS B77); SVG elements' bounding boxes (no SVG
   // layout, C10); an exception in the callback goes to the console (GAPS B31).
   if (!isWorker) {
+    // (task 80601) what the piece gives a persistent checkpoint's loader: `restore`, which registers
+    // observers with this window's document again
+    const resizeObserverHooks = { __proto__: null, restore: null };
     // a piece (task 4c904), made when the page first names one of the three interfaces
-    lazyGlobals(["ResizeObserverEntry", "ResizeObserverSize", "ResizeObserver"], () => {
+    const makeResizeObservers = lazyGlobals(["ResizeObserverEntry", "ResizeObserverSize", "ResizeObserver"], () => {
     // @PIECE resizeobserver
     const BOXES = ["content-box", "border-box", "device-pixel-content-box"];
     const BOX_OFFSET = { "border-box": 1, "content-box": 3, "device-pixel-content-box": 5 };
     const BOX_LENGTH = 11;
     const resizeObservers = share("resizeObservers", () => ({ docs: [], scheduled: false, generation: -1 }));
-    const observerStates = share("resizeObserverStates", () => new WeakMap());
+    const resizeObserverStates = share("resizeObserverStates", () => new WeakMap());
     // this window's document's observers (Document::mResizeObservers), registered with the tick once
-    const docObservers = [];
-    const docEntry = { win: global, observers: docObservers, notify: () => notifyResizeObservers() };
+    const resizeDocObservers = [];
+    const resizeDocEntry = { win: global, observers: resizeDocObservers, notify: () => notifyResizeObservers() };
     const addResizeObserver = observer => {
-      if (!resizeObservers.docs.includes(docEntry)) resizeObservers.docs.push(docEntry);
-      docObservers.push(observer);
+      if (!resizeObservers.docs.includes(resizeDocEntry)) resizeObservers.docs.push(resizeDocEntry);
+      resizeDocObservers.push(observer);
     };
     const removeResizeObserver = observer => {
-      const i = docObservers.indexOf(observer);
-      if (i >= 0) docObservers.splice(i, 1);
+      const i = resizeDocObservers.indexOf(observer);
+      if (i >= 0) resizeDocObservers.splice(i, 1);
     };
+    // A persistent checkpoint's observers (task 80601, src/checkpoint/restore.js): those the document
+    // had, in its order, registered again before any page code runs (their states are put in
+    // resizeObserverStates by the loader's tables step)
+    resizeObserverHooks.restore = observers => { for (const observer of observers) addResizeObserver(observer); };
     const scheduleNotification = () => { resizeObservers.scheduled = true; };
     // GetNodeDepth: the flattened tree's depth (a shadow root is skipped: a slotted node's parent is its
     // slot, a shadow tree's top nodes' parent is the host; a host's child in no slot has none)
@@ -6032,14 +6039,14 @@
       return [boxes[at], boxes[at + 1]];
     };
     const observerOf = (self, member) => {
-      const st = self !== null && typeof self === "object" ? observerStates.get(self) : undefined;
+      const st = self !== null && typeof self === "object" ? resizeObserverStates.get(self) : undefined;
       if (!st) throw new TypeError(`'${member}' called on an object that does not implement interface ResizeObserver.`);
       return st;
     };
     const isElement = v => v instanceof Element;
 
     // ResizeObserverSize and ResizeObserverEntry: no constructor; their members on the prototypes
-    const sizeStates = new WeakMap(), entryStates = new WeakMap();
+    const resizeSizeStates = new WeakMap(), resizeEntryStates = new WeakMap();
     const makeInterface = (name, members, states) => {
       const C = { [name]: function () { throw new TypeError("Illegal constructor."); } }[name];
       // the attributes, then the constructor, as Gecko's bindings define them
@@ -6058,19 +6065,19 @@
       define(global, name, C);
       return C;
     };
-    const ResizeObserverEntry = makeInterface("ResizeObserverEntry", ["target", "contentRect", "borderBoxSize", "contentBoxSize", "devicePixelContentBoxSize"], entryStates);
-    const ResizeObserverSize = makeInterface("ResizeObserverSize", ["inlineSize", "blockSize"], sizeStates);
+    const ResizeObserverEntry = makeInterface("ResizeObserverEntry", ["target", "contentRect", "borderBoxSize", "contentBoxSize", "devicePixelContentBoxSize"], resizeEntryStates);
+    const ResizeObserverSize = makeInterface("ResizeObserverSize", ["inlineSize", "blockSize"], resizeSizeStates);
     // [Frozen, Cached] sequences: one frozen array per entry and box
     const sizeList = ([inlineSize, blockSize]) => {
       const s = objectCreate(ResizeObserverSize.prototype);
-      sizeStates.set(s, { inlineSize, blockSize });
+      resizeSizeStates.set(s, { inlineSize, blockSize });
       return objectFreeze([s]);
     };
     // ResizeObserverEntry's constructor: the three sizes and the contentRect at the padding's origin
     const makeEntry = (target, boxes, i) => {
       const e = objectCreate(ResizeObserverEntry.prototype);
       const at = i * BOX_LENGTH;
-      entryStates.set(e, {
+      resizeEntryStates.set(e, {
         target, contentRect: makeRect(DOMRectReadOnly.prototype, false, boxes[at + 7], boxes[at + 8], boxes[at + 9], boxes[at + 10]),
         borderBoxSize: sizeList(sizeOf(boxes, i, "border-box")), contentBoxSize: sizeList(sizeOf(boxes, i, "content-box")),
         devicePixelContentBoxSize: sizeList(sizeOf(boxes, i, "device-pixel-content-box")),
@@ -6087,7 +6094,7 @@
       const self = objectCreate(proto !== null && typeof proto === "object" ? proto : ResizeObserver.prototype);
       // observations: { target, box, last: [inline, block] }; active: those gathered; skipped: whether
       // the depth left one out
-      observerStates.set(self, { callback, observations: [], active: [], skipped: false });
+      resizeObserverStates.set(self, { callback, observations: [], active: [], skipped: false });
       return self;
     };
     ResizeObserver.prototype = {};
@@ -6145,8 +6152,8 @@
     // last reported, deeper than `depth` (the others skipped); one layout read for all of them
     const gather = depth => {
       const all = [];
-      for (const observer of docObservers) {
-        const st = observerStates.get(observer);
+      for (const observer of resizeDocObservers) {
+        const st = resizeObserverStates.get(observer);
         st.active = [];
         st.skipped = false;
         for (const o of st.observations) all.push([st, o]);
@@ -6171,8 +6178,8 @@
     // box's. Returns the shallowest depth reported.
     const broadcast = () => {
       let shallowest = Infinity;
-      for (const observer of docObservers.slice()) {
-        const st = observerStates.get(observer);
+      for (const observer of resizeDocObservers.slice()) {
+        const st = resizeObserverStates.get(observer);
         if (st.active.length === 0) continue;
         const active = st.active;
         const boxes = __mrtResizeBoxes(active.map(o => o.target), false);
@@ -6193,13 +6200,17 @@
     function notifyResizeObservers() {
       let depth = 0;
       while (gather(depth)) depth = broadcast();
-      if (docObservers.some(o => observerStates.get(o).skipped)) {
+      if (resizeDocObservers.some(o => resizeObserverStates.get(o).skipped)) {
         global.__mrt.reportScriptError({ message: "ResizeObserver loop completed with undelivered notifications.", filename: "", lineno: 0, colno: 0, bubbles: false, cancelable: false });
         scheduleNotification();
       }
     }
     // @END resizeobserver
     });
+    global.__mrt.restoreResizeObservers = observers => {
+      makeResizeObservers();
+      resizeObserverHooks.restore(observers);
+    };
   }
 
   // ---- IntersectionObserver (Gecko's dom/base/DOMIntersectionObserver.cpp) ----
@@ -6220,11 +6231,11 @@
   // content-visibility (GAPS B77); an exception in the callback goes to the console (GAPS B31).
   if (!isWorker) {
     const intersectionObservers = share("intersectionObservers", () => ({ docs: [], scheduled: false, generation: -1 }));
-    const observerStates = share("intersectionObserverStates", () => new WeakMap());
+    const intersectionObserverStates = share("intersectionObserverStates", () => new WeakMap());
     const UNINITIALIZED = -2;
     // this window's document's observers (Document::mIntersectionObservers), registered with the tick
-    const docObservers = [];
-    const docEntry = { win: global, observers: docObservers, update: () => updateIntersections() };
+    const intersectionDocObservers = [];
+    const intersectionDocEntry = { win: global, observers: intersectionDocObservers, update: () => updateIntersections() };
     const scheduleUpdate = () => { intersectionObservers.scheduled = true; };
     // Element and Document of any window of the runtime (a frame's elements too): the native
     // nodeType getter's brand check
@@ -6265,13 +6276,13 @@
     };
 
     const observerOf = (self, member) => {
-      const st = self !== null && typeof self === "object" ? observerStates.get(self) : undefined;
+      const st = self !== null && typeof self === "object" ? intersectionObserverStates.get(self) : undefined;
       if (!st) throw new TypeError(`'${member}' called on an object that does not implement interface IntersectionObserver.`);
       return st;
     };
 
     // IntersectionObserverEntry: no constructor; [Constant] members on the prototype
-    const entryStates = new WeakMap();
+    const intersectionEntryStates = new WeakMap();
     const ENTRY_MEMBERS = ["time", "rootBounds", "boundingClientRect", "intersectionRect", "isIntersecting", "intersectionRatio", "target"];
     const IntersectionObserverEntry = function IntersectionObserverEntry() { throw new TypeError("Illegal constructor."); };
     {
@@ -6279,7 +6290,7 @@
       delete proto.constructor;
       for (const k of ENTRY_MEMBERS) {
         const get = objectGetOwnPropertyDescriptor({ get [k]() {
-          const st = this !== null && typeof this === "object" ? entryStates.get(this) : undefined;
+          const st = this !== null && typeof this === "object" ? intersectionEntryStates.get(this) : undefined;
           if (!st) throw new TypeError(`'get ${k}' called on an object that does not implement interface IntersectionObserverEntry.`);
           return st[k];
         } }, k).get;
@@ -6334,7 +6345,7 @@
       const proto = new.target.prototype;
       const self = objectCreate(proto !== null && typeof proto === "object" ? proto : IntersectionObserver.prototype);
       // targets: { target, index } in observe() order; queued: the entries not yet delivered
-      observerStates.set(self, { callback, root, rootMargin, scrollMargin, thresholds, thresholdsArray: null, targets: [], queued: [], connected: false });
+      intersectionObserverStates.set(self, { callback, root, rootMargin, scrollMargin, thresholds, thresholdsArray: null, targets: [], queued: [], connected: false });
       return self;
     };
     IntersectionObserver.prototype = {};
@@ -6344,15 +6355,15 @@
       const connect = (self, st) => {
         if (st.connected) return;
         st.connected = true;
-        if (!intersectionObservers.docs.includes(docEntry)) intersectionObservers.docs.push(docEntry);
-        docObservers.push(self);
+        if (!intersectionObservers.docs.includes(intersectionDocEntry)) intersectionObservers.docs.push(intersectionDocEntry);
+        intersectionDocObservers.push(self);
       };
       const disconnect = (self, st) => {
         if (!st.connected) return;
         st.connected = false;
         st.targets = [];
-        const i = docObservers.indexOf(self);
-        if (i >= 0) docObservers.splice(i, 1);
+        const i = intersectionDocObservers.indexOf(self);
+        if (i >= 0) intersectionDocObservers.splice(i, 1);
       };
       const methods = {
         observe(target) {
@@ -6426,7 +6437,7 @@
         if (index === t.index) return;
         t.index = index;
         const entry = objectCreate(IntersectionObserverEntry.prototype);
-        entryStates.set(entry, {
+        intersectionEntryStates.set(entry, {
           time, rootBounds: layoutRect(g, at + 1), boundingClientRect: layoutRect(g, at + 5),
           intersectionRect: intersects ? layoutRect(g, at + 10) : makeRect(DOMRect.prototype, true, 0, 0, 0, 0),
           isIntersecting: index > 0, intersectionRatio: ratio, target: t.target,
@@ -6436,22 +6447,35 @@
     };
     // Document::UpdateIntersections, then NotifyIntersectionObservers as a task of its own: each
     // observer of the list as it is then, called with the entries queued (none: not called)
+    // (a persistent checkpoint saves a pending delivery as a timer of kind "intersections" and queues
+    // this function again: task 80601)
+    function intersectionDelivery() {
+      for (const observer of intersectionDocObservers.slice()) {
+        const st = intersectionObserverStates.get(observer);
+        if (st.queued.length === 0) continue;
+        const entries = st.queued;
+        st.queued = [];
+        global.__mrt.enterCallback();
+        try { st.callback.call(observer, entries, observer); }
+        catch (e) { __mrtReportException(st.callback, e, "uncaught exception in an IntersectionObserver:"); }
+        global.__mrt.leaveCallback();
+      }
+    }
     function updateIntersections() {
       const time = performance.now();
-      for (const observer of docObservers) updateObserver(observerStates.get(observer), time);
-      global.__mrt.queueTask(() => {
-        for (const observer of docObservers.slice()) {
-          const st = observerStates.get(observer);
-          if (st.queued.length === 0) continue;
-          const entries = st.queued;
-          st.queued = [];
-          global.__mrt.enterCallback();
-          try { st.callback.call(observer, entries, observer); }
-          catch (e) { __mrtReportException(st.callback, e, "uncaught exception in an IntersectionObserver:"); }
-          global.__mrt.leaveCallback();
-        }
-      });
+      for (const observer of intersectionDocObservers) updateObserver(intersectionObserverStates.get(observer), time);
+      global.__mrt.queueTask(intersectionDelivery);
     }
+    // A persistent checkpoint's observers (task 80601, src/checkpoint/restore.js): those the document
+    // had, in its order, registered again before any page code runs (their states, `connected` among
+    // them, are put in intersectionObserverStates by the loader's tables step); and the delivery task.
+    global.__mrt.restoreIntersectionObservers = observers => {
+      for (const observer of observers) {
+        if (!intersectionObservers.docs.includes(intersectionDocEntry)) intersectionObservers.docs.push(intersectionDocEntry);
+        intersectionDocObservers.push(observer);
+      }
+    };
+    global.__mrt.intersectionDelivery = intersectionDelivery;
   }
 
   // The rest of Firefox's console (the C++ layer has log, info, warn and error): the printing ones

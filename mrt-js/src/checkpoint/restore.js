@@ -831,6 +831,10 @@
     realmGlobals[realm].__mrt.restoreHistory(saved.url, saved.index, saved.scrollRestoration,
       saved.entries.map(([url, s, scroll, other]) => [url, value(s), scroll, other]));
   });
+  // (task 80601) The ResizeObservers and IntersectionObservers each window's document registered, in
+  // its order (their states are put in the runtime's tables by the tables step, after this).
+  for (const [realm, list] of graph.resizeObservers) realmGlobals[realm].__mrt.restoreResizeObservers(list.map(id => cells[id]));
+  for (const [realm, list] of graph.intersectionObservers) realmGlobals[realm].__mrt.restoreIntersectionObservers(list.map(id => cells[id]));
   // The page's timers (task e39c6), with their ids, due times and order; the clock is moved to the
   // saved time before this runs, so each has the time it had left.
   // (task 5da5c: a frame window's clock, as the Rust loader moves the page's)
@@ -855,9 +859,11 @@
         saved.kind === "framePort" ? g.__mrt.framePortTask(saved.message) :
         // (task 80601) an idle request's idle task or its timeout's, registered under this timer
         saved.kind === "idle" ? g.__mrt.idleTask(saved.handle, value(saved.callback), id, !saved.idle) :
+        // (task 80601) a document's IntersectionObserver entries queued for delivery
+        saved.kind === "intersections" ? g.__mrt.intersectionDelivery :
         value(saved.callback),
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids

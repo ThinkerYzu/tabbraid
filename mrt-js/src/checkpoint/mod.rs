@@ -408,9 +408,33 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js animations", "reject:Animation (task 7858b)"),
     ("prelude.js animationStates", "reject:Animation (task 7858b)"),
     ("prelude.js effectStates", "reject:KeyframeEffect (task 7858b)"),
-    // JS-written observers (task 80601): an observer's state by observer.
-    ("bridge.js shared.resizeObserverStates", "reject:ResizeObserver (task 80601)"),
-    ("bridge.js shared.intersectionObserverStates", "reject:IntersectionObserver (task 80601)"),
+    // JS-written observers (task 80601): an observer's state by observer (its callback, its
+    // observations or targets with what was last reported, an IntersectionObserver's queued entries),
+    // and an entry's state (ResizeObserverEntry, its sizes, IntersectionObserverEntry), saved for the
+    // objects the walk saved. The observers each document registered are the graph's
+    // resizeObservers and intersectionObservers (roots), registered again by the loader through
+    // bridge.js's restoreResizeObservers and restoreIntersectionObservers; the document lists and the
+    // shared lists of documents are made again with that. Whether a tick was asked for is saved.
+    ("bridge.js shared.resizeObserverStates", "objects"),
+    ("bridge.js shared.intersectionObserverStates", "objects"),
+    ("bridge.js resizeObserverStates", "objects"),
+    ("bridge.js intersectionObserverStates", "objects"),
+    ("bridge.js resizeEntryStates", "objects"),
+    ("bridge.js resizeSizeStates", "objects"),
+    ("bridge.js intersectionEntryStates", "objects"),
+    ("bridge.js resizeDocObservers", "rebuild"),
+    ("bridge.js intersectionDocObservers", "rebuild"),
+    ("bridge.js resizeObserverHooks", "rebuild"),
+    ("bridge.js resizeDocEntry", "rebuild"),
+    ("bridge.js intersectionDocEntry", "rebuild"),
+    ("bridge.js resizeObservers.docs", "rebuild"),
+    ("bridge.js intersectionObservers.docs", "rebuild"),
+    ("bridge.js resizeObservers.scheduled", "save"),
+    ("bridge.js intersectionObservers.scheduled", "save"),
+    ("prelude.js resizeObservers.docs", "rebuild"),
+    ("prelude.js intersectionObservers.docs", "rebuild"),
+    ("prelude.js resizeObservers.scheduled", "save"),
+    ("prelude.js intersectionObservers.scheduled", "save"),
     // Idle callbacks requested and not run yet (task 80601): each request's tasks are saved with the
     // timers (kind "idle"), and the loader registers the request again under them
     // (bridge.js __mrt.idleTask). The next idle handle continues, so a handle the page kept names no
@@ -3471,6 +3495,24 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         return Err(invalid());
     }
 
+    // (task 80601) The ResizeObservers and IntersectionObservers each window's document registered:
+    // [[realm, [object record...]]...], each realm once, each observer once among a kind's lists.
+    for key in ["resizeObservers", "intersectionObservers"] {
+        let lists = graph[key].as_array().filter(|l| l.len() as u64 <= frame_count + 1).ok_or_else(invalid)?;
+        let (mut realms, mut seen) = (HashSet::new(), HashSet::new());
+        for entry in lists {
+            let e = entry.as_array().filter(|e| e.len() == 2).ok_or_else(invalid)?;
+            e[0].as_u64().filter(|&realm| realm <= frame_count && realms.insert(realm)).ok_or_else(invalid)?;
+            let list = e[1].as_array().filter(|l| !l.is_empty() && l.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+            for v in list {
+                let id = reference(v, &|t| t == types::OBJECT)?;
+                if !seen.insert(id) {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+
     // Custom element definitions (task e39c6): [name, constructor, five callbacks (an object or null),
     // observed attribute names, three flags], names unique; elements [node ID, definition index] by
     // node, each once.
@@ -3663,6 +3705,13 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 value(&saved["callback"], true)?;
                 let handle = saved["handle"].as_u64().filter(|&h| h >= 1 && h <= 1 << 53);
                 if handle.is_none() || !saved["idle"].is_boolean() || saved["every"] != 0 || saved["timeout"] != true {
+                    return Err(invalid());
+                }
+            }
+            // (task 80601) a document's IntersectionObserver entries queued for delivery: a task of
+            // the runtime's own, made again from nothing saved
+            Some("intersections") => {
+                if !no_callback || saved["every"] != 0 || saved["timeout"] != false {
                     return Err(invalid());
                 }
             }

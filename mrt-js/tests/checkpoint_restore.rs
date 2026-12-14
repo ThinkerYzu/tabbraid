@@ -1020,7 +1020,8 @@ mod linux {
     }
 
     /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
-    /// load's tasks run, then observers.js run, whose work stays pending until the last check.
+    /// load's tasks run, then observers.js run through its phases (see the script), whose work stays
+    /// pending until the last check.
     fn observers_fixture() -> Page {
         let mut page = Page::new(Dom::parse("<!doctype html><body><h1>observers</h1></body>"));
         page.enable_bridge();
@@ -1031,6 +1032,19 @@ mod linux {
             run_due(&mut page);
         }
         assert!(page.eval(OBSERVERS, "observers.js"));
+        wait_for(&mut page, "observersFixture.phaseA()");
+        assert!(page.eval("observersFixture.phaseB();", "observers.js"));
+        // (one task at a time, until the tick queued io2's delivery)
+        let queued = "[...__mrt.shared.timers.values()].some(t => t.callback && t.callback.name === 'intersectionDelivery')";
+        for _ in 0..8 {
+            if page.eval_number(&format!("({queued}) ? 1 : 0"), "driver") == 1.0 {
+                break;
+            }
+            let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+            page.run_timers_stepwise(next as u32 + 1, 1);
+        }
+        assert_eq!(page.eval_number(&format!("({queued}) ? 1 : 0"), "driver"), 1.0, "io2's delivery not queued");
+        assert!(page.eval("observersFixture.phaseC();", "observers.js"));
         page
     }
 
@@ -1041,10 +1055,15 @@ mod linux {
         if !last {
             return;
         }
-        wait_for(page, "observersFixture.log.length >= 3");
+        wait_for(page, "observersFixture.log.length >= 3 && observersFixture.seen.length >= 5");
         // (past the far timeout, which its request's run cancelled)
         page.run_timers_stepwise(31_000, 500);
         assert_eq!(page.eval_number("observersFixture.finish() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers finish");
+        wait_for(page, "observersFixture.seen.length >= 6");
+        for _ in 0..4 {
+            run_due(page);
+        }
+        assert_eq!(page.eval_number("observersFixture.resized() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers resized");
     }
 
     /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
@@ -1657,10 +1676,8 @@ mod linux {
             ),
             // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
             ("natives.held = new TaskController();", "runtime object TaskSignal (task cdad1)"),
-            // JS-written observers and compression streams (task 80601)
+            // compression streams (task 80601)
             ("natives.held = new CompressionStream('gzip');", "compression stream (task 80601)"),
-            ("natives.held = new ResizeObserver(() => {});", "ResizeObserver (task 80601)"),
-            ("natives.held = new IntersectionObserver(() => {});", "IntersectionObserver (task 80601)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
@@ -2111,6 +2128,18 @@ mod linux {
             };
             assert_eq!(changed(&format!("/graph/timers/list/{idle}/1/handle"), json!(0)), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{idle}/1/every"), json!(10)), "invalid graph");
+            // The observers each document registered (ro1, ro2, ro3; io1, io2) and io2's pending
+            // delivery; refused when changed: another realm, an observer listed twice, a list of none,
+            // a delivery given a callback.
+            let graph = &image["graph"];
+            assert_eq!(graph["resizeObservers"][0][1].as_array().map(Vec::len), Some(3), "{}", graph["resizeObservers"]);
+            assert_eq!(graph["intersectionObservers"][0][1].as_array().map(Vec::len), Some(2), "{}", graph["intersectionObservers"]);
+            let delivery = list.iter().position(|t| t[1]["kind"] == "intersections").expect("an intersection delivery");
+            let first_io = graph["intersectionObservers"][0][1][0].clone();
+            assert_eq!(changed("/graph/resizeObservers/0/0", json!(1)), "invalid graph");
+            assert_eq!(changed("/graph/intersectionObservers/0/1", json!([first_io, first_io])), "invalid graph");
+            assert_eq!(changed("/graph/intersectionObservers/0/1", json!([])), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{delivery}/1/callback"), json!(["r", 0])), "invalid graph");
         }
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("observers") {
             return;

@@ -16,7 +16,7 @@ xslt-host 3ca7dec32ff27e1d URL XMLHttpRequest currentPageURL documentURL objectG
 webgl 83cfc9b114902295 Event URL WEBGL_GLOBALS arrayIsArray bridge bridgeLostHooks clockNow contexts define defineOwn getter global isBlobURL mathFround mathTrunc numberIsFinite objectAssign objectCreate objectEntries objectFromEntries objectIs prefOn promiseResolve share stub trustEvent
 canvas f0fc5b794464bd15 contexts global lazyDef lazyDefM makeContext2D numberIsFinite stub
 dompoint a988f775c3e0d422 DOMRectReadOnly define defineOwn global makeRect mathMax mathMin objectCreate objectGetOwnPropertyDescriptor objectSetPrototypeOf rectInit share
-resizeobserver ab8074f291a8c198 DOMRectReadOnly Element define defineOwn global makeRect mathMin objectCreate objectFreeze objectGetOwnPropertyDescriptor share
+resizeobserver e25642f70268111a DOMRectReadOnly Element define defineOwn global makeRect mathMin objectCreate objectFreeze objectGetOwnPropertyDescriptor resizeObserverHooks share
 media 6763678e3a785e08 MEDIA_FORWARDED TEXT_TRACK_KINDS TextTrack TextTrackList TimeRanges abortExistingLoad clockNow defineOwn env global isBlobURL isMedia lazyDef lazyDefM mediaLink mediaSrcDesc mediaState mediaTypeAnswer objectEntries objectURLs promiseReject queueEvent stub trackToken
 forms-submit c977ce9ed7e2e551 formOwner isSubmitButton lazyDef lazyDefM resetForm submitForm
 subtle-crypto ac80ea8fe543be21 arrayFrom arrayIsArray bridge calls clockNow cryptoBox define defineOwn fromBase64 global keyStates mathTrunc numberIsFinite objectCreate objectEntries objectFreeze objectGetOwnPropertyDescriptors resolve share shared toBase64

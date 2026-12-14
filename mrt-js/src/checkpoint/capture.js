@@ -2435,6 +2435,39 @@
       saved.callback = value(page);
       return true;
     }
+    // The observers a window's document registered (task 80601): the shared `name` state's documents
+    // (bridge.js's entries, each with the window, its observers and its `hook` function) whose window
+    // is the realm's; the document's list is `binding` in the hook's scope (prelude.js's lazy-load
+    // entry has none, and is skipped). Each observer is saved as a record; returns their IDs.
+    function registeredObservers(realm, name, hook, binding) {
+      const mrt = own(realm.global, "__mrt");
+      const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
+      const state = shared instanceof Debugger.Object ? own(shared, name) : undefined;
+      const docs = state instanceof Debugger.Object ? own(state, "docs") : undefined;
+      if (!(docs instanceof Debugger.Object) || docs.class !== "Array") return [];
+      const unwrap = v => v instanceof Debugger.Object && !v.isProxy && v.unwrap() ? v.unwrap() : v;
+      const out = [];
+      let found = false;
+      for (let i = 0, n = own(docs, "length"); i < n; i++) {
+        const entry = unwrap(own(docs, String(i)));
+        const fn = entry instanceof Debugger.Object ? unwrap(own(entry, hook)) : undefined;
+        const scope = fn instanceof Debugger.Object && fn.script && isRuntimeScript(fn.script) && fn.environment ?
+          fn.environment.find(binding) : null;
+        if (!scope || unwrap(own(entry, "win")) !== realm.global) continue;
+        if (found) throw new Error("observers of a document registered twice");
+        found = true;
+        const list = scope.getVariable(binding);
+        if (!(list instanceof Debugger.Object) || list.class !== "Array") throw new Error("registered observers");
+        const length = own(list, "length");
+        if (length > limits.entries) throw new Error("too many entries");
+        for (let j = 0; j < length; j++) {
+          const r = reference(own(list, String(j)));
+          if (r[0] !== "r") throw new Error("registered observer");
+          out.push(r[1]);
+        }
+      }
+      return out;
+    }
     function captureTimers() {
       const mrt = own(global, "__mrt");
       const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
@@ -2494,6 +2527,11 @@
         } else if (isPortDelivery(callback)) {
           // a started port's next delivery (task 5da5c): its port record queues it again
           continue;
+        } else if (callback instanceof Debugger.Object && callback.script && isRuntimeScript(callback.script) &&
+                   callback.name === "intersectionDelivery" && !spec.worker) {
+          // a document's IntersectionObserver entries queued for delivery (task 80601): its task
+          // queued again by the loader, the entries saved with the observers' states
+          saved.kind = "intersections";
         } else if (idleTask(callback, field, saved)) {
           // an idle request's idle task or its timeout's (task 80601): made again by bridge.js over
           // the page's callback, under the same handle
@@ -2681,6 +2719,18 @@
     if (blobURLs.length > limits.entries) throw new Error("too many entries");
     // The mutation observers the runtime holds (they observe a node), which the page may not reach.
     for (const observer of Array.from(mutationObservers())) reference(debuggee(observer));
+    // (task 80601) The ResizeObservers and IntersectionObservers each window's document registered, in
+    // its order (the refresh tick runs them in it): the runtime holds them while they observe, so the
+    // page may not reach them. [[realm, [record...]]...]; their states are in "objects" tables.
+    const resizeObservers = [], intersectionObservers = [];
+    if (!spec.worker) {
+      for (const realm of realms) {
+        const resize = registeredObservers(realm, "resizeObservers", "notify", "resizeDocObservers");
+        if (resize.length) resizeObservers.push([realm.index, resize]);
+        const intersection = registeredObservers(realm, "intersectionObservers", "update", "intersectionDocObservers");
+        if (intersection.length) intersectionObservers.push([realm.index, intersection]);
+      }
+    }
     // The live ports (task 5da5c), which the runtime's registry keeps whether the page holds them or not
     // (their listeners and queued messages are the page's); none may wait on a port on its way or
     // belong to another runtime or a worker.
@@ -3044,6 +3094,7 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
+        resizeObservers, intersectionObservers,
         frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
