@@ -5,7 +5,8 @@
 // fresh page's do, so a saved path into one names an unchanged object (mod.rs has the loader make
 // the ones named by script first, with the debugger global's makeInterface). Every function source must parse as exactly one
 // function or arrow expression in the form restore.js embeds it, so evaluating it only makes the
-// function. Returns "ok", "bootstrap" or "source".
+// function; a method's (task a6bb2) as an object literal of just that method, with the saved kind and
+// key, which is not computed. Returns "ok", "bootstrap" or "source".
 //
 // bootstrapTable: the function in bootstrap.js; baseline: the fresh page's baseline; lazy, hashes:
 // the globals the source made after its baseline, in order, and their hashes; sources: the
@@ -21,15 +22,24 @@
       const fresh = bootstrapTable(dbg, global, seeds.concat(lazy), lazy).hashes;
       if (lazy.some(name => fresh[name] !== hashes[name])) return "bootstrap";
     }
-    for (const source of sources) {
+    for (const [source, kind, key] of sources) {
       let program;
       try {
-        program = Reflect.parse("(\n" + source + "\n)");
+        program = Reflect.parse(kind === undefined ? "(\n" + source + "\n)" : "({\n" + source + "\n})");
       } catch {
         return "source";
       }
-      if (program.body.length !== 1 || program.body[0].type !== "ExpressionStatement" ||
-          !["FunctionExpression", "ArrowFunctionExpression"].includes(program.body[0].expression.type)) {
+      if (program.body.length !== 1 || program.body[0].type !== "ExpressionStatement") return "source";
+      const expression = program.body[0].expression;
+      if (kind === undefined) {
+        if (!["FunctionExpression", "ArrowFunctionExpression"].includes(expression.type)) return "source";
+        continue;
+      }
+      // (a method, task a6bb2: an object literal of exactly that method, its key not computed)
+      const property = expression.type === "ObjectExpression" && expression.properties.length === 1 && expression.properties[0];
+      if (!property || property.type !== "Property" || property.value.type !== "FunctionExpression" || property.kind !== kind ||
+          (kind === "init" && !property.method) || property.key.type === "ComputedName" ||
+          (property.key.type === "Identifier" ? property.key.name : String(property.key.value)) !== key) {
         return "source";
       }
     }

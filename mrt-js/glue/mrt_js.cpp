@@ -8980,6 +8980,21 @@ NATIVE(DebuggerGlobal_weakKeys) {
   return true;
 }
 
+// promiseHandled(promise) in the debugger global (task a6bb2): whether a settled page promise has a
+// handler, or was marked handled (JS::GetPromiseIsHandled). The writer saves it so the loader can
+// leave a handled rejection out of the runtime's rejection tracking.
+NATIVE(DebuggerGlobal_promiseHandled) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* object = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  JS::RootedObject promise(cx, object);
+  if (!promise || !JS::IsPromiseObject(promise)) {
+    JS_ReportErrorASCII(cx, "promiseHandled: not a promise");
+    return false;
+  }
+  args.rval().setBoolean(JS::GetPromiseIsHandled(promise));
+  return true;
+}
+
 // isDefined(object, name) in the debugger global: whether `object` (of another compartment) already
 // has an own property `name`, without calling its resolve hook. The checkpoint's bootstrap table
 // walks only the globals that exist, so it never makes a lazily created one.
@@ -9024,6 +9039,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_InitReflectParse(cx, dbgGlobal) ||
         !JS_DefineFunction(cx, dbgGlobal, "weakKeys", DebuggerGlobal_weakKeys, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "promiseHandled", DebuggerGlobal_promiseHandled, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||

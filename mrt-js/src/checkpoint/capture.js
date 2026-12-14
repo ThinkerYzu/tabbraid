@@ -15,7 +15,10 @@
 // 994bc: saved as the graph's `handlers`, their places as entries of the listener lists, a compiled
 // content attribute's handler as what the loader compiles again). Everything reachable from them is
 // saved as typed records, except built-in objects, which are saved as paths into the bootstrap
-// table, and the window, saved as the path ["%Window%"]. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
+// table, and the window, saved as the path ["%Window%"]. Since task a6bb2 the records include typed
+// arrays, DataViews, dates, regular expressions, JS errors, primitive wrappers, unique symbols,
+// settled promises, bound functions, scripted proxies and methods written with method syntax; a
+// symbol or BigInt is a value, and a const binding is marked as one. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
@@ -324,7 +327,31 @@
     const observerOrder = [];
 
     const callerGetter = Object.getOwnPropertyDescriptor(Function.prototype, "caller").get;
+    const argumentArrows = [];
     const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable").get;
+    // (task a6bb2) the internal state of views, regular expressions and buffers, read with this
+    // realm's getters, which run no page code
+    const getter = (object, name) => Object.getOwnPropertyDescriptor(object, name).get;
+    const detached = getter(ArrayBuffer.prototype, "detached");
+    const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const [typedBuffer, typedOffset, typedLength] = ["buffer", "byteOffset", "length"].map(name => getter(typedProto, name));
+    const [dataViewBuffer, dataViewOffset, dataViewLength] = ["buffer", "byteOffset", "byteLength"].map(name => getter(DataView.prototype, name));
+    const regExpGetter = name => getter(RegExp.prototype, name);
+    const regExpFlags = [["d", "hasIndices"], ["g", "global"], ["i", "ignoreCase"], ["m", "multiline"], ["s", "dotAll"],
+      ["u", "unicode"], ["v", "unicodeSets"], ["y", "sticky"]].filter(([, name]) => Object.getOwnPropertyDescriptor(RegExp.prototype, name));
+    // A view's buffer: its ArrayBuffer record (a SharedArrayBuffer is refused by its class).
+    const viewBuffer = raw => {
+      const ref = value(debuggee(raw));
+      if (ref[0] !== "r" || records[ref[1]].type !== types.buffer) throw new Error("view buffer");
+      return ref[1];
+    };
+    // Whether `object` or its prototype chain has a `then`, or is a proxy, whose traps could.
+    const thenable = object => {
+      for (let p = object; p instanceof Debugger.Object; p = p.proto) {
+        if (p.isProxy || p.getOwnPropertyDescriptor("then")) return true;
+      }
+      return false;
+    };
     const ids = new Map();
     const records = [];
     const envIds = new Map();
@@ -354,8 +381,36 @@
         if (v === null) return ["z"];
         if (v instanceof Debugger.Object) return reference(v);
         break;
+      // (task a6bb2) a symbol: well-known by name, registered by key, unique as a record; a BigInt as
+      // its decimal digits
+      case "symbol": return symbolValue(v);
+      case "bigint": {
+        const digits = v.toString();
+        if (digits.length > limits.string) throw new Error("BigInt too long");
+        return ["N", digits];
+      }
       }
       throw later("unsupported value: " + typeof v);
+    }
+
+    // A symbol (task a6bb2): ["W", name] for a well-known symbol (shared by every realm), ["Y", key]
+    // for one of the registry (Symbol.for), else ["y", its record], which keeps its identity.
+    const wellKnown = new Map(Object.getOwnPropertyNames(Symbol).filter(name => typeof Symbol[name] === "symbol")
+      .map(name => [Symbol[name], name]));
+    const symbolIds = new Map();
+    function symbolValue(symbol) {
+      if (wellKnown.has(symbol)) return ["W", wellKnown.get(symbol)];
+      const key = Symbol.keyFor(symbol);
+      if (key !== undefined) {
+        if (key.length > limits.string) throw new Error("symbol key too long");
+        return ["Y", key];
+      }
+      if (!symbolIds.has(symbol)) {
+        const description = symbol.description;
+        if (description !== undefined && description.length > limits.string) throw new Error("symbol description too long");
+        symbolIds.set(symbol, add({ type: types.symbol, description: description === undefined ? null : description }));
+      }
+      return ["y", symbolIds.get(symbol)];
     }
 
     function reference(object) {
@@ -374,11 +429,12 @@
       if (selectionRealm.has(object)) return selectionValue(selectionRealm.get(object));
       // (a list or declaration is a native proxy, which the Debugger reports by its target's class)
       const listClass = object.isProxy || object.class === "Object" ? nativeClass(object.unsafeDereference()) : null;
-      if (object.isProxy && !(listClass in types.lists)) throw later("scripted Proxy");
       const id = add(null);
       ids.set(object, id);
       const realm = realmOf(object);
-      records[id] = listClass in types.lists ? collectionRecord(object, listClass) : record(object, realm);
+      // (a scripted Proxy, task a6bb2: its target and handler, never its traps)
+      records[id] = listClass in types.lists ? collectionRecord(object, listClass) :
+        object.isProxy ? proxyRecord(object) : record(object, realm);
       // (task 5da5c) the window whose realm makes it again, when not the page's
       if (realm.index) records[id].realm = realm.index;
       return ["r", id];
@@ -387,29 +443,38 @@
     // Own properties as [key, "d", value, flags] or [key, "a", getter, setter, flags]. `native`
     // is the object's nativeState: its listener list's symbol is the list record's, not a property.
     // `skip` filters names a native record owns (an event's isTrusted).
+    // A symbol key (task a6bb2) is its symbol's value; the key of a native object's listener list is
+    // the list record's, not a property.
     function properties(object, native, skip) {
       const names = object.getOwnPropertyNames().filter(name => !skip || !skip(object, name));
-      if (names.length > limits.properties) throw new Error("too many properties");
-      const symbols = object.getOwnPropertySymbols();
       const key = native && native.listeners ? native.listenersKey : undefined;
-      for (const symbol of symbols) {
-        const desc = symbol === key && object.getOwnPropertyDescriptor(symbol);
-        if (!desc || !(desc.value instanceof Debugger.Object) || desc.value.class !== "ListenerList") {
-          throw later("symbol-keyed property " + String(symbol.description) + " of " + object.class);
-        }
-      }
-      return names.map(name => {
-        if (name.length > limits.name) throw new Error("property name too long");
+      const symbols = object.getOwnPropertySymbols().filter(symbol => {
+        if (symbol !== key) return true;
+        const desc = object.getOwnPropertyDescriptor(symbol);
+        if (!(desc.value instanceof Debugger.Object) || desc.value.class !== "ListenerList") throw new Error("listener list key");
+        return false;
+      });
+      if (names.length + symbols.length > limits.properties) throw new Error("too many properties");
+      const property = (name, saved) => {
         const desc = object.getOwnPropertyDescriptor(name);
         const flags = (desc.writable ? 1 : 0) | (desc.enumerable ? 2 : 0) | (desc.configurable ? 4 : 0);
-        if ("value" in desc) return [name, "d", value(desc.value), flags];
-        return [name, "a", value(desc.get), value(desc.set), flags];
-      });
+        if ("value" in desc) return [saved, "d", value(desc.value), flags];
+        return [saved, "a", value(desc.get), value(desc.set), flags];
+      };
+      return names.map(name => {
+        if (name.length > limits.name) throw new Error("property name too long");
+        return property(name, name);
+      }).concat(symbols.map(symbol => property(symbol, symbolValue(symbol))));
     }
 
     // A native object's prototype is ["d"] when it is the one the loader's maker gives it, which
     // may have no path (an interface without a global name).
     function common(object, type, native, skip) {
+      // (a page's private fields and methods are not saved, task a6bb2; the runtime's makers make
+      // their own again: a Blob's bytes, a branded object's)
+      if (type !== types.blob && object.getOwnPrivateProperties().length && brandOf(object) === undefined) {
+        throw later("private field or method");
+      }
       const proto = native && native.defaultProto && object.proto === debuggee(native.defaultProto) ? ["d"] : value(object.proto);
       return { type, proto, extensible: object.isExtensible(), props: properties(object, native, skip) };
     }
@@ -549,10 +614,67 @@
         }
         const buffer = object.unsafeDereference();
         if (resizable.call(buffer)) throw later("resizable ArrayBuffer");
+        // (a detached buffer, task a6bb2: made empty and detached again after its views)
+        if (detached.call(buffer)) return { type: types.buffer, bytes: [], detached: true };
         const view = new Uint8Array(buffer);
         if (view.byteLength > limits.buffer) throw new Error("buffer too large");
         return { type: types.buffer, bytes: Array.from(view) };
       }
+      // Views, dates, regular expressions, errors, wrappers, promises and bound functions (task a6bb2)
+      case "Int8Array": case "Uint8Array": case "Uint8ClampedArray": case "Int16Array": case "Uint16Array": case "Int32Array":
+      case "Uint32Array": case "Float16Array": case "Float32Array": case "Float64Array": case "BigInt64Array": case "BigUint64Array": {
+        const raw = object.unsafeDereference();
+        const length = typedLength.call(raw);
+        // (its elements are the buffer's bytes, not properties)
+        const result = common(object, types.typed, null, (o, name) => /^(0|[1-9][0-9]*)$/.test(name) && Number(name) < length);
+        return Object.assign(result, { kind: object.class, buffer: viewBuffer(typedBuffer.call(raw)), offset: typedOffset.call(raw), length });
+      }
+      case "DataView": {
+        const raw = object.unsafeDereference();
+        const result = common(object, types.dataView);
+        const buffer = viewBuffer(dataViewBuffer.call(raw));
+        const gone = records[buffer].detached === true;
+        return Object.assign(result, { buffer, offset: gone ? 0 : dataViewOffset.call(raw), length: gone ? 0 : dataViewLength.call(raw) });
+      }
+      case "Date":
+        return Object.assign(common(object, types.date), { time: value(Date.prototype.getTime.call(object.unsafeDereference())) });
+      case "RegExp": {
+        const raw = object.unsafeDereference();
+        const source = regExpGetter("source").call(raw);
+        if (source.length > limits.source) throw new Error("regular expression too long");
+        // (from the internal flags, which the generic `flags` getter would read through the object)
+        const flags = regExpFlags.filter(([, name]) => regExpGetter(name).call(raw)).map(([flag]) => flag).join("");
+        return Object.assign(common(object, types.regexp), { source, flags });
+      }
+      case "Number": case "String": case "Boolean": case "Symbol": case "BigInt": {
+        const raw = object.unsafeDereference();
+        const primitive = globalThis[object.class].prototype.valueOf.call(raw);
+        // (a String's characters and length are its value's)
+        const skip = object.class === "String" ?
+          (o, name) => name === "length" || (/^(0|[1-9][0-9]*)$/.test(name) && Number(name) < primitive.length) : undefined;
+        return Object.assign(common(object, types.wrapper, null, skip), { kind: object.class, value: value(primitive) });
+      }
+      case "Promise": {
+        // (a pending promise's reactions are jobs the restored page cannot be given yet)
+        if (object.promiseState === "pending") throw new Error("pending Promise (task " + tasks.resume + ")");
+        const result = common(object, types.promise);
+        if (object.promiseState === "rejected") {
+          return Object.assign(result, { rejected: true, value: value(object.promiseReason),
+            handled: promiseHandled(object.unsafeDereference()) });
+        }
+        // (resolving with a thenable would call its `then`: such a value is refused)
+        const fulfilled = object.promiseValue;
+        if (fulfilled instanceof Debugger.Object && thenable(fulfilled)) throw later("Promise fulfilled with a thenable");
+        return Object.assign(result, { rejected: false, value: value(fulfilled), handled: false });
+      }
+      case "BoundFunctionObject": {
+        const args = object.boundArguments;
+        if (args.length > limits.entries) throw new Error("too many entries");
+        const result = common(object, types.bound);
+        return Object.assign(result, { target: value(object.boundTargetFunction), this: value(object.boundThis), args: args.map(value) });
+      }
+      case "Generator": case "AsyncGenerator": case "AsyncFunctionGenerator":
+        throw new Error("suspended " + object.class + " (task " + tasks.resume + ")");
       case "Map": case "Set": {
         const result = common(object, object.class === "Map" ? types.map : types.set);
         const collected = [];
@@ -573,15 +695,13 @@
         // Saved in the fixpoint below, for keys the walk reaches.
         weak.push({
           result,
-          pending: Array.from(keys, key => {
-            if (typeof key === "symbol") throw later("symbol weak key");
-            return [global.makeDebuggeeValue(key), isMap ? WeakMap.prototype.get.call(raw, key) : undefined];
-          }),
+          // (a symbol key, task a6bb2, as itself)
+          pending: Array.from(keys, key =>
+            [typeof key === "symbol" ? key : global.makeDebuggeeValue(key), isMap ? WeakMap.prototype.get.call(raw, key) : undefined]),
           isMap,
         });
         return result;
       }
-      case "BoundFunctionObject": throw later("bound function");
       case "Node": throw new Error("node reflector without a node ID");
       case "Attr":
         return nativeRecord(object, types.attr, "Attr", native => {
@@ -611,9 +731,15 @@
       case "DevicePart":
         return nativeRecord(object, types.part, "DevicePart", native => ({ part: native.part,
           values: Array.from(native.values, finiteOrNull) }));
+      // (task a6bb2) a JS error: its class and own properties (message, fileName, cause...); the
+      // stack is not saved
+      case "InternalError": case "AggregateError": case "EvalError": case "RangeError": case "ReferenceError":
+      case "SyntaxError": case "TypeError": case "URIError":
+        return Object.assign(common(object, types.error), { kind: object.class });
       case "Error": {
         const native = nativeOf(object);
-        if (!native || native.kind !== "exception") throw later("Error");
+        if (!native) return Object.assign(common(object, types.error), { kind: "Error" });
+        if (native.kind !== "exception") throw later("Error");
         return nativeRecord(object, types.exception, "DOMExceptionState", () => {
           const result = { name: native.name, message: native.message };
           if (native.quota !== undefined) Object.assign(result, { quota: finiteOrNull(native.quota), requested: finiteOrNull(native.requested) });
@@ -726,6 +852,15 @@
       }
     }
 
+    // A scripted Proxy (task a6bb2): its target and handler, or for a revoked one whether it was
+    // callable. Its traps are never called; it has no properties or prototype of its own.
+    function proxyRecord(object) {
+      counted("Proxy");
+      const target = object.proxyTarget;
+      if (target === null) return { type: types.proxy, target: null, handler: null, callable: object.callable };
+      return { type: types.proxy, target: value(target), handler: value(object.proxyHandler), callable: object.callable };
+    }
+
     // The record of an AbortSignal a native object holds (it may be one whose record is being made:
     // a source and its dependent hold each other).
     function signalRef(v, what) {
@@ -821,13 +956,22 @@
       if (object.isBoundFunction) throw later("bound function");
       if (object.script && object.script.source.introductionType === "eventHandler") return handlerFunctionRecord(object);
       if (object.isClassConstructor) throw later("class");
-      if (!object.script) throw later("native function " + object.name);
+      if (!object.script) throw later("native function " + (object.name || "(anonymous)"));
       if (isRuntimeScript(object.script)) {
         throw new Error("runtime function " + (object.name || object.displayName || "(anonymous)") + " (task " + tasks.runtime + ")");
       }
       const source = Function.prototype.toString.call(object.unsafeDereference());
       if (source.length > limits.source) throw new Error("function source too long");
-      if (!isFunctionExpression(source)) throw later("method or accessor function " + object.name);
+      // (task a6bb2) a method or accessor written with method syntax in an object literal: made again
+      // in an object literal of its own, from which the loader takes it. One that uses `super` needs
+      // its home object.
+      let method = null;
+      if (!isFunctionExpression(source)) {
+        method = methodForm(source);
+        if (method === "computed") throw later("method with a computed key");
+        if (!method) throw later("method or accessor function " + object.name);
+        if (/\bsuper\b/.test(source)) throw later("method using super " + object.name);
+      }
       const env = environment(object.environment, scriptStrict(object.script), realm.index);
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       // `this` and its relatives in an arrow function come from the enclosing function, which is
@@ -837,7 +981,7 @@
         throw later("arrow function using this or arguments");
       }
       // Strictness is inferred from directives; check it where the engine tells (ordinary functions).
-      if (!object.isArrowFunction && !object.isAsyncFunction && !object.isGeneratorFunction) {
+      if (!object.isArrowFunction && !object.isAsyncFunction && !object.isGeneratorFunction && !method) {
         let actual;
         try {
           callerGetter.call(object.unsafeDereference());
@@ -847,8 +991,11 @@
         }
         if (actual !== (strict || ownDirective(source))) throw later("strict-mode context");
       }
-      return { type: types.function, source, env, strict, proto: value(object.proto),
+      const result = { type: types.function, source, env, strict, proto: value(object.proto),
         extensible: object.isExtensible(), props: properties(object) };
+      if (method) result.method = method;
+      if (object.isArrowFunction && /\barguments\b/.test(source)) argumentArrows.push([ids.get(object), source]);
+      return result;
     }
 
     // A compiled event handler content attribute (task 994bc; prelude.js compileEventHandler, the
@@ -884,6 +1031,26 @@
       });
       return { type: types.handlerFunction, element: scope.length ? nodes[0] : null, scope: nodes, name, args, body,
         url: script.url, proto: value(object.proto), extensible: object.isExtensible(), props: properties(object) };
+    }
+
+    // A method's form (task a6bb2): [kind, key] for a method ("init"), getter or setter of an object
+    // literal, "computed" for one with a computed key, null for any other source.
+    function methodForm(source) {
+      try {
+        const program = Reflect.parse("({\n" + source + "\n})");
+        const expression = program.body.length === 1 && program.body[0].type === "ExpressionStatement" && program.body[0].expression;
+        const property = expression && expression.type === "ObjectExpression" && expression.properties.length === 1 && expression.properties[0];
+        if (!property || property.type !== "Property" || property.value.type !== "FunctionExpression" ||
+            !(property.kind === "get" || property.kind === "set" || (property.kind === "init" && property.method))) {
+          return null;
+        }
+        if (property.key.type === "ComputedName") return "computed";
+        const key = property.key.type === "Identifier" ? property.key.name : String(property.key.value);
+        if (key.length > limits.name) throw new Error("property name too long");
+        return [property.kind, key];
+      } catch {
+        return null;
+      }
     }
 
     function isFunctionExpression(source) {
@@ -947,13 +1114,26 @@
         }
       };
       let expression = null;
-      if (/\bfunction\s*\*?\s*[\w$]*\s*$/.test(before)) expression = parse("(function" + body + ")");
-      if (!expression || expression.type !== "FunctionExpression") {
+      const header = before.match(/\bfunction\s*(\*?)\s*[\w$]*\s*$/);
+      if (header) expression = parse("(function" + header[1] + body + ")");
+      // A scope a restore made for const bindings (task a6bb2): a generator marked by its directive,
+      // which stands for an arrow function scope.
+      if (expression && expression.type === "FunctionExpression" && expression.generator && !expression.params.length &&
+          isLoaderScope(expression.body.body)) {
+        expression = { type: "ArrowFunctionExpression", body: expression.body };
+      }
+      if (!expression || (expression.type !== "FunctionExpression" && expression.type !== "ArrowFunctionExpression")) {
         expression = parse("(" + body + ")");
         if (!expression || expression.type !== "ArrowFunctionExpression") throw later("closure of a method or class");
       }
       callees.set(script, expression);
       return expression;
+    }
+
+    function isLoaderScope(body) {
+      const first = body[0];
+      return !!first && first.type === "ExpressionStatement" && first.expression.type === "Literal" &&
+        first.expression.value === "$mrtCheckpointScope";
     }
 
     function calleeStrict(env) {
@@ -1015,9 +1195,22 @@
           if (bound.uninitialized) throw later("uninitialized binding " + name);
           return [name, null];  // optimized out: no closure reads it
         }
-        return [name, value(bound)];
+        // (a named function expression's own name is immutable, not const: restored as before)
+        return isConst(env, name, bound) && !env.scopeKind.endsWith("named lambda") ? [name, value(bound), true] : [name, value(bound)];
       });
       return id;
+    }
+
+    // Whether `name` is a const binding of `env` (task a6bb2): the Debugger refuses to assign a const
+    // binding, and assigning any other its own value changes nothing.
+    function isConst(env, name, bound) {
+      try {
+        env.setVariable(name, bound);
+        return false;
+      } catch (error) {
+        if (/\bconst\b|read-only/.test(String(error && error.message))) return true;
+        throw error;
+      }
     }
 
     // The page's timers (task e39c6): prelude.js's queue, __mrt.shared.timers, by id. Saved with their
@@ -1225,7 +1418,7 @@
     // one (node IDs: an element's reflector may not exist). A constructor written as a class, or
     // callbacks written as methods, are refused by the walk (task a6bb2).
     const ceState = customElementState();
-    if (ceState.promises) throw new Error("customElements.whenDefined promise (task " + spec.task + ")");
+    if (ceState.promises) throw new Error("customElements.whenDefined promise (task " + tasks.resume + ")");
     const customElements = {
       definitions: Array.from(ceState.definitions, d => {
         const [name, constructor, ...rest] = Array.from(d);
@@ -1299,7 +1492,7 @@
         if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
           throw later("uninitialized binding " + name);
         }
-        return [name, value(bound)];
+        return isConst(lexicalEnv, name, bound) ? [name, value(bound), true] : [name, value(bound)];
       });
       // The runtime's tables keyed by nodes (rule "nodes": form control state, element scroll offsets,
       // the sheet objects of <style> and <link> elements): each entry with its node's record and its
@@ -1402,8 +1595,9 @@
       }
       for (const collection of weak) {
         collection.pending = collection.pending.filter(([key, v]) => {
-          if (!ids.has(key) && !table.has(key)) return true;
-          const k = reference(key);
+          // (a symbol key is reached when the walk saved it, or is well-known)
+          if (typeof key === "symbol" ? !symbolIds.has(key) && !wellKnown.has(key) : !ids.has(key) && !table.has(key)) return true;
+          const k = typeof key === "symbol" ? symbolValue(key) : reference(key);
           collection.result.entries.push(collection.isMap ? [k, value(debuggee(v))] : k);
           progress = true;
           return false;
@@ -1435,6 +1629,31 @@
     if (followed !== entrySignals.size) throw new Error("listener signal without its follower");
     // The order the observers were made in (delivery follows it): their records' IDs, sorted.
     const observers = observerOrder.sort((a, b) => a[1] - b[1]).map(([id]) => id);
+    // (task a6bb2) The loader makes proxies, bound functions and promises before the native objects:
+    // what they take must be a JS object, a node or another of them.
+    const early = new Set([types.object, types.array, types.node, types.buffer, types.map, types.set, types.weakmap,
+      types.weakset, types.blob, types.symbol, types.date, types.regexp, types.error, types.wrapper, types.typed,
+      types.dataView, types.function, types.proxy, types.bound, types.promise]);
+    for (const record of records) {
+      const taken = record.type === types.proxy ? [record.target, record.handler] :
+        record.type === types.bound ? [record.target, record.this, ...record.args] :
+        record.type === types.promise ? [record.value] : [];
+      for (const v of taken) {
+        if (v && v[0] === "r" && !early.has(records[v[1]].type)) {
+          throw later((record.type === types.proxy ? "Proxy" : record.type === types.bound ? "bound function" : "Promise") +
+            " holding a native object");
+        }
+      }
+    }
+    // (task a6bb2) A scope with const bindings is made again as a generator, whose own `arguments`
+    // an arrow function in it would see.
+    for (const [id, source] of argumentArrows) {
+      for (let e = records[id].env; e !== null; e = records[e].parent) {
+        if (records[e].bindings.some(binding => binding.length === 3)) {
+          throw later("arrow function using arguments in a scope with const bindings");
+        }
+      }
+    }
     if (strings > limits.strings) throw new Error("too much string data");
     // The page's objects, which the runtime's slots may hold only where a rule allows.
     const isPage = object => ids.has(object) || nodeIds.has(object) || portStateObjects.has(object) ||

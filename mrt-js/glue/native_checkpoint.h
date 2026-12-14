@@ -1117,6 +1117,50 @@ static bool CheckpointNatives_exception(JSContext* cx, unsigned argc, JS::Value*
   return true;
 }
 
+// error(kind) (task a6bb2): a new error of class `kind` (Error, TypeError...) of the current realm with no saved stack, so its `stack` reads
+// as empty rather than naming the loader. The loader removes the own properties it is made with and
+// defines the saved ones.
+static bool CheckpointNatives_error(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  static const std::pair<const char*, JSExnType> kinds[] = {
+      {"Error", JSEXN_ERR}, {"InternalError", JSEXN_INTERNALERR}, {"AggregateError", JSEXN_AGGREGATEERR},
+      {"EvalError", JSEXN_EVALERR}, {"RangeError", JSEXN_RANGEERR}, {"ReferenceError", JSEXN_REFERENCEERR},
+      {"SyntaxError", JSEXN_SYNTAXERR}, {"TypeError", JSEXN_TYPEERR}, {"URIError", JSEXN_URIERR}};
+  std::string kind;
+  if (!ArgUTF8(cx, args.get(0), kind)) return CheckpointFail(cx, "error kind");
+  const auto* found = std::find_if(std::begin(kinds), std::end(kinds), [&](const auto& k) { return kind == k.first; });
+  if (found == std::end(kinds)) return CheckpointFail(cx, "error kind");
+  JS::RootedString empty(cx, JS_GetEmptyString(cx));
+  JS::Rooted<mozilla::Maybe<JS::Value>> cause(cx, mozilla::Nothing());
+  JS::RootedObject stack(cx);
+  return JS::CreateError(cx, found->second, stack, empty, 0, JS::ColumnNumberOneOrigin(), nullptr, empty, cause, args.rval());
+}
+
+// rejected(reason, handled) (task a6bb2): a promise of the current realm rejected with `reason`. A
+// handled one is marked handled and leaves the runtime's rejection tracking; an unhandled one is
+// taken as one whose unhandledrejection event the source already fired (a save waits for that
+// task), so a handler added later fires rejectionhandled and no second unhandledrejection comes.
+static bool CheckpointNatives_rejected(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  MrtJs* js = tJs;
+  if (!js || !args.get(1).isBoolean()) return CheckpointFail(cx, "rejected promise");
+  JS::RootedObject promise(cx, JS::CallOriginalPromiseReject(cx, args.get(0)));
+  if (!promise) return false;
+  if (args[1].toBoolean()) {
+    if (!JS::SetSettledPromiseIsHandled(cx, promise)) return false;
+  } else {
+    // (the tracker queued it for the event: the source's event was fired)
+    for (auto* list : {&js->aboutToBeNotified, &js->uncaught}) {
+      for (auto& p : *list) {
+        if (p && p->get() == promise) p.reset();
+      }
+    }
+    js->pendingUnhandled.push_back(JS::GetPromiseID(promise));
+  }
+  args.rval().setObject(*promise);
+  return true;
+}
+
 // listeners(target, entries, nextId): `target`'s listener list (a reflector, the window, an
 // EventTarget, an AbortSignal or a plain object, with none yet), each entry [type, callback, flags, id, incumbent] in order: flags
 // CAPTURE, ONCE and PASSIVE, ids rising and at most nextId, incumbent true for the page's window or the realm
@@ -2135,6 +2179,8 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("defineElement", CheckpointNatives_defineElement, 11, 0),
     JS_FN("elementDefinition", CheckpointNatives_elementDefinition, 2, 0),
     JS_FN("blobURL", CheckpointNatives_blobURL, 4, 0),
+    JS_FN("error", CheckpointNatives_error, 1, 0),
+    JS_FN("rejected", CheckpointNatives_rejected, 2, 0),
     // compileHandler(element, scope, name, argNames, body, url): a compiled event handler content
     // attribute (task 994bc), made as prelude.js's compileEventHandler makes it
     JS_FN("compileHandler", Global_mrtCompileEventHandler, 6, 0),

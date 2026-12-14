@@ -49,9 +49,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 13;
+pub const FORMAT_VERSION: u64 = 14;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 10;
+pub const REGISTRY_VERSION: u64 = 11;
 /// The task that adds the JS classes and function forms the writer refuses.
 pub const JS_TASK: &str = "a6bb2";
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
@@ -60,6 +60,7 @@ pub const JS_TASK: &str = "a6bb2";
 const NATIVE_TASKS: &[(&str, &str)] = &[
     ("frames", FRAMES_TASK),
     ("runtime", RUNTIME_TASK),
+    ("resume", RESUME_TASK),
 ];
 // Work the runtime has outside the page that a restore can neither resume nor repeat safely (a load
 // in flight, an XHR, an event stream, a BroadcastChannel) is refused for good, by a reason that
@@ -70,6 +71,9 @@ pub const FRAMES_TASK: &str = "355af";
 /// The task that saves the runtime's JS-written interface objects and the runtime state no rule
 /// covers.
 pub const RUNTIME_TASK: &str = "b7da4";
+/// The task that decides how a restored page resumes a pending promise, a suspended generator or an
+/// async function in flight (after task a6bb2).
+pub const RESUME_TASK: &str = "06b7b";
 
 /// The runtime's own scripts. Their state is made again by loading them, not saved as a graph.
 const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
@@ -482,6 +486,30 @@ pub mod types {
     /// A MutationRecord: its nine slots (type, target, added and removed nodes, siblings, attribute
     /// name and namespace, old value).
     pub const MUTATION_RECORD: u16 = 54;
+    /// A scripted Proxy (task a6bb2): its target and handler, null for a revoked one, and whether it
+    /// is callable. The census counts proxies; the ones the walk did not save refuse the page.
+    pub const PROXY: u16 = 58;
+    /// JS built-ins (task a6bb2). A unique symbol: its description (null for none). A value names it
+    /// ["y", record]; a well-known or registered symbol needs no record.
+    pub const SYMBOL: u16 = 60;
+    /// A typed array: its class, its ArrayBuffer record, byte offset and length; object fields.
+    pub const TYPED_ARRAY: u16 = 61;
+    /// A DataView: its ArrayBuffer record, byte offset and byte length; object fields.
+    pub const DATA_VIEW: u16 = 62;
+    /// A Date: its time value; object fields.
+    pub const DATE: u16 = 63;
+    /// A RegExp: source and flags; object fields (lastIndex is an own property).
+    pub const REGEXP: u16 = 64;
+    /// An Error that is no DOMException: its class (Error, TypeError...) and object fields (message,
+    /// fileName, cause...). The stack is not saved.
+    pub const ERROR: u16 = 65;
+    /// A Number, String, Boolean, Symbol or BigInt object: its class and primitive value.
+    pub const WRAPPER: u16 = 66;
+    /// A settled promise: rejected or fulfilled, its value or reason, and whether a rejection was
+    /// handled.
+    pub const PROMISE: u16 = 67;
+    /// A bound function: target, bound this and arguments; object fields (its length and name).
+    pub const BOUND_FUNCTION: u16 = 68;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -522,6 +550,17 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::SET, "Set", false, Policy::Save),
     entry(types::WEAK_MAP, "WeakMap", false, Policy::Save),
     entry(types::WEAK_SET, "WeakSet", false, Policy::Save),
+    // (task a6bb2) symbols, views, dates, regular expressions, errors, wrappers, settled promises and
+    // bound functions
+    entry(types::SYMBOL, "Symbol", false, Policy::Save),
+    entry(types::TYPED_ARRAY, "TypedArray", false, Policy::Save),
+    entry(types::DATA_VIEW, "DataView", false, Policy::Save),
+    entry(types::DATE, "Date", false, Policy::Save),
+    entry(types::REGEXP, "RegExp", false, Policy::Save),
+    entry(types::ERROR, "Error", false, Policy::Save),
+    entry(types::WRAPPER, "PrimitiveWrapper", false, Policy::Save),
+    entry(types::PROMISE, "Promise", false, Policy::Save),
+    entry(types::BOUND_FUNCTION, "BoundFunctionObject", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -544,7 +583,9 @@ pub const REGISTRY: &[TypeEntry] = &[
     rebuild(16, "Window", Some(1)),
     // The census names the WindowProxy apart from the class it shares with scripted proxies.
     rebuild(17, "WindowProxy", Some(1)),
-    reject(58, "Proxy", "scripted Proxy (task a6bb2)"),
+    // A scripted Proxy (task a6bb2) the walk reaches is saved; any other (the runtime's: a sheet's
+    // cssRules, the mirror's) refuses the page in the census (task b7da4).
+    entry(types::PROXY, "Proxy", true, Policy::Save),
     // A page-compartment wrapper of another compartment's object. The census counts the writer's
     // debugger realm apart and refuses other origins' frames and workers, so one here is unexpected.
     reject(59, "CrossCompartmentWrapper", "cross-realm reference (task 355af)"),
@@ -818,7 +859,7 @@ fn runtime_spec() -> Value {
 }
 
 fn record_types() -> Value {
-    json!({
+    let types = json!({
         "object": types::OBJECT,
         "buffer": types::ARRAY_BUFFER,
         "function": types::FUNCTION,
@@ -856,7 +897,23 @@ fn record_types() -> Value {
         "AbortController": types::ABORT_CONTROLLER,
         "MutationObserver": types::MUTATION_OBSERVER,
         "MutationRecord": types::MUTATION_RECORD,
-    })
+    });
+    // (task a6bb2; apart, for the json! macro's recursion limit)
+    let builtins = json!({
+        "proxy": types::PROXY,
+        "symbol": types::SYMBOL,
+        "typed": types::TYPED_ARRAY,
+        "dataView": types::DATA_VIEW,
+        "date": types::DATE,
+        "regexp": types::REGEXP,
+        "error": types::ERROR,
+        "wrapper": types::WRAPPER,
+        "promise": types::PROMISE,
+        "bound": types::BOUND_FUNCTION,
+    });
+    let mut all = types;
+    all.as_object_mut().unwrap().extend(builtins.as_object().unwrap().clone());
+    all
 }
 
 /// The temporary image a save writes before publishing it at `path`.
@@ -933,6 +990,9 @@ fn admit(
             Policy::Rebuild { bootstrap } => bootstrap.map(|n| n * (1 + windows)),
             Policy::Save => saved(class),
         };
+        if class == "Proxy" && limit.is_some_and(|limit| count > limit) {
+            return Err(Error::Ineligible(format!("unsupported JS state: scripted Proxy of the runtime (task {RUNTIME_TASK})")));
+        }
         if limit.is_some_and(|limit| count > limit) {
             return Err(Error::Ineligible(format!(
                 "unsupported native state: {count} {class} objects, {} saved or rebuilt",
@@ -1075,8 +1135,11 @@ struct Image {
     graph: String,
     /// Names of the global lexical bindings, to declare before the graph is made.
     lexicals: Vec<String>,
-    /// The function sources, for the parse check.
-    sources: Vec<String>,
+    /// (task a6bb2) names of the global const bindings, declared after the graph with its values
+    consts: Vec<String>,
+    /// The function sources, for the parse check: [source] or, for a method (task a6bb2), [source,
+    /// kind, key].
+    sources: Vec<Value>,
     /// (task 5da5c) the frame windows, in realm order: how to make each again and the hash of its
     /// bootstrap, and its state
     windows: Vec<(crate::CheckpointWindow, String)>,
@@ -1182,6 +1245,14 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     if !image.lexicals.is_empty() && !page.eval(&format!("let {};", image.lexicals.join(", ")), "checkpoint-restore") {
         return Err(Error::Rejected("invalid graph"));
     }
+    // (a frame window's, as a script of its global: an eval's would stay in the eval)
+    for (i, frame) in image.frames.iter().enumerate() {
+        if !frame.window.lexicals.is_empty() &&
+            page.checkpoint_window_eval(i + 1, &global_script(&format!("let {};", frame.window.lexicals.join(", ")))) != "true"
+        {
+            return Err(Error::Rejected("invalid graph"));
+        }
+    }
     if !page.checkpoint_stage_natives() {
         return Err(Error::Rejected("invalid graph"));
     }
@@ -1189,6 +1260,21 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     let ok = page.eval(&script, "checkpoint-restore");
     page.eval("delete globalThis.checkpointNatives;", "checkpoint-restore");
     if !ok {
+        page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
+        return Err(Error::Rejected("invalid graph"));
+    }
+    // (task a6bb2) each window's global const bindings, with the values restore.js staged
+    let declare = |consts: &[String]| {
+        global_script(&format!(
+            "const {}; delete globalThis.$mrtCheckpointConsts;",
+            consts.iter().enumerate().map(|(i, name)| format!("{name} = $mrtCheckpointConsts[{i}]")).collect::<Vec<_>>().join(", ")
+        ))
+    };
+    let mut declared = image.consts.is_empty() || debugger_eval(&mut page, &declare(&image.consts), "checkpoint-consts") == "true";
+    for (i, frame) in image.frames.iter().enumerate() {
+        declared = declared && (frame.window.consts.is_empty() || page.checkpoint_window_eval(i + 1, &declare(&frame.window.consts)) == "true");
+    }
+    if !declared {
         page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
         return Err(Error::Rejected("invalid graph"));
     }
@@ -1212,6 +1298,17 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     // The check's debugger realm and the loader's program are garbage.
     page.gc();
     Ok(page)
+}
+
+/// A debugger-realm script that runs `code` as a script of the window's global (task a6bb2): its
+/// `let` and `const` declarations are the window's global lexical bindings, which an eval's are not.
+/// Returns "true" when it ran. The names in `code` are validated binding names.
+fn global_script(code: &str) -> String {
+    format!(
+        "(() => {{ const dbg = new Debugger(); try {{ const done = dbg.addDebuggee(target).executeInGlobal({}); \
+         return done && 'return' in done ? 'true' : 'false'; }} finally {{ dbg.removeAllDebuggees(); }} }})()",
+        serde_json::to_string(code).unwrap()
+    )
 }
 
 /// Read and validate the image at `path`. No page exists yet.
@@ -1306,6 +1403,7 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
         hashes: Value::Object(hashes.clone()),
         graph: serde_json::to_string(&graph).unwrap(),
         lexicals: checked.lexicals,
+        consts: checked.consts,
         sources: checked.sources,
         windows,
         frames: checked.frames,
@@ -1315,7 +1413,8 @@ fn open(path: &Path, config: &Config) -> Result<Image, Error> {
 /// What [`validate_graph`] found.
 struct Checked {
     lexicals: Vec<String>,
-    sources: Vec<String>,
+    consts: Vec<String>,
+    sources: Vec<Value>,
     runtime: Value,
     tables: Value,
     clock: Option<f64>,
@@ -1325,6 +1424,8 @@ struct Checked {
 /// A window's own state, as [`validate_graph`] found it.
 struct WindowChecked {
     lexicals: Vec<String>,
+    /// (task a6bb2) the global const bindings, declared after the graph with their values
+    consts: Vec<String>,
     runtime: Value,
     tables: Value,
     clock: Option<f64>,
@@ -1632,7 +1733,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         .iter()
         .map(|record| record["type"].as_u64().and_then(|t| u16::try_from(t).ok()).unwrap_or(0))
         .collect();
-    let object_type = |t: u16| !matches!(t, types::ENVIRONMENT | types::LISTENER | 0);
+    let object_type = |t: u16| !matches!(t, types::ENVIRONMENT | types::LISTENER | types::SYMBOL | 0);
     // A reference: an index in range whose record has one of `allowed` types.
     let reference = |value: &Value, allowed: &dyn Fn(u16) -> bool| -> Result<usize, Error> {
         let id = value.as_u64().map(|id| id as usize).filter(|&id| id < count).ok_or_else(invalid)?;
@@ -1651,8 +1752,18 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 _ => false,
             })
     };
+    // A symbol (task a6bb2): ["y", symbol record], ["Y", registry key] or ["W", well-known name].
+    let symbol = |v: &[Value]| -> bool {
+        match (v.first().and_then(Value::as_str), v.len()) {
+            (Some("y"), 2) => reference(&v[1], &|t| t == types::SYMBOL).is_ok(),
+            (Some("Y"), 2) => v[1].as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES),
+            (Some("W"), 2) => v[1].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphabetic())),
+            _ => false,
+        }
+    };
     // A value: ["u"], ["z"], ["b", bool], ["n", number or special], ["s", text], ["r", object
-    // record], ["i", path]. With `object`, only a record reference or a path.
+    // record], ["i", path], a symbol, ["N", BigInt digits]. With `object`, only a record reference or
+    // a path.
     let value = |v: &Value, object: bool| -> Result<(), Error> {
         let v = v.as_array().ok_or_else(invalid)?;
         let ok = match (v.first().and_then(Value::as_str), v.len()) {
@@ -1665,22 +1776,41 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             (Some("b"), 2) => v[1].is_boolean(),
             (Some("n"), 2) => v[1].is_number() || matches!(v[1].as_str(), Some("NaN" | "Infinity" | "-Infinity" | "-0")),
             (Some("s"), 2) => v[1].as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES),
+            (Some("y" | "Y" | "W"), 2) => symbol(v),
+            (Some("N"), 2) => v[1].as_str().is_some_and(|s| {
+                let digits = s.strip_prefix('-').unwrap_or(s);
+                !digits.is_empty() && s.len() <= MAX_STRING_BYTES && digits.bytes().all(|b| b.is_ascii_digit()) &&
+                    (digits == "0" || !digits.starts_with('0')) && s != "-0"
+            }),
             _ => false,
         };
         if ok { Ok(()) } else { Err(invalid()) }
+    };
+    // A weak collection's key: an object, or a symbol that is not registered (task a6bb2).
+    let weak_key = |v: &Value| -> Result<(), Error> {
+        let a = v.as_array().ok_or_else(invalid)?;
+        if matches!(a.first().and_then(Value::as_str), Some("y" | "W")) {
+            return if symbol(a) { Ok(()) } else { Err(invalid()) };
+        }
+        value(v, true)
     };
     // A prototype: null, an object, or for a native object ["d"], its maker's own.
     let prototype = |v: &Value, native: bool| -> Result<(), Error> {
         let marker = |m: &str| v.as_array().is_some_and(|v| v.len() == 1 && v[0] == m);
         if marker("z") || (native && marker("d")) { Ok(()) } else { value(v, true) }
     };
-    // Own properties: [key, "d", value, flags] or [key, "a", getter, setter, flags], keys unique.
+    // Own properties: [key, "d", value, flags] or [key, "a", getter, setter, flags], keys unique; a
+    // key is a name or a symbol (task a6bb2).
     let properties = |props: &Value| -> Result<(), Error> {
         let props = props.as_array().filter(|p| p.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
         let mut keys = HashSet::new();
         for prop in props {
             let prop = prop.as_array().ok_or_else(invalid)?;
-            let key = prop.first().and_then(Value::as_str).filter(|k| k.len() <= MAX_NAME_BYTES).ok_or_else(invalid)?;
+            let key = match prop.first() {
+                Some(Value::String(k)) if k.len() <= MAX_NAME_BYTES => k.clone(),
+                Some(Value::Array(k)) if symbol(k) => Value::Array(k.clone()).to_string(),
+                _ => return Err(invalid()),
+            };
             if !keys.insert(key) {
                 return Err(invalid());
             }
@@ -2007,11 +2137,136 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 if bytes.len() > MAX_BUFFER_BYTES || !bytes.iter().all(|b| b.as_u64().is_some_and(|b| b <= 255)) {
                     return Err(invalid());
                 }
+                // (task a6bb2) a detached buffer: empty
+                if record.get("detached").is_some_and(|d| *d != true || !bytes.is_empty()) {
+                    return Err(invalid());
+                }
+            }
+            // JS built-ins (task a6bb2)
+            types::SYMBOL => text(&record["description"], MAX_STRING_BYTES, true)?,
+            types::PROXY => {
+                let callable = record["callable"].as_bool().ok_or_else(invalid)?;
+                if record["target"].is_null() != record["handler"].is_null() {
+                    return Err(invalid());
+                }
+                if !record["target"].is_null() {
+                    value(&record["target"], true)?;
+                    value(&record["handler"], true)?;
+                    // (a proxy is callable when its target is)
+                    if let Some(id) = record["target"].as_array().filter(|t| t[0] == "r").and_then(|t| t[1].as_u64()) {
+                        let t = types_of[id as usize];
+                        let target_callable = match t {
+                            types::FUNCTION | types::HANDLER_FUNCTION | types::BOUND_FUNCTION => Some(true),
+                            types::PROXY => records[id as usize]["callable"].as_bool(),
+                            _ => Some(false),
+                        };
+                        if target_callable != Some(callable) {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+            types::TYPED_ARRAY | types::DATA_VIEW => {
+                with_object(record)?;
+                let element = if kind == types::DATA_VIEW {
+                    1
+                } else {
+                    match record["kind"].as_str() {
+                        Some("Int8Array" | "Uint8Array" | "Uint8ClampedArray") => 1,
+                        Some("Int16Array" | "Uint16Array" | "Float16Array") => 2,
+                        Some("Int32Array" | "Uint32Array" | "Float32Array") => 4,
+                        Some("Float64Array" | "BigInt64Array" | "BigUint64Array") => 8,
+                        _ => return Err(invalid()),
+                    }
+                };
+                let buffer = reference(&record["buffer"], &|t| t == types::ARRAY_BUFFER)?;
+                let size = records[buffer]["bytes"].as_array().map_or(0, Vec::len) as u64;
+                let offset = record["offset"].as_u64().ok_or_else(invalid)?;
+                let length = record["length"].as_u64().ok_or_else(invalid)?;
+                if offset % element != 0 || length.checked_mul(element).and_then(|n| n.checked_add(offset)).is_none_or(|end| end > size) {
+                    return Err(invalid());
+                }
+            }
+            types::DATE => {
+                with_object(record)?;
+                value(&record["time"], false)?;
+                if record["time"][0] != "n" {
+                    return Err(invalid());
+                }
+            }
+            types::REGEXP => {
+                with_object(record)?;
+                text(&record["source"], MAX_SOURCE_BYTES, false)?;
+                let flags = record["flags"].as_str().ok_or_else(invalid)?;
+                let mut seen = HashSet::new();
+                if !flags.chars().all(|c| "dgimsuvy".contains(c) && seen.insert(c)) || (seen.contains(&'u') && seen.contains(&'v')) {
+                    return Err(invalid());
+                }
+            }
+            types::ERROR => {
+                with_object(record)?;
+                let kinds = ["Error", "InternalError", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"];
+                if !record["kind"].as_str().is_some_and(|k| kinds.contains(&k)) {
+                    return Err(invalid());
+                }
+            }
+            types::WRAPPER => {
+                with_object(record)?;
+                value(&record["value"], false)?;
+                let tag = record["value"][0].as_str();
+                let ok = match record["kind"].as_str() {
+                    Some("Number") => tag == Some("n"),
+                    Some("String") => tag == Some("s"),
+                    Some("Boolean") => tag == Some("b"),
+                    Some("Symbol") => matches!(tag, Some("y" | "Y" | "W")),
+                    Some("BigInt") => tag == Some("N"),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(invalid());
+                }
+            }
+            types::PROMISE => {
+                with_object(record)?;
+                value(&record["value"], false)?;
+                let rejected = record["rejected"].as_bool().ok_or_else(invalid)?;
+                let handled = record["handled"].as_bool().ok_or_else(invalid)?;
+                if !rejected && handled {
+                    return Err(invalid());
+                }
+            }
+            types::BOUND_FUNCTION => {
+                with_object(record)?;
+                let target = record["target"].as_array().ok_or_else(invalid)?;
+                value(&record["target"], true)?;
+                // (a function, or a callable proxy)
+                if target[0] == "r" {
+                    let id = target[1].as_u64().unwrap_or(0) as usize;
+                    let callable = matches!(types_of[id], types::FUNCTION | types::HANDLER_FUNCTION | types::BOUND_FUNCTION)
+                        || (types_of[id] == types::PROXY && records[id]["callable"] == true);
+                    if !callable {
+                        return Err(invalid());
+                    }
+                }
+                value(&record["this"], false)?;
+                let args = record["args"].as_array().filter(|a| a.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                for arg in args {
+                    value(arg, false)?;
+                }
             }
             types::FUNCTION => {
                 with_object(record)?;
                 let source = record["source"].as_str().filter(|s| s.len() <= MAX_SOURCE_BYTES).ok_or_else(invalid)?;
-                sources.push(source.to_string());
+                // (task a6bb2) a method or accessor written with method syntax: [kind, key]
+                match record.get("method") {
+                    None => sources.push(json!([source])),
+                    Some(method) => {
+                        let m = method.as_array().filter(|m| m.len() == 2).ok_or_else(invalid)?;
+                        let kind = m[0].as_str().filter(|k| matches!(*k, "init" | "get" | "set")).ok_or_else(invalid)?;
+                        let key = m[1].as_str().filter(|k| k.len() <= MAX_NAME_BYTES).ok_or_else(invalid)?;
+                        sources.push(json!([source, kind, key]));
+                    }
+                }
                 let strict = record["strict"].as_bool().ok_or_else(invalid)?;
                 if !record["env"].is_null() {
                     let env = reference(&record["env"], &|t| t == types::ENVIRONMENT)?;
@@ -2057,7 +2312,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let bindings = record["bindings"].as_array().filter(|b| b.len() <= MAX_BINDINGS).ok_or_else(invalid)?;
                 let mut names = HashSet::new();
                 for binding in bindings {
-                    let pair = binding.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+                    // [name, value] or [name, value, true] for a const binding (task a6bb2), which
+                    // always has a value
+                    let pair = binding.as_array().filter(|p| p.len() == 2 || (p.len() == 3 && p[2] == true && !p[1].is_null()))
+                        .ok_or_else(invalid)?;
                     let name = pair[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
                     if !names.insert(name) {
                         return Err(invalid());
@@ -2074,10 +2332,11 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     match kind {
                         types::MAP | types::WEAK_MAP => {
                             let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
-                            value(&pair[0], kind == types::WEAK_MAP)?;
+                            if kind == types::WEAK_MAP { weak_key(&pair[0])? } else { value(&pair[0], false)? }
                             value(&pair[1], false)?;
                         }
-                        _ => value(item, kind == types::WEAK_SET)?,
+                        types::WEAK_SET => weak_key(item)?,
+                        _ => value(item, false)?,
                     }
                 }
             }
@@ -2114,15 +2373,19 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             return Err(invalid());
         }
         let lexicals = state["lexicals"].as_array().filter(|l| l.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+        // (the names to declare with `let` before the graph; a const binding, [name, value, true], is
+        // declared after it: task a6bb2)
         let mut lexical_names = Vec::new();
+        let mut const_names = Vec::new();
+        let mut all_names = HashSet::new();
         for binding in lexicals {
-            let pair = binding.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+            let pair = binding.as_array().filter(|p| p.len() == 2 || (p.len() == 3 && p[2] == true)).ok_or_else(invalid)?;
             let name = pair[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
-            if lexical_names.iter().any(|n| n == name) {
+            if !all_names.insert(name) {
                 return Err(invalid());
             }
             value(&pair[1], false)?;
-            lexical_names.push(name.to_string());
+            if pair.len() == 2 { lexical_names.push(name.to_string()) } else { const_names.push(name.to_string()) }
         }
 
         // The runtime bindings the "save" rules saved: [key, primitive], each key once, and the clock.
@@ -2217,7 +2480,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             }
             _ => return Err(invalid()),
         }
-        Ok(WindowChecked { lexicals: lexical_names, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
+        Ok(WindowChecked { lexicals: lexical_names, consts: const_names, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
     };
     let top = window_state(graph, false)?;
     let mut frame_states = Vec::new();
@@ -2435,5 +2698,5 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
-    Ok(Checked { lexicals: top.lexicals, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
+    Ok(Checked { lexicals: top.lexicals, consts: top.consts, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
 }

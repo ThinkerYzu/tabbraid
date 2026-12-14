@@ -18,6 +18,7 @@ mod linux {
 
     const FACTORY: &str = include_str!("checkpoint/factory.js");
     const SCRIPT: &str = include_str!("checkpoint/script.js");
+    const BUILTINS: &str = include_str!("checkpoint/builtins.js");
     const NATIVES: &str = include_str!("checkpoint/natives.js");
     /// The natives fixture's document.
     const NATIVES_HTML: &str = "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
@@ -142,6 +143,96 @@ mod linux {
         let mut page = prepared(Dom::parse("<!doctype html><body><p>script fixture</p></body>"));
         assert!(page.eval(SCRIPT, "script.js"));
         page
+    }
+
+    /// The built-ins fixture (task a6bb2): views, dates, regular expressions, errors, wrappers,
+    /// symbols, BigInts, settled promises, bound functions, proxies and const bindings
+    /// (builtins.js), saved after the unhandled rejection's event ran.
+    fn builtins_fixture() -> Page {
+        let mut page = prepared(Dom::parse("<!doctype html><body><p>built-ins fixture</p></body>"));
+        assert!(page.eval(BUILTINS, "builtins.js"));
+        run_due(&mut page);
+        page
+    }
+
+    /// Run the page's timers that are due (the rejection events' tasks).
+    fn run_due(page: &mut Page) {
+        let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+        if next >= 0.0 {
+            page.run_timers_stepwise(next as u32 + 1, 16);
+        }
+    }
+
+    /// Check the built-ins fixture's state on a restored page. Each call bumps the const scope's
+    /// `free` binding and records it in `builtins.free`, so a recapture carries on from there.
+    fn verify_builtins(page: &mut Page) {
+        assert!(page.eval(
+            r#"{
+              const b = builtins;
+              const fail = what => { throw Error("built-ins fixture: " + what); };
+              if (b.bytes !== bytes || b.halves.buffer !== bytes.buffer || b.view.buffer !== bytes.buffer) fail("shared buffer");
+              if (b.bytes.join() !== "1,2,3,4,5,6,7,8" || b.halves.length !== 2 || b.halves.byteOffset !== 2 || b.halves[0] !== (3 | 4 << 8)) fail("typed arrays");
+              if (b.view.byteOffset !== 4 || b.view.byteLength !== 4 || b.view.getUint8(0) !== 5) fail("DataView");
+              if (b.bytes.label !== "expando on a view" || Object.keys(b.bytes).length !== 9) fail("view expando");
+              if (b.wide[1] !== -5n || b.wide[0] !== 0n) fail("BigInt64Array");
+              if (!b.gone.detached || b.goneView.length !== 0 || b.moved.byteLength !== 8 || b.moved.detached) fail("detached buffer");
+              if (b.when.getTime() !== Date.UTC(2026, 11, 13, 1, 2, 3, 4) || !Number.isNaN(b.never.getTime())) fail("Date");
+              if (b.pattern.source !== "a(b+)" || b.pattern.flags !== "gi" || b.pattern.lastIndex !== 3) fail("RegExp");
+              if (!b.sticky.test("x/y7") || b.sticky.lastIndex !== 4 || b.sticky.flags !== "uy") fail("sticky RegExp");
+              b.sticky.lastIndex = 0;
+              if (!(b.failure instanceof TypeError) || b.failure.message !== "bad input" || b.failure.cause !== bytes || b.failure.code !== 7) fail("Error");
+              if (String(b.failure) !== "TypeError: bad input") fail("Error string");
+              if ("fileName" in b.plain || !Object.hasOwn(b.plain, "lineNumber") || !(b.plain instanceof Error)) fail("Error properties");
+              const [n, s, f, sym, big] = b.boxes;
+              if (!Object.is(n.valueOf(), -0) || s.valueOf() !== "hey" || s.length !== 3 || s[1] !== "e" || s.extra !== "on a String") fail("Number or String object");
+              if (f.valueOf() !== false || typeof f !== "object" || sym.valueOf() !== Symbol.iterator || big.valueOf() !== 12n) fail("wrappers");
+              if (b.unique !== unique || typeof unique !== "symbol" || unique.description !== "unique" || b.anonymous.description !== undefined) fail("unique symbols");
+              if (b.registered !== Symbol.for("app.key")) fail("registered symbol");
+              if (b.keyed[unique] !== "by unique" || b.keyed.plain !== unique || String(b.keyed) !== "[object Keyed]" || b.keyed[Symbol.for("app.key")] !== 2) fail("symbol keys");
+              if (b.keyed[b.anonymous] !== "hidden" || Object.getOwnPropertyDescriptor(b.keyed, b.anonymous).enumerable) fail("symbol key attributes");
+              if (b.huge !== 123456789012345678901234567890n || b.negative !== -42n) fail("BigInt");
+              if (b.weakSymbols.get(unique) !== "weak by symbol") fail("symbol weak key");
+              if (b.fulfilled.note !== "expando on a promise" || !(b.fulfilled instanceof Promise)) fail("promise object");
+              if (b.rejections.length !== 1 || b.rejections[0] !== "not handled") fail("rejection events " + b.rejections);
+              const [self, one, two] = b.boundTwice();
+              if (self !== b.keyed || one !== 1 || two !== 2 || b.boundTwice.name !== "bound bound " || b.bound.length !== 1) fail("bound functions");
+              if (b.trapped.magic !== 42 || b.trapped.real !== 1 || b.callable() !== "called" || typeof b.callable !== "function") fail("proxies");
+              let threw = false;
+              try { b.revoked.x; } catch { threw = true; }
+              if (!threw || typeof b.revoked !== "object") fail("revoked proxy");
+              if (b.boundProxy() !== "called") fail("bound proxy");
+              if (b.holder.fixed().n !== 1 || b.holder.fixed() !== b.holder.fixed()) fail("const binding value");
+              threw = false;
+              try { b.holder.assign(); } catch (error) { threw = error instanceof TypeError; }
+              if (!threw) fail("const binding is not const");
+              threw = false;
+              try { (0, eval)("limit = 4"); } catch (error) { threw = error instanceof TypeError; }
+              if (!threw || limit !== 3 || note !== "lexical") fail("global const");
+              const free = b.holder.bump();
+              if (b.free !== undefined && free !== b.free + 1) fail("let beside const " + free);
+              b.free = free;
+            }"#,
+            "checkpoint-builtins-verify",
+        ));
+    }
+
+    /// Check the promises of the built-ins fixture: they settle as saved, and no second
+    /// unhandledrejection event comes after the restore.
+    fn verify_builtin_promises(page: &mut Page) {
+        assert!(page.eval(
+            r#"builtins.results = [];
+               builtins.fulfilled.then(v => builtins.results.push(v.ok));
+               builtins.handled.catch(e => builtins.results.push(e === builtins.failure));"#,
+            "checkpoint-builtins-promises",
+        ));
+        run_due(page);
+        assert!(page.eval(
+            r#"if (builtins.results.join() !== "1,true" || builtins.rejections.length !== 1) {
+                 throw Error("built-ins fixture: settled promises " + builtins.results + " " + builtins.rejections);
+               }
+               delete builtins.results;"#,
+            "checkpoint-builtins-promises",
+        ));
     }
 
     /// The natives fixture: native objects of each class task 4d3d8 saves (natives.js).
@@ -937,19 +1028,23 @@ mod linux {
     fn refuse_unsupported(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
-            ("globalThis.held = new Proxy({}, {});", "unsupported native state: scripted Proxy (task a6bb2)"),
             ("customElements.define('x-held', class extends HTMLElement {});", "unsupported JS state: class (task a6bb2)"),
-            // An Error that is no DOMException.
-            ("checkpointRoot.held = new Error('x');", "unsupported JS state: Error (task a6bb2)"),
             // JS state the realm walk cannot save yet, reached from a global.
-            ("checkpointRoot.held = new Date();", "unsupported JS state: Date (task a6bb2)"),
-            ("checkpointRoot.held = function () {}.bind(null);", "unsupported JS state: bound function (task a6bb2)"),
             ("checkpointRoot.held = class {};", "unsupported JS state: class (task a6bb2)"),
-            ("checkpointRoot.held = { m() {} }.m;", "unsupported JS state: method or accessor function m"),
-            ("checkpointRoot.held = Symbol('held');", "unsupported JS state: unsupported value: symbol"),
-            ("checkpointRoot.held = (function () { return () => this; })();", "arrow function using this or arguments"),
+            ("checkpointRoot.held = ({ m() { return super.x; } }).m;", "unsupported JS state: method using super m"),
+            ("checkpointRoot.held = ({ [String(1)]() {} })['1'];", "unsupported JS state: method with a computed key"),
+            ("checkpointRoot.held = (() => { const o = {}; class C { #x = 1; static make() { return new C(); } } \
+              const c = C.make(); Object.setPrototypeOf(c, o); return c; })();", "unsupported JS state: private field or method"),
             ("checkpointRoot.held = (() => { const f = () => late; return f; let late; })();", "uninitialized binding late"),
+            ("checkpointRoot.held = (function () { return () => this; })();", "arrow function using this or arguments"),
             ("var held = { m() { return () => 1; } }.m();", "closure of a method or class"),
+            // (task a6bb2) what waits on the scheduling of resumed work (task 06b7b)
+            ("checkpointRoot.held = new Promise(() => {});", "unsupported JS state: pending Promise (task 06b7b)"),
+            ("checkpointRoot.held = (function* () { yield 1; })();", "unsupported JS state: suspended Generator (task 06b7b)"),
+            ("checkpointRoot.held = (() => { const v = {}; const p = Promise.resolve(v); v.then = 1; return p; })();",
+             "unsupported JS state: Promise fulfilled with a thenable"),
+            ("checkpointRoot.held = new Proxy(new Event('x'), {});", "unsupported JS state: Proxy holding a native object"),
+            ("checkpointRoot.held = new WeakRef({});", "unsupported JS state: WeakRef (task a6bb2)"),
             // A changed built-in is page state the bootstrap does not hold.
             ("Array.prototype.held = 1;", "unsupported JS state: modified built-in: Array"),
             ("Math.max = Math.min;", "unsupported JS state: modified built-in: Math"),
@@ -991,6 +1086,11 @@ mod linux {
             ("history.expando = 1;", "modified built-in: History"),
             ("natives.held = document.fonts.check;", "runtime function check (task b7da4)"),
             ("natives.held = new Headers();", "runtime object Headers (task b7da4)"),
+            // a sheet's cssRules, a scripted Proxy of the runtime's the page read (task a6bb2: no longer refused as a Proxy)
+            (
+                "document.head.append(Object.assign(document.createElement('style'), { textContent: 'p {}' })); void document.styleSheets[0].cssRules;",
+                "runtime object CSSRuleList (task b7da4)",
+            ),
             // the scheduler's controller and its signal: native, the signal branded by bridge.js (task e39c6)
             ("natives.held = new TaskController();", "runtime object TaskSignal (task b7da4)"),
             // JS-written observers, idle callbacks and compression streams (task 80601, after b7da4)
@@ -1128,6 +1228,21 @@ mod linux {
                 checkpoint::save(page, path, &config(Fault::None)).expect("natives recapture");
             }
             return [page.eval_number("natives.log.length", "checkpoint-natives") as usize, 0, 0, 0];
+        }
+        if page.eval_number("typeof builtins === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_builtins(page);
+            // (a restored error has no stack: it is not saved)
+            assert!(page.eval("if (builtins.failure.stack !== '') throw Error('restored error stack');", "checkpoint-builtins-verify"));
+            verify_builtin_promises(page);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_builtins(page);
+            page.shrink_gc();
+            verify_builtins(page);
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("built-ins recapture");
+            }
+            return [0; 4];
         }
         if page.eval_number("typeof counters === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             let addresses = page.checkpoint_fixture_addresses().expect("restored script addresses");
@@ -1429,6 +1544,15 @@ mod linux {
             image["graph"]["records"].as_array().unwrap().len(),
             std::fs::metadata(&script).unwrap().len()
         );
+
+        // JS built-ins and function forms (task a6bb2) across two fresh-process restores, the second
+        // from the restored page's own save.
+        let builtins = dir.0.join("builtins.json");
+        let builtins_next = dir.0.join("builtins-next.json");
+        let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-builtins", &builtins, None)).unwrap();
+        run("restore", &builtins, Some(&builtins_next));
+        run("restore", &builtins_next, None);
+        println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
 
         // Native reflectors, Attrs, factories, events, exceptions and listener lists across two
         // fresh-process restores, the second from the restored page's own save.
@@ -2320,6 +2444,15 @@ mod linux {
                 verify_natives(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("natives save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-builtins") => {
+                let mut page = builtins_fixture();
+                verify_builtins(&mut page);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("built-ins save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

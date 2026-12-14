@@ -4,10 +4,13 @@
 // debugger-realm check has parsed every function source as exactly one function expression, so
 // evaluating a source makes a function and runs nothing.
 //
-// Pass one makes a cell for each record: plain objects, collections and reflectors (through the
-// wrapper cache) first; then the functions, by one generated program in which each saved
+// Pass one makes a cell for each record: unique symbols, then plain objects, collections, reflectors
+// (through the wrapper cache), dates, regular expressions, errors and wrappers, then views over the
+// buffers (task a6bb2); then the functions, by one generated program in which each saved
 // environment becomes an arrow function scope declaring its bindings with `let`, nested as the
-// saved scopes were, holding the function expressions whose environment it is; then the native
+// saved scopes were, holding the function expressions whose environment it is (a method in an
+// object literal of its own; a scope with const bindings a generator resumed in pass two: task
+// a6bb2); then proxies, bound functions and settled promises (task a6bb2); then the native
 // objects, whose makers take reflectors, records and prototypes made before; then the lists and
 // declarations, made again for their node and key (task 0f662); a compiled event handler is compiled
 // again from its body (task 994bc); then ranges, traversal and XML queries (task 67c73); then abort
@@ -29,7 +32,12 @@
 ((graph, types) => {
   const { records, globals, lexicals } = graph;
   const indirectEval = eval;
-  const { defineProperty, setPrototypeOf, preventExtensions, getOwnPropertyDescriptor, getPrototypeOf } = Object;
+  const { defineProperty, setPrototypeOf, preventExtensions, getOwnPropertyDescriptor, getPrototypeOf, getOwnPropertyNames,
+    getOwnPropertySymbols } = Object;
+  // (task a6bb2) the bootstrap's, before any page global is defined
+  const { bind } = Function.prototype;
+  const symbolFor = Symbol.for, makeSymbol = Symbol, makeBigInt = BigInt;
+  const transfer = ArrayBuffer.prototype.transfer;
   // The windows (task 5da5c): realm 0 this one, realm i + 1 frame window i (its WindowProxy), made
   // again by the Rust loader before this runs; each with its own natives, which make their objects in
   // its realm. A record names its realm when it is not 0.
@@ -79,7 +87,9 @@
     return object;
   }
 
-  const cells = records.map(entry => {
+  // Unique symbols first (task a6bb2): other records' values name them.
+  const cells = records.map(entry => entry.type === types.symbol ? (entry.description === null ? makeSymbol() : makeSymbol(entry.description)) : undefined);
+  function firstCell(entry) {
     // (made in the record's window, task 5da5c)
     const g = realmOf(entry);
     switch (entry.type) {
@@ -95,9 +105,21 @@
     // a Blob or File (task e39c6), over its saved bytes
     case types.blob: return (g === globalThis ? makeBlob : g.__mrt.makeBlob)(Uint8Array.from(entry.bytes), entry.contentType,
       entry.name === null ? undefined : entry.name, entry.lastModified === null ? 0 : entry.lastModified);
-    default: return undefined;  // functions, environments and native objects: made below
+    // (task a6bb2) dates, regular expressions, errors (made with no stack; their own properties are
+    // replaced in pass two) and wrappers
+    case types.date: return new g.Date(value(entry.time));
+    case types.regexp: return new g.RegExp(entry.source, entry.flags);
+    case types.error: return realmNatives[entry.realm || 0].error(entry.kind);
+    case types.wrapper:
+      switch (entry.kind) {
+      case "Number": return new g.Number(value(entry.value));
+      case "String": return new g.String(value(entry.value));
+      case "Boolean": return new g.Boolean(value(entry.value));
+      default: return g.Object(value(entry.value));
+      }
+    default: return undefined;  // functions, environments, views and native objects: made below
     }
-  });
+  }
   // Where a record's expandos and prototype are: a legacy reflector, a list and a declaration keep
   // them on their proxy's target.
   const listClass = type => types.listNames[type];
@@ -112,14 +134,32 @@
     case "n": return typeof v[1] === "number" ? v[1] : v[1] === "-0" ? -0 : Number(v[1]);
     case "r": return cells[v[1]];
     case "i": return intrinsic(v[1], v[2]);
+    // (task a6bb2) symbols and BigInts
+    case "y": return cells[v[1]];
+    case "Y": return symbolFor(v[1]);
+    case "W": {
+      const symbol = getOwnPropertyDescriptor(makeSymbol, v[1]);
+      if (!symbol || typeof symbol.value !== "symbol") throw new Error("bad symbol");
+      return symbol.value;
+    }
+    case "N": return makeBigInt(v[1]);
     }
     throw new Error("bad value");
   };
+  records.forEach((entry, id) => {
+    if (entry.type !== types.symbol) cells[id] = firstCell(entry);
+  });
+  // Views over the buffers just made (task a6bb2); a detached buffer is detached after its views.
+  records.forEach((entry, id) => {
+    const g = realmOf(entry);
+    if (entry.type === types.typed) cells[id] = new g[entry.kind](cells[entry.buffer], entry.offset, entry.length);
+    else if (entry.type === types.dataView) cells[id] = new g.DataView(cells[entry.buffer], entry.offset, entry.length);
+  });
 
   // The generated program of each window (task 5da5c: a frame's functions are made by its own eval,
   // so their global scope is its window): functions at the global level, then one nested scope per
-  // environment. A frame's global lexical bindings are declared first, as the Rust loader declares
-  // the page's.
+  // environment. The Rust loader has declared each window's global `let` bindings (a frame's by a
+  // script of its global since task a6bb2: an eval's `let` stays in the eval).
   const children = new Map();
   const functionsOf = new Map();
   records.forEach((entry, id) => {
@@ -134,25 +174,33 @@
       functionsOf.get(key).push(id);
     }
   });
-  (graph.frames || []).forEach((frame, i) => {
-    if (frame.lexicals.length) realmGlobals[i + 1].eval("let " + frame.lexicals.map(([name]) => name).join(", ") + ";");
-  });
   const setters = new Map();
+  const resumers = new Map();
   realmGlobals.forEach((g, realm) => {
     const order = [];  // function record IDs in the order the program lists them
     const envOrder = [];  // environment record IDs in program order
+    // (a method, task a6bb2: an object literal of just that method, which the loader takes below)
     const list = key => (functionsOf.get(key) || []).map(id => {
       order.push(id);
-      return "(\n" + records[id].source + "\n)";
+      return records[id].method ? "({\n" + records[id].source + "\n})" : "(\n" + records[id].source + "\n)";
     }).join(",\n");
+    // A scope with const bindings (task a6bb2) is a generator: it yields its functions and inner
+    // scopes, and pass two resumes it with the const values, which initialize them (by destructuring,
+    // which declares no name of the loader's in the scope). Its `this` is the program's, as an arrow
+    // function's would be; its "$mrtCheckpointScope" directive tells a later save to take it as one.
     function scope(id) {
       envOrder.push(id);
       const entry = records[id];
-      const names = entry.bindings.map(([name]) => name);
-      return "(() => {" + (entry.strict ? "\"use strict\";" : "") +
-        (names.length ? "let " + names.join(", ") + ";\n" : "\n") +
-        "return [($mrtCheckpointValues) => {" + names.map((name, i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") +
-        "},\n[" + list(id) + "],\n[" + (children.get(id) || []).map(scope).join(",\n") + "]];\n})()";
+      const names = entry.bindings.filter(binding => binding.length === 2).map(([name]) => name);
+      const consts = entry.bindings.filter(binding => binding.length === 3).map(([name]) => name);
+      const body = (entry.strict ? "\"use strict\";" : "") +
+        (names.length ? "let " + names.join(", ") + ";\n" : "\n");
+      const made = "[($mrtCheckpointValues) => {" + names.map((name, i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") +
+        "},\n[" + list(id) + "],\n[" + (children.get(id) || []).map(scope).join(",\n") + "]]";
+      if (!consts.length) return "(() => {" + body + "return " + made + ";\n})()";
+      return "(($mrtCheckpointScope) => { const $mrtCheckpointMade = $mrtCheckpointScope.next().value; " +
+        "$mrtCheckpointMade.push($mrtCheckpointScope); return $mrtCheckpointMade; })((function* () {\"$mrtCheckpointScope\";" + body +
+        "const [" + consts.join(", ") + "] = yield " + made + ";\n}).call(this))";
     }
     const program = "[[" + list("sloppy:" + realm) + "],\n(() => {\"use strict\"; return [" + list("strict:" + realm) + "];})(),\n[" +
       (children.get("root:" + realm) || []).map(scope).join(",\n") + "]]";
@@ -161,15 +209,74 @@
     const functions = made[0].concat(made[1]);
     let scopes = 0;
     (function collect(nested) {
-      for (const [setter, fns, inner] of nested) {
+      for (const [setter, fns, inner, resume] of nested) {
+        if (resume) resumers.set(envOrder[scopes], resume);
         setters.set(envOrder[scopes++], setter);
         functions.push(...fns);
         collect(inner);
       }
     })(made[2]);
     // `order` lists the function records as the program lists their functions.
-    order.forEach((id, i) => { cells[id] = functions[i]; });
+    order.forEach((id, i) => {
+      const method = records[id].method;
+      if (!method) {
+        cells[id] = functions[i];
+        return;
+      }
+      const desc = getOwnPropertyDescriptor(functions[i], method[1]);
+      cells[id] = desc && (method[0] === "init" ? desc.value : method[0] === "get" ? desc.get : desc.set);
+      if (typeof cells[id] !== "function") throw new Error("bad method");
+    });
   });
+
+  // Proxies, bound functions and settled promises (task a6bb2), in the order their targets and
+  // values need, before the native objects that may take them. Every object they take is still as
+  // pass one made it, with no property or prototype of the page's yet, so no trap, getter or `then`
+  // of the page's runs.
+  const later = new Set([types.proxy, types.bound, types.promise]);
+  const making = new Set();
+  function make(id) {
+    const entry = records[id];
+    if (cells[id] !== undefined || !later.has(entry.type)) return cells[id];
+    if (making.has(id)) throw new Error("cycle");
+    making.add(id);
+    const g = realmOf(entry);
+    const of = v => {
+      if (v[0] === "r" && make(v[1]) === undefined) throw new Error("bad record");
+      return value(v);
+    };
+    switch (entry.type) {
+    case types.proxy: {
+      if (entry.target === null) {
+        const revocable = g.Proxy.revocable(entry.callable ? function () {} : {}, {});
+        revocable.revoke();
+        cells[id] = revocable.proxy;
+        break;
+      }
+      cells[id] = new g.Proxy(of(entry.target), of(entry.handler));
+      break;
+    }
+    case types.bound:
+      cells[id] = bind.call(of(entry.target), of(entry.this), ...entry.args.map(of));
+      break;
+    case types.promise: {
+      const v = of(entry.value);
+      if (entry.rejected) {
+        cells[id] = realmNatives[entry.realm || 0].rejected(v, entry.handled);
+        break;
+      }
+      for (let p = v; p !== null && (typeof p === "object" || typeof p === "function"); p = getPrototypeOf(p)) {
+        if (getOwnPropertyDescriptor(p, "then")) throw new Error("thenable promise value");
+      }
+      cells[id] = g.Promise.resolve(v);
+      break;
+    }
+    }
+    if (cells[id] === undefined) throw new Error("bad record");
+    making.delete(id);
+    return cells[id];
+  }
+  records.forEach((entry, id) => make(id));
 
   // The native objects, now that the cells they take exist.
   const ref = id => id === null ? null : cells[id];
@@ -326,14 +433,20 @@
       desc.get = value(a);
       desc.set = value(b);
     }
-    defineProperty(object, key, desc);
+    defineProperty(object, typeof key === "string" ? key : value(key), desc);
   };
   records.forEach((entry, id) => {
-    if (entry.type === types.listener) return;
+    if (entry.type === types.listener || entry.type === types.symbol || entry.type === types.proxy) return;
     const cell = holderOf(entry, cells[id]);
     if (entry.type === types.environment) {
-      setters.get(id)(entry.bindings.map(([, v]) => v === null ? undefined : value(v)));
+      setters.get(id)(entry.bindings.filter(binding => binding.length === 2).map(([, v]) => v === null ? undefined : value(v)));
+      // (a scope with const bindings, task a6bb2: resumed with their values, which initializes them)
+      if (resumers.has(id)) resumers.get(id).next(entry.bindings.filter(binding => binding.length === 3).map(([, v]) => value(v)));
       return;
+    }
+    // (an error's own properties are the saved ones only: task a6bb2)
+    if (entry.type === types.error) {
+      for (const key of [...getOwnPropertyNames(cell), ...getOwnPropertySymbols(cell)]) delete cell[key];
     }
     if (entry.props) for (const property of entry.props) define(cell, property);
     if (entry.entries) {
@@ -367,11 +480,20 @@
   windowStates.forEach((state, realm) => {
     const g = realmGlobals[realm];
     for (const property of state.globals) define(g, property);
-    if (state.lexicals.length) {
+    const lets = state.lexicals.filter(binding => binding.length === 2);
+    if (lets.length) {
       const assign = (g === globalThis ? indirectEval : g.eval)("($mrtCheckpointValues) => {" +
-        state.lexicals.map(([name], i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") + "}");
-      assign(state.lexicals.map(([, v]) => value(v)));
+        lets.map(([name], i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") + "}");
+      assign(lets.map(([, v]) => value(v)));
     }
+    // (task a6bb2) global const bindings: their values, staged for the Rust loader, which declares
+    // them by a script of the window's own and deletes the staging name
+    const consts = state.lexicals.filter(binding => binding.length === 3);
+    if (consts.length) defineProperty(g, "$mrtCheckpointConsts", { value: consts.map(([, v]) => value(v)), configurable: true });
+  });
+  // Detached buffers (task a6bb2), now that their views exist.
+  records.forEach((entry, id) => {
+    if (entry.type === types.buffer && entry.detached) transfer.call(cells[id]);
   });
   for (const entry of records) {
     if (entry.type !== types.listener) continue;
