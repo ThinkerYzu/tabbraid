@@ -1593,7 +1593,11 @@
     return ensure;
   };
 
-  lazyGlobals(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController", "WritableStream",
+  // (task 80601) what the streams piece gives a persistent checkpoint: `state`, a CompressionStream's
+  // or DecompressionStream's [format, decompress, whether its streams were handed out, the
+  // AbortController its writable made] (null for any other object), and `make`, which makes one again
+  const compressionHooks = { __proto__: null, state: null, make: null };
+  const makeStreams = lazyGlobals(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController", "WritableStream",
     "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController",
     "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoder", "TextDecoder", "TextDecoderStream", "TextEncoderStream",
     "CompressionStream", "DecompressionStream"], () => {
@@ -2229,21 +2233,27 @@
       if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
       throw new TypeError("Value could not be converted to any of: ArrayBufferView, ArrayBuffer.");
     };
+    // (task 80601) each CompressionStream's and DecompressionStream's [format index, decompress, whether
+    // its readable or writable was read]: one never read was used by nothing, so its constructor makes
+    // it again
+    const compressionStates = new WeakMap();
     const compressionInterface = (name, decompress) => {
-      const streams = new WeakMap();
+      const compressionStreams = new WeakMap();
       const C = { [name]: function (format) {
         if (!new.target) throw new TypeError(`${name} constructor: 'new' is required`);
         if (arguments.length < 1) throw new TypeError(`${name} constructor: At least 1 argument required, but only 0 passed`);
         const f = String(format);
         if (!COMPRESSION_FORMATS.includes(f)) throw new TypeError(`${name} constructor: '${f}' (value of argument 1) is not a valid value for enumeration CompressionFormat.`);
         const handle = __mrtCompression(0, COMPRESSION_FORMATS.indexOf(f), decompress);
+        const state = [COMPRESSION_FORMATS.indexOf(f), decompress, false, null];
+        compressionStates.set(this, state);
         // the algorithm's Compress or Decompress: [chunks, fullyConsumed, observedStreamEnd]
         const step = (bytes, flush) => {
           const r = __mrtCompression(1, handle, bytes, flush);
           if (typeof r === "string") throw new TypeError(r);
           return r;
         };
-        streams.set(this, new TransformStream({
+        compressionStreams.set(this, state[3] = new TransformStream({
           // TransformCallbackImpl
           transform(chunk, controller) {
             const [chunks, fullyConsumed, observedStreamEnd] = step(bufferSourceBytes(chunk), false);
@@ -2262,8 +2272,9 @@
       for (const member of ["readable", "writable"]) {
         const { get } = objectGetOwnPropertyDescriptor({
           get [member]() {
-            const stream = this !== null && typeof this === "object" ? streams.get(this) : undefined;
+            const stream = this !== null && typeof this === "object" ? compressionStreams.get(this) : undefined;
             if (!stream) throw new TypeError(`'get ${member}' called on an object that does not implement interface ${name}.`);
+            compressionStates.get(this)[2] = true;
             return stream[member];
           },
         }, member);
@@ -2271,9 +2282,20 @@
       }
       defineOwn(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
       define(global, name, C);
+      return C;
     };
-    compressionInterface("CompressionStream", false);
-    compressionInterface("DecompressionStream", true);
+    const compressionClasses = [compressionInterface("CompressionStream", false), compressionInterface("DecompressionStream", true)];
+    compressionHooks.state = object => {
+      const st = compressionStates.get(object);
+      // (and the AbortController its writable made, which the constructor makes again)
+      return st ? [st[0], st[1], st[2], st[3].writable._controller._abortController] : null;
+    };
+    compressionHooks.make = (format, decompress) => {
+      if (!numberIsInteger(format) || format < 0 || format >= COMPRESSION_FORMATS.length || typeof decompress !== "boolean") {
+        throw new TypeError("checkpoint compression stream");
+      }
+      return new compressionClasses[decompress ? 1 : 0](COMPRESSION_FORMATS[format]);
+    };
     // @END streams
   });
 
@@ -3901,6 +3923,10 @@
     },
     cancelTask(id) { timers.delete(id); },
     restoreTimers,
+    // A persistent checkpoint's compression streams (task 80601, src/checkpoint/capture.js and
+    // restore.js): an object's [format, decompress, streams read] or null, and a new one
+    compressionState(object) { return compressionHooks.state ? compressionHooks.state(object) : null; },
+    makeCompression(format, decompress) { makeStreams(); return compressionHooks.make(format, decompress); },
     // The JS adapters of the C++ layer's AbortSignal (native_abort.h, task c925a) until dispatch and
     // listener storage are native: its trusted abort event, through this window's dispatch; an event
     // handler attribute of a native interface (onabort), as defineEventHandlers' accessors on a

@@ -110,7 +110,9 @@
     const g = realmOf(entry);
     switch (entry.type) {
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
+    // (task 80601) a CompressionStream or DecompressionStream never used, by its constructor
     case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
+      entry.compression ? g.__mrt.makeCompression(...entry.compression) :
       entry.worker ? g.__mrt.makeWorker(...entry.worker) : entry.sharedWorker ? g.__mrt.makeSharedWorker() :
       entry.nestedWorker ? g.__mrt.makeNestedWorker(...entry.nestedWorker) : new g.Object();
     // (task 64af4) a window's cross-origin view of another window, as its bridge.js makes it

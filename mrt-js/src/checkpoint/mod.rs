@@ -275,6 +275,11 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js webTaskReject", "timers"),
     ("bridge.js webTaskPromise", "timers"),
     ("bridge.js schedulerHooks", "rebuild"),
+    // (task 80601) each compression stream's format, direction and whether its streams were read:
+    // made again by the constructor the loader calls for an unused one (a record's `compression`)
+    ("prelude.js compressionStates", "rebuild"),
+    ("prelude.js compressionHooks", "rebuild"),
+    ("prelude.js compressionStreams", "rebuild"),
     ("bridge.js shared.calls", "rebuild"),
     ("bridge.js histories", "rebuild"),
     ("bridge.js shared.histories", "rebuild"),
@@ -933,10 +938,13 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::MUTATION_RECORD, "MutationRecord", true, Policy::Save),
     entry(types::ABORT_SIGNAL, "AbortSignal", true, Policy::Save),
     entry(types::ABORT_CONTROLLER, "AbortController", true, Policy::Save),
-    // A codec is reachable only through a JS-written TransformStream (task 3ccb9). An unused or
-    // finished one can be made again from its format and direction (task 80601); one with input
-    // consumed and not flushed cannot (zlib's and Brotli's state is not exportable).
-    reject(57, "CompressionAlgorithms", "compression stream (task 80601)"),
+    // A codec is reachable only through a JS-written TransformStream. One of a CompressionStream or
+    // DecompressionStream whose streams were never read is saved as that object's `compression`
+    // (format and direction) and made again by its constructor (task 80601); the writer counts it.
+    // Any other is refused: a stream the page used holds stream state (task 3ccb9), and a codec with
+    // input consumed and not flushed cannot be made again at all (zlib's and Brotli's state is not
+    // exportable).
+    entry(57, "CompressionAlgorithms", true, Policy::Save),
 ];
 
 /// The registry entry for `class`, if any.
@@ -2523,6 +2531,16 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     let st = &records[id];
                     if ["brand", "port", "channel", "request", "stamp", "meta"].iter().any(|k| st.get(k).is_some()) ||
                         realm_of(&st["realm"]).ok() != Some(realm) || record.get("port").is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                // (task 80601) a CompressionStream or DecompressionStream never used: [format (0
+                // deflate, 1 deflate-raw, 2 gzip, 3 brotli), decompress], on a plain object
+                if let Some(compression) = record.get("compression") {
+                    let c = compression.as_array().filter(|c| c.len() == 2).ok_or_else(invalid)?;
+                    if kind != types::OBJECT || !c[0].as_u64().is_some_and(|f| f <= 3) || !c[1].is_boolean() ||
+                        ["brand", "port", "channel", "request", "stamp", "meta", "worker", "sharedWorker", "nestedWorker"].iter().any(|k| record.get(k).is_some())
                     {
                         return Err(invalid());
                     }

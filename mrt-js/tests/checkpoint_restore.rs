@@ -1683,8 +1683,8 @@ mod linux {
             ("natives.held = scheduler.postTask(() => {});", "(task 06b7b)"),
             ("scheduler.postTask(() => {}, { signal: new TaskController().signal });", "postTask task following a TaskSignal (task cdad1)"),
             ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 06b7b)"),
-            // compression streams (task 80601)
-            ("natives.held = new CompressionStream('gzip');", "compression stream (task 80601)"),
+            // a compression stream the page used (task 80601 saves unused ones)
+            ("natives.held = new CompressionStream('gzip'); void natives.held.readable;", "CompressionStream whose streams the page used (task 3ccb9)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
@@ -2152,6 +2152,17 @@ mod linux {
             assert_eq!(changed("/graph/webTasks/list/0/1", json!(graph["webTasks"]["order"].as_u64().unwrap() + 1)), "invalid graph");
             assert_eq!(changed("/graph/webTasks/list/0/2", json!("urgent")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{delay}/1/task"), json!(dispatched)), "invalid graph");
+            // the compression streams: two records with their format and direction; refused when
+            // changed: an unknown format, a brand beside it
+            let records = image["graph"]["records"].as_array().unwrap();
+            let codecs: Vec<usize> = records.iter().enumerate().filter(|(_, r)| r.get("compression").is_some()).map(|(i, _)| i).collect();
+            assert_eq!(codecs.len(), 2, "compression records");
+            assert_eq!(changed(&format!("/graph/records/{}/compression/0", codecs[0]), json!(4)), "invalid graph");
+            let mut image2 = image.clone();
+            image2["graph"]["records"][codecs[0]]["brand"] = json!(["i", ["Object", "prototype"]]);
+            let path = dir.0.join("observers-changed.json");
+            std::fs::write(&path, serde_json::to_vec(&image2).unwrap()).unwrap();
+            assert_eq!(run("restore", &path, None).trim(), "invalid graph");
             assert_eq!(changed("/graph/resizeObservers/0/0", json!(1)), "invalid graph");
             assert_eq!(changed("/graph/intersectionObservers/0/1", json!([first_io, first_io])), "invalid graph");
             assert_eq!(changed("/graph/intersectionObservers/0/1", json!([])), "invalid graph");

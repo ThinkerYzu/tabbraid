@@ -12,7 +12,30 @@
   if (fx.controller.signal.aborted || fx.aborted.signal.aborted) fail("signals");
   // (called by the test before it runs the page's tasks: one signal aborted, its task with it, and a
   // new user-visible task, which runs after the restored ones of its priority)
+  if (!(fx.gzip instanceof CompressionStream) || fx.gzip.expando !== "kept" || !(fx.inflate instanceof DecompressionStream)) {
+    fail("compression streams");
+  }
+  // (the held streams used: fx.gzip's output against a new gzip stream's for the same input, and
+  // decompressed; fx.inflate given a new deflate-raw stream's output)
+  const pipe = async (stream, bytes) => {
+    const writer = stream.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const reader = stream.readable.getReader();
+    const out = [];
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return new Uint8Array(out);
+      out.push(...value);
+    }
+  };
   fx.beforeRun = () => {
+    const input = new TextEncoder().encode("hello hello hello");
+    Promise.all([pipe(fx.gzip, input), pipe(new CompressionStream("gzip"), input)]).then(async ([a, b]) => {
+      const back = await pipe(new DecompressionStream("gzip"), a);
+      const inflated = await pipe(fx.inflate, await pipe(new CompressionStream("deflate-raw"), input));
+      fx.compressed = [a.length > 0 && a.join() === b.join(), new TextDecoder().decode(back), new TextDecoder().decode(inflated)].join("|");
+    }, e => { fx.compressed = "error " + e; });
     fx.aborted.abort();
     scheduler.postTask(() => fx.tasks.push("new")).catch(() => fail("new task"));
     return true;
@@ -47,6 +70,7 @@
     if (next !== d + 1) fail("next idle handle " + next);
     if (fx.seen.join(" ") !== delivered + " io2:two=true ro3:four") fail("pending deliveries " + fx.seen.join(" "));
     if (fx.tasks.join(" ") !== "ub v1 signal new b delayed") fail("postTask tasks " + fx.tasks.join(" "));
+    if (fx.compressed !== "true|hello hello hello|hello hello hello") fail("compression " + fx.compressed);
     document.getElementById("one").style.width = "120px";
     return true;
   };

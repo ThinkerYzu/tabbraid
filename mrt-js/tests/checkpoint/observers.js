@@ -12,6 +12,8 @@
 //   out), and one cancelled; the page keeps their handles. And scheduler.postTask tasks queued,
 //   their promises dropped: user-visible, background and user-blocking ones, one delayed 20 s, one
 //   following an AbortSignal and one following a signal the last check aborts (it never runs).
+//   And a CompressionStream (gzip, with an expando) and a DecompressionStream (deflate-raw) the page
+//   holds and has not used yet.
 document.body.insertAdjacentHTML("beforeend",
   "<div id=one style='width:100px;height:20px;padding:5px'></div><div id=two style='width:50px;height:10px;border:2px solid'></div>" +
   "<div id=three style='width:30px;height:30px'></div><div id=four style='width:40px;height:4px'></div>");
@@ -59,6 +61,9 @@ var observersFixture = (() => {
     post("signal", { signal: fx.controller.signal });
     fx.aborted = new AbortController();
     post("aborted", { signal: fx.aborted.signal });
+    fx.gzip = new CompressionStream("gzip");
+    fx.gzip.expando = "kept";
+    fx.inflate = new DecompressionStream("deflate-raw");
   };
   return fx;
 })();

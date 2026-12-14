@@ -724,6 +724,27 @@
         const hooks = realmOf(object).ports;
         const ports = hooks.channel ? hooks.channel(object.unsafeDereference()) : null;
         if (ports) result.channel = [value(debuggee(ports[0])), value(debuggee(ports[1]))];
+        // a CompressionStream or DecompressionStream (task 80601): one whose streams were never read is
+        // made again by its constructor from its format and direction (its codec, a native object,
+        // counted as saved); one whose streams the page used holds their state (task 3ccb9)
+        const mrt = own(realmOf(object).global, "__mrt");
+        const stateOf = mrt instanceof Debugger.Object ? own(mrt, "compressionState") : undefined;
+        if (stateOf instanceof Debugger.Object && stateOf.callable && stateOf.script && isRuntimeScript(stateOf.script)) {
+          const st = stateOf.unsafeDereference()(object.unsafeDereference());
+          if (st !== null) {
+            const [format, decompress, read, controller] = Array.from(st);
+            if (read) throw new Error((decompress ? "DecompressionStream" : "CompressionStream") + " whose streams the page used (task 3ccb9)");
+            if (!Number.isInteger(format) || typeof decompress !== "boolean") throw new Error("compression stream state");
+            result.compression = [format, decompress];
+            counted("CompressionAlgorithms");
+            // (its writable's AbortController and signal, native objects the constructor makes again)
+            const made = debuggee(controller);
+            if (made instanceof Debugger.Object && !ids.has(made) && made.class === "AbortController") {
+              counted("AbortController");
+              counted("AbortSignal");
+            }
+          }
+        }
         return result;
       }
       const iface = interfaceOf(brand) || "an unnamed interface";
