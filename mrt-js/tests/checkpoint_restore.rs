@@ -91,6 +91,9 @@ mod linux {
     /// The animations fixture's scripts (task 7858b).
     const ANIMATIONS: &str = include_str!("checkpoint/animations.js");
     const ANIMATIONS_CHECK: &str = include_str!("checkpoint/animations_check.js");
+    /// The streams fixture's scripts (task 3ccb9).
+    const STREAMS: &str = include_str!("checkpoint/streams.js");
+    const STREAMS_CHECK: &str = include_str!("checkpoint/streams_check.js");
     const HISTORY_EARLIER: &str = "http://localhost:8000/earlier.html";
     /// The modules fixture (task 1db3e): its setup and check, and the module files the test's driver
     /// serves under MODULES_URL while the source page loads (a restore fetches none).
@@ -1144,6 +1147,38 @@ mod linux {
         );
     }
 
+    /// The streams fixture (task 3ccb9) on a bridge page: its document loaded and its load's tasks run,
+    /// then streams.js.
+    fn streams_fixture() -> Page {
+        let mut page = Page::new(Dom::parse("<!doctype html><body><h1>streams</h1></body>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        for _ in 0..4 {
+            run_due(&mut page);
+        }
+        assert!(page.eval(STREAMS, "streams.js"));
+        run_due(&mut page);
+        page
+    }
+
+    /// Check the streams fixture on a page (streams_check.js). With `last` (the last check of a page),
+    /// also read every stream on (finish()): the queued chunks, the pending read, the writes and the
+    /// transforms go on from where they were.
+    fn verify_streams(page: &mut Page, last: bool) {
+        assert!(page.eval(&format!("{{\n{STREAMS_CHECK}\n}}"), "checkpoint-streams-verify"), "streams check failed");
+        if !last {
+            return;
+        }
+        assert!(page.eval("streamsFixture.finish();", "checkpoint-streams-verify"));
+        wait_for(page, "streamsFixture.done");
+        assert_eq!(
+            page.eval_string("JSON.stringify([streamsFixture.log, streamsFixture.out])", "checkpoint-streams-verify"),
+            r#"[["w2 done","read:x:false","closed","writer closed"],["idle:a","idle:bb:pull|pull|pull","idle:pull|pull|pull|cancel:bye","written:w1|w2|w3|<close>","t:ONE","t:TWO","t:END","t:done=true","dec:€","enc:97","enc:240.159.152.128","body:hello body","body:done=true","response2:second","blob:blob","bytes:1.2.3.4.5:16","errored:boom"]]"#
+        );
+    }
+
     /// Check the frames fixture on a page (frames_check.js). With `last` (the last check of a page),
     /// also run the page's clock past the frame's timeout, navigate the srcdoc frame to another
     /// document and remove the blank frame: the frame's window stays the same object with its new
@@ -1733,7 +1768,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task cdad1 since b7da4; streams 3ccb9), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task cdad1 since b7da4; the streams' closures 11b1a), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -1745,8 +1780,17 @@ mod linux {
             ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
             ("natives.held = new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
             ("new WebSocket('ws://localhost:8000/socket');", "open WebSocket (task 7cf87)"),
-            // a Response's body read as a stream (task 3ccb9), matchMedia's stub
-            ("natives.held = new Response('x'); void natives.held.body;", "ReadableStream (task 3ccb9)"),
+            // (task 3ccb9: streams are saved) the closures still made for one (task 11b1a): an algorithm
+            // in flight, tee, an async iterator, a pipe, ReadableStream.from, a body being read
+            ("natives.held = new WritableStream({ write: () => new Promise(() => {}) }).getWriter(); natives.held.write('x');",
+             "stream algorithm in flight (task 11b1a)"),
+            ("natives.held = new ReadableStream({ pull: () => new Promise(() => {}) });", "stream algorithm in flight (task 11b1a)"),
+            ("natives.held = new ReadableStream().tee();", "ReadableStream.tee branch (task 11b1a)"),
+            ("natives.held = new ReadableStream().values();", "ReadableStream async iterator (task 11b1a)"),
+            ("natives.held = new ReadableStream(); natives.held.pipeTo(new WritableStream());", "pipeTo or pipeThrough in flight (task 11b1a)"),
+            ("natives.held = ReadableStream.from([1, 2]);", "ReadableStream.from stream (task 11b1a)"),
+            ("natives.held = new Response(new ReadableStream()); natives.held.text();", "Response body being read (task 11b1a)"),
+            // matchMedia's stub
             // (task 7858b: an animation is saved) getAnimations()'s object of a CSS animation, over the
             // style engine's row; a `then` on its finished promise whose result the script drops (the
             // engine makes no promise for it)
@@ -1779,7 +1823,8 @@ mod linux {
             ("scheduler.postTask(() => {}, { signal: new TaskController().signal });", "postTask task following a TaskSignal (task cdad1)"),
             ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 5a535)"),
             // a compression stream the page used (task 80601 saves unused ones)
-            ("natives.held = new CompressionStream('gzip'); void natives.held.readable;", "CompressionStream whose streams the page used (task 3ccb9)"),
+            ("natives.held = new CompressionStream('gzip'); void natives.held.readable;", "CompressionStream whose streams the page used (task 11b1a)"),
+            ("natives.held = new CompressionStream('gzip').readable;", "CompressionStream whose streams the page used (task 11b1a)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
             (
                 "const f = document.querySelector('form'); f.innerHTML = '<input name=r><input name=r>'; natives.held = f.elements.namedItem('r');",
@@ -1974,6 +2019,18 @@ mod linux {
             verify_animations(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("animations recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof streamsFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_streams(page, false);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            verify_streams(page, false);
+            page.shrink_gc();
+            verify_streams(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("streams recapture");
             }
             return [0; 4];
         }
@@ -2320,6 +2377,23 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{finished}/1/init"), json!(["x", 0])), "invalid graph");
         }
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("animations") {
+            return;
+        }
+        // The runtime's streams (task 3ccb9) across two fresh-process restores, on a bridge page.
+        // CHECKPOINT_ONLY=streams runs only this part.
+        {
+            let first = dir.0.join("streams.json");
+            let next = dir.0.join("streams-next.json");
+            let line = run_driven("capture-bridge-streams", &first, None);
+            let [saved, bytes, ..]: [usize; 4] =
+                serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("streams capture: {line}"));
+            restored(run_driven("restore", &first, Some(&next)));
+            restored(run_driven("restore", &next, None));
+            println!("fresh-process streams checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // (the image format is unchanged: a stream is branded object records, read and write
+            // requests resolving functions, checked as before)
+        }
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("streams") {
             return;
         }
         // A frame whose document runs in another runtime (task 64af4) across two fresh-process
@@ -3744,6 +3818,15 @@ mod linux {
                 verify_animations(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("animations save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-streams") => {
+                let mut page = streams_fixture();
+                verify_streams(&mut page, false);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("streams save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

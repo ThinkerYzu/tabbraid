@@ -1139,7 +1139,9 @@
   // chunks only; an errored stream gives the consumer's abort
   const readBodyStream = stream => {
     const reader = stream.getReader(), chunks = [];
-    const pump = () => reader.read().then(({ value, done }) => {
+    // (its steps: closures a save refuses by their label, task 3ccb9)
+    const BEING_READ = "Response body being read";
+    const pump = () => reader.read().then(global.__mrt.labelStream(BEING_READ, ({ value, done }) => {
       if (done) {
         const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
         let at = 0;
@@ -1153,7 +1155,7 @@
       }
       chunks.push(value.slice());
       return pump();
-    }, () => { throw new DOMException("The operation was aborted. ", "AbortError"); });
+    }), global.__mrt.labelStream(BEING_READ, () => { throw new DOMException("The operation was aborted. ", "AbortError"); }));
     return pump();
   };
   class Response {
@@ -1183,7 +1185,7 @@
       if (this.type === "opaque" || [101, 103, 204, 205, 304].includes(this.status)) return null;
       if (!this._stream) {
         const bytes = bodyAsBytes(this._body);
-        this._stream = new ReadableStream({ start(c) { if (bytes.length) c.enqueue(bytes); c.close(); } });
+        this._stream = global.__mrt.bytesStream(bytes);
       }
       return this._stream;
     }
@@ -9516,7 +9518,7 @@
     }
     stream() {
       const bytes = readBlobImpl(blobImplOf(this, "stream"));
-      return new ReadableStream({ start(c) { if (bytes.length) c.enqueue(bytes); c.close(); } });
+      return global.__mrt.bytesStream(bytes);
     }
     text() { return blobRead(this, "text", b => new TextDecoder().decode(b)); }
     arrayBuffer() { return blobRead(this, "arrayBuffer", b => b.buffer); }
@@ -10016,7 +10018,9 @@
   const CLONE_FAIL = {};
   const queueTask = fn => global.__mrt.queueTask(fn);
   const idbClient = String(Date.now()) + ":" + String(mathRandom());
-  const isPlatform = v => (!isWorker && v instanceof Node) || v instanceof EventTarget || isPort(v) || keyStates.has(v);
+  // (task 3ccb9: and the streams, JS objects of data here, platform objects that never clone in Gecko)
+  const isPlatform = v => (!isWorker && v instanceof Node) || v instanceof EventTarget || isPort(v) || keyStates.has(v) ||
+    global.__mrt.isStreamObject(v);
   // a Blob's bytes for the codec; an object that only claims to be a Blob is cloned as an object
   const readBlob = (v, set) => {
     const impl = blobImplOf(v);

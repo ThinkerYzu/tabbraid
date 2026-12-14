@@ -751,14 +751,14 @@
         if (ports) result.channel = [value(debuggee(ports[0])), value(debuggee(ports[1]))];
         // a CompressionStream or DecompressionStream (task 80601): one whose streams were never read is
         // made again by its constructor from its format and direction (its codec, a native object,
-        // counted as saved); one whose streams the page used holds their state (task 3ccb9)
+        // counted as saved); one whose streams the page used holds its codec's closures (task 11b1a)
         const mrt = own(realmOf(object).global, "__mrt");
         const stateOf = mrt instanceof Debugger.Object ? own(mrt, "compressionState") : undefined;
         if (stateOf instanceof Debugger.Object && stateOf.callable && stateOf.script && isRuntimeScript(stateOf.script)) {
           const st = stateOf.unsafeDereference()(object.unsafeDereference());
           if (st !== null) {
             const [format, decompress, read, controller] = Array.from(st);
-            if (read) throw new Error((decompress ? "DecompressionStream" : "CompressionStream") + " whose streams the page used (task 3ccb9)");
+            if (read) throw new Error((decompress ? "DecompressionStream" : "CompressionStream") + " whose streams the page used (task " + tasks.streams + ")");
             if (!Number.isInteger(format) || typeof decompress !== "boolean") throw new Error("compression stream state");
             result.compression = [format, decompress];
             counted("CompressionAlgorithms");
@@ -778,6 +778,11 @@
       // rule objects, read again from the arena)
       if (typeof rule !== "string" || !/^save(; omit [\w,]+)?$/.test(rule)) {
         throw new Error(rule || ("runtime object " + iface + " (task " + tasks.runtime + ")"));
+      }
+      // (task 3ccb9) a stream controller whose algorithm's promise has not settled (task 11b1a)
+      if (iface === "ReadableStreamDefaultController" || iface === "WritableStreamDefaultController") {
+        const busy = streamHook(object, "streamBusy");
+        if (busy !== null) throw new Error(busy + " (task " + tasks.streams + ")");
       }
       const omitted = rule.startsWith("save; omit ") ? rule.slice(11).split(",") : [];
       const result = common(object, types.object, native, (o, name) => omitted.includes(name));
@@ -1329,6 +1334,9 @@
       if (object.script && !object.isArrowFunction && isClassMember(object.script)) return memberRecord(object);
       if (!object.script) return nativeFunctionRecord(object);
       if (isRuntimeScript(object.script)) {
+        // (task 3ccb9) a closure the runtime made for a stream: refused by its label (task 11b1a)
+        const label = streamHook(object, "streamFunction");
+        if (label !== null) throw new Error(label + " (task " + tasks.streams + ")");
         throw new Error("runtime function " + (object.name || object.displayName || "(anonymous)") + " (task " + tasks.runtime + ")");
       }
       const source = Function.prototype.toString.call(object.unsafeDereference());
@@ -1397,6 +1405,17 @@
       }
       if (object.isArrowFunction && /\barguments\b/.test(source)) argumentArrows.push([ids.get(object), source]);
       return result;
+    }
+
+    // (task 3ccb9) What the object's window's prelude.js refuses a runtime closure of a stream
+    // (`streamFunction`: its label) or a stream controller with an algorithm in flight (`streamBusy`)
+    // as, or null for any other.
+    function streamHook(object, name) {
+      const mrt = own(realmOf(object).global, "__mrt");
+      const hook = mrt instanceof Debugger.Object ? own(mrt, name) : undefined;
+      if (!(hook instanceof Debugger.Object && hook.callable && hook.script && isRuntimeScript(hook.script))) return null;
+      const label = hook.unsafeDereference()(object.unsafeDereference());
+      return typeof label === "string" ? label : null;
     }
 
     // A pending promise (task 06b7b): how the loader makes it and its reactions in order, from the

@@ -1597,6 +1597,11 @@
   // or DecompressionStream's [format, decompress, whether its streams were handed out, the
   // AbortController its writable made] (null for any other object), and `make`, which makes one again
   const compressionHooks = { __proto__: null, state: null, make: null };
+  // (task 3ccb9) and for the streams: `label`, what a save refuses a runtime closure of a stream as
+  // (null for any other function); `bytes`, a closed stream of one chunk; `labeled`, which labels one;
+  // `busy`, what a save refuses a stream controller with an algorithm in flight as; `is`, whether a
+  // value is one of the stream objects
+  const streamHooks = { __proto__: null, label: null, bytes: null, labeled: null, busy: null, is: null };
   const makeStreams = lazyGlobals(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController", "WritableStream",
     "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController",
     "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoder", "TextDecoder", "TextDecoderStream", "TextEncoderStream",
@@ -1608,15 +1613,41 @@
     // tee and async iteration, by the standard's algorithms (Gecko's dom/streams follows them with
     // the same names). Not built (GAPS B27): byte streams and BYOB readers, abort signals on pipes,
     // and backpressure between a transform's two sides (a write goes straight to the transform).
+    //
+    // A stream's algorithms are data (task 3ccb9), so a persistent checkpoint saves a stream as its
+    // objects' own properties: the page's source, sink or transformer object, which the algorithms
+    // call; a size algorithm as the page's function or the name of the runtime's ("one",
+    // "byteLength"); a TransformStream's own algorithms as the stream itself on its controllers
+    // (`_transform`), run by its kind (the page's transformer, or the runtime's text codecs); a read
+    // or write request as the resolving functions of its promise. The closures still made for a
+    // stream (tee, ReadableStream.from, async iteration, pipes, an algorithm's promise in flight, a
+    // codec's transformer) are labeled (`labeled`): a save refuses one by its label (task 11b1a).
     const streamError = msg => new TypeError(msg);
     const settled = p => { p.catch(() => {}); return p; };
     const newPromise = () => { let onResolve, onReject; const promise = new Promise((a, b) => { onResolve = a; onReject = b; }); return { promise, resolve: onResolve, reject: onReject }; };
-    const sizeOf = strategy => (strategy && typeof strategy.size === "function" ? strategy.size : () => 1);
+    // (task 3ccb9) a runtime closure of a stream -> what a save refuses it as
+    const streamClosures = new WeakMap();
+    const labeled = (label, fn) => { streamClosures.set(fn, label); return fn; };
+    const IN_FLIGHT = "stream algorithm in flight", PIPE = "pipeTo or pipeThrough in flight";
+    streamHooks.label = fn => streamClosures.get(fn) || null;
+    // The queuing strategies' size functions, one per realm (the spec's "count queuing strategy size
+    // function" and "byte length queuing strategy size function"), and a strategy's size algorithm:
+    // the page's function, or the name of one of these (also for no size: every chunk counts one)
+    const countSize = { size() { return 1; } }.size;
+    const byteLengthSize = { size(chunk) { return chunk.byteLength; } }.size;
+    const sizeOf = strategy => {
+      const size = strategy ? strategy.size : undefined;
+      return typeof size !== "function" || size === countSize ? "one" : size === byteLengthSize ? "byteLength" : size;
+    };
+    const chunkSize = (size, chunk) => (size === "one" ? 1 : size === "byteLength" ? chunk.byteLength : size(chunk));
     const highWaterMark = (strategy, d) => {
       const h = strategy && strategy.highWaterMark !== undefined ? Number(strategy.highWaterMark) : d;
       if (numberIsNaN(h) || h < 0) throw new RangeError("Invalid highWaterMark");
       return h;
     };
+    // a read request (ReadableStreamDefaultReader's read()): its promise's resolving functions
+    const readChunk = (request, value) => request.resolve({ done: false, value });
+    const readClose = request => request.resolve({ done: true, value: undefined });
 
     // ReadableStreamClose, ReadableStreamError
     function readableStreamClose(stream) {
@@ -1624,7 +1655,7 @@
       const reader = stream._reader;
       if (!reader) return;
       reader._closed.resolve(undefined);
-      for (const r of reader._readRequests.splice(0)) r.close();
+      for (const r of reader._readRequests.splice(0)) readClose(r);
     }
     function readableStreamError(stream, e) {
       stream._state = "errored";
@@ -1633,7 +1664,7 @@
       if (!reader) return;
       reader._closed.reject(e);
       settled(reader._closed.promise);
-      for (const r of reader._readRequests.splice(0)) r.error(e);
+      for (const r of reader._readRequests.splice(0)) r.reject(e);
     }
     // ReadableStreamCancel
     function readableStreamCancel(stream, reason) {
@@ -1649,6 +1680,8 @@
         brand(this, ReadableStreamDefaultController);
         this._stream = stream;
         this._source = source;
+        // (the TransformStream whose readable side this is: its cancel algorithm)
+        this._transform = null;
         this._queue = [];
         this._queueTotalSize = 0;
         this._strategySize = sizeOf(strategy);
@@ -1669,10 +1702,10 @@
         if (!this._canCloseOrEnqueue()) throw streamError("ReadableStreamDefaultController.enqueue: Enqueue is not permitted");
         const reader = this._stream._reader;
         if (reader && reader._readRequests.length > 0) {
-          reader._readRequests.shift().chunk(chunk);
+          readChunk(reader._readRequests.shift(), chunk);
         } else {
           let size;
-          try { size = this._strategySize(chunk); } catch (e) { this._error(e); throw e; }
+          try { size = chunkSize(this._strategySize, chunk); } catch (e) { this._error(e); throw e; }
           this._queue.push({ value: chunk, size });
           this._queueTotalSize += size;
         }
@@ -1686,7 +1719,7 @@
         this._clearAlgorithms();
         readableStreamError(this._stream, e);
       }
-      _clearAlgorithms() { this._source = {}; }
+      _clearAlgorithms() { this._source = {}; this._transform = null; }
       _shouldCallPull() {
         if (!this._canCloseOrEnqueue() || !this._started) return false;
         const reader = this._stream._reader;
@@ -1700,23 +1733,32 @@
         const source = this._source;
         let result;
         try { result = typeof source.pull === "function" ? source.pull.call(source, this) : undefined; } catch (e) { this._error(e); return; }
-        promiseResolve(result).then(() => {
+        promiseResolve(result).then(labeled(IN_FLIGHT, () => {
           this._pulling = false;
           if (this._pullAgain) { this._pullAgain = false; this._callPullIfNeeded(); }
-        }, e => this._error(e));
+        }), labeled(IN_FLIGHT, e => this._error(e)));
       }
       _start() {
         const source = this._source;
         let result;
         try { result = typeof source.start === "function" ? source.start.call(source, this) : undefined; } catch (e) { this._error(e); throw e; }
-        promiseResolve(result).then(() => { this._started = true; this._callPullIfNeeded(); }, e => this._error(e));
+        promiseResolve(result).then(labeled(IN_FLIGHT, () => { this._started = true; this._callPullIfNeeded(); }), labeled(IN_FLIGHT, e => this._error(e)));
       }
       _cancelSteps(reason) {
         this._queue = [];
         this._queueTotalSize = 0;
-        const source = this._source;
+        const source = this._source, transform = this._transform;
         let result;
-        try { result = typeof source.cancel === "function" ? source.cancel.call(source, reason) : undefined; } catch (e) { return promiseReject(e); }
+        try {
+          // (a TransformStream's readable side: its transformer's cancel, or its writable side errored)
+          if (transform) {
+            const transformer = transform._transformer;
+            result = transformer && typeof transformer.cancel === "function" ? transformer.cancel.call(transformer, reason) :
+              writableStreamError(transform.writable, reason);
+          } else {
+            result = typeof source.cancel === "function" ? source.cancel.call(source, reason) : undefined;
+          }
+        } catch (e) { return promiseReject(e); }
         this._clearAlgorithms();
         return promiseResolve(result);
       }
@@ -1726,7 +1768,7 @@
           this._queueTotalSize = mathMax(0, this._queueTotalSize - size);
           if (this._closeRequested && this._queue.length === 0) { this._clearAlgorithms(); readableStreamClose(this._stream); }
           else this._callPullIfNeeded();
-          readRequest.chunk(value);
+          readChunk(readRequest, value);
         } else {
           this._stream._reader._readRequests.push(readRequest);
           this._callPullIfNeeded();
@@ -1753,11 +1795,9 @@
         stream._disturbed = true;
         if (stream._state === "closed") return promiseResolve({ done: true, value: undefined });
         if (stream._state === "errored") return promiseReject(stream._storedError);
-        return new Promise((resolve, reject) => stream._controller._pullSteps({
-          chunk: value => resolve({ done: false, value }),
-          close: () => resolve({ done: true, value: undefined }),
-          error: reject,
-        }));
+        const { promise, resolve, reject } = newPromise();
+        stream._controller._pullSteps({ resolve, reject });
+        return promise;
       }
       cancel(reason) {
         if (!this._stream) return promiseReject(streamError("ReadableStreamDefaultReader.cancel: Reader is released"));
@@ -1770,7 +1810,7 @@
         if (stream._state === "readable") this._closed.reject(e);
         else this._closed = { promise: promiseReject(e) };
         settled(this._closed.promise);
-        for (const r of this._readRequests.splice(0)) r.error(e);
+        for (const r of this._readRequests.splice(0)) r.reject(e);
         stream._reader = null;
         this._stream = null;
       }
@@ -1815,13 +1855,14 @@
       }
       // ReadableStreamDefaultTee: both branches get every chunk; a branch's pull reads from the source
       tee() {
+        const TEE = "ReadableStream.tee branch";
         const reader = this.getReader();
         let reading = false, canceled1 = false, canceled2 = false, reason1, reason2, branch1, branch2;
         const cancelDone = newPromise();
-        const pull = () => {
+        const pull = labeled(TEE, () => {
           if (reading) return promiseResolve();
           reading = true;
-          reader.read().then(({ value, done }) => {
+          reader.read().then(labeled(TEE, ({ value, done }) => {
             reading = false;
             if (done) {
               if (!canceled1) branch1._controller.close();
@@ -1831,47 +1872,52 @@
             }
             if (!canceled1) branch1._controller.enqueue(value);
             if (!canceled2) branch2._controller.enqueue(value);
-          }, () => { reading = false; });
+          }), labeled(TEE, () => { reading = false; }));
           return promiseResolve();
-        };
-        const cancel = which => reason => {
+        });
+        const cancel = which => labeled(TEE, reason => {
           if (which === 1) { canceled1 = true; reason1 = reason; } else { canceled2 = true; reason2 = reason; }
           if (canceled1 && canceled2) cancelDone.resolve(readableStreamCancel(this, [reason1, reason2]));
           return cancelDone.promise;
-        };
+        });
         branch1 = new ReadableStream({ pull, cancel: cancel(1) });
         branch2 = new ReadableStream({ pull, cancel: cancel(2) });
-        reader.closed.catch(e => { branch1._controller._error(e); branch2._controller._error(e); cancelDone.resolve(undefined); });
+        reader.closed.catch(labeled(TEE, e => { branch1._controller._error(e); branch2._controller._error(e); cancelDone.resolve(undefined); }));
         return [branch1, branch2];
       }
       values(options = {}) {
+        const ITERATOR = "ReadableStream async iterator";
         const reader = this.getReader();
         const preventCancel = !!(options && options.preventCancel);
         const iterator = {
           next() {
             if (!reader._stream) return promiseResolve({ value: undefined, done: true });
-            return reader.read().then(r => { if (r.done) reader.releaseLock(); return r; }, e => { reader.releaseLock(); throw e; });
+            return reader.read().then(labeled(ITERATOR, r => { if (r.done) reader.releaseLock(); return r; }), labeled(ITERATOR, e => { reader.releaseLock(); throw e; }));
           },
           return(value) {
             if (!reader._stream) return promiseResolve({ value, done: true });
             if (!preventCancel) {
               const p = reader.cancel(value);
               reader.releaseLock();
-              return p.then(() => ({ value, done: true }));
+              return p.then(labeled(ITERATOR, () => ({ value, done: true })));
             }
             reader.releaseLock();
             return promiseResolve({ value, done: true });
           },
           [Symbol.asyncIterator]() { return this; },
         };
+        labeled(ITERATOR, iterator.next);
+        labeled(ITERATOR, iterator.return);
+        labeled(ITERATOR, iterator[Symbol.asyncIterator]);
         return iterator;
       }
       [Symbol.asyncIterator](options) { return this.values(options); }
       static from(iterable) {
+        const FROM = "ReadableStream.from stream";
         const it = iterable[Symbol.asyncIterator] ? iterable[Symbol.asyncIterator]() : iterable[Symbol.iterator]();
         return new ReadableStream({
-          pull: c => promiseResolve(it.next()).then(r => (r.done ? c.close() : c.enqueue(r.value))),
-          cancel: reason => (typeof it.return === "function" ? promiseResolve(it.return(reason)).then(() => undefined) : undefined),
+          pull: labeled(FROM, c => promiseResolve(it.next()).then(labeled(FROM, r => (r.done ? c.close() : c.enqueue(r.value))))),
+          cancel: labeled(FROM, reason => (typeof it.return === "function" ? promiseResolve(it.return(reason)).then(() => undefined) : undefined)),
         }, { highWaterMark: 0 });
       }
     }
@@ -1883,11 +1929,12 @@
       const writer = dest.getWriter();
       source._disturbed = true;
       const done = () => { writer.releaseLock(); reader.releaseLock(); };
-      const step = () => reader.read().then(({ value, done: end }) => {
+      const step = () => reader.read().then(labeled(PIPE, ({ value, done: end }) => {
         if (end) return preventClose ? undefined : writer.close();
-        return writer.write(value).then(step, e => { if (!preventCancel) settled(reader.cancel(e)); throw e; });
-      }, e => { if (!preventAbort) settled(writer.abort(e)); throw e; });
-      return step().then(() => { done(); }, e => { done(); throw e; });
+        return writer.write(value).then(step, labeled(PIPE, e => { if (!preventCancel) settled(reader.cancel(e)); throw e; }));
+      }), labeled(PIPE, e => { if (!preventAbort) settled(writer.abort(e)); throw e; }));
+      labeled(PIPE, step);
+      return step().then(labeled(PIPE, () => { done(); }), labeled(PIPE, e => { done(); throw e; }));
     }
 
     class WritableStreamDefaultController {
@@ -1895,6 +1942,8 @@
         brand(this, WritableStreamDefaultController);
         this._stream = stream;
         this._sink = sink;
+        // (the TransformStream whose writable side this is: its write, close and abort algorithms)
+        this._transform = null;
         this._queue = [];
         this._queueTotalSize = 0;
         this._strategySize = sizeOf(strategy);
@@ -1910,14 +1959,17 @@
         const stream = this._stream;
         if (!this._started || stream._inFlight || stream._state === "errored" || this._queue.length === 0) return;
         const item = this._queue.shift();
-        const sink = this._sink;
+        const sink = this._sink, transform = this._transform;
         stream._inFlight = item;
         let result;
         try {
-          result = item.close ? (typeof sink.close === "function" ? sink.close.call(sink) : undefined)
-            : (typeof sink.write === "function" ? sink.write.call(sink, item.chunk, this) : undefined);
+          if (transform) result = item.close ? transformClose(transform) : transformWrite(transform, item.chunk);
+          else {
+            result = item.close ? (typeof sink.close === "function" ? sink.close.call(sink) : undefined)
+              : (typeof sink.write === "function" ? sink.write.call(sink, item.chunk, this) : undefined);
+          }
         } catch (e) { result = promiseReject(e); }
-        promiseResolve(result).then(() => {
+        promiseResolve(result).then(labeled(IN_FLIGHT, () => {
           stream._inFlight = null;
           if (!item.close) this._queueTotalSize = mathMax(0, this._queueTotalSize - item.size);
           item.promise.resolve(undefined);
@@ -1927,11 +1979,11 @@
             return;
           }
           this._advance();
-        }, e => {
+        }), labeled(IN_FLIGHT, e => {
           stream._inFlight = null;
           item.promise.reject(e);
           writableStreamError(stream, e);
-        });
+        }));
       }
     }
     function writableStreamError(stream, e) {
@@ -1967,7 +2019,7 @@
         if (stream._state !== "writable" || stream._closeRequested) return promiseReject(streamError("WritableStreamDefaultWriter.write: Cannot write to a closing or closed stream"));
         const c = stream._controller;
         let size;
-        try { size = c._strategySize(chunk); } catch (e) { writableStreamError(stream, e); return promiseReject(e); }
+        try { size = chunkSize(c._strategySize, chunk); } catch (e) { writableStreamError(stream, e); return promiseReject(e); }
         const promise = newPromise();
         c._queue.push({ chunk, size, promise });
         c._queueTotalSize += size;
@@ -2005,11 +2057,29 @@
       if (stream._state === "closed" || stream._state === "errored") return promiseResolve(undefined);
       const c = stream._controller;
       if (c._abortController) c._abortController.abort(reason);
-      const sink = c._sink;
+      const sink = c._sink, transform = c._transform;
       writableStreamError(stream, reason);
+      // (a TransformStream's writable side: its readable side errored)
+      if (transform) { transform._controller._rc._error(reason); return promiseResolve(undefined); }
       let result;
       try { result = typeof sink.abort === "function" ? sink.abort.call(sink, reason) : undefined; } catch (e) { return promiseReject(e); }
       return promiseResolve(result).then(() => undefined);
+    }
+    // SetUpWritableStreamDefaultController: `transform` for a TransformStream's writable side, whose
+    // start waits for the transformer's (`started`)
+    function setUpWritable(stream, sink, strategy, transform, started) {
+      stream._state = "writable";
+      stream._writer = null;
+      stream._inFlight = null;
+      stream._closeRequested = false;
+      stream._storedError = undefined;
+      const c = stream._controller = new WritableStreamDefaultController(stream, sink, strategy);
+      c._transform = transform;
+      let result = started;
+      if (!transform) {
+        try { result = typeof sink.start === "function" ? sink.start.call(sink, c) : undefined; } catch (e) { writableStreamError(stream, e); throw e; }
+      }
+      promiseResolve(result).then(labeled(IN_FLIGHT, () => { c._started = true; c._advance(); }), labeled(IN_FLIGHT, e => writableStreamError(stream, e)));
     }
 
     class WritableStream {
@@ -2017,15 +2087,7 @@
         brand(this, WritableStream);
         if (sink === null) throw streamError("WritableStream constructor: Value can't be converted to a dictionary.");
         sink = sink === undefined ? {} : sink;
-        this._state = "writable";
-        this._writer = null;
-        this._inFlight = null;
-        this._closeRequested = false;
-        this._storedError = undefined;
-        const c = this._controller = new WritableStreamDefaultController(this, sink, strategy);
-        let result;
-        try { result = typeof sink.start === "function" ? sink.start.call(sink, c) : undefined; } catch (e) { writableStreamError(this, e); throw e; }
-        promiseResolve(result).then(() => { c._started = true; c._advance(); }, e => writableStreamError(this, e));
+        setUpWritable(this, sink, strategy, null, undefined);
       }
       get locked() { return !!this._writer; }
       getWriter() { return new WritableStreamDefaultWriter(this); }
@@ -2049,49 +2111,111 @@
         writableStreamError(this._stream.writable, streamError("The transform stream was terminated"));
       }
     }
+    // A TransformStream's transform and flush algorithms, by its kind: the page's transformer (kind
+    // null), or the runtime's TextDecoderStream ("textDecoder": its TextDecoder, `_decoder`) and
+    // TextEncoderStream ("textEncoder": a high surrogate kept for the next chunk, `_high`, its code
+    // unit or 0: a number, since an image's JSON cannot hold a lone surrogate)
+    function transformStep(t, chunk) {
+      const c = t._controller;
+      if (t._kind === "textDecoder") {
+        const s = t._decoder.decode(chunk, { stream: true });
+        if (s) c.enqueue(s);
+        return undefined;
+      }
+      if (t._kind === "textEncoder") {
+        let s = (t._high ? stringFromCharCode(t._high) : "") + String(chunk);
+        t._high = 0;
+        const last = s.charCodeAt(s.length - 1);
+        if (last >= 0xd800 && last <= 0xdbff) { t._high = last; s = s.slice(0, -1); }
+        if (s) c.enqueue(utf8Encode(s));
+        return undefined;
+      }
+      const transformer = t._transformer;
+      return typeof transformer.transform === "function" ? transformer.transform.call(transformer, chunk, c) : c.enqueue(chunk);
+    }
+    function transformFlush(t) {
+      const c = t._controller;
+      if (t._kind === "textDecoder") {
+        const s = t._decoder.decode();
+        if (s) c.enqueue(s);
+        return undefined;
+      }
+      if (t._kind === "textEncoder") {
+        if (t._high) c.enqueue(utf8Encode("�"));
+        return undefined;
+      }
+      const transformer = t._transformer;
+      return typeof transformer.flush === "function" ? transformer.flush.call(transformer, c) : undefined;
+    }
+    // a transform that throws or rejects errors both sides (PerformTransform's TransformStreamError)
+    function transformWrite(t, chunk) {
+      let result;
+      try { result = promiseResolve(transformStep(t, chunk)); } catch (e) { result = promiseReject(e); }
+      return result.catch(labeled(IN_FLIGHT, e => { t._controller._rc._error(e); throw e; }));
+    }
+    function transformClose(t) {
+      const rc = t._controller._rc;
+      let result;
+      try { result = promiseResolve(transformFlush(t)); } catch (e) { result = promiseReject(e); }
+      return result.then(labeled(IN_FLIGHT, () => { if (rc._canCloseOrEnqueue()) rc.close(); }), labeled(IN_FLIGHT, e => { rc._error(e); throw e; }));
+    }
+    // SetUpTransformStreamDefaultController and the two sides: `transformer` the page's (null for a
+    // kind of the runtime's)
+    function setUpTransform(t, transformer, kind, writableStrategy, readableStrategy) {
+      t._transformer = transformer;
+      t._kind = kind;
+      t.readable = new ReadableStream(undefined, readableStrategy);
+      const rc = t.readable._controller;
+      rc._transform = t;
+      const controller = t._controller = new TransformStreamDefaultController(rc, t);
+      let started;
+      if (transformer) {
+        try { started = typeof transformer.start === "function" ? transformer.start.call(transformer, controller) : undefined; } catch (e) { started = promiseReject(e); }
+      }
+      const writable = objectCreate(WritableStream.prototype);
+      brand(writable, WritableStream);
+      setUpWritable(writable, {}, writableStrategy, t, started);
+      t.writable = writable;
+    }
     class TransformStream {
       constructor(transformer = undefined, writableStrategy = {}, readableStrategy = { highWaterMark: 0 }) {
         if (transformer === null) throw streamError("TransformStream constructor: Value can't be converted to a dictionary.");
-        transformer = transformer === undefined ? {} : transformer;
-        let rc;
-        this.readable = new ReadableStream({
-          start: c => { rc = c; },
-          cancel: reason => (typeof transformer.cancel === "function" ? transformer.cancel.call(transformer, reason) : writableStreamError(this.writable, reason)),
-        }, readableStrategy);
-        const controller = new TransformStreamDefaultController(rc, this);
-        let started;
-        try { started = typeof transformer.start === "function" ? transformer.start.call(transformer, controller) : undefined; } catch (e) { started = promiseReject(e); }
-        this.writable = new WritableStream({
-          start: () => started,
-          // a transform that throws or rejects errors both sides (PerformTransform's TransformStreamError)
-          write: chunk => {
-            let result;
-            try {
-              result = promiseResolve(typeof transformer.transform === "function" ? transformer.transform.call(transformer, chunk, controller) : controller.enqueue(chunk));
-            } catch (e) {
-              result = promiseReject(e);
-            }
-            return result.catch(e => { rc._error(e); throw e; });
-          },
-          close: () => {
-            let result;
-            try { result = promiseResolve(typeof transformer.flush === "function" ? transformer.flush.call(transformer, controller) : undefined); } catch (e) { result = promiseReject(e); }
-            return result.then(() => { if (rc._canCloseOrEnqueue()) rc.close(); }, e => { rc._error(e); throw e; });
-          },
-          abort: reason => { rc._error(reason); },
-        }, writableStrategy);
+        setUpTransform(this, transformer === undefined ? {} : transformer, null, writableStrategy, readableStrategy);
       }
     }
     class CountQueuingStrategy {
       constructor({ highWaterMark: h }) { brand(this, CountQueuingStrategy); this.highWaterMark = Number(h); }
-      get size() { return () => 1; }
+      get size() { return countSize; }
     }
     class ByteLengthQueuingStrategy {
       constructor({ highWaterMark: h }) { brand(this, ByteLengthQueuingStrategy); this.highWaterMark = Number(h); }
-      get size() { return chunk => chunk.byteLength; }
+      get size() { return byteLengthSize; }
     }
     // for bridge.js's Response, which takes a stream as its body (no stream exists before this runs)
     global.__mrt.isReadableStream = v => v instanceof ReadableStream;
+    // (task 3ccb9) for bridge.js's Response.body and Blob.stream(): a closed stream of one chunk, the
+    // bytes (none for no bytes), with no source of its own; and its labels for the closures a save
+    // refuses (a Response body being read)
+    streamHooks.bytes = bytes => {
+      const stream = new ReadableStream();
+      if (bytes.length) stream._controller.enqueue(bytes);
+      stream._controller.close();
+      return stream;
+    };
+    streamHooks.labeled = labeled;
+    // (task 3ccb9) whether a value is a stream object, which the structured clone refuses as the
+    // platform object it is in Gecko (its state is data now, which the codec would copy)
+    const streamClasses = [ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream,
+      WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController];
+    streamHooks.is = v => v !== null && typeof v === "object" && streamClasses.some(C => v instanceof C);
+    // (task 3ccb9) a controller whose algorithm's promise has not settled: its start, a pull, or a
+    // write or close (a TransformStream's transform or flush); null for any other object. Its reaction
+    // is a closure the page may not reach (the promise a page source returned), so a save asks.
+    streamHooks.busy = o => {
+      if (o instanceof ReadableStreamDefaultController) return o._stream._state === "readable" && (!o._started || o._pulling) ? IN_FLIGHT : null;
+      if (o instanceof WritableStreamDefaultController) return (!o._started && o._stream._state !== "errored") || o._stream._inFlight ? IN_FLIGHT : null;
+      return null;
+    };
     for (const c of [ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream,
       WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController,
       CountQueuingStrategy, ByteLengthQueuingStrategy]) {
@@ -2191,29 +2315,26 @@
     }
     define(global, "TextEncoder", TextEncoder);
     define(global, "TextDecoder", TextDecoder);
+    // (task 3ccb9) the TransformStream of a TextDecoderStream or TextEncoderStream: a kind of the
+    // runtime's, its state data on the stream (transformStep)
+    const textTransform = kind => {
+      const t = objectCreate(TransformStream.prototype);
+      t._decoder = null;
+      t._high = 0;
+      setUpTransform(t, null, kind, {}, { highWaterMark: 0 });
+      return t;
+    };
     class TextDecoderStream {
       constructor(label = "utf-8", options = {}) {
         const decoder = new TextDecoder(label, options);
-        const t = new TransformStream({
-          transform(chunk, c) { const s = decoder.decode(chunk, { stream: true }); if (s) c.enqueue(s); },
-          flush(c) { const s = decoder.decode(); if (s) c.enqueue(s); },
-        });
+        const t = textTransform("textDecoder");
+        t._decoder = decoder;
         objectAssign(this, { encoding: decoder.encoding, fatal: decoder.fatal, ignoreBOM: decoder.ignoreBOM, readable: t.readable, writable: t.writable });
       }
     }
     class TextEncoderStream {
       constructor() {
-        let high = "";
-        const t = new TransformStream({
-          transform(chunk, c) {
-            let s = high + String(chunk);
-            high = "";
-            const last = s.charCodeAt(s.length - 1);
-            if (last >= 0xd800 && last <= 0xdbff) { high = s.slice(-1); s = s.slice(0, -1); }
-            if (s) c.enqueue(utf8Encode(s));
-          },
-          flush(c) { if (high) c.enqueue(utf8Encode("\ufffd")); },
-        });
+        const t = textTransform("textEncoder");
         objectAssign(this, { encoding: "utf-8", readable: t.readable, writable: t.writable });
       }
     }
@@ -2253,7 +2374,9 @@
           if (typeof r === "string") throw new TypeError(r);
           return r;
         };
-        compressionStreams.set(this, state[3] = new TransformStream({
+        // (task 3ccb9: its transformer's methods are closures over the codec, which a save refuses by
+        // their label, task 11b1a)
+        const transformer = {
           // TransformCallbackImpl
           transform(chunk, controller) {
             const [chunks, fullyConsumed, observedStreamEnd] = step(bufferSourceBytes(chunk), false);
@@ -2266,7 +2389,10 @@
             for (const c of chunks) controller.enqueue(c);
             if (decompress && !observedStreamEnd) throw new TypeError("The input is ended without reaching the stream end");
           },
-        }));
+        };
+        labeled(`${name} whose streams the page used`, transformer.transform);
+        labeled(`${name} whose streams the page used`, transformer.flush);
+        compressionStreams.set(this, state[3] = new TransformStream(transformer));
       } }[name];
       // GenericTransformStream's attributes
       for (const member of ["readable", "writable"]) {
@@ -3952,6 +4078,15 @@
     // restore.js): an object's [format, decompress, streams read] or null, and a new one
     compressionState(object) { return compressionHooks.state ? compressionHooks.state(object) : null; },
     makeCompression(format, decompress) { makeStreams(); return compressionHooks.make(format, decompress); },
+    // (task 3ccb9) what a save refuses a runtime closure of a stream, or a stream controller with an
+    // algorithm in flight, as, or null; bridge.js's
+    // one-chunk body streams (Response.body, Blob.stream()) and its labels for a body being read
+    streamFunction(fn) { return streamHooks.label ? streamHooks.label(fn) : null; },
+    streamBusy(object) { return streamHooks.busy ? streamHooks.busy(object) : null; },
+    // (and for bridge.js's structured clone: whether a value is a stream object, never cloned)
+    isStreamObject(v) { return streamHooks.is ? streamHooks.is(v) : false; },
+    bytesStream(bytes) { makeStreams(); return streamHooks.bytes(bytes); },
+    labelStream(label, fn) { makeStreams(); return streamHooks.labeled(label, fn); },
     // A persistent checkpoint's animations (task 7858b, src/checkpoint/capture.js and restore.js): a
     // running animation's finish task and the task of its finish or cancel event, made again before
     // the animations' states are put back (the tasks read them when they run), and the animations in

@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 28;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 23;
+pub const REGISTRY_VERSION: u64 = 24;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -66,6 +66,7 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
     ("frames", FRAMES_TASK),
     ("runtime", RUNTIME_TASK),
     ("resume", RESUME_TASK),
+    ("streams", STREAMS_TASK),
 ];
 // Work the runtime has outside the page that a restore can neither resume nor repeat safely (a load
 // in flight, an XHR, an event stream, a BroadcastChannel) is refused for good, by a reason that
@@ -80,6 +81,10 @@ pub const RUNTIME_TASK: &str = "cdad1";
 /// an iterator helper or a module awaiting at its top level with engine support: refused in the
 /// pinned engine (task 06b7b, which saves pending promises).
 pub const RESUME_TASK: &str = "5a535";
+/// The task that saves the streams' closures task 3ccb9 left: an algorithm in flight, pipes, tee,
+/// ReadableStream.from, async iteration, a body being read and used compression streams (each
+/// refused by its label, prelude.js `labeled`).
+pub const STREAMS_TASK: &str = "11b1a";
 
 /// The runtime's own scripts. Their state is made again by loading them, not saved as a graph.
 const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
@@ -135,6 +140,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // them again, and registers them here again
     ("prelude.js interfaceOfPrototype", "rebuild"),
     ("prelude.js ownRealm", "rebuild"),
+    // (task 3ccb9) the labels of the streams' closures a save refuses: made again with them
+    ("prelude.js streamClosures", "rebuild"),
     ("prelude.js htmlInterfaces", "rebuild"),
     ("prelude.js htmlPending", "rebuild"),
     // (task b7da4) whether a group of interfaces written in JS (lazyGlobals: the streams and
@@ -563,18 +570,20 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // (an EventTarget whose state is in bridge.js's fileReaderStates, an "objects" table)
     ("FileReader", "save"),
     // a Request, with its internal request (a private field); a Response, whose state is its own
-    // properties (a body read as a stream holds a ReadableStream, refused by its own name)
+    // properties (a body read as a stream holds a ReadableStream)
     ("Request", "save"),
     ("Response", "save"),
-    // the streams (task 3ccb9): each holds closures the runtime made for it, and one with a reader
-    // pending promises
-    ("ReadableStream", "ReadableStream (task 3ccb9)"),
-    ("ReadableStreamDefaultReader", "ReadableStreamDefaultReader (task 3ccb9)"),
-    ("ReadableStreamDefaultController", "ReadableStreamDefaultController (task 3ccb9)"),
-    ("WritableStream", "WritableStream (task 3ccb9)"),
-    ("WritableStreamDefaultWriter", "WritableStreamDefaultWriter (task 3ccb9)"),
-    ("WritableStreamDefaultController", "WritableStreamDefaultController (task 3ccb9)"),
-    ("TransformStreamDefaultController", "TransformStreamDefaultController (task 3ccb9)"),
+    // the streams (task 3ccb9): their state, the algorithms included, is their own properties (the
+    // page's source, sink or transformer, a size algorithm's name, a TransformStream on its
+    // controllers, read and write requests as resolving functions); the closures still made for one
+    // are refused by their labels (task 11b1a). TransformStream has no brand: a plain object.
+    ("ReadableStream", "save"),
+    ("ReadableStreamDefaultReader", "save"),
+    ("ReadableStreamDefaultController", "save"),
+    ("WritableStream", "save"),
+    ("WritableStreamDefaultWriter", "save"),
+    ("WritableStreamDefaultController", "save"),
+    ("TransformStreamDefaultController", "save"),
     // the animations (task 7858b): their state is in prelude.js's animationStates and effectStates,
     // "objects" tables (an Animation is an EventTarget, with its listeners)
     ("Animation", "save"),
@@ -968,7 +977,7 @@ pub const REGISTRY: &[TypeEntry] = &[
     // A codec is reachable only through a JS-written TransformStream. One of a CompressionStream or
     // DecompressionStream whose streams were never read is saved as that object's `compression`
     // (format and direction) and made again by its constructor (task 80601); the writer counts it.
-    // Any other is refused: a stream the page used holds stream state (task 3ccb9), and a codec with
+    // Any other is refused: a stream the page used holds the codec's closures (task 11b1a), and a codec with
     // input consumed and not flushed cannot be made again at all (zlib's and Brotli's state is not
     // exportable).
     entry(57, "CompressionAlgorithms", true, Policy::Save),
