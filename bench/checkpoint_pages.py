@@ -20,8 +20,10 @@ For every page:
   a whole new one that restores, and nothing else is left beside it but a .tmp the next save removes.
 - malformed images: truncated, JSON fields changed, another profile, an empty file, trailing bytes:
   each restore must be refused (exit status 4, "checkpoint refused") before the runtime asks anything.
-  Then FLIPS images with one bit flipped at a random place, and six with 1 to 6 flips: refused, or
-  (the format has no checksum) restored to a page that still answers; never a crash.
+  The JSON-field cases are sealed again (a new digest line), so they test the checks behind the digest;
+  an unsealed body and a flipped digest digit are refused as "corrupt image". Then FLIPS images with
+  one bit flipped at a random place, and six with 1 to 6 flips: each refused as "corrupt image" (the
+  digest line, task 05aad); never a crash.
 - measured, RUNS times each in their own processes: in-process hibernation (USS visible and hidden,
   wake to the first input), the checkpoint (save pause, image bytes, restore from spawn to the first
   input, USS and peak RSS of the restored process, and its USS after the runtime's cleanup: a
@@ -484,6 +486,15 @@ def interrupted(page):
     return {"ok": ok, "runs": results}
 
 
+SEAL_PREFIX = b"tabbraid-checkpoint sha256:"
+SEAL_BYTES = len(SEAL_PREFIX) + 64 + 1
+
+
+def seal(body):
+    """(task 05aad) An image of `body`, its JSON: the digest line, then the body."""
+    return SEAL_PREFIX + hashlib.sha256(body).hexdigest().encode() + b"\n" + body
+
+
 def malformed(page):
     """Each damaged image must be refused before the runtime asks anything (exit 4), never a crash."""
     good = page.dir / "cycle0.ckpt"
@@ -499,13 +510,17 @@ def malformed(page):
             pos = rng.randrange(len(b))
             b[pos] ^= 1 << rng.randrange(8)
         cases[f"flipped-{1 + i}"] = bytes(b)
+    body = data[SEAL_BYTES:]
+    cases["unsealed"] = body
+    digest = bytearray(data)
+    digest[len(SEAL_PREFIX)] ^= 1
+    cases["flipped-digest"] = bytes(digest)
     try:
-        text = data.decode("utf-8")
-        doc = json.loads(text)
+        doc = json.loads(body.decode("utf-8"))
         for key in list(doc)[:8]:
             changed = dict(doc)
             changed[key] = None
-            cases[f"field-null-{key}"] = json.dumps(changed).encode()
+            cases[f"field-null-{key}"] = seal(json.dumps(changed).encode())
     except (UnicodeDecodeError, ValueError):
         pass
     results = {}
@@ -541,7 +556,7 @@ def malformed(page):
                 fuzz["other"].append({"pos": pos, "error": str(e)[:200]})
             continue
         code = rt.p.wait()
-        if code == 4 and "checkpoint refused" in rt.tail(400):
+        if code == 4 and "checkpoint refused: corrupt image" in rt.tail(400):
             fuzz["refused"] += 1
         elif code < 0 or code in (101, 134, 139):
             fuzz["crashed"].append({"pos": pos, "exit": code, "context": data[max(0, pos - 30):pos + 10].decode("latin-1"), "tail": rt.tail(300)})
@@ -555,10 +570,12 @@ def malformed(page):
     tail = rt.tail(400)
     results["other-profile"] = {"exit": rt.p.wait(), "asked_wait": w is not None, "refused": "checkpoint refused" in tail,
                                 "reason": next((l.split("checkpoint refused: ", 1)[1] for l in tail.splitlines() if "checkpoint refused: " in l), None)}
-    ok = all(r["exit"] == 4 and r["refused"] and not r["asked_wait"] for name, r in results.items() if not name.startswith("flipped-"))
-    # (a flip inside a string or a number of the image is still a well-formed image: the format has no
-    # checksum, so a restore of it is not a failure here; a crash is)
-    ok = ok and not fuzz["crashed"]
+    ok = all(r["exit"] == 4 and r["refused"] and not r["asked_wait"] for r in results.values())
+    # (task 05aad) every damaged image without a new digest line is refused by the digest
+    ok = ok and all(r["reason"] == "corrupt image" for name, r in results.items()
+                    if not name.startswith("field-null-") and name != "other-profile")
+    # a flip, even inside a string or a number, must be refused as a corrupt image: not restored, not a crash
+    ok = ok and fuzz["refused"] == FLIPS
     return {"ok": ok, "cases": results, "flips": fuzz}
 
 

@@ -6,6 +6,10 @@
 //! right after making it (after `load_bridge` on a page with the bridge), and a page that fails
 //! admission stays on the in-process hibernation path.
 //!
+//! Since task 05aad the image starts with a line naming the SHA-256 digest of the rest (the JSON
+//! body; see [`seal`]). Restore checks it before it reads anything else, so a changed byte anywhere is
+//! refused as a corrupt image rather than restoring a different page.
+//!
 //! The image carries the format, the type registry's version, the exact build (the GNU build IDs
 //! of the executable and of SpiderMonkey), the profile it belongs to and a hash of the page's
 //! bootstrap. Restore rejects any image whose header differs, and validates every record against
@@ -56,7 +60,7 @@ mod slots;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 32;
+pub const FORMAT_VERSION: u64 = 33;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 41;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -1572,6 +1576,40 @@ fn record_types() -> Value {
     all
 }
 
+/// The start of an image's first line (task 05aad): this, 64 hex digits of the SHA-256 digest of
+/// the body, and a newline. The body, the image's JSON, follows.
+pub const SEAL_PREFIX: &[u8] = b"tabbraid-checkpoint sha256:";
+/// The first line's length: [`SEAL_PREFIX`], the digest's 64 hex digits and the newline.
+pub const SEAL_BYTES: usize = SEAL_PREFIX.len() + 64 + 1;
+
+/// The first line of an image whose body is `body`: [`SEAL_PREFIX`], the body's digest, a newline.
+fn seal_line(body: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(body);
+    let mut line = Vec::with_capacity(SEAL_BYTES);
+    line.extend_from_slice(SEAL_PREFIX);
+    for byte in digest {
+        line.extend_from_slice(format!("{byte:02x}").as_bytes());
+    }
+    line.push(b'\n');
+    line
+}
+
+/// The image of `body` (the image's JSON): its digest line followed by the body. Save writes
+/// these two parts without joining them; this is for tests and tools that change an image.
+pub fn seal(body: &[u8]) -> Vec<u8> {
+    let mut image = seal_line(body);
+    image.extend_from_slice(body);
+    image
+}
+
+/// The body of `image` if its first line is a digest line that matches the rest; `None` for an
+/// image that is empty, truncated, unsealed or changed anywhere.
+pub fn unseal(image: &[u8]) -> Option<&[u8]> {
+    let (line, body) = (image.get(..SEAL_BYTES)?, &image[SEAL_BYTES..]);
+    (line == seal_line(body).as_slice()).then_some(body)
+}
+
 /// The temporary image a save writes before publishing it at `path`.
 pub fn temporary(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -1583,15 +1621,15 @@ pub fn temporary(path: &Path) -> PathBuf {
 ///
 /// Writes and syncs a temporary file in the same directory, renames it over `path`, and syncs
 /// the directory, so a reader of `path` sees the old image or the new one. On a failed save the
-/// temporary file is removed.
-fn publish(path: &Path, bytes: &[u8], fault: Fault) -> Result<(), Error> {
+/// temporary file is removed. The image is `seal` (the digest line) followed by `bytes` (the body).
+fn publish(path: &Path, seal: &[u8], bytes: &[u8], fault: Fault) -> Result<(), Error> {
     let tmp = temporary(path);
     let fail = |err: std::io::Error| {
         let _ = std::fs::remove_file(&tmp);
         Error::Write(err.to_string())
     };
     let mut file = std::fs::File::create(&tmp).map_err(fail)?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(fail)?;
+    file.write_all(seal).and_then(|()| file.write_all(bytes)).and_then(|()| file.sync_all()).map_err(fail)?;
     drop(file);
     match fault {
         Fault::None => {}
@@ -1732,13 +1770,16 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     image["graph"] = graph;
     let bytes = serde_json::to_vec(&image).unwrap();
     drop(image);
-    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+    if (SEAL_BYTES + bytes.len()) as u64 > MAX_IMAGE_BYTES {
         return Err(Error::Ineligible("image too large".into()));
     }
+    // (task 05aad) the body's digest, which restore checks before it reads anything else
     save_lap("serialize");
-    publish(path, &bytes, config.fault)?;
+    let seal = seal_line(&bytes);
+    save_lap("digest");
+    publish(path, &seal, &bytes, config.fault)?;
     save_lap("publish");
-    Ok(SaveReport { bytes: bytes.len(), records })
+    Ok(SaveReport { bytes: SEAL_BYTES + bytes.len(), records })
 }
 
 /// What [`capture`] took from a page or a worker.
@@ -1982,7 +2023,7 @@ fn save_lap(name: &'static str) {
 /// `census` (the GC and the census of native objects), `admit` (runtime services, frame windows'
 /// baselines, admission), `walk` (capture.js walks the realm and writes its records as JSON),
 /// `parse` (that JSON read back as a `Value`) and the checks of what it saved, `workers` (the
-/// workers' own saves), `serialize` (the image assembled and written as JSON) and `publish` (written
+/// workers' own saves), `serialize` (the image assembled and written as JSON), `digest` (its SHA-256, task 05aad) and `publish` (written
 /// to disk). Partial after a refused save.
 pub fn save_phases() -> Vec<(&'static str, f64)> {
     SAVE_PHASES.with(|p| p.borrow().1.clone())
@@ -1995,7 +2036,7 @@ fn restore_note(name: &'static str, ms: f64) {
 }
 
 /// (task c91fd) The phases of the last [`restore`] on this thread, in order, as (name, milliseconds):
-/// the image read (`open_read`), parsed with its records as slots (`open_parse`, task 0dc13), its DOM
+/// the image read (`open_read`), its digest checked (`open_digest`, task 05aad), parsed with its records as slots (`open_parse`, task 0dc13), its DOM
 /// arena decoded (`open_arena`), its graph validated (`open_check`) and written as the loader's JSON
 /// (`open_loader_json`), and the rest of `open` (header and workers); `bootstrap` (the new page's
 /// runtime and bridge), `check` (its baseline, checked against the image's, the runtime bindings
@@ -2256,8 +2297,12 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         return Err(Rejected("image too large"));
     }
     restore_lap("open_read");
+    // (task 05aad) the digest line, checked before any of the body is read: a changed byte anywhere,
+    // which could still be a well-formed image of another page, is refused here
+    let body = unseal(&input).ok_or(Rejected("corrupt image"))?;
+    restore_lap("open_digest");
     // (task 0dc13) the graph's records as slots, not a Value tree (slots.rs)
-    let slots::ImageDoc { rest: image, graph } = serde_json::from_slice(&input).map_err(|_| Rejected("invalid image"))?;
+    let slots::ImageDoc { rest: image, graph } = serde_json::from_slice(body).map_err(|_| Rejected("invalid image"))?;
     drop(input);
     restore_lap("open_parse");
     if image["format"].as_str() != Some(FORMAT) || image["version"].as_u64() != Some(FORMAT_VERSION) {

@@ -18,6 +18,8 @@ zlib-rs = { version = "=0.6.8", features = ["avx512"] }
 libc = "0.2"
 serde_json = "1"
 serde = "1"
+# the image digest (task 05aad); SHA-NI or ARMv8 SHA instructions when the CPU has them
+sha2 = "0.10"
 
 [profile.release]
 debug = false

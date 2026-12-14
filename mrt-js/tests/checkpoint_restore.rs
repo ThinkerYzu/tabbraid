@@ -16,6 +16,18 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    /// (task 05aad) The JSON body of the image at `path`, whose digest line must match it.
+    fn read_image(path: impl AsRef<Path>) -> Value {
+        let bytes = std::fs::read(path).unwrap();
+        serde_json::from_slice(checkpoint::unseal(&bytes).expect("image digest")).unwrap()
+    }
+
+    /// (task 05aad) Write `image` at `path` as a save would: its digest line, then its JSON body. A
+    /// changed image written so is refused by the check its change is about, not by the digest.
+    fn write_image(path: impl AsRef<Path>, image: &Value) {
+        std::fs::write(path, checkpoint::seal(&serde_json::to_vec(image).unwrap())).unwrap();
+    }
+
     const FACTORY: &str = include_str!("checkpoint/factory.js");
     const SCRIPT: &str = include_str!("checkpoint/script.js");
     const BUILTINS: &str = include_str!("checkpoint/builtins.js");
@@ -1768,7 +1780,7 @@ mod linux {
         let (saved, calls) = run_logged("capture-bridge-services", &image, None, Some(&mut api));
         assert!(saved.trim().parse::<usize>().is_ok(), "{saved}");
         assert_eq!(calls.iter().filter(|r| r["op"] == "ws" && r["call"] == "open").count(), 1);
-        let image_data: Value = serde_json::from_slice(&std::fs::read(&image).unwrap()).unwrap();
+        let image_data: Value = read_image(&image);
         let records = image_data["graph"]["records"].as_array().unwrap();
         assert_eq!(records.iter().filter(|r| r["service"][0] == "key").count(), 1);
         assert!(!image_data.to_string().contains("\"material\""));
@@ -1787,7 +1799,7 @@ mod linux {
         for (field, bad_value) in [(1, json!("0".repeat(32))), (3, json!(true))] {
             let mut bad_key = image_data.clone();
             bad_key["graph"]["records"][key_record]["service"][field] = bad_value;
-            std::fs::write(&bad_image, bad_key.to_string()).unwrap();
+            write_image(&bad_image, &bad_key);
             let before = api.log.len();
             let output = run_served("restore-bridge-services", &bad_image, None, Some(&mut api));
             assert_eq!(output.trim(), "invalid graph");
@@ -2536,7 +2548,7 @@ mod linux {
     /// so the built-ins image gets one added: `notYet`, with `forms.deadExpected` for the check. Its
     /// restore declares it uninitialized, the restored page saves it again, and that image restores.
     fn dead_zone_cycles(dir: &Path, builtins: &Path, run: &dyn Fn(&str, &Path, Option<&Path>) -> String, restored: &dyn Fn(String) -> [usize; 4]) {
-        let mut image: Value = serde_json::from_slice(&std::fs::read(builtins).unwrap()).unwrap();
+        let mut image: Value = read_image(builtins);
         image["graph"]["lexicals"].as_array_mut().unwrap().push(json!(["notYet", null, "uninitialized"]));
         // (task 55c8e: `forms` may be a shaped object; it then gets a shape of its own, one name more)
         let shapes = image["graph"]["shapes"].clone();
@@ -2558,16 +2570,16 @@ mod linux {
         }
         let first = dir.join("dead-zone.json");
         let next = dir.join("dead-zone-next.json");
-        std::fs::write(&first, serde_json::to_vec(&image).unwrap()).unwrap();
+        write_image(&first, &image);
         restored(run("restore", &first, Some(&next)));
-        let saved: Value = serde_json::from_slice(&std::fs::read(&next).unwrap()).unwrap();
+        let saved: Value = read_image(&next);
         assert!(saved["graph"]["lexicals"].as_array().unwrap().contains(&json!(["notYet", null, "uninitialized"])), "dead zone saved again");
         restored(run("restore", &next, None));
         // (an uninitialized binding with a value, or of another kind, is refused)
         let mut valued = image.clone();
         let lexicals = valued["graph"]["lexicals"].as_array_mut().unwrap();
         *lexicals.last_mut().unwrap() = json!(["notYet", ["n", 1], "uninitialized"]);
-        std::fs::write(&first, serde_json::to_vec(&valued).unwrap()).unwrap();
+        write_image(&first, &valued);
         assert_eq!(run("restore", &first, None).trim(), "invalid graph");
         println!("a global let in its dead zone passed two restore cycles");
     }
@@ -2653,7 +2665,7 @@ mod linux {
                 assert!(restored.trim().starts_with('['), "{restored}");
                 let restored = child("restore", &next, None);
                 assert!(restored.trim().starts_with('['), "{restored}");
-                let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+                let image: Value = read_image(&first);
                 let records = image["graph"]["records"].as_array().unwrap();
                 let count = |kind: u16| records.iter().filter(|r| r["type"] == kind).count();
                 use checkpoint::types::*;
@@ -2681,7 +2693,7 @@ mod linux {
                     let mut image = image.clone();
                     *image.pointer_mut(pointer).unwrap() = value;
                     let path = dir.0.join("scheduled-changed.json");
-                    std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                    write_image(&path, &image);
                     let line = run("restore", &path, None);
                     assert!(!line.trim().starts_with('['), "{pointer}: {line}");
                     line.trim().to_string()
@@ -2777,14 +2789,14 @@ mod linux {
             restored(run_driven("restore", &next, None));
             println!("fresh-process observers checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // An idle request's task is refused when changed: no handle, a repeating one.
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let list = image["graph"]["timers"]["list"].as_array().unwrap();
             let idle = list.iter().position(|t| t[1]["kind"] == "idle").expect("an idle request's task");
             let changed = |pointer: &str, value: Value| {
                 let mut image = image.clone();
                 *image.pointer_mut(pointer).unwrap() = value;
                 let path = dir.0.join("observers-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 run("restore", &path, None).trim().to_string()
             };
             assert_eq!(changed(&format!("/graph/timers/list/{idle}/1/handle"), json!(0)), "invalid graph");
@@ -2821,7 +2833,7 @@ mod linux {
             let mut image2 = image.clone();
             image2["graph"]["records"][codecs[0]]["brand"] = json!(["i", ["Object", "prototype"]]);
             let path = dir.0.join("observers-changed.json");
-            std::fs::write(&path, serde_json::to_vec(&image2).unwrap()).unwrap();
+            write_image(&path, &image2);
             assert_eq!(run("restore", &path, None).trim(), "invalid graph");
             assert_eq!(changed("/graph/resizeObservers/0/0", json!(1)), "invalid graph");
             assert_eq!(changed("/graph/intersectionObservers/0/1", json!([first_io, first_io])), "invalid graph");
@@ -2846,7 +2858,7 @@ mod linux {
             // task and the two events' tasks; refused when changed: an animation listed twice, a
             // finish task or an event's task over no object, an unknown event type, a cancel event
             // with an init, a finish task repeating.
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let graph = &image["graph"];
             let list = graph["timers"]["list"].as_array().unwrap();
             assert_eq!(graph["animations"].as_array().map(Vec::len), Some(4), "{}", graph["animations"]);
@@ -2859,7 +2871,7 @@ mod linux {
                 let mut image = image.clone();
                 *image.pointer_mut(pointer).unwrap() = value;
                 let path = dir.0.join("animations-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 run("restore", &path, None).trim().to_string()
             };
             let first_animation = graph["animations"][0].clone();
@@ -2898,7 +2910,7 @@ mod linux {
             // (task 11b1a) What was in flight is steps (STREAM_STEP records) of the kinds the fixture
             // left waiting, and the compression streams the page read point at their TransformStreams.
             // Refused when changed: an unknown kind, a compression stream over itself or a branded object.
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let records = image["graph"]["records"].as_array().unwrap();
             let step = json!(checkpoint::types::STREAM_STEP);
             let kinds: Vec<&str> = records.iter().filter(|r| r["type"] == step).filter_map(|r| r["kind"].as_str()).collect();
@@ -2914,7 +2926,7 @@ mod linux {
                 let mut image = image.clone();
                 *image.pointer_mut(pointer).unwrap() = value;
                 let path = dir.0.join("streams-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 run("restore", &path, None).trim().to_string()
             };
             assert_eq!(changed(&format!("/graph/records/{first_step}/kind"), json!("eval")), "invalid graph");
@@ -2961,7 +2973,7 @@ mod linux {
                 r#""parent"/9:["o",0,{"ask":3,"root":3,"same":true}]"#]);
             let posted = ops(&sent, "frameMessage");
             assert_eq!(posted[1]["targetOrigin"].as_str(), Some("http://other.test"));
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let roots = image["graph"]["rootWindows"].as_array().unwrap();
             assert_eq!(roots.len(), 1, "root windows");
             assert_eq!((roots[0][0].as_u64(), roots[0][2].as_str()), (Some(ROOT_ID), Some("mrt-frame-9")));
@@ -2990,7 +3002,7 @@ mod linux {
                 let mut image = image.clone();
                 *image.pointer_mut(pointer).unwrap() = value;
                 let path = dir.0.join("remote-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 // (refused before the bridge loads: it asks the driver nothing)
                 let line = run("restore", &path, None);
                 line.lines().last().unwrap_or_default().trim().to_string()
@@ -3031,7 +3043,7 @@ mod linux {
             assert!(restored.trim().starts_with('['), "{restored}");
             let restored = run_driven("restore", &next, None);
             assert!(restored.trim().starts_with('['), "{restored}");
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             // the frames' initial windows, closed when their documents of other origins came, then
             // those windows: of their own origins, with no WindowProxy of their own, in their frames'
             // places
@@ -3060,7 +3072,7 @@ mod linux {
                 let mut image = image.clone();
                 *image.pointer_mut(pointer).unwrap() = value;
                 let path = dir.0.join("xorigin-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 // (refused before the bridge loads: it asks the driver nothing)
                 let line = run("restore", &path, None);
                 line.lines().last().unwrap_or_default().trim().to_string()
@@ -3087,7 +3099,7 @@ mod linux {
                 serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("interfaces capture: {line}"));
             restored(run_driven("restore", &first, Some(&next)));
             restored(run_driven("restore", &next, None));
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let lazy = image["bootstrap"]["lazy"].as_array().unwrap();
             for name in ["ReadableStream", "TextEncoder", "SubtleCrypto", "IDBFactory", "TaskController", "Animation"] {
                 assert!(lazy.contains(&json!(name)), "{name} not in the image's lazy names: {lazy:?}");
@@ -3143,7 +3155,7 @@ mod linux {
                 let mut image = image.clone();
                 *image.pointer_mut(pointer).unwrap() = value;
                 let path = dir.0.join("interfaces-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 run("restore", &path, None).trim().to_string()
             };
             assert_eq!(changed(&format!("/graph/tables/{points}/0"), json!("bridge.js shared.domPointz")), "invalid graph");
@@ -3223,7 +3235,7 @@ mod linux {
             assert!(restored.trim().starts_with('['), "{restored}");
             let restored = run_driven("restore", &next, None);
             assert!(restored.trim().starts_with('['), "{restored}");
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let modules = image["graph"]["modules"].as_array().unwrap();
             let by_url = |name: &str| modules.iter().position(|m| m["url"] == format!("{MODULES_URL}{name}")).unwrap();
             assert_eq!(modules.len(), 6, "modules: {modules:?}");
@@ -3246,7 +3258,7 @@ mod linux {
                     other => other[key.parse::<usize>().unwrap()] = value,
                 }
                 let path = dir.0.join("modules-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 run("restore", &path, None).trim().to_string()
             };
             let a = by_url("a.js");
@@ -3276,9 +3288,9 @@ mod linux {
         // Each changed image is refused with the given reason, before the page exists or before
         // the restored root is published.
         let invalid = dir.0.join("invalid.json");
-        let image: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+        let image: Value = read_image(&checkpoint);
         let rejects = |image: &Value, expected: &str| {
-            std::fs::write(&invalid, serde_json::to_vec(image).unwrap()).unwrap();
+            write_image(&invalid, image);
             assert_eq!(run("restore", &invalid, None).trim(), expected, "{image}");
         };
         let changed = |pointer: &str, value: Value| {
@@ -3346,8 +3358,30 @@ mod linux {
         rejects(&changed("/arena", json!("AAAAA")), "invalid DOM arena");
         rejects(&changed("/arena", json!("AA==AAAA")), "invalid DOM arena");
         rejects(&changed("/arena", json!("AB==")), "invalid DOM arena");
-        std::fs::write(&invalid, b"{").unwrap();
+        std::fs::write(&invalid, checkpoint::seal(b"{")).unwrap();
         assert_eq!(run("restore", &invalid, None).trim(), "invalid image");
+        // (task 05aad) the digest line: a changed byte of the body or of the digest, a body without
+        // its line, an empty or truncated image are refused before the body is parsed
+        let sealed = std::fs::read(&checkpoint).unwrap();
+        let corrupt = |bytes: &[u8]| {
+            std::fs::write(&invalid, bytes).unwrap();
+            assert_eq!(run("restore", &invalid, None).trim(), "corrupt image");
+        };
+        let body = &sealed[checkpoint::SEAL_BYTES..];
+        let mut flipped = sealed.clone();
+        // a bit of a character inside the body: still well-formed JSON, of another page
+        let at = checkpoint::SEAL_BYTES + body.iter().position(|&b| b == b'"').unwrap() + 1;
+        flipped[at] ^= 1;
+        corrupt(&flipped);
+        let mut flipped = sealed.clone();
+        flipped[checkpoint::SEAL_PREFIX.len()] ^= 1;
+        corrupt(&flipped);
+        corrupt(body);
+        corrupt(b"");
+        corrupt(&sealed[..checkpoint::SEAL_BYTES]);
+        corrupt(&sealed[..sealed.len() - 1]);
+        std::fs::write(&invalid, b"{").unwrap();
+        assert_eq!(run("restore", &invalid, None).trim(), "corrupt image");
         std::fs::write(&invalid, vec![b' '; checkpoint::MAX_IMAGE_BYTES as usize + 1]).unwrap();
         assert_eq!(run("restore", &invalid, None).trim(), "image too large");
         println!("fresh-process checkpoint fixture passed");
@@ -3362,7 +3396,7 @@ mod linux {
         assert!(middle.iter().zip(last).all(|(a, b)| *a != b));
         println!("fresh-process DOM checkpoint fixture passed two restore cycles");
 
-        let image: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+        let image: Value = read_image(&checkpoint);
         let changed = |pointer: &str, value: Value| {
             let mut image = image.clone();
             *image.pointer_mut(pointer).unwrap() = value;
@@ -3430,7 +3464,7 @@ mod linux {
         let last: [usize; 4] = serde_json::from_str(&run("restore", &script_next, None)).unwrap();
         assert!(script_source.iter().zip(middle).all(|(a, b)| *a != b));
         assert!(middle.iter().zip(last).all(|(a, b)| *a != b));
-        let image: Value = serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap();
+        let image: Value = read_image(&script);
         let lazy = image["bootstrap"]["lazy"].as_array().unwrap();
         assert!(lazy.iter().any(|name| name == "HTMLButtonElement") && lazy.iter().any(|name| name == "Intl"), "{lazy:?}");
         let mut changed = image.clone();
@@ -3474,7 +3508,7 @@ mod linux {
         dead_zone_cycles(&dir.0, &builtins, &run, &restored);
         // (task a6bb2) a class text or a method key whose evaluation would run code, a member index
         // past its class's members, a const binding without a value: refused before anything runs
-        let image: Value = serde_json::from_slice(&std::fs::read(&builtins).unwrap()).unwrap();
+        let image: Value = read_image(&builtins);
         let records = image["graph"]["records"].as_array().unwrap();
         let class = records
             .iter()
@@ -3562,7 +3596,7 @@ mod linux {
         let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-natives", &natives, None)).unwrap();
         restored(run("restore", &natives, Some(&natives_next)));
         restored(run("restore", &natives_next, None));
-        let image: Value = serde_json::from_slice(&std::fs::read(&natives).unwrap()).unwrap();
+        let image: Value = read_image(&natives);
         let records_of = |kind: u16| {
             image["graph"]["records"].as_array().unwrap().iter().filter(|record| record["type"] == kind).count()
         };
@@ -3626,7 +3660,7 @@ mod linux {
         restored(run("restore", &collections_next, None));
         println!("fresh-process collections checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         // Changed list records, runtime tables, sessionStorage and Host state are refused.
-        let image: Value = serde_json::from_slice(&std::fs::read(&collections).unwrap()).unwrap();
+        let image: Value = read_image(&collections);
         let records = image["graph"]["records"].as_array().unwrap();
         let find = |make: &str| records.iter().position(|r| r["make"] == make).unwrap();
         let (keyed, query_like, static_list, computed) = (find("keyed"), find("arena"), find("static"), find("computed"));
@@ -3697,7 +3731,7 @@ mod linux {
         api.stop();
         println!("bridge page restored by fresh runtimes and a restarted API service ({saved_calls} calls at the save)");
         services_roundtrip(&dir.0);
-        let image: Value = serde_json::from_slice(&std::fs::read(&bridge).unwrap()).unwrap();
+        let image: Value = read_image(&bridge);
         assert_eq!(image["bridge"], BRIDGE_URL);
         assert_eq!(image["partition"], PARTITION);
         let runtime = image["graph"]["runtime"].as_array().unwrap();
@@ -3738,7 +3772,7 @@ mod linux {
             let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
             assert!(restore_run(&first, Some(&next)).trim().starts_with('['));
             assert!(restore_run(&next, None).trim().starts_with('['));
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let records = image["graph"]["records"].as_array().unwrap();
             let handlers = image["graph"]["handlers"].as_array().unwrap();
             let kinds = |kind: &str| handlers.iter().flat_map(|h| h[1].as_array().unwrap()).filter(|e| e[1] == kind).count();
@@ -3756,7 +3790,7 @@ mod linux {
                 assert!(handlers.iter().any(|h| h[0] == json!(["i", ["%Window%"]])));
                 assert!(handlers.iter().flat_map(|h| h[1].as_array().unwrap()).any(|e| e[0] == "onmouseout" && e[2] == json!(["z"])));
             }
-            let next_image: Value = serde_json::from_slice(&std::fs::read(&next).unwrap()).unwrap();
+            let next_image: Value = read_image(&next);
             assert_eq!(next_image["graph"]["handlers"].as_array().unwrap().iter().flat_map(|h| h[1].as_array().unwrap()).filter(|e| e[1] == "raw").count(), 0);
             println!("fresh-process handlers checkpoint (bridge: {bridged}) passed two restore cycles ({saved} records, {bytes} bytes)");
             if bridged {
@@ -3832,7 +3866,7 @@ mod linux {
             let navigate = logged.iter().find(|r| r["op"] == "navigate").expect("navigate request");
             assert_eq!((&navigate["url"], &navigate["traverse"]), (&json!(HISTORY_EARLIER), &json!(0)), "{navigate}");
             assert_eq!(navigate["history"], json!({ "entries": entries, "index": 3 }), "{navigate}");
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let history = &image["graph"]["history"];
             assert_eq!((&history["url"], &history["index"], &history["scrollRestoration"]),
                 (&json!(format!("{pushed}#fourth")), &json!(4), &json!("manual")));
@@ -3842,7 +3876,7 @@ mod linux {
                 let mut image = image.clone();
                 *image.pointer_mut(pointer).unwrap() = value;
                 let invalid = dir.0.join("history-invalid.json");
-                std::fs::write(&invalid, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&invalid, &image);
                 let line = if bridged { run_driven("restore", &invalid, None) } else { run("restore", &invalid, None) };
                 assert_eq!(line.trim(), "invalid graph", "{pointer}");
             };
@@ -3865,7 +3899,7 @@ mod linux {
             assert!(restored.trim().starts_with('['), "{restored}");
             let restored = run_driven("restore", &next, None);
             assert!(restored.trim().starts_with('['), "{restored}");
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let workers = image["workers"].as_array().unwrap();
             assert_eq!((workers.len(), image["workerIds"].as_u64()), (4, Some(6)), "live workers and ids");
             assert_eq!(image["graph"]["nestedWorkers"].as_array().map(Vec::len), Some(1), "the nested worker");
@@ -3893,7 +3927,7 @@ mod linux {
                     other => other[key.parse::<usize>().unwrap()] = value,
                 }
                 let path = dir.0.join("workers-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 let line = if driven { run_driven("restore", &path, None) } else { run("restore", &path, None) };
                 assert!(!line.trim().starts_with('['), "{pointer}: {line}");
                 line.lines().last().unwrap_or_default().trim().to_string()
@@ -3956,7 +3990,7 @@ mod linux {
             assert!(restored.trim().starts_with('['), "{restored}");
             let restored = run_driven("restore", &next, None);
             assert!(restored.trim().starts_with('['), "{restored}");
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let windows = image["windows"].as_array().unwrap();
             let frames = image["graph"]["frames"].as_array().unwrap();
             assert_eq!((windows.len(), frames.len()), (3, 3), "frame windows");
@@ -3992,7 +4026,7 @@ mod linux {
                     other => other[key.parse::<usize>().unwrap()] = value,
                 }
                 let path = dir.0.join("frames-changed.json");
-                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                write_image(&path, &image);
                 // (an image refused before the bridge loads asks the driver nothing)
                 let early = pointer.starts_with("/graph") || pointer == "/windows" || pointer.ends_with("/closed");
                 let line = if early { run("restore", &path, None) } else { run_driven("restore", &path, None) };
@@ -4047,7 +4081,7 @@ mod linux {
             let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
             assert!(child("restore", &first, Some(&next)).trim().starts_with('['));
             assert!(child("restore", &next, None).trim().starts_with('['));
-            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let image: Value = read_image(&first);
             let records = image["graph"]["records"].as_array().unwrap();
             let count = |kind: u16| records.iter().filter(|r| r["type"] == kind).count();
             use checkpoint::types::*;
