@@ -77,9 +77,26 @@ var interfacesFixture = (() => {
   controller.setPriority("user-blocking");
   const follower = TaskSignal.any([controller.signal], { priority: controller.signal });
   scheduler.postTask(() => taskLog.push("task"), { signal: controller.signal, delay: 1e7 });
+  // (task cdad1) a 2d context with changed attributes and a saved state, a gradient as its stroke
+  // style, a Path2D and an ImageData
+  const canvas = document.createElement("canvas");
+  canvas.width = 20;
+  document.body.append(canvas);
+  const ctx2d = canvas.getContext("2d");
+  ctx2d.fillStyle = "#ff0000";
+  ctx2d.save();
+  ctx2d.translate(3, 4);
+  ctx2d.lineWidth = 5;
+  ctx2d.setLineDash([2, 1]);
+  const gradient = ctx2d.createLinearGradient(0, 0, 10, 0);
+  gradient.addColorStop(0, "red");
+  ctx2d.strokeStyle = gradient;
+  const path = new Path2D("M0 0");
+  path.lineTo(1, 2);
+  const imageData = new ImageData(new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]), 2);
   const perfObserver = new PerformanceObserver(() => {});
   perfObserver.observe({ entryTypes: ["mark"] });
-  return { perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

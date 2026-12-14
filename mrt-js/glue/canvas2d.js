@@ -386,7 +386,9 @@
   };
   function makeContext2D(canvas) {
     const ctx = objectCreate(CanvasRenderingContext2D.prototype);
-    const st = { id: global.__mrt.mirrorNodeId(canvas), canvas, s: freshState(), stack: [], journal: [], bytes: 0,
+    // (the canvas's mirror node id only for an HTTP viewer, whose copy the commands name it in: task
+    // cdad1, a checkpoint saves a page without one, whose mirror state is untouched)
+    const st = { id: c2dOn() ? global.__mrt.mirrorNodeId(canvas) : 0, canvas, s: freshState(), stack: [], journal: [], bytes: 0,
                  pending: [], pendingBytes: 0, reset: false, dropped: false, since: 0, w: 0, h: 0, checked: false };
     c2dState.set(ctx, st);
     if (c2dOn()) {

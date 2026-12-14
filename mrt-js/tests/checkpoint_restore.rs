@@ -1868,8 +1868,9 @@ mod linux {
                  natives.held = document.getAnimations();",
                 "CSSAnimation or CSSTransition object (task cdad1)",
             ),
-            // (task cdad1: matchMedia's MediaQueryList and document.fonts are saved) a Path2D's state
-            ("natives.held = new Path2D();", "runtime state bridge.js paths (task cdad1)"),
+            // (task cdad1: matchMedia's MediaQueryList, document.fonts and the 2d canvas are saved) a
+            // MediaSource
+            ("natives.held = new MediaSource();", "runtime object MediaSource (task cdad1)"),
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),

@@ -69,6 +69,16 @@
   if (entries !== "b:mark:2:0,ab:measure:2:3,a:mark:5:0") fail("performance entries " + entries);
   if (performance.getEntriesByName("a")[0] !== fx.markA || !(fx.markA instanceof PerformanceMark) || fx.markA.detail !== fx.markA.detail ||
       fx.markA.detail.k[0] !== 1) fail("performance mark");
+  // (task cdad1) the 2d context's state, the gradient, the path and the image data
+  const c2 = fx.ctx2d;
+  if (!(c2 instanceof CanvasRenderingContext2D) || fx.canvas.getContext("2d") !== c2 || c2.canvas !== fx.canvas || fx.canvas.width !== 20) fail("2d context");
+  if (c2.fillStyle !== "#ff0000" || c2.lineWidth !== 5 || c2.getLineDash().join() !== "2,1" || c2.strokeStyle !== fx.gradient) fail("2d context state " + c2.lineWidth);
+  const t = c2.getTransform();
+  if (t.e !== 3 || t.f !== 4 || t.a !== 1) fail("2d transform " + JSON.stringify(t));
+  if (!(fx.gradient instanceof CanvasGradient) || !(fx.path instanceof Path2D)) fail("gradient, path");
+  c2.isPointInPath(fx.path, 0, 0);
+  const id = fx.imageData;
+  if (!(id instanceof ImageData) || id.width !== 2 || id.height !== 1 || id.data !== id.data || id.data.join() !== "1,2,3,4,5,6,7,8") fail("ImageData");
   if (!(fx.perfObserver instanceof PerformanceObserver) || fx.perfObserver.takeRecords().length !== 0) fail("PerformanceObserver");
   // (task cdad1) the TaskController, its signal's priority, and a signal following it
   const tc = fx.controller;
@@ -80,6 +90,11 @@
     tc.setPriority("user-visible");
     if (fx.follower.priority !== "user-visible" || fx.taskLog.join() !== "background>user-blocking,user-blocking>user-visible") fail("setPriority " + fx.taskLog);
     tc.abort();
+    // (the state saved before the transform comes back)
+    c2.restore();
+    if (c2.lineWidth !== 1 || c2.fillStyle !== "#ff0000" || c2.getLineDash().length || c2.getTransform().e !== 0) fail("2d restore");
+    fx.gradient.addColorStop(1, "blue");
+    new Path2D(fx.path).addPath(fx.path);
     if (!tc.signal.aborted || !fx.follower.aborted) fail("TaskController abort");
     // (a change event reaches the listener addListener added, then the handler)
     fx.mql.dispatchEvent(new Event("change"));

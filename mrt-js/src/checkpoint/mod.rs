@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 28;
+pub const REGISTRY_VERSION: u64 = 29;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -526,6 +526,27 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js mediaQueryStates", "objects"),
     ("bridge.js fontSets", "nodes"),
     ("bridge.js fontSetDocuments", "objects"),
+    // (task cdad1) the 2d canvas (canvas2d.js): a canvas's context (WebGL's are refused with their
+    // own objects), a context's state (its canvas, attributes, transform, saved states; the journal
+    // and pending commands, empty without an HTTP viewer), ImageData's size and pixels, a Path2D's
+    // segments, a gradient's or a pattern's state
+    ("bridge.js contexts", "nodes"),
+    ("bridge.js shared.contexts", "nodes"),
+    ("bridge.js c2dState", "objects"),
+    ("bridge.js shared.c2dState", "objects"),
+    ("bridge.js imageDatas", "objects"),
+    ("bridge.js paths", "objects"),
+    ("bridge.js gradients", "objects"),
+    ("bridge.js patterns", "objects"),
+    ("bridge.js colorCache", "rebuild"),
+    // (task cdad1) the counts of the stub members a page called, for the runtime's report: the restored
+    // process reports its own
+    ("bridge.js stubbed", "rebuild"),
+    ("bridge.js shared.stubbed", "rebuild"),
+    // (the contexts the HTTP viewer's copy draws, with their journals: a mirrored page is refused for
+    // its mirror, task f995c)
+    ("bridge.js shared.canvas2d.ctxs", "busy:2d canvas drawn for the HTTP viewer (task f995c)"),
+    ("bridge.js c2d.ctxs", "busy:2d canvas drawn for the HTTP viewer (task f995c)"),
     // (task cdad1) the window's performance marks and measures, in the order they were made (read
     // sorted by start time), and each entry's name, type, times and detail
     ("bridge.js userEntries", "list"),
