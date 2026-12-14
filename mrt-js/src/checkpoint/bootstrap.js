@@ -11,7 +11,9 @@
 //
 // Each seed also gets a hash of its table entries' own properties: key, attributes, and a tag of
 // the value (primitives as text, objects by class, functions also as native or script and by
-// name). A page that changes a built-in changes its seed's hash.
+// name). A page that changes a built-in changes its seed's hash. (Since task 15e1b a save finds what
+// the page changed through the baseline's store, baseline.js, and saves it; the hashes still check
+// the names made after the baseline, which the loader makes again.)
 //
 // A seed global that does not exist yet (a standard class the global makes on first use) is left
 // out, so building the table makes nothing; the names in `force` are made and added. A seed that is
@@ -19,23 +21,49 @@
 //
 // dbg, global: a Debugger and its Debugger.Object for the page global
 // seeds: the global names to use as seeds, in order; force: names among them to make if missing
-// Returns {table: Map(Debugger.Object -> path), hashes: {seed: hash}}.
-(function bootstrapTable(dbg, global, seeds, force) {
+// Returns {table: Map(Debugger.Object -> path), hashes: {seed: hash}, seedOf: Map(Debugger.Object ->
+// seed name)}; the table's order is the walk's.
+//
+// (task 15e1b) bootstrapTable.lines(object, identity, typesOnly, symbolKey) is the fingerprint of one
+// object by property, which the baseline keeps and a save compares to say what the page changed:
+// {"": its prototype and extensibility, key: its flags and value or accessors}, with object values
+// named by `identity` (their place in the baseline's table) rather than by tag, and symbol keys by
+// `symbolKey`. With `keys`, only those properties (a window's: reading a standard class the global
+// has not made yet would make it), and no "" line.
+(() => {
+function hash(text) {
+  let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x5bd1e995) ^ (b >>> 15);
+  }
+  return (a >>> 0).toString(16).padStart(8, "0") + (b >>> 0).toString(16).padStart(8, "0");
+}
+
+function lines(object, identity, typesOnly, symbolKey, keys) {
+  const name = value => value instanceof Debugger.Object ? identity(value) :
+    typesOnly && typeof value !== "symbol" ? typeof value :
+    typeof value === "symbol" ? "symbol:" + String(value.description) : typeof value + ":" + String(value);
+  const out = keys ? {} : { "": object.isProxy ? "proxy" : name(object.proto) + " " + object.isExtensible() };
+  if (object.isProxy) return out;
+  for (const key of keys || object.getOwnPropertyNames().concat(object.getOwnPropertySymbols())) {
+    const desc = object.getOwnPropertyDescriptor(key);
+    if (!desc) continue;
+    const flags = (desc.writable ? "w" : "") + (desc.enumerable ? "e" : "") + (desc.configurable ? "c" : "");
+    out[typeof key === "symbol" ? symbolKey(key) : JSON.stringify(key)] = flags + " " +
+      ("value" in desc ? name(desc.value) : "get " + name(desc.get) + " set " + name(desc.set));
+  }
+  return out;
+}
+
+function bootstrapTable(dbg, global, seeds, force) {
   // Globals whose value is page state, the window itself, or runtime-internal and mutable.
   const skipped = new Set(["window", "self", "globalThis", "parent", "top", "frames", "document",
     "event", "opener", "frameElement", "length", "closed", "name", "status", "customElements"]);
   const table = new Map();
   const hashes = {};
-
-  function hash(text) {
-    let a = 0x811c9dc5, b = 0x01000193 ^ 0x5bd1e995;
-    for (let i = 0; i < text.length; i++) {
-      const c = text.charCodeAt(i);
-      a = Math.imul(a ^ c, 0x01000193);
-      b = Math.imul(b ^ c, 0x5bd1e995) ^ (b >>> 15);
-    }
-    return (a >>> 0).toString(16).padStart(8, "0") + (b >>> 0).toString(16).padStart(8, "0");
-  }
+  const seedOf = new Map();
 
   // (task b7da4) while hashing a window attribute's object, a primitive by its type: its values are
   // the process's (performance.timeOrigin, the screen's size)
@@ -102,6 +130,7 @@
       const [path, value, expand] = queue.shift();
       if (table.has(value)) continue;
       table.set(value, path);
+      seedOf.set(value, name);
       const children = walk(value, path, lines);
       if (expand) queue.push(...children);
     }
@@ -201,5 +230,24 @@
     addSeed("%made." + name + "%", got.return);
     typesOnly = false;
   }
-  return { table, hashes };
-})
+  return { table, hashes, seedOf };
+}
+// A symbol key's text in lines (task 15e1b): a well-known symbol's name, a registered one's key, or
+// "@@u" and its index in `symbols` (the baseline's unique symbols, added to with `add`); "@@?" for one
+// not there.
+const wellKnown = new Map(Object.getOwnPropertyNames(Symbol).filter(name => typeof Symbol[name] === "symbol")
+  .map(name => [Symbol[name], name]));
+function symbolKey(key, symbols, add) {
+  if (wellKnown.has(key)) return "@@W:" + wellKnown.get(key);
+  const registered = Symbol.keyFor(key);
+  if (registered !== undefined) return "@@Y:" + JSON.stringify(registered);
+  let i = symbols.indexOf(key);
+  if (i < 0 && add) i = symbols.push(key) - 1;
+  return i < 0 ? "@@?" : "@@u" + i;
+}
+bootstrapTable.lines = lines;
+// (task 15e1b) one object's lines as one hash, in the key order of `lines`
+bootstrapTable.linesHash = object => hash(Object.keys(object).sort().map(key => key + " " + object[key]).join("\n"));
+bootstrapTable.symbolKey = symbolKey;
+return bootstrapTable;
+})()

@@ -126,6 +126,9 @@ enum ProtoSlot {
   // not a prototype: window.event, the event a listener of this window's realm is handling
   // (native_dispatch.h)
   SLOT_CURRENT_EVENT,
+  // not a prototype: the checkpoint baseline's bootstrap objects (task 15e1b, checkpointStore in
+  // native_checkpoint.h), which no page code can reach
+  SLOT_CHECKPOINT_BASELINE,
   SLOT_COUNT
 };
 
@@ -9371,6 +9374,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "blobURLState", DebuggerGlobal_blobURLState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "checkpointWindows", DebuggerGlobal_checkpointWindows, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "checkpointRealmOf", DebuggerGlobal_checkpointRealmOf, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "checkpointStore", DebuggerGlobal_checkpointStore, 2, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "makeInterface", DebuggerGlobal_makeInterface, 1, 0) || !JS_WrapValue(cx, &targetValue) ||
         !JS_DefineProperty(cx, dbgGlobal, "target", targetValue, 0)) {
       return false;

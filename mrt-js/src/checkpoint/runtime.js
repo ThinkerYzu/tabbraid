@@ -21,7 +21,8 @@
 // caller checks the slots' values for page objects.
 //
 // A bootstrap object (`isBuiltin`: an interface, its prototype; the hashes cover them) is walked
-// through but its properties are not slots: what changes there is a modified built-in.
+// through but its properties are not slots: what changes there is a changed built-in, saved apart
+// (task 15e1b, capture.js builtinChanges); so is a changed global the roots name.
 //
 // dbg, global: a Debugger and its Debugger.Object for the page global
 // roots: global names to start from; isPage(object): whether to stop at a page object;

@@ -98,6 +98,9 @@ mod linux {
     /// The interfaces fixture's scripts (task b7da4).
     const INTERFACES: &str = include_str!("checkpoint/interfaces.js");
     const INTERFACES_CHECK: &str = include_str!("checkpoint/interfaces_check.js");
+    /// The changed built-ins fixture's scripts (task 15e1b).
+    const PATCHED: &str = include_str!("checkpoint/patched.js");
+    const PATCHED_CHECK: &str = include_str!("checkpoint/patched_check.js");
     /// The observers fixture's scripts (task 80601).
     const OBSERVERS: &str = include_str!("checkpoint/observers.js");
     const OBSERVERS_CHECK: &str = include_str!("checkpoint/observers_check.js");
@@ -1167,6 +1170,26 @@ mod linux {
             "permission geolocation prompt true,estimate 1000 10,persist true,notification callback denied,notification denied,position 1.5 1000 true,watch 2.5");
     }
 
+    /// The changed built-ins fixture (task 15e1b) on a bridge page (`run_driven`): its document loaded
+    /// and its load's tasks run, then patched.js.
+    fn patched_fixture() -> Page {
+        let mut page = Page::new(Dom::parse("<!doctype html><body><h1>patched</h1></body>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        for _ in 0..4 {
+            run_due(&mut page);
+        }
+        assert!(page.eval(PATCHED, "patched.js"));
+        page
+    }
+
+    /// Check the changed built-ins fixture on a page (patched_check.js).
+    fn verify_patched(page: &mut Page) {
+        assert!(page.eval(PATCHED_CHECK, "checkpoint-patched-verify"), "patched check failed");
+    }
+
     /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
     /// load's tasks run, then observers.js run through its phases (see the script), whose work stays
     /// pending until the last check.
@@ -2052,9 +2075,6 @@ mod linux {
              "unsupported JS state: module script that threw"),
             ("__mrtModuleScript('data:text/javascript,await%20new%20Promise(()%20%3D%3E%20%7B%7D)', null);",
              "unsupported JS state: module awaiting at its top level (task 5a535)"),
-            // A changed built-in is page state the bootstrap does not hold.
-            ("Array.prototype.held = 1;", "unsupported JS state: modified built-in: Array"),
-            ("Math.max = Math.min;", "unsupported JS state: modified built-in: Math"),
         ];
         for (setup, expected) in cases {
             let mut page = fixture(true);
@@ -2075,7 +2095,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task 30f05 since 9f3f1), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663), a page copied into its tab (task f995c). Each save is refused by name before anything
+    /// no rule covers (task 30f05 since 9f3f1), a compression codec holding input (for good), a page copied into its tab (task f995c). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -2106,12 +2126,11 @@ mod linux {
                 "natives.held = new ReadableStream(); (async () => { for await (const c of natives.held) {} })();",
                 "async function in flight (task 5a535)",
             ),
-            // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
+            // (the window's Location and History are saved as paths, task 0f663; an expando on one is a changed
+            // built-in, saved since task 15e1b)
             // (task 23270) a page copied into its tab: the mirror's state (task f995c, parked); the
             // adopted-sheets lists its flush reads are saved
             ("__mrt.mirrorStart(); __mrt.mirrorFlush(true);", "page mirrored into its tab (task f995c)"),
-            ("location.expando = 1;", "modified built-in: Location"),
-            ("history.expando = 1;", "modified built-in: History"),
             // (task 750b8) a `then`'s result whose promise is gone is saved; one a combinator or a
             // resolving function the walk did not reach could settle is not (kept alive here by a
             // runtime slot, which the runtime check would refuse later): the heap search finds the
@@ -2298,6 +2317,17 @@ mod linux {
             verify_frames(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("frames recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof patched === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_patched(page);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            page.shrink_gc();
+            verify_patched(page);
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("patched recapture");
             }
             return [0; 4];
         }
@@ -2780,6 +2810,50 @@ mod linux {
         // (task cdad1) CHECKPOINT_ONLY=interfaces runs only the interfaces fixture's part, skipping the
         // observers, animations, streams, remote and cross-origin parts before it.
         let interfaces_only = std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("interfaces");
+        // The built-ins a page changed (task 15e1b) across two fresh-process restores, on a bridge page;
+        // changes the loader cannot apply are refused. CHECKPOINT_ONLY=patched runs only this part.
+        if !interfaces_only {
+            let first = dir.0.join("patched.json");
+            let next = dir.0.join("patched-next.json");
+            let line = run_driven("capture-bridge-patched", &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("patched capture: {line}"));
+            restored(run_driven("restore", &first, Some(&next)));
+            restored(run_driven("restore", &next, None));
+            println!("fresh-process changed built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            let image: Value = read_image(&first);
+            let builtins = image["graph"]["builtins"].as_array().unwrap();
+            let paths: Vec<String> = builtins.iter().map(|b| b["path"].to_string()).collect();
+            for expected in [r#"["Math"]"#, r#"["Function","prototype"]"#, r#"["Function","prototype","toString"]"#, r#"["Array","prototype"]"#,
+                r#"["String","prototype"]"#, r#"["Reflect"]"#, r#"["%Location%"]"#, r#"["%History%"]"#, r#"["%Window%"]"#] {
+                assert!(paths.iter().any(|p| p == expected), "no change of {expected}: {paths:?}");
+            }
+            // The image with the change of `path` edited by `edit`, written to `first`.
+            let edited = |path: Value, edit: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+                let mut image = image.clone();
+                let i = builtins.iter().position(|b| b["path"] == path).unwrap();
+                edit(image["graph"]["builtins"][i].as_object_mut().unwrap());
+                write_image(&first, &image);
+            };
+            // (refused by the loader's check, before the page asks its driver anything)
+            let changed = |path: Value, edit: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+                edited(path, edit);
+                run("restore", &first, None).trim().to_string()
+            };
+            // a path the fresh page does not have (refused by restore.js, after the bridge loaded)
+            edited(json!(["Math"]), &|c| { c.insert("path".into(), json!(["Math", "nothing"])); });
+            assert_eq!(run_driven("restore", &first, None).trim(), "invalid graph");
+            // a change of an object without its extensibility, a window change with a prototype, a name
+            // both deleted and defined
+            assert_eq!(changed(json!(["Math"]), &|c| { c.remove("extensible"); }), "invalid graph");
+            assert_eq!(changed(json!(["%Window%"]), &|c| { c.insert("proto".into(), json!(["z"])); }), "invalid graph");
+            assert_eq!(changed(json!(["%Window%"]), &|c| {
+                let defined = c["props"][0][0].clone();
+                c.insert("deleted".into(), json!([defined]));
+            }), "invalid graph");
+        }
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("patched") {
+            return;
+        }
         // The runtime's observers, idle callbacks and scheduler tasks (task 80601) across two
         // fresh-process restores, on a bridge page. CHECKPOINT_ONLY=observers runs only this part.
         if !interfaces_only {
@@ -4478,6 +4552,15 @@ mod linux {
                 verify_history(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("history save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-patched") => {
+                let mut page = patched_fixture();
+                verify_patched(&mut page);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("patched save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

@@ -4,7 +4,8 @@
 // - #inner: a srcdoc frame whose script makes a counter function, a global let, a listener on its
 //   paragraph and a long timeout, and renames its window
 // - #blank: an about:blank frame the page holds by its WindowProxy, with a function and an array made
-//   in its realm and an object of the page's put on its window
+//   in its realm and an object of the page's put on its window, and a method added to its
+//   Array.prototype (task 15e1b)
 // The page adds a listener to the frame's paragraph from its own realm, and sends the frame a port of a
 // MessageChannel (`post()` then queues messages on it and on another channel's port not started).
 globalThis.framesFixture = (() => {
@@ -28,6 +29,8 @@ globalThis.framesFixture = (() => {
     fixture.next = win.next;
     fixture.made = blank.contentWindow.eval("(function made(n) { return n * 2; })");
     fixture.frameArray = blank.contentWindow.eval("[1, 2, 3]");
+    // (task 15e1b) a built-in of the blank frame's realm changed by a function of that realm
+    blank.contentWindow.eval("Array.prototype.frameLast = function frameLast() { return this[this.length - 1]; }");
     blank.contentWindow.data = fixture.data;
     win.document.getElementById("p").addEventListener("click", () => log.push("top listener"));
     // a channel whose second port goes to the frame (a window message, delivered by the next task),

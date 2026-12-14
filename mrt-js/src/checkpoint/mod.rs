@@ -19,7 +19,8 @@
 //! the page added, the preserved node reflectors and Attrs, live documents' DOMImplementations and
 //! the window's listeners. It saves the JS objects, script functions (their source text) and the
 //! scopes they close over as typed records, built-in objects as paths into the bootstrap (native
-//! function IDs), and the native objects the registry saves (reflectors, Attrs, events, listener
+//! function IDs; since task 15e1b the paths they had at the baseline, and the built-ins the page
+//! changed as the graph's `builtins`, which restore puts back last), and the native objects the registry saves (reflectors, Attrs, events, listener
 //! lists, collections and declarations, ranges, traversal and XML queries...) as records of their native state. The registry decides, for every embedding class a
 //! page can reach, whether a save keeps it, rebuilds it, or refuses the page; a refusal names the
 //! class and the task that adds it.
@@ -60,7 +61,7 @@ mod slots;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 33;
+pub const FORMAT_VERSION: u64 = 34;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 42;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -1442,7 +1443,8 @@ fn debugger_eval(page: &mut Page, script: &str, filename: &str) -> String {
 
 /// Record `page`'s bootstrap state, which [`save`] compares the page against and the image
 /// carries. Call it after making the page and before any page code runs; a page saved without
-/// it is refused. Costs a walk of the built-ins (about 10 ms).
+/// it is refused. Costs a walk of the built-ins and the store of them a save compares against (task
+/// 15e1b; about 45 ms on a bridge page, 24 of them the store's).
 pub fn prepare(page: &mut Page) -> Result<(), Error> {
     // (task 5da5c) each window the page makes from now on records its own baseline when it is made
     page.checkpoint_set_window_script(&window_script());
@@ -2950,8 +2952,14 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 Value::String(s) => s.len() <= MAX_NAME_BYTES,
                 Value::Array(pair) => {
                     pair.len() == 2
-                        && matches!(pair[0].as_str(), Some("get" | "set"))
-                        && pair[1].as_str().is_some_and(|s| s.len() <= MAX_NAME_BYTES)
+                        && match pair[0].as_str() {
+                            Some("get" | "set") => pair[1].as_str().is_some_and(|s| s.len() <= MAX_NAME_BYTES),
+                            // (task 15e1b) keyed by a well-known symbol, by its name
+                            Some("@@" | "get@@" | "set@@") => {
+                                pair[1].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+                            }
+                            _ => false,
+                        }
                 }
                 _ => false,
             })
@@ -4349,6 +4357,34 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 }
             }
             _ => return Err(invalid()),
+        }
+        // (task 15e1b) The built-ins the page changed: each a bootstrap path with all the object's own
+        // properties, its prototype and extensibility (and `types` when its primitives are kept as the
+        // fresh window has them); the window's own, ["%Window%"], with its changed seed properties and
+        // the names it deleted. restore.js resolves every path before it changes any.
+        let builtins = state["builtins"].as_array().filter(|b| b.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+        for change in builtins {
+            let change = change.as_object().ok_or_else(invalid)?;
+            let target = change.get("path").filter(|p| path(p)).ok_or_else(invalid)?;
+            properties(change.get("props").ok_or_else(invalid)?)?;
+            if *target == json!(["%Window%"]) {
+                let deleted = change.get("deleted").and_then(Value::as_array).filter(|d| d.len() <= MAX_PROPERTIES).ok_or_else(invalid)?;
+                let mut names = HashSet::new();
+                for prop in change["props"].as_array().into_iter().flatten() {
+                    names.insert(prop[0].to_string());
+                }
+                if change.len() != 3 || !deleted.iter().all(|d| d.as_str().is_some_and(|n| n.len() <= MAX_NAME_BYTES) && names.insert(d.to_string())) {
+                    return Err(invalid());
+                }
+            } else {
+                prototype(change.get("proto").ok_or_else(invalid)?, false)?;
+                let types = change.get("types");
+                if !change.get("extensible").is_some_and(Value::is_boolean) || !(types.is_none() || types == Some(&Value::Bool(true))) ||
+                    change.len() != 4 + usize::from(types.is_some())
+                {
+                    return Err(invalid());
+                }
+            }
         }
         Ok(WindowChecked { lexicals: lexical_names, consts: const_names, dead: dead_names, runtime: Value::Array(runtime.clone()), tables: Value::Array(tables.clone()), clock })
     };

@@ -24,6 +24,9 @@
   assert(fx.made(4) === 8 && fx.made instanceof frames[1].Function && !(fx.made instanceof Function), "blank frame function");
   assert(Array.isArray(fx.frameArray) && fx.frameArray instanceof frames[1].Array && !(fx.frameArray instanceof Array) &&
     fx.frameArray.join() === "1,2,3", "array realm");
+  // (task 15e1b) the frame's changed built-in, in its realm only
+  assert(fx.frameArray.frameLast() === 3 && typeof frames[1].Array.prototype.frameLast === "function" &&
+    !("frameLast" in Array.prototype) && fx.frameArray.frameLast instanceof frames[1].Function, "frame's changed built-in");
   assert(frames[1].data === fx.data && fx.data.fromTop === 1 && fx.data instanceof Object, "page object on a frame window");
   // ports (task 5da5c): each of its window's realm; the channels keep them; nothing delivered yet
   assert(fx.channel.port1 instanceof MessagePort && frames[0].port instanceof frames[0].MessagePort &&

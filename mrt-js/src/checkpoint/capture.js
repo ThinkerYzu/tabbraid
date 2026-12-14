@@ -15,7 +15,10 @@
 // 994bc: saved as the graph's `handlers`, their places as entries of the listener lists, a compiled
 // content attribute's handler as what the loader compiles again). Everything reachable from them is
 // saved as typed records, except built-in objects, which are saved as paths into the bootstrap
-// table, and the window, saved as the path ["%Window%"]. Since task a6bb2 the records include typed
+// table, and the window, saved as the path ["%Window%"]. Since task 15e1b a built-in's path is the one
+// it had at the baseline (the baseline's store, baseline.js), and the built-ins the page changed are
+// the graph's `builtins` (and a frame's), which the loader puts back after everything else
+// (builtinChanges). Since task a6bb2 the records include typed
 // arrays, DataViews, dates, regular expressions, JS errors, primitive wrappers, unique symbols,
 // settled promises, bound functions, scripted proxies, methods written with method syntax (with
 // the home object of one using `super`), and classes and their members (classes.js); a symbol or
@@ -101,9 +104,12 @@
     const baseScopes = new Set(Object.keys(runtimeBaseline).filter(key => !key.startsWith("g.")).map(scopeOf));
     const saved = [];
     let clock = null;
+    // (task 15e1b) the window's seed properties the page changed, saved with its built-ins
+    const windowChanged = new Set(realm.windowChanged);
     for (const key of Object.keys(tags)) {
       const before = runtimeBaseline[key];
       const list = slots.get(key);
+      if (key.startsWith("g.") && windowChanged.has(key.slice(2).replace(/^[gs]et /, ""))) continue;
       const holdsPage = list.some(slot => slot.value instanceof Debugger.Object && isPage(slot.value));
       if (before === tags[key] && !holdsPage) continue;
       // Slots that hold no value (optimized out, as a wrapper's unused `arguments`): more scopes of a
@@ -291,7 +297,7 @@
     const intrinsicValue = entry => ["i"].concat(entry);
     const { lazy, hashes } = realms[0];
 
-    // A window's built-ins: unchanged since its baseline, and named by path.
+    // A window's built-ins, named by their baseline paths, and what the page changed of them (task 15e1b).
     function bootstrapOf(realm) {
     const { global, baseline } = realm;
     const baselineNames = new Set(baseline.names);
@@ -306,7 +312,7 @@
     // interface object of that name: resolved since, as its group's first use does. The object is
     // native (task 67c73) or, for a group prelude.js's lazyGlobals makes, a class of the runtime's
     // own scripts (task b7da4), which the loader makes again through the fresh window's lazy getter.
-    // Any other change to it is a changed built-in.
+    // Any other change to it is a changed built-in (saved since task 15e1b).
     const runtimeScript = script => spec.runtime.files.includes(script.url);
     const resolved = baseline.names.filter(name => {
       if (!String(baseline.hashes[name]).startsWith("lazy:")) return false;
@@ -321,36 +327,48 @@
     const raw = global.unsafeDereference();
     const late = baseline.names.filter(name => !(name in baseline.hashes) && isDefined(raw, name))
       .concat(resolved, added.filter(isLazy));
-    const { table, hashes } = bootstrapTable(dbg, global, seeds.concat(late), late);
-    for (const name of seeds) {
-      if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name);
-    }
-    // (task 0f663) the window's Location and History: an expando on one, or a `history` the page
-    // replaced, changes its hash (or leaves it out)
-    for (const name of ["%Location%", "%History%"]) {
-      if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name.slice(1, -1));
-    }
-    // (task b7da4) the objects behind the window's attributes, as for Location and History: one the
-    // page changed, or an attribute it replaced, refuses the page
-    for (const name of new Set(Object.keys(hashes).concat(Object.keys(baseline.hashes)))) {
-      if (name.startsWith("%window.") && hashes[name] !== baseline.hashes[name]) {
-        throw new Error("modified built-in: " + name.slice(8, -1));
-      }
-    }
-    // (task cdad1) the objects the window makes once (bootstrap.js MADE_ONCE): one the baseline had
-    // (navigator's permissions) is checked as the attribute objects are; one made since is listed
-    // with the names resolved since, so the loader makes it and compares its hash
-    const madeSince = [];
-    for (const name of new Set(Object.keys(hashes).concat(Object.keys(baseline.hashes)))) {
-      if (!name.startsWith("%made.")) continue;
-      if (name in baseline.hashes) {
-        if (hashes[name] !== baseline.hashes[name]) throw new Error("modified built-in: " + name.slice(6, -1));
-      } else {
-        madeSince.push(name);
-      }
-    }
+    const current = bootstrapTable(dbg, global, seeds.concat(late), late);
+    const { hashes } = current;
+    // (task cdad1) the objects the window makes once (bootstrap.js MADE_ONCE): one made since the
+    // baseline is listed with the names resolved since, so the loader makes it and compares its hash
+    // (one the baseline had, navigator's permissions, is in the baseline's store below)
+    const madeSince = Object.keys(hashes).filter(name => name.startsWith("%made.") && !(name in baseline.hashes));
     const lazy = late.filter(name => name in hashes).concat(madeSince);
-    return { table, hashes, lazy, added, late };
+    // (task 15e1b) The built-ins the page changed, against the baseline's store (baseline.js): each
+    // object of the baseline's table whose lines changed (seeds, the hidden intrinsics, the window's
+    // Location, History, attribute objects and objects made once), and the window's own seed
+    // properties. The table names each of those objects by its baseline path, which the loader
+    // resolves on the fresh page before it puts the changes back, so a built-in the page took off its
+    // place (the original of a method it wrapped) is still found; the current walk adds only what the
+    // window made since (`lazy`). An object the current walk finds only under a changed property is
+    // the page's, saved as a record.
+    const store = checkpointStore(raw);
+    if (store === undefined) throw new Error("no bootstrap baseline store");
+    const meta = JSON.parse(store[0]);
+    const objects = meta.entries.map((entry, i) => global.makeDebuggeeValue(store[i + 1]));
+    const symbols = Array.from({ length: meta.symbols }, (_, i) => store[meta.entries.length + 1 + i]);
+    const paths = [];
+    meta.entries.forEach(([parent, segment], i) => {
+      paths.push(parent === -1 ? [segment] : parent === -2 ? ["%Window%", segment] : paths[parent].concat([segment]));
+    });
+    const index = new Map(objects.map((object, i) => [object, i]));
+    const identity = value => index.has(value) ? "#" + index.get(value) : "?";
+    const symbolKey = key => bootstrapTable.symbolKey(key, symbols, false);
+    const changed = [];
+    meta.entries.forEach(([, , hash, typesOnly], i) => {
+      if (bootstrapTable.linesHash(bootstrapTable.lines(objects[i], identity, !!typesOnly, symbolKey)) !== hash) {
+        changed.push({ object: objects[i], path: paths[i], typesOnly: !!typesOnly });
+      }
+    });
+    const windowKeys = Object.keys(meta.window).map(key => JSON.parse(key)).filter(name => !resolved.includes(name));
+    const lines = bootstrapTable.lines(global, identity, false, symbolKey, windowKeys);
+    const windowChanged = windowKeys.filter(name => lines[JSON.stringify(name)] !== meta.window[JSON.stringify(name)]);
+    const table = new Map(objects.map((object, i) => [object, paths[i]]));
+    const madeLater = new Set(lazy);
+    for (const [object, path] of current.table) {
+      if (!table.has(object) && madeLater.has(current.seedOf.get(object))) table.set(object, path);
+    }
+    return { table, hashes, lazy, added, late, changed, windowChanged, symbols };
     }
 
     // Node IDs of the live reflectors and the preserved Attrs, staged by the native writer hook.
@@ -3668,6 +3686,7 @@
         if ("value" in desc) return [name, "d", value(desc.value), flags];
         return [name, "a", value(desc.get), value(desc.set), flags];
       });
+      realm.builtins = builtinChanges(realm);
       const lexicalEnv = global.asEnvironment();
       const baselineLexicals = new Set(baseline.lexicals);
       realm.lexicals = lexicalEnv.names().filter(name => !baselineLexicals.has(name)).map(name => {
@@ -3688,6 +3707,40 @@
       realm.tables = captureTables(realm);
     }
     const { globals, lexicals, tables } = realms[0];
+
+    // (task 15e1b) A window's changed built-ins (bootstrapOf's `changed` and `windowChanged`) as the
+    // graph's `builtins`: {path, props, proto, extensible, types} for each changed object, `props` all
+    // its own properties as a global's are saved ([key, "d", value, flags] or [key, "a", get, set,
+    // flags], a symbol key as a symbol value), which the loader makes the object's own properties (`types`: one
+    // whose primitives the baseline compared by type, whose primitive values the fresh window keeps);
+    // and {path: ["%Window%"], props, deleted} for the window's changed and deleted seed properties.
+    // The values are roots: a page function put on a built-in is walked as any other. A property keyed
+    // by a unique symbol of the runtime's (one the baseline's store holds) is left as the fresh
+    // window has it: the page has no other way to that symbol than the runtime's.
+    function builtinChanges(realm) {
+      const prop = (object, key) => {
+        const desc = object.getOwnPropertyDescriptor(key);
+        const flags = (desc.writable ? 1 : 0) | (desc.enumerable ? 2 : 0) | (desc.configurable ? 4 : 0);
+        if (typeof key === "string" && key.length > limits.name) throw new Error("built-in property name too long");
+        const saved = typeof key === "symbol" ? symbolValue(key) : key;
+        if ("value" in desc) return [saved, "d", value(desc.value), flags];
+        return [saved, "a", value(desc.get), value(desc.set), flags];
+      };
+      const out = realm.changed.map(({ object, path, typesOnly }) => {
+        const props = object.getOwnPropertyNames().concat(object.getOwnPropertySymbols().filter(key => !realm.symbols.includes(key)))
+          .map(key => prop(object, key));
+        const change = { path, props, proto: value(object.proto), extensible: object.isExtensible() };
+        if (typesOnly) change.types = true;
+        return change;
+      });
+      if (realm.windowChanged.length) {
+        const present = realm.windowChanged.filter(name => realm.global.getOwnPropertyDescriptor(name));
+        out.push({ path: ["%Window%"], props: present.map(name => prop(realm.global, name)),
+          deleted: realm.windowChanged.filter(name => !present.includes(name)) });
+      }
+      if (out.length > limits.entries) throw new Error("too many changed built-ins");
+      return out;
+    }
     // (task 1db3e) the modules, whose exports are roots
     const modules = captureModules();
     const { timers, runtimeTasks, webTasks } = captureTimers();
@@ -4075,13 +4128,13 @@
     // (task 5da5c) each frame window's own state, and its bootstrap as restore checks it
     const frames = realms.slice(1).map(realm => ({ globals: realm.globals, lexicals: realm.lexicals, runtime: realm.runtime,
       clock: realm.clock, tables: realm.tables, selection: realm.selectionState, url: realm.frameURL, name: realm.name,
-      history: realm.history, focus: realm.focus,
+      history: realm.history, focus: realm.focus, builtins: realm.builtins,
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     const shapes = compact(records);
     return {
       graph: { records, shapes, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
         resizeObservers, intersectionObservers, webTasks, animations,
-        frames, name: realms[0].name, history: realms[0].history, focus: realms[0].focus, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
+        frames, name: realms[0].name, history: realms[0].history, builtins: realms[0].builtins, focus: realms[0].focus, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,

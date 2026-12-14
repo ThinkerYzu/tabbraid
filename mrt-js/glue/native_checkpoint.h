@@ -663,6 +663,37 @@ static bool DebuggerGlobal_checkpointRealmOf(JSContext* cx, unsigned argc, JS::V
   return true;
 }
 
+// checkpointStore(global, create) in the debugger global (task 15e1b): the array the checkpoint
+// baseline keeps in a window's or worker's global, `global` (a wrapper of it), wrapped into the
+// debugger's compartment; undefined when it has none. With `create`, a new empty array of the
+// global's own compartment replaces it first. The baseline fills it with the bootstrap's objects, its
+// paths and property lines (src/checkpoint/baseline.js); only primitives and objects of that
+// compartment go in, so it holds nothing of the debugger realm's. It is kept in a reserved slot of the
+// global, out of the page's reach, for the life of the global.
+static bool DebuggerGlobal_checkpointStore(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* global = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (global) global = js::ToWindowIfWindowProxy(global);
+  if (!global || (JS::GetClass(global) != &kGlobalClass && !IsWorkerGlobalObject(global))) {
+    JS_ReportErrorASCII(cx, "checkpointStore: not a window or worker global");
+    return false;
+  }
+  JS::RootedObject g(cx, global);
+  if (JS::ToBoolean(args.get(1))) {
+    JS::RootedObject array(cx);
+    {
+      JSAutoRealm ar(cx, g);
+      array = JS::NewArrayObject(cx, 0);
+      if (!array) return false;
+    }
+    JS::SetReservedSlot(g, SLOT_CHECKPOINT_BASELINE, JS::ObjectValue(*array));
+  }
+  JS::RootedValue v(cx, JS::GetReservedSlot(g, SLOT_CHECKPOINT_BASELINE));
+  if (!JS_WrapValue(cx, &v)) return false;
+  args.rval().set(v);
+  return true;
+}
+
 // checkpointWindows() in the debugger global: the frame windows' globals, in realm order (realm i + 1
 // is element i), wrapped into the debugger's compartment. Reads only.
 static bool DebuggerGlobal_checkpointWindows(JSContext* cx, unsigned argc, JS::Value* vp) {

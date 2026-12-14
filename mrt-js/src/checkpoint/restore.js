@@ -26,7 +26,8 @@
 // their listeners again, and the wrapper
 // cache keeps what the source's kept; the window's Selection gets its saved slots; its session
 // history is put back (task 0f663); the page's timers are queued again (task e39c6); the event
-// handler tables are staged for tables.js.
+// handler tables are staged for tables.js. Last of all (task 15e1b), the built-ins the page changed
+// get the properties, prototypes and extensibility it gave them, with every path resolved first.
 //
 // Module scripts (task 1db3e): after the program, each saved module is made again as a module whose
 // text restore.js writes (moduleText), compiled into the module map under its URL by
@@ -58,6 +59,9 @@
   const transfer = ArrayBuffer.prototype.transfer;
   const resize = ArrayBuffer.prototype.resize;
   const construct = Reflect.construct;
+  const { deleteProperty, ownKeys } = Reflect;
+  const keyFor = Symbol.keyFor;
+  const wellKnownSymbols = new Set(getOwnPropertyNames(Symbol).map(name => Symbol[name]).filter(v => typeof v === "symbol"));
   // The windows (task 5da5c): realm 0 this one, realm i + 1 frame window i (its WindowProxy), made
   // again by the Rust loader before this runs; each with its own natives, which make their objects in
   // its realm. A record names its realm when it is not 0.
@@ -107,13 +111,25 @@
     "cssRuleListHandler", "adoptedHandler"]) {
     hidden["%made." + name + "%"] = g => { const entry = g.__mrt.madeOnce[name]; entry[1](); return entry[0](); };
   }
+  // (task 15e1b) each path resolved once: the page's changed built-ins are put back last, and a path
+  // names the object the fresh bootstrap has there
+  const resolvedPaths = new Map();
   function intrinsic(path, realm = 0) {
+    const key = (realm || 0) + JSON.stringify(path);
+    if (!resolvedPaths.has(key)) resolvedPaths.set(key, resolvePath(path, realm));
+    return resolvedPaths.get(key);
+  }
+  function resolvePath(path, realm = 0) {
     const g = realmGlobals[realm];
     if (!g) throw new Error("bad path");
     let object = path[0] in hidden ? hidden[path[0]](g) : getOwnPropertyDescriptor(g, path[0]).value;
     for (const segment of path.slice(1)) {
-      const desc = getOwnPropertyDescriptor(object, typeof segment === "string" ? segment : segment[1]);
-      object = typeof segment === "string" ? desc.value : desc[segment[0]];
+      // (task 15e1b) [part, name] with a part ending "@@": keyed by the well-known symbol `name`
+      const symbolKeyed = typeof segment !== "string" && segment[0].endsWith("@@");
+      const desc = getOwnPropertyDescriptor(object, typeof segment === "string" ? segment :
+        symbolKeyed ? makeSymbol[segment[1]] : segment[1]);
+      object = typeof segment === "string" ? desc.value : symbolKeyed ? desc[segment[0] === "@@" ? "value" : segment[0].slice(0, 3)] :
+        desc[segment[0]];
     }
     if (object === null || (typeof object !== "object" && typeof object !== "function")) throw new Error("bad path");
     return object;
@@ -930,7 +946,8 @@
   });
   // Each window's globals and global lexical bindings (task 5da5c: the frames' too), after its name,
   // set through its runtime's setter when it is not the one the window was made with.
-  const windowStates = [{ globals, lexicals, selection: graph.selection, name: graph.name, history: graph.history, focus: graph.focus }].concat(graph.frames || []);
+  const windowStates = [{ globals, lexicals, selection: graph.selection, name: graph.name, history: graph.history, focus: graph.focus,
+    builtins: graph.builtins }].concat(graph.frames || []);
   windowStates.forEach((state, realm) => {
     const g = realmGlobals[realm];
     if (typeof state.name === "string" && g.name !== state.name) g.name = state.name;
@@ -1158,4 +1175,54 @@
   defineProperty(globalThis, "checkpointCells", { value: cells, configurable: true });
   // (and on each frame window, for its own tables: task 5da5c)
   for (const g of realmGlobals.slice(1)) defineProperty(g, "checkpointCells", { value: cells, configurable: true });
+
+  // (task 15e1b) Last, the built-ins each window's page changed (capture.js builtinChanges), so the
+  // loader's own work above ran on the fresh bootstrap. Every target, key and value is resolved
+  // before any is changed: a value may be a built-in the page took off its place, which its path
+  // still names on the fresh page. A changed object gets exactly the saved own properties (a unique
+  // symbol's key the runtime made is left as it is; with `types`, a primitive the fresh window holds
+  // with the same type and flags is left too), then its prototype and extensibility; the window gets
+  // its changed seed properties, and loses those deleted.
+  const changes = [];
+  windowStates.forEach((state, realm) => {
+    for (const change of state.builtins) {
+      const window = change.path.length === 1 && change.path[0] === "%Window%";
+      const target = window ? realmGlobals[realm] : intrinsic(change.path, realm);
+      const props = change.props.map(([key, kind, a, b, flags]) => {
+        const f = kind === "d" ? b : flags;
+        const desc = { enumerable: !!(f & 2), configurable: !!(f & 4) };
+        if (kind === "d") {
+          desc.value = value(a);
+          desc.writable = !!(f & 1);
+        } else {
+          desc.get = value(a);
+          desc.set = value(b);
+        }
+        return [typeof key === "string" ? key : value(key), desc];
+      });
+      changes.push({ window, target, props, deleted: change.deleted, types: change.types === true,
+        proto: window ? undefined : value(change.proto), extensible: change.extensible });
+    }
+  });
+  const runtimeSymbol = key => typeof key === "symbol" && keyFor(key) === undefined && !wellKnownSymbols.has(key);
+  for (const { window, target, props, deleted, types: byType, proto, extensible } of changes) {
+    const saved = new Set(props.map(([key]) => key));
+    const gone = window ? deleted : ownKeys(target).filter(key => !saved.has(key) && !runtimeSymbol(key));
+    for (const key of gone) {
+      if (!deleteProperty(target, key)) throw new Error("bad built-in change");
+    }
+    for (const [key, desc] of props) {
+      if (byType && "value" in desc && (desc.value === null || (typeof desc.value !== "object" && typeof desc.value !== "function"))) {
+        const fresh = getOwnPropertyDescriptor(target, key);
+        if (fresh && "value" in fresh && typeof fresh.value === typeof desc.value && fresh.writable === desc.writable &&
+            fresh.enumerable === desc.enumerable && fresh.configurable === desc.configurable) {
+          continue;
+        }
+      }
+      defineProperty(target, key, desc);
+    }
+    if (window) continue;
+    if (getPrototypeOf(target) !== proto) setPrototypeOf(target, proto);
+    if (!extensible) preventExtensions(target);
+  }
 })
