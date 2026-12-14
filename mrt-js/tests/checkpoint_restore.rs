@@ -684,6 +684,13 @@ mod linux {
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 100, 50);
         assert_eq!(page.eval_string("remote.log.join('|')", "checkpoint-remote-verify"), REMOTE_LOG);
+        // the frame navigates (its runtime is closed, another opened, its WindowProxy kept), then is
+        // removed (closed again): the driver's log shows both
+        assert!(page.eval("document.getElementById('far').src = 'http://other.test/next.html';", "checkpoint-remote-verify"));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 300, 50);
+        assert_eq!(page.eval_string("String(document.getElementById('far').contentWindow === remote.held)", "checkpoint-remote-verify"), "true");
+        assert!(page.eval("document.getElementById('far').remove();", "checkpoint-remote-verify"));
     }
     /// What the remote frames fixture's page received after three exchanges.
     const REMOTE_LOG: &str = "load|from far {\"answer\":1} http://other.test true|from far {\"answer\":2} http://other.test true|\
@@ -2046,7 +2053,12 @@ mod linux {
             };
             // the page's message to its frame; the root window's answer to its embedder
             assert_eq!(summary(&source_sent), [r#"7/null:{"n":1}"#, r#""parent"/9:{"ask":1,"root":1,"same":true}"#]);
-            assert!(ops(&sent, "frameOpen").is_empty(), "a restore opens no frame");
+            // a restore opens no frame: the last one opened only the frame's next document, after it
+            // closed the restored one; then its removal closed that one
+            let opened: Vec<String> = ops(&sent, "frameOpen").iter().map(|r| r["url"].as_str().unwrap().to_string()).collect();
+            assert_eq!(opened, ["http://other.test/next.html"], "frames opened after the restore");
+            let closed: Vec<Option<u64>> = ops(&sent, "frameClose").iter().map(|r| r["to"].as_u64()).collect();
+            assert_eq!(closed, [Some(REMOTE_ID), Some(REMOTE_ID)], "frames closed after the restore");
             // after the last restore: the root window's answer to the message waiting at the save, then
             // the page's and the root window's next ones, the root window's count going on
             assert_eq!(summary(&sent), [r#""parent"/9:{"ask":2,"root":2,"same":true}"#, r#"7/null:{"n":3}"#,
