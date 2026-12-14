@@ -10858,6 +10858,11 @@ struct FixtureCensus {
   // The page's compartment. Objects of other compartments (the checkpoint writer's debugger realm;
   // the census refuses frames and workers) are counted under "other-compartment/<class>".
   JS::Compartment* page = nullptr;
+  // (task 64af4) the compartments of the page's other windows (a window of another origin has one of
+  // its own): their objects are the page's too, and a wrapper between two of them is counted as
+  // "WindowCrossCompartmentWrapper", which the engine makes again when a reference crosses
+  std::set<JS::Compartment*> windows;
+  bool PageCompartment(JS::Compartment* c) const { return c == page || windows.count(c); }
   // (task 1db3e) the module scripts' namespaces, engine proxies of the class "Proxy" too, which the
   // checkpoint's module entries make again: counted as "ModuleNamespace"
   std::set<JSObject*> namespaces;
@@ -10869,14 +10874,17 @@ struct FixtureCensus {
       std::string key(type, type + std::char_traits<char16_t>::length(type));
       if (const char* clasp = edge.referent.jsObjectClassName()) {
         JSObject* obj = edge.referent.is<JSObject>() ? edge.referent.as<JSObject>() : nullptr;
-        if (obj && page && JS::GetCompartment(obj) != page) key = "other-compartment";
+        if (obj && page && !PageCompartment(JS::GetCompartment(obj))) key = "other-compartment";
         key += '/';
         // The WindowProxy's class and cross-compartment wrappers are named "Proxy", as a page's
         // scripted proxies are: name them apart, so the checkpoint registry can tell them apart.
         if (obj && js::IsWindowProxy(obj)) {
           key += "WindowProxy";
         } else if (obj && js::IsCrossCompartmentWrapper(obj)) {
-          key += "CrossCompartmentWrapper";
+          JSObject* target = js::UncheckedUnwrap(obj, /* stopAtWindowProxy = */ false);
+          key += page && PageCompartment(JS::GetCompartment(obj)) && PageCompartment(JS::GetCompartment(target))
+                     ? "WindowCrossCompartmentWrapper"
+                     : "CrossCompartmentWrapper";
         } else if (obj && namespaces.count(obj)) {
           key += "ModuleNamespace";
         } else {
@@ -10890,17 +10898,16 @@ struct FixtureCensus {
 };
 }  // namespace
 
-// (task 5da5c) Why the page's frame windows refuse a checkpoint, or null when each is the open
-// window of a same-origin frame in this process, with a baseline recorded when it was made.
+// (task 5da5c) Why the page's frame windows refuse a checkpoint, or null when each is the window of
+// a frame in this process, with a baseline recorded when it was made. A window of another origin, in
+// a compartment of its own, is saved since task 64af4; a closed one since task 355af.
 static const char* CheckpointWindowsRefusal(MrtJs* js) {
-  JS::Compartment* page = JS::GetCompartment(*js->global);
   for (auto& w : js->windows) {
-    // (a closed frame window, which a page may hold: saved and closed again since task 355af)
     if (!w.frame) return "root-window";
-    if (JS::GetCompartment(*w.global) != page) return "cross-origin-window";
+    // (a window a navigation to another origin made, op 10, has no WindowProxy of its own: saved so,
+    // task 64af4)
     JSObject* proxy = js::ToWindowProxyIfWindow(*w.global);
-    if (proxy == *w.global) return "frame-without-window-proxy";
-    if (!js::GetProxyReservedSlot(proxy, 0).isUndefined()) return "remote-frame";
+    if (proxy != *w.global && !js::GetProxyReservedSlot(proxy, 0).isUndefined()) return "remote-frame";
     if (w.checkpointBaseline.empty()) return "frame-without-baseline";
   }
   return nullptr;
@@ -10940,7 +10947,8 @@ const char* mrt_js_checkpoint_window_eval(MrtJs* js, size_t realm, const char* s
 // stay valid until the window list changes.
 struct MrtCheckpointWindow {
   uint32_t doc, frame, initial_doc;
-  int32_t closed, secure, isolated;
+  // (proxy: the window has a WindowProxy of its own, as a frame's initial window has; task 64af4)
+  int32_t closed, secure, isolated, proxy;
   uint64_t creation;
   const char* origin;
   size_t origin_len;
@@ -10964,7 +10972,8 @@ int mrt_js_checkpoint_window(MrtJs* js, size_t i, MrtCheckpointWindow* out) {
     if (JS_GetProperty(cx, global, "crossOriginIsolated", &v)) isolated = JS::ToBoolean(v);
     JS_ClearPendingException(cx);
   }
-  *out = {w.doc, w.frame, w.initialDoc, w.closed, JS::GetIsSecureContext(realm) ? 1 : 0, isolated ? 1 : 0, w.creation,
+  int proxy = js::ToWindowProxyIfWindow(*w.global) != *w.global ? 1 : 0;
+  *out = {w.doc, w.frame, w.initialDoc, w.closed, JS::GetIsSecureContext(realm) ? 1 : 0, isolated ? 1 : 0, proxy, w.creation,
           origin.data(), origin.size(), w.checkpointBaseline.data(), w.checkpointBaseline.size()};
   return 1;
 }
@@ -10972,10 +10981,12 @@ int mrt_js_checkpoint_window(MrtJs* js, size_t i, MrtCheckpointWindow* out) {
 // (task 5da5c) Make frame `frame`'s window again on a restored page, as CreateFrameWindow made it: a
 // global of `origin` with its WindowProxy, made with the document it was made with (`initial_doc`,
 // in the restored arena), then given its current document `doc` as a same-origin navigation does
-// (op 6), without the navigation's load. The windows are made in their saved order, so their
-// creation numbers keep their order. Returns 0 when the arguments name no such nodes.
+// (op 6), without the navigation's load. Since task 64af4 a window a navigation to another origin
+// made (op 10) is made again without a WindowProxy (`proxy` 0), and every window gets its saved
+// creation number (such a window took its frame's first one, keeping its place in the frames).
+// Returns 0 when the arguments name no such nodes.
 int mrt_js_checkpoint_open_window(MrtJs* js, uint32_t doc, uint32_t initial_doc, uint32_t frame, const char* origin, size_t origin_len,
-                                  int secure, int isolated) {
+                                  int secure, int isolated, int proxy, uint64_t creation) {
   JSContext* cx = js->cx;
   if (js->worker || !frame || !doc || !initial_doc || mrt_dom_kind(js->host, doc) != KIND_DOCUMENT ||
       mrt_dom_kind(js->host, initial_doc) != KIND_DOCUMENT || !IsFrameElement(frame) || OpenWindowOfFrame(frame) ||
@@ -10985,13 +10996,16 @@ int mrt_js_checkpoint_open_window(MrtJs* js, uint32_t doc, uint32_t initial_doc,
   for (auto& w : js->windows)
     if (w.doc == doc || w.doc == initial_doc) return 0;
   std::string o(origin, origin_len);
-  JS::RootedObject global(cx, CreateWindowGlobal(cx, frame, initial_doc, o, secure, isolated, 300, 150, true));
+  if (!creation || creation > (uint64_t(1) << 40)) return 0;
+  JS::RootedObject global(cx, CreateWindowGlobal(cx, frame, initial_doc, o, secure, isolated, 300, 150, proxy != 0));
   if (!global) {
     JS_ClearPendingException(cx);
     return 0;
   }
   MrtJs::FrameWindow* w = FrameWindowOf(global);
   if (!w) return 0;
+  w->creation = creation;
+  js->windowsCreated = std::max(js->windowsCreated, creation);
   if (doc != initial_doc) {
     mrt_dom_window_document_changed(js->host, w->doc, doc);
     w->doc = doc;
@@ -11028,9 +11042,9 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
   if (!js->frames.empty()) {
     return reject("multiple-realms-or-worker");
   }
-  // Frame windows (task 5da5c): the open windows of same-origin frames, in the page's compartment,
-  // are saved; another origin's window, a closed one, a root window and a frame whose document runs
-  // in another process are not yet.
+  // Frame windows (task 5da5c): the windows of frames in this process are saved, of any origin
+  // (task 64af4) and closed ones (task 355af); a root window and a frame whose document runs in
+  // another process are not yet.
   if (const char* why = CheckpointWindowsRefusal(js)) return reject(why);
   if (js->errors || JS_IsExceptionPending(cx)) return reject("script-error");
   // Observers are saved (task e39c6) when nothing waits for delivery: no records, transient
@@ -11082,6 +11096,7 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
   // for every off-heap buffer, weak entry or native pointer field that a checkpoint must handle.
   FixtureCensus census;
   census.page = JS::GetCompartment(*js->global);
+  for (auto& w : js->windows) census.windows.insert(JS::GetCompartment(*w.global));
   // (a module's namespace, made once and kept in its record's reserved slot 2,
   // ModuleObject::NamespaceSlot; undefined until made)
   auto addNamespace = [&](ModuleScript* ms) {
@@ -11281,7 +11296,9 @@ int mrt_js_checkpoint_stage_natives(MrtJs* js) {
   JSAutoRealm realm(cx, *js->global);
   JS::RootedValueVector list(cx);
   for (auto& w : js->windows) {
-    if (!list.append(JS::ObjectValue(*js::ToWindowProxyIfWindow(*w.global)))) return 0;
+    // (a window of another origin is of another compartment, task 64af4: wrapped into the page's)
+    JS::RootedValue win(cx, JS::ObjectValue(*js::ToWindowProxyIfWindow(*w.global)));
+    if (!JS_WrapValue(cx, &win) || !list.append(win)) return 0;
   }
   JS::RootedObject array(cx, JS::NewArrayObject(cx, list));
   JS::RootedValue value(cx);

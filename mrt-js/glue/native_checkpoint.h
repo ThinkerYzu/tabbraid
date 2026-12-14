@@ -311,7 +311,10 @@ static bool DebuggerGlobal_nativeState(JSContext* cx, unsigned argc, JS::Value* 
   MrtJs* js = tJs;
   JS::RootedObject obj(cx, CheckpointPageObject(args.get(0)));
   args.rval().setNull();
-  if (!obj || !js || JS::GetCompartment(obj) != JS::GetCompartment(*js->global)) return true;
+  // (an object of a window of another origin, in a compartment of its own, task 64af4)
+  JS::Realm* realm = obj ? JS::GetObjectRealmOrNull(obj) : nullptr;
+  JSObject* global = realm ? JS::GetRealmGlobalOrNull(realm) : nullptr;
+  if (!obj || !js || !global || CheckpointRealmOfWindow(global) < 0) return true;
   // (built in the page's realm, its values the page's; wrapped into the caller's at the end)
   JS::RootedObject out(cx);
   {
@@ -1357,6 +1360,8 @@ static bool CheckpointNatives_listeners(JSContext* cx, unsigned argc, JS::Value*
   if (!JS::GetArrayLength(cx, entries, &length)) return false;
   JS::RootedObject window(cx, js::ToWindowProxyIfWindow(js->global->get()));
   JSAutoRealm ar(cx, target);
+  // (a target of a window of another origin is of another compartment, task 64af4)
+  if (!JS_WrapObject(cx, &entries)) return false;
   if (!ListObjectOf(cx, target, true, &listObj)) return false;
   ListenerList* l = ListOf(listObj);
   if (!l->entries.empty() || !length) return CheckpointFail(cx, "listener list");

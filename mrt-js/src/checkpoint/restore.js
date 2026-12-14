@@ -113,6 +113,8 @@
     case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
       entry.worker ? g.__mrt.makeWorker(...entry.worker) : entry.sharedWorker ? g.__mrt.makeSharedWorker() :
       entry.nestedWorker ? g.__mrt.makeNestedWorker(...entry.nestedWorker) : new g.Object();
+    // (task 64af4) a window's cross-origin view of another window, as its bridge.js makes it
+    case types.view: return g.__mrt.windowView(realmGlobals[entry.target]);
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: {

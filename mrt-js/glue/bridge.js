@@ -4516,6 +4516,9 @@
   const windowMessageTask = (windowMessage, targetOrigin, callerOrigin, windowCaller) => () => {
     if (targetOrigin === "*" || targetOrigin === global.origin) global.__mrt.receiveMessage(windowMessage, callerOrigin, windowCaller);
   };
+  // (a message from a window of another origin of this runtime, task 64af4: its view's postMessage)
+  global.__mrt.queueWindowMessage = (env, targetOrigin, callerOrigin, caller) =>
+    global.__mrt.queueTask(windowMessageTask(env, targetOrigin, callerOrigin, caller));
   global.__mrt.windowMessageTask = (json, targetOrigin, callerOrigin, caller) => {
     const env = jsonParse(json);
     if (env === null || typeof env !== "object" || typeof targetOrigin !== "string" || typeof callerOrigin !== "string") {
@@ -13317,10 +13320,24 @@
   }
   // each view's window, for this window's own code (frames by name, the viewer's mirror)
   const viewTargets = share("crossOriginViewTargets", () => new WeakMap());
-  function crossOriginView(target) {
+  // (task 64af4) every view made, weakly, for a checkpoint: it saves each live one, as the census
+  // counts it
+  const viewRefs = share("crossOriginViewRefs", () => []);
+  const MakeWeakRef = WeakRef, derefView = WeakRef.prototype.deref;
+  function liveViews() {
+    const live = [];
+    let kept = 0;
+    for (let i = 0; i < viewRefs.length; i++) {
+      const view = viewRefs[i]();
+      if (view !== undefined) { viewRefs[kept++] = viewRefs[i]; live.push(view); }
+    }
+    viewRefs.length = kept;
+    return live;
+  }
+  function crossOriginView(viewedWindow) {
     const inProcessViews = viewsHere();
-    let view = inProcessViews.get(target);
-    if (view) return view;
+    let crossView = inProcessViews.get(viewedWindow);
+    if (crossView) return crossView;
     const methods = {
       // (the message's source is the window whose script called it, which may be another window of
       // this origin than the one that made the view)
@@ -13334,52 +13351,55 @@
           try { targetOrigin = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
         }
         const env = encodeMessage(message, list, "local");
-        // targetOrigin is checked when the message is dispatched (the target may have navigated)
-        target.__mrt.queueTask(() => {
-          if (targetOrigin === "*" || targetOrigin === target.origin) target.__mrt.receiveMessage(env, origin, from);
-        });
+        // targetOrigin is checked when the message is dispatched (the target may have navigated);
+        // the task is the target's own windowMessageTask, which a checkpoint saves (task 64af4)
+        viewedWindow.__mrt.queueWindowMessage(env, targetOrigin, origin, from);
       }, "postMessage", 1),
       close() {}, focus() {}, blur() {},
     };
     const location = crossOriginLocation(() => {});
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
     // then): a view taken before forwards to it
-    const reachable = () => __mrtWindows(12, target) !== view;
-    view = new Proxy(objectCreate(null), {
+    const reachable = () => __mrtWindows(12, viewedWindow) !== crossView;
+    crossView = new Proxy(objectCreate(null), {
       get(_, name) {
-        if (reachable()) return Reflect.get(target, name);
+        if (reachable()) return Reflect.get(viewedWindow, name);
         if (name in methods) return methods[name];
-        if (name === "closed") return __mrtWindows(5, target);
-        if (name === "length") return target.length;
-        if (name === "window" || name === "self" || name === "frames") return view;
-        if (name === "top") return __mrtWindows(11, target, true);
-        if (name === "parent") return __mrtWindows(11, target, false);
+        if (name === "closed") return __mrtWindows(5, viewedWindow);
+        if (name === "length") return viewedWindow.length;
+        if (name === "window" || name === "self" || name === "frames") return crossView;
+        if (name === "top") return __mrtWindows(11, viewedWindow, true);
+        if (name === "parent") return __mrtWindows(11, viewedWindow, false);
         if (name === "opener") return null;
         if (name === "location") return location;
         // its frames by index, while the index is below its length (CrossOriginGetOwnPropertyHelper)
         if (typeof name === "string" && /^(0|[1-9][0-9]*)$/.test(name)) {
-          const frame = __mrtWindows(13, target, Number(name));
+          const frame = __mrtWindows(13, viewedWindow, Number(name));
           if (frame !== undefined) return frame;
         }
         if (name === "then" || typeof name === "symbol") return undefined;
         // its frames by name (CrossOriginGetOwnPropertyHelper's child navigable target names)
-        const child = typeof name === "string" ? target.__mrt.namedFrame(name) : undefined;
+        const child = typeof name === "string" ? viewedWindow.__mrt.namedFrame(name) : undefined;
         if (child !== undefined) return asSeenHere(child);
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       set(_, name, value) {
-        if (reachable()) return Reflect.set(target, name, value);
+        if (reachable()) return Reflect.set(viewedWindow, name, value);
         if (name === "location") return true;
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       has(_, name) {
-        if (reachable()) return name in target;
-        return CROSS_ORIGIN_ALLOWED.has(name) || (typeof name === "string" && target.__mrt.namedFrame(name) !== undefined);
+        if (reachable()) return name in viewedWindow;
+        return CROSS_ORIGIN_ALLOWED.has(name) || (typeof name === "string" && viewedWindow.__mrt.namedFrame(name) !== undefined);
       },
     });
-    inProcessViews.set(target, view);
-    viewTargets.set(view, target);
-    return view;
+    inProcessViews.set(viewedWindow, crossView);
+    viewTargets.set(crossView, viewedWindow);
+    // (each window's own WeakRef, read by its own deref: the list is shared by windows of other
+    // compartments)
+    const ref = new MakeWeakRef(crossView);
+    viewRefs.push(() => reflectApply(derefView, ref, []));
+    return crossView;
   }
   // ---- frames by name (window[name], HTML's document-tree child navigable target name property set) ----
   //
@@ -13711,6 +13731,11 @@
       global.__mrt.takeStep({ ok: { messages: list.map(m => objectAssign({}, m, { time: now })) } });
     },
     crossOriginView,
+    // (task 64af4) for the checkpoint writer and loader: the window a view of this runtime shows
+    // (undefined for any other object), and this window's view of a window of this runtime
+    crossOriginViewTarget: view => viewTargets.get(view),
+    liveCrossOriginViews: () => liveViews(),
+    windowView: win => __mrtWindows(12, win),
     // a message from another window of this runtime, as a task of this window: its source this
     // window's view of the sender
     // (its ports made in this window's realm)

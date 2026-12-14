@@ -38,7 +38,10 @@
 //! A window records its own baseline when it is made on a prepared page; the writer checks each
 //! window's globals, bootstrap and runtime state against its own, and saves each object with the
 //! realm that made it. Restore makes each frame's window again for its frame element, with the
-//! document it was made with and then its current one, before the graph.
+//! document it was made with and then its current one, before the graph. Since task 64af4 a frame
+//! window may be of another origin of the page's site, or opaque (a data: URL), in a compartment of
+//! its own: the walk follows a wrapper between two windows' compartments to the object it wraps, and
+//! saves a window's cross-origin view of another window as a record its viewer makes again.
 
 use crate::Page;
 use crate::mrt_style::mrt_dom::Dom;
@@ -50,9 +53,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 22;
+pub const FORMAT_VERSION: u64 = 23;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 17;
+pub const REGISTRY_VERSION: u64 = 18;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -172,6 +175,20 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // interfaces, animation event prototypes, histories, storage, screen and report windows,
     // external objects and scheduler globals.
     ("prelude.js realms", "rebuild"),
+    // (task 64af4) the cross-origin views of windows of this runtime: a view the page holds is a
+    // record, made again by its viewer's windowView, which fills these tables again
+    ("bridge.js sharedViews", "rebuild"),
+    ("bridge.js ownViews", "rebuild"),
+    ("bridge.js viewTargets", "rebuild"),
+    ("bridge.js shared.crossOriginViews", "rebuild"),
+    ("bridge.js shared.crossOriginViewTargets", "rebuild"),
+    ("bridge.js viewRefs", "rebuild"),
+    ("bridge.js shared.crossOriginViewRefs", "rebuild"),
+    // (the bindings of a view's own closures: its window and itself, a saved record)
+    ("bridge.js viewedWindow", "rebuild"),
+    ("bridge.js crossView", "rebuild"),
+    // (task 64af4) the driver's answers of each origin's site, asked again of the restoring driver
+    ("bridge.js shared.sites", "rebuild"),
     ("bridge.js shared.realms", "rebuild"),
     ("prelude.js realmCount", "rebuild"),
     ("bridge.js shared.realmCount", "rebuild"),
@@ -381,6 +398,10 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     ("bridge.js pageURL", "frameURL"),
     ("bridge.js principalURL", "rebuild"),
     ("bridge.js loadGeneration", "save"),
+    // (task 64af4) a window of another origin: the driver's context its requests are served in, and
+    // whether an ancestor is of another site (setBridgeContext)
+    ("bridge.js bridgeContext", "save"),
+    ("bridge.js foreignAncestor", "save"),
 ];
 
 /// The most frame windows an image may have (task 5da5c).
@@ -685,6 +706,10 @@ pub mod types {
     /// An Array or String Iterator (task ad7a0): "array" with its item kind, target (null when done)
     /// and next index, or "string" with its string and next index; object fields.
     pub const LIST_ITERATOR: u16 = 73;
+    /// (task 64af4) A window's cross-origin view of another window of this runtime (bridge.js's
+    /// crossOriginView proxy): the viewer is the record's realm, `target` the realm of the window it
+    /// shows. Made again by the viewer's bridge.js (windowView), as the C++ layer asks for it.
+    pub const CROSS_ORIGIN_VIEW: u16 = 75;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -742,6 +767,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::WEAK_REF, "WeakRef", false, Policy::Save),
     entry(types::REVOKE, "RevokeFunction", false, Policy::Save),
     entry(types::LIST_ITERATOR, "ListIterator", false, Policy::Save),
+    // (task 64af4) a cross-origin view, a scripted Proxy of the runtime's, counted as "Proxy"
+    entry(types::CROSS_ORIGIN_VIEW, "CrossOriginView", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -767,9 +794,13 @@ pub const REGISTRY: &[TypeEntry] = &[
     // A scripted Proxy (task a6bb2) the walk reaches is saved; any other (the runtime's: a sheet's
     // cssRules, the mirror's) refuses the page in the census (task cdad1).
     entry(types::PROXY, "Proxy", true, Policy::Save),
-    // A page-compartment wrapper of another compartment's object. The census counts the writer's
-    // debugger realm apart and refuses other origins' frames and workers, so one here is unexpected.
-    reject(59, "CrossCompartmentWrapper", "cross-realm reference (task 355af)"),
+    // A page-compartment wrapper of an object of no window's compartment. The census counts the
+    // writer's debugger realm and workers apart, so one here is unexpected.
+    reject(59, "CrossCompartmentWrapper", "cross-realm reference (task 64af4)"),
+    // (task 64af4) a wrapper in one window's compartment of an object of another window's (a window
+    // of another origin has a compartment of its own). The writer saves the object it wraps; the
+    // engine makes the wrapper again when the restored reference crosses.
+    rebuild(74, "WindowCrossCompartmentWrapper", None),
     rebuild(18, "RealmBindings", Some(1)),
     // The window's registry; its definitions are the graph's `customElements` (task e39c6). Reactions
     // waiting refuse the page in the census (custom-element-reactions).
@@ -1093,6 +1124,7 @@ fn record_types() -> Value {
     // (task a6bb2; apart, for the json! macro's recursion limit)
     let builtins = json!({
         "proxy": types::PROXY,
+        "view": types::CROSS_ORIGIN_VIEW,
         "symbol": types::SYMBOL,
         "typed": types::TYPED_ARRAY,
         "dataView": types::DATA_VIEW,
@@ -1246,7 +1278,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
         "windows": windows.iter().zip(&captured.window_hashes).map(|(w, hash)| json!({
             "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
-            "isolated": w.isolated, "base": hash, "closed": w.closed,
+            "isolated": w.isolated, "base": hash, "closed": w.closed, "proxy": w.proxy, "creation": w.creation,
         })).collect::<Vec<_>>(),
         // (task 355af) the live workers by id, each with what started it and its own state; the
         // length of the page's worker list, whose ended ids stay taken
@@ -1721,7 +1753,10 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
             closed: w["closed"].as_bool().ok_or(Rejected("invalid image"))?,
             secure: w["secure"].as_bool().ok_or(Rejected("invalid image"))?,
             isolated: w["isolated"].as_bool().ok_or(Rejected("invalid image"))?,
-            creation: 0,
+            // (task 64af4) a window a navigation to another origin made has no WindowProxy of its own
+            // and keeps its frame's creation number; the C++ side bounds it
+            proxy: w["proxy"].as_bool().ok_or(Rejected("invalid image"))?,
+            creation: w["creation"].as_u64().filter(|&n| n > 0).ok_or(Rejected("invalid image"))?,
             origin: w["origin"].as_str().filter(|o| !o.is_empty() && o.len() <= MAX_NAME_BYTES).ok_or(Rejected("invalid image"))?.to_string(),
             baseline: String::new(),
         };
@@ -2658,6 +2693,13 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         }
                     }
                     _ => return Err(invalid()),
+                }
+            }
+            // (task 64af4) a view of another window: a realm of the image, not the viewer's
+            types::CROSS_ORIGIN_VIEW => {
+                let target = record["target"].as_u64().filter(|&t| t <= frame_count).ok_or_else(invalid)?;
+                if target == realm_of(&record["realm"])? {
+                    return Err(invalid());
                 }
             }
             // JS built-ins (task a6bb2)

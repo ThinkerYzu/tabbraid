@@ -84,7 +84,7 @@ struct MrtCheckpointWindow;
 int mrt_js_checkpoint_window(MrtJs* js, size_t i, struct MrtCheckpointWindow* out);
 const char* mrt_js_checkpoint_window_eval(MrtJs* js, size_t realm, const char* src, size_t len, size_t* out_len);
 int mrt_js_checkpoint_open_window(MrtJs* js, uint32_t doc, uint32_t initial_doc, uint32_t frame, const char* origin, size_t origin_len,
-                                  int secure, int isolated);
+                                  int secure, int isolated, int proxy, uint64_t creation);
 int mrt_js_checkpoint_close_window(MrtJs* js, size_t i);
 // A test aid: define checkpointFixtureMember(interface, name), a node member's unattached functions.
 int mrt_js_checkpoint_fixture_members(MrtJs* js);

@@ -350,6 +350,18 @@
       return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
     })();
     // (task 355af) a Worker's state: bridge.js's workerState
+    // (task 64af4) the window a cross-origin view shows: bridge.js's crossOriginViewTarget (its
+    // table is the runtime's, shared by every window)
+    const viewTargetRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "crossOriginViewTarget") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
+    })();
+    const liveViewsRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "liveCrossOriginViews") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
+    })();
     const workerStateRaw = (() => {
       const mrt = own(global, "__mrt");
       const fn = mrt instanceof Debugger.Object ? own(mrt, "workerState") : undefined;
@@ -523,6 +535,29 @@
       if (object.class === "Window" || object.class === "Proxy") {
         const native = nativeOf(object);
         if (native && native.kind === "window") return windowValue(native.realm);
+      }
+      // (task 64af4) a window's cross-origin view of another window of this runtime: made again by
+      // the viewer's bridge.js
+      if (object.isProxy && viewTargetRaw) {
+        const target = viewTargetRaw(object.unsafeDereference());
+        if (target !== undefined) {
+          const index = checkpointRealmOf(target);
+          if (!realms[index]) throw new Error("view of a window not saved (task " + spec.tasks.frames + ")");
+          // (and its cross-origin Location, a proxy its closures hold, made again with it)
+          counted("Proxy");
+          counted("Proxy");
+          const id = add({ type: types.view, target: index });
+          ids.set(object, id);
+          const realm = realmOf(object);
+          if (realm.index) records[id].realm = realm.index;
+          return ["r", id];
+        }
+      }
+      // (task 64af4) a wrapper in one window's compartment of another window's object: that object,
+      // which the engine wraps again when the restored reference crosses
+      if (!object.isProxy) {
+        const unwrapped = object.unwrap();
+        if (unwrapped && unwrapped !== object) return value(unwrapped);
       }
       // the window's Selection (bridge.js's, made again by loading it; task 67c73): its state is the
       // graph's `selection`
@@ -2285,7 +2320,10 @@
       // plain data, its caller a window of the page)
       const windowScope = spec.worker ? null : env.find("windowMessage");
       if (windowScope) {
-        const message = windowScope.getVariable("windowMessage");
+        // (from a window of another origin, task 64af4: the envelope and the caller are wrappers of
+        // the sender's compartment)
+        const unwrap = v => v instanceof Debugger.Object && !v.isProxy && v.unwrap() ? v.unwrap() : v;
+        const message = unwrap(windowScope.getVariable("windowMessage"));
         const caller = windowScope.getVariable("windowCaller");
         const targetOrigin = windowScope.getVariable("targetOrigin");
         const callerOrigin = windowScope.getVariable("callerOrigin");
@@ -2339,8 +2377,11 @@
         if (typeof v !== "number" || !Number.isFinite(v) || v < 0) throw new Error("timer field");
         return v;
       };
-      for (const [id, t] of entries) {
-        if (!(t instanceof Debugger.Object)) throw new Error("timer");
+      for (const [id, entry] of entries) {
+        if (!(entry instanceof Debugger.Object)) throw new Error("timer");
+        // (a timer of a window of another origin, task 64af4: the queue the windows share holds it
+        // through a wrapper of its compartment)
+        const t = entry.isProxy ? entry : entry.unwrap() || entry;
         const field = name => own(t, name);
         const callback = field("callback");
         if (field("networkPoll")) throw new Error(spec.runtime.rules["prelude.js timers[].networkPoll"].slice(5));
@@ -2576,6 +2617,9 @@
         throw new Error("port routes");
       }
     }
+    // (task 64af4) every live cross-origin view, held by the page or only by the runtime's tables:
+    // the census counts each, and the loader makes each again
+    if (liveViewsRaw) for (const view of Array.from(liveViewsRaw())) reference(debuggee(view));
     // Each window's roots (task 5da5c: the frames' too): its listeners, the globals and global lexical
     // bindings its page added, and its runtime's tables keyed by nodes.
     for (const realm of realms) {

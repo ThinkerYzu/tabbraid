@@ -57,6 +57,12 @@ mod linux {
     const FRAMES_CHECK: &str = include_str!("checkpoint/frames_check.js");
     const WORKERS: &str = include_str!("checkpoint/workers.js");
     const WORKERS_CHECK: &str = include_str!("checkpoint/workers_check.js");
+    /// The other-origin frames fixture (task 64af4): its setup, and the document the test's driver
+    /// gives its same-site frame of another origin (frameContext).
+    const XORIGIN: &str = include_str!("checkpoint/xorigin.js");
+    const ALPHA_URL: &str = "http://localhost:8001/alpha.html";
+    const ALPHA_HTML: &str = "<!doctype html><p>alpha</p><script>var count = 0, seen = []; const up = parent;\
+         addEventListener('message', e => { seen.push(e.data); e.source.postMessage('alpha:' + (++count) + ':' + (up === e.source) + ':' + e.origin, e.origin); });</script>";
     /// The frames fixture's document (task 5da5c): its frames are made by script.
     const FRAMES_HTML: &str = "<!doctype html><body><h1>frames</h1></body>";
     /// The history fixture's document and scripts (task 0f663).
@@ -603,6 +609,43 @@ mod linux {
         page
     }
 
+    /// The other-origin frames fixture (task 64af4) on a bridge page (`run_driven`): its frames loaded
+    /// and armed, one exchange with each, then a message to each not delivered at the save.
+    fn xorigin_fixture() -> Page {
+        let mut page = Page::new(Dom::parse(FRAMES_HTML));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(XORIGIN, "xorigin.js"));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 300, 50);
+        assert!(page.eval("xorigin.arm(); xorigin.check(); xorigin.ask(1);", "xorigin.js"));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert!(page.eval("xorigin.ask(2);", "xorigin.js"));
+        page
+    }
+
+    /// Check the other-origin frames fixture (task 64af4): the views' identity, origin checks and named
+    /// access; with `last`, the messages waiting at the save delivered once, then one more exchange.
+    fn verify_xorigin(page: &mut Page, last: bool) {
+        assert!(page.eval("xorigin.check();", "checkpoint-xorigin-verify"), "xorigin check failed");
+        if !last {
+            return;
+        }
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert!(page.eval("xorigin.ask(3);", "checkpoint-xorigin-verify"));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 100, 50);
+        assert_eq!(page.eval_string("xorigin.log.join('|')", "checkpoint-xorigin-verify"), XORIGIN_LOG);
+    }
+    /// What the other-origin frames fixture's page received after three exchanges.
+    const XORIGIN_LOG: &str = "from alpha alpha:1:true:http://localhost:8000 http://localhost:8001|from opaque opaque:1 null|\
+         from alpha alpha:2:true:http://localhost:8000 http://localhost:8001|from opaque opaque:1,2 null|\
+         from alpha alpha:3:true:http://localhost:8000 http://localhost:8001|from opaque opaque:1,2,3 null";
+
     /// The workers fixture (task 355af) on a bridge page (`run_driven`): its document loaded, then
     /// workers.js run, its worker's first message received, and one exchange with it.
     fn workers_fixture() -> Page {
@@ -1049,6 +1092,14 @@ mod linux {
     fn driver_reply(request: &Value, env: &Value) -> Value {
         match (request["op"].as_str(), request["call"].as_str()) {
             (Some("env"), _) => json!({ "ok": env }),
+            // (task 64af4) the other-origin frames fixture's same-site frame, and its data: frame
+            (Some("site"), _) if request["url"].as_str().is_some_and(|url| url.starts_with("http://localhost:")) => json!({ "ok": "http://localhost" }),
+            (Some("frameContext"), _) if request["url"] == ALPHA_URL => json!({ "ok": { "ctx": "mrt-ctx-0", "url": ALPHA_URL,
+                "body": ALPHA_HTML, "type": "text/html", "origin": "http://localhost:8001", "secure": false, "isolated": false } }),
+            (Some("fetch"), None) if request["url"].as_str().is_some_and(|url| url.starts_with("data:text/html,")) => {
+                let body = &request["url"].as_str().unwrap()["data:text/html,".len()..];
+                json!({ "ok": { "status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": body } })
+            }
             (Some("fetch"), Some("start" | "poll")) => json!({ "ok": { "job": 1 } }),
             (Some("ws"), Some("open")) => json!({ "ok": { "id": 1, "url": request["url"], "events": [] } }),
             (Some("ws"), Some("poll")) => json!({ "ok": {} }),
@@ -1571,6 +1622,16 @@ mod linux {
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
     /// restored page there after one click.
     fn verify_restored(page: &mut Page, recapture: Option<&Path>) -> [usize; 4] {
+        if page.eval_number("typeof xorigin === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_xorigin(page, false);
+            page.checkpoint_census(true).expect("minor GC census");
+            page.shrink_gc();
+            verify_xorigin(page, recapture.is_none());
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("xorigin recapture");
+            }
+            return [0; 4];
+        }
         if page.eval_number("typeof handlers === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             verify_handlers(page, false);
             // The census runs a minor collection; the shrinking full GC compacts.
@@ -1858,6 +1919,7 @@ mod linux {
         std::fs::create_dir(&dir).unwrap();
         let dir = TestDir(dir);
         let checkpoint = dir.0.join("state.json");
+
         let run = |mode: &str, path: &Path, recapture: Option<&Path>| {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([OsStr::new(mode), path.as_os_str()])
@@ -1872,6 +1934,63 @@ mod linux {
         let restored = |output: String| -> [usize; 4] {
             serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
         };
+        // Frames of other origins in this runtime (task 64af4) across two fresh-process restores.
+        // CHECKPOINT_ONLY=xorigin runs only this part.
+        {
+            let first = dir.0.join("xorigin.json");
+            let next = dir.0.join("xorigin-next.json");
+            let line = run_driven("capture-bridge-xorigin", &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
+            let restored = run_driven("restore", &first, Some(&next));
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let restored = run_driven("restore", &next, None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            // the frames' initial windows, closed when their documents of other origins came, then
+            // those windows: of their own origins, with no WindowProxy of their own, in their frames'
+            // places
+            let windows = image["windows"].as_array().unwrap();
+            let summary: Vec<(bool, bool, &str, u64)> = windows.iter()
+                .map(|w| (w["closed"] == true, w["proxy"] == true, w["origin"].as_str().unwrap(), w["creation"].as_u64().unwrap()))
+                .collect();
+            assert_eq!(summary[2..], [(false, false, "http://localhost:8001", 1), (false, false, "null", 2)], "other-origin windows");
+            assert!(summary[..2].iter().all(|w| w.0 && w.1), "initial windows");
+            let records = image["graph"]["records"].as_array().unwrap();
+            // four views: the page's of each frame, each frame's of the page
+            let views: Vec<(u64, u64)> = records.iter().filter(|r| r["type"] == checkpoint::types::CROSS_ORIGIN_VIEW)
+                .map(|r| (r["realm"].as_u64().unwrap_or(0), r["target"].as_u64().unwrap())).collect();
+            assert_eq!(views.len(), 4, "views");
+            for pair in [(0, 3), (0, 4), (3, 0), (4, 0)] {
+                assert!(views.contains(&pair), "view {pair:?}");
+            }
+            // the two messages not delivered at the save, one in each frame
+            let timers = image["graph"]["timers"]["list"].as_array().unwrap();
+            let mut messages: Vec<u64> = timers.iter().filter(|t| t[1]["kind"] == "windowMessage").map(|t| t[1]["realm"].as_u64().unwrap()).collect();
+            messages.sort();
+            assert_eq!(messages, [3, 4], "window messages");
+            println!("fresh-process other-origin frames checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // Changed views and windows are refused.
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                *image.pointer_mut(pointer).unwrap() = value;
+                let path = dir.0.join("xorigin-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                // (refused before the bridge loads: it asks the driver nothing)
+                let line = run("restore", &path, None);
+                line.lines().last().unwrap_or_default().trim().to_string()
+            };
+            let view = records.iter().position(|r| r["type"] == checkpoint::types::CROSS_ORIGIN_VIEW && r["realm"] == 3).unwrap();
+            // a view of its own window, of a realm past the image's, of no realm
+            assert_eq!(changed(&format!("/graph/records/{view}/target"), json!(3)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{view}/target"), json!(5)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{view}/target"), json!("0")), "invalid graph");
+            // a window with no creation number, or none for its WindowProxy
+            assert_eq!(changed("/windows/2/creation", json!(0)), "invalid image");
+            assert_eq!(changed("/windows/2/proxy", Value::Null), "invalid image");
+        }
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("xorigin") {
+            return;
+        }
         // The runtime's interfaces written in JS (task b7da4) across two fresh-process restores, on a
         // bridge page: groups made on first use, made again by the loader.
         {
@@ -3151,6 +3270,17 @@ mod linux {
                 let mut page = workers_fixture();
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("workers save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-xorigin") => {
+                let mut page = xorigin_fixture();
+                if std::env::var_os("XORIGIN_SOURCE").is_some() {
+                    verify_xorigin(&mut page, true);
+                }
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("xorigin save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
