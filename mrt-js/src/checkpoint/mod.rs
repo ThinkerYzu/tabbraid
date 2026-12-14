@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 37;
+pub const REGISTRY_VERSION: u64 = 38;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -331,6 +331,18 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js settleTaskValue", "timers"),
     ("bridge.js callTaskCallback", "timers"),
     ("bridge.js callTaskArgs", "timers"),
+    // (task 3c5e4) the scopes of bridge.js's imageEventTask, detailsToggleTask and
+    // selectionChangeTask (kinds image, toggle, selectionchange); a details element's pending toggle
+    // and a text control's pending selectionchange, put back by those tasks when they are made again
+    ("bridge.js imageTaskElement", "timers"),
+    ("bridge.js imageTaskRequest", "timers"),
+    ("bridge.js imageTaskType", "timers"),
+    ("bridge.js toggleTaskDetails", "timers"),
+    ("bridge.js toggleTaskTracker", "timers"),
+    ("bridge.js toggleTaskNewState", "timers"),
+    ("bridge.js selectionTaskElement", "timers"),
+    ("bridge.js detailsToggles", "timers"),
+    ("bridge.js selectionChangePending", "timers"),
     ("bridge.js webTaskState", "timers"),
     ("bridge.js webTaskResolve", "timers"),
     ("bridge.js webTaskReject", "timers"),
@@ -552,6 +564,12 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (a FileReader's state: its ready state, result or error; one reading refuses the page for its
     // pending task)
     ("bridge.js fileReaderStates", "objects"),
+    // (task 3c5e4) an image element's requests (current and pending: url, status, size), its queued
+    // image task's flags and its decode generation, by element; the requests are records, so a
+    // saved load or error task (kind image) still names the current one. A decode() waiting holds the
+    // promise's resolving functions, refused by the pending-promise check.
+    ("bridge.js imageStates", "objects"),
+    ("bridge.js shared.imageStates", "objects"),
     // (task cdad1) a MediaQueryList's query; a document's FontFaceSet ([SameObject]), by document, and
     // each set's document
     ("bridge.js mediaQueryStates", "objects"),
@@ -4316,6 +4334,38 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     || !no_callback
                     || saved["every"] != 0
                 {
+                    return Err(invalid());
+                }
+            }
+            // (task 3c5e4) an image's load or error: [element, its request (a record), type]; a details
+            // toggle: [details, old state, new state]; a text control's selectionchange: [element]
+            Some("image") => {
+                let i = saved["image"].as_array().filter(|i| i.len() == 3).ok_or_else(invalid)?;
+                let node = |v: &Value| -> Result<(), Error> {
+                    let r = v.as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                    reference(&r[1], &|t| t == types::NODE).map(|_| ())
+                };
+                node(&i[0])?;
+                let r = i[1].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|_| true)?;
+                if !matches!(i[2].as_str(), Some("load" | "error")) || !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            Some("toggle") => {
+                let t = saved["toggle"].as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
+                let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|t| t == types::NODE)?;
+                let state = |v: &Value| matches!(v.as_str(), Some("open" | "closed"));
+                if !state(&t[1]) || !state(&t[2]) || !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            Some("selectionchange") => {
+                let t = saved["selectionchange"].as_array().filter(|t| t.len() == 1).ok_or_else(invalid)?;
+                let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|t| t == types::NODE)?;
+                if !no_callback || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

@@ -170,6 +170,25 @@ var interfacesFixture = (() => {
     navigator.mediaCapabilities.decodingInfo({ type: "file", audio: { contentType: "audio/ogg; codecs=vorbis" } })
       .then(info => runtimeLog.push("decodingInfo " + typeof info.supported));
     canvas.toBlob(blob => runtimeLog.push("toBlob " + blob));
+    // (task 3c5e4) an image's error for its current request; a details toggle whose first task a
+    // second click dropped (the old state kept); a text control's selectionchange (queued by the
+    // value setter) and select. The image's task is queued last, after a microtask.
+    const brokenImage = document.createElement("img");
+    document.body.append(brokenImage);
+    brokenImage.addEventListener("error", e => runtimeLog.push("image error " + e.isTrusted + " " + brokenImage.complete));
+    brokenImage.src = "";
+    const details = document.createElement("details");
+    details.innerHTML = "<summary>more</summary>";
+    document.body.append(details);
+    details.addEventListener("toggle", e => runtimeLog.push("toggle " + e.oldState + " " + e.newState + " " + e.constructor.name));
+    details.firstChild.click();
+    details.firstChild.click();
+    const field = document.createElement("input");
+    document.body.append(field);
+    field.value = "abc";
+    field.addEventListener("select", e => runtimeLog.push("select " + e.bubbles));
+    field.addEventListener("selectionchange", () => runtimeLog.push("selectionchange " + field.selectionStart + field.selectionEnd));
+    field.setSelectionRange(0, 2);
     return runtimeLog.length === 0;
   };
   return { runtimeLog, queueRuntimeTasks, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,

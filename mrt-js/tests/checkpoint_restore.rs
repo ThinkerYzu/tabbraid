@@ -1115,7 +1115,7 @@ mod linux {
         }
         for _ in 0..8 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 7 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 11 ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -1125,7 +1125,8 @@ mod linux {
         assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true pending");
         // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
         assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
-            "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null");
+            "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
+             toggle closed closed ToggleEvent,selectionchange 02,select true,image error true true");
     }
 
     /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
@@ -2726,13 +2727,19 @@ mod linux {
             println!("fresh-process interfaces checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // (task 750b8) the runtime's tasks: events, a promise settled, a callback called
             let kinds: Vec<&str> = image["graph"]["timers"]["list"].as_array().unwrap().iter().filter_map(|t| t[1]["kind"].as_str()).collect();
-            assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call"], "{}", image["graph"]["timers"]);
+            // (task 3c5e4) and a details toggle (the one a second click dropped is not saved), a
+            // selectionchange, a select event and an image's error
+            assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "selectionchange", "event", "image"],
+                "{}", image["graph"]["timers"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
             let tables = image["graph"]["tables"].as_array().unwrap();
             let at = |name: &str| tables.iter().position(|t| t[0] == name).unwrap_or_else(|| panic!("no table {name}: {tables:?}"));
             let (points, readers) = (at("bridge.js shared.domPoints"), at("bridge.js fileReaderStates"));
             assert_eq!(tables[points][2].as_array().unwrap().len(), 5, "the point and the quad's four (copies): {}", tables[points]);
             assert_eq!(tables[readers][2].as_array().unwrap().len(), 2, "two readers: {}", tables[readers]);
+            // (task 3c5e4) the image elements' states, one per <img> that set a src
+            let images = at("bridge.js imageStates");
+            assert!(!tables[images][2].as_array().unwrap().is_empty(), "{}", tables[images]);
             // (task cdad1) the objects the window made once since its baseline, listed for the loader
             // to make; the performance entries as a "list", in the order they were made
             for name in ["%made.crypto.subtle%", "%made.scheduler%", "%made.navigator.locks%", "%made.trustedTypes%"] {
@@ -2776,8 +2783,15 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{event}/1/event/3"), json!("CustomEvent")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{event}/1/event/2"), json!([["bubbles", ["b", true]], ["bubbles", ["b", false]]])), "invalid graph");
             let call_callback = image["graph"]["timers"]["list"][call][1]["call"][0].clone();
-            assert_eq!(changed(&format!("/graph/timers/list/{settle}/1/settle/0"), call_callback), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{settle}/1/settle/0"), call_callback.clone()), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{call}/1/call/0"), json!(["n", 1])), "invalid graph");
+            // (task 3c5e4) an image task of another event or of no element, a toggle to another state, a
+            // selectionchange of no element
+            let (img, toggle, selection) = (timer("image"), timer("toggle"), timer("selectionchange"));
+            assert_eq!(changed(&format!("/graph/timers/list/{img}/1/image/2"), json!("abort")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{img}/1/image/0"), call_callback.clone()), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{toggle}/1/toggle/2"), json!("half")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{selection}/1/selectionchange/0"), call_callback), "invalid graph");
         }
         if interfaces_only {
             return;

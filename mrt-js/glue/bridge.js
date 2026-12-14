@@ -50,6 +50,20 @@
     }
     if (kind === "settle" && typeof a === "function") return settleTask(a, b);
     if (kind === "call" && typeof a === "function" && arrayIsArray(b)) return callTask(a, b);
+    // (task 3c5e4) an image's load or error for its request; a details toggle, its tracker entry put
+    // back; a text control's selectionchange, its pending mark put back
+    if (kind === "image" && a && typeof a === "object" && b && typeof b === "object" && (c === "load" || c === "error")) {
+      return imageEventTask(a, b, c);
+    }
+    if (kind === "toggle" && a && typeof a === "object" && (b === "open" || b === "closed") && (c === "open" || c === "closed")) {
+      const tracker = { oldState: b, dropped: false };
+      detailsToggles.set(a, tracker);
+      return detailsToggleTask(a, tracker, c);
+    }
+    if (kind === "selectionchange" && a && typeof a === "object") {
+      selectionChangePending.add(a);
+      return selectionChangeTask(a);
+    }
     throw new TypeError("checkpoint runtime task");
   };
   // Registers a platform object this file makes with the interfaces of its prototype, for the members'
@@ -5209,10 +5223,15 @@
   };
   const fireTextSelectionEvent = (el, type) =>
     el.dispatchEvent(trustEvent(new Event(type, { bubbles: true })));
+  // (task 3c5e4: a maker whose scope capture.js savedTask knows, kind "selectionchange")
+  const selectionChangeTask = selectionTaskElement => () => {
+    selectionChangePending.delete(selectionTaskElement);
+    fireTextSelectionEvent(selectionTaskElement, "selectionchange");
+  };
   const queueSelectionChange = el => {
     if (selectionChangePending.has(el)) return;
     selectionChangePending.add(el);
-    global.__mrt.queueTask(() => { selectionChangePending.delete(el); fireTextSelectionEvent(el, "selectionchange"); });
+    global.__mrt.queueTask(selectionChangeTask(el));
   };
   const setTextSelection = (el, start, end, direction) => {
     const length = el.value.length;
@@ -5221,7 +5240,7 @@
     const old = textSelection(el), backward = direction === "backward";
     if (old.start === start && old.end === end && old.backward === backward) return;
     textSelections.set(el, { start, end, backward });
-    global.__mrt.queueTask(() => fireTextSelectionEvent(el, "select"));
+    global.__mrt.queueTask(eventTask(el, "select", { bubbles: true }, "Event"));
     queueSelectionChange(el);
   };
   // the value setter's (ValueSetterOption::MoveCursorToEndIfValueChanged): a caret that moves
@@ -8001,12 +8020,16 @@
     if (pending) { oldState = pending.oldState; pending.dropped = true; }
     const task = { oldState, dropped: false };
     detailsToggles.set(details, task);
-    global.__mrt.queueTask(() => {
-      if (task.dropped) return;
-      detailsToggles.delete(details);
-      ownDispatch.call(details, trustEvent(new eventInterfaces.ToggleEvent("toggle", { oldState, newState })));
-    });
+    global.__mrt.queueTask(detailsToggleTask(details, task, newState));
   }
+  // (task 3c5e4: a maker whose scope capture.js savedTask knows, kind "toggle"; the tracker entry is
+  // the old state, kept when a newer toggle replaces this one)
+  const detailsToggleTask = (toggleTaskDetails, toggleTaskTracker, toggleTaskNewState) => () => {
+    if (toggleTaskTracker.dropped) return;
+    detailsToggles.delete(toggleTaskDetails);
+    ownDispatch.call(toggleTaskDetails, trustEvent(new eventInterfaces.ToggleEvent("toggle",
+      { oldState: toggleTaskTracker.oldState, newState: toggleTaskNewState })));
+  };
   // what a click dispatched through clickDispatch left for activate: its activation target, or null
   // when it has none or the click was canceled
   const clickOutcome = new WeakMap();
@@ -9909,6 +9932,13 @@
     if (!st) imageStates.set(el, st = { current: null, pending: null, task: false, force: false, decodeGeneration: 0, decodes: [] });
     return st;
   };
+  // An image's load or error event task: fired only while the request it is for is still current (a
+  // newer src replaces it). (task 3c5e4: a maker whose scope capture.js savedTask knows, kind "image";
+  // the state is looked up when it runs, as a restore puts the element's state back after the timers)
+  const imageEventTask = (imageTaskElement, imageTaskRequest, imageTaskType) => () => {
+    const st = imageStates.get(imageTaskElement);
+    if (st && st.current === imageTaskRequest) imageTaskElement.dispatchEvent(trustEvent(new Event(imageTaskType)));
+  };
   // the decode() promises waiting on the current request (RejectDecodePromises, MaybeResolveDecodePromises)
   const settleDecodes = (st, error) => {
     const decodes = st.decodes;
@@ -9963,7 +9993,7 @@
       objectAssign(request, { status: "loaded", width: cached.width, height: cached.height });
       st.pending = null;
       makeCurrent(st, request);
-      global.__mrt.queueTask(() => { if (st.current === request) el.dispatchEvent(trustEvent(new Event("load"))); });
+      global.__mrt.queueTask(imageEventTask(el, request, "load"));
       return;
     }
     // the new request is current unless the current one has its size (PrepareNextRequest)
@@ -9975,7 +10005,7 @@
     // an empty or invalid src fails, with an error event (LoadImage's empty URI)
     if (!url) {
       request.status = "broken";
-      global.__mrt.queueTask(() => { if (st.current === request) el.dispatchEvent(trustEvent(new Event("error"))); });
+      global.__mrt.queueTask(imageEventTask(el, request, "error"));
       return;
     }
     const unblock = blockOnload("image " + url);

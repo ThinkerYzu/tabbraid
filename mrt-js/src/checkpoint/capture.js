@@ -2927,6 +2927,43 @@
         saved.call = [value(fn), Array.from({ length }, (_, i) => value(own(args, String(i))))];
         return true;
       }
+      // (task 3c5e4) an image's load or error task ("image": [element, request, type]), saved while
+      // its request is the element's current one (the request a record, the same object as the
+      // state's in bridge.js imageStates) and dropped otherwise, as it would do nothing
+      if (names.includes("imageTaskElement")) {
+        const el = get("imageTaskElement"), request = get("imageTaskRequest"), type = get("imageTaskType");
+        const scope = env.find("imageStates");
+        const table = scope && scope.getVariable("imageStates");
+        if (!(el instanceof Debugger.Object) || !nodeIds.has(el) || !(request instanceof Debugger.Object) ||
+            !(type === "load" || type === "error") || !(table instanceof Debugger.Object) || table.class !== "WeakMap") {
+          throw new Error("image task");
+        }
+        const st = debuggee(WeakMap.prototype.get.call(table.unsafeDereference(), el.unsafeDereference()));
+        if (!(st instanceof Debugger.Object) || own(st, "current") !== request) return true;
+        saved.kind = "image";
+        saved.image = [value(el), value(request), type];
+        return true;
+      }
+      // (task 3c5e4) a details toggle ("toggle": [details, old state, new state]), unless a newer one
+      // dropped it; and a text control's selectionchange ("selectionchange": [element])
+      if (names.includes("toggleTaskDetails")) {
+        const details = get("toggleTaskDetails"), tracker = get("toggleTaskTracker"), state = get("toggleTaskNewState");
+        const old = tracker instanceof Debugger.Object ? own(tracker, "oldState") : undefined;
+        if (!(details instanceof Debugger.Object) || !nodeIds.has(details) || !["open", "closed"].includes(state) || !["open", "closed"].includes(old)) {
+          throw new Error("details toggle task");
+        }
+        if (own(tracker, "dropped") === true) return true;
+        saved.kind = "toggle";
+        saved.toggle = [value(details), old, state];
+        return true;
+      }
+      if (names.includes("selectionTaskElement")) {
+        const el = get("selectionTaskElement");
+        if (!(el instanceof Debugger.Object) || !nodeIds.has(el)) throw new Error("selectionchange task");
+        saved.kind = "selectionchange";
+        saved.selectionchange = [value(el)];
+        return true;
+      }
       return false;
     }
     const settledByTasks = new Set();
@@ -3006,7 +3043,8 @@
           // the page's callback, under the same handle
         } else if (savedTask(callback, saved)) {
           // (task 750b8) an event the runtime fires, a promise it settles or a page callback it calls:
-          // made again by bridge.js's makers
+          // made again by bridge.js's makers (task 3c5e4: none, when it would do nothing)
+          if (saved.kind === null) continue;
         } else if (workerTask(callback, saved)) {
           // a message between the page and a worker on its way (task 355af): queued again by the
           // loader with what it carries, in its place
