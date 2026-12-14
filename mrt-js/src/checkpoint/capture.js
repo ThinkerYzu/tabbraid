@@ -3388,6 +3388,54 @@
       if (list[index][0] !== url || list[index][3]) throw new Error("session history of an earlier document of a frame window");
       realm.history = { url, index, scrollRestoration, entries: list };
     }
+    // (task 750b8) The pending promises with the engine's resolving functions that no saved reaction
+    // makes yet (a `then`'s result whose promise the walk did not reach): their parents, the pending
+    // promises of the heap with a reaction making one, saved (reference), which gives each its
+    // origin. True when one was found. A heap search, done only when such a promise is left. A
+    // promise whose parent the heap no longer has (collected: nothing reached it) is settled by
+    // nothing, and is made pending for good (searchedOrphans).
+    let promiseSearches = 0;
+    const searchedOrphans = new Set();
+    function findPromiseParents() {
+      const orphans = new Set();
+      for (const [id, flags] of pendingPromises) {
+        if (flags.byDefault && !flags.async && !promiseOrigins.has(id) && !webTaskPromises.has(id)) orphans.add(id);
+      }
+      if (!orphans.size || promiseSearches++ > limits.entries) return false;
+      const objects = new Map();
+      for (const [object, id] of ids) if (orphans.has(id)) objects.set(object, id);
+      let found = false, combinators = false;
+      for (const candidate of dbg.findObjects({ class: "Promise" })) {
+        if (ids.has(candidate) || candidate.promiseState !== "pending") continue;
+        const reactions = candidate.getPromiseReactions();
+        const makes = reactions.some(r => r instanceof Debugger.Object ? objects.has(r) :
+          !(r instanceof Debugger.Frame) && r.result instanceof Debugger.Object && objects.has(r.result));
+        // (a reaction the engine made, Promise.all's, race's or finally's, whose functions keep the
+        // promise they settle where the Debugger does not show it)
+        const native = h => h instanceof Debugger.Object && h.callable && !h.script && !h.isBoundFunction && !h.isProxy &&
+          !resolvingFunction(h.unsafeDereference());
+        if (reactions.some(r => !(r instanceof Debugger.Object) && !(r instanceof Debugger.Frame) && (native(r.resolve) || native(r.reject)))) {
+          combinators = true;
+        }
+        if (!makes) continue;
+        reference(candidate);
+        found = true;
+      }
+      if (found) return true;
+      // None made by a reaction left: each is settled by nothing only if no promise the walk did not
+      // reach has a reaction the engine made, and no resolving function of it is left in the heap
+      // (one the page or a runtime holds, which a thenable's `then` was given).
+      if (combinators) throw new Error("pending Promise settled outside the page: a Promise.all, race or finally of a promise not saved (task " + tasks.runtime + ")");
+      for (const fn of dbg.findObjects({ class: "Function" })) {
+        if (fn.script || ids.has(fn)) continue;
+        const state = resolvingFunction(fn.unsafeDereference());
+        if (state && state[1] !== null && orphans.has(ids.get(debuggee(state[1])))) {
+          throw new Error("pending Promise settled outside the page: a resolving function not saved (task " + tasks.runtime + ")");
+        }
+      }
+      for (const id of orphans) searchedOrphans.add(id);
+      return false;
+    }
     // Weak entries and handler table entries whose key the walk reached, until no entry adds a key.
     for (let progress = true; progress;) {
       progress = resolveMembers();
@@ -3423,6 +3471,11 @@
       // (task ad7a0) once nothing else resolves them, the members whose class the page no longer
       // holds: their class made again from its text (whose scope may reach more of the page). One
       // using `super` is a member taken out of its class, whose `super` would then name another object.
+      // (task 750b8) once nothing else adds a record, the promises whose `then` made a pending
+      // promise the walk saved and which the walk did not reach: found in the heap and saved, so the
+      // promise is made again by their reaction. One a runtime slot can settle is refused by the
+      // runtime check (savedPending); one whose promise is gone stays pending for good, as it would.
+      if (!progress) progress = findPromiseParents();
       if (!progress && pendingMembers.length) {
         for (const [id, object] of pendingMembers.splice(0)) {
           // (refused for good: its home object is a prototype the class makes again)
@@ -3595,7 +3648,9 @@
       }
       // (an async function's or async generator's, settled when its frame goes on)
       if (flags.async) throw new Error("async function in flight (task " + tasks.resume + ")");
-      if (flags.byDefault) throw new Error("pending Promise settled outside the page (task " + tasks.runtime + ")");
+      // (task 750b8) a `then`'s result whose promise the heap search did not find: no reaction will
+      // settle it, as none will the one `new Promise` makes
+      if (flags.byDefault && !searchedOrphans.has(id)) throw new Error("pending Promise settled outside the page (task " + tasks.runtime + ")");
     }
     for (const [, promise] of liveResolvers) {
       if (!pendingPromises.has(promise) || records[promise].made !== "executor") throw new Error("resolving function");

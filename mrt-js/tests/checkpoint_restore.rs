@@ -1119,7 +1119,7 @@ mod linux {
             }
             run_due(page);
         }
-        assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true");
+        assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true pending");
     }
 
     /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
@@ -1800,8 +1800,6 @@ mod linux {
              "unsupported JS state: async function in flight (task 5a535)"),
             ("checkpointRoot.held = new Promise(() => {}); Promise.all([checkpointRoot.held]);",
              "unsupported JS state: Promise reaction made by Promise.all, finally or the runtime"),
-            // (a `then` of a promise the page does not hold: as a runtime's native promise would be)
-            ("checkpointRoot.held = new Promise(() => {}).then(() => {});", "unsupported JS state: pending Promise settled outside the page (task 750b8)"),
             ("checkpointRoot.held = Promise.resolve(new Proxy({}, {}));", "unsupported JS state: Promise fulfilled with a proxy"),
             // (task 602f2: a proxy over an Event is made after the native objects; refused for good when
             // a native object takes it)
@@ -1863,6 +1861,18 @@ mod linux {
             // (the window's Location and History are saved as paths, task 0f663; one with an expando is not)
             ("location.expando = 1;", "modified built-in: Location"),
             ("history.expando = 1;", "modified built-in: History"),
+            // (task 750b8) a `then`'s result whose promise is gone is saved; one a combinator or a
+            // resolving function the walk did not reach could settle is not (kept alive here by a
+            // runtime slot, which the runtime check would refuse later): the heap search finds the
+            // combinator's input and saves it, refused for its reaction (602f2)
+            (
+                "const i = new Promise(() => {}); __mrt.shared.probeHold = i; natives.held = Promise.all([i]);",
+                "unsupported JS state: Promise reaction made by Promise.all, finally or the runtime",
+            ),
+            (
+                "natives.held = Promise.resolve().then(() => ({ then(res) { __mrt.shared.probeHold = res; } }));",
+                "pending Promise settled outside the page: a resolving function not saved (task 750b8)",
+            ),
             // a scheduler.yield continuation (task 80601 saves postTask tasks, task 750b8 those whose
             // promise the page sees)
             ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 5a535)"),

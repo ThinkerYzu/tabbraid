@@ -54,6 +54,7 @@
   if (!(cp instanceof Request) || cp.url !== rq.url || cp.method !== "POST" || cp.cache !== "no-store" || cp.headers.get("x-req") !== "1") fail("Request copy");
   if (!(rs instanceof Response) || rs.status !== 201 || !rs.ok || rs.statusText !== "Made" || rs.headers.get("content-type") !== "application/json") fail("Response");
   if (rs.bodyUsed || rq.bodyUsed) fail("bodies used");
+  if (!(fx.orphan instanceof Promise) || !(fx.orphanChain instanceof Promise) || fx.orphan === fx.orphanChain) fail("pending then results");
   // (task cdad1) the objects the window makes once, the same objects as the window's
   const m = fx.made;
   if (m.subtle !== crypto.subtle || m.sched !== scheduler || m.locks !== navigator.locks || m.tt !== trustedTypes ||
@@ -159,6 +160,7 @@
     if (fx.mqlLog.join() !== "listener change,handler") fail("MediaQueryList events " + fx.mqlLog);
     performance.mark("c", { startTime: 3 });
     if (performance.getEntriesByType("mark").map(e => e.name).join() !== "b,c,a") fail("a new mark's place");
-    Promise.all([rq.text(), rs.json()]).then(([t, j]) => { fx.bodies = t + " " + j.ok; });
+    // (and the promises nothing settles are still pending)
+    Promise.all([rq.text(), rs.json(), Promise.race([fx.orphan, fx.orphanChain, "pending"])]).then(([t, j, o]) => { fx.bodies = t + " " + j.ok + " " + o; });
   }
 }
