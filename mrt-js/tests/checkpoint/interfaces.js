@@ -148,7 +148,31 @@ var interfacesFixture = (() => {
   // (task 750b8) a `then` of a promise nothing holds, and the end of a chain of two such: pending for good
   const orphan = new Promise(() => {}).then(() => "settled");
   const orphanChain = new Promise(() => {}).then().then(() => "settled");
-  return { orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  // (task 750b8) tasks the runtime queues for itself, queued by the driver just before the save
+  // (queueRuntimeTasks), so they are pending in the image: a dialog's close event, a fullscreen and a
+  // pointer lock error, an addtrack event, hashchange, a MediaCapabilities answer, toBlob's callback
+  const runtimeLog = [];
+  const queueRuntimeTasks = () => {
+    const dialog = document.createElement("dialog");
+    document.body.append(dialog);
+    dialog.addEventListener("close", e => runtimeLog.push("close " + e.isTrusted + " " + dialog.returnValue));
+    dialog.show();
+    dialog.close("rv");
+    document.addEventListener("fullscreenerror", e => runtimeLog.push("fullscreenerror " + e.bubbles + " " + e.composed));
+    document.addEventListener("pointerlockerror", () => runtimeLog.push("pointerlockerror"));
+    dialog.requestFullscreen().catch(() => {});
+    dialog.requestPointerLock();
+    const trackVideo = document.createElement("video");
+    trackVideo.textTracks.addEventListener("addtrack", e => runtimeLog.push("addtrack " + (e.track === runtimeTrack) + " " + e.constructor.name));
+    const runtimeTrack = trackVideo.addTextTrack("captions", "second");
+    addEventListener("hashchange", e => runtimeLog.push("hashchange " + e.constructor.name + " " + e.newURL.endsWith("#runtime")));
+    location.hash = "runtime";
+    navigator.mediaCapabilities.decodingInfo({ type: "file", audio: { contentType: "audio/ogg; codecs=vorbis" } })
+      .then(info => runtimeLog.push("decodingInfo " + typeof info.supported));
+    canvas.toBlob(blob => runtimeLog.push("toBlob " + blob));
+    return runtimeLog.length === 0;
+  };
+  return { runtimeLog, queueRuntimeTasks, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

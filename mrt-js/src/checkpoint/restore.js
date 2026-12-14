@@ -1022,10 +1022,16 @@
         saved.kind === "animationFinish" ? realmOf(records[saved.animation]).__mrt.animationTask(cells[saved.animation]) :
         saved.kind === "animationEvent" ? realmOf(records[saved.animation]).__mrt.animationEventTask(cells[saved.animation], saved.type,
           saved.init === null ? null : { currentTime: saved.init[0], timelineTime: saved.init[1] }) :
+        // (task 750b8) an event the runtime fires, a promise it settles, a page callback it calls
+        saved.kind === "event" ? g.__mrt.savedTask("event", value(saved.event[0]), saved.event[1],
+          saved.event[2] === null ? null : saved.event[2].reduce((init, [key, v]) => { defineProperty(init, key, { value: value(v), writable: true, enumerable: true, configurable: true }); return init; }, {}),
+          saved.event[3]) :
+        saved.kind === "settle" ? g.__mrt.savedTask("settle", value(saved.settle[0]), value(saved.settle[1])) :
+        saved.kind === "call" ? g.__mrt.savedTask("call", value(saved.call[0]), saved.call[1].map(value)) :
         value(saved.callback),
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
     }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
-      "animationFinish", "animationEvent"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+      "animationFinish", "animationEvent", "event", "settle", "call"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids

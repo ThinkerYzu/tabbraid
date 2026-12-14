@@ -54,6 +54,7 @@
   if (!(cp instanceof Request) || cp.url !== rq.url || cp.method !== "POST" || cp.cache !== "no-store" || cp.headers.get("x-req") !== "1") fail("Request copy");
   if (!(rs instanceof Response) || rs.status !== 201 || !rs.ok || rs.statusText !== "Made" || rs.headers.get("content-type") !== "application/json") fail("Response");
   if (rs.bodyUsed || rq.bodyUsed) fail("bodies used");
+  if (fx.runtimeLog.length) fail("runtime tasks ran before their time: " + fx.runtimeLog);
   if (!(fx.orphan instanceof Promise) || !(fx.orphanChain instanceof Promise) || fx.orphan === fx.orphanChain) fail("pending then results");
   // (task cdad1) the objects the window makes once, the same objects as the window's
   const m = fx.made;

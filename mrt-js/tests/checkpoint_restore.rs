@@ -1114,12 +1114,18 @@ mod linux {
             return;
         }
         for _ in 0..8 {
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' ? 1 : 0", "checkpoint-interfaces-verify") == 1.0 {
+            // (and the runtime's tasks pending at the save: task 750b8)
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 7 ? 1 : 0",
+                "checkpoint-interfaces-verify") == 1.0
+            {
                 break;
             }
             run_due(page);
         }
         assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true pending");
+        // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
+        assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
+            "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null");
     }
 
     /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
@@ -1760,7 +1766,7 @@ mod linux {
         // (a page's timer is saved since task e39c6; a task of the runtime's own is not)
         assert!(page.eval("globalThis.checkpointTimer = __mrt.queueTimeout(() => {}, 60000, true);", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
-        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task 750b8)".into()));
+        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task 3c5e4)".into()));
         assert_published(path, &published, "an ineligible save");
         assert!(page.eval("__mrt.cancelTask(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::FailBeforePublish)).unwrap_err();
@@ -1840,7 +1846,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task 750b8 since cdad1), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task 3c5e4 since 750b8), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -1871,7 +1877,7 @@ mod linux {
             ),
             (
                 "natives.held = Promise.resolve().then(() => ({ then(res) { __mrt.shared.probeHold = res; } }));",
-                "pending Promise settled outside the page: a resolving function not saved (task 750b8)",
+                "pending Promise settled outside the page: a resolving function not saved (task 3c5e4)",
             ),
             // a scheduler.yield continuation (task 80601 saves postTask tasks, task 750b8 those whose
             // promise the page sees)
@@ -2718,6 +2724,9 @@ mod linux {
                 assert!(lazy.contains(&json!(name)), "{name} not in the image's lazy names: {lazy:?}");
             }
             println!("fresh-process interfaces checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // (task 750b8) the runtime's tasks: events, a promise settled, a callback called
+            let kinds: Vec<&str> = image["graph"]["timers"]["list"].as_array().unwrap().iter().filter_map(|t| t[1]["kind"].as_str()).collect();
+            assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call"], "{}", image["graph"]["timers"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
             let tables = image["graph"]["tables"].as_array().unwrap();
             let at = |name: &str| tables.iter().position(|t| t[0] == name).unwrap_or_else(|| panic!("no table {name}: {tables:?}"));
@@ -2759,6 +2768,16 @@ mod linux {
             assert_eq!(changed(&format!("/graph/tables/{urls}/2/0/0"), json!(1)), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{urls}/2/0/2"), json!("x")), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{entries}/2/0/0"), json!("x")), "invalid graph");
+            // (task 750b8) a runtime task changed: an event of another interface, an init key given
+            // twice, a settle task's function that is no resolving function, a call task's callback
+            // that is no object
+            let timer = |kind: &str| image["graph"]["timers"]["list"].as_array().unwrap().iter().position(|t| t[1]["kind"] == kind).unwrap();
+            let (event, settle, call) = (timer("event") + 1, timer("settle"), timer("call"));
+            assert_eq!(changed(&format!("/graph/timers/list/{event}/1/event/3"), json!("CustomEvent")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{event}/1/event/2"), json!([["bubbles", ["b", true]], ["bubbles", ["b", false]]])), "invalid graph");
+            let call_callback = image["graph"]["timers"]["list"][call][1]["call"][0].clone();
+            assert_eq!(changed(&format!("/graph/timers/list/{settle}/1/settle/0"), call_callback), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{call}/1/call/0"), json!(["n", 1])), "invalid graph");
         }
         if interfaces_only {
             return;
@@ -4043,6 +4062,7 @@ mod linux {
             Some("capture-bridge-interfaces") => {
                 let mut page = interfaces_fixture();
                 verify_interfaces(&mut page, false);
+                assert_eq!(page.eval_number("interfacesFixture.queueRuntimeTasks() ? 1 : 0", "checkpoint-interfaces"), 1.0, "runtime tasks");
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("interfaces save");
                 drop(page);

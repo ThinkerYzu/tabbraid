@@ -34,6 +34,24 @@
   const jsonParse = JSON.parse, jsonStringify = JSON.stringify;
   // Marks an event the runtime fires as trusted, just before its dispatch (prelude.js's trustEvent)
   const trustEvent = global.__mrt.events.trust;
+  // Tasks of the runtime's own that a persistent checkpoint saves and makes again (task 750b8,
+  // src/checkpoint/capture.js savedTask, which knows each by its scope's names; RUNTIME_RULES
+  // "timers"): an event fired at a target (`Event`, or the window's interface of that name when it
+  // runs) with its init dictionary or null; a promise's resolving function called with a value; a
+  // page callback called with arguments.
+  const eventTask = (eventTaskTarget, eventTaskType, eventTaskInit, eventTaskInterface) => () =>
+    eventTaskTarget.dispatchEvent(trustEvent(eventTaskInterface === "Event" ? new Event(eventTaskType, eventTaskInit ?? undefined) :
+      new global[eventTaskInterface](eventTaskType, eventTaskInit ?? undefined)));
+  const settleTask = (settleTaskFunction, settleTaskValue) => () => { settleTaskFunction(settleTaskValue); };
+  const callTask = (callTaskCallback, callTaskArgs) => () => { global.__mrt.callPage(callTaskCallback, undefined, callTaskArgs); };
+  global.__mrt.savedTask = (kind, a, b, c, d) => {
+    if (kind === "event" && typeof b === "string" && (c === null || typeof c === "object") && (d === "Event" || d === "HashChangeEvent" || d === "TrackEvent")) {
+      return eventTask(a, b, c, d);
+    }
+    if (kind === "settle" && typeof a === "function") return settleTask(a, b);
+    if (kind === "call" && typeof a === "function" && arrayIsArray(b)) return callTask(a, b);
+    throw new TypeError("checkpoint runtime task");
+  };
   // Registers a platform object this file makes with the interfaces of its prototype, for the members'
   // receiver checks (prelude.js, "receiver checks"; guarded at the end of this file)
   const { brand, implementsInterface, guardInterface, nameMembers, nameGlobal, forwardToReceiverRealm, realmMember, supersedeInterface, lazyGlobals, onHTMLInterface, nativeNodeMember, nativeReflect, lazyMember, lazyInterfaceName } = global.__mrt.brands;
@@ -2384,6 +2402,9 @@
   // "html-members" below. modalDialogs: the window's open modal dialogs, the last opened last (the
   // close watchers an Escape asks, fireInputDefault's closeRequest)
   const modalDialogs = [];
+  // a dialog's returnValue, by its element (at the top level, where a persistent checkpoint's runtime
+  // walk finds it on a fresh page: task 750b8, RUNTIME_RULES "nodes")
+  const dialogReturn = new WeakMap();
   if (!isWorker) onHTMLInterface("HTMLDialogElement", ({ prototype: proto }) => {
     lazyMember(proto, "returnValue", "accessor", 0, LAZY_HTML_MEMBERS);
     for (const name of ["requestClose", "show", "showModal", "close"]) lazyMember(proto, name, "method", 0, LAZY_HTML_MEMBERS);
@@ -2551,7 +2572,6 @@
       // is and the rest of the document is not inert), no beforetoggle or toggle events, no focusing
       // steps, no close watcher (Escape does not cancel), showModal() does not refuse an open popover,
       // and an `open` removed by script leaves the modal flag set until close().
-      const dialogReturn = new WeakMap();
       const isModal = d => modalDialogs.includes(d);
       const dialogInvalid = (member, message) => new DOMException(`HTMLDialogElement.${member}: ${message}`, "InvalidStateError");
       def("HTMLDialogElement", "returnValue", function () { return dialogReturn.get(this) ?? ""; },
@@ -2579,7 +2599,7 @@
         const i = modalDialogs.indexOf(dialog);
         if (i >= 0) modalDialogs.splice(i, 1);
         if (returnValue !== undefined) dialogReturn.set(dialog, String(returnValue));
-        global.__mrt.queueTask(() => dialog.dispatchEvent(trustEvent(new Event("close"))));
+        global.__mrt.queueTask(eventTask(dialog, "close", null, "Event"));
       };
       defM("HTMLDialogElement", "close", function (returnValue) { dialogClose(this, returnValue); }, 0);
       // (the close watcher's request to close: a cancelable `cancel`, then close unless it was canceled)
@@ -2626,7 +2646,7 @@
       defM("HTMLElement", "attachInternals", function () {
         throw notSupported("HTMLElement.attachInternals: Cannot attach ElementInternals to a customized built-in or non-custom element.");
       }, 0);
-      const later = (target, type) => global.__mrt.queueTask(() => target.dispatchEvent(trustEvent(new Event(type, { bubbles: true, composed: true }))));
+      const later = (target, type) => global.__mrt.queueTask(eventTask(target, type, { bubbles: true, composed: true }, "Event"));
       defM("Element", "requestFullscreen", function () {
         later(this, "fullscreenerror");
         return promiseReject(new TypeError("Fullscreen request denied"));
@@ -5695,9 +5715,7 @@
     _add(track) {
       this[this._tracks.length] = track;
       this._tracks.push(track);
-      global.__mrt.queueTask(() => {
-        this.dispatchEvent(trustEvent(new global.TrackEvent("addtrack", { track })));
-      });
+      global.__mrt.queueTask(eventTask(this, "addtrack", { track }, "TrackEvent"));
     }
     [Symbol.iterator]() { return this._tracks[Symbol.iterator](); }
   }
@@ -5891,7 +5909,7 @@
           const ctx = contexts.get(this);
           return ctx && global.__mrt.webglKind(ctx) ? global.__mrt.webglDataURL(ctx, args) : "data:,";
         });
-      defM("HTMLCanvasElement", "toBlob", function (cb) { global.__mrt.queueTask(() => global.__mrt.callPage(cb, undefined, [null])); });
+      defM("HTMLCanvasElement", "toBlob", function (cb) { global.__mrt.queueTask(callTask(cb, [null])); });
       // @END canvas
     };
   }
@@ -6659,7 +6677,7 @@
   // Events are tasks (QueueAsyncSimpleEvent).
   const domError = name => new DOMException(name === "InvalidStateError" ? "An attempt was made to use an object that is not, or is no longer, usable"
     : name === "NotFoundError" ? "The object can not be found here." : "Operation is not supported", name);
-  const queueEvent = (target, type) => global.__mrt.queueTask(() => target.dispatchEvent(trustEvent(new Event(type))));
+  const queueEvent = (target, type) => global.__mrt.queueTask(eventTask(target, type, null, "Event"));
   class TimeRanges {
     constructor(ranges = []) { brand(this, TimeRanges); this._ranges = ranges; }
     get length() { return this._ranges.length; }
@@ -6999,7 +7017,7 @@
     const settleLater = run => new Promise((resolve, reject) => {
       let result, error, threw = false;
       try { result = run(); } catch (e) { threw = true; error = e; }
-      global.__mrt.queueTask(() => (threw ? reject(error) : resolve(result)));
+      global.__mrt.queueTask(threw ? settleTask(reject, error) : settleTask(resolve, result));
     });
     const capabilityMembers = {
       decodingInfo(configuration) {
@@ -7675,9 +7693,7 @@
     pageURL = url;
     scrollToFragment(url);
     if (old !== url.href) {
-      global.__mrt.queueTask(() => {
-        global.dispatchEvent(trustEvent(new HashChangeEvent("hashchange", { oldURL: old, newURL: url.href })));
-      });
+      global.__mrt.queueTask(eventTask(global, "hashchange", { oldURL: old, newURL: url.href }, "HashChangeEvent"));
     }
   }
   // The navigation's start: beforeunload, then the driver's load of the destination; on commit the
@@ -9384,7 +9400,7 @@
       let answer;
       try { answer = bridge("permissions", { call: "notification" }); } catch (e) { answer = { value: "denied", ms: 0 }; }
       if (!answer.error) permission = answer.value;
-      if (permission !== "granted") global.__mrt.queueAt(() => self.dispatchEvent(trustEvent(new Event("error"))), clockNow() + mathMax(answer.ms || 0, 1));
+      if (permission !== "granted") global.__mrt.queueAt(eventTask(self, "error", null, "Event"), clockNow() + mathMax(answer.ms || 0, 1));
       return self;
     };
     objectSetPrototypeOf(Notification, EventTarget);

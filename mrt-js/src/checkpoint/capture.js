@@ -2871,6 +2871,65 @@
       saved.type = type;
       return true;
     }
+    // A task bridge.js's makers made (task 750b8): eventTask's (kind "event": [target, type, init as
+    // [[key, value]...] or null, interface name]), settleTask's ("settle": [resolving function,
+    // value]) or callTask's ("call": [page callback, [arguments]]), told by their scopes' names. A
+    // settled promise's record is in settledByTasks: the task, not the runtime's slots, settles it.
+    function savedTask(callback, saved) {
+      if (!(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) || !callback.environment) {
+        return false;
+      }
+      const env = callback.environment;
+      const names = env.names();
+      const get = name => env.getVariable(name);
+      if (names.includes("eventTaskTarget")) {
+        const target = get("eventTaskTarget"), type = get("eventTaskType"), init = get("eventTaskInit"), iface = get("eventTaskInterface");
+        if (!(target instanceof Debugger.Object) || typeof type !== "string" || type.length > limits.name ||
+            !["Event", "HashChangeEvent", "TrackEvent"].includes(iface)) {
+          throw new Error("event task");
+        }
+        const ref = value(target);
+        if (ref[0] !== "r" && !(ref[0] === "i" && ref[1][0] === "%Window%")) throw new Error("event task of a runtime object (task " + tasks.runtime + ")");
+        let entries = null;
+        if (init !== null) {
+          if (!(init instanceof Debugger.Object) || init.class !== "Object" || init.getOwnPropertySymbols().length) throw new Error("event task");
+          const keys = init.getOwnPropertyNames();
+          if (keys.length > limits.entries) throw new Error("too many entries");
+          entries = keys.map(key => {
+            const desc = init.getOwnPropertyDescriptor(key);
+            if (!desc || !("value" in desc) || key.length > limits.name) throw new Error("event task");
+            return [key, value(desc.value)];
+          });
+        }
+        saved.kind = "event";
+        saved.event = [ref, type, entries, iface];
+        return true;
+      }
+      if (names.includes("settleTaskFunction")) {
+        const fn = get("settleTaskFunction");
+        if (!(fn instanceof Debugger.Object) || fn.script || !resolvingFunction(fn.unsafeDereference())) throw new Error("settle task");
+        const ref = value(fn);
+        if (ref[0] !== "r" || records[ref[1]].type !== types.resolver) throw new Error("settle task");
+        if (records[ref[1]].promise !== null) settledByTasks.add(records[ref[1]].promise);
+        saved.kind = "settle";
+        saved.settle = [ref, value(get("settleTaskValue"))];
+        return true;
+      }
+      if (names.includes("callTaskCallback")) {
+        const fn = get("callTaskCallback"), args = get("callTaskArgs");
+        if (!(fn instanceof Debugger.Object) || !fn.callable || (fn.script && isRuntimeScript(fn.script)) ||
+            !(args instanceof Debugger.Object) || args.class !== "Array") {
+          throw new Error("call task");
+        }
+        const length = own(args, "length");
+        if (!Number.isInteger(length) || length > limits.entries) throw new Error("too many entries");
+        saved.kind = "call";
+        saved.call = [value(fn), Array.from({ length }, (_, i) => value(own(args, String(i))))];
+        return true;
+      }
+      return false;
+    }
+    const settledByTasks = new Set();
     function captureTimers() {
       const webTasks = captureWebTasks();
       const mrt = own(global, "__mrt");
@@ -2945,6 +3004,9 @@
         } else if (idleTask(callback, field, saved)) {
           // an idle request's idle task or its timeout's (task 80601): made again by bridge.js over
           // the page's callback, under the same handle
+        } else if (savedTask(callback, saved)) {
+          // (task 750b8) an event the runtime fires, a promise it settles or a page callback it calls:
+          // made again by bridge.js's makers
         } else if (workerTask(callback, saved)) {
           // a message between the page and a worker on its way (task 355af): queued again by the
           // loader with what it carries, in its place
@@ -3114,7 +3176,8 @@
     for (const id of spec.preserved) {
       const reflector = reflectors.get(id);
       if (!reflector) throw new Error("preserved node " + id + " without a reflector");
-      nodeRecord(id, reflector);
+      // (task 750b8: one an earlier node's walk reached is saved already)
+      if (!ids.has(reflector)) nodeRecord(id, reflector);
     }
     // The Attrs the Attr cache keeps, and the DOMImplementations of live documents.
     for (let i = 0, n = own(preservedAttrs, "length"); i < n; i++) reference(own(preservedAttrs, String(i)));
@@ -3660,7 +3723,7 @@
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     for (const realm of realms) {
       Object.assign(realm, checkRuntime(realm, isPage, object => table.has(object), realm.lazy, spec.runtime.rules, tasks,
-        promise => pendingPromises.has(ids.get(promise)) && !webTaskPromises.has(ids.get(promise))));
+        promise => pendingPromises.has(ids.get(promise)) && !webTaskPromises.has(ids.get(promise)) && !settledByTasks.has(ids.get(promise))));
       // (task 5da5c) the window's name, through its own getter (bridge.js's; a page's replaces it with
       // a page function, which is not called)
       realm.name = "";

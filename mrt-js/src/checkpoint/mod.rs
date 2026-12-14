@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 36;
+pub const REGISTRY_VERSION: u64 = 37;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -80,10 +80,11 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
 /// The task that adds workers, frames of other runtimes and origins, closed frame windows and
 /// window messages pending at the boundary, under one pause with the page (after task 5da5c).
 pub const FRAMES_TASK: &str = "355af";
-/// The task that saves the runtime state no rule covers, the tasks the runtime queued for itself and
-/// its pending promises the page sees (after tasks b7da4 and cdad1, which covered the JS-written
-/// interface objects and the state their rules name).
-pub const RUNTIME_TASK: &str = "750b8";
+/// The task that saves the runtime state no rule covers and the tasks the runtime queued for itself
+/// that are none of the saved kinds (after tasks b7da4 and cdad1, which covered the JS-written
+/// interface objects and the state their rules name, and 750b8, which covered bridge.js's event,
+/// settle and call tasks and the runtime's pending promises the page sees).
+pub const RUNTIME_TASK: &str = "3c5e4";
 /// The task that would resume a suspended generator or async generator, an async function in flight,
 /// an iterator helper or a module awaiting at its top level with engine support: refused in the
 /// pinned engine (task 06b7b, which saves pending promises).
@@ -320,6 +321,16 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.taskControllers", "objects"),
     ("bridge.js shared.taskPriorityChangeEvents", "objects"),
     ("bridge.js webTaskCallback", "timers"),
+    // (task 750b8) the scopes of bridge.js's eventTask, settleTask and callTask, saved with the timers
+    // that hold them (kinds event, settle, call)
+    ("bridge.js eventTaskTarget", "timers"),
+    ("bridge.js eventTaskType", "timers"),
+    ("bridge.js eventTaskInit", "timers"),
+    ("bridge.js eventTaskInterface", "timers"),
+    ("bridge.js settleTaskFunction", "timers"),
+    ("bridge.js settleTaskValue", "timers"),
+    ("bridge.js callTaskCallback", "timers"),
+    ("bridge.js callTaskArgs", "timers"),
     ("bridge.js webTaskState", "timers"),
     ("bridge.js webTaskResolve", "timers"),
     ("bridge.js webTaskReject", "timers"),
@@ -419,6 +430,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // Form control state the DOM does not hold (task 0f662): values, checkedness, a text control's
     // selection, option selectedness, a select's chosen none and default pick, custom validity
     // messages. (A table shared by the windows is reached as `shared.<name>` or by its binding.)
+    // (task 750b8) a dialog's return value, by its element
+    ("bridge.js dialogReturn", "nodes"),
     ("bridge.js inputValues", "nodes"),
     ("bridge.js inputChecked", "nodes"),
     ("bridge.js textareaValues", "nodes"),
@@ -4277,6 +4290,54 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             // the runtime's own, made again from nothing saved
             Some("intersections") => {
                 if !no_callback || saved["every"] != 0 || saved["timeout"] != false {
+                    return Err(invalid());
+                }
+            }
+            // (task 750b8) an event the runtime fires: [target (a record or a window), type, init entries
+            // [[key, value]...] with unique keys or null, interface]
+            Some("event") => {
+                let e = saved["event"].as_array().filter(|e| e.len() == 4).ok_or_else(invalid)?;
+                value(&e[0], true)?;
+                let init_ok = e[2].is_null()
+                    || e[2].as_array().is_some_and(|entries| {
+                        let mut keys = HashSet::new();
+                        entries.len() <= MAX_ENTRIES
+                            && entries.iter().all(|entry| {
+                                entry.as_array().is_some_and(|p| {
+                                    p.len() == 2
+                                        && p[0].as_str().is_some_and(|k| k.len() <= MAX_NAME_BYTES && keys.insert(k.to_string()))
+                                        && value(&p[1], false).is_ok()
+                                })
+                            })
+                    });
+                if !e[1].as_str().is_some_and(|t| t.len() <= MAX_NAME_BYTES)
+                    || !matches!(e[3].as_str(), Some("Event" | "HashChangeEvent" | "TrackEvent"))
+                    || !init_ok
+                    || !no_callback
+                    || saved["every"] != 0
+                {
+                    return Err(invalid());
+                }
+            }
+            // (task 750b8) a promise the runtime settles: [its resolving function, the value]
+            Some("settle") => {
+                let s = saved["settle"].as_array().filter(|s| s.len() == 2).ok_or_else(invalid)?;
+                let r = s[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|t| t == types::RESOLVER)?;
+                value(&s[1], false)?;
+                if !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 750b8) a page callback the runtime calls: [callback, [arguments]]
+            Some("call") => {
+                let c = saved["call"].as_array().filter(|c| c.len() == 2).ok_or_else(invalid)?;
+                value(&c[0], true)?;
+                let args = c[1].as_array().filter(|a| a.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                for arg in args {
+                    value(arg, false)?;
+                }
+                if !no_callback || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }
