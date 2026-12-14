@@ -1,7 +1,8 @@
 // The built-ins fixture's page script (task a6bb2): JS built-ins and function forms the realm walk
 // saves since a6bb2. Views share one buffer; symbols are values, keys and a weak key; promises are
 // settled, one rejection handled and one not; bound functions and proxies take page objects; const
-// bindings stay const, in a function scope and in the global lexical scope.
+// bindings stay const, in a function scope and in the global lexical scope. (task 10e9a) This
+// comment's « é » makes the whole file non-ASCII text, whose source offsets are UTF-8 bytes.
 const limit = 3;
 let note = "lexical";
 var builtins = {};

@@ -1393,7 +1393,7 @@
         throw new Error("class too large");
       }
       const text = object.script.source.text;
-      let start = object.script.sourceStart;
+      let start = sourceSpan(object.script)[0];
       if (text.slice(start, start + source.length) !== source) start = text.lastIndexOf(source, start);
       if (start < 0) throw later("class source");
       const { outer, body } = classScopes(object.environment, source, object);
@@ -1461,7 +1461,8 @@
     const phantoms = new Map();
     function phantomClass(object) {
       const script = object.script;
-      const span = isClassMember(script) && memberStarts.get(script.source).get(script.sourceStart);
+      const at = sourceSpan(script)[0];
+      const span = isClassMember(script) && memberStarts.get(script.source).get(at);
       if (!span) throw later("method of a class the page does not hold");
       const source = script.source.text.slice(span[0], span[1]);
       if (source.length > limits.source) throw new Error("function source too long");
@@ -1469,7 +1470,7 @@
       if (rewritten.error) throw later(rewritten.error);
       // (whose static private fields the walk cannot read: task ad7a0)
       if (rewritten.privates) throw later("method of a class with private elements the page does not hold");
-      const index = rewritten.offsets.indexOf(script.sourceStart - span[0]);
+      const index = rewritten.offsets.indexOf(at - span[0]);
       if (index < 0) throw later("class member");
       const { outer } = classScopes(object.environment, source, null);
       const realm = realmOf(object);
@@ -1503,6 +1504,133 @@
       return false;
     }
 
+    // Where a script is in its source's text (task 10e9a): [start, end], UTF-16 indexes of
+    // source.text. A script's sourceStart and sourceLength count the units its source was compiled
+    // from: UTF-16 for page scripts, modules and handlers, UTF-8 bytes for what the runtime compiles
+    // from UTF-8 (the driver's scripts, workers). In a source with non-ASCII text the two differ
+    // after its first such character, so the source's encoding is decided once, by the first script
+    // whose offset tells them apart: its line and column (counted in UTF-16 units) where its start
+    // differs, else the end of the function Reflect.parse finds at its start. Until then, and for
+    // an offset neither count explains, the offsets are used as they are.
+    const sourceTexts = new Map();
+    function sourceText(source) {
+      let known = sourceTexts.get(source);
+      if (!known) {
+        const text = source.text;
+        known = { text, utf8: /[^\x00-\x7f]/.test(text) ? undefined : false, bytes: null, lines: null, functions: null };
+        sourceTexts.set(source, known);
+      }
+      return known;
+    }
+    function sourceSpan(script) {
+      const known = sourceText(script.source);
+      const start = script.sourceStart;
+      const end = start + script.sourceLength;
+      if (known.utf8 === undefined) decideEncoding(known, script);
+      if (known.utf8 === true) {
+        const from = fromBytes(known, start);
+        const to = fromBytes(known, end);
+        if (from >= 0 && to >= 0) return [from, to];
+      }
+      return [start, end];
+    }
+    function decideEncoding(known, script) {
+      const start = script.sourceStart;
+      const end = start + script.sourceLength;
+      const startByBytes = fromBytes(known, start);
+      const endByBytes = fromBytes(known, end);
+      // (a UTF-8 source's offsets are character boundaries within its bytes)
+      if (startByBytes < 0 || endByBytes < 0) {
+        known.utf8 = false;
+      } else if (startByBytes !== start) {
+        const source = script.source;
+        const line = script.startLine - source.startLine;
+        const lines = textLines(known);
+        const at = line >= 0 && line < lines.length ? lines[line] + script.startColumn - (line ? 1 : source.startColumn) : -1;
+        if (at === startByBytes) known.utf8 = true;
+        else if (at === start) known.utf8 = false;
+      } else if (endByBytes !== end) {
+        const at = functionEnd(known, start);
+        if (at === endByBytes) known.utf8 = true;
+        else if (at === end) known.utf8 = false;
+      }
+    }
+    // The UTF-16 index of a UTF-8 byte offset of the text, or -1 for none (inside a character).
+    function fromBytes(known, offset) {
+      if (!known.bytes) {
+        const text = known.text;
+        const bytes = new Float64Array(text.length + 1);
+        let at = 0;
+        for (let i = 0; i < text.length; i++) {
+          bytes[i] = at;
+          const unit = text.charCodeAt(i);
+          if (unit >= 0xd800 && unit < 0xdc00 && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+            // (a surrogate pair is 4 bytes: its second unit is inside the character)
+            bytes[++i] = at + 2;
+            at += 4;
+          } else {
+            at += unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+          }
+        }
+        bytes[text.length] = at;
+        known.bytes = bytes;
+      }
+      const bytes = known.bytes;
+      let low = 0;
+      let high = bytes.length - 1;
+      while (low <= high) {
+        const middle = (low + high) >> 1;
+        if (bytes[middle] === offset) return middle;
+        if (bytes[middle] < offset) low = middle + 1;
+        else high = middle - 1;
+      }
+      return -1;
+    }
+    // Where each line of the text starts, with the engine's line terminators.
+    function textLines(known) {
+      if (!known.lines) {
+        const text = known.text;
+        const lines = [0];
+        for (let i = 0; i < text.length; i++) {
+          const c = text[i];
+          if (c === "\r" && text[i + 1] === "\n") i++;
+          if (c === "\n" || c === "\r" || c === " " || c === " ") lines.push(i + 1);
+        }
+        known.lines = lines;
+      }
+      return known.lines;
+    }
+    // The end (a UTF-16 index) of the innermost function of the text whose head holds `start`, or
+    // -1: the text is parsed once.
+    function functionEnd(known, start) {
+      if (!known.functions) {
+        const functions = [];
+        let program = null;
+        try {
+          program = Reflect.parse(known.text);
+        } catch {}
+        const lines = textLines(known);
+        const offset = position => lines[position.line - 1] + position.column - 1;
+        const visit = node => {
+          if (Array.isArray(node)) {
+            node.forEach(visit);
+            return;
+          }
+          if (!node || typeof node !== "object") return;
+          if ((node.type === "FunctionDeclaration" || node.type === "FunctionExpression" ||
+               node.type === "ArrowFunctionExpression") && node.loc && node.body && node.body.loc) {
+            functions.push([offset(node.loc.start), offset(node.body.loc.start), offset(node.loc.end)]);
+          }
+          for (const key of Object.keys(node)) if (key !== "loc") visit(node[key]);
+        };
+        visit(program);
+        known.functions = functions;
+      }
+      let found = null;
+      for (const f of known.functions) if (f[0] <= start && start < f[1] && (!found || f[0] >= found[0])) found = f;
+      return found ? found[2] : -1;
+    }
+
     // Whether `script` is a method, getter or setter of a class in its source: where a member's
     // parameters start in a class of the source's text, parsed once per source. (A member's scope is
     // its class body only when the class has one, for fields or private names.)
@@ -1519,8 +1647,7 @@
           try {
             program = Reflect.parse(text);
           } catch {}
-          const lines = [0];
-          for (let i = 0; i < text.length; i++) if (text[i] === "\n") lines.push(i + 1);
+          const lines = textLines(sourceText(source));
           const offset = position => lines[position.line - 1] + position.column - 1;
           const visit = node => {
             if (Array.isArray(node)) {
@@ -1540,7 +1667,7 @@
         }
         memberStarts.set(source, starts);
       }
-      return memberStarts.get(source).has(script.sourceStart);
+      return memberStarts.get(source).has(sourceSpan(script)[0]);
     }
 
     // A method, getter or setter of a class (task a6bb2): its class and index, found once the walk is
@@ -1558,7 +1685,7 @@
       let progress = false;
       for (let i = 0; i < pendingMembers.length; i++) {
         const [id, object] = pendingMembers[i];
-        const at = object.script.sourceStart;
+        const at = sourceSpan(object.script)[0];
         let found = classSpans.filter(span => span.source === object.script.source && span.start <= at && at < span.end);
         // (task ad7a0) a member using `super` reaches its class through its home object: the class
         // itself for a static member, else the prototype its class's `prototype` names
@@ -1674,8 +1801,8 @@
       if (!script) return null;
       if (callees.has(script)) return callees.get(script);
       const text = script.source.text;
-      const start = script.sourceStart;
-      const body = text.slice(start, start + script.sourceLength);
+      const [start, end] = sourceSpan(script);
+      const body = text.slice(start, end);
       const before = text.slice(Math.max(0, start - 200), start);
       const parse = source => {
         try {

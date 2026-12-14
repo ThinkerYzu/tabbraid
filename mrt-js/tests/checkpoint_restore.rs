@@ -19,6 +19,7 @@ mod linux {
     const FACTORY: &str = include_str!("checkpoint/factory.js");
     const SCRIPT: &str = include_str!("checkpoint/script.js");
     const BUILTINS: &str = include_str!("checkpoint/builtins.js");
+    const UNICODE: &str = include_str!("checkpoint/unicode.js");
     const NATIVES: &str = include_str!("checkpoint/natives.js");
     /// The natives fixture's document.
     const NATIVES_HTML: &str = "<!doctype html><body><div id='host' data-removed='was here' title='t' lang='en'>host</div>\
@@ -166,6 +167,7 @@ mod linux {
     fn builtins_fixture() -> Page {
         let mut page = prepared(Dom::parse("<!doctype html><body><p>built-ins fixture</p></body>"));
         assert!(page.eval(BUILTINS, "builtins.js"));
+        assert!(page.eval(UNICODE, "unicode.js"));
         run_due(&mut page);
         page
     }
@@ -287,6 +289,30 @@ mod linux {
               const free = b.holder.bump();
               if (b.free !== undefined && free !== b.free + 1) fail("let beside const " + free);
               b.free = free;
+            }"#,
+            "checkpoint-builtins-verify",
+        ));
+        // closures, classes and methods in a script with non-ASCII text (task 10e9a; unicode.js):
+        // each counter goes on from the last check's value
+        assert!(page.eval(
+            r#"{
+              const b = builtins;
+              const fail = what => { throw Error("built-ins fixture, non-ASCII script: " + what); };
+              const step = (read, pattern, what) => {
+                const first = read().match(pattern), second = read().match(pattern);
+                if (!first || !second || Number(second[1]) !== Number(first[1]) + 1) fail(what);
+              };
+              if (b.late.word !== "h\u00e9llo \u{1F600}") fail("string");
+              step(() => String(b.late.next()), /^(\d+)$/, "closure before the text");
+              step(() => b.greet("zo\u00eb"), /^\u00a1hola, zo\u00eb! \u{1F44B} (\d+)$/u, "arrow closure");
+              step(() => b.tally(), /^\u00fc\u00b7(\d+)$/, "function closure");
+              const Cafe = b.cafeClass;
+              if (!(b["caf\u00e9"] instanceof Cafe) || Cafe.menu !== "\u2615 \u4e2d\u6587" || b["caf\u00e9"].owner !== "zo\u00eb") fail("class");
+              step(() => b["caf\u00e9"].serve(), /^(\d+) \u00d7 caf\u00e9$/, "method closure");
+              step(() => b.serve.call(b["caf\u00e9"], "x"), /^(\d+) \u00d7 x$/, "method held apart");
+              if (Number(b["caf\u00e9"].serve().split(" ")[0]) !== b["caf\u00e9"].served) fail("private field");
+              step(() => b.pourer(), /^(\d+) \u00d7 th\u00e9$/, "closure over an instance");
+              if (b.literal() !== "\u2192 na\u00efve") fail("object-literal method closure");
             }"#,
             "checkpoint-builtins-verify",
         ));
