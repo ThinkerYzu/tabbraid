@@ -34,7 +34,12 @@
     try {
       program = Reflect.parse("(\n" + source + "\n)");
     } catch {
-      return null;
+      // (a module's class, task 1db3e: one naming import.meta parses only with the module goal)
+      try {
+        program = Reflect.parse("(\n" + source + "\n)", { target: "module" });
+      } catch {
+        return null;
+      }
     }
     const statement = program.body.length === 1 && program.body[0];
     if (!statement || statement.type !== "ExpressionStatement" || statement.expression.type !== "ClassExpression") return null;

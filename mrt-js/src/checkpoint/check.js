@@ -36,10 +36,17 @@
         continue;
       }
       let program;
+      const text = kind === undefined ? "(\n" + source + "\n)" : "({\n" + source + "\n})";
       try {
-        program = Reflect.parse(kind === undefined ? "(\n" + source + "\n)" : "({\n" + source + "\n})");
+        program = Reflect.parse(text);
       } catch {
-        return "source";
+        // (a module's function, task 1db3e: one naming import.meta parses only with the module goal,
+        // which is still one expression that only makes it)
+        try {
+          program = Reflect.parse(text, { target: "module" });
+        } catch {
+          return "source";
+        }
       }
       if (program.body.length !== 1 || program.body[0].type !== "ExpressionStatement") return "source";
       const expression = program.body[0].expression;

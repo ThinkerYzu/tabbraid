@@ -48,6 +48,7 @@
 #  include <malloc.h>
 #endif
 #include <algorithm>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -235,6 +236,9 @@ struct ModuleScript {
   JS::Heap<JSObject*> mModuleRecord;
   JS::Heap<JS::Value> mParseError;
   JS::Heap<JS::Value> mErrorToRethrow;
+  // (task 1db3e) on a page opted in to checkpoints, its source text, which the checkpoint writer
+  // reads its imports and exports from (the engine drops a module's script once it ran)
+  JS::Heap<JSString*> mSource;
   bool HasParseError() const { return !mParseError.unbarrieredGet().isUndefined(); }
   bool HasErrorToRethrow() const { return !mErrorToRethrow.unbarrieredGet().isUndefined(); }
 };
@@ -264,6 +268,9 @@ struct ModuleLoader {
   int mLoadingGraphs = 0;
   // for the report: module fetches made, and those that failed
   size_t mFetches = 0, mFetchFailures = 0;
+  // (task 1db3e) while a checkpoint's loader makes the saved modules again: no module is fetched,
+  // and one asked for is noted, which fails the restore (an import of a module outside the image)
+  bool mRestoring = false, mRestoreFetched = false;
 };
 
 // ---- mutation observers: the data (dom/base/nsDOMMutationObserver.h) ----
@@ -792,6 +799,7 @@ static void TracePreserved(JSTracer* trc, void* data) {
     if (ms->mModuleRecord.unbarrieredGet()) JS::TraceEdge(trc, &ms->mModuleRecord, "module record");
     JS::TraceEdge(trc, &ms->mParseError, "module parse error");
     JS::TraceEdge(trc, &ms->mErrorToRethrow, "module error to rethrow");
+    if (ms->mSource.unbarrieredGet()) JS::TraceEdge(trc, &ms->mSource, "module source");
   };
   for (auto& [key, ms] : js->modules.mFetchedModules) traceModule(ms.get());
   for (auto& ms : js->modules.mInline) traceModule(ms.get());
@@ -6487,6 +6495,10 @@ static void ReportModuleFetchFailure(const std::string& aURI) {
 // which reports every failed fetch on the console.
 static bool FetchModuleSource(JSContext* cx, ModuleLoadRequest* aRequest, std::string& aBaseURL,
                               JS::MutableHandleString aText) {
+  if (tJs->modules.mRestoring) {
+    tJs->modules.mRestoreFetched = true;
+    return false;
+  }
   tJs->modules.mFetches++;
   JS::RootedValueArray<2> args(cx);
   JS::RootedValue rval(cx);
@@ -6543,6 +6555,7 @@ static ModuleScript* CreateModuleScript(JSContext* cx, std::unique_ptr<ModuleScr
     return ms;
   }
   ms->mModuleRecord = module;
+  if (!tJs->checkpointWindowScript.empty() && aType == JS::ModuleType::JavaScript) ms->mSource = aText;
   // a JSON module is a synthetic module: no script, no private
   if (JS::IsCyclicModule(module)) JS::SetModulePrivate(module, JS::PrivateValue(&ms->mFetchInfo));
   return ms;
@@ -9224,6 +9237,8 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "revokeTarget", DebuggerGlobal_revokeTarget, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "resizableView", DebuggerGlobal_resizableView, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "checkpointModules", DebuggerGlobal_checkpointModules, 0, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "moduleIndexOf", DebuggerGlobal_moduleIndexOf, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "mutationObservers", DebuggerGlobal_mutationObservers, 0, 0) ||
@@ -10843,6 +10858,9 @@ struct FixtureCensus {
   // The page's compartment. Objects of other compartments (the checkpoint writer's debugger realm;
   // the census refuses frames and workers) are counted under "other-compartment/<class>".
   JS::Compartment* page = nullptr;
+  // (task 1db3e) the module scripts' namespaces, engine proxies of the class "Proxy" too, which the
+  // checkpoint's module entries make again: counted as "ModuleNamespace"
+  std::set<JSObject*> namespaces;
 
   bool operator()(JS::ubi::BreadthFirst<FixtureCensus>&, JS::ubi::Node,
                   const JS::ubi::Edge& edge, NodeData*, bool first) {
@@ -10859,6 +10877,8 @@ struct FixtureCensus {
           key += "WindowProxy";
         } else if (obj && js::IsCrossCompartmentWrapper(obj)) {
           key += "CrossCompartmentWrapper";
+        } else if (obj && namespaces.count(obj)) {
+          key += "ModuleNamespace";
         } else {
           key += clasp;
         }
@@ -11053,6 +11073,15 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
   // for every off-heap buffer, weak entry or native pointer field that a checkpoint must handle.
   FixtureCensus census;
   census.page = JS::GetCompartment(*js->global);
+  // (a module's namespace, made once and kept in its record's reserved slot 2,
+  // ModuleObject::NamespaceSlot; undefined until made)
+  auto addNamespace = [&](ModuleScript* ms) {
+    JSObject* record = ms ? ms->mModuleRecord.get() : nullptr;
+    JS::Value ns = record ? JS::GetReservedSlot(record, 2) : JS::UndefinedValue();
+    if (ns.isObject()) census.namespaces.insert(&ns.toObject());
+  };
+  for (auto& entry : js->modules.mFetchedModules) addNamespace(entry.second.get());
+  for (auto& ms : js->modules.mInline) addNamespace(ms.get());
   {
     JS::ubi::RootList roots(cx);
     auto [ok, nogc] = roots.init();

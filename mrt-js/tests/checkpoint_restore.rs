@@ -5,7 +5,7 @@
 //! declarations, form, scroll, sheet and sessionStorage state, event handlers, and ranges,
 //! traversal, selection and XML queries, on a page without the bridge and on one with it (this
 //! process acting as the bridge's driver). Linux only; tasks 3b5d3, c4a7e, 7669b, 797f5, ed86e,
-//! 4d3d8, c280b, 0f662, 994bc and 67c73.
+//! 4d3d8, c280b, 0f662, 994bc and 67c73; module scripts, task 1db3e.
 #[cfg(target_os = "linux")]
 mod linux {
     use mrt_js::Page;
@@ -62,6 +62,18 @@ mod linux {
     const HISTORY_CHECK: &str = include_str!("checkpoint/history_check.js");
     /// The history fixture's earlier document, an entry the driver gives its first load (env.navigation)
     const HISTORY_EARLIER: &str = "http://localhost:8000/earlier.html";
+    /// The modules fixture (task 1db3e): its setup and check, and the module files the test's driver
+    /// serves under MODULES_URL while the source page loads (a restore fetches none).
+    const MODULES: &str = include_str!("checkpoint/modules.js");
+    const MODULES_CHECK: &str = include_str!("checkpoint/modules_check.js");
+    const MODULES_URL: &str = "http://localhost:8000/modules/";
+    const MODULE_FILES: &[(&str, &str, &str)] = &[
+        ("a.js", "text/javascript", include_str!("checkpoint/modules/a.js")),
+        ("b.js", "text/javascript", include_str!("checkpoint/modules/b.js")),
+        ("c.js", "text/javascript", include_str!("checkpoint/modules/c.js")),
+        ("d.js", "text/javascript", include_str!("checkpoint/modules/d.js")),
+        ("data.json", "application/json", include_str!("checkpoint/modules/data.json")),
+    ];
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
     /// entry, with live fetch jobs).
     const ENV: &str = include_str!("checkpoint/env.json");
@@ -560,6 +572,38 @@ mod linux {
         page
     }
 
+    /// The modules fixture (task 1db3e) on a bridge page (`run_driven`, whose driver serves its
+    /// modules): its document loaded, then its module scripts inserted and their tasks run (the
+    /// external graph, the inline module, a.js's dynamic import).
+    fn modules_fixture() -> Page {
+        let mut page = Page::new(Dom::parse("<!doctype html><head></head><body><h1>modules</h1></body>"));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(MODULES, "modules.js"));
+        for _ in 0..8 {
+            if page.eval_number("typeof modA === 'object' && modA.dyn && typeof inlineFn === 'function' ? 1 : 0", "driver") == 1.0 {
+                break;
+            }
+            run_due(&mut page);
+        }
+        page
+    }
+
+    /// Check the modules fixture on a page (modules_check.js), then run the task of its imports
+    /// again and check they gave the same modules.
+    fn verify_modules(page: &mut Page) {
+        assert!(page.eval(MODULES_CHECK, "checkpoint-modules-verify"), "modules check failed");
+        for _ in 0..8 {
+            if page.eval_number("modA.again === null ? 0 : 1", "checkpoint-modules-verify") == 1.0 {
+                break;
+            }
+            run_due(page);
+        }
+        assert_eq!(page.eval_string("String(modA.again)", "checkpoint-modules-verify"), "true", "imports after the check");
+    }
+
     /// The history fixture (task 0f663) on a bridge page in the HTTP viewer's environment (`run_driven`
     /// with an image named history*): its document loaded, then history.js run.
     fn history_fixture() -> Page {
@@ -774,6 +818,25 @@ mod linux {
         }
     }
 
+    /// The driver's reply to a fetch of the modules fixture's files (task 1db3e): the file while a
+    /// source page loads, a failed fetch (null) on a restore, which must fetch none; no live job for
+    /// a prefetch (the bridge then fetches the module itself); None for any other request.
+    fn module_reply(request: &Value, mode: &str) -> Option<Value> {
+        let name = request["url"].as_str()?.strip_prefix(MODULES_URL)?;
+        if request["op"] != "fetch" {
+            return None;
+        }
+        if request.get("call").is_some() {
+            return Some(json!({ "ok": null }));
+        }
+        let file = MODULE_FILES.iter().find(|(file, ..)| *file == name).filter(|_| mode.starts_with("capture"));
+        Some(match file {
+            Some((_, content_type, body)) => json!({ "ok": { "status": 200, "url": request["url"],
+                "headers": [["content-type", content_type]], "body": body } }),
+            None => json!({ "ok": null }),
+        })
+    }
+
     /// Run this test in `mode` as a child whose bridge talks to this process, which answers as the
     /// launcher's driver does: a request on the child's stdout, the reply on its stdin. Returns the
     /// child's other output lines.
@@ -851,6 +914,12 @@ mod linux {
     /// document's entry in env.navigation. A restore gets no env.navigation: its history is the image's.
     fn driver_env(mode: &str, path: &Path) -> Value {
         let mut env: Value = serde_json::from_str(ENV).unwrap();
+        // (the modules fixture, task 1db3e: no live fetch jobs, so the bridge fetches each module when
+        // the loader asks for it; a prefetch job numbers the document, bridge.js fetchDocument, which
+        // the runtime rules do not cover yet)
+        if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("modules")) {
+            env["fetchAsync"] = json!(false);
+        }
         if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("history")) {
             env["httpViewer"] = json!(true);
             if mode.starts_with("capture") {
@@ -882,7 +951,8 @@ mod linux {
             if line.starts_with("{\"op\"") {
                 requests += 1;
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let reply = api.as_deref_mut().and_then(|api| api.call(&request)).unwrap_or_else(|| driver_reply(&request, &env));
+                let reply = api.as_deref_mut().and_then(|api| api.call(&request)).or_else(|| module_reply(&request, mode))
+                    .unwrap_or_else(|| driver_reply(&request, &env));
                 if matches!(request["op"].as_str(), Some("navigate" | "mirror")) {
                     logged.push(request);
                 }
@@ -1114,6 +1184,11 @@ mod linux {
             ("checkpointRoot.held = new FinalizationRegistry(() => {});", "unsupported JS state: FinalizationRegistry"),
             ("checkpointRoot.held = new Map().keys();", "unsupported JS state: Map Iterator"),
             ("checkpointRoot.held = Promise.withResolvers().resolve;", "unsupported JS state: native function (anonymous) that is no built-in"),
+            // (task 1db3e) module scripts that did not run to their end
+            ("__mrtModuleScript('data:text/javascript,export%20let%20e%20%3D%201%3B%20throw%201', null);",
+             "unsupported JS state: module script that threw (task 602f2)"),
+            ("__mrtModuleScript('data:text/javascript,await%20new%20Promise(()%20%3D%3E%20%7B%7D)', null);",
+             "unsupported JS state: module awaiting at its top level (task 06b7b)"),
             // A changed built-in is page state the bootstrap does not hold.
             ("Array.prototype.held = 1;", "unsupported JS state: modified built-in: Array"),
             ("Math.max = Math.min;", "unsupported JS state: modified built-in: Math"),
@@ -1235,6 +1310,18 @@ mod linux {
             verify_scheduled(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("scheduled recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof modA === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_modules(page);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_census(true).expect("minor GC census");
+            verify_modules(page);
+            page.shrink_gc();
+            verify_modules(page);
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("modules recapture");
             }
             return [0; 4];
         }
@@ -1478,6 +1565,59 @@ mod linux {
         let restored = |output: String| -> [usize; 4] {
             serde_json::from_str(&output).unwrap_or_else(|_| panic!("restore failed: {}", output.trim()))
         };
+        // Module scripts (task 1db3e) across two fresh-process restores, on a bridge page.
+        {
+            let first = dir.0.join("modules.json");
+            let next = dir.0.join("modules-next.json");
+            let line = run_driven("capture-bridge-modules", &first, None);
+            let [saved, bytes, ..]: [usize; 4] =
+                serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("modules capture: {line}"));
+            let restored = run_driven("restore", &first, Some(&next));
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let restored = run_driven("restore", &next, None);
+            assert!(restored.trim().starts_with('['), "{restored}");
+            let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+            let modules = image["graph"]["modules"].as_array().unwrap();
+            let by_url = |name: &str| modules.iter().position(|m| m["url"] == format!("{MODULES_URL}{name}")).unwrap();
+            assert_eq!(modules.len(), 6, "modules: {modules:?}");
+            assert_eq!(modules.iter().filter(|m| m["inline"] == true).count(), 1, "the inline module");
+            for name in ["a.js", "b.js", "c.js"] {
+                assert!(modules[by_url(name)]["scope"].is_u64(), "{name}'s scope");
+            }
+            assert!(modules[by_url("d.js")]["scope"].is_null() && modules[by_url("d.js")]["values"].as_array().unwrap().len() == 2);
+            assert_eq!(modules[by_url("data.json")]["type"], "json");
+            println!("fresh-process modules checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+            // Changed modules are refused before the page is made.
+            let changed = |pointer: &str, value: Value| {
+                let mut image = image.clone();
+                // (a field the entry may not have: set on its holder)
+                let (holder, key) = pointer.rsplit_once('/').unwrap();
+                match image.pointer_mut(holder).unwrap() {
+                    Value::Object(map) => {
+                        map.insert(key.to_string(), value);
+                    }
+                    other => other[key.parse::<usize>().unwrap()] = value,
+                }
+                let path = dir.0.join("modules-changed.json");
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                run("restore", &path, None).trim().to_string()
+            };
+            let a = by_url("a.js");
+            let scope = modules[a]["scope"].as_u64().unwrap();
+            // a namespace of no module, a scope given to another module, an import local that is a
+            // binding of the scope, a loader name as an import, an exported local the scope lacks, a
+            // second module with the same URL, values beside a scope, a failed inline module
+            assert_eq!(changed("/graph/globals", json!([["x", "d", ["m", 99], 7]])), "invalid graph");
+            assert_eq!(changed(&format!("/graph/modules/{}/scope", by_url("b.js")), json!(scope)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/modules/{a}/imports/0/0"), json!("hits")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/modules/{a}/imports/0/0"), json!("$mrtCheckpointX")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/modules/{a}/exports/0/1"), json!("absent")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/modules/{}/url", by_url("b.js")), modules[a]["url"].clone()), "invalid graph");
+            assert_eq!(changed(&format!("/graph/modules/{a}/values"), json!([])), "invalid graph");
+            assert_eq!(changed(&format!("/graph/modules/{}/state", by_url("d.js")), json!("parse")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{scope}/module"), json!(by_url("d.js"))), "invalid graph");
+        }
+
         // Command::output waits for the capture process to exit before restore starts.
         let before = run("capture", &checkpoint, None);
         let after = run("restore", &checkpoint, None);
@@ -2538,6 +2678,15 @@ mod linux {
                 verify_history(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("history save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-bridge-modules") => {
+                let mut page = modules_fixture();
+                verify_modules(&mut page);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("modules save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

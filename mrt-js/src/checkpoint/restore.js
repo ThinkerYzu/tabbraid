@@ -27,6 +27,10 @@
 // history is put back (task 0f663); the page's timers are queued again (task e39c6); the event
 // handler tables are staged for tables.js.
 //
+// Module scripts (task 1db3e): after the program, each saved module is made again as a module whose
+// text restore.js writes (moduleText), compiled into the module map under its URL by
+// checkpointNatives.loadModules with fetching off; a module scope's functions are made inside it.
+//
 // Native makers come from `checkpointNatives` (glue/native_checkpoint.h), staged for this program on
 // each window: a frame window's (task 5da5c) make their objects in its realm, its functions are made
 // by its own eval, and its globals, global lexical bindings, Selection, name and timers are its own.
@@ -157,12 +161,28 @@
       return symbol.value;
     }
     case "N": return makeBigInt(v[1]);
+    // (task 1db3e) a module's namespace, once the modules are made
+    case "m": {
+      const ns = moduleNamespaces[v[1]];
+      if (ns === undefined || ns === null) throw new Error("bad module");
+      return ns;
+    }
     }
     throw new Error("bad value");
   };
   // (task a6bb2) objects the program makes: a class's prototype, and the home object of methods using
   // `super`, which is the object literal they are made in
   const madeByProgram = new Set();
+  // (task 1db3e) the modules' namespaces, and the import.meta objects their made modules give
+  const modules = graph.modules || [];
+  const moduleNamespaces = [];
+  const metaRecords = new Map();
+  records.forEach((entry, id) => {
+    if (entry.type === types.object && entry.meta !== undefined) {
+      metaRecords.set(entry.meta, id);
+      madeByProgram.add(id);
+    }
+  });
   records.forEach(entry => {
     // (a class the page held only through a member has no prototype record: task ad7a0)
     if (entry.type === types.class && entry.prototype !== null) madeByProgram.add(entry.prototype);
@@ -219,6 +239,8 @@
   });
   const setters = new Map();
   const resumers = new Map();
+  // (task 1db3e) the setters of the modules whose scope no saved function reached, by module
+  const moduleSetters = new Map();
   realmGlobals.forEach((g, realm) => {
     const order = [];  // the function and class record IDs of each expression of the program, in order
     const envOrder = [];  // environment record IDs in program order
@@ -244,7 +266,10 @@
     // scopes, and pass two resumes it with the const values, which initialize them (by destructuring,
     // which declares no name of the loader's in the scope). Its `this` is the program's, as an arrow
     // function's would be; its "$mrtCheckpointScope" directive tells a later save to take it as one.
-    function scope(id) {
+    // (task 1db3e) A module's scope is made inside its module, whose top level declares the bindings
+    // it exports (`top`, not declared here; the setter assigns them there), and `aliases`, [alias,
+    // const] pairs: the top-level bindings that export its consts, assigned once they are initialized.
+    function scope(id, top = null, aliases = []) {
       envOrder.push(id);
       const entry = records[id];
       const names = entry.bindings.filter(binding => binding.length === 2).map(([name]) => name);
@@ -252,19 +277,75 @@
       // (task ad7a0) bindings the source had not initialized yet: declared after a yield the scope
       // is never resumed past, so they stay uninitialized
       const unset = entry.bindings.filter(binding => binding[2] === "uninitialized").map(([name]) => name);
+      const declared = top ? names.filter(name => !top.has(name)) : names;
       const body = (entry.strict ? "\"use strict\";" : "") +
-        (names.length ? "let " + names.join(", ") + ";\n" : "\n");
+        (declared.length ? "let " + declared.join(", ") + ";\n" : "\n");
       const made = "[($mrtCheckpointValues) => {" + names.map((name, i) => name + " = $mrtCheckpointValues[" + i + "];").join(" ") +
-        "},\n[" + list(id) + "],\n[" + (children.get(id) || []).map(scope).join(",\n") + "]]";
+        "},\n[" + list(id) + "],\n[" + (children.get(id) || []).map(child => scope(child)).join(",\n") + "]]";
       if (!consts.length && !unset.length) return "(() => {" + body + "return " + made + ";\n})()";
       return "(($mrtCheckpointScope) => { const $mrtCheckpointMade = $mrtCheckpointScope.next().value; " +
         "$mrtCheckpointMade.push($mrtCheckpointScope); return $mrtCheckpointMade; })((function* () {\"$mrtCheckpointScope\";" + body +
         (consts.length ? "const [" + consts.join(", ") + "] = " : "") + "yield " + made + ";\n" +
+        aliases.map(([alias, name]) => alias + " = " + name + ";\n").join("") +
         (unset.length ? "yield;\nlet " + unset.join(", ") + ";\n" : "") + "}).call(this))";
     }
+    // (task 1db3e) The text of saved module `i`, made again as a module under its URL: its imports
+    // and re-exports as saved (string literals; the specifiers resolve against the saved base URL,
+    // to modules of the image), its exported bindings declared at its top level, where importers see
+    // them live (a const exported through an alias the scope assigns), and a function the loader
+    // calls once every module is made, which makes its scope as any scope's (in the module, so its
+    // functions close over the top level and its imports) and returns [scope, import.meta or null,
+    // the setter of a module whose scope no saved function reached, for its exports' values].
+    const moduleMades = [];
+    function moduleText(m, i) {
+      const q = JSON.stringify;
+      const from = (specifier, type) => " from " + q(specifier) + (type === "json" ? " with { type: \"json\" }" : "") + ";\n";
+      let text = "";
+      for (const [local, specifier, type, name] of m.imports) {
+        text += (name === null ? "import * as " + local : "import { " + q(name) + " as " + local + " }") + from(specifier, type);
+      }
+      for (const [name, specifier, type, imported] of m.reexports) {
+        text += (imported === null ? "export * as " + q(name) : "export { " + q(imported) + " as " + q(name) + " }") + from(specifier, type);
+      }
+      for (const [specifier, type] of m.stars) text += "export *" + from(specifier, type);
+      const entry = m.scope === null ? null : records[m.scope];
+      const consts = new Set(entry ? entry.bindings.filter(binding => binding[2] === true).map(([name]) => name) : []);
+      const taken = new Set(entry ? entry.bindings.map(([name]) => name) : m.values.map(([name]) => name));
+      const top = new Set(), aliases = new Map();
+      const exported = m.exports.map(([name, local]) => {
+        if (!consts.has(local)) {
+          top.add(local);
+          return local + " as " + q(name);
+        }
+        if (!aliases.has(local)) {
+          let n = aliases.size;
+          while (taken.has("$mrtCheckpointExport" + n)) n++;
+          taken.add("$mrtCheckpointExport" + n);
+          aliases.set(local, "$mrtCheckpointExport" + n);
+        }
+        top.add(aliases.get(local));
+        return aliases.get(local) + " as " + q(name);
+      });
+      if (m.scope === null) for (const [name] of m.values) top.add(name);
+      if (top.size) text += "let " + [...top].join(", ") + ";\n";
+      if (exported.length) text += "export { " + exported.join(", ") + " };\n";
+      const made = m.scope === null ? "null" : scope(m.scope, top, [...aliases].map(([name, alias]) => [alias, name]));
+      const setter = m.scope === null ?
+        "($mrtCheckpointValues) => {" + m.values.map(([name], k) => name + " = $mrtCheckpointValues[" + k + "];").join(" ") + "}" : "null";
+      moduleMades.push(i);
+      return text + "globalThis.$mrtCheckpointModuleMade[" + i + "] = () => [" + made + ",\n" +
+        (metaRecords.has(i) ? "import.meta" : "null") + ",\n" + setter + "];\n";
+    }
+    // (a module's scope is made in its module: task 1db3e)
     const program = "[[" + list("sloppy:" + realm) + "],\n(() => {\"use strict\"; return [" + list("strict:" + realm) + "];})(),\n[" +
-      (children.get("root:" + realm) || []).map(scope).join(",\n") + "]]";
-    if (!order.length && !envOrder.length) return;
+      (children.get("root:" + realm) || []).filter(id => records[id].module === undefined).map(id => scope(id)).join(",\n") + "]]";
+    // (task 1db3e) the modules, made after the program, in the page's window
+    const moduleList = realm === 0 ? modules.map((m, i) => {
+      if (m.state === "failed") return [false, m.url, "", "failed", null, null];
+      if (m.type === "json") return [false, m.url, m.base, "json", null, value(m.value)];
+      return [m.inline, m.url, m.base, "javascript", moduleText(m, i), null];
+    }) : [];
+    if (!order.length && !envOrder.length && !moduleList.length) return;
     // (task ad7a0) the keys the classes' instance fields with computed keys take, queued in the order
     // the program evaluates the classes, which is the order of `order`
     const keys = [];
@@ -272,21 +353,43 @@
     const queued = keys.length;
     if (queued) defineProperty(g, "$mrtCheckpointFieldKeys", { value: keys, configurable: true });
     const made = g === globalThis ? indirectEval(program) : g.eval(program);
-    if (queued) {
-      delete g.$mrtCheckpointFieldKeys;
-      // (each class took exactly its own)
-      if (keys.length) throw new Error("bad class field keys");
-    }
     const functions = made[0].concat(made[1]);
     let scopes = 0;
-    (function collect(nested) {
+    function collect(nested) {
       for (const [setter, fns, inner, resume] of nested) {
         if (resume) resumers.set(envOrder[scopes], resume);
         setters.set(envOrder[scopes++], setter);
         functions.push(...fns);
         collect(inner);
       }
-    })(made[2]);
+    }
+    collect(made[2]);
+    // (task 1db3e) the modules: made into the module map with fetching off, then each one's scope,
+    // in the order their texts were written, as the program's
+    if (moduleList.length) {
+      const pending = [];
+      defineProperty(g, "$mrtCheckpointModuleMade", { value: pending, configurable: true });
+      let namespaces;
+      try {
+        namespaces = natives.loadModules(moduleList);
+      } finally {
+        delete g.$mrtCheckpointModuleMade;
+      }
+      modules.forEach((m, i) => { moduleNamespaces[i] = namespaces[i]; });
+      for (const i of moduleMades) {
+        if (typeof pending[i] !== "function") throw new Error("bad module");
+        const [scopeMade, meta, setter] = pending[i]();
+        if (scopeMade !== null) collect([scopeMade]);
+        if (metaRecords.has(i)) cells[metaRecords.get(i)] = meta;
+        if (setter !== null) moduleSetters.set(i, setter);
+      }
+    }
+    // (a module's classes take theirs when its scope is made, after the program's: task 1db3e)
+    if (queued) {
+      delete g.$mrtCheckpointFieldKeys;
+      // (each class took exactly its own)
+      if (keys.length) throw new Error("bad class field keys");
+    }
     // `order` lists the records of each expression as the program lists them.
     order.forEach((group, i) => {
       for (const id of group) {
@@ -603,6 +706,8 @@
     }
     defineProperty(object, typeof key === "string" ? key : value(key), desc);
   };
+  // (task 1db3e) the exports of the modules whose scope no saved function reached
+  for (const [i, setter] of moduleSetters) setter(modules[i].values.map(([, v]) => value(v)));
   records.forEach((entry, id) => {
     if (entry.type === types.listener || entry.type === types.symbol || entry.type === types.proxy) return;
     const cell = holderOf(entry, cells[id]);
@@ -615,7 +720,8 @@
     // (an error's own properties are the saved ones only: task a6bb2; so are a class's, its
     // prototype's and a home object's, which the program made with its members)
     // (and a stamped instance's, whose classes' construction defined their public fields: task ad7a0)
-    if (entry.type === types.error || entry.type === types.class || madeByProgram.has(id) || entry.stamp) {
+    // (but import.meta's, which its made module gave the runtime's url and resolve: task 1db3e)
+    if (entry.type === types.error || entry.type === types.class || (madeByProgram.has(id) && entry.meta === undefined) || entry.stamp) {
       for (const key of [...getOwnPropertyNames(cell), ...getOwnPropertySymbols(cell)]) delete cell[key];
     }
     if (entry.props) for (const property of entry.props) define(cell, property);

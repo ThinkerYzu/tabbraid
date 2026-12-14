@@ -909,6 +909,155 @@ static bool NativeStateOf(JSContext* cx, JS::HandleObject obj, JS::MutableHandle
   return true;
 }
 
+// ---- the writer's side: module scripts (task 1db3e) ----
+
+// The loader's module scripts as the writer and the loader number them: the inline ones in the
+// order they ran (but those that did not compile, which nothing can import), then the module map's
+// entries by key. A null script is a fetch that failed.
+struct CheckpointModuleEntry {
+  std::string key;  // the map key, "" for an inline module
+  ModuleScript* ms;
+};
+static std::vector<CheckpointModuleEntry> CheckpointModuleEntries() {
+  std::vector<CheckpointModuleEntry> out;
+  ModuleLoader& loader = tJs->modules;
+  for (auto& ms : loader.mInline) {
+    if (ms && !ms->HasParseError()) out.push_back({"", ms.get()});
+  }
+  std::vector<std::string> keys;
+  for (auto& entry : loader.mFetchedModules) keys.push_back(entry.first);
+  std::sort(keys.begin(), keys.end());
+  for (auto& key : keys) out.push_back({key, loader.mFetchedModules[key].get()});
+  return out;
+}
+
+// A module record's status and import.meta, which the engine keeps in its CyclicModuleFields
+// (builtin/ModuleObject.cpp) behind a private pointer in the record's reserved slot 3
+// (ModuleObject::CyclicModuleFieldsSlot). Read with the pinned engine's layout: ModuleStatus `status`
+// (int8: 0 new, 1 unlinked, 2 linking, 3 linked, 4 evaluating, 5 evaluating-async, 6 evaluated, 7
+// evaluated with an error) at offset 0 and HeapPtr<JSObject*> `metaObject` at 32 (after three bit
+// fields, four uint32 fields and the HeapPtr<Value> `evaluationError` at 24). The module fixture
+// checks both. False for a synthetic (JSON) module, which has no such fields.
+static bool CheckpointModuleFields(JSObject* record, int* status, JSObject** meta) {
+  if (!JS::IsCyclicModule(record)) return false;
+  JS::Value slot = JS::GetReservedSlot(record, 3);
+  if (slot.isUndefined()) return false;
+  const uint8_t* fields = static_cast<const uint8_t*>(slot.toPrivate());
+  *status = int8_t(fields[0]);
+  memcpy(meta, fields + 32, sizeof(JSObject*));
+  if (*meta) JS::ExposeObjectToActiveJS(*meta);
+  return true;
+}
+
+// The page's window global behind the debugger global's `target`.
+static JSObject* CheckpointTargetGlobal(JSContext* cx) {
+  JS::RootedObject dbgGlobal(cx, JS::CurrentGlobalOrNull(cx));
+  JS::RootedValue target(cx);
+  if (!dbgGlobal || !JS_GetProperty(cx, dbgGlobal, "target", &target) || !target.isObject()) return nullptr;
+  return js::CheckedUnwrapStatic(&target.toObject());
+}
+
+// checkpointModules() in the debugger global (task 1db3e): the loader's module scripts in
+// CheckpointModuleEntries' order, each {url, type ("javascript" or "json"), inline, base (the URL
+// its imports resolve against), state, page (whether it is the page window's), namespace, meta
+// (import.meta, once made), source (its text, kept on a page opted in to checkpoints)}. state: "failed" (its fetch failed),
+// "parse" (it did not compile), "synthetic" (a JSON module), or the engine's status: "new",
+// "unlinked", "linking", "linked", "evaluating", "async" (awaiting at its top level), "evaluated" or
+// "errored". The namespace comes only with a linked module; making the
+// namespace makes it once for good, as an import of it would.
+static bool DebuggerGlobal_checkpointModules(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject page(cx, CheckpointTargetGlobal(cx));
+  if (!page) return CheckpointFail(cx, "debugger target");
+  static const char* const kStates[] = {"new", "unlinked", "linking", "linked", "evaluating", "async", "evaluated", "errored"};
+  JS::RootedValueVector items(cx);
+  for (auto& entry : CheckpointModuleEntries()) {
+    JS::RootedObject out(cx, JS_NewPlainObject(cx));
+    if (!out) return false;
+    ModuleScript* ms = entry.ms;
+    std::string url = entry.key.empty() ? (ms ? ms->mFetchInfo.mBaseURL : "") : entry.key.substr(entry.key.find(' ') + 1);
+    bool json = !entry.key.empty() && entry.key.compare(0, entry.key.find(' '), std::to_string(uint32_t(JS::ModuleType::JSON))) == 0;
+    JS::RootedValue v(cx);
+    if (!NewString(cx, url.data(), url.size(), &v) || !CheckpointPut(cx, out, "url", v) ||
+        !CheckpointPutString(cx, out, "type", json ? "json" : "javascript")) {
+      return false;
+    }
+    v.setBoolean(entry.key.empty());
+    if (!JS_DefineProperty(cx, out, "inline", v, JSPROP_ENUMERATE)) return false;
+    const char* state = "failed";
+    JS::RootedObject record(cx, ms ? ms->mModuleRecord.get() : nullptr);
+    if (ms) {
+      if (!NewString(cx, ms->mFetchInfo.mBaseURL.data(), ms->mFetchInfo.mBaseURL.size(), &v) || !CheckpointPut(cx, out, "base", v)) {
+        return false;
+      }
+      state = "parse";
+    }
+    if (record) {
+      int status = -1;
+      JSObject* metaObject = nullptr;
+      state = CheckpointModuleFields(record, &status, &metaObject) ? (status >= 0 && status <= 7 ? kStates[status] : "unknown")
+                                                                     : "synthetic";
+      v.setBoolean(JS::GetNonCCWObjectGlobal(record) == page);
+      if (!JS_DefineProperty(cx, out, "page", v, JSPROP_ENUMERATE)) return false;
+      if (metaObject) {
+        v.setObject(*metaObject);
+        if (!CheckpointPut(cx, out, "meta", v)) return false;
+      }
+      bool linked = !strcmp(state, "synthetic") ? status == -1 : status >= 3;
+      if (linked) {
+        JS::RootedValue nsValue(cx);
+        {
+          JSAutoRealm ar(cx, record);
+          JSObject* ns = JS::GetModuleNamespace(cx, record);
+          if (!ns) return false;
+          nsValue.setObject(*ns);
+        }
+        if (!CheckpointPut(cx, out, "namespace", nsValue)) return false;
+        if (ms->mSource) {
+          JS::RootedValue source(cx, JS::StringValue(ms->mSource));
+          if (!CheckpointPut(cx, out, "source", source)) return false;
+        }
+      }
+    }
+    if (!CheckpointPutString(cx, out, "state", state) || !items.append(JS::ObjectValue(*out))) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, items);
+  if (!array) return false;
+  args.rval().setObject(*array);
+  return true;
+}
+
+// moduleIndexOf(environment) in the debugger global (task 1db3e): the index in checkpointModules()
+// of the module whose scope Debugger.Environment `environment` is, or -1. The Debugger gives a module
+// scope no scopeKind; its referent (reserved slot 0, a private pointer, as CheckpointHiddenBinding
+// reads it) is a DebugEnvironmentProxy whose target is the module's environment object.
+static bool DebuggerGlobal_moduleIndexOf(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setInt32(-1);
+  JSObject* wrapper = args.get(0).isObject() ? &args[0].toObject() : nullptr;
+  if (!wrapper || strcmp(JS::GetClass(wrapper)->name, "Environment") != 0 || JSCLASS_RESERVED_SLOTS(JS::GetClass(wrapper)) < 2) {
+    return CheckpointFail(cx, "Debugger.Environment");
+  }
+  JS::Value slot = JS::GetReservedSlot(wrapper, 0);
+  if (slot.isUndefined()) return true;
+  JSObject* referent = static_cast<JSObject*>(slot.toPrivate());
+  if (referent && js::IsProxy(referent)) referent = js::GetProxyTargetObject(referent);
+  if (!referent) return true;
+  int index = 0;
+  for (auto& entry : CheckpointModuleEntries()) {
+    JS::RootedObject record(cx, entry.ms ? entry.ms->mModuleRecord.get() : nullptr);
+    if (record && JS::IsCyclicModule(record)) {
+      JSAutoRealm ar(cx, record);
+      if (JS::GetModuleEnvironment(cx, record) == referent) {
+        args.rval().setInt32(index);
+        return true;
+      }
+    }
+    index++;
+  }
+  return true;
+}
+
 // ---- the loader's side: checkpointNatives on the fresh page ----
 //
 // Each maker checks its arguments, which come from a validated image through restore.js, and throws
@@ -2164,6 +2313,110 @@ static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* v
   return true;
 }
 
+// loadModules(list) (task 1db3e): the saved module scripts made again, as restore.js wrote them, in
+// the order the writer numbered them. Each item is [inline, url, base, kind, text, value]: kind
+// "javascript" (`text`, the generated module of the saved one, compiled with `url` as its name and
+// `base` as the URL its imports resolve against), "json" (a JSON module whose default export is
+// `value`, the restored object) or "failed" (a fetch that failed, kept in the map as one). The
+// modules go into the module map under their URLs (inline ones into the inline list), then each
+// JavaScript module is loaded, linked and evaluated with fetching off: every import must be one of
+// these, and their generated bodies only hand the loader what they made. Returns each module's
+// namespace (null for a failed fetch). Throws when any of it fails, so the restore is rejected.
+static bool CheckpointNatives_loadModules(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  ModuleLoader& loader = tJs->modules;
+  bool isArray = false;
+  uint32_t length = 0;
+  JS::RootedObject list(cx, args.get(0).isObject() ? &args[0].toObject() : nullptr);
+  if (!list || !JS::IsArrayObject(cx, list, &isArray) || !isArray || !JS::GetArrayLength(cx, list, &length)) {
+    return CheckpointFail(cx, "module list");
+  }
+  // (a fresh page has run no module script)
+  if (!loader.mFetchedModules.empty() || !loader.mInline.empty()) return CheckpointFail(cx, "module map");
+  std::vector<ModuleScript*> made(length, nullptr);
+  std::vector<std::string> urls(length);
+  for (uint32_t i = 0; i < length; i++) {
+    JS::RootedValue item(cx), field(cx);
+    JS::RootedObject entry(cx);
+    if (!JS_GetElement(cx, list, i, &item) || !item.isObject()) return CheckpointFail(cx, "module");
+    entry = &item.toObject();
+    std::string url, base, kind;
+    bool isInline = false;
+    if (!JS_GetElement(cx, entry, 0, &field) || !field.isBoolean()) return CheckpointFail(cx, "module");
+    isInline = field.toBoolean();
+    if (!JS_GetElement(cx, entry, 1, &field) || !ArgUTF8(cx, field, url) || !JS_GetElement(cx, entry, 2, &field) ||
+        !ArgUTF8(cx, field, base) || !JS_GetElement(cx, entry, 3, &field) || !ArgUTF8(cx, field, kind)) {
+      return CheckpointFail(cx, "module");
+    }
+    JS::ModuleType type = kind == "json" ? JS::ModuleType::JSON : JS::ModuleType::JavaScript;
+    std::unique_ptr<ModuleScript> ms;
+    if (kind == "javascript") {
+      if (!JS_GetElement(cx, entry, 4, &field) || !field.isString()) return CheckpointFail(cx, "module text");
+      JS::RootedString text(cx, field.toString());
+      if (!CreateModuleScript(cx, ms, text, base, url, type) || ms->HasParseError()) return CheckpointFail(cx, "module text");
+      // (a restored page can be saved again: its made modules' texts are their sources)
+      ms->mSource = text;
+    } else if (kind == "json") {
+      if (isInline || !JS_GetElement(cx, entry, 5, &field)) return CheckpointFail(cx, "JSON module");
+      JS::RootedObject record(cx, JS::CreateDefaultExportSyntheticModule(cx, field));
+      if (!record) return false;
+      ms = std::make_unique<ModuleScript>();
+      ms->mFetchInfo.mBaseURL = base;
+      ms->mModuleRecord = record;
+    } else if (kind != "failed" || isInline) {
+      return CheckpointFail(cx, "module kind");
+    }
+    made[i] = ms.get();
+    urls[i] = url;
+    if (isInline) {
+      loader.mInline.push_back(std::move(ms));
+      continue;
+    }
+    std::string key = ModuleMapKey(url, type);
+    if (loader.mFetchedModules.count(key)) return CheckpointFail(cx, "module key");
+    loader.mFetchedModules.emplace(key, std::move(ms));
+  }
+  // Load, link and evaluate each, as __mrtModuleScript does a top-level module, with no fetch.
+  loader.mRestoring = true;
+  loader.mRestoreFetched = false;
+  bool ok = true;
+  for (uint32_t i = 0; ok && i < length; i++) {
+    ModuleScript* ms = made[i];
+    if (!ms) continue;
+    JS::RootedObject record(cx, ms->mModuleRecord);
+    if (JS::IsCyclicModule(record)) {
+      ModuleLoadRequest request{ModuleLoadRequest::Kind::TopLevel, urls[i]};
+      request.mModuleScript = ms;
+      StartFetchingModuleDependencies(cx, &request);
+      ok = !request.mErrored && request.mModuleScript && !ms->HasErrorToRethrow();
+    }
+    JS::RootedValue rval(cx);
+    ok = ok && JS::ModuleLink(cx, record) && JS::ModuleEvaluate(cx, record, &rval);
+    JS::RootedObject promise(cx, ok && rval.isObject() ? &rval.toObject() : nullptr);
+    ok = ok && (!promise || JS::GetPromiseState(promise) == JS::PromiseState::Fulfilled);
+  }
+  loader.mRestoring = false;
+  if (!ok || loader.mRestoreFetched) {
+    JS_ClearPendingException(cx);
+    return CheckpointFail(cx, loader.mRestoreFetched ? "module import outside the image" : "module evaluation");
+  }
+  JS::RootedValueVector namespaces(cx);
+  for (uint32_t i = 0; i < length; i++) {
+    JS::RootedValue ns(cx, JS::NullValue());
+    if (made[i]) {
+      JS::RootedObject record(cx, made[i]->mModuleRecord);
+      JSObject* object = JS::GetModuleNamespace(cx, record);
+      if (!object) return false;
+      ns.setObject(*object);
+    }
+    if (!namespaces.append(ns)) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, namespaces);
+  if (!array) return false;
+  args.rval().setObject(*array);
+  return true;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
@@ -2190,6 +2443,7 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("selection", CheckpointNatives_selection, 8, 0),
     JS_FN("xpathExpression", CheckpointNatives_xpathExpression, 4, 0),
     JS_FN("xpathResult", CheckpointNatives_xpathResult, 6, 0),
+    JS_FN("loadModules", CheckpointNatives_loadModules, 1, 0),
     JS_FN("xslt", CheckpointNatives_xslt, 4, 0),
     JS_FN("signal", CheckpointNatives_signal, 5, 0),
     JS_FN("abortLinks", CheckpointNatives_abortLinks, 3, 0),

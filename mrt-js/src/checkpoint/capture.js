@@ -22,7 +22,10 @@
 // BigInt is a value, and a const binding is marked as one. Since task ad7a0 also closures made by
 // calls of methods and classes, the `this` of a call its arrow functions use (lexicalThis, as a
 // binding their saved source names), a binding not initialized yet, and a member of a class the page
-// no longer holds (its class made again from its text). Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
+// no longer holds (its class made again from its text). Since task 1db3e the page's module scripts:
+// a module's scope is a record with `module`, every module of the loader is an entry of the graph's
+// `modules` (its imports and exports, its scope or its exports' values), a namespace is the value
+// ["m", index] and import.meta an object record with `meta`. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
@@ -45,6 +48,20 @@
 // classes: the functions in classes.js (task a6bb2)
 ((spec, baseline, runtimeBaseline, bootstrapTable, runtimeState, classes) => {
   const dbg = new Debugger();
+  // (task 1db3e) a module's code parses only with the module goal (import.meta): code a script does
+  // not parse is tried as a module, whose goal is the stricter one
+  const Reflect = (parse => ({ parse(text, options) {
+    if (options) return parse(text, options);
+    try {
+      return parse(text);
+    } catch (error) {
+      try {
+        return parse(text, { target: "module" });
+      } catch {
+        throw error;
+      }
+    }
+  } }))(globalThis.Reflect.parse);
   try {
     return JSON.stringify(capture());
   } catch (error) {
@@ -366,6 +383,19 @@
     // A value this realm read from the page through its built-ins, as the Debugger sees it.
     const debuggee = v => v !== null && (typeof v === "object" || typeof v === "function") ?
       global.makeDebuggeeValue(v) : v;
+    // Module scripts (task 1db3e): the loader's modules as checkpointModules() numbers them, with
+    // their namespaces and import.meta objects (once made), and their source texts (which the loader
+    // keeps on a page opted in to checkpoints).
+    const moduleList = Array.from(checkpointModules());
+    const namespaceIndex = new Map();
+    const metaIndex = new Map();
+    moduleList.forEach((m, i) => {
+      if (m.namespace) namespaceIndex.set(debuggee(m.namespace), i);
+      if (m.meta) metaIndex.set(debuggee(m.meta), i);
+    });
+    const moduleSources = moduleList.map(m => m.source);
+    // the record of each module's scope, once the walk reaches it
+    const moduleScopes = new Map();
 
     function add(record) {
       if (records.length >= limits.records) throw new Error("too many records");
@@ -432,6 +462,8 @@
       // the window's Selection (bridge.js's, made again by loading it; task 67c73): its state is the
       // graph's `selection`
       if (selectionRealm.has(object)) return selectionValue(selectionRealm.get(object));
+      // a module's namespace (task 1db3e): that of the module made again
+      if (namespaceIndex.has(object)) return ["m", namespaceIndex.get(object)];
       // (a list or declaration is a native proxy, which the Debugger reports by its target's class)
       const listClass = object.isProxy || object.class === "Object" ? nativeClass(object.unsafeDereference()) : null;
       const id = add(null);
@@ -552,6 +584,8 @@
     // A plain object: page data, or an object a JS-written interface made (branded), saved only if
     // its interface's rule says so, with its brand and its listener list (an EventTarget's).
     function objectRecord(object) {
+      // a module's import.meta (task 1db3e): the made module's, with the page's own properties
+      if (metaIndex.has(object)) return metaRecord(object, metaIndex.get(object));
       // a Blob or File (task e39c6), whose bytes are in a private field: bridge.js's blobState
       const blob = blobStateRaw ? blobStateRaw(object.unsafeDereference()) : null;
       if (blob !== null) return blobRecord(object, blob);
@@ -593,6 +627,22 @@
         result.port = [id, other, messages, !!enabled, !!shipped, !!closed];
       }
       if (native && native.listeners) listRecord(["r", ids.get(object)], native);
+      return result;
+    }
+
+    // A module's import.meta (task 1db3e): an object record with `meta`, the module's index, and
+    // its other own properties; the made module's own gives `url` and `resolve` again, which must
+    // be as the runtime defined them (HostPopulateImportMeta: the base URL, the native resolve).
+    function metaRecord(object, index) {
+      const url = object.getOwnPropertyDescriptor("url");
+      const resolve = object.getOwnPropertyDescriptor("resolve");
+      const plain = desc => desc && "value" in desc && desc.writable && desc.enumerable && desc.configurable;
+      if (!plain(url) || url.value !== moduleList[index].base || !plain(resolve) || !(resolve.value instanceof Debugger.Object) ||
+          resolve.value.script || resolve.value.name !== "resolve" || object.getOwnPrivateProperties().length) {
+        throw later("import.meta's url or resolve changed");
+      }
+      const result = common(object, types.object, null, (o, name) => name === "url" || name === "resolve");
+      result.meta = index;
       return result;
     }
 
@@ -1681,9 +1731,12 @@
     function environment(env, topStrict, realm) {
       if (!env) return null;
       if (env.type === "declarative" && env.scopeKind === "global") return null;
+      // (task 1db3e) a module's scope, which the Debugger gives no scopeKind
+      if (env.type === "declarative" && !env.scopeKind) {
+        const index = moduleIndexOf(env);
+        if (index >= 0) return moduleScope(env, index, realm);
+      }
       if (env.type !== "declarative" || !allowedScopes.has(env.scopeKind)) {
-        // (a module script's scope: its own task, 1db3e)
-        if (env.scopeKind === "module") throw new Error("module scope (task " + tasks.modules + ")");
         throw later((env.scopeKind || env.type) + " scope");
       }
       if (envIds.has(env)) {
@@ -1733,6 +1786,176 @@
       });
       if (callThis !== undefined) result.bindings.push([THIS_BINDING, value(debuggee(callThis[0]))]);
       return id;
+    }
+
+    // A module's scope (task 1db3e): an environment record with `module`, its index, at the global
+    // level and strict, whose bindings are the module's own: its imports are the module entry's,
+    // made again as imports. `export default` of an expression binds "*default*" (the Debugger
+    // says "default"), saved as $mrtCheckpointDefault, the name the made module gives it; a module made by a restore has its
+    // exported consts' aliases ($mrtCheckpointExport<n>) too. A module that ran to its end has no
+    // binding left uninitialized.
+    const MODULE_NAME = /^\$mrtCheckpoint(Default|Export[0-9]+)$/;
+    function moduleScope(env, index, realm) {
+      if (envIds.has(env)) return envIds.get(env);
+      if (realm) throw later("module scope of a frame window");
+      const shape = moduleShape(index);
+      const imports = new Set(shape.imports.map(([local]) => local));
+      const result = { type: types.environment, parent: null, strict: true, bindings: null, module: index };
+      const id = add(result);
+      envIds.set(env, id);
+      moduleScopes.set(index, id);
+      const names = env.names().filter(name => !imports.has(name));
+      if (names.length > limits.bindings) throw new Error("too many bindings");
+      result.bindings = names.map(name => {
+        // (the Debugger names it "default", which no other binding can be named)
+        const local = name === "*default*" || name === "default" ? "$mrtCheckpointDefault" : name;
+        if (!identifier.test(local) || (local.startsWith("$mrtCheckpoint") && !MODULE_NAME.test(local)) ||
+            (name !== local && names.includes(local))) {
+          throw later("binding name " + name);
+        }
+        const bound = env.getVariable(name);
+        if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
+          if (bound.uninitialized) throw later("uninitialized binding " + name + " of a module");
+          return [local, null];  // optimized out: no closure reads it
+        }
+        // (the default export's binding, which no code can name, is made at the module's top level)
+        return local !== name || !isConst(env, name, bound) ? [local, value(bound)] : [local, value(bound), true];
+      });
+      return id;
+    }
+
+    // A module's imports and exports, parsed from its source (task 1db3e): imports [local,
+    // specifier, type, imported name or null for a namespace]; exports [name, local] of its own
+    // bindings ("*default*" saved as $mrtCheckpointDefault); reexports [name, specifier, type,
+    // imported name or null for a namespace] (a local export of an imported binding is one); stars
+    // [specifier, type]. `type` is null, or "json" for an import with that type attribute. Its
+    // specifiers are kept as written: the made module has the saved base URL, so they resolve to
+    // the same modules.
+    const moduleShapes = new Map();
+    function moduleShape(index) {
+      if (moduleShapes.has(index)) return moduleShapes.get(index);
+      const text = moduleSources[index];
+      if (typeof text !== "string") throw new Error("module source not found");
+      const program = Reflect.parse(text, { target: "module" });
+      const name = node => node.type === "Identifier" ? node.name : String(node.value);
+      const request = r => {
+        const specifier = r.source.value;
+        let type = null;
+        for (const attribute of r.attributes) {
+          if (name(attribute.key) !== "type" || attribute.value.value !== "json" || type) throw later("module import attribute");
+          type = "json";
+        }
+        if (typeof specifier !== "string" || specifier.length > limits.string) throw new Error("module specifier");
+        return [specifier, type];
+      };
+      const bound = (pattern, out) => {
+        if (!pattern) return out;
+        switch (pattern.type) {
+        case "Identifier": out.push(pattern.name); break;
+        case "ObjectPattern":
+          for (const p of pattern.properties) bound(p.type === "Property" ? p.value : p.expression || p.argument, out);
+          break;
+        case "ArrayPattern": for (const e of pattern.elements) bound(e, out); break;
+        case "AssignmentExpression": bound(pattern.left, out); break;
+        case "SpreadExpression": case "RestElement": bound(pattern.expression || pattern.argument, out); break;
+        default: throw later("module export pattern");
+        }
+        return out;
+      };
+      const imports = [], exports = [], reexports = [], stars = [];
+      for (const statement of program.body) {
+        if (statement.type === "ImportDeclaration") {
+          const [specifier, type] = request(statement.moduleRequest);
+          for (const s of statement.specifiers) {
+            imports.push([s.name.name, specifier, type, s.type === "ImportNamespaceSpecifier" ? null : name(s.id)]);
+          }
+        } else if (statement.type === "ExportDeclaration") {
+          if (statement.moduleRequest) {
+            const [specifier, type] = request(statement.moduleRequest);
+            for (const s of statement.specifiers) {
+              if (s.type === "ExportBatchSpecifier") stars.push([specifier, type]);
+              else if (s.type === "ExportNamespaceSpecifier") reexports.push([name(s.name), specifier, type, null]);
+              else reexports.push([name(s.name), specifier, type, name(s.id)]);
+            }
+          } else if (statement.declaration) {
+            const d = statement.declaration;
+            const named = (d.type === "FunctionDeclaration" || d.type === "ClassStatement") && d.id ? d.id.name : null;
+            if (statement.isDefault) exports.push(["default", named || "$mrtCheckpointDefault"]);
+            else if (named) exports.push([named, named]);
+            else if (d.type === "VariableDeclaration") for (const declarator of d.declarations) for (const n of bound(declarator.id, [])) exports.push([n, n]);
+            else throw later("module export declaration");
+          } else {
+            for (const s of statement.specifiers) exports.push([name(s.name), s.id.name]);
+          }
+        }
+      }
+      // (an export of an imported binding re-exports it)
+      const imported = new Map(imports.map(entry => [entry[0], entry]));
+      const own = exports.filter(([exported, local]) => {
+        if (!imported.has(local)) return true;
+        const [, specifier, type, from] = imported.get(local);
+        reexports.push([exported, specifier, type, from]);
+        return false;
+      });
+      for (const list of [imports, own, reexports]) {
+        for (const entry of list) {
+          if (String(entry[0]).length > limits.name || (entry[3] && entry[3].length > limits.name)) throw new Error("module name too long");
+        }
+      }
+      const shape = { imports, exports: own, reexports, stars };
+      moduleShapes.set(index, shape);
+      return shape;
+    }
+
+    // Each module of the loader as the graph saves it (task 1db3e), its exports walked as roots: a
+    // later import reaches them. {url, type, inline, base, state "evaluated" or "failed"}, with a
+    // JavaScript module's shape and `scope`, its scope's record (made when a saved function reaches
+    // it, see finishModules), and a JSON module's `value`. Refused by name: a module that did not
+    // compile, link or run to its end, or one of a frame window; awaiting at its top level, with
+    // the pending promises (task 06b7b).
+    function captureModules() {
+      return moduleList.map((m, index) => {
+        if (m.state === "failed") return { url: m.url, type: m.type, inline: false, state: "failed" };
+        if (!m.page) throw later("module script of a frame window");
+        if (m.url.length > limits.string || m.base.length > limits.string) throw new Error("module URL too long");
+        const entry = { url: m.url, type: m.type, inline: m.inline, base: m.base, state: "evaluated" };
+        const ns = m.namespace ? debuggee(m.namespace) : null;
+        const read = name => {
+          const desc = ns.getOwnPropertyDescriptor(name);
+          if (!desc || !("value" in desc)) throw new Error("module export " + name);
+          return desc.value;
+        };
+        switch (m.state) {
+        case "synthetic":
+          entry.value = value(read("default"));
+          return entry;
+        case "evaluated": break;
+        case "async": throw new Error("module awaiting at its top level (task " + tasks.resume + ")");
+        case "errored": throw later("module script that threw");
+        case "parse": throw later("module script that did not compile");
+        default: throw later("module script that did not run");
+        }
+        Object.assign(entry, moduleShape(index));
+        entry.scope = null;
+        // (the values of its own exports, for a module whose scope no saved function reaches)
+        entry.values = entry.exports.map(([exported, local]) => [local, value(read(exported))]);
+        return entry;
+      });
+    }
+    // Once the walk is done (task 1db3e): a module whose scope a saved function reached has it as
+    // `scope`, whose bindings hold its exports' values; any other keeps `values`, one per local.
+    function finishModules(modules) {
+      modules.forEach((entry, index) => {
+        if (entry.state !== "evaluated" || entry.type !== "javascript") return;
+        if (moduleScopes.has(index)) {
+          entry.scope = moduleScopes.get(index);
+          delete entry.values;
+          return;
+        }
+        const seen = new Set();
+        entry.values = entry.values.filter(([local]) => !seen.has(local) && seen.add(local));
+      });
+      return modules;
     }
 
     // Whether `name` is a const binding of `env` (task a6bb2): the Debugger refuses to assign a const
@@ -2035,6 +2258,8 @@
       realm.tables = captureTables(realm);
     }
     const { globals, lexicals, tables } = realms[0];
+    // (task 1db3e) the modules, whose exports are roots
+    const modules = captureModules();
     const { timers, runtimeTasks } = captureTimers();
     // The event handler table (task 994bc): prelude.js's eventHandlers, by target, a null-prototype
     // object of handler name -> value, found through __mrt.handlerGet's scope. A node's and the
@@ -2274,7 +2499,7 @@
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])) } }));
     return {
       graph: { records, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        frames, name: realms[0].name, history: realms[0].history },
+        frames, name: realms[0].name, history: realms[0].history, modules: finishModules(modules) },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])) },
       counts,
     };

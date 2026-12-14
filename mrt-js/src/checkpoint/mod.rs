@@ -49,14 +49,12 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 17;
+pub const FORMAT_VERSION: u64 = 18;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 13;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
-/// The task that saves what module scripts made: module scopes, imports and module records.
-pub const MODULE_TASK: &str = "1db3e";
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
 /// window it does not save, ports it cannot move, and the runtime's JS-written objects and private
 /// state.
@@ -64,7 +62,6 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
     ("frames", FRAMES_TASK),
     ("runtime", RUNTIME_TASK),
     ("resume", RESUME_TASK),
-    ("modules", MODULE_TASK),
 ];
 // Work the runtime has outside the page that a restore can neither resume nor repeat safely (a load
 // in flight, an XHR, an event stream, a BroadcastChannel) is refused for good, by a reason that
@@ -164,6 +161,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.nativeInterfaces", "rebuild"),
     ("prelude.js animationEventPrototypes", "rebuild"),
     ("bridge.js shared.animationEventPrototypes", "rebuild"),
+    // bridge.js's count of its requests by op, for the run's report (task 1db3e: a module script's
+    // fetch counts one): it counts again from zero
+    ("bridge.js calls", "rebuild"),
+    ("bridge.js shared.calls", "rebuild"),
     ("bridge.js histories", "rebuild"),
     ("bridge.js shared.histories", "rebuild"),
     ("bridge.js storageWindows", "rebuild"),
@@ -1519,6 +1520,13 @@ fn binding_name(name: &str) -> bool {
         && (!name.starts_with("$mrtCheckpoint") || name == "$mrtCheckpointThis")
 }
 
+/// The names a module made by the loader gives its own bindings (task 1db3e): the binding of an
+/// `export default` expression and the aliases that export its consts.
+fn module_binding_name(name: &str) -> bool {
+    name == "$mrtCheckpointDefault"
+        || name.strip_prefix("$mrtCheckpointExport").is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Check a list, element map or declaration record's fields (task 0f662), beside its object fields:
 /// `make` and what it takes. "keyed": its node and key, and for a list over the arena its state
 /// [kind, interface, string, html, namespace]; "query": the node and the key that names its getter;
@@ -1757,6 +1765,12 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     };
     let records = graph["records"].as_array().ok_or_else(invalid)?;
     let count = records.len();
+    // (task 1db3e) the page's module scripts, each made again by the loader
+    let modules = graph["modules"].as_array().filter(|m| m.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let module_count = modules.len() as u64;
+    // (a JavaScript module that ran, whose namespace and import.meta a value may name)
+    let evaluated_module =
+        |i: u64| i < module_count && modules[i as usize]["state"] == "evaluated" && modules[i as usize]["type"] == "javascript";
     if count > MAX_RECORDS {
         return Err(invalid());
     }
@@ -1799,6 +1813,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         let v = v.as_array().ok_or_else(invalid)?;
         let ok = match (v.first().and_then(Value::as_str), v.len()) {
             (Some("r"), 2) => return reference(&v[1], &object_type).map(|_| ()),
+            // (task 1db3e) a module's namespace
+            (Some("m"), 2) => v[1].as_u64().is_some_and(|i| i < module_count && modules[i as usize]["state"] == "evaluated"),
             (Some("i"), 2) => path(&v[1]),
             // (a frame window's built-in: its realm, task 5da5c)
             (Some("i"), 3) => path(&v[1]) && v[2].as_u64().is_some_and(|r| r >= 1 && r <= frame_count),
@@ -1891,6 +1907,9 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     // (task ad7a0) the proxies a saved revoke function revokes
     let mut revoked = HashSet::new();
     let mut homes: HashMap<usize, ((String, String, u64), Vec<(String, String)>)> = HashMap::new();
+    // (task 1db3e) the modules whose import.meta and scope have records
+    let mut metas = HashSet::new();
+    let mut module_scopes = HashMap::new();
     for (id, record) in records.iter().enumerate() {
         let kind = types_of[id];
         let native = types::is_native(kind);
@@ -1935,6 +1954,15 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                         for v in values {
                             value(v, false)?;
                         }
+                    }
+                }
+                // (task 1db3e) a module's import.meta, which its made module gives, each once
+                if let Some(meta) = record.get("meta") {
+                    let index = meta.as_u64().filter(|&i| evaluated_module(i)).ok_or_else(invalid)?;
+                    if kind != types::OBJECT || realm != 0 || ["stamp", "brand", "port", "channel"].iter().any(|k| record.get(k).is_some()) ||
+                        !metas.insert(index)
+                    {
+                        return Err(invalid());
                     }
                 }
                 // an object a JS-written interface made: the prototype it was branded with
@@ -2497,6 +2525,17 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             types::ENVIRONMENT => {
                 let strict = record["strict"].as_bool().ok_or_else(invalid)?;
                 strict_of.insert(id, strict);
+                // (task 1db3e) a module's scope: strict, at the global level, the page window's, once
+                let module = match record.get("module") {
+                    None => None,
+                    Some(m) => {
+                        let index = m.as_u64().filter(|&i| evaluated_module(i)).ok_or_else(invalid)?;
+                        if !strict || !record["parent"].is_null() || realm != 0 || module_scopes.insert(index, id).is_some() {
+                            return Err(invalid());
+                        }
+                        Some(index)
+                    }
+                };
                 if !record["parent"].is_null() {
                     let parent = reference(&record["parent"], &|t| t == types::ENVIRONMENT)?;
                     // Strictness only grows inward; a scope's parent is of its window (task 5da5c).
@@ -2515,8 +2554,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     let pair = binding.as_array().filter(|p| p.len() == 2 || (p.len() == 3 &&
                         ((p[2] == true && !p[1].is_null()) || (p[2] == "uninitialized" && p[1].is_null()))))
                         .ok_or_else(invalid)?;
-                    let name = pair[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
-                    if !names.insert(name) {
+                    // (a module's scope may hold the names a made module gives: task 1db3e)
+                    let name = pair[0].as_str().filter(|n| binding_name(n) || (module.is_some() && module_binding_name(n)))
+                        .ok_or_else(invalid)?;
+                    if !names.insert(name) || (module.is_some() && pair.len() == 3 && pair[2] == "uninitialized") {
                         return Err(invalid());
                     }
                     if !pair[1].is_null() {
@@ -2552,6 +2593,108 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             return Err(invalid());
         }
     }
+    // The modules (task 1db3e): each {url, type, inline, base, state}, a map module's type and URL
+    // once. A failed fetch has nothing else. A JSON module has its default export's `value`. A
+    // JavaScript module has its imports, re-exports, star exports and exports (names as any string,
+    // made into string literals; local names as bindings), its `scope` (the record whose `module` is
+    // it) or, without one, the `values` of its exported locals, each once; with one, every exported
+    // local is a binding of the scope and no binding is an import.
+    let mut map_keys = HashSet::new();
+    for (index, module) in modules.iter().enumerate() {
+        let url = module["url"].as_str().filter(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES).ok_or_else(invalid)?;
+        let type_ = module["type"].as_str().filter(|t| matches!(*t, "javascript" | "json")).ok_or_else(invalid)?;
+        let inline = module["inline"].as_bool().ok_or_else(invalid)?;
+        if !inline && !map_keys.insert((type_, url)) {
+            return Err(invalid());
+        }
+        fn local(v: &Value) -> Option<&str> {
+            v.as_str().filter(|n| binding_name(n) || module_binding_name(n))
+        }
+        fn export_name(v: &Value) -> Option<&str> {
+            v.as_str().filter(|n| n.len() <= MAX_NAME_BYTES)
+        }
+        fn list(v: &Value) -> Result<&Vec<Value>, Error> {
+            v.as_array().filter(|l| l.len() <= MAX_BINDINGS).ok_or(Error::Rejected("invalid graph"))
+        }
+        let specifier = |v: &Value| v.as_str().filter(|s| s.len() <= MAX_STRING_BYTES).is_some();
+        let import_type = |v: &Value| v.is_null() || *v == "json";
+        match module["state"].as_str() {
+            Some("failed") if !inline => {}
+            Some("evaluated") if type_ == "json" && !inline => {
+                module["base"].as_str().filter(|b| b.len() <= MAX_STRING_BYTES).ok_or_else(invalid)?;
+                value(&module["value"], false)?;
+            }
+            Some("evaluated") => {
+                module["base"].as_str().filter(|b| b.len() <= MAX_STRING_BYTES).ok_or_else(invalid)?;
+                let mut imported = HashSet::new();
+                for item in list(&module["imports"])? {
+                    let i = item.as_array().filter(|i| i.len() == 4).ok_or_else(invalid)?;
+                    let name = i[0].as_str().filter(|n| binding_name(n)).ok_or_else(invalid)?;
+                    if !imported.insert(name) || !specifier(&i[1]) || !import_type(&i[2]) || !(i[3].is_null() || export_name(&i[3]).is_some()) {
+                        return Err(invalid());
+                    }
+                }
+                let mut exported = HashSet::new();
+                for item in list(&module["reexports"])? {
+                    let i = item.as_array().filter(|i| i.len() == 4).ok_or_else(invalid)?;
+                    let name = export_name(&i[0]).ok_or_else(invalid)?;
+                    if !exported.insert(name) || !specifier(&i[1]) || !import_type(&i[2]) || !(i[3].is_null() || export_name(&i[3]).is_some()) {
+                        return Err(invalid());
+                    }
+                }
+                for item in list(&module["stars"])? {
+                    let i = item.as_array().filter(|i| i.len() == 2).ok_or_else(invalid)?;
+                    if !specifier(&i[0]) || !import_type(&i[1]) {
+                        return Err(invalid());
+                    }
+                }
+                let mut locals = Vec::new();
+                for item in list(&module["exports"])? {
+                    let i = item.as_array().filter(|i| i.len() == 2).ok_or_else(invalid)?;
+                    let name = export_name(&i[0]).ok_or_else(invalid)?;
+                    let l = local(&i[1]).ok_or_else(invalid)?;
+                    if !exported.insert(name) || imported.contains(l) {
+                        return Err(invalid());
+                    }
+                    if !locals.contains(&l) {
+                        locals.push(l);
+                    }
+                }
+                if module["scope"].is_null() {
+                    if module_scopes.contains_key(&(index as u64)) {
+                        return Err(invalid());
+                    }
+                    let values = list(&module["values"])?;
+                    if values.len() != locals.len() {
+                        return Err(invalid());
+                    }
+                    for (item, l) in values.iter().zip(&locals) {
+                        let i = item.as_array().filter(|i| i.len() == 2).ok_or_else(invalid)?;
+                        if i[0].as_str() != Some(*l) {
+                            return Err(invalid());
+                        }
+                        value(&i[1], false)?;
+                    }
+                } else {
+                    let scope = reference(&module["scope"], &|t| t == types::ENVIRONMENT)?;
+                    if module_scopes.get(&(index as u64)) != Some(&scope) || module.get("values").is_some() {
+                        return Err(invalid());
+                    }
+                    let bindings: HashSet<&str> = records[scope]["bindings"].as_array().ok_or_else(invalid)?
+                        .iter().filter_map(|b| b[0].as_str()).collect();
+                    if !locals.iter().all(|l| bindings.contains(l)) || bindings.iter().any(|b| imported.contains(b)) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    // (every module scope and import.meta is of a module listed)
+    if module_scopes.keys().any(|&i| modules[i as usize]["scope"].as_u64() != Some(module_scopes[&i] as u64)) {
+        return Err(invalid());
+    }
+
     // Every scope reaches the global level within the depth bound: no cycles.
     for &start in strict_of.keys() {
         let mut at = start;
