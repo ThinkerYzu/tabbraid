@@ -39,16 +39,14 @@
 // graph: the validated graph; types: the registry's record type IDs
 ((graph, types) => {
   const { records, globals, lexicals } = graph;
-  // (task 55c8e) A plain object of a shared shape, and a dense array's elements, in the full form:
-  // [name, "d", value, 7] properties (mod.rs has checked them; capture.js `compact`)
+  // (task 55c8e) A plain object of a shared shape takes its prototype and extensibility from the
+  // shape (mod.rs has checked them; capture.js `compact`). Its values, and a dense array's elements,
+  // are defined in pass two straight from the record (task 0dc13: not expanded into properties first).
   for (const entry of records) {
     if (entry.shape !== undefined) {
-      const [proto, extensible, names] = graph.shapes[entry.shape];
+      const [proto, extensible] = graph.shapes[entry.shape];
       entry.proto = proto;
       entry.extensible = extensible;
-      entry.props = names.map((name, i) => [name, "d", entry.data[i], 7]);
-    } else if (entry.elements !== undefined) {
-      entry.props = entry.elements.map((v, i) => [String(i), "d", v, 7]).concat(entry.props);
     }
   }
   const indirectEval = eval;
@@ -867,6 +865,12 @@
     }
     defineProperty(object, typeof key === "string" ? key : value(key), desc);
   };
+  const dataDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
+  const defineData = (object, key, v) => {
+    dataDesc.value = typeof v === "object" ? value(v) : v;
+    defineProperty(object, key, dataDesc);
+    dataDesc.value = undefined;
+  };
   // (task 1db3e) the exports of the modules whose scope no saved function reached
   for (const [i, setter] of moduleSetters) setter(modules[i].values.map(([, v]) => value(v)));
   records.forEach((entry, id) => {
@@ -884,6 +888,15 @@
     // (but import.meta's, which its made module gave the runtime's url and resolve: task 1db3e)
     if (entry.type === types.error || entry.type === types.class || (madeByProgram.has(id) && entry.meta === undefined) || entry.stamp) {
       for (const key of [...getOwnPropertyNames(cell), ...getOwnPropertySymbols(cell)]) delete cell[key];
+    }
+    // (task 0dc13) a dense array's elements, then its other properties; a shaped object's values, in
+    // its shape's order: writable, enumerable, configurable data properties. The loader (slots.rs)
+    // gives a number, a string or a boolean bare, and any other value tagged.
+    if (entry.elements) {
+      for (let i = 0; i < entry.elements.length; i++) defineData(cell, String(i), entry.elements[i]);
+    } else if (entry.data) {
+      const names = graph.shapes[entry.shape][2];
+      for (let i = 0; i < names.length; i++) defineData(cell, names[i], entry.data[i]);
     }
     if (entry.props) for (const property of entry.props) define(cell, property);
     if (entry.entries) {

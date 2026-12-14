@@ -26,7 +26,8 @@ For every page:
   wake to the first input), the checkpoint (save pause, image bytes, restore from spawn to the first
   input, USS and peak RSS of the restored process, and its USS after the runtime's cleanup: a
   shrinking GC and malloc_trim; realsite also runs that cleanup once right after a restore, task
-  c91fd, and reports the restore's phases, recorded as restore_*_ms), and a cold reload (spawn to the first input after the page settles,
+  c91fd, and reports the restore's phases, recorded as restore_*_ms, and the peak resident size
+  as each phase closed, restore_peak_*_kib, task 0dc13), and a cold reload (spawn to the first input after the page settles,
   USS and peak RSS, and USS after the same cleanup).
 
 usage:
@@ -608,6 +609,8 @@ def measure_once(page, image):
                                 "restored_private_kib": private_kib(rt.p.pid), "restored_peak_rss_kib": status_kib(rt.p.pid, "VmHWM")}
         phases = rt.restore_phases() or {}
         sample["checkpoint"].update({"restore_" + k.removesuffix("_ms") + "_ms": v for k, v in phases.items() if not k.endswith("_kib")})
+        # (task 0dc13) the peak resident size as each phase closed
+        sample["checkpoint"].update({"restore_" + k: v for k, v in phases.items() if k.startswith("peak_")})
         rt.answer({"cleanup": True})
         sample["checkpoint"]["restored_private_after_cleanup_kib"] = private_kib(rt.p.pid)
     finally:

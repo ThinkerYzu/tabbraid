@@ -11399,6 +11399,31 @@ int mrt_js_checkpoint_stage_reflectors(MrtJs* js) {
   return 1;
 }
 
+// (task 0dc13) Parse the checkpoint loader's graph (`len` bytes of UTF-8 JSON, which the Rust
+// loader has validated) in the page's realm and define it as `$mrtGraph` on the page global, for
+// restore.js to take. ASCII text is parsed in place as Latin-1; other text through a JS string. No
+// script source and no string literal of the text are made.
+int mrt_js_checkpoint_parse_graph(MrtJs* js, const char* text, size_t len) {
+  JSContext* cx = js->cx;
+  JSAutoRealm realm(cx, *js->global);
+  if (len > UINT32_MAX) return 0;
+  bool ascii = true;
+  for (size_t i = 0; i < len && ascii; i++) ascii = static_cast<unsigned char>(text[i]) < 0x80;
+  JS::RootedValue value(cx);
+  bool ok;
+  if (ascii) {
+    ok = JS_ParseJSON(cx, reinterpret_cast<const JS::Latin1Char*>(text), uint32_t(len), &value);
+  } else {
+    JS::RootedString str(cx, JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(text, len)));
+    ok = str && JS_ParseJSON(cx, str, &value);
+  }
+  if (!ok || !JS_DefineProperty(cx, *js->global, "$mrtGraph", value, JSPROP_ENUMERATE)) {
+    JS_ClearPendingException(cx);
+    return 0;
+  }
+  return 1;
+}
+
 // Define `checkpointNatives` on the page global: the checkpoint loader's makers of native objects
 // (native_checkpoint.h). Only the loader's program runs while it is defined; it deletes it first.
 int mrt_js_checkpoint_stage_natives(MrtJs* js) {

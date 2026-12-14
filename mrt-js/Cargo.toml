@@ -17,6 +17,7 @@ zlib-rs = { version = "=0.6.8", features = ["avx512"] }
 # sigaction for realsite's fatal-signal report (already in the tree through Stylo's dependencies)
 libc = "0.2"
 serde_json = "1"
+serde = "1"
 
 [profile.release]
 debug = false

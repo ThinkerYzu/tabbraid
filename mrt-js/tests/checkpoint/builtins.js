@@ -206,3 +206,9 @@ pending.thenable = { then(onFulfilled) { pending.adopt = onFulfilled; } };
 pending.adopted = new Promise(resolve => resolve(pending.thenable));
 pending.defined = customElements.whenDefined("x-later");
 pending.defined.then(c => pending.log.push("defined " + c.name));
+// (task 0dc13) Every kind of value in a shaped object and in a dense array's elements: the loader
+// gives restore.js numbers, strings and booleans bare and the others tagged (slots.rs).
+builtins.mixed = { u: undefined, z: null, t: true, f: false, n: 1.5, big: 2 ** 60, neg: -0, nan: NaN, inf: -Infinity,
+  s: "\u00e9\u2028\"", empty: "", surrogate: "a\ud800", n12: 12n, sym: Symbol.iterator, reg: Symbol.for("app.key"), fn: Math.max, self: null };
+builtins.mixed.self = builtins.mixed;
+builtins.mixedList = Object.values(builtins.mixed);

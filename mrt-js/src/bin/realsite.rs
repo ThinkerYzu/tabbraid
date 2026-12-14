@@ -882,6 +882,10 @@ fn restored_page(path: &std::path::Path, config: &mrt_js::checkpoint::Config, ec
     for (name, ms) in &phases {
         json[*name] = serde_json::json!(ms);
     }
+    // (task 0dc13) the peak resident size as each phase closed
+    for (name, kib) in mrt_js::checkpoint::restore_peaks() {
+        json[format!("peak_{name}_kib")] = serde_json::json!(kib);
+    }
     eprintln!("realsite: restore phases {json}");
     Some(page)
 }
@@ -897,7 +901,12 @@ fn take_checkpoint(page: &mut Page, reply: &str, checkpoints: Option<&Checkpoint
     let outcome = match checkpoints {
         None => serde_json::json!({ "op": "checkpointSaved", "path": path, "error": "not prepared for checkpoints" }),
         Some(c) => match mrt_js::checkpoint::save(page, std::path::Path::new(path), &c.config) {
-            Ok(report) => serde_json::json!({ "op": "checkpointSaved", "path": path, "records": report.records, "bytes": report.bytes }),
+            Ok(report) => {
+                // (task 0dc13) where the save's pause went
+                let phases = mrt_js::checkpoint::save_phases();
+                eprintln!("realsite: save phases {}", serde_json::Value::Object(phases.iter().map(|(n, ms)| (n.to_string(), serde_json::json!(ms))).collect()));
+                serde_json::json!({ "op": "checkpointSaved", "path": path, "records": report.records, "bytes": report.bytes })
+            }
             Err(e) => serde_json::json!({ "op": "checkpointSaved", "path": path, "error": e.reason() }),
         },
     };

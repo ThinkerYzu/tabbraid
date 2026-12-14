@@ -190,6 +190,7 @@ unsafe extern "C" {
     fn mrt_js_checkpoint_preserved_nodes(js: *mut MrtJs, out: *mut u32, cap: usize) -> usize;
     fn mrt_js_checkpoint_stage_reflectors(js: *mut MrtJs) -> i32;
     fn mrt_js_checkpoint_stage_natives(js: *mut MrtJs) -> i32;
+    fn mrt_js_checkpoint_parse_graph(js: *mut MrtJs, text: *const c_char, len: usize) -> i32;
     fn mrt_js_checkpoint_set_window_script(js: *mut MrtJs, src: *const c_char, len: usize);
     fn mrt_js_checkpoint_window_count(js: *mut MrtJs) -> usize;
     fn mrt_js_checkpoint_window_eval(js: *mut MrtJs, realm: usize, src: *const c_char, len: usize, out_len: *mut usize) -> *const c_char;
@@ -530,6 +531,12 @@ impl Page {
     /// (task 5da5c: each window's are made in its realm).
     pub(crate) fn checkpoint_stage_natives(&mut self) -> bool {
         unsafe { mrt_js_checkpoint_stage_natives(self.js) != 0 }
+    }
+
+    /// (task 0dc13) Parse the checkpoint loader's graph JSON (UTF-8) in the page's realm as
+    /// `$mrtGraph` on its global, without a script of it. False if it is not JSON.
+    pub(crate) fn checkpoint_parse_graph(&mut self, json: &[u8]) -> bool {
+        unsafe { mrt_js_checkpoint_parse_graph(self.js, json.as_ptr().cast(), json.len()) != 0 }
     }
 
     /// The baseline script each window this page makes runs when it is made (task 5da5c), as

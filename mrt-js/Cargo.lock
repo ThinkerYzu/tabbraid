@@ -541,6 +541,7 @@ dependencies = [
  "libz-rs-sys",
  "mrt-layout",
  "mrt-style",
+ "serde",
  "serde_json",
  "zlib-rs",
 ]

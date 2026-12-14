@@ -219,6 +219,15 @@ mod linux {
             r#"{
               const b = builtins;
               const fail = what => { throw Error("built-ins fixture: " + what); };
+              // (task 0dc13) a shaped object's values and a dense array's elements of every kind
+              const m = b.mixed, l = b.mixedList;
+              if (!("u" in m) || m.u !== undefined || m.z !== null || m.t !== true || m.f !== false || m.n !== 1.5 || m.big !== 2 ** 60 ||
+                  !Object.is(m.neg, -0) || !Number.isNaN(m.nan) || m.inf !== -Infinity || m.s !== "\u00e9\u2028\"" || m.empty !== "" ||
+                  m.surrogate !== "a\ud800" || m.n12 !== 12n || m.sym !== Symbol.iterator || m.reg !== Symbol.for("app.key") ||
+                  m.fn !== Math.max || m.self !== m) fail("shaped object values");
+              const d = Object.getOwnPropertyDescriptor(m, "n");
+              if (!d.writable || !d.enumerable || !d.configurable || Object.getPrototypeOf(m) !== Object.prototype) fail("shaped object properties");
+              if (!Array.isArray(l) || l.length !== 17 || !Object.keys(m).every((k, i) => Object.is(l[i], m[k]))) fail("array elements");
               if (b.bytes !== bytes || b.halves.buffer !== bytes.buffer || b.view.buffer !== bytes.buffer) fail("shared buffer");
               if (b.bytes.join() !== "1,2,3,4,5,6,7,8" || b.halves.length !== 2 || b.halves.byteOffset !== 2 || b.halves[0] !== (3 | 4 << 8)) fail("typed arrays");
               if (b.view.byteOffset !== 4 || b.view.byteLength !== 4 || b.view.getUint8(0) !== 5) fail("DataView");
@@ -3300,6 +3309,9 @@ mod linux {
         rejects(&changed(&format!("/graph/records/{shaped}/data"), json!(data[1..])), "invalid graph");
         rejects(&changed(&format!("/graph/records/{shaped}/data"), json!([data.clone(), vec![json!(["u"])]].concat())), "invalid graph");
         rejects(&changed(&format!("/graph/records/{shaped}/shape"), json!(shapes.len())), "invalid graph");
+        // (task 0dc13: the loader reads a list's values compactly, and anything else as it is)
+        rejects(&changed(&format!("/graph/records/{shaped}/data"), json!({ "0": ["u"] })), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{shaped}/data/0"), json!(["n", 1, 2])), "invalid graph");
         let mut own = image.clone();
         own["graph"]["records"][shaped]["props"] = json!([]);
         rejects(&own, "invalid graph");
@@ -3439,6 +3451,8 @@ mod linux {
         rejects(&changed(&format!("/graph/records/{dense}/props/{length}/2"), json!(["n", elements.len() + 1])), "invalid graph");
         rejects(&changed(&format!("/graph/records/{dense}/props/{length}/2"), json!(["n", elements.len() - 1])), "invalid graph");
         rejects(&changed(&format!("/graph/records/{dense}/elements"), json!(elements[1..])), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{dense}/elements"), json!("12")), "invalid graph");
+        rejects(&changed(&format!("/graph/records/{dense}/elements/0"), json!(["s", 7])), "invalid graph");
         let mut index = image.clone();
         index["graph"]["records"][dense]["props"].as_array_mut().unwrap().push(json!([elements.len().to_string(), "d", ["u"], 7]));
         rejects(&index, "invalid graph");

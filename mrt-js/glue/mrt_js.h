@@ -77,6 +77,7 @@ size_t mrt_js_checkpoint_preserved_nodes(MrtJs* js, uint32_t* out, size_t cap);
 int mrt_js_checkpoint_stage_reflectors(MrtJs* js);
 // Checkpoint loader only. Define checkpointNatives, the loader's makers of native objects.
 int mrt_js_checkpoint_stage_natives(MrtJs* js);
+int mrt_js_checkpoint_parse_graph(MrtJs* js, const char* text, size_t len);
 // Frame windows in persistent checkpoints (task 5da5c)
 void mrt_js_checkpoint_set_window_script(MrtJs* js, const char* src, size_t len);
 size_t mrt_js_checkpoint_window_count(MrtJs* js);

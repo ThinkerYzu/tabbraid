@@ -46,9 +46,12 @@
 use crate::Page;
 use crate::mrt_style::mrt_dom::Dom;
 use serde_json::{Value, json};
+use slots::{Graph, Slot};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+mod slots;
 
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
@@ -1669,7 +1672,8 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     let build = build_id()?;
     // A temporary image is never read. One left by an interrupted save is discarded.
     let _ = std::fs::remove_file(temporary(path));
-    let captured = capture(page, false)?;
+    SAVE_PHASES.with(|p| *p.borrow_mut() = (Some(std::time::Instant::now()), Vec::new()));
+    let mut captured = capture(page, false)?;
     // (task 355af) The shared pause: the page is at a task boundary and its workers wait for it, so
     // each worker saves its state now. One that cannot refuses the page's save, and nothing is
     // published: the page and every worker go on as they were (the writers only read).
@@ -1680,12 +1684,14 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     if workers.len() > MAX_WORKERS || worker_ids > MAX_WORKER_IDS {
         return Err(Error::Ineligible("too many workers".into()));
     }
+    save_lap("workers");
+    // (task 0dc13) moved into the image below, not copied
+    let graph = captured.result["graph"].take();
     let result = &captured.result;
-    let graph = &result["graph"];
     let records = graph["records"].as_array().map_or(0, Vec::len);
     let windows = &captured.windows;
 
-    let image = json!({
+    let mut image = json!({
         "format": FORMAT,
         "version": FORMAT_VERSION,
         "registry": REGISTRY_VERSION,
@@ -1700,7 +1706,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
             "lazy": result["bootstrap"]["lazy"],
             "hashes": result["bootstrap"]["hashes"],
         },
-        "graph": graph,
+        "graph": null,
         // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
         "windows": windows.iter().zip(&captured.window_hashes).map(|(w, hash)| json!({
             "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
@@ -1723,11 +1729,15 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         // (task 55c8e: base64, not a list of numbers, which took 2.7 bytes of the image per byte)
         "arena": base64_encode(&page.dom().to_bytes()),
     });
+    image["graph"] = graph;
     let bytes = serde_json::to_vec(&image).unwrap();
+    drop(image);
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(Error::Ineligible("image too large".into()));
     }
+    save_lap("serialize");
     publish(path, &bytes, config.fault)?;
+    save_lap("publish");
     Ok(SaveReport { bytes: bytes.len(), records })
 }
 
@@ -1756,6 +1766,7 @@ fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
     // checked against what the writer saved, after the walk.
     // Pending timers are counted, not refused: the writer saves the page's (task e39c6).
     let census = page.checkpoint_census(true).map_err(Error::Ineligible)?;
+    save_lap("census");
     // Live connections and requests in flight poll with timers: name them first (the runtime's busy
     // rules), before the writer reaches their timers or objects.
     if census.lines().any(|line| line.starts_with("Timers\t")) {
@@ -1780,6 +1791,7 @@ fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
         return Err(Error::Ineligible("too many frame windows".into()));
     }
     admit(&counts, &baseline.census, windows.len(), |_| None)?;
+    save_lap("admit");
 
     // The JS realm walk, through the debugger. The native hook stages the live reflectors by node
     // ID and the preserved Attrs; page code never runs while they are defined.
@@ -1803,8 +1815,10 @@ fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
     if !staged {
         return Err(Error::Ineligible("reflectors could not be staged".into()));
     }
+    save_lap("walk");
     let result: Value =
         serde_json::from_str(&result).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
+    save_lap("parse");
     if let Some(error) = result["error"].as_str() {
         return Err(Error::Ineligible(format!("unsupported JS state: {error}")));
     }
@@ -1845,8 +1859,8 @@ struct Image {
     base: String,
     lazy: Value,
     hashes: Value,
-    /// The validated graph, as a JS string literal of its JSON.
-    graph: String,
+    /// The validated graph's JSON in the loader's form (slots.rs), for restore.js.
+    graph: Vec<u8>,
     /// Names of the global lexical bindings, to declare before the graph is made.
     lexicals: Vec<String>,
     /// (task a6bb2) names of the global const bindings, declared after the graph with its values
@@ -1878,6 +1892,7 @@ struct Image {
 /// more; no page code ran. The restored page can be saved again.
 pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     RESTORE_PHASES.with(|p| *p.borrow_mut() = (Some(std::time::Instant::now()), Vec::new()));
+    RESTORE_PEAKS.with(|p| p.borrow_mut().clear());
     let (dom, image) = open(path, config)?;
     restore_lap("open");
     let mut page = Page::with_global(dom, &image.global);
@@ -1921,7 +1936,56 @@ fn restore_lap(name: &'static str) {
             p.1.push((name, now.duration_since(last).as_secs_f64() * 1000.0));
         }
         p.0 = Some(now);
+    });
+    RESTORE_PEAKS.with(|p| p.borrow_mut().push((name, peak_rss_kib())));
+}
+
+thread_local! {
+    /// (task 0dc13) The process's peak resident size (VmHWM, KiB) as each restore phase closed: the
+    /// phase whose value first reaches the final one is where the restore's peak is.
+    static RESTORE_PEAKS: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// (task 0dc13) The process's peak resident size so far, in KiB (VmHWM; 0 where /proc is missing).
+fn peak_rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmHWM:").and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())))
+        .unwrap_or(0)
+}
+
+/// (task 0dc13) The peak resident size (KiB) as each phase of the last [`restore`] on this thread
+/// closed, in order: see [`restore_phases`] for the phases.
+pub fn restore_peaks() -> Vec<(&'static str, u64)> {
+    RESTORE_PEAKS.with(|p| p.borrow().clone())
+}
+
+thread_local! {
+    /// (task 0dc13) Where the last [`save`] on this thread spent its time, as [`RESTORE_PHASES`].
+    static SAVE_PHASES: std::cell::RefCell<(Option<std::time::Instant>, Vec<(&'static str, f64)>)> =
+        const { std::cell::RefCell::new((None, Vec::new())) };
+}
+
+/// (task 0dc13) Close the save's current phase as `name` (see [`save_phases`]).
+fn save_lap(name: &'static str) {
+    SAVE_PHASES.with(|p| {
+        let mut p = p.borrow_mut();
+        let now = std::time::Instant::now();
+        if let Some(last) = p.0 {
+            p.1.push((name, now.duration_since(last).as_secs_f64() * 1000.0));
+        }
+        p.0 = Some(now);
     })
+}
+
+/// (task 0dc13) The phases of the last [`save`] on this thread, in order, as (name, milliseconds):
+/// `census` (the GC and the census of native objects), `admit` (runtime services, frame windows'
+/// baselines, admission), `walk` (capture.js walks the realm and writes its records as JSON),
+/// `parse` (that JSON read back as a `Value`) and the checks of what it saved, `workers` (the
+/// workers' own saves), `serialize` (the image assembled and written as JSON) and `publish` (written
+/// to disk). Partial after a refused save.
+pub fn save_phases() -> Vec<(&'static str, f64)> {
+    SAVE_PHASES.with(|p| p.borrow().1.clone())
 }
 
 /// (task c91fd) A part of the current phase timed on its own (inside a script): listed, but not
@@ -1931,11 +1995,14 @@ fn restore_note(name: &'static str, ms: f64) {
 }
 
 /// (task c91fd) The phases of the last [`restore`] on this thread, in order, as (name, milliseconds):
-/// `open` (read, parse and validate the image, decode the DOM arena), `bootstrap` (the new page's
+/// the image read (`open_read`), parsed with its records as slots (`open_parse`, task 0dc13), its DOM
+/// arena decoded (`open_arena`), its graph validated (`open_check`) and written as the loader's JSON
+/// (`open_loader_json`), and the rest of `open` (header and workers); `bootstrap` (the new page's
 /// runtime and bridge), `check` (its baseline, checked against the image's, the runtime bindings
-/// applied), `windows` (host state, frame windows and global bindings), `graph` (restore.js makes
-/// the records), `tables` (const bindings and the runtime's node-keyed tables), `gc` (the loader's
-/// garbage collected) and `workers`. Empty before the first restore; partial after a refused one.
+/// applied), `windows` (host state, frame windows and global bindings), `graph_parse` (the loader's
+/// JSON parsed in the page realm), `graph` (restore.js makes the records), `tables` (const bindings
+/// and the runtime's node-keyed tables), `gc` (the loader's garbage collected) and `workers`. Empty
+/// before the first restore; partial after a refused one.
 pub fn restore_phases() -> Vec<(&'static str, f64)> {
     RESTORE_PHASES.with(|p| p.borrow().1.clone())
 }
@@ -1945,8 +2012,9 @@ pub fn restore_phases() -> Vec<(&'static str, f64)> {
 /// baseline recorded as `prepare` does, checked against the image's, its config given back
 /// (bridge.js's workerResume) without loading its script, then its graph. The worker can be saved again.
 pub(crate) fn restore_worker(page: &mut Page, image: &str, config: &str) -> Result<(), Error> {
-    let image: Value = serde_json::from_str(image).map_err(|_| Error::Rejected("invalid image"))?;
-    let image = read_body(&image["bootstrap"], &image["graph"], None, &Value::Null)?;
+    let mut image: Value = serde_json::from_str(image).map_err(|_| Error::Rejected("invalid image"))?;
+    let graph = Graph::from_value(image["graph"].take());
+    let image = read_body(&image["bootstrap"], graph, None, &Value::Null)?;
     if !image.windows.is_empty() {
         return Err(Error::Rejected("invalid image"));
     }
@@ -2081,9 +2149,12 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         return Err(Error::Rejected("invalid graph"));
     }
     restore_lap("windows");
-    let script = format!("({RESTORE})(JSON.parse({}), {});", image.graph, record_types());
+    // (task 0dc13) parsed straight from the loader's JSON, not from a script holding it as a literal
+    let parsed = page.checkpoint_parse_graph(&image.graph);
+    restore_lap("graph_parse");
+    let script = format!("({RESTORE})((() => {{ const g = globalThis.$mrtGraph; delete globalThis.$mrtGraph; return g; }})(), {});", record_types());
     page.host_mut().checkpoint_services = true;
-    let ok = page.eval(&script, "checkpoint-restore");
+    let ok = parsed && page.eval(&script, "checkpoint-restore");
     page.host_mut().checkpoint_services = false;
     page.eval("delete globalThis.checkpointNatives;", "checkpoint-restore");
     if !ok {
@@ -2184,7 +2255,11 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     if input.len() as u64 > MAX_IMAGE_BYTES {
         return Err(Rejected("image too large"));
     }
-    let image: Value = serde_json::from_slice(&input).map_err(|_| Rejected("invalid image"))?;
+    restore_lap("open_read");
+    // (task 0dc13) the graph's records as slots, not a Value tree (slots.rs)
+    let slots::ImageDoc { rest: image, graph } = serde_json::from_slice(&input).map_err(|_| Rejected("invalid image"))?;
+    drop(input);
+    restore_lap("open_parse");
     if image["format"].as_str() != Some(FORMAT) || image["version"].as_u64() != Some(FORMAT_VERSION) {
         return Err(Rejected("incompatible format"));
     }
@@ -2212,13 +2287,15 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         return Err(Rejected("invalid DOM arena"));
     }
     let dom = Dom::from_bytes(&bytes).ok_or(Rejected("invalid DOM arena"))?;
+    restore_lap("open_arena");
     let global = &image["global"];
     let global = crate::GlobalOptions {
         origin: global["origin"].as_str().filter(|o| !o.is_empty() && o.len() <= MAX_NAME_BYTES).ok_or(Rejected("invalid image"))?.to_string(),
         secure_context: global["secure"].as_bool().ok_or(Rejected("invalid image"))?,
         cross_origin_isolated: global["isolated"].as_bool().ok_or(Rejected("invalid image"))?,
     };
-    let mut body = read_body(&image["bootstrap"], &image["graph"], Some(&image["windows"]), &image["host"])?;
+    let graph = graph.unwrap_or_else(|| Graph::from_value(Value::Null));
+    let mut body = read_body(&image["bootstrap"], graph, Some(&image["windows"]), &image["host"])?;
     body.bridge = bridge;
     body.global = global;
     // (task 355af) the workers: each one's start and its own image, validated now as the page's is,
@@ -2242,7 +2319,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         if !serde_json::from_str::<Value>(&start.config).is_ok_and(|c| c.is_object()) {
             return Err(Rejected("invalid worker"));
         }
-        let worker = read_body(&w["bootstrap"], &w["graph"], None, &Value::Null)?;
+        let worker = read_body(&w["bootstrap"], Graph::from_value(w["graph"].clone()), None, &Value::Null)?;
         if !worker.windows.is_empty() || !worker.worker_objects.is_empty() {
             return Err(Rejected("invalid worker"));
         }
@@ -2259,7 +2336,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
 /// Read and validate the part of an image a page or a worker (task 355af) is made from: its
 /// bootstrap, its graph, its frame windows (a page's `windows`; None for a worker, which has none)
 /// and its Host state.
-fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &Value) -> Result<Image, Error> {
+fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Value) -> Result<Image, Error> {
     use Error::Rejected;
     let base = bootstrap["base"].as_str().ok_or(Rejected("incompatible bootstrap"))?.to_string();
     let lazy = bootstrap["lazy"].as_array().ok_or(Rejected("incompatible bootstrap"))?;
@@ -2272,7 +2349,8 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
     {
         return Err(Rejected("incompatible bootstrap"));
     }
-    let checked = validate_graph(graph)?;
+    let checked = validate_graph(&graph.rest, graph.records.as_deref())?;
+    restore_lap("open_check");
     // (task 5da5c) the frame windows: one per frame state, each a frame element's window with its own
     // documents; the arena check below finds whether the nodes are such
     let empty = json!([]);
@@ -2309,12 +2387,13 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
     }
     // (task 64af4) the open root windows are those the graph lists, by realm (validate_graph checked
     // each entry)
-    let listed_roots: HashSet<u64> = graph["rootWindows"].as_array().map_or(HashSet::new(), |r| r.iter().filter_map(|e| e[1].as_u64()).collect());
+    let listed_roots: HashSet<u64> = graph.rest["rootWindows"].as_array().map_or(HashSet::new(), |r| r.iter().filter_map(|e| e[1].as_u64()).collect());
     let open_roots: HashSet<u64> = windows.iter().enumerate().filter(|(_, (w, _))| w.frame == 0 && !w.closed).map(|(i, _)| i as u64 + 1).collect();
     if listed_roots != open_roots {
         return Err(Rejected("invalid image"));
     }
-    let graph = serde_json::to_string(graph).unwrap();
+    let graph = slots::loader_json(&graph);
+    restore_lap("open_loader_json");
     Ok(Image {
         bridge: None,
         global: crate::GlobalOptions::localhost(),
@@ -2325,7 +2404,7 @@ fn read_body(bootstrap: &Value, graph: &Value, windows: Option<&Value>, host: &V
         base,
         lazy: Value::Array(lazy.clone()),
         hashes: Value::Object(hashes.clone()),
-        graph: serde_json::to_string(&graph).unwrap(),
+        graph,
         lexicals: checked.lexicals,
         consts: checked.consts,
         dead: checked.dead,
@@ -2767,7 +2846,7 @@ fn validate_query(
 
 /// Check every record's type, fields, bounds and typed references, the scope tree, and the
 /// globals, lexical bindings and listener. The JS loader relies on these checks.
-fn validate_graph(graph: &Value) -> Result<Checked, Error> {
+fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Error> {
     use Error::Rejected;
     let invalid = || Rejected("invalid graph");
     // (task 5da5c) the frame windows' states, realms 1 to `frame_count`
@@ -2779,7 +2858,10 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             v => v.as_u64().filter(|&r| r >= 1 && r <= frame_count).ok_or_else(invalid),
         }
     };
-    let records = graph["records"].as_array().ok_or_else(invalid)?;
+    let slots = slots.ok_or_else(invalid)?;
+    // (task 0dc13) each record as another record's check reads it (slots.rs: Slot::view)
+    let (plain, stand_ins) = (json!({}), slots::stand_ins(slots));
+    let records: Vec<&Value> = slots.iter().enumerate().map(|(id, slot)| slot.view(id, &plain, &stand_ins)).collect();
     let count = records.len();
     // (task 1db3e) the page's module scripts, each made again by the loader
     let modules = graph["modules"].as_array().filter(|m| m.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
@@ -2790,9 +2872,9 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     if count > MAX_RECORDS {
         return Err(invalid());
     }
-    let types_of: Vec<u16> = records
+    let types_of: Vec<u16> = slots
         .iter()
-        .map(|record| record["type"].as_u64().and_then(|t| u16::try_from(t).ok()).unwrap_or(0))
+        .map(|slot| slot.ty().as_u64().and_then(|t| u16::try_from(t).ok()).unwrap_or(0))
         .collect();
     let object_type = |t: u16| !matches!(t, types::ENVIRONMENT | types::LISTENER | types::SYMBOL | 0);
     // A reference: an index in range whose record has one of `allowed` types.
@@ -2955,7 +3037,11 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     // (task 1db3e) the modules whose import.meta and scope have records
     let mut metas = HashSet::new();
     let mut module_scopes = HashMap::new();
-    for (id, record) in records.iter().enumerate() {
+    for (id, slot) in slots.iter().enumerate() {
+        // (task 0dc13) the record as the image wrote it, made for this check where slots.rs holds it
+        // in parts
+        let made = slot.value();
+        let record: &Value = &made;
         let kind = types_of[id];
         let native = types::is_native(kind);
         // (task 5da5c) the window whose realm makes it: none for a node or a listener list, which
