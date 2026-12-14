@@ -274,6 +274,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (a form's elements list's RadioNodeLists by name, made again with the list by its getter; a
     // page that holds one is refused, as an unkeyed query list)
     ("bridge.js formRadioLists", "rebuild"),
+    // (task b7da4) a form's past names map (HTML's): the element each name last gave, by form; a
+    // Map, saved as a record
+    ("bridge.js pastNames", "nodes"),
     // Scrolling (task 0f662): the root offset (also in the Host image), each element scroll
     // container's offset; the numbers for the viewer's copy start again with a new copy.
     ("bridge.js rootScroll.x", "save"),

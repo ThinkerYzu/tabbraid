@@ -952,12 +952,6 @@ mod linux {
     /// document's entry in env.navigation. A restore gets no env.navigation: its history is the image's.
     fn driver_env(mode: &str, path: &Path) -> Value {
         let mut env: Value = serde_json::from_str(ENV).unwrap();
-        // (the modules fixture, task 1db3e: no live fetch jobs, so the bridge fetches each module when
-        // the loader asks for it; a prefetch job numbers the document, bridge.js fetchDocument, which
-        // the runtime rules do not cover yet)
-        if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("modules")) {
-            env["fetchAsync"] = json!(false);
-        }
         if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("history")) {
             env["httpViewer"] = json!(true);
             if mode.starts_with("capture") {

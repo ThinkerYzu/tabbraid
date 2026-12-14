@@ -45,6 +45,8 @@
   if (fx.perf !== performance || fx.now !== performance.now || typeof fx.now() !== "number") fail("performance");
   if (fx.nav !== navigator || fx.screen !== screen || fx.crypto !== crypto || fx.storage !== localStorage) fail("window attributes");
   if (fx.crypto.getRandomValues(new Uint8Array(4)).length !== 4) fail("crypto");
+  // the past names map: the renamed control by its old name
+  if (fx.pastForm.pn !== fx.pastControl || fx.pastForm.renamed !== fx.pastControl || fx.pastControl.name !== "renamed") fail("past names");
   // the requests' internal requests and the response's state (bodies are read in the last check)
   const rq = fx.request, cp = fx.copy, rs = fx.response;
   if (!(rq instanceof Request) || rq.url !== "http://localhost:8000/api?x=1" || rq.method !== "POST" || rq.mode !== "same-origin") fail("Request " + rq.url);
