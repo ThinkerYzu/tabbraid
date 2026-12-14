@@ -1030,12 +1030,15 @@
         saved.kind === "call" ? g.__mrt.savedTask("call", value(saved.call[0]), saved.call[1].map(value)) :
         // (task 3c5e4) an image's load or error, a details toggle, a text control's selectionchange
         saved.kind === "image" ? g.__mrt.savedTask("image", value(saved.image[0]), value(saved.image[1]), saved.image[2]) :
-        saved.kind === "toggle" ? g.__mrt.savedTask("toggle", value(saved.toggle[0]), saved.toggle[1], saved.toggle[2]) :
+        saved.kind === "toggle" ? g.__mrt.savedTask("toggle", value(saved.toggle[0]), saved.toggle[1], saved.toggle[2], saved.toggle[3]) :
         saved.kind === "selectionchange" ? g.__mrt.savedTask("selectionchange", value(saved.selectionchange[0])) :
+        // (task 3c5e4) a FileReader's step, a Blob read's hop
+        saved.kind === "readerStep" ? g.__mrt.savedTask("readerStep", value(saved.readerStep[0]), saved.readerStep[1], saved.readerStep[2]) :
+        saved.kind === "blobRead" ? g.__mrt.savedTask("blobRead", value(saved.blobRead[0]), saved.blobRead[1], value(saved.blobRead[2]), saved.blobRead[3]) :
         value(saved.callback),
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
     }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
-      "animationFinish", "animationEvent", "event", "settle", "call", "image", "toggle", "selectionchange"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+      "animationFinish", "animationEvent", "event", "settle", "call", "image", "toggle", "selectionchange", "readerStep", "blobRead"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids

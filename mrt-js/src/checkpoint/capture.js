@@ -2927,34 +2927,58 @@
         saved.call = [value(fn), Array.from({ length }, (_, i) => value(own(args, String(i))))];
         return true;
       }
-      // (task 3c5e4) an image's load or error task ("image": [element, request, type]), saved while
-      // its request is the element's current one (the request a record, the same object as the
-      // state's in bridge.js imageStates) and dropped otherwise, as it would do nothing
+      // (task 3c5e4) an image's load or error task ("image": [element, request, type]): the request a
+      // record, the same object as the element's state's in bridge.js imageStates when it is still
+      // current, so the restored task fires only then. (Like the guarded tasks below, saved even when
+      // it will do nothing: what it holds stays alive in the source, and the image saves it.)
       if (names.includes("imageTaskElement")) {
         const el = get("imageTaskElement"), request = get("imageTaskRequest"), type = get("imageTaskType");
-        const scope = env.find("imageStates");
-        const table = scope && scope.getVariable("imageStates");
-        if (!(el instanceof Debugger.Object) || !nodeIds.has(el) || !(request instanceof Debugger.Object) ||
-            !(type === "load" || type === "error") || !(table instanceof Debugger.Object) || table.class !== "WeakMap") {
+        if (!(el instanceof Debugger.Object) || !nodeIds.has(el) || !(request instanceof Debugger.Object) || !(type === "load" || type === "error")) {
           throw new Error("image task");
         }
-        const st = debuggee(WeakMap.prototype.get.call(table.unsafeDereference(), el.unsafeDereference()));
-        if (!(st instanceof Debugger.Object) || own(st, "current") !== request) return true;
         saved.kind = "image";
         saved.image = [value(el), value(request), type];
         return true;
       }
-      // (task 3c5e4) a details toggle ("toggle": [details, old state, new state]), unless a newer one
-      // dropped it; and a text control's selectionchange ("selectionchange": [element])
+      // (task 3c5e4) a details toggle ("toggle": [details, old state, new state, dropped]: one a newer
+      // toggle dropped does nothing); and a text control's selectionchange ("selectionchange": [element])
       if (names.includes("toggleTaskDetails")) {
         const details = get("toggleTaskDetails"), tracker = get("toggleTaskTracker"), state = get("toggleTaskNewState");
         const old = tracker instanceof Debugger.Object ? own(tracker, "oldState") : undefined;
         if (!(details instanceof Debugger.Object) || !nodeIds.has(details) || !["open", "closed"].includes(state) || !["open", "closed"].includes(old)) {
           throw new Error("details toggle task");
         }
-        if (own(tracker, "dropped") === true) return true;
+        const dropped = own(tracker, "dropped");
+        if (typeof dropped !== "boolean") throw new Error("details toggle task");
         saved.kind = "toggle";
-        saved.toggle = [value(details), old, state];
+        saved.toggle = [value(details), old, state, dropped];
+        return true;
+      }
+      // (task 3c5e4) a FileReader's step ("readerStep": [reader, read number, step]: one of a read an
+      // abort or a newer read replaced does nothing); a Blob read's hop ("blobRead": [Blob, member,
+      // resolving function, hop]), its promise settled by the task
+      if (names.includes("readerStepReader")) {
+        const reader = get("readerStepReader"), read = get("readerStepRead"), step = get("readerStepName");
+        if (!(reader instanceof Debugger.Object) || !Number.isInteger(read) || read < 1 || !["start", "progress", "end"].includes(step)) {
+          throw new Error("FileReader task");
+        }
+        const ref = value(reader);
+        if (ref[0] !== "r") throw new Error("FileReader task");
+        saved.kind = "readerStep";
+        saved.readerStep = [ref, read, step];
+        return true;
+      }
+      if (names.includes("blobReadBlob")) {
+        const blob = get("blobReadBlob"), member = get("blobReadMember"), fn = get("blobReadResolve"), hop = get("blobReadHop");
+        if (!(blob instanceof Debugger.Object) || !["text", "arrayBuffer", "bytes"].includes(member) || (hop !== 0 && hop !== 1) ||
+            !(fn instanceof Debugger.Object) || fn.script || !resolvingFunction(fn.unsafeDereference())) {
+          throw new Error("Blob read task");
+        }
+        const ref = value(blob), resolver = value(fn);
+        if (ref[0] !== "r" || resolver[0] !== "r" || records[resolver[1]].type !== types.resolver) throw new Error("Blob read task");
+        if (records[resolver[1]].promise !== null) settledByTasks.add(records[resolver[1]].promise);
+        saved.kind = "blobRead";
+        saved.blobRead = [ref, member, resolver, hop];
         return true;
       }
       if (names.includes("selectionTaskElement")) {
@@ -3043,8 +3067,7 @@
           // the page's callback, under the same handle
         } else if (savedTask(callback, saved)) {
           // (task 750b8) an event the runtime fires, a promise it settles or a page callback it calls:
-          // made again by bridge.js's makers (task 3c5e4: none, when it would do nothing)
-          if (saved.kind === null) continue;
+          // made again by bridge.js's makers
         } else if (workerTask(callback, saved)) {
           // a message between the page and a worker on its way (task 355af): queued again by the
           // loader with what it carries, in its place

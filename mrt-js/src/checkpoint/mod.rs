@@ -341,6 +341,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js toggleTaskTracker", "timers"),
     ("bridge.js toggleTaskNewState", "timers"),
     ("bridge.js selectionTaskElement", "timers"),
+    // (task 3c5e4) the scopes of bridge.js's readerStepTask and blobReadTask (kinds readerStep, blobRead)
+    ("bridge.js readerStepReader", "timers"),
+    ("bridge.js readerStepRead", "timers"),
+    ("bridge.js readerStepName", "timers"),
+    ("bridge.js blobReadBlob", "timers"),
+    ("bridge.js blobReadMember", "timers"),
+    ("bridge.js blobReadResolve", "timers"),
+    ("bridge.js blobReadHop", "timers"),
     ("bridge.js detailsToggles", "timers"),
     ("bridge.js selectionChangePending", "timers"),
     ("bridge.js webTaskState", "timers"),
@@ -561,8 +569,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.domRects", "objects"),
     ("bridge.js shared.domPoints", "objects"),
     ("bridge.js shared.domQuads", "objects"),
-    // (a FileReader's state: its ready state, result or error; one reading refuses the page for its
-    // pending task)
+    // (a FileReader's state: its ready state, result or error, and while it reads what it reads (the
+    // format, the Blob, the text label), whose next step a saved timer is: task 3c5e4)
     ("bridge.js fileReaderStates", "objects"),
     // (task 3c5e4) an image element's requests (current and pending: url, status, size), its queued
     // image task's flags and its decode generation, by element; the requests are records, so a
@@ -4338,7 +4346,7 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 }
             }
             // (task 3c5e4) an image's load or error: [element, its request (a record), type]; a details
-            // toggle: [details, old state, new state]; a text control's selectionchange: [element]
+            // toggle: [details, old state, new state, dropped]; a text control's selectionchange: [element]
             Some("image") => {
                 let i = saved["image"].as_array().filter(|i| i.len() == 3).ok_or_else(invalid)?;
                 let node = |v: &Value| -> Result<(), Error> {
@@ -4352,12 +4360,34 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     return Err(invalid());
                 }
             }
+            // (task 3c5e4) a FileReader's step: [reader, read number, start|progress|end]; a Blob read's
+            // hop: [Blob, text|arrayBuffer|bytes, resolving function, 0|1]
+            Some("readerStep") => {
+                let t = saved["readerStep"].as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
+                let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|_| true)?;
+                if !t[1].is_u64() || !matches!(t[2].as_str(), Some("start" | "progress" | "end")) || !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            Some("blobRead") => {
+                let t = saved["blobRead"].as_array().filter(|t| t.len() == 4).ok_or_else(invalid)?;
+                let b = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&b[1], &|_| true)?;
+                let r = t[2].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|t| t == types::RESOLVER)?;
+                if !matches!(t[1].as_str(), Some("text" | "arrayBuffer" | "bytes")) || !matches!(t[3].as_u64(), Some(0 | 1)) || !no_callback ||
+                    saved["every"] != 0
+                {
+                    return Err(invalid());
+                }
+            }
             Some("toggle") => {
-                let t = saved["toggle"].as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
+                let t = saved["toggle"].as_array().filter(|t| t.len() == 4).ok_or_else(invalid)?;
                 let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
                 reference(&r[1], &|t| t == types::NODE)?;
                 let state = |v: &Value| matches!(v.as_str(), Some("open" | "closed"));
-                if !state(&t[1]) || !state(&t[2]) || !no_callback || saved["every"] != 0 {
+                if !state(&t[1]) || !state(&t[2]) || !t[3].is_boolean() || !no_callback || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

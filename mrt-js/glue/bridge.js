@@ -51,18 +51,25 @@
     if (kind === "settle" && typeof a === "function") return settleTask(a, b);
     if (kind === "call" && typeof a === "function" && arrayIsArray(b)) return callTask(a, b);
     // (task 3c5e4) an image's load or error for its request; a details toggle, its tracker entry put
-    // back; a text control's selectionchange, its pending mark put back
+    // back unless a newer toggle dropped it; a text control's selectionchange, its pending mark put back
     if (kind === "image" && a && typeof a === "object" && b && typeof b === "object" && (c === "load" || c === "error")) {
       return imageEventTask(a, b, c);
     }
-    if (kind === "toggle" && a && typeof a === "object" && (b === "open" || b === "closed") && (c === "open" || c === "closed")) {
-      const tracker = { oldState: b, dropped: false };
-      detailsToggles.set(a, tracker);
+    if (kind === "toggle" && a && typeof a === "object" && (b === "open" || b === "closed") && (c === "open" || c === "closed") && typeof d === "boolean") {
+      const tracker = { oldState: b, dropped: d };
+      if (!d) detailsToggles.set(a, tracker);
       return detailsToggleTask(a, tracker, c);
     }
     if (kind === "selectionchange" && a && typeof a === "object") {
       selectionChangePending.add(a);
       return selectionChangeTask(a);
+    }
+    // (task 3c5e4) a FileReader's step of a read; a Blob read's hop
+    if (kind === "readerStep" && a && typeof a === "object" && typeof b === "number" && (c === "start" || c === "progress" || c === "end")) {
+      return readerStepTask(a, b, c);
+    }
+    if (kind === "blobRead" && a && typeof a === "object" && (b === "text" || b === "arrayBuffer" || b === "bytes") && typeof c === "function" && (d === 0 || d === 1)) {
+      return blobReadTask(a, b, c, d);
     }
     throw new TypeError("checkpoint runtime task");
   };
@@ -9637,11 +9644,17 @@
     return list;
   };
   // a promise-returning operation: a wrong `this` rejects, as WebIDL's
-  const blobRead = (self, member, read) => {
-    let impl;
-    try { impl = blobImplOf(self, member); } catch (e) { return promiseReject(e); }
-    // BodyConsumer: the input stream is read on another task, the promise settled on the next
-    return new Promise(resolve => global.__mrt.queueTask(() => global.__mrt.queueTask(() => resolve(read(readBlobImpl(impl))))));
+  // BodyConsumer: the input stream is read on another task (hop 0), the promise settled on the next
+  // (hop 1). (task 3c5e4: a maker whose scope capture.js savedTask knows, kind "blobRead"; the Blob's
+  // bytes do not change, so reading them at the end reads what the call saw)
+  const blobReaders = { text: b => new TextDecoder().decode(b), arrayBuffer: b => b.buffer, bytes: b => b };
+  const blobReadTask = (blobReadBlob, blobReadMember, blobReadResolve, blobReadHop) => () => {
+    if (blobReadHop === 0) global.__mrt.queueTask(blobReadTask(blobReadBlob, blobReadMember, blobReadResolve, 1));
+    else blobReadResolve(blobReaders[blobReadMember](readBlobImpl(blobImplOf(blobReadBlob))));
+  };
+  const blobRead = (self, member) => {
+    try { blobImplOf(self, member); } catch (e) { return promiseReject(e); }
+    return new Promise(resolve => global.__mrt.queueTask(blobReadTask(self, member, resolve, 0)));
   };
   class BlobInterface {
     #impl;
@@ -9684,9 +9697,9 @@
       const bytes = readBlobImpl(blobImplOf(this, "stream"));
       return global.__mrt.bytesStream(bytes);
     }
-    text() { return blobRead(this, "text", b => new TextDecoder().decode(b)); }
-    arrayBuffer() { return blobRead(this, "arrayBuffer", b => b.buffer); }
-    bytes() { return blobRead(this, "bytes", b => b); }
+    text() { return blobRead(this, "text"); }
+    arrayBuffer() { return blobRead(this, "arrayBuffer"); }
+    bytes() { return blobRead(this, "bytes"); }
   }
   // the token that makes a Blob over an impl (Blob::Create) instead of from parts
   const blobToken = {};
@@ -9834,7 +9847,7 @@
     constructor() {
       super();
       brand(this, FileReader);
-      fileReaderStates.set(this, { readyState: EMPTY, result: null, error: null, read: 0, transferred: 0, total: 0 });
+      fileReaderStates.set(this, { readyState: EMPTY, result: null, error: null, read: 0, transferred: 0, total: 0, reading: null });
     }
     get readyState() { return readerState(this, "get readyState").readyState; }
     get result() { const st = readerState(this, "get result"); return st.readyState === DONE ? st.result : null; }
@@ -9845,37 +9858,48 @@
       if (st.readyState !== LOADING) return;
       st.readyState = DONE;
       st.read++;
+      st.reading = null;
       st.error = new DOMException("The operation was aborted. ", "AbortError");
       st.result = null;
       progress(this, st, "abort");
       progress(this, st, "loadend");
     }
   }
-  // FileReader::ReadFileContent and the tasks after it
+  // FileReader::ReadFileContent and the tasks after it: the read's steps "start" (loadstart), "progress"
+  // (every byte read) and "end" (DONE, the result, load and loadend), one task each, each doing nothing
+  // once an abort or a newer read replaced its read. What is being read is on the reader's state
+  // (`reading`: the format, the Blob, the text label), so a step needs only the reader, the read's
+  // number and its name. (task 3c5e4: a maker whose scope capture.js savedTask knows, kind
+  // "readerStep"; a Blob's bytes do not change, so reading them at the end reads what the call saw)
+  const readerStepTask = (readerStepReader, readerStepRead, readerStepName) => () => {
+    const st = fileReaderStates.get(readerStepReader);
+    if (!st || st.read !== readerStepRead || st.readyState !== LOADING) return;
+    const next = name => global.__mrt.queueTask(readerStepTask(readerStepReader, readerStepRead, name));
+    if (readerStepName === "start") {
+      progress(readerStepReader, st, "loadstart");
+      next(st.total ? "progress" : "end");
+    } else if (readerStepName === "progress") {
+      st.transferred = st.total;
+      progress(readerStepReader, st, "progress");
+      next("end");
+    } else {
+      const { format, blob, label } = st.reading;
+      const impl = blobImplOf(blob);
+      st.readyState = DONE;
+      st.reading = null;
+      st.result = blobResult(format, readBlobImpl(impl), impl, label);
+      progress(readerStepReader, st, "load");
+      progress(readerStepReader, st, "loadend");
+    }
+  };
   const readAs = (format, member) => function (blob, label) {
     const st = readerState(this, member);
     const impl = fileReaderArgs(`FileReader.${member}`, arguments);
     if (st.readyState === LOADING) throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
     const read = ++st.read;
-    objectAssign(st, { error: null, result: null, transferred: 0, total: impl.size, readyState: LOADING });
-    const bytes = readBlobImpl(impl);
     const textLabel = format === "text" && label !== undefined ? String(label) : null;
-    const step = fn => global.__mrt.queueTask(() => { if (st.read === read && st.readyState === LOADING) fn(); });
-    step(() => {
-      progress(this, st, "loadstart");
-      const end = () => {
-        st.readyState = DONE;
-        st.result = blobResult(format, bytes, impl, textLabel);
-        progress(this, st, "load");
-        progress(this, st, "loadend");
-      };
-      if (!bytes.length) { step(end); return; }
-      step(() => {
-        st.transferred = bytes.length;
-        progress(this, st, "progress");
-        step(end);
-      });
-    });
+    objectAssign(st, { error: null, result: null, transferred: 0, total: impl.size, readyState: LOADING, reading: { format, blob, label: textLabel } });
+    global.__mrt.queueTask(readerStepTask(this, read, "start"));
   };
   for (const [name, format] of [["readAsArrayBuffer", "arraybuffer"], ["readAsBinaryString", "binary"], ["readAsText", "text"], ["readAsDataURL", "dataurl"]]) {
     defineOwn(FileReader.prototype, name, { value: { [name]: readAs(format, name) }[name], writable: true, enumerable: true, configurable: true });

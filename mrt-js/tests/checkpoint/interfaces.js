@@ -189,6 +189,19 @@ var interfacesFixture = (() => {
     field.addEventListener("select", e => runtimeLog.push("select " + e.bubbles));
     field.addEventListener("selectionchange", () => runtimeLog.push("selectionchange " + field.selectionStart + field.selectionEnd));
     field.setSelectionRange(0, 2);
+    // (task 3c5e4) a FileReader's read, its steps to come; one aborted, whose steps do nothing; a
+    // Blob's text(), its two hops to come
+    const runtimeReader = new FileReader();
+    for (const type of ["loadstart", "progress", "load", "loadend"]) {
+      runtimeReader.addEventListener(type, e => runtimeLog.push("reader " + type + " " + e.loaded + "/" + e.total +
+        (type === "loadend" ? " " + runtimeReader.result + " " + runtimeReader.readyState : "")));
+    }
+    runtimeReader.readAsText(new Blob(["h\u00e9llo"]));
+    const abortedReader = new FileReader();
+    abortedReader.readAsText(new Blob(["x"]));
+    abortedReader.abort();
+    abortedReader.addEventListener("loadstart", () => runtimeLog.push("aborted reader loadstart"));
+    new Blob(["abc"]).text().then(text => runtimeLog.push("blob text " + text));
     return runtimeLog.length === 0;
   };
   return { runtimeLog, queueRuntimeTasks, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,

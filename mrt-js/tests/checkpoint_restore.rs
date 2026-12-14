@@ -1115,7 +1115,7 @@ mod linux {
         }
         for _ in 0..8 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 11 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 16 ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -1126,7 +1126,8 @@ mod linux {
         // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
         assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,selectionchange 02,select true,image error true true");
+             toggle closed closed ToggleEvent,selectionchange 02,select true,reader loadstart 0/6,image error true true,reader progress 6/6,\
+             blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
     }
 
     /// The observers fixture (task 80601) on a bridge page (`run_driven`): its document loaded and its
@@ -2727,16 +2728,18 @@ mod linux {
             println!("fresh-process interfaces checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // (task 750b8) the runtime's tasks: events, a promise settled, a callback called
             let kinds: Vec<&str> = image["graph"]["timers"]["list"].as_array().unwrap().iter().filter_map(|t| t[1]["kind"].as_str()).collect();
-            // (task 3c5e4) and a details toggle (the one a second click dropped is not saved), a
-            // selectionchange, a select event and an image's error
-            assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "selectionchange", "event", "image"],
-                "{}", image["graph"]["timers"]);
+            // (task 3c5e4) and two details toggles (the first dropped by the second click), a
+            // selectionchange, a select event, two FileReader steps (the aborted reader's doing
+            // nothing), a Blob read's hop and an image's error
+            assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
+                "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
             let tables = image["graph"]["tables"].as_array().unwrap();
             let at = |name: &str| tables.iter().position(|t| t[0] == name).unwrap_or_else(|| panic!("no table {name}: {tables:?}"));
             let (points, readers) = (at("bridge.js shared.domPoints"), at("bridge.js fileReaderStates"));
             assert_eq!(tables[points][2].as_array().unwrap().len(), 5, "the point and the quad's four (copies): {}", tables[points]);
-            assert_eq!(tables[readers][2].as_array().unwrap().len(), 2, "two readers: {}", tables[readers]);
+            // (and task 3c5e4's reading one and aborted one)
+            assert_eq!(tables[readers][2].as_array().unwrap().len(), 4, "four readers: {}", tables[readers]);
             // (task 3c5e4) the image elements' states, one per <img> that set a src
             let images = at("bridge.js imageStates");
             assert!(!tables[images][2].as_array().unwrap().is_empty(), "{}", tables[images]);
@@ -2791,7 +2794,16 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{img}/1/image/2"), json!("abort")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{img}/1/image/0"), call_callback.clone()), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{toggle}/1/toggle/2"), json!("half")), "invalid graph");
-            assert_eq!(changed(&format!("/graph/timers/list/{selection}/1/selectionchange/0"), call_callback), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{selection}/1/selectionchange/0"), call_callback.clone()), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{toggle}/1/toggle/3"), json!(0)), "invalid graph");
+            // a FileReader step of no read or of another name, a Blob read of another member, of a hop past
+            // the second, or settling with a function that is no resolving function
+            let (step, read) = (timer("readerStep"), timer("blobRead"));
+            assert_eq!(changed(&format!("/graph/timers/list/{step}/1/readerStep/1"), json!(-1)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{step}/1/readerStep/2"), json!("middle")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{read}/1/blobRead/1"), json!("json")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{read}/1/blobRead/3"), json!(2)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{read}/1/blobRead/2"), call_callback), "invalid graph");
         }
         if interfaces_only {
             return;
