@@ -839,8 +839,11 @@
     (realm ? g.__mrt.restoreTimers : restoreTimers)(graph.timers.next, list.map(([id, saved]) => [id, {
       kind: saved.kind, args: saved.args.map(value), source: saved.source, at: saved.at, delay: saved.delay, every: saved.every,
       nesting: saved.nesting, timeout: saved.timeout, priority: saved.priority, order: saved.order,
-      callback: saved.kind === "native" ? realmNatives[realm].abortTimeout(cells[saved.signal]) : value(saved.callback),
-    }]));
+      callback: saved.kind === "native" ? realmNatives[realm].abortTimeout(cells[saved.signal]) :
+        // (task 355af) a message between the page and a worker, its task made again by bridge.js
+        saved.kind === "workerMessage" ? g.__mrt.workerMessageTask(saved.message) :
+        saved.kind === "workerItem" ? g.__mrt.workerItemTask(cells[saved.worker], saved.item) : value(saved.callback),
+    }]).map(([id, saved]) => [id, saved.kind === "workerMessage" || saved.kind === "workerItem" ? { ...saved, kind: "runtime" } : saved]));
   });
   // The ports' deliveries (task 5da5c): a started port with messages queued gets its next delivery task
   // again, after the saved timers.

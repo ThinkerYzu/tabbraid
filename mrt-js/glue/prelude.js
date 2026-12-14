@@ -1412,9 +1412,11 @@
         t.frame = true;
         t.frameCallback = callback;
         if (callback !== null && (typeof callback === "object" || typeof callback === "function")) t.reportAt = callback;
-      } else if (kind === "native" && typeof callback === "function") t.callback = callback;
+      } else if ((kind === "native" || kind === "runtime") && typeof callback === "function") t.callback = callback;
       else throw new TypeError("checkpoint timer");
-      if (kind !== "native") t.page = true;
+      // ("runtime": a task of the runtime's own the loader made again, as a message between the page
+      // and a worker, task 355af)
+      if (kind !== "native" && kind !== "runtime") t.page = true;
       timers.set(id, t);
     }
     if (next > clock.next) clock.next = next;

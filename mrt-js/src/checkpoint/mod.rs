@@ -247,6 +247,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js shared.workers", "workers"),
     ("bridge.js madeWorker", "workers"),
     ("bridge.js workerSt", "workers"),
+    ("bridge.js workerItem", "workers"),
     ("bridge.js workerHooks", "rebuild"),
     ("bridge.js shared.nextWorkerTag", "save"),
     ("bridge.js nested", "busy:nested worker (task 355af)"),
@@ -384,6 +385,8 @@ pub const WORKER_RULES: &[(&str, &str)] = &[
     ("bridge.js storageBackend", "rebuild"),
     ("bridge.js closing", "busy:worker closing (task 355af)"),
     ("bridge.js early", "busy:message for a worker whose script has not run (task 355af)"),
+    // (a message's task, saved as a timer of its own kind: capture.js workerTask)
+    ("bridge.js workerMessage", "workers"),
 ];
 
 /// The most live workers an image may have, and the longest worker list (task 355af).
@@ -3356,6 +3359,21 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     || !source[1].as_str().is_some_and(|f| f.len() <= MAX_STRING_BYTES)
                     || !source[2].is_u64()
                 {
+                    return Err(invalid());
+                }
+            }
+            // (task 355af) a message from a worker's parent, in the worker: its envelope's JSON
+            Some("workerMessage") => {
+                let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
+                if !no_callback || !message.is_some_and(|m| m.is_object()) || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 355af) what a worker handed over, for a saved Worker: the item's JSON
+            Some("workerItem") => {
+                let worker = reference(&saved["worker"], &|t| t == types::OBJECT)?;
+                let item = saved["item"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
+                if !no_callback || records[worker].get("worker").is_none() || !item.is_some_and(|i| i.is_object()) || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

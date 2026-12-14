@@ -4828,10 +4828,11 @@
   // (task 355af) the Worker hooks of a persistent checkpoint, which the workers piece sets when it is
   // made: a Worker's state, and a Worker made again (bridge.js's workers piece, attachWorker)
   // (an object: the piece is a function of its own, given the top level's names)
-  const workerHooks = { state: null, make: null };
+  const workerHooks = { state: null, make: null, itemTask: null };
   objectAssign(global.__mrt, {
     workerState: v => (workerHooks.state ? workerHooks.state(v) : null),
     makeWorker: (id, terminated, portTag) => workerHooks.make(id, terminated, portTag),
+    workerItemTask: (w, json) => workerHooks.itemTask(w, json),
   });
   objectAssign(global.__mrt, {
     portState(v) {
@@ -13854,21 +13855,25 @@
       shared.workers.set(id, items => {
         for (const item of items) {
           if (fromWorker(item, id)) continue;
-          global.__mrt.queueAt(() => {
-            if (workerSt.terminated) return;
-            if ("m" in item) dispatchMessage(madeWorker, item.m);
-            else if ("error" in item) {
-              // WorkerErrorReport::ReportError at the parent: cancelable; not cancelled, the console
-              const e = item.error;
-              const ev = new ErrorEvent("error", { message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno, error: null, cancelable: true })
-              trustEvent(ev);
-              if (madeWorker.dispatchEvent(ev)) report("uncaught", "error", [e.message]);
-            } else if ("load" in item) {
-              madeWorker.dispatchEvent(trustEvent(new Event("error")));
-            }
-          }, item.at);
+          global.__mrt.queueAt(workerItemTask(madeWorker, workerSt, item), item.at);
         }
       });
+    };
+    // The task that gives a Worker what its worker handed over (`workerItem`: a message, an error, a
+    // script that did not load). Its bindings are named so that a persistent checkpoint finds them
+    // and saves the task (task 355af: itemTask makes it again).
+    const workerItemTask = (madeWorker, workerSt, workerItem) => () => {
+      if (workerSt.terminated) return;
+      if ("m" in workerItem) dispatchMessage(madeWorker, workerItem.m);
+      else if ("error" in workerItem) {
+        // WorkerErrorReport::ReportError at the parent: cancelable; not cancelled, the console
+        const e = workerItem.error;
+        const ev = new ErrorEvent("error", { message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno, error: null, cancelable: true })
+        trustEvent(ev);
+        if (madeWorker.dispatchEvent(ev)) report("uncaught", "error", [e.message]);
+      } else if ("load" in workerItem) {
+        madeWorker.dispatchEvent(trustEvent(new Event("error")));
+      }
     };
     // (task 355af) the persistent checkpoint's hooks (workerHooks): a Worker's state [id,
     // terminated, port tag] (null for anything that is no Worker), and a Worker made again with it
@@ -13885,6 +13890,13 @@
         const w = objectCreate(Worker.prototype);
         attachWorker(w, { id, terminated, portTag });
         return w;
+      },
+      // the task giving Worker `w` an item its worker handed over (JSON), queued again by the loader
+      itemTask(w, json) {
+        const st = w !== null && typeof w === "object" ? workerStates.get(w) : undefined;
+        const item = jsonParse(json);
+        if (!st || item === null || typeof item !== "object") throw new TypeError("checkpoint worker item");
+        return workerItemTask(w, st, item);
       },
     });
     objectSetPrototypeOf(Worker, EventTarget);
@@ -14266,6 +14278,9 @@
     defineOwn(NestedWorker.prototype, Symbol.toStringTag, { value: "Worker", configurable: true });
     define(global, "Worker", NestedWorker);
 
+    // The task that gives the worker's global a message from its parent (`workerMessage`, the
+    // envelope's JSON), named so that a persistent checkpoint finds it and saves the task (task 355af)
+    const workerMessageTask = workerMessage => () => { if (!closing) dispatchMessage(global, jsonParse(workerMessage)); };
     objectAssign(global.__mrt, {
       // worker.rs, once the global is set up: the worker's config (the Worker constructor's JSON), its
       // script loaded in a task at `at` and run when its response comes (SPEC decision 20)
@@ -14315,10 +14330,17 @@
         if ("port" in data) { routePort(data.port, data.m, true, at); return; }
         if ("locks" in data) { global.__mrt.queueAt(() => locksFromHub(data.locks), at); return; }
         if ("child" in data) { const w = nestedWorkers.get(data.child); if (w) global.__mrt.queueAt(() => nestedEvent(w, data.item), at); return; }
-        const task = "connect" in data ? () => connect(data.connect) : () => dispatchMessage(global, data);
-        if (!started) early.push(task);
-        else global.__mrt.queueAt(() => { if (!closing) task(); }, at);
+        if ("connect" in data) {
+          const task = () => connect(data.connect);
+          if (!started) early.push(task);
+          else global.__mrt.queueAt(() => { if (!closing) task(); }, at);
+          return;
+        }
+        if (!started) early.push(() => dispatchMessage(global, data));
+        else global.__mrt.queueAt(workerMessageTask(json), at);
       },
+      // (task 355af) a message's task, made again by a persistent checkpoint's loader
+      workerMessageTask: json => workerMessageTask(json),
       // (task 355af) a persistent checkpoint's loader, in place of workerStart on a worker made again
       // from its state: what workerStart set from the config, the script not loaded again (it ran)
       workerResume(json) {

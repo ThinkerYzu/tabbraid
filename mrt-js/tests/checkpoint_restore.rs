@@ -616,6 +616,13 @@ mod linux {
         wait_for(&mut page, "workersFixture.log.length === 1");
         assert_eq!(page.eval_string("workersFixture.log.join()", "workers.js"), r#"{"ready":true}"#);
         exchange_worker(&mut page, 2);
+        // Messages in flight at the save (stage 2): the worker answered a message and the page has
+        // not run the task delivering the answer; a message to the worker waits for its task.
+        assert!(page.eval("{ const fx = workersFixture; fx.log.length = 0; fx.expected += 1; fx.bumps++; fx.bump(1); }", "workers.js"));
+        let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+        page.run_timers_stepwise(next as u32 + 1, 1);
+        assert_eq!(page.eval_number("workersFixture.log.length", "workers.js"), 0.0, "delivered before the save");
+        assert!(page.eval("{ const fx = workersFixture; fx.inFlight = [fx.expected, fx.bumps]; fx.expected += 5; fx.bumps++; fx.bump(5); }", "workers.js"));
         page
     }
 
@@ -653,6 +660,23 @@ mod linux {
     /// tag and runs, and terminate the fixture's.
     fn verify_workers(page: &mut Page, last: bool) {
         assert!(page.eval(WORKERS_CHECK, "checkpoint-workers-verify"), "workers check failed");
+        // (the messages in flight at the first save: each delivered once, the worker's answer first)
+        if page.eval_number("workersFixture.inFlight ? 1 : 0", "checkpoint-workers-verify") == 1.0 {
+            wait_for(page, "workersFixture.log.length === 2");
+            for _ in 0..4 {
+                run_due(page);
+            }
+            assert_eq!(
+                page.eval_string(
+                    "{ const fx = workersFixture, [count, bumps] = fx.inFlight; const answer = (c, b) => JSON.stringify({ count: c, \
+                       seen: Array(b).fill('bump').join(), label: 'kept', name: 'fixture' }); \
+                     const want = [answer(count, bumps), answer(fx.expected, fx.bumps)].join('|'); \
+                     const got = fx.log.join('|'); delete fx.inFlight; got === want ? 'ok' : got + ' != ' + want }",
+                    "checkpoint-workers-verify"
+                ),
+                "ok"
+            );
+        }
         exchange_worker(page, 3);
         if !last {
             return;
@@ -1092,7 +1116,7 @@ mod linux {
         }
         let status = child.wait().unwrap();
         assert!(status.success(), "{mode}: {status:?}\n{output}");
-        assert!(requests > 0, "{mode}: the bridge asked the driver nothing");
+        assert!(requests > 0, "{mode}: the bridge asked the driver nothing\n{output}");
         (output, logged)
     }
 
@@ -1413,14 +1437,14 @@ mod linux {
                      fx.other.onmessage = e => fx.otherLog.push(e.data); }}", url(text))
         };
         let cases: Vec<(String, Option<&str>, &str)> = vec![
-            // a message to the worker not run yet; then its answer not delivered to the page yet
-            ("{ const fx = workersFixture; fx.log.length = 0; fx.expected += 1; fx.bumps++; fx.bump(1); }".into(), None, "pending runtime task"),
+            // a port sent to the worker, in the message's task (the page's port table names it first)
+            ("{ const c = new MessageChannel(); workersFixture.port = c.port1; workersFixture.worker.postMessage({ op: 'port' }, [c.port2]); }".into(),
+             None, "port of a worker (task 355af)"),
             // another worker holding what a worker cannot be saved with (its own refusal, by name)
             (other("self.held = new BroadcastChannel('b'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "worker: unsupported JS state: BroadcastChannel"),
             // a module worker, a shared worker, a nested worker
             (other("postMessage(1);", "{ type: 'module' }"), Some("workersFixture.otherLog.length === 1"), "module worker (task 355af)"),
-            // (its port's other end is in the shared worker: the page's ports are checked first)
-            (format!("workersFixture.shared = new SharedWorker({});", url("")), None, "port of a worker (task 355af)"),
+            (format!("workersFixture.shared = new SharedWorker({});", url("")), None, "shared worker (task 355af)"),
             (other("self.child = new Worker('data:text/javascript,'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "nested worker (task 355af)"),
             // a port whose other end went to the worker
             ("{ const c = new MessageChannel(); workersFixture.port = c.port1; workersFixture.worker.postMessage({ op: 'port' }, [c.port2]); }".into(),
@@ -1442,24 +1466,11 @@ mod linux {
             println!("refused: {}", error.reason());
             // the source and its worker go on: a message posted before the save is answered once, and
             // the next exchange sees the worker's state
-            if page.eval_number("workersFixture.log.length === 0 && workersFixture.bumps === 2 ? 1 : 0", "checkpoint-unsupported") == 1.0 {
-                wait_for(&mut page, "workersFixture.log.length === 1");
-            }
+            // (the fixture's messages in flight at the save are delivered first)
+            wait_for(&mut page, "workersFixture.log.length === 2");
+            assert!(page.eval("delete workersFixture.inFlight;", "checkpoint-unsupported"));
             exchange_worker(&mut page, 4);
         }
-        // the first case again, the page's side: the worker ran the message, the page has not run the
-        // delivery of its answer
-        let mut page = workers_fixture();
-        assert!(page.eval("{ const fx = workersFixture; fx.log.length = 0; fx.expected += 1; fx.bumps++; fx.bump(1); }", "checkpoint-unsupported"));
-        let next = page.eval_number("__mrt.nextTimerTime()", "driver");
-        page.run_timers_stepwise(next as u32 + 1, 1);
-        assert_eq!(page.eval_number("workersFixture.log.length", "driver"), 0.0, "delivered too early");
-        let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
-        assert!(error.reason().contains("pending runtime task") || error.reason().contains("message from a worker"), "{}", error.reason());
-        assert_published(path, &published, "an answer on its way");
-        println!("refused: {}", error.reason());
-        wait_for(&mut page, "workersFixture.log.length === 1");
-        exchange_worker(&mut page, 4);
     }
 
     fn save(page: &mut Page, path: &Path) -> [usize; 4] {
@@ -2426,6 +2437,15 @@ mod linux {
             nested["brand"] = records[live]["brand"].clone();
             nested["worker"] = json!([0, false, "w9"]);
             assert_eq!(changed(&format!("/workers/0/graph/records/{worker_object}"), nested, false), "invalid worker");
+            // messages in flight (stage 2): one for a Worker given to an object that is none, one to a
+            // worker whose envelope is no object
+            let timers = image["graph"]["timers"]["list"].as_array().unwrap();
+            assert_eq!(timers.iter().filter(|t| t[1]["kind"] == "workerItem").count(), 1, "the worker's answer on its way");
+            assert_eq!(workers[0]["graph"]["timers"]["list"].as_array().unwrap().iter().filter(|t| t[1]["kind"] == "workerMessage").count(), 1,
+                "the message to the worker on its way");
+            let plain = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT && r.get("worker").is_none()).unwrap();
+            assert_eq!(changed("/graph/timers/list/0/1/worker", json!(plain), false), "invalid graph");
+            assert_eq!(changed("/workers/0/graph/timers/list/0/1/message", json!("[1]"), false), "invalid graph");
             // a worker's bootstrap that is not the one its new global makes
             assert_eq!(changed("/workers/0/bootstrap/base", json!("0000000000000000"), true), "invalid worker");
         }

@@ -2168,6 +2168,41 @@
       return port instanceof Debugger.Object && own(st, "running") === true && !!portHooks.state && portHooks.state(port.unsafeDereference()) !== null &&
         ids.has(port);
     }
+    // (task 355af) A task carrying a message between the page and a worker: in a worker, the task of a
+    // message from its parent (bridge.js workerMessageTask: `workerMessage`, the envelope's JSON); on the
+    // page, the task giving a saved Worker what its worker handed over (workerItemTask: `workerItem`,
+    // `madeWorker`). Fills `saved` and returns true for one; a message carrying ports is refused.
+    function workerTask(callback, saved) {
+      if (!(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) || !callback.environment) {
+        return false;
+      }
+      const env = callback.environment;
+      const carriesPorts = envelope => envelope !== null && typeof envelope === "object" && Array.isArray(envelope.t) && envelope.t.length > 0;
+      const messageScope = spec.worker ? env.find("workerMessage") : null;
+      if (messageScope) {
+        const text = messageScope.getVariable("workerMessage");
+        if (typeof text !== "string" || text.length > limits.string) throw new Error("worker message");
+        const data = JSON.parse(text);
+        if (data === null || typeof data !== "object" || carriesPorts(data)) throw new Error("message carrying a port to a worker (task " + tasks.frames + ")");
+        saved.kind = "workerMessage";
+        saved.message = text;
+        return true;
+      }
+      const itemScope = spec.worker ? null : env.find("workerItem");
+      const workerScope = itemScope && env.find("madeWorker");
+      if (!itemScope || !workerScope) return false;
+      const item = itemScope.getVariable("workerItem");
+      const worker = workerScope.getVariable("madeWorker");
+      if (!(item instanceof Debugger.Object) || !(worker instanceof Debugger.Object) || !ids.has(worker)) throw new Error("worker item");
+      const raw = item.unsafeDereference();
+      if (carriesPorts(raw.m)) throw new Error("message carrying a port from a worker (task " + tasks.frames + ")");
+      const text = JSON.stringify(raw);
+      if (typeof text !== "string" || text.length > limits.string) throw new Error("worker item");
+      saved.kind = "workerItem";
+      saved.worker = ids.get(worker);
+      saved.item = text;
+      return true;
+    }
     function captureTimers() {
       const mrt = own(global, "__mrt");
       const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
@@ -2219,6 +2254,9 @@
         } else if (isPortDelivery(callback)) {
           // a started port's next delivery (task 5da5c): its port record queues it again
           continue;
+        } else if (workerTask(callback, saved)) {
+          // a message between the page and a worker on its way (task 355af): queued again by the
+          // loader with what it carries, in its place
         } else {
           runtimeTasks.push(id);
           continue;
