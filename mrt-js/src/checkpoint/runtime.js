@@ -59,8 +59,9 @@
 
   // (task 5da5c) This window's own objects: another window's (a frame's runtime, reached through the
   // state the windows share, or the page's shared tables seen from a frame) are that window's to check.
+  // (only a page with frame windows has another window's objects: no native call per object otherwise)
   const selfRealm = checkpointRealmOf(raw);
-  const ownRealm = v => checkpointRealmOf(v.unsafeDereference()) === selfRealm;
+  const ownRealm = checkpointWindows().length ? v => checkpointRealmOf(v.unsafeDereference()) === selfRealm : () => true;
 
   function visit(key, v) {
     if (v instanceof Debugger.Object && !seen.has(v) && !isPage(v) && ownRealm(v)) {

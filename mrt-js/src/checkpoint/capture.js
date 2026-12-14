@@ -1140,7 +1140,8 @@
             const v = debuggee(c.class === "Map" ? Map.prototype.get.call(raw, k) : WeakMap.prototype.get.call(raw, k));
             return [ref].concat(tableValue(v, name, realm));
           });
-          out.push([name, c.class, entries]);
+          // (an empty table needs nothing from the loader, which then skips its runtime walk)
+          if (entries.length) out.push([name, c.class, entries]);
         }
       }
       return out;
