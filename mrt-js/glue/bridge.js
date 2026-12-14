@@ -4842,11 +4842,14 @@
   // (task 355af) the Worker hooks of a persistent checkpoint, which the workers piece sets when it is
   // made: a Worker's state, and a Worker made again (bridge.js's workers piece, attachWorker)
   // (an object: the piece is a function of its own, given the top level's names)
-  const workerHooks = { state: null, make: null, itemTask: null };
+  const workerHooks = { state: null, make: null, itemTask: null, sharedState: null, makeShared: null, attachShared: null };
   objectAssign(global.__mrt, {
     workerState: v => (workerHooks.state ? workerHooks.state(v) : null),
     makeWorker: (id, terminated, portTag) => workerHooks.make(id, terminated, portTag),
     workerItemTask: (w, json) => workerHooks.itemTask(w, json),
+    sharedWorkerState: v => (workerHooks.sharedState ? workerHooks.sharedState(v) : null),
+    makeSharedWorker: () => workerHooks.makeShared(),
+    attachSharedWorker: (v, port, key, id, type, credentials, portTag) => workerHooks.attachShared(v, port, key, id, type, credentials, portTag),
   });
   objectAssign(global.__mrt, {
     portState(v) {
@@ -13969,18 +13972,23 @@
     const sharedWorkerStates = new WeakMap();
     const startSharedWorker = (key, config) => {
       const id = __mrtWorker(0, jsonStringify(config), workerOrigin(config.url), global.isSecureContext, global.crossOriginIsolated, clockNow(), true);
-      workerOfTag.set(config.portTag, id);
-      const sw = { id, type: config.type, credentials: config.credentials, clients: new Map(), ended: false };
-      sharedWorkers.set(key, sw);
-      // what the worker hands back: its end at once (a SharedWorker made after it starts a new
-      // worker), the rest each a task of this loop at the worker's time
+      return attachSharedWorker(key, { id, type: config.type, credentials: config.credentials, clients: new Map(), ended: false, portTag: config.portTag });
+    };
+    // A running shared worker `sharedSw` of key `sharedKey`, registered: what the worker hands back,
+    // its end at once (a SharedWorker made after it starts a new worker), the rest each a task of this
+    // loop at the worker's time. Also how a persistent checkpoint's loader registers a saved one again
+    // (task 355af); the bindings are named so that its rules can name them.
+    const attachSharedWorker = (sharedKey, sharedSw) => {
+      const id = sharedSw.id;
+      workerOfTag.set(sharedSw.portTag, id);
+      sharedWorkers.set(sharedKey, sharedSw);
       shared.workers.set(id, items => {
         for (const item of items) {
           if ("closed" in item) {
-            sw.ended = true;
+            sharedSw.ended = true;
             endNestedOf(id);
             dropWorkerLocks(id);
-            if (sharedWorkers.get(key) === sw) sharedWorkers.delete(key);
+            if (sharedWorkers.get(sharedKey) === sharedSw) sharedWorkers.delete(sharedKey);
             continue;
           }
           if (fromWorker(item, id)) continue;
@@ -13989,20 +13997,46 @@
               // SharedWorkerChild::RecvError: an ErrorEvent at each SharedWorker of the worker,
               // cancelable, its `error` not set; one not cancelled, the console
               const e = item.error;
-              for (const target of sw.clients.values()) {
+              for (const target of sharedSw.clients.values()) {
                 const ev = new ErrorEvent("error", { message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno, cancelable: true })
                 trustEvent(ev);
                 if (target.dispatchEvent(ev)) report("uncaught", "error", [e.message]);
               }
             } else if ("load" in item) {
               // SharedWorker::ErrorPropagation: a plain error event
-              for (const target of sw.clients.values()) target.dispatchEvent(trustEvent(new Event("error")));
+              for (const target of sharedSw.clients.values()) target.dispatchEvent(trustEvent(new Event("error")));
             }
           }, item.at);
         }
       });
-      return sw;
+      return sharedSw;
     };
+    // (task 355af) the persistent checkpoint's hooks for SharedWorker objects: the state of `v`
+    // [its port, the key of the shared worker it is a client of (null: connected to none, or one
+    // that ended), that worker's id, type, credentials and port tag], and a SharedWorker made again
+    // (`make`, before its port exists; `attach`, with it, registering its shared worker once)
+    objectAssign(workerHooks, {
+      sharedState(v) {
+        const st = v !== null && typeof v === "object" ? sharedWorkerStates.get(v) : undefined;
+        if (!st) return null;
+        for (const [key, sw] of sharedWorkers) {
+          for (const client of sw.clients.values()) if (client === v) return [st.port, key, sw.id, sw.type, sw.credentials, sw.portTag];
+        }
+        return [st.port, null, -1, "", "", ""];
+      },
+      makeShared: () => brand(objectCreate(SharedWorker.prototype), SharedWorker),
+      attachShared(v, port, key, id, type, credentials, portTag) {
+        const portSt = isPort(port) ? portStates.get(port) : undefined;
+        if (!portSt || sharedWorkerStates.has(v) || (key !== null && (typeof key !== "string" || typeof id !== "number" || typeof portTag !== "string"))) {
+          throw new TypeError("checkpoint shared worker");
+        }
+        sharedWorkerStates.set(v, { port });
+        if (key === null) return;
+        const sw = sharedWorkers.get(key) || attachSharedWorker(key, { id, type, credentials, clients: new Map(), ended: false, portTag });
+        if (sw.id !== id) throw new TypeError("checkpoint shared worker");
+        sw.clients.set(portSt.id, v);
+      },
+    });
     // SharedWorker::Constructor
     const SharedWorker = function SharedWorker(scriptURL) {
       const what = "SharedWorker constructor";

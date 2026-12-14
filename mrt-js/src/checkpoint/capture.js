@@ -169,7 +169,17 @@
   }
   // The rule for a slot: the longest rule that is its name or a holder of it.
   function ruleOf(rules, key) {
+    const found = ruleNamed(rules, ruleKey(key));
+    if (found !== undefined) return found;
+    // (task 355af) the windows' and workers' shared table holder is one object, reached first from
+    // prelude.js or from bridge.js depending on the global: a rule for one file's `shared.<x>` is the
+    // other's too
     const name = ruleKey(key);
+    const other = name.startsWith("prelude.js shared.") ? "bridge.js" + name.slice(10) :
+      name.startsWith("bridge.js shared.") ? "prelude.js" + name.slice(9) : null;
+    return other === null ? undefined : ruleNamed(rules, other);
+  }
+  function ruleNamed(rules, name) {
     let found;
     for (const rule of Object.keys(rules)) {
       if (name === rule || (name.startsWith(rule) && ". [{".includes(name[rule.length]))) {
@@ -320,6 +330,12 @@
       const mrt = own(global, "__mrt");
       const fn = mrt instanceof Debugger.Object ? own(mrt, "requestState") : undefined;
       return fn instanceof Debugger.Object && fn.callable && fn.script && spec.runtime.files.includes(fn.script.url) ? fn.unsafeDereference() : null;
+    })();
+    // (task 355af) a SharedWorker's state: bridge.js's sharedWorkerState
+    const sharedWorkerStateRaw = (() => {
+      const mrt = own(global, "__mrt");
+      const fn = mrt instanceof Debugger.Object ? own(mrt, "sharedWorkerState") : undefined;
+      return fn instanceof Debugger.Object && fn.callable && fn.script && isRuntimeScript(fn.script) ? fn.unsafeDereference() : null;
     })();
     // (task 355af) a Worker's state: bridge.js's workerState
     const workerStateRaw = (() => {
@@ -671,6 +687,19 @@
         const [id, terminated, tag] = Array.from(state);
         if (!Number.isSafeInteger(id) || id < 0 || typeof tag !== "string" || tag.length > limits.name) throw new Error("Worker state");
         result.worker = [id, !!terminated, tag];
+      }
+      // a SharedWorker (task 355af): its port, and the shared worker it is a client of (its key, id,
+      // type, credentials, port tag; key null for none), which its thread saves
+      if (iface === "SharedWorker") {
+        const state = sharedWorkerStateRaw ? sharedWorkerStateRaw(object.unsafeDereference()) : null;
+        if (!state) throw new Error("SharedWorker without its state");
+        const [port, key, id, type, credentials, tag] = Array.from(state);
+        const ref = value(debuggee(port));
+        const text = t => typeof t === "string" && t.length <= limits.string;
+        if (ref[0] !== "r" || (key !== null && !(text(key) && Number.isSafeInteger(id) && id >= 0 && text(type) && text(credentials) && text(tag)))) {
+          throw new Error("SharedWorker state");
+        }
+        result.sharedWorker = key === null ? [ref[1], null] : [ref[1], key, id, type, credentials, tag];
       }
       // a Request (task b7da4): its internal request, a plain object of the runtime's, made again
       // through bridge.js's makeRequest and setRequestState

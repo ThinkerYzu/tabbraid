@@ -35,5 +35,16 @@ var workersFixture = (() => {
   fx.channel = new MessageChannel();
   fx.channel.port1.onmessage = e => fx.portLog.push(JSON.stringify(e.data));
   fx.worker.postMessage({ op: "port" }, [fx.channel.port2]);
+  // (task 355af) a shared worker with two SharedWorker clients, which counts its connections
+  fx.sharedURL = url("let connections = 0; onconnect = e => { const p = e.ports[0]; connections++;" +
+    " p.onmessage = m => p.postMessage({ echo: m.data, connections }); };");
+  fx.sharedLog = [];
+  fx.connect = name => {
+    const s = new SharedWorker(fx.sharedURL, "fixture-shared");
+    s.port.onmessage = e => fx.sharedLog.push(name + ":" + JSON.stringify(e.data));
+    return s;
+  };
+  fx.sharedA = fx.connect("a");
+  fx.sharedB = fx.connect("b");
   return fx;
 })();

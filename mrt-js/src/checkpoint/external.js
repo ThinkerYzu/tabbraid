@@ -17,8 +17,11 @@
     const { tags } = runtimeState(dbg, global, baseline.names, () => false, () => false);
     for (const [key, list] of Object.entries(tags)) {
       const name = key.replace(/^([^ :]+):\d+\/\d+ /, "$1 ");
+      // (the shared table holder is one object, reached from either file: task 355af)
+      const other = name.startsWith("prelude.js shared.") ? "bridge.js" + name.slice(10) :
+        name.startsWith("bridge.js shared.") ? "prelude.js" + name.slice(9) : null;
       for (const [rule, why] of busy) {
-        if (name !== rule) continue;
+        if (name !== rule && other !== rule) continue;
         const live = list.split(",").some(tag => !/#0$/.test(tag) && tag !== "boolean:false" && tag !== "undefined:undefined");
         if (live) return why.slice(5);
       }

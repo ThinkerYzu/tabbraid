@@ -151,9 +151,6 @@ impl Workers {
         for (id, w) in self.list.iter_mut().enumerate() {
             // (a worker that called close() ended its thread: an ended one, as a terminated worker)
             let Some(w) = w.as_mut().filter(|w| w.thread.is_some()) else { continue };
-            if w.start.shared {
-                return Err(format!("shared worker (task {})", crate::checkpoint::FRAMES_TASK));
-            }
             // (a module worker's graph is its own module loader's, which is not saved yet)
             let config: serde_json::Value = serde_json::from_str(&w.start.config).unwrap_or_default();
             if config["type"] != "classic" {

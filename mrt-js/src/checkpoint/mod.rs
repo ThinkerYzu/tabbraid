@@ -50,9 +50,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 21;
+pub const FORMAT_VERSION: u64 = 22;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 16;
+pub const REGISTRY_VERSION: u64 = 17;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -109,6 +109,8 @@ const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
 pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // prelude.js
     ("prelude.js brands", "brands"),
+    // (reached through `shared` first in a shared worker's scope: task 355af)
+    ("prelude.js shared.brands", "brands"),
     ("prelude.js clock", "clock"),
     // the page's timers (task e39c6), saved as the graph's `timers` by capture.js; the runtime's own
     // tasks among them refuse the page there
@@ -258,7 +260,12 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.nextWorkerTag", "save"),
     ("bridge.js nested", "busy:nested worker (task 355af)"),
     ("bridge.js shared.nestedWorkers", "busy:nested worker (task 355af)"),
-    ("bridge.js sharedWorkers", "busy:shared worker (task 355af)"),
+    // (shared workers: the registry by script URL and name, each SharedWorker's port, and the handler
+    // of what each shared worker hands back, saved with the SharedWorker records)
+    ("bridge.js sharedWorkers", "workers"),
+    ("bridge.js sharedWorkerStates", "workers"),
+    ("bridge.js sharedSw", "workers"),
+    ("bridge.js sharedKey", "workers"),
     ("bridge.js workerLockClients", "busy:Web Locks client of a worker (task 355af)"),
     ("bridge.js shared.nextPortId", "save"),
     // The windows' names (window.name, the browsing context's): saved per window as the graph's
@@ -411,6 +418,7 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("MessagePort", "save"),
     // (task 355af) its state is bridge.js's, read by workerState and made again by makeWorker
     ("Worker", "save"),
+    ("SharedWorker", "save"),
     // Interfaces written in JS whose state is the object's own data properties (task b7da4): a URL
     // (with its URLSearchParams, [SameObject], which points back at it), headers, form data (its
     // Files are Blob records), the encoders (a decoder's pending bytes) and the queuing strategies
@@ -767,8 +775,9 @@ pub const REGISTRY: &[TypeEntry] = &[
     // restored process installs its own from its configuration; what the script kept between
     // decisions is the operator's, not the page's, and starts again.
     rebuild(21, "MrtFramePolicyGlobal", None),
-    reject(22, "DedicatedWorkerGlobalScope", "worker (task 355af)"),
-    reject(23, "SharedWorkerGlobalScope", "shared worker (task 355af)"),
+    // (task 355af) a worker's own global, counted by its own census: made again by its thread
+    rebuild(22, "DedicatedWorkerGlobalScope", Some(1)),
+    rebuild(23, "SharedWorkerGlobalScope", Some(1)),
     // Collections, element maps and CSS declarations (task 0f662): made again for their node and
     // key, from their members, or by their getter (types::LISTS)
     entry(types::NODE_LIST, "NodeList", true, Policy::Save),
@@ -1239,6 +1248,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
             let image: Value = serde_json::from_str(image).unwrap_or(Value::Null);
             json!({
                 "id": id, "config": start.config, "origin": start.origin, "secure": start.secure, "isolated": start.isolated,
+                "shared": start.shared,
                 "bootstrap": image["bootstrap"], "graph": image["graph"],
             })
         }).collect::<Vec<_>>(),
@@ -1653,7 +1663,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
             origin: text("origin")?,
             secure: w["secure"].as_bool().ok_or(Rejected("invalid worker"))?,
             isolated: w["isolated"].as_bool().ok_or(Rejected("invalid worker"))?,
-            shared: false,
+            shared: w["shared"].as_bool().ok_or(Rejected("invalid worker"))?,
         };
         // (its config is bridge.js's JSON object, read by workerResume)
         if !serde_json::from_str::<Value>(&start.config).is_ok_and(|c| c.is_object()) {
@@ -2205,6 +2215,8 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut port_ids = HashSet::new();
     // (task 355af) the ids of the live Workers' workers, each once
     let mut worker_ids: HashSet<u64> = HashSet::new();
+    // (task 355af) the ids of the shared workers the SharedWorkers are clients of
+    let mut shared_ids: HashSet<u64> = HashSet::new();
     let mut listener_targets = HashSet::new();
     let mut event_records = HashSet::new();
     let mut attr_lists = HashSet::new();
@@ -2314,6 +2326,26 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                     }
                     if w[1] == false && !worker_ids.insert(id) {
                         return Err(invalid());
+                    }
+                }
+                // (task 355af) a SharedWorker: its port's record, and its shared worker's key, id,
+                // type, credentials and port tag (or null: connected to none)
+                if let Some(shared) = record.get("sharedWorker") {
+                    let w = shared.as_array().filter(|w| w.len() == 2 || w.len() == 6).ok_or_else(invalid)?;
+                    let port = reference(&w[0], &|t| t == types::OBJECT)?;
+                    let text = |v: &Value| v.as_str().is_some_and(|t| t.len() <= MAX_STRING_BYTES);
+                    let worker_ok = if w.len() == 2 {
+                        w[1].is_null()
+                    } else {
+                        text(&w[1]) && w[2].as_u64().is_some_and(|id| (id as usize) < MAX_WORKER_IDS) && text(&w[3]) && text(&w[4]) && text(&w[5])
+                    };
+                    if record.get("brand").is_none() || realm != 0 || !worker_ok || records[port].get("port").is_none() ||
+                        ["port", "request", "channel", "worker"].iter().any(|k| record.get(k).is_some())
+                    {
+                        return Err(invalid());
+                    }
+                    if let Some(id) = w.get(2).and_then(Value::as_u64) {
+                        shared_ids.insert(id);
                     }
                 }
                 // (task b7da4) a Request's internal request: a plain object of its window, on a
@@ -3437,5 +3469,5 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         }
     }
 
-    Ok(Checked { workers: worker_ids.into_iter().collect(), lexicals: top.lexicals, consts: top.consts, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
+    Ok(Checked { workers: worker_ids.into_iter().chain(shared_ids).collect(), lexicals: top.lexicals, consts: top.consts, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
 }

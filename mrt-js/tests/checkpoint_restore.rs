@@ -616,6 +616,7 @@ mod linux {
         wait_for(&mut page, "workersFixture.log.length === 1");
         assert_eq!(page.eval_string("workersFixture.log.join()", "workers.js"), r#"{"ready":true}"#);
         exchange_worker(&mut page, 2);
+        exchange_shared(&mut page, &["a", "b"], 2);
         // Messages in flight at the save (stage 2): the worker answered a message and the page has
         // not run the task delivering the answer; a message to the worker waits for its task.
         assert!(page.eval("{ const fx = workersFixture; fx.log.length = 0; fx.expected += 1; fx.bumps++; fx.bump(1); }", "workers.js"));
@@ -634,6 +635,17 @@ mod linux {
         // a message on the port whose other end is the worker's: its task waits in the worker
         assert!(page.eval("workersFixture.channel.port1.postMessage('in flight');", "workers.js"));
         page
+    }
+
+    /// The workers fixture's shared worker: each client named in `clients` posts on its port and gets
+    /// the echo with the shared worker's count of connections.
+    fn exchange_shared(page: &mut Page, clients: &[&str], connections: u32) {
+        let posts: String = clients.iter().map(|c| format!("workersFixture.shared{}.port.postMessage('{c}');", c.to_uppercase())).collect();
+        assert!(page.eval(&format!("workersFixture.sharedLog.length = 0; {posts}"), "checkpoint-workers-verify"));
+        wait_for(page, &format!("workersFixture.sharedLog.length === {}", clients.len()));
+        let mut want: Vec<String> = clients.iter().map(|c| format!("{c}:{{\"echo\":\"{c}\",\"connections\":{connections}}}")).collect();
+        want.sort();
+        assert_eq!(page.eval_string("workersFixture.sharedLog.slice().sort().join('|')", "checkpoint-workers-verify"), want.join("|"));
     }
 
     /// The workers fixture's port to its worker: what the page posts on it comes back from the worker,
@@ -709,9 +721,13 @@ mod linux {
         }
         exchange_worker(page, 3);
         exchange_port(page);
+        exchange_shared(page, &["a", "b"], 2);
         if !last {
             return;
         }
+        // a new client of the shared worker connects to the restored one, by its URL and name
+        assert!(page.eval("workersFixture.sharedC = workersFixture.connect('c');", "checkpoint-workers-verify"));
+        exchange_shared(page, &["c", "a"], 3);
         assert!(page.eval(
             "{ const fx = workersFixture; fx.fresh = []; fx.extra = new Worker('data:text/javascript,postMessage(self.name)', { name: 'extra' }); \
                fx.extra.onmessage = e => fx.fresh.push(e.data); }",
@@ -1489,7 +1505,8 @@ mod linux {
             (other("self.held = new BroadcastChannel('b'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "worker: unsupported JS state: BroadcastChannel"),
             // a module worker, a shared worker, a nested worker
             (other("postMessage(1);", "{ type: 'module' }"), Some("workersFixture.otherLog.length === 1"), "module worker (task 355af)"),
-            (format!("workersFixture.shared = new SharedWorker({});", url("")), None, "shared worker (task 355af)"),
+            // a SharedWorker whose connection the shared worker has not taken yet
+            (format!("workersFixture.shared = new SharedWorker({});", url("")), None, "worker: message for a worker whose script has not run (task 355af)"),
             (other("self.child = new Worker('data:text/javascript,'); postMessage(1);", "{}"), Some("workersFixture.otherLog.length === 1"), "nested worker (task 355af)"),
             // a port whose other end went to a worker that ended since
             (other("onmessage = e => { self.kept = e.ports[0]; postMessage(1); };", "{}") +
@@ -2439,8 +2456,10 @@ mod linux {
             assert!(restored.trim().starts_with('['), "{restored}");
             let image: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
             let workers = image["workers"].as_array().unwrap();
-            assert_eq!((workers.len(), image["workerIds"].as_u64()), (1, Some(3)), "live workers and ids");
+            assert_eq!((workers.len(), image["workerIds"].as_u64()), (2, Some(4)), "live workers and ids");
+            assert_eq!((workers[0]["shared"].as_bool(), workers[1]["shared"].as_bool()), (Some(false), Some(true)), "the shared worker");
             let records = image["graph"]["records"].as_array().unwrap();
+            assert_eq!(records.iter().filter(|r| r.get("sharedWorker").is_some()).count(), 2, "SharedWorker records");
             let held: Vec<&Value> = records.iter().filter(|r| r.get("worker").is_some()).collect();
             assert_eq!(held.len(), 3, "Worker records");
             assert_eq!(held.iter().filter(|r| r["worker"][1] == true).count(), 1, "terminated Worker");
@@ -2469,13 +2488,13 @@ mod linux {
             let other = records.iter().position(|r| r.get("worker").is_some() && r["worker"][1] == true).unwrap();
             // a live Worker of an id past the list, two live Workers of one worker, a Worker record that
             // is a port too
-            assert_eq!(changed(&format!("/graph/records/{live}/worker/0"), json!(3), false), "invalid worker");
+            assert_eq!(changed(&format!("/graph/records/{live}/worker/0"), json!(4), false), "invalid worker");
             assert_eq!(changed(&format!("/graph/records/{other}/worker"), records[live]["worker"].clone(), false), "invalid graph");
             assert_eq!(changed(&format!("/graph/records/{live}/port"), json!(["p9", "p8", "[]", false, false, false]), false), "invalid graph");
             // a worker id past the list, ids out of order, a config that is no object, a worker graph
             // holding a Worker (nested workers are not saved)
             assert_eq!(changed("/workerIds", json!(0), false), "invalid worker");
-            assert_eq!(changed("/workers/0/id", json!(3), false), "invalid worker");
+            assert_eq!(changed("/workers/0/id", json!(4), false), "invalid worker");
             assert_eq!(changed("/workers", json!([workers[0], workers[0]]), false), "invalid worker");
             assert_eq!(changed("/workers/0/config", json!("[]"), false), "invalid worker");
             let worker_object = workers[0]["graph"]["records"].as_array().unwrap().iter()
@@ -2501,6 +2520,11 @@ mod linux {
             let worker_timers = workers[0]["graph"]["timers"]["list"].as_array().unwrap();
             let port_message = worker_timers.iter().position(|t| t[1]["kind"] == "portMessage").expect("the port message on its way");
             assert_eq!(changed(&format!("/workers/0/graph/timers/list/{port_message}/1/port"), json!(worker_object), false), "invalid graph");
+            // a SharedWorker whose port is no port, or whose shared worker id is past the list
+            let shared = records.iter().position(|r| r.get("sharedWorker").is_some()).unwrap();
+            let no_port = records.iter().position(|r| r["type"] == checkpoint::types::OBJECT && r.get("port").is_none()).unwrap();
+            assert_eq!(changed(&format!("/graph/records/{shared}/sharedWorker/0"), json!(no_port), false), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{shared}/sharedWorker/2"), json!(4), false), "invalid worker");
             // a worker's bootstrap that is not the one its new global makes
             assert_eq!(changed("/workers/0/bootstrap/base", json!("0000000000000000"), true), "invalid worker");
         }

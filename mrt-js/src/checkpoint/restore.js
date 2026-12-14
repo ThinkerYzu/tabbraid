@@ -111,7 +111,7 @@
     switch (entry.type) {
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
     case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
-      entry.worker ? g.__mrt.makeWorker(...entry.worker) : new g.Object();
+      entry.worker ? g.__mrt.makeWorker(...entry.worker) : entry.sharedWorker ? g.__mrt.makeSharedWorker() : new g.Object();
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: {
@@ -847,6 +847,12 @@
         saved.kind === "portMessage" ? realmOf(records[saved.port]).__mrt.portMessageTask(cells[saved.port], saved.message) :
         value(saved.callback),
     }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+  });
+  // (task 355af) each SharedWorker's port and shared worker, now that its port exists
+  records.forEach((entry, id) => {
+    if (!entry.sharedWorker) return;
+    const [port, key, worker, type, credentials, tag] = entry.sharedWorker;
+    realmOf(entry).__mrt.attachSharedWorker(cells[id], cells[port], key, key === null ? -1 : worker, type, credentials, tag);
   });
   // (task 355af) where the ports are, as the page's hub knew, and the ports a worker sent out
   for (const [id, where] of graph.portRoutes) globalThis.__mrt.setPortRoute(id, where);
