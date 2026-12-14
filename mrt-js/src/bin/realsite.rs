@@ -237,10 +237,19 @@ fn step(name: &str) -> String {
 /// runtime tells the driver when its next task is due (none: it waits for messages) and the limit, and
 /// the driver answers when it is this runtime's turn: go (after queueing the messages it hands over,
 /// tasks at their senders' times) or finish. bridge.js reads the reply (__mrt.takeStep).
-fn take_turn(page: &mut Page, next: f64, limit: u32) -> bool {
+///
+/// (task 5f15f) An answer that carries `checkpoint` instead saves the page at this step boundary,
+/// as a wait's answer does on the real clock (take_checkpoint), and the step is asked again: the
+/// driver holds the runtime there until every runtime of the page has saved.
+fn take_turn(page: &mut Page, next: f64, limit: u32, checkpoints: Option<&Checkpoints>) -> bool {
     let next = if next < 0.0 { "null".to_string() } else { format!("{next}") };
-    let reply = page.bridge_raw(&format!("{{\"op\":\"step\",\"next\":{next},\"limit\":{limit}}}"));
-    page.eval_number(&format!("__mrt.takeStep({reply})"), "driver") == 1.0
+    loop {
+        let reply = page.bridge_raw(&format!("{{\"op\":\"step\",\"next\":{next},\"limit\":{limit}}}"));
+        if take_checkpoint(page, &reply, checkpoints) {
+            continue;
+        }
+        return page.eval_number(&format!("__mrt.takeStep({reply})"), "driver") == 1.0;
+    }
 }
 
 /// The page's tasks (timers, and messages from frame runtimes) as they come due on the real clock,
@@ -249,8 +258,9 @@ fn take_turn(page: &mut Page, next: f64, limit: u32) -> bool {
 /// one per evaluation so that the promise jobs each queues run before the next. It ends sooner when
 /// no task is left. While the page has a cross-origin frame runtime, or is one (`frame`), each task
 /// waits for its turn in the event loop the driver merges (still one task at a time, now each when
-/// it is due); otherwise the runtime runs alone. Returns how many ran.
-fn run_tasks(page: &mut Page, limit: u32, frame: bool) -> usize {
+/// it is due); otherwise the runtime runs alone. A page prepared for checkpoints is saved at a
+/// step whose answer asks for it (take_turn, task 5f15f). Returns how many ran.
+fn run_tasks(page: &mut Page, limit: u32, frame: bool, checkpoints: Option<&Checkpoints>) -> usize {
     let start = page.eval_number("__mrt.clockNow()", "driver");
     let deadline = |page: &mut Page| -> u32 {
         let loaded = page.eval_number("__mrt.shared.loadedAt ?? -1", "driver");
@@ -321,7 +331,7 @@ fn run_tasks(page: &mut Page, limit: u32, frame: bool) -> usize {
             }
         } else {
             let next = page.eval_number("__mrt.nextTimerTime()", "driver");
-            if !take_turn(page, next, limit) {
+            if !take_turn(page, next, limit, checkpoints) {
                 break;
             }
             page.run_timers_stepwise(u32::MAX, 1);
@@ -772,8 +782,8 @@ struct Checkpoints {
 
 /// (task 64af4) The page made from a checkpoint image, set up as `run` sets up a loaded page (the
 /// console, the flush budget, the window's prototype chain locked, a frame runtime's role), ready
-/// for the interactive loop. None for a refused image, its reason on stderr: the process then ends
-/// with status 4, having asked the driver nothing more.
+/// for the interactive loop or the merged one (task 5f15f). None for a refused image, its reason on
+/// stderr: the process then ends with status 4, having asked the driver nothing more.
 static RESTORE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn restored_page(path: &std::path::Path, config: &mrt_js::checkpoint::Config, echo: bool, max_flushes: usize, frame: bool) -> Option<Page> {
@@ -892,7 +902,7 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         } else if let Some(start) = frame {
             page.eval("__mrt.becomeFrameRuntime()", "driver");
             page.eval(&format!("__mrt.setClock({start})"), "driver");
-            if !take_turn(&mut page, start, timer_limit) {
+            if !take_turn(&mut page, start, timer_limit, checkpoints.as_ref()) {
                 return;
             }
         }
@@ -924,7 +934,7 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         let (ran, log, idle) = run_interactive(&mut page, checkpoints.as_ref());
         (ran, format!(",\"interactive_hibernations\":[{}],\"interactive_idle\":{idle}", log.join(",")))
     } else {
-        (run_tasks(&mut page, timer_limit, frame.is_some()), String::new())
+        (run_tasks(&mut page, timer_limit, frame.is_some(), checkpoints.as_ref()), String::new())
     };
     steps.push(step("timers_run"));
     // MRT_EVAL_AFTER=FILE: a script run once the page has loaded, before it is measured; for looking
@@ -1270,10 +1280,11 @@ fn main() {
     // MRT_DIRECT_DOCUMENT, tasks b8ab4 and 4df38), taken over the direct channel with the grant in
     // MRT_DOCUMENT_GRANT instead of read from the file; they are decoded as --bytes are
     let held = text_opt("--held-document");
-    // (task 64af4) persistent checkpoints, on the interactive path: --checkpoint-profile ID and
-    // --checkpoint-partition KEY prepare the page so the driver can have it saved at a wait
-    // (`checkpoint` in the answer); with --restore IMAGE too, the page is made from that image
-    // instead of the document, and goes on where its source stopped
+    // (task 64af4) persistent checkpoints: --checkpoint-profile ID and --checkpoint-partition KEY
+    // prepare the page so the driver can have it saved at a wait (`checkpoint` in the answer; the
+    // interactive path) or at a step (the merged loop, task 5f15f); with --restore IMAGE too, the
+    // page is made from that image instead of the document, and goes on where its source stopped,
+    // in the loop it was saved in
     let checkpoints = match (text_opt("--checkpoint-profile"), text_opt("--checkpoint-partition")) {
         (Some(profile), Some(partition)) => Some(Checkpoints {
             config: mrt_js::checkpoint::Config { profile, partition, ..Default::default() },
@@ -1281,7 +1292,6 @@ fn main() {
         }),
         _ => None,
     };
-    assert!(checkpoints.is_none() || interactive, "checkpoints need --interactive");
     let restoring = checkpoints.as_ref().is_some_and(|c| c.restore.is_some());
     let raw = match &held {
         _ if restoring => Vec::new(),

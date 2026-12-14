@@ -8,6 +8,8 @@ real clock (realsite --interactive), with the environment of mrt-js/tests/checkp
   wait's answer carries `checkpoint`; it reports `checkpointSaved` and goes on.
 - A runtime started with --restore IMAGE makes its page from the image and goes on where the source
   stopped; an image of another profile is refused (exit status 4) before the runtime asks anything.
+- (task 5f15f) A runtime of the merged loop (no --interactive, the Firefox bridge driver's) is saved
+  when a step's answer carries `checkpoint`, asks the step again, and is made from its image there.
 
 Driver: the real driver (bench/mini_realsites.py) with the HTTP viewer and no Firefox (build mrt-api
 too), on a page whose cross-site frame runs in a runtime of its own; CHECKPOINT_SAVE saves both
@@ -87,6 +89,10 @@ class Runtime:
                         if until is not None and now is not None and until > now:
                             time.sleep(min(0.05, (until - now) / 1000))
                         reply = {"ok": {}}
+                elif op == "step":
+                    # (the merged loop: a step's answer is a turn, its messages, or finish)
+                    waits += 1
+                    reply = self.plan(waits, request) or {"ok": {"go": True, "messages": []}}
                 elif op == "checkpointSaved":
                     self.saved.append(request)
                 elif op == "frameMessage":
@@ -183,6 +189,46 @@ class Checkpoints(unittest.TestCase):
         got = [line.split("GOT ", 1)[1] for line in restored.stderr.splitlines() if "GOT " in line]
         self.assertEqual(got, ["r3 true true true 3"], restored.stderr[-2000:])
         self.assertEqual([(p["to"], p["targetOrigin"]) for p in restored.posted], [("parent", "*")])
+        self.assertEqual(restored.posted[0]["data"], {"d": ["o", 0, {"count": 3}], "t": []})
+
+    def test_frame_runtime_in_the_merged_loop(self):
+        """(task 5f15f) A frame runtime of the stepped merged loop (no --interactive, as the Firefox
+        bridge driver runs one): saved at a step whose answer asks for it, which it asks again; made
+        from the image in the same loop, its count goes on and its embedder's proxy keeps its identity."""
+        (self.root / "frame.html").write_text(FRAME)
+        args = [str(self.root / "frame.html"), "https://far.test/frame.html", "--console", "--frame", "0",
+                "--checkpoint-profile", PROFILE, "--checkpoint-partition", "https://far.test^https://top.test"]
+        image = self.root / "frame.ckpt"
+        steps = []
+
+        def source_plan(n, request):
+            steps.append(n)
+            if n in (5, 8):
+                return {"ok": {"go": True, "messages": [dict(from_parent(f"s{n}"), time=0)]}}
+            if n == 15:
+                return {"ok": {"checkpoint": str(image)}}
+            if n == 18:
+                return {"ok": {"finish": True}}
+            return None
+        source = Runtime(args, source_plan).run()
+        self.assertEqual(source.code, 0, source.stderr[-2000:])
+        self.assertEqual(len(source.saved), 1, source.stderr[-2000:])
+        self.assertNotIn("error", source.saved[0], source.saved[0])
+        # (the step was asked again after the save: the loop went on to the finish)
+        self.assertEqual(max(steps), 18)
+        self.assertEqual([p["to"] for p in source.posted], ["parent", "parent"])
+
+        def restored_plan(n, request):
+            if n == 3:
+                return {"ok": {"go": True, "messages": [dict(from_parent("r3"), time=0)]}}
+            if n == 8:
+                return {"ok": {"finish": True}}
+            return None
+        restored = Runtime(args + ["--restore", str(image)], restored_plan).run()
+        self.assertEqual(restored.code, 0, restored.stderr[-2000:])
+        self.assertIn("realsite: restored from", restored.stderr)
+        got = [line.split("GOT ", 1)[1] for line in restored.stderr.splitlines() if "GOT " in line]
+        self.assertEqual(got, ["r3 true true true 3"], restored.stderr[-2000:])
         self.assertEqual(restored.posted[0]["data"], {"d": ["o", 0, {"count": 3}], "t": []})
 
     def test_refused_image(self):
