@@ -1760,7 +1760,7 @@ mod linux {
         // (a page's timer is saved since task e39c6; a task of the runtime's own is not)
         assert!(page.eval("globalThis.checkpointTimer = __mrt.queueTimeout(() => {}, 60000, true);", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::None)).unwrap_err();
-        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task cdad1)".into()));
+        assert_eq!(error, Error::Ineligible("unsupported JS state: pending runtime task (task 750b8)".into()));
         assert_published(path, &published, "an ineligible save");
         assert!(page.eval("__mrt.cancelTask(checkpointTimer); delete globalThis.checkpointTimer;", "driver"));
         let error = checkpoint::save(&mut page, path, &config(Fault::FailBeforePublish)).unwrap_err();
@@ -1801,7 +1801,7 @@ mod linux {
             ("checkpointRoot.held = new Promise(() => {}); Promise.all([checkpointRoot.held]);",
              "unsupported JS state: Promise reaction made by Promise.all, finally or the runtime"),
             // (a `then` of a promise the page does not hold: as a runtime's native promise would be)
-            ("checkpointRoot.held = new Promise(() => {}).then(() => {});", "unsupported JS state: pending Promise settled outside the page (task cdad1)"),
+            ("checkpointRoot.held = new Promise(() => {}).then(() => {});", "unsupported JS state: pending Promise settled outside the page (task 750b8)"),
             ("checkpointRoot.held = Promise.resolve(new Proxy({}, {}));", "unsupported JS state: Promise fulfilled with a proxy"),
             // (task 602f2: a proxy over an Event is made after the native objects; refused for good when
             // a native object takes it)
@@ -1842,7 +1842,7 @@ mod linux {
 
     /// What a bridge page cannot be saved with yet, each set up on its own bridge fixture page: live
     /// connections and loads (task 7cf87), objects of interfaces written in JS and the runtime's state
-    /// no rule covers (task cdad1 since b7da4), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
+    /// no rule covers (task 750b8 since cdad1), a compression codec holding input (for good), an expando on the window's Location or History (task 0f663). Each save is refused by name before anything
     /// is written. Run as a driven child; prints the reasons.
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
@@ -1865,8 +1865,8 @@ mod linux {
             ("history.expando = 1;", "modified built-in: History"),
             // scheduler.postTask tasks whose promise something can see, a
             // scheduler.yield continuation (task 80601 saves the others)
-            ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task cdad1)"),
-            ("natives.held = scheduler.postTask(() => {});", "(task cdad1)"),
+            ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task 750b8)"),
+            ("natives.held = scheduler.postTask(() => {});", "(task 750b8)"),
             ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 5a535)"),
             // a compression stream whose codec took input it has not flushed (task 11b1a saves the others):
             // refused for good, zlib's state cannot be saved

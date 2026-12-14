@@ -80,9 +80,10 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
 /// The task that adds workers, frames of other runtimes and origins, closed frame windows and
 /// window messages pending at the boundary, under one pause with the page (after task 5da5c).
 pub const FRAMES_TASK: &str = "355af";
-/// The task that saves the runtime's JS-written interface objects and the runtime state no rule
-/// covers (after task b7da4, which covered those its rules name).
-pub const RUNTIME_TASK: &str = "cdad1";
+/// The task that saves the runtime state no rule covers, the tasks the runtime queued for itself and
+/// its pending promises the page sees (after tasks b7da4 and cdad1, which covered the JS-written
+/// interface objects and the state their rules name).
+pub const RUNTIME_TASK: &str = "750b8";
 /// The task that would resume a suspended generator or async generator, an async function in flight,
 /// an iterator helper or a module awaiting at its top level with engine support: refused in the
 /// pinned engine (task 06b7b, which saves pending promises).
@@ -1065,8 +1066,9 @@ pub const REGISTRY: &[TypeEntry] = &[
     rebuild(16, "Window", Some(1)),
     // The census names the WindowProxy apart from the class it shares with scripted proxies.
     rebuild(17, "WindowProxy", Some(1)),
-    // A scripted Proxy (task a6bb2) the walk reaches is saved; any other (the runtime's: a sheet's
-    // cssRules, the mirror's) refuses the page in the census (task cdad1).
+    // A scripted Proxy (task a6bb2) the walk reaches is saved (since task cdad1 a sheet's cssRules
+    // too); any other (the runtime's: the mirror's, task f995c) refuses the page in the census (task
+    // RUNTIME_TASK).
     entry(types::PROXY, "Proxy", true, Policy::Save),
     // A page-compartment wrapper of an object of no window's compartment. The census counts the
     // writer's debugger realm and workers apart, so one here is unexpected.
