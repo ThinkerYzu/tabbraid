@@ -240,6 +240,28 @@ VIEWER_HTTP = os.environ.get("VIEWER_HTTP")
 if os.environ.get("MISSING_LOG") != "0" and not VIEWER_HTTP:
     os.environ.setdefault("MRT_MISSING_LOG", "1")
 NO_FIREFOX = os.environ.get("NO_FIREFOX") == "1" or bool(VIEWER_HTTP)
+# (task 64af4) Persistent checkpoints of the page and its frame runtimes, on the real-clock path of
+# the HTTP viewer (VIEWER_HTTP): CHECKPOINT_PROFILE=ID starts every runtime prepared for checkpoints
+# (realsite --checkpoint-profile, and its partition); CHECKPOINT_SAVE=DIR with CHECKPOINT_SAVE_AFTER=S
+# has them all saved together S seconds after the page started (Frames.checkpoint: published to DIR
+# all at once, or nothing), then CHECKPOINT_EXIT=1 stops the run; CHECKPOINT_RESTORE=DIR starts the
+# page and its frames from DIR's images instead of their documents (Frames.restore_frames).
+CHECKPOINT_PROFILE = os.environ.get("CHECKPOINT_PROFILE")
+CHECKPOINT_SAVE = os.environ.get("CHECKPOINT_SAVE")
+CHECKPOINT_SAVE_AFTER = float(os.environ.get("CHECKPOINT_SAVE_AFTER", "0") or 0)
+CHECKPOINT_RESTORE = os.environ.get("CHECKPOINT_RESTORE")
+if (CHECKPOINT_SAVE or CHECKPOINT_RESTORE) and not (CHECKPOINT_PROFILE and VIEWER_HTTP):
+    sys.exit("CHECKPOINT_SAVE and CHECKPOINT_RESTORE need CHECKPOINT_PROFILE and VIEWER_HTTP")
+CHECKPOINT_MANIFEST = json.load(open(os.path.join(CHECKPOINT_RESTORE, "manifest.json"))) if CHECKPOINT_RESTORE else None
+
+
+def checkpoint_args(partition, image=None):
+    """realsite's arguments for persistent checkpoints (task 64af4): prepared under CHECKPOINT_PROFILE
+    and `partition`, and made from `image` (a file of CHECKPOINT_RESTORE) when given."""
+    if not CHECKPOINT_PROFILE:
+        return []
+    args = ["--checkpoint-profile", CHECKPOINT_PROFILE, "--checkpoint-partition", partition]
+    return args + (["--restore", os.path.join(CHECKPOINT_RESTORE, image)] if image else [])
 if NO_FIREFOX and any(os.environ.get(k) == "1" for k in ("INTERACTIVE", "RENDER", "MRT_ADB", "API_ENV_CHECK")):
     sys.exit("NO_FIREFOX=1 cannot use INTERACTIVE, RENDER, MRT_ADB or API_ENV_CHECK")
 if not NO_FIREFOX:
@@ -2296,6 +2318,10 @@ class Frames:
         # lock keeps the frame state (ids, hosts, queues) consistent between those threads
         self.serving = threading.RLock()
         self.threads = []
+        # (task 64af4) the checkpoint under way (Frames.checkpoint), guarded by `serving`
+        self.ckpt = None
+        self.ckpt_cv = threading.Condition(self.serving)
+        self.page_doc = None
         # the frame closes of the standalone viewer, done in order by one thread (close_later), and
         # the lock that makes that thread once: not `serving`, which the frame runtimes' threads hold
         self.closes = None
@@ -2586,6 +2612,9 @@ class Frames:
         rt = Runtime(None, fid, origin, fetches, parent)
         rt.url = url
         rt.site = frame_site
+        # (task 64af4) what a checkpoint's manifest records of it
+        rt.secure, rt.isolated = bool(secure), bool(isolated)
+        rt.ckpt_partition = f"{frame_site}^{self.page.site or frame_site}"
         # (the bit for the document's final site: a redirect to another site leaves the top's)
         rt.ancestor = bool(ancestor) and frame_site == site
         rt.frames.append((fid, url))
@@ -2635,7 +2664,7 @@ class Frames:
                 env.pop("MRT_ENV_GRANT", None)
             args = [REALSITE, html_file, url, "--origin", origin, "--secure-context", str(int(bool(secure))),
                     "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(w), str(h), "--frame", "0"] + doc_args
-            args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"]
+            args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"] + checkpoint_args(rt.ckpt_partition)
             self.frame_origin[fid] = origin
             self.frame_url[fid] = url
             self.frame_host[fid] = rt
@@ -2862,6 +2891,149 @@ class Frames:
                 self.control_cv.wait(0.2)
             return self.control_results.pop(cid, None)
 
+    # ---- persistent checkpoints across the page's runtimes (task 64af4) ----
+    #
+    # Every runtime waits on the real clock (realsite --interactive), so each is at a task boundary when
+    # it asks for its next wait. A checkpoint answers each runtime's next wait with `checkpoint` and the
+    # path of its image; the runtime saves and reports (checkpointSaved), then waits again and is held
+    # there until every runtime has saved. A held runtime runs nothing, so it sends nothing; what the
+    # others sent it meanwhile stays in its queue here, and the manifest records every queue once all
+    # have saved: a message is in its sender's state as sent and in the manifest as not delivered, or in
+    # its receiver's image. All images and the manifest are written to DIR.saving and published by
+    # renaming it to DIR; one runtime that cannot save, or does not answer, and the directory is removed
+    # instead: nothing is published, and every runtime goes on as it was (a save only reads).
+
+    def checkpoint_due(self, rt):
+        ck = self.ckpt
+        return ck is not None and id(rt) in ck["paths"] and id(rt) not in ck["asked"]
+
+    def checkpoint_turn(self, rt):
+        """A wait's answer while a checkpoint is under way: `checkpoint` for a runtime that has not
+        saved yet; for one that has, None once the checkpoint ended (it waits here until then)."""
+        with self.ckpt_cv:
+            ck = self.ckpt
+            if ck is None or id(rt) not in ck["paths"]:
+                return None
+            if id(rt) not in ck["asked"]:
+                ck["asked"].add(id(rt))
+                return {"ok": {"checkpoint": ck["paths"][id(rt)]}}
+            while self.ckpt is ck and not self.stopping:
+                self.ckpt_cv.wait(0.1)
+            return None
+
+    def checkpoint(self, directory, timeout=30.0):
+        """Save the page and every frame runtime together to `directory`: {"published": DIR, "runtimes":
+        [...]} or {"error", "runtimes"}, each runtime's report as it gave it."""
+        directory = os.path.abspath(directory)
+        saving = directory + ".saving"
+        shutil.rmtree(saving, ignore_errors=True)
+        os.makedirs(saving)
+        with self.ckpt_cv:
+            if self.ckpt is not None:
+                return {"error": "a checkpoint is under way"}
+            live = [rt for rt in self.runtimes if rt.proc is not None and not rt.done]
+            image = lambda rt: "page.ckpt" if rt.id is None else f"frame{rt.id}.ckpt"
+            self.ckpt = ck = {"paths": {id(rt): os.path.join(saving, image(rt)) for rt in live}, "asked": set(), "outcome": {}}
+            self.ckpt_cv.notify_all()
+        if self.viewer:
+            self.viewer.wake()
+        end = time.time() + timeout
+        with self.ckpt_cv:
+            while any(id(rt) not in ck["outcome"] and not rt.done for rt in live) and time.time() < end:
+                self.ckpt_cv.wait(0.1)
+            reports = [dict(ck["outcome"].get(id(rt)) or {"error": "ended" if rt.done else "no answer"}, frame=rt.id) for rt in live]
+            failed = [r for r in reports if "error" in r]
+            try:
+                if not failed:
+                    # (every runtime saved and is held: the queues are what none of them has taken)
+                    manifest = self.checkpoint_manifest(live, image)
+                    with open(os.path.join(saving, "manifest.json"), "w") as f:
+                        json.dump(manifest, f)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    old = directory + ".old"
+                    shutil.rmtree(old, ignore_errors=True)
+                    if os.path.exists(directory):
+                        os.rename(directory, old)
+                    os.rename(saving, directory)
+                    shutil.rmtree(old, ignore_errors=True)
+            except OSError as e:
+                failed = [{"error": repr(e)[:300]}]
+            finally:
+                if failed:
+                    shutil.rmtree(saving, ignore_errors=True)
+                self.ckpt = None
+                self.ckpt_cv.notify_all()
+        if failed:
+            return {"error": failed[0]["error"], "runtimes": reports}
+        return {"published": directory, "runtimes": reports}
+
+    def checkpoint_manifest(self, live, image):
+        """What the driver must know to start the runtimes again from their images (restore_frames):
+        the page's document as the driver read it, each frame runtime's place (its id, its embedder's,
+        its URL, origin, site, viewport, partition, policies, the frames it runs), the messages queued
+        for each, and the counters the ids go on from."""
+        def entry(rt):
+            e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport,
+                 "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
+                 "partition": rt.ckpt_partition, "queue": rt.queue}
+            if rt.id is not None:
+                parent = self.frame_parent.get(rt.id)
+                e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor,
+                         navigation=rt.navigation, csp=rt.csp, doc=rt.doc, loaded=rt.id in self.frame_loaded,
+                         openerOrigin=self.frame_opener_origin.get(rt.id))
+            return e
+        page = [rt for rt in live if rt.id is None]
+        return {"version": 1, "profile": CHECKPOINT_PROFILE, "page": dict(entry(page[0]), doc=self.page_doc),
+                "frames": [entry(rt) for rt in sorted((rt for rt in live if rt.id is not None), key=lambda rt: rt.id)],
+                "nextFrame": self.next_frame, "contexts": self.contexts, "contextLoaded": sorted(self.context_loaded)}
+
+    def restore_frames(self, manifest):
+        """Start the frame runtimes of a checkpoint's manifest from their images, each under its id and
+        in its place, as _start_standalone starts one from its document, and give each (the page too)
+        the messages queued for it at the save."""
+        self.page.queue = list(manifest["page"]["queue"])
+        self.next_frame = manifest["nextFrame"]
+        self.contexts = list(manifest["contexts"])
+        self.context_loaded = set(manifest["contextLoaded"])
+        for e in manifest["frames"]:
+            fid = e["id"]
+            parent = self.page if e["parent"] is None else self.frame_host[e["parent"]]
+            fetches = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}-requests.jsonl"), "w")
+            rt = Runtime(None, fid, e["origin"], fetches, parent)
+            rt.url, rt.site, rt.viewport, rt.ancestor = e["url"], e["site"], e["viewport"], e["ancestor"]
+            rt.secure, rt.isolated, rt.ckpt_partition = e["secure"], e["isolated"], e["partition"]
+            rt.frames = [tuple(f) for f in e["frames"]]
+            rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
+            rt.queue = list(e["queue"])
+            rt.loaded = e["loaded"]
+            log = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}.log"), "w")
+            env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, f"{self.name}-mini-frame{fid}.json"))
+            # (its environment as its source's came: the API process's grant, _start_standalone's)
+            if self.env_grant:
+                self.env_grant(rt, env)
+            w, h = e["viewport"] or (300, 150)
+            args = [REALSITE, "-", e["url"], "--origin", e["origin"], "--secure-context", str(int(bool(e["secure"]))),
+                    "--cross-origin-isolated", str(int(bool(e["isolated"]))), "--viewport", str(w), str(h), "--frame", "0"]
+            args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"] + checkpoint_args(e["partition"], e["image"])
+            with self.serving:
+                self.frame_parent[fid] = parent
+                if e["openerOrigin"] is not None:
+                    self.frame_opener_origin[fid] = e["openerOrigin"]
+                if e["loaded"]:
+                    self.frame_loaded.add(fid)
+                self.frame_origin[fid] = e["origin"]
+                self.frame_url[fid] = e["url"]
+                self.frame_host[fid] = rt
+                self.runtimes.append(rt)
+                if self.viewer:
+                    self.viewer.add_frame(fid)
+                rt.proc = start_realsite(args, log, env)
+            log.close()
+            thread = threading.Thread(target=self.serve_frame, args=(rt,), name=f"frame{fid}", daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
     def take_messages(self, rt):
         with self.serving:
             messages, rt.queue = rt.queue, []
@@ -2871,10 +3043,18 @@ class Frames:
         """A runtime's wait on the real clock with frame runtimes beside it: the viewer's answer (the
         page's, or the frame's channel), with the messages queued for it since (frameMessage,
         frameLoaded), which wake it."""
+        # (task 64af4) a checkpoint under way: this runtime saves now, or waits here until all have
+        turn = self.checkpoint_turn(rt)
+        if turn is not None:
+            return turn
+        pending = lambda: bool(rt.queue) or self.checkpoint_due(rt)
         if rt.id is None:
-            reply = self.viewer.wait(req, pending=lambda: bool(rt.queue))
+            reply = self.viewer.wait(req, pending=pending)
         else:
-            reply = self.viewer.wait_frame(rt.id, req, pending=lambda: bool(rt.queue))
+            reply = self.viewer.wait_frame(rt.id, req, pending=pending)
+        if self.checkpoint_due(rt):
+            # (asked while it waited: it saves first, its answer's input waits for the next one)
+            return self.checkpoint_turn(rt)
         if "ok" in reply and rt.queue:
             reply["ok"]["messages"] = self.take_messages(rt)
         return reply
@@ -3056,6 +3236,13 @@ class Frames:
 
     def _handle(self, rt, req):
         """A request other than a step."""
+        if req["op"] == "checkpointSaved":
+            # (task 64af4) a runtime's save, for Frames.checkpoint
+            with self.ckpt_cv:
+                if self.ckpt is not None:
+                    self.ckpt["outcome"][id(rt)] = req
+                    self.ckpt_cv.notify_all()
+            return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
                 "frameMessage", "framePort", "frameLoaded", "frameNavigate", "navigate", "navigateDone",
@@ -3693,7 +3880,11 @@ def run(name, url, app=None):
             doc_fetch = lambda r: fetch_reply(api.call(doc_site, doc_site, dict(r, origin=tab_origin, referrer=tab_url)))
         else:
             doc_fetch = lambda r: op(m, r)
-        if WINDOW is not None:
+        if CHECKPOINT_MANIFEST is not None:
+            # (task 64af4) the page is made from its image: its document is not fetched again; what the
+            # driver reads of its response (URL, headers) is the manifest's
+            doc = {"ok": dict(CHECKPOINT_MANIFEST["page"]["doc"], body="")}
+        elif WINDOW is not None:
             # a new window's first document: a navigation request from its opener (method, body,
             # referrer and policy, Sec-Fetch-Site from the initiator, Sec-Fetch-User), as a navigation's
             # destination is fetched (load_destination)
@@ -3775,6 +3966,9 @@ def run(name, url, app=None):
         # XML document (realsite --content-type)
         global_args += doc_args
         args = shlex.split(os.environ.get("REALSITE_WRAP", "")) + [REALSITE, html_file, document_url(doc["ok"]["url"], final)] + global_args + shlex.split(os.environ.get("REALSITE_ARGS", "")) + (["--render"] if RENDER else []) + (["--interactive"] if INTERACTIVE or VIEWER_HTTP else [])
+        # (task 64af4) persistent checkpoints: the page's partition is its site, as its own top-level site
+        page_partition = f"{site_of(origin) or origin}^{site_of(origin) or origin}"
+        args += checkpoint_args(page_partition, CHECKPOINT_MANIFEST["page"]["image"] if CHECKPOINT_MANIFEST else None)
         dom_file = os.path.join(OUT_DIR, name + ".dom")
         # the runtime's console, next to Firefox's from firefox_realsites.py (GAPS B20; not in git)
         os.makedirs(CONSOLE_DIR, exist_ok=True)
@@ -3834,6 +4028,12 @@ def run(name, url, app=None):
         page.started_at = started_at
         frames = Frames(m, name, page, global_args, page_url=document_url(doc["ok"]["url"], final))
         frames.site_of = site_of
+        # (task 64af4) what a checkpoint's manifest records of the page
+        page.url = document_url(doc["ok"]["url"], final)
+        page.site = page.site or site_of(origin) or origin
+        page.ckpt_partition = page_partition
+        page.secure, page.isolated = bool(secure), bool(isolated)
+        frames.page_doc = {"url": doc["ok"]["url"], "status": doc["ok"].get("status", 200), "headers": doc["ok"].get("headers") or []}
         if VIEWER_HTTP:
             import http_viewer
             frames.viewer = http_viewer.Viewer(name, document_url(doc["ok"]["url"], final), [view_w, view_h],
@@ -4534,6 +4734,20 @@ def run(name, url, app=None):
         # a new bridge tab, after a drop: as this one, on the URL it ended at; with no tab at the start,
         # a lean one (SPEC decision 27: one that renders nothing)
         frames.setup_tab = (lambda: setup_tab(final, lean=True)) if TABLESS else (lambda: setup_tab(final))
+        # (task 64af4) a page made from a checkpoint: its frame runtimes too, with their routes
+        if CHECKPOINT_MANIFEST is not None:
+            frames.restore_frames(CHECKPOINT_MANIFEST)
+        if CHECKPOINT_SAVE:
+            def save_later():
+                time.sleep(CHECKPOINT_SAVE_AFTER)
+                result = frames.checkpoint(CHECKPOINT_SAVE)
+                print(f"CHECKPOINT {json.dumps(result)}", flush=True)
+                if os.environ.get("CHECKPOINT_EXIT") == "1" and "error" not in result:
+                    frames.stopping = True
+                    for r in list(frames.runtimes):
+                        if r.proc is not None and r.proc.poll() is None:
+                            r.proc.kill()
+            threading.Thread(target=save_later, name="checkpoint", daemon=True).start()
         try:
             frames.drive(t0)
         finally:

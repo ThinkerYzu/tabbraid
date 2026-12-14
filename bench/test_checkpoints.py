@@ -8,9 +8,17 @@ real clock (realsite --interactive), with the environment of mrt-js/tests/checkp
   wait's answer carries `checkpoint`; it reports `checkpointSaved` and goes on.
 - A runtime started with --restore IMAGE makes its page from the image and goes on where the source
   stopped; an image of another profile is refused (exit status 4) before the runtime asks anything.
+
+Driver: the real driver (bench/mini_realsites.py) with the HTTP viewer and no Firefox (build mrt-api
+too), on a page whose cross-site frame runs in a runtime of its own; CHECKPOINT_SAVE saves both
+together and CHECKPOINT_RESTORE starts both from the images.
 """
+import functools
+import http.server
+import threading
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -190,6 +198,117 @@ class Checkpoints(unittest.TestCase):
         self.assertEqual(source.code, 0, source.stderr[-2000:])
         self.assertEqual(source.saved[0].get("error"), "not prepared for checkpoints")
         self.assertFalse((self.root / "page.ckpt").exists())
+
+
+# The driver's fixture (task 64af4): a page of localhost whose frame is of 127.0.0.1 (another site,
+# so a runtime of its own). The page asks the frame every 150 ms; the frame counts the asks and answers
+# each with its count. Each side logs what it got.
+TOP = """<!doctype html><p>top</p><iframe id=f src="http://127.0.0.1:{port}/frame.html"></iframe><script>
+let sent = 0; const f = document.getElementById('f');
+addEventListener('message', e => console.log('TOP got ' + e.data.count + ' ask ' + e.data.ask + ' ' + (e.source === f.contentWindow)));
+setInterval(() => { sent++; f.contentWindow.postMessage({ ask: sent }, '*'); }, 150);
+</script>"""
+FRAME_PAGE = """<!doctype html><p>frame</p><script>
+let n = 0;{hold}
+addEventListener('message', e => { n++; console.log('FRAME n ' + n + ' ask ' + e.data.ask); parent.postMessage({ count: n, ask: e.data.ask }, '*'); });
+</script>"""
+
+
+class Driver(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mrt-checkpoints-driver-")
+        self.root = Path(self.tmp.name)
+        site = self.root / "site"
+        site.mkdir()
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(site))
+        handler.log_message = lambda *args: None
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        port = self.server.server_port
+        (site / "top.html").write_text(TOP.replace("{port}", str(port)))
+        # (a frame holding a BroadcastChannel, which a checkpoint refuses for good: the rollback test)
+        hold = " const held = new BroadcastChannel('kept');" if self._testMethodName == "test_rollback_when_a_runtime_refuses" else ""
+        (site / "frame.html").write_text(FRAME_PAGE.replace("{hold}", hold))
+        self.url = f"http://localhost:{port}/top.html"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        if os.environ.get("CHECKPOINT_KEEP"):
+            shutil.copytree(self.root, os.environ["CHECKPOINT_KEEP"], dirs_exist_ok=True)
+        self.tmp.cleanup()
+
+    def drive(self, run, **extra):
+        """Run the driver until it ends (CHECKPOINT_EXIT) or `extra`'s RUN_SECONDS pass; returns its
+        stdout and the page's and the frame's console lines."""
+        logs = self.root / run
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_", "CHECKPOINT_"))
+               and k not in ("VIEWER_HTTP", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "DISPLAY", "WAYLAND_DISPLAY")}
+        for key in ("REALSITE_BIN", "API_BIN"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+        seconds = float(extra.pop("RUN_SECONDS", 30))
+        env.update(VIEWER_HTTP="127.0.0.1:0", FIREFOX_BIN="/nonexistent/firefox", ONLY="demo",
+                   EXTRA_SITES=json.dumps({"demo": self.url}), REALSITES_PROFILE=str(self.root / "empty-profile"),
+                   MINI_OUT=str(logs / "result.json"), MINI_DIR=str(logs), REALSITE_ARGS="--console",
+                   CHECKPOINT_PROFILE=PROFILE, **extra)
+        with subprocess.Popen([sys.executable, "-S", str(HERE / "mini_realsites.py")], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as proc:
+            timer = threading.Timer(seconds, proc.kill)
+            timer.start()
+            try:
+                out = proc.stdout.read()
+            finally:
+                timer.cancel()
+                proc.kill()
+        lines = lambda path: [l.split("console: ", 1)[1] for l in path.read_text(errors="replace").splitlines() if "console: " in l] if path.exists() else []
+        return out, lines(logs / "demo.log"), lines(logs / "demo-frame1.log")
+
+    def test_save_and_restore_across_runtimes(self):
+        saved = self.root / "saved"
+        out, top, frame = self.drive("source", CHECKPOINT_SAVE=str(saved), CHECKPOINT_SAVE_AFTER="3", CHECKPOINT_EXIT="1")
+        result = [json.loads(l.split(" ", 1)[1]) for l in out.splitlines() if l.startswith("CHECKPOINT ")]
+        self.assertEqual(len(result), 1, out[-3000:])
+        self.assertIn("published", result[0], result[0])
+        self.assertEqual(sorted(r["frame"] for r in result[0]["runtimes"] if r["frame"] is not None), [1], result[0])
+        manifest = json.loads((saved / "manifest.json").read_text())
+        self.assertEqual([f["id"] for f in manifest["frames"]], [1])
+        self.assertTrue((saved / "page.ckpt").exists() and (saved / "frame1.ckpt").exists())
+        self.assertFalse(Path(str(saved) + ".saving").exists())
+        counts = [int(l.split()[2]) for l in frame if l.startswith("FRAME n ")]
+        self.assertTrue(counts, frame[-5:])
+
+        out, top2, frame2 = self.drive("restored", CHECKPOINT_RESTORE=str(saved), RUN_SECONDS="6")
+        got = [l.split() for l in frame2 if l.startswith("FRAME n ")]
+        self.assertTrue(got, (out[-3000:], frame2[-10:]))
+        # the frame's count and the page's asks go on from the save, each ask once, in order
+        first_n, first_ask = int(got[0][2]), int(got[0][4])
+        self.assertGreater(first_n, 1)
+        self.assertIn(f"FRAME n {first_n - 1} ask {first_ask - 1}", frame)
+        self.assertEqual([int(g[2]) for g in got], list(range(first_n, first_n + len(got))))
+        self.assertEqual([int(g[4]) for g in got], list(range(first_ask, first_ask + len(got))))
+        # the page gets the answers, each from its frame's WindowProxy
+        answers = [l.split() for l in top2 if l.startswith("TOP got ")]
+        self.assertTrue(answers and all(a[-1] == "true" for a in answers), top2[-5:])
+        self.assertEqual([int(a[2]) for a in answers], list(range(int(answers[0][2]), int(answers[0][2]) + len(answers))))
+
+    def test_rollback_when_a_runtime_refuses(self):
+        """A frame runtime that cannot be saved: nothing is published, the page's image is not kept, and
+        both runtimes go on exchanging messages."""
+        saved = self.root / "saved"
+        out, top, frame = self.drive("source", CHECKPOINT_SAVE=str(saved), CHECKPOINT_SAVE_AFTER="3", CHECKPOINT_EXIT="1", RUN_SECONDS="8")
+        result = [json.loads(l.split(" ", 1)[1]) for l in out.splitlines() if l.startswith("CHECKPOINT ")]
+        self.assertEqual(len(result), 1, out[-3000:])
+        self.assertIn("BroadcastChannel", result[0].get("error", ""), result[0])
+        reports = {r["frame"]: r for r in result[0]["runtimes"]}
+        self.assertNotIn("error", reports[None], reports)
+        self.assertIn("error", reports[1], reports)
+        self.assertFalse(saved.exists())
+        self.assertFalse(Path(str(saved) + ".saving").exists())
+        # (about 20 asks by the attempt at 3 s, about 50 by the end)
+        counts = [int(l.split()[2]) for l in frame if l.startswith("FRAME n ")]
+        self.assertGreaterEqual(max(counts), 30, frame[-5:])
+        self.assertEqual(counts, list(range(1, len(counts) + 1)))
 
 
 if __name__ == "__main__":
