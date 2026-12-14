@@ -1099,7 +1099,8 @@ mod linux {
         // (the reader's read and its events)
         for _ in 0..8 {
             // (task 9f3f1: and the image whose size the image cache keeps)
-            if page.eval_number("interfacesFixture.readerLog.length === 2 && interfacesFixture.cachedImage.naturalWidth === 3 ? 2 : 0", "driver") == 2.0 {
+            if page.eval_number("interfacesFixture.readerLog.length === 2 && interfacesFixture.cachedImage.naturalWidth === 3 && \
+                interfacesFixture.runtimeLog.lock === 'held' ? 2 : 0", "driver") == 2.0 {
                 break;
             }
             run_due(&mut page);
@@ -1116,7 +1117,7 @@ mod linux {
         }
         for _ in 0..8 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 20 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 23 ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -1124,6 +1125,8 @@ mod linux {
             run_due(page);
         }
         assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true pending");
+        // (task 9f3f1) the interfaces check's append, once the fixture's own append ended
+        assert!(page.eval("if (interfacesFixture.checkAppend) interfacesFixture.checkAppend();", "checkpoint-interfaces-verify"), "SourceBuffer append");
         // (task 9f3f1) the focused element, and the image cache: an image of the loaded URL has its
         // size at once
         assert_eq!(page.eval_string("String(document.activeElement === interfacesFixture.runtimeLog.focused)", "checkpoint-interfaces-verify"), "true");
@@ -1132,7 +1135,8 @@ mod linux {
         // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
         assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,reader loadstart 0/6,image error true true,reader progress 6/6,\
+             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,image error true true,\
+             sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
     }
 
@@ -1866,11 +1870,12 @@ mod linux {
         let published = std::fs::read(path).ok();
         let cases = [
             // (task 9f3f1) a load queued while a document is still loading: a frame's, whose inline script
-            // inserted a module script (the frame's load task run first)
+            // inserted a module script (the frame's load task run first); a Web Locks request (the
+            // client id of a global whose locks are all released is saved)
             ("const f = document.createElement('iframe'); f.srcdoc = '<script>const s = document.createElement(\"script\"); s.type = \"module\"; \
               s.textContent = \"1\"; document.head.append(s);</' + 'script>'; document.body.append(f); __mrt.runNextTimer(1e9);",
              "document still loading (task 9f3f1)"),
-            ("navigator.locks.request('a', () => {});", "runtime state bridge.js lockClientId (task 9f3f1)"),
+            ("navigator.locks.request('a', () => {});", "Web Locks lock held or requested (task 9f3f1)"),
             ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
             ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
             ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
@@ -2750,9 +2755,10 @@ mod linux {
             // selectionchange, a select event, two FileReader steps (the aborted reader's doing
             // nothing), a Blob read's hop and an image's error
             // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation, an
-            // inserted module script's run and a frame's srcdoc load
+            // inserted module script's run and a frame's srcdoc load, a SourceBuffer's updatestart and the
+            // end of its append
             assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
-                "storage", "navigate", "insertedModule", "frameLoad", "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
+                "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry
             assert!(image["graph"]["focus"][0][0] == "r" && image["graph"]["focus"][1].as_u64() > Some(0), "{}", image["graph"]["focus"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
@@ -2839,6 +2845,11 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{module}/1/insertedModule/0"), call_callback.clone()), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{frame}/1/frameLoad/1"), json!(1)), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{frame}/1/frameLoad/2"), json!(null)), "invalid graph");
+            // a SourceBuffer append's end whose token is no record, or of a node
+            let append = timer("sourceBufferAppend");
+            assert_eq!(changed(&format!("/graph/timers/list/{append}/1/sourceBufferAppend/1"), json!(["n", 1])), "invalid graph");
+            let node = image["graph"]["timers"]["list"][module][1]["insertedModule"][0].clone();
+            assert_eq!(changed(&format!("/graph/timers/list/{append}/1/sourceBufferAppend/0"), node), "invalid graph");
             assert_eq!(changed("/graph/focus/0", call_callback.clone()), "invalid graph");
             assert_eq!(changed("/graph/focus", json!([["z"], -1])), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{cache}/2/0/2/0/1"), call_callback), "invalid graph");

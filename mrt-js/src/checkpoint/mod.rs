@@ -366,6 +366,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js frameTaskUnblock", "timers"),
     // (task 9f3f1) what blocks the document's load, not fired yet
     ("bridge.js onloadBlockers", "busy:document still loading (task 9f3f1)"),
+    // (task 9f3f1) the scopes of bridge.js's sourceBufferAppendTask and sourceBufferRemoveTask
+    ("bridge.js appendTaskBuffer", "timers"),
+    ("bridge.js appendTaskToken", "timers"),
+    ("bridge.js removeTaskBuffer", "timers"),
+    // (task 9f3f1) the global's Web Locks client id (Gecko's ClientInfo id), a string made on first
+    // use; locks held or requested are refused by their slots in the lock hub and the global's requests
+    ("bridge.js lockClientId", "save"),
+    ("bridge.js lockOrigins", "lockHub"),
     // (task 9f3f1) the scope of bridge.js's storageEventTask (kind storage)
     ("bridge.js storageTaskKey", "timers"),
     ("bridge.js storageTaskOld", "timers"),
@@ -4468,6 +4476,18 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
             }
             // (task 9f3f1) an inserted module script's run: [element]; a frame's load: [frame element,
             // its HTML or null, url]
+            // (task 9f3f1) the end of a SourceBuffer's append: [SourceBuffer, token]; of a remove: [SourceBuffer]
+            Some("sourceBufferAppend") | Some("sourceBufferRemove") => {
+                let kind = saved["kind"].as_str().unwrap_or_default();
+                let t = saved[kind].as_array().filter(|t| t.len() == if kind == "sourceBufferAppend" { 2 } else { 1 }).ok_or_else(invalid)?;
+                for item in t {
+                    let r = item.as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                    reference(&r[1], &|t| t == types::OBJECT)?;
+                }
+                if !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
             Some("insertedModule") => {
                 let t = saved["insertedModule"].as_array().filter(|t| t.len() == 1).ok_or_else(invalid)?;
                 let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;

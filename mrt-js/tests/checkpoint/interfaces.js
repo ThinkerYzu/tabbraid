@@ -158,6 +158,8 @@ var interfacesFixture = (() => {
   cachedImage.src = "http://localhost:8000/pixel.png";
   const storageFrame = document.createElement("iframe");
   document.body.append(storageFrame);
+  // (task 9f3f1) a Web Locks request, granted and released before the save: its client id stays
+  navigator.locks.request("fixture", () => "held").then(v => { runtimeLog.lock = v; });
   const queueRuntimeTasks = () => {
     const dialog = document.createElement("dialog");
     document.body.append(dialog);
@@ -213,6 +215,16 @@ var interfacesFixture = (() => {
     srcdocFrame.addEventListener("load", () => runtimeLog.push("frame load " + srcdocFrame.contentDocument.body.textContent));
     srcdocFrame.srcdoc = "<p>srcdoc</p>";
     document.body.append(srcdocFrame);
+    // (task 9f3f1) a SourceBuffer's append, ended by a task of its own
+    const sourceBuffer = media.sourceBuffer;
+    for (const type of ["updatestart", "update", "updateend"]) {
+      sourceBuffer.addEventListener(type, () => {
+        if (type === "updateend") runtimeLog.appending = false;
+        runtimeLog.push("sourcebuffer " + type + " " + sourceBuffer.updating);
+      });
+    }
+    sourceBuffer.appendBuffer(new Uint8Array([0]));
+    runtimeLog.appending = true;
     // (task 3c5e4) a FileReader's read, its steps to come; one aborted, whose steps do nothing; a
     // Blob's text(), its two hops to come
     const runtimeReader = new FileReader();

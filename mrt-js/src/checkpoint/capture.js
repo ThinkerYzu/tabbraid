@@ -160,6 +160,28 @@
       if (rule === "animations") continue;
       // (task 9f3f1) the focused element and its number, saved as the window's `focus` below
       if (rule === "focus") continue;
+      // (task 9f3f1) the Web Locks hub's state by origin (a Map, whose entries the fingerprint lists
+      // under it): an origin's entry with no lock held or requested is made again on its next use; a
+      // lock held or requested is refused
+      if (rule === "lockHub") {
+        const hubKey = [...slots.keys()].find(k => ruleKey(k) === "bridge.js lockOrigins");
+        const hub = hubKey === undefined ? undefined : slots.get(hubKey)[0].value;
+        if (!(hub instanceof Debugger.Object) || hub.class !== "Map") throw new Error("Web Locks hub");
+        const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+        let idle = true;
+        Map.prototype.forEach.call(hub.unsafeDereference(), m => {
+          const entry = hub.makeDebuggeeValue(m);
+          const field = name => entry instanceof Debugger.Object ? entry.getOwnPropertyDescriptor(name)?.value : undefined;
+          const held = field("held"), queues = field("queues");
+          const length = held instanceof Debugger.Object ? held.getOwnPropertyDescriptor("length")?.value : undefined;
+          if (length !== 0 || !(queues instanceof Debugger.Object) || queues.class !== "Map" ||
+              mapSize.call(queues.unsafeDereference()) !== 0) {
+            idle = false;
+          }
+        });
+        if (!idle) throw new Error("Web Locks lock held or requested (task " + tasks.runtime + ")");
+        continue;
+      }
       if (rule === "save" && list.length === 1 && (list[0].env || list[0].object) && !(list[0].value instanceof Debugger.Object) &&
           !holdsPage) {
         saved.push([key, list[0].value]);
@@ -3035,6 +3057,18 @@
         if (!unblocksNothing(get("frameTaskUnblock"))) throw new Error("document still loading (task " + tasks.runtime + ")");
         saved.kind = "frameLoad";
         saved.frameLoad = [value(el), html, url];
+        return true;
+      }
+      // (task 9f3f1) the end of a SourceBuffer's append ("sourceBufferAppend": [SourceBuffer, the
+      // append's token, an object whose identity tells whether an abort or a newer append replaced
+      // it]) or remove ("sourceBufferRemove": [SourceBuffer])
+      if (names.includes("appendTaskBuffer") || names.includes("removeTaskBuffer")) {
+        const append = names.includes("appendTaskBuffer");
+        const buffer = value(get(append ? "appendTaskBuffer" : "removeTaskBuffer"));
+        const token = append ? value(get("appendTaskToken")) : null;
+        if (buffer[0] !== "r" || (append && token[0] !== "r")) throw new Error("SourceBuffer task");
+        saved.kind = append ? "sourceBufferAppend" : "sourceBufferRemove";
+        saved[saved.kind] = append ? [buffer, token] : [buffer];
         return true;
       }
       // (task 9f3f1) a storage event at the window whose task it is ("storage": [key, old value, new

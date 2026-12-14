@@ -83,6 +83,9 @@
     if (kind === "frameLoad" && a && typeof a === "object" && (b === null || typeof b === "string") && typeof c === "string" && !isWorker) {
       return global.__mrt.frameLoadTask(a, b, c, unblockNothing);
     }
+    // (task 9f3f1) the end of a SourceBuffer's append (its token) or remove, with no media link
+    if (kind === "sourceBufferAppend" && a && typeof a === "object" && b && typeof b === "object" && !isWorker) return sourceBufferAppendTask(a, b);
+    if (kind === "sourceBufferRemove" && a && typeof a === "object" && !isWorker) return sourceBufferRemoveTask(a);
     if (kind === "navigate" && (a === null || (a && typeof a === "object")) && !isWorker) {
       navigation.pending = a;
       navigation.queued = true;
@@ -6739,6 +6742,23 @@
   const domError = name => new DOMException(name === "InvalidStateError" ? "An attempt was made to use an object that is not, or is no longer, usable"
     : name === "NotFoundError" ? "The object can not be found here." : "Operation is not supported", name);
   const queueEvent = (target, type) => global.__mrt.queueTask(eventTask(target, type, null, "Event"));
+  // The tasks that end a SourceBuffer's append or remove when no media link has it (StopUpdating); an
+  // append's does nothing once an abort or a newer append replaced its token. (task 9f3f1: makers
+  // whose scopes capture.js savedTask knows, kinds sourceBufferAppend and sourceBufferRemove)
+  const sourceBufferAppendTask = (appendTaskBuffer, appendTaskToken) => () => {
+    if (appendTaskBuffer._appending !== appendTaskToken) return;
+    appendTaskBuffer._appending = null;
+    appendTaskBuffer._appends++;
+    appendTaskBuffer._updating = false;
+    queueEvent(appendTaskBuffer, "update");
+    queueEvent(appendTaskBuffer, "updateend");
+    appendTaskBuffer._ms._initializationSegmentReceived();
+  };
+  const sourceBufferRemoveTask = removeTaskBuffer => () => {
+    removeTaskBuffer._updating = false;
+    queueEvent(removeTaskBuffer, "update");
+    queueEvent(removeTaskBuffer, "updateend");
+  };
   class TimeRanges {
     constructor(ranges = []) { brand(this, TimeRanges); this._ranges = ranges; }
     get length() { return this._ranges.length; }
@@ -6826,16 +6846,7 @@
         }
         return;
       }
-      const appending = this._appending = {};
-      global.__mrt.queueTask(() => {
-        if (this._appending !== appending) return;
-        this._appending = null;
-        this._appends++;
-        this._updating = false;
-        queueEvent(this, "update");
-        queueEvent(this, "updateend");
-        this._ms._initializationSegmentReceived();
-      });
+      global.__mrt.queueTask(sourceBufferAppendTask(this, this._appending = {}));
     }
     abort() {
       if (!this._ms || this._ms._readyState !== "open") throw domError("InvalidStateError");
@@ -6865,7 +6876,7 @@
         mediaLink.msOp(this._ms, { o: "remove", sb: mediaLink.id(this), n: this._n, start: mediaNum(+start), end: mediaNum(+end) });
         return;
       }
-      global.__mrt.queueTask(() => { this._updating = false; queueEvent(this, "update"); queueEvent(this, "updateend"); });
+      global.__mrt.queueTask(sourceBufferRemoveTask(this));
     }
     // the tab's append or remove `n` ended (mediaEvents): the tab's ranges and the source's duration,
     // then update and updateend, or error and updateend; nothing for one aborted since
@@ -8895,10 +8906,10 @@
   const lockHubBox = { __proto__: null, hub: null };
   const lockHub = share("lockHub", () => {
     // @PIECE lock-hub
-    const origins = new Map();  // origin -> {held: [request], queues: Map name -> [request]}
+    const lockOrigins = new Map();  // origin -> {held: [request], queues: Map name -> [request]}
     const managed = origin => {
-      if (!origins.has(origin)) origins.set(origin, { held: [], queues: new Map() });
-      return origins.get(origin);
+      if (!lockOrigins.has(origin)) lockOrigins.set(origin, { held: [], queues: new Map() });
+      return lockOrigins.get(origin);
     };
     // request: {id, name, mode, client: {id, deliver(msg, at)}}
     const grantable = (m, r) => !m.held.some(h => h.name === r.name && (r.mode === "exclusive" || h.mode === "exclusive"));
@@ -8952,7 +8963,7 @@
       },
       // LockManagerParent::ActorDestroy: a client gone, its locks and requests with it
       dropClient(clientId, at) {
-        for (const m of origins.values()) {
+        for (const m of lockOrigins.values()) {
           const names = new Set();
           m.held = m.held.filter(r => (r.client.id === clientId ? (names.add(r.name), false) : true));
           for (const [name, queue] of m.queues) {

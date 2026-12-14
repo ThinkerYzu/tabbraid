@@ -1039,6 +1039,8 @@
         saved.kind === "selectionchange" ? g.__mrt.savedTask("selectionchange", value(saved.selectionchange[0])) :
         // (task 9f3f1) a storage event, an inserted module script's run, a frame's load, a navigation
         saved.kind === "storage" ? g.__mrt.savedTask("storage", ...saved.storage) :
+        saved.kind === "sourceBufferAppend" ? g.__mrt.savedTask("sourceBufferAppend", value(saved.sourceBufferAppend[0]), value(saved.sourceBufferAppend[1])) :
+        saved.kind === "sourceBufferRemove" ? g.__mrt.savedTask("sourceBufferRemove", value(saved.sourceBufferRemove[0])) :
         saved.kind === "insertedModule" ? g.__mrt.savedTask("insertedModule", value(saved.insertedModule[0])) :
         saved.kind === "frameLoad" ? g.__mrt.savedTask("frameLoad", value(saved.frameLoad[0]), saved.frameLoad[1], saved.frameLoad[2]) :
         saved.kind === "navigate" ? g.__mrt.savedTask("navigate", saved.navigate === null ? null :
@@ -1050,7 +1052,7 @@
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
     }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
       "animationFinish", "animationEvent", "event", "settle", "call", "image", "toggle", "selectionchange", "readerStep", "blobRead",
-      "storage", "navigate", "insertedModule", "frameLoad"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
+      "storage", "navigate", "insertedModule", "frameLoad", "sourceBufferAppend", "sourceBufferRemove"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
   for (const [id, el, size, realm] of graph.remoteFrames) realmGlobals[realm].__mrt.restoreRemoteFrame(id, value(el), size);
   // (task 64af4) the root windows, under their embedders' frame ids
