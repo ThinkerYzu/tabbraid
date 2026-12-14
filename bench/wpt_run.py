@@ -22,6 +22,12 @@ usage:
   WPT_HIBERNATE=1   the hibernate/wake pass: each page hibernates and wakes before its first task
                     after load (realsite MRT_HIBERNATE_AT=0 MRT_WAKE_AT=0), so every test's
                     asynchronous part runs on a woken page; compare with a run without it
+  WPT_CHECKPOINT=1  the persistent checkpoint pass (task 4726a): each page is prepared for
+                    checkpoints, saved before its first task after load and made again from the
+                    image in a fresh process image (realsite MRT_CHECKPOINT_AT=0: exec with
+                    --restore), so every test's asynchronous part runs on a restored page; a page
+                    the save refuses runs on in its source process, and its entry names the reason
+                    (`checkpoint`: restored, refused: <reason>, or none: no task after load)
   WPT_KEEP=1        keep the work dir in /tmp (logs, per-file results, wptserve's files; about
                     80 MB a run); without it the dir is removed when the run ends
 The task: 3ac91 (DOM and Web IDL conformance), stage 11 df66f; TESTING-GUIDE "DOM and Web IDL conformance".
@@ -47,6 +53,7 @@ JOBS = int(os.environ.get("WPT_JOBS", "8"))
 TIMEOUT = int(os.environ.get("WPT_TIMEOUT", "60"))
 FILTER = re.compile(os.environ.get("WPT_FILTER", ""))
 HIBERNATE = os.environ.get("WPT_HIBERNATE") == "1"
+CHECKPOINT = os.environ.get("WPT_CHECKPOINT") == "1"
 KEEP = os.environ.get("WPT_KEEP") == "1"
 # wptserve's python: any python3 with its site packages (the tree brings its own third-party modules)
 SERVE_PYTHON = os.environ.get("WPT_SERVE_PYTHON", "/usr/bin/python3")
@@ -184,6 +191,9 @@ def run_one(test, ports, work, timeout=None):
                MRT_END_ON_CONSOLE="WPTRESULT ")
     if HIBERNATE:
         env.update(MRT_HIBERNATE_AT="0", MRT_WAKE_AT="0")
+    if CHECKPOINT:
+        (work / "images").mkdir(exist_ok=True)
+        env.update(CHECKPOINT_PROFILE="wpt-checkpoint", MRT_CHECKPOINT_AT="0", MRT_CHECKPOINT_IMAGE=str(work / "images" / (case + ".ckpt")))
     t0 = time.time()
     # Its own process group, so a timeout also ends the realsite and mrt-api it started.
     proc = subprocess.Popen([sys.executable, "-S", str(HERE / "mini_realsites.py")], env=env,
@@ -205,6 +215,10 @@ def run_one(test, ports, work, timeout=None):
     if HIBERNATE:
         # (a page with no task after its load never hibernates: its whole test ran during the load)
         entry["hibernated"] = "woken before the task" in log
+    if CHECKPOINT:
+        refused = [l.split("checkpoint: refused: ", 1)[1] for l in log.splitlines() if "checkpoint: refused: " in l]
+        entry["checkpoint"] = ("restored" if "realsite: restored from" in log else "restore failed") if "checkpoint: restoring by exec" in log else \
+            "refused: " + refused[0] if refused else "none"
     m = None
     for line in log.splitlines():
         if "WPTRESULT " in line:
@@ -252,7 +266,7 @@ def main():
     results.sort(key=lambda r: r["test"])
     rev = subprocess.run(["git", "-C", str(HERE.parent), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text(json.dumps({"run_info": {"product": "mini-runtime realsite (NO_FIREFOX=1)", "revision": rev, "server": "wptserve", "host": HOST, "hibernate_wake": HIBERNATE,
+    OUT.write_text(json.dumps({"run_info": {"product": "mini-runtime realsite (NO_FIREFOX=1)", "revision": rev, "server": "wptserve", "host": HOST, "hibernate_wake": HIBERNATE, "checkpoint": CHECKPOINT,
                                             "wpt_root": str(WPT_ROOT), "paths": paths,
                                             "date": time.strftime("%Y-%m-%dT%H:%M:%S%z")},
                                "results": results}, indent=1) + "\n")
@@ -260,6 +274,11 @@ def main():
     files_ok = sum(r["status"] == "OK" for r in results)
     print(f"files: {len(results)}, harness OK {files_ok}; subtests: {len(sub)}, "
           f"PASS {sum(s['status'] == 'PASS' for s in sub)}; written {OUT}")
+    if CHECKPOINT:
+        outcomes = {}
+        for r in results:
+            outcomes[r.get("checkpoint")] = outcomes.get(r.get("checkpoint"), 0) + 1
+        print("checkpoint: " + ", ".join(f"{n} {k}" for k, n in sorted(outcomes.items(), key=lambda kv: -kv[1])))
 
 
 if __name__ == "__main__":

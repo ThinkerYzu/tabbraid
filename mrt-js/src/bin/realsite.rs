@@ -286,6 +286,12 @@ fn run_tasks(page: &mut Page, limit: u32, frame: bool, checkpoints: Option<&Chec
     // PREFIX, as wptrunner ends a test once testharness.js reports (bench/wpt_run.py's `WPTRESULT `):
     // on the real clock the rest of the limit would be waited out
     let end_on: Option<String> = std::env::var("MRT_END_ON_CONSOLE").ok().filter(|p| !p.is_empty());
+    // MRT_CHECKPOINT_AT=MS with MRT_CHECKPOINT_IMAGE=PATH (task 4726a, bench/wpt_run.py's
+    // WPT_CHECKPOINT): on a page prepared for checkpoints, save it before its first task due at MS
+    // or later, then become a fresh process made from the image (restore_by_exec)
+    let mut checkpoint_at: Option<f64> = if frame || restoring_already() { None } else {
+        std::env::var("MRT_CHECKPOINT_AT").ok().and_then(|v| v.parse().ok())
+    };
     let mut seen = 0;
     let mut ran = 0;
     while ran < 50_000 {
@@ -298,6 +304,12 @@ fn run_tasks(page: &mut Page, limit: u32, frame: bool, checkpoints: Option<&Chec
             }
         }
         let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+        if let Some(at) = checkpoint_at {
+            if next >= at {
+                checkpoint_at = None;
+                restore_by_exec(page, next, checkpoints);
+            }
+        }
         if let Some(at) = hibernate_at {
             if next >= at {
                 page.hibernate();
@@ -771,6 +783,43 @@ fn take_input(page: &mut Page, reply: &str, hib: &mut Hibernation, upkeep: &mut 
     // messages and frame loads from the runtimes beside this one (HTTP viewer frames, B201)
     page.eval(&format!("{{ const m = (({reply}).ok || {{}}).messages; if (m && m.length) __mrt.takeMessages(m); }}"), "driver");
     page.eval_number(&format!("(({reply}).ok || {{}}).stop ? 1 : 0"), "driver") == 1.0
+}
+
+/// Whether this process was made from a checkpoint image (--restore): an image's page is not saved
+/// again by MRT_CHECKPOINT_AT.
+fn restoring_already() -> bool {
+    std::env::args().any(|a| a == "--restore")
+}
+
+/// (task 4726a) The page saved to MRT_CHECKPOINT_IMAGE before the task due at `next`, then this
+/// process replaced by a new run of the same executable with `--restore` (exec: new addresses, a
+/// new engine, the driver's pipes kept), so the rest of the page runs on the restored page. A page
+/// the save refuses goes on here; either way stderr says which ("checkpoint: restoring by exec" or
+/// "checkpoint: refused: <reason>"). Only a page whose frames all run in this runtime: a frame of
+/// another runtime would need the driver's pause across runtimes (task 64af4).
+fn restore_by_exec(page: &mut Page, next: f64, checkpoints: Option<&Checkpoints>) {
+    use std::os::unix::process::CommandExt;
+    let (Some(c), Some(path)) = (checkpoints, std::env::var_os("MRT_CHECKPOINT_IMAGE")) else {
+        eprintln!("checkpoint: refused: not prepared for checkpoints or no MRT_CHECKPOINT_IMAGE");
+        return;
+    };
+    if page.eval_number("__mrt.shared.crossFrames ? 1 : 0", "driver") == 1.0 {
+        eprintln!("checkpoint: refused: frames of other runtimes (the driver's pause, task 64af4)");
+        return;
+    }
+    let path = std::path::PathBuf::from(path);
+    match mrt_js::checkpoint::save(page, &path, &c.config) {
+        Ok(report) => {
+            eprintln!("checkpoint: restoring by exec before the task at {next} ms ({} records, {} bytes)", report.records, report.bytes);
+            let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            args.push("--restore".into());
+            args.push(path.into_os_string());
+            let error = std::process::Command::new("/proc/self/exe").args(args).env_remove("MRT_CHECKPOINT_AT").exec();
+            eprintln!("checkpoint: exec failed: {error}");
+            std::process::exit(1);
+        }
+        Err(e) => eprintln!("checkpoint: refused: {}", e.reason()),
+    }
 }
 
 /// (task 64af4) How this runtime's page takes part in persistent checkpoints: the profile and

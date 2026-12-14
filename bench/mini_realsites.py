@@ -245,12 +245,16 @@ NO_FIREFOX = os.environ.get("NO_FIREFOX") == "1" or bool(VIEWER_HTTP)
 # INTERACTIVE=1 with MRT_FRAME_REAL_CLOCK=1): CHECKPOINT_PROFILE=ID starts every runtime prepared
 # for checkpoints (realsite --checkpoint-profile, and its partition); CHECKPOINT_SAVE=DIR with CHECKPOINT_SAVE_AFTER=S
 # has them all saved together S seconds after the page started (Frames.checkpoint: published to DIR
-# all at once, or nothing), then CHECKPOINT_EXIT=1 stops the run; CHECKPOINT_RESTORE=DIR starts the
+# all at once, or nothing; CHECKPOINT_TIMEOUT=S, default 30, for the runtimes to answer), then
+# CHECKPOINT_EXIT=1 stops the run; CHECKPOINT_RESTORE=DIR starts the
 # page and its frames from DIR's images instead of their documents (Frames.restore_frames).
 CHECKPOINT_PROFILE = os.environ.get("CHECKPOINT_PROFILE")
 CHECKPOINT_SAVE = os.environ.get("CHECKPOINT_SAVE")
 CHECKPOINT_SAVE_AFTER = float(os.environ.get("CHECKPOINT_SAVE_AFTER", "0") or 0)
 CHECKPOINT_RESTORE = os.environ.get("CHECKPOINT_RESTORE")
+# (task 4726a) how long the runtimes have to save before nothing is published (a large page's save
+# can take longer than the default)
+CHECKPOINT_TIMEOUT = float(os.environ.get("CHECKPOINT_TIMEOUT", "30"))
 if (CHECKPOINT_SAVE or CHECKPOINT_RESTORE) and not CHECKPOINT_PROFILE:
     sys.exit("CHECKPOINT_SAVE and CHECKPOINT_RESTORE need CHECKPOINT_PROFILE")
 CHECKPOINT_MANIFEST = json.load(open(os.path.join(CHECKPOINT_RESTORE, "manifest.json"))) if CHECKPOINT_RESTORE else None
@@ -4974,7 +4978,7 @@ def run(name, url, app=None):
         if CHECKPOINT_SAVE:
             def save_later():
                 time.sleep(CHECKPOINT_SAVE_AFTER)
-                result = frames.checkpoint(CHECKPOINT_SAVE, retire=os.environ.get("CHECKPOINT_EXIT") == "1")
+                result = frames.checkpoint(CHECKPOINT_SAVE, timeout=CHECKPOINT_TIMEOUT, retire=os.environ.get("CHECKPOINT_EXIT") == "1")
                 print(f"CHECKPOINT {json.dumps(result)}", flush=True)
             checkpoint_thread = threading.Thread(target=save_later, name="checkpoint", daemon=True)
             checkpoint_thread.start()
