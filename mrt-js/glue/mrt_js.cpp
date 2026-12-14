@@ -9020,36 +9020,33 @@ NATIVE(DebuggerGlobal_homeObject) {
 #endif
 }
 
-// lexicalThis(environment) in the debugger global (task ad7a0): the `this` of a finished call, for
-// the arrow functions it made that use `this`. Returns [value], "uninitialized" (a derived class's
-// constructor left before super()), or undefined when the scope keeps no `this` (no arrow function
-// or eval in it uses one, or its slot was optimized out) or is not a function call's.
-//
-// `environment` is a Debugger.Environment, whose name lookup refuses `.this`, the binding's name
-// (it is no identifier). Its reserved slot 0 holds its referent (DebuggerEnvironment::ENV_SLOT) as a
-// private pointer: a DebugEnvironmentProxy whose target is the call's CallObject (class "Call"),
-// where the engine keeps `.this` as a plain binding when a closure uses it. Both layouts are the
-// pinned engine's; the built-ins fixture checks them.
-NATIVE(DebuggerGlobal_lexicalThis) {
-  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+// A hidden binding of a finished scope (task ad7a0), for lexicalThis and fieldKeys: `name` of the
+// scope behind Debugger.Environment `wrapper`, whose own name lookup refuses such names (they are no
+// identifiers). Its reserved slot 0 holds its referent (DebuggerEnvironment::ENV_SLOT) as a private
+// pointer: a DebugEnvironmentProxy, whose target is the engine's environment object, where the
+// binding is a plain property when a closure uses it. `cls`, if given, is the class that object must
+// have. Returns [value], "uninitialized" (a lexical binding not initialized yet), or undefined when
+// the scope keeps no such binding (or its slot was optimized out). Both layouts are the pinned
+// engine's; the built-ins fixture checks them.
+static bool CheckpointHiddenBinding(JSContext* cx, JS::CallArgs& args, const char* name, const char* cls) {
   args.rval().setUndefined();
   JSObject* wrapper = args.get(0).isObject() ? &args[0].toObject() : nullptr;
   if (!wrapper || strcmp(JS::GetClass(wrapper)->name, "Environment") != 0 || JSCLASS_RESERVED_SLOTS(JS::GetClass(wrapper)) < 2) {
-    JS_ReportErrorASCII(cx, "lexicalThis: not a Debugger.Environment");
+    JS_ReportErrorASCII(cx, "hidden binding: not a Debugger.Environment");
     return false;
   }
   JS::Value slot = JS::GetReservedSlot(wrapper, 0);
   if (slot.isUndefined()) return true;
   JSObject* referent = static_cast<JSObject*>(slot.toPrivate());
   if (js::IsProxy(referent)) referent = js::GetProxyTargetObject(referent);
-  if (!referent || strcmp(JS::GetClass(referent)->name, "Call") != 0) return true;
+  if (!referent || (cls && strcmp(JS::GetClass(referent)->name, cls) != 0)) return true;
   JS::RootedObject env(cx, referent);
   JS::RootedValue value(cx);
   {
     JSAutoRealm ar(cx, env);
-    JS::RootedString name(cx, JS_AtomizeAndPinString(cx, ".this"));
-    if (!name) return false;
-    JS::RootedId id(cx, JS::PropertyKey::fromPinnedString(name));
+    JS::RootedString atom(cx, JS_AtomizeAndPinString(cx, name));
+    if (!atom) return false;
+    JS::RootedId id(cx, JS::PropertyKey::fromPinnedString(atom));
     bool found = false;
     if (!JS_HasOwnPropertyById(cx, env, id, &found)) return false;
     if (!found) return true;
@@ -9070,6 +9067,24 @@ NATIVE(DebuggerGlobal_lexicalThis) {
   if (!array) return false;
   args.rval().setObject(*array);
   return true;
+}
+
+// lexicalThis(environment) in the debugger global (task ad7a0): the `this` of a finished call (the
+// `.this` binding of its CallObject, class "Call"), for the arrow functions it made that use `this`;
+// "uninitialized" for a derived class's constructor left before super(); undefined when the scope
+// keeps none (no arrow function or eval in it uses one) or is not a function call's.
+NATIVE(DebuggerGlobal_lexicalThis) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  return CheckpointHiddenBinding(cx, args, ".this", "Call");
+}
+
+// fieldKeys(environment) in the debugger global (task ad7a0): the keys a class evaluated for its
+// instance fields with computed keys, which its field initializers use at each construction: the
+// `.fieldKeys` binding of the class's scope (the one with its name), [array]; undefined for a scope
+// without one.
+NATIVE(DebuggerGlobal_fieldKeys) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  return CheckpointHiddenBinding(cx, args, ".fieldKeys", nullptr);
 }
 
 // iteratorState(iterator) in the debugger global (task ad7a0): an Array Iterator's [target or null
@@ -9204,6 +9219,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "promiseHandled", DebuggerGlobal_promiseHandled, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "homeObject", DebuggerGlobal_homeObject, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "lexicalThis", DebuggerGlobal_lexicalThis, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "fieldKeys", DebuggerGlobal_fieldKeys, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "iteratorState", DebuggerGlobal_iteratorState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "revokeTarget", DebuggerGlobal_revokeTarget, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "resizableView", DebuggerGlobal_resizableView, 1, 0) ||

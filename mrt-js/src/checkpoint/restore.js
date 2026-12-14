@@ -265,7 +265,18 @@
     const program = "[[" + list("sloppy:" + realm) + "],\n(() => {\"use strict\"; return [" + list("strict:" + realm) + "];})(),\n[" +
       (children.get("root:" + realm) || []).map(scope).join(",\n") + "]]";
     if (!order.length && !envOrder.length) return;
+    // (task ad7a0) the keys the classes' instance fields with computed keys take, queued in the order
+    // the program evaluates the classes, which is the order of `order`
+    const keys = [];
+    for (const group of order) for (const id of group) if (records[id].fieldKeys) keys.push(...records[id].fieldKeys.map(value));
+    const queued = keys.length;
+    if (queued) defineProperty(g, "$mrtCheckpointFieldKeys", { value: keys, configurable: true });
     const made = g === globalThis ? indirectEval(program) : g.eval(program);
+    if (queued) {
+      delete g.$mrtCheckpointFieldKeys;
+      // (each class took exactly its own)
+      if (keys.length) throw new Error("bad class field keys");
+    }
     const functions = made[0].concat(made[1]);
     let scopes = 0;
     (function collect(nested) {

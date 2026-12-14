@@ -265,6 +265,10 @@ mod linux {
               if (!(sv instanceof Savings) || sv.label !== "savings" || sv.interest() !== "bob:" + sumOf(sv.history())) fail("derived private fields");
               if (Account.count() !== 2 || Account.registry().get("ready") !== true || !Account.has(a) || !Account.has(sv) || Account.has({})) fail("static private fields and brands");
               if (b.branded.reveal() !== "branded") fail("private method brand");
+              // computed class field keys (task ad7a0)
+              const k = new Keyed();
+              if (k.dynamic !== 1 || k[fieldSymbol] !== "by symbol" || k.hidden !== 2 || Keyed.static !== "static value" || keyCalls !== 2) fail("computed field keys");
+              if (b.keyedInstance.dynamic !== 1 || b.keyedInstance.hidden !== 2 || Object.keys(Keyed).join() !== "static") fail("instance of a class with computed field keys");
               const free = b.holder.bump();
               if (b.free !== undefined && free !== b.free + 1) fail("let beside const " + free);
               b.free = free;
@@ -279,12 +283,13 @@ mod linux {
         assert!(page.eval(
             r#"builtins.results = [];
                builtins.fulfilled.then(v => builtins.results.push(v.ok));
-               builtins.handled.catch(e => builtins.results.push(e === builtins.failure));"#,
+               builtins.handled.catch(e => builtins.results.push(e === builtins.failure));
+               builtins.thenable.then(v => builtins.results.push(v === builtins.thenTarget));"#,
             "checkpoint-builtins-promises",
         ));
         run_due(page);
         assert!(page.eval(
-            r#"if (builtins.results.join() !== "1,true" || builtins.rejections.length !== 1) {
+            r#"if (builtins.results.join() !== "1,true,true" || builtins.rejections.length !== 1) {
                  throw Error("built-ins fixture: settled promises " + builtins.results + " " + builtins.rejections);
                }
                delete builtins.results;"#,
@@ -1085,18 +1090,17 @@ mod linux {
     fn refuse_unsupported(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
-            // JS state the realm walk cannot save yet, reached from a global (task ad7a0)
+            // JS state the realm walk cannot save yet, reached from a global (task 602f2 since ad7a0)
             ("checkpointRoot.held = new (class { #s = 1; constructor(a = 1) {} })();",
-             "unsupported JS state: class with private elements whose constructor has default or destructured parameters (task ad7a0)"),
-            ("checkpointRoot.held = class { [String(1)] = 1; };", "unsupported JS state: class field with a computed key (task ad7a0)"),
+             "unsupported JS state: class with private elements whose constructor has default or destructured parameters (task 602f2)"),
             ("checkpointRoot.held = (() => { const C = class { m() { return super.x; } }; const m = C.prototype.m; \
               delete C.prototype.m; checkpointRoot.c = C; return m; })();",
-             "unsupported JS state: method using super taken out of its class (task ad7a0)"),
+             "unsupported JS state: method using super taken out of its class"),
             ("checkpointRoot.held = new (class { #p = 1; m() { return () => this.#p; } })().m();",
-             "unsupported JS state: closure using its class's private names (task ad7a0)"),
+             "unsupported JS state: closure using its class's private names (task 602f2)"),
             ("checkpointRoot.held = (() => { const o = {}; class C { #x = 1; static make() { return new C(); } } \
               const c = C.make(); Object.setPrototypeOf(c, o); return c; })();",
-             "unsupported JS state: private field or method of a class not on its prototype chain (task ad7a0)"),
+             "unsupported JS state: private field or method of a class not on its prototype chain (task 602f2)"),
             // (refused for good, task ad7a0)
             ("checkpointRoot.held = (function () { return () => arguments; })();", "unsupported JS state: arguments object of a call"),
             ("var held = { m() { return () => super.x; } }.m();",
@@ -1104,9 +1108,8 @@ mod linux {
             // (task a6bb2) what waits on the scheduling of resumed work (task 06b7b)
             ("checkpointRoot.held = new Promise(() => {});", "unsupported JS state: pending Promise (task 06b7b)"),
             ("checkpointRoot.held = (function* () { yield 1; })();", "unsupported JS state: suspended Generator (task 06b7b)"),
-            ("checkpointRoot.held = (() => { const v = {}; const p = Promise.resolve(v); v.then = 1; return p; })();",
-             "unsupported JS state: Promise fulfilled with a thenable"),
-            ("checkpointRoot.held = new Proxy(new Event('x'), {});", "unsupported JS state: Proxy holding a native object"),
+            ("checkpointRoot.held = Promise.resolve(new Proxy({}, {}));", "unsupported JS state: Promise fulfilled with a proxy"),
+            ("checkpointRoot.held = new Proxy(new Event('x'), {});", "unsupported JS state: Proxy holding a native object (task 602f2)"),
             // (refused for good, task ad7a0)
             ("checkpointRoot.held = new FinalizationRegistry(() => {});", "unsupported JS state: FinalizationRegistry"),
             ("checkpointRoot.held = new Map().keys();", "unsupported JS state: Map Iterator"),

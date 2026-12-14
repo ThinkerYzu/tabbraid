@@ -172,3 +172,19 @@ builtins.account.deposit(5);
 builtins.savings = new Savings("bob", 2);
 builtins.savings.interest();
 builtins.branded = new (class Brand { #secret() { return "branded"; } reveal() { return this.#secret(); } })();
+// Class fields with computed keys (task ad7a0): instance fields keyed by a string and a symbol the
+// class evaluated once, one with a private class's guard, and a static one.
+let keyCalls = 0;
+const fieldSymbol = Symbol("field");
+class Keyed {
+  [(keyCalls++, "dyn" + "amic")] = 1;
+  [fieldSymbol] = "by symbol";
+  static [(keyCalls++, "stat" + "ic")] = "static value";
+  #hidden = 2;
+  get hidden() { return this.#hidden; }
+}
+builtins.keyedInstance = new Keyed();
+// A promise fulfilled with an object that became a thenable after (task ad7a0).
+builtins.thenTarget = { n: 1 };
+builtins.thenable = Promise.resolve(builtins.thenTarget);
+builtins.thenTarget.then = function (resolve) { resolve("hijacked"); };

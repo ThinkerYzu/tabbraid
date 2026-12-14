@@ -357,13 +357,6 @@
       const state = resizableView(raw);
       return state ? { resizable: [state[0], state[1], state[2]] } : {};
     };
-    // Whether `object` or its prototype chain has a `then`, or is a proxy, whose traps could.
-    const thenable = object => {
-      for (let p = object; p instanceof Debugger.Object; p = p.proto) {
-        if (p.isProxy || p.getOwnPropertyDescriptor("then")) return true;
-      }
-      return false;
-    };
     const ids = new Map();
     const records = [];
     const envIds = new Map();
@@ -780,9 +773,11 @@
           return Object.assign(result, { rejected: true, value: value(object.promiseReason),
             handled: promiseHandled(object.unsafeDereference()) });
         }
-        // (resolving with a thenable would call its `then`: such a value is refused)
+        // (resolving with a thenable would call its `then`. The loader resolves before any page property
+        // or prototype exists, so a value is a thenable then only if the loader makes it with methods:
+        // checked once the walk is done, task ad7a0; a proxy's traps would run at once)
         const fulfilled = object.promiseValue;
-        if (fulfilled instanceof Debugger.Object && thenable(fulfilled)) throw later("Promise fulfilled with a thenable");
+        if (fulfilled instanceof Debugger.Object && fulfilled.isProxy) throw new Error("Promise fulfilled with a proxy");
         return Object.assign(result, { rejected: false, value: value(fulfilled), handled: false });
       }
       case "BoundFunctionObject": {
@@ -1127,7 +1122,9 @@
         } catch {
           actual = true;
         }
-        if (actual !== (strict || ownDirective(source))) throw later("strict-mode context");
+        // (refused for good, task ad7a0: the engine's strictness and the directives disagree, as in code
+        // a host compiled strict without one)
+        if (actual !== (strict || ownDirective(source))) throw new Error("function whose strictness its source does not tell");
       }
       const result = { type: types.function, source: saved, env, strict, proto: value(object.proto),
         extensible: object.isExtensible(), props: properties(object) };
@@ -1136,7 +1133,8 @@
       // literal of all its methods (homeObject: undefined when the engine cannot tell it)
       if (method && /\bsuper\b/.test(source)) {
         const home = debuggee(homeObject(object.unsafeDereference()));
-        if (!(home instanceof Debugger.Object)) throw later("method using super without its home object");
+        // (refused for good in a debug engine, whose homeObject cannot read the slot)
+        if (!(home instanceof Debugger.Object)) throw new Error("method using super without its home object (debug engine)");
         const ref = value(home);
         if (ref[0] !== "r") throw later("method using super whose home object is no plain object");
         result.home = ref[1];
@@ -1304,6 +1302,8 @@
       const source = Function.prototype.toString.call(object.unsafeDereference());
       if (source.length > limits.source) throw new Error("function source too long");
       const rewritten = classes.rewrite(source);
+      // (refused for good, task ad7a0: the first of two members of one name is gone from the class)
+      if (rewritten.error === "class with a member defined twice") throw new Error(rewritten.error);
       if (rewritten.error) throw later(rewritten.error);
       if (rewritten.members.length > limits.entries || rewritten.members.some(([, , key]) => key.length > limits.name)) {
         throw new Error("class too large");
@@ -1319,6 +1319,18 @@
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       const result = { type: types.class, source: rewritten.source, members: rewritten.members, env, strict, prototype: null,
         proto: value(object.proto), extensible: object.isExtensible(), props: null };
+      // (task ad7a0) the keys it evaluated for its instance fields with computed keys, which its field
+      // initializers use at each construction: kept in its class body scope's `.fieldKeys`
+      if (rewritten.fieldKeys) {
+        const kept = body ? fieldKeys(body) : undefined;
+        const keys = kept && typeof kept === "object" ? debuggee(kept[0]) : undefined;
+        if (!(keys instanceof Debugger.Object) || own(keys, "length") !== rewritten.fieldKeys) throw later("class field keys");
+        result.fieldKeys = Array.from({ length: rewritten.fieldKeys }, (_, i) => {
+          const key = own(keys, String(i));
+          if (typeof key !== "string" && typeof key !== "symbol") throw later("class field key");
+          return value(key);
+        });
+      }
       // (task ad7a0) a class with private elements: whether it is derived, and its static private
       // fields' values, which its helper assigns again
       if (rewritten.privates) {
@@ -1670,6 +1682,8 @@
       if (!env) return null;
       if (env.type === "declarative" && env.scopeKind === "global") return null;
       if (env.type !== "declarative" || !allowedScopes.has(env.scopeKind)) {
+        // (a module script's scope: its own task, 1db3e)
+        if (env.scopeKind === "module") throw new Error("module scope (task " + tasks.modules + ")");
         throw later((env.scopeKind || env.type) + " scope");
       }
       if (envIds.has(env)) {
@@ -2128,8 +2142,9 @@
       // using `super` is a member taken out of its class, whose `super` would then name another object.
       if (!progress && pendingMembers.length) {
         for (const [id, object] of pendingMembers.splice(0)) {
+          // (refused for good: its home object is a prototype the class makes again)
           if (/\bsuper\b/.test(Function.prototype.toString.call(object.unsafeDereference()))) {
-            throw later("method using super taken out of its class");
+            throw new Error("method using super taken out of its class");
           }
           Object.assign(records[id], phantomClass(object));
         }
@@ -2155,7 +2170,9 @@
       if (!record || record.type !== types.function || record.home === undefined) continue;
       const home = records[record.home];
       if (home.type !== types.object || home.brand || home.port || home.channel || records.some(r => r && r.type === types.class && r.prototype === record.home)) {
-        throw later("method using super whose home object is no plain object");
+        // (refused for good, task ad7a0: an object literal makes only plain objects; this home was
+        // changed into something the loader cannot make as one)
+        throw new Error("method using super whose home object is no plain object");
       }
       const first = homes.get(record.home);
       if (!first) homes.set(record.home, { record, keys: new Set([record.method.join(" ")]) });
@@ -2163,7 +2180,8 @@
         const clash = record.method[0] === "init" ? ["init", "get", "set"] : ["init", record.method[0]];
         if (first.record.env !== record.env || first.record.strict !== record.strict || (first.record.realm || 0) !== (record.realm || 0) ||
             clash.some(kind => first.keys.has(kind + " " + record.method[1]))) {
-          throw later("methods using super of one object made in different scopes");
+          // (refused for good, task ad7a0: no one object literal makes such methods)
+          throw new Error("methods using super of one object made in different scopes");
         }
         first.keys.add(record.method.join(" "));
       }
@@ -2198,6 +2216,16 @@
     const early = new Set([types.object, types.array, types.node, types.buffer, types.map, types.set, types.weakmap,
       types.weakset, types.blob, types.symbol, types.date, types.regexp, types.error, types.wrapper, types.typed,
       types.dataView, types.function, types.proxy, types.bound, types.promise, types.class, types.member]);
+    // (task ad7a0) a settled promise's value the loader makes with methods, which could be a thenable
+    // then: a class, a home object, an instance its classes construct (refused for good: making the
+    // promise later would let the page's properties' getters and `then` run)
+    for (const record of records) {
+      if (record.type !== types.promise || record.rejected || record.value[0] !== "r") continue;
+      const made = records[record.value[1]];
+      if (made.type === types.class || made.stamp || homes.has(record.value[1])) {
+        throw new Error("Promise fulfilled with a class or an object the loader makes with its methods");
+      }
+    }
     for (const record of records) {
       const taken = record.type === types.proxy ? [record.target, record.handler] :
         record.type === types.bound ? [record.target, record.this, ...record.args] :

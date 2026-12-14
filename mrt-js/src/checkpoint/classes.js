@@ -50,6 +50,14 @@
 
   const keyOf = name => name.type === "Identifier" ? name.name : name.type === "Literal" ? String(name.value) : null;
   const FLAG = "globalThis.$mrtCheckpointStamping";
+  // (an instance field's computed key: the loader's queue of saved keys, in the order the program
+  // evaluates the classes: task ad7a0)
+  const KEYS = "globalThis.$mrtCheckpointFieldKeys.shift()";
+  const isKeys = node => node && node.type === "CallExpression" && node.arguments.length === 0 &&
+    node.callee.type === "MemberExpression" && !node.callee.computed && node.callee.property.type === "Identifier" &&
+    node.callee.property.name === "shift" && node.callee.object.type === "MemberExpression" && !node.callee.object.computed &&
+    node.callee.object.object.type === "Identifier" && node.callee.object.object.name === "globalThis" &&
+    node.callee.object.property.type === "Identifier" && node.callee.object.property.name === "$mrtCheckpointFieldKeys";
   const HELPERS = ["$mrtCheckpointPrivate", "$mrtCheckpointStatic"];
   // (the helpers' text, from the private field names)
   const helpers = (fields, statics) => " static [\"" + HELPERS[0] + "\"](o, v) {" + fields.map((name, i) => " o." + name + " = v[" + i + "];").join("") +
@@ -76,6 +84,7 @@
     const stamped = hasPrivate(expression);
     const privates = { fields: [], statics: [], elements: [], derived: !!expression.superClass };
     const accessors = [];
+    let fieldKeys = 0;
     for (const member of expression.body) {
       if (member.type === "ClassMethod") {
         const key = member.name.type === "ComputedName" ? null : keyOf(member.name);
@@ -100,10 +109,26 @@
         // (a member's script starts at its parameters, after the name)
         offsets.push(source.indexOf("(", offset(member.name.loc.end)));
       } else if (member.type === "ClassField") {
-        if (member.name.type === "ComputedName") return { error: "class field with a computed key" };
+        const isStaticField = isStatic(source, offset(member.loc.start));
+        // (task ad7a0) a computed key: a static field's, whose value is a saved property, becomes a
+        // placeholder and loses its initializer; an instance field's is the key the class evaluated,
+        // which the writer saves (fieldKeys) and the loader queues
+        if (member.name.type === "ComputedName") {
+          if (isStaticField) {
+            edits.push([...range(member.name), "[\"" + PLACEHOLDER + placeholders++ + "\"]"]);
+            if (member.init) edits.push([offset(member.name.loc.end), offset(member.loc.end), ""]);
+            continue;
+          }
+          edits.push([...range(member.name), "[" + KEYS + "]"]);
+          fieldKeys++;
+          if (member.init && stamped) {
+            const [start, end] = [offset(member.init.loc.start), offset(member.init.loc.end)];
+            edits.push([start, start, FLAG + " ? void 0 : ("], [end, end, ")"]);
+          }
+          continue;
+        }
         const key = keyOf(member.name);
         if (key === null) return { error: "class field " + member.name.type };
-        const isStaticField = isStatic(source, offset(member.loc.start));
         if (key.startsWith("#")) (isStaticField ? privates.statics : privates.fields).push(key);
         if (member.init && isStaticField) edits.push([offset(member.name.loc.end), offset(member.loc.end), ""]);
         // (an instance field's initializer runs at construction: not while the loader stamps)
@@ -140,7 +165,8 @@
       seen.add(slot + " " + kind);
     }
     if (stamped && JSON.stringify(listed.privates) !== JSON.stringify(privates)) return { error: "class source" };
-    return { source: text, members: listed, offsets, privates: stamped ? privates : null };
+    if (listed.fieldKeys !== fieldKeys) return { error: "class source" };
+    return { source: text, members: listed, offsets, privates: stamped ? privates : null, fieldKeys };
   }
 
   function members(source) {
@@ -149,6 +175,8 @@
     const { expression, offset } = parsed;
     if (expression.superClass && !(expression.superClass.type === "Literal" && expression.superClass.value === null)) return null;
     const list = [];
+    // (task ad7a0) how many instance fields take a queued key
+    list.fieldKeys = 0;
     let placeholders = 0;
     // (task ad7a0) a class with private elements: the shapes rewrite() gives it, and its helpers
     const stamped = hasPrivate(expression);
@@ -184,11 +212,22 @@
         }
         list.push([!!member.static, member.kind, key]);
       } else if (member.type === "ClassField") {
+        const isStaticField = isStatic(source, offset(member.loc.start));
+        if (member.init && isStaticField) return null;
+        // (task ad7a0) a computed key: a static field's placeholder, or an instance field's queued key
+        if (member.name.type === "ComputedName") {
+          const inner = member.name.name;
+          if (isStaticField ? !(inner && inner.type === "Literal" && inner.value === PLACEHOLDER + placeholders++) : !isKeys(inner)) return null;
+          if (!isStaticField) list.fieldKeys++;
+          if (member.init && stamped && !(member.init.type === "ConditionalExpression" && isFlag(member.init.test) &&
+              isVoid(member.init.consequent))) {
+            return null;
+          }
+          continue;
+        }
         if (member.name.type !== "Identifier" && member.name.type !== "Literal") return null;
         const key = keyOf(member.name);
         if (key === null) return null;
-        const isStaticField = isStatic(source, offset(member.loc.start));
-        if (member.init && isStaticField) return null;
         if (key.startsWith("#")) (isStaticField ? privates.statics : privates.fields).push(key);
         // (an instance field of a class with private elements: its initializer does not run while
         // the loader stamps)

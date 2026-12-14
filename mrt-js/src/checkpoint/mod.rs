@@ -52,8 +52,11 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 pub const FORMAT_VERSION: u64 = 17;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 13;
-/// The task that adds the JS classes and function forms the writer refuses.
-pub const JS_TASK: &str = "ad7a0";
+/// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
+/// closed the ones it listed).
+pub const JS_TASK: &str = "602f2";
+/// The task that saves what module scripts made: module scopes, imports and module records.
+pub const MODULE_TASK: &str = "1db3e";
 /// The tasks the writer names when it refuses native state it reaches: listeners and objects of a
 /// window it does not save, ports it cannot move, and the runtime's JS-written objects and private
 /// state.
@@ -61,6 +64,7 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
     ("frames", FRAMES_TASK),
     ("runtime", RUNTIME_TASK),
     ("resume", RESUME_TASK),
+    ("modules", MODULE_TASK),
 ];
 // Work the runtime has outside the page that a restore can neither resume nor repeat safely (a load
 // in flight, an XHR, an event stream, a BroadcastChannel) is refused for good, by a reason that
@@ -2380,6 +2384,16 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 // (task ad7a0: and whether it has private elements, `derived` then, which the check
                 // matches against its text: the loader constructs only such a class)
                 sources.push(json!([source, "class", members, record.get("derived").cloned().unwrap_or(Value::Null)]));
+                // (task ad7a0) the keys of its instance fields with computed keys: strings or symbols
+                if let Some(keys) = record.get("fieldKeys") {
+                    let keys = keys.as_array().filter(|k| !k.is_empty() && k.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    for key in keys {
+                        value(key, false)?;
+                        if !matches!(key[0].as_str(), Some("s" | "y" | "Y" | "W")) {
+                            return Err(invalid());
+                        }
+                    }
+                }
                 // (task ad7a0) a class with private elements: whether it is derived, and the values of
                 // its static private fields
                 if let Some(derived) = record.get("derived") {
