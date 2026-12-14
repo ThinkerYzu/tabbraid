@@ -55,7 +55,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 30;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 30;
+pub const REGISTRY_VERSION: u64 = 31;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -176,6 +176,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // Objects a window makes once, on first use (task b7da4): the factory of trustedTypes, made again
     // on the restored page's first use; a page that holds one is refused (firstUse)
     ("prelude.js tt.factory", "firstUse"),
+    // (task cdad1) the trusted types policies the window made, in order, with their names and the
+    // page's callbacks; each Trusted object's type and string; the factory's emptyHTML and emptyScript
+    ("prelude.js ttPolicies", "list"),
+    ("prelude.js ttPolicyNames", "objects"),
+    ("prelude.js ttPolicyOptions", "objects"),
+    ("prelude.js trustedData", "objects"),
+    ("prelude.js shared.trustedData", "objects"),
+    ("prelude.js ttEmpty", "named"),
     // a load in flight (fetch, XHR, sendBeacon, EventSource): its request may have reached the
     // server, so a restore can neither send it again nor deliver its answer (Gecko's BFCacheStatus
     // REQUEST keeps such a page out of the bfcache). Refused for good (task 7cf87).

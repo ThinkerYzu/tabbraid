@@ -3773,7 +3773,17 @@
   // the page's policies and the window's TrustedTypePolicyFactory (a box: the group's maker is a
   // piece, which cannot assign this file's bindings)
   const tt = { __proto__: null, policies: [], factory: null };
-  const ttCreatedNames = [];
+  // The policies the window's factory made, in order (Gecko keeps their names, mCreatedPolicyNames:
+  // these are the policies' names, ttPolicyNames), the [StoreInSlot] emptyHTML and emptyScript by
+  // type, and the factory's default policy, the made policy named "default". (Kept here, not in the
+  // piece, so a checkpoint's walk of the runtime's state finds them as tables: task cdad1.)
+  const ttPolicies = new Set();
+  const ttPolicyNames = new WeakMap();
+  const ttEmpty = new Map();
+  const ttDefaultPolicy = () => {
+    for (const p of ttPolicies) if (ttPolicyNames.get(p) === "default") return p;
+    return null;
+  };
   // a script the runtime runs itself (a page's <script>, a string timer): the next eval is not checked
   let ttEvalExempt = false;
   const ttRequireState = () => {
@@ -3813,7 +3823,9 @@
   // nsCSPPolicy::ShouldCreateViolationForNewTrustedTypesPolicy
   const ttPolicyNameViolates = (names, name) => {
     if (names.includes("'none'")) return true;
-    if (ttCreatedNames.includes(name) && !names.includes("'allow-duplicates'")) return true;
+    let made = false;
+    for (const p of ttPolicies) if (ttPolicyNames.get(p) === name) made = true;
+    if (made && !names.includes("'allow-duplicates'")) return true;
     return !(names.includes("*") || names.includes(name));
   };
   // TrustedTypePolicy::DetermineTrustedPolicyValue: the callback's string, or null (void)
@@ -3870,7 +3882,7 @@
       define(global, name, C);
     }
 
-    const policyNames = new WeakMap();
+    const policyNames = ttPolicyNames;
     const TrustedTypePolicy = { TrustedTypePolicy: function () { throw new TypeError("Illegal constructor."); } }.TrustedTypePolicy;
     const policyOf = (o, member) => {
       if (o === null || typeof o !== "object" || !policyNames.has(o)) throw new TypeError(`'${member}' called on an object that does not implement interface TrustedTypePolicy.`);
@@ -3897,7 +3909,6 @@
     // TrustedTypePolicyFactory, one per global (nsGlobalWindowInner::TrustedTypes)
     const TrustedTypePolicyFactory = { TrustedTypePolicyFactory: function () { throw new TypeError("Illegal constructor."); } }.TrustedTypePolicyFactory;
     const P = TrustedTypePolicyFactory.prototype;
-    let defaultPolicy = null, emptyHTML = null, emptyScript = null;
     const factoryOf = (o, member) => {
       if (o !== tt.factory) throw new TypeError(`'${member}' called on an object that does not implement interface TrustedTypePolicyFactory.`);
     };
@@ -3926,12 +3937,11 @@
           if (!p.reportOnly) blocked = true;
         }
         if (blocked) throw new TypeError(`TrustedTypePolicyFactory.createPolicy: Content-Security-Policy blocked creating policy named '${name}'`);
-        if (name === "default" && defaultPolicy) throw new TypeError("TrustedTypePolicyFactory.createPolicy: Tried to create a second default policy");
+        if (name === "default" && ttDefaultPolicy()) throw new TypeError("TrustedTypePolicyFactory.createPolicy: Tried to create a second default policy");
         const policy = objectCreate(TrustedTypePolicy.prototype);
         policyNames.set(policy, name);
         ttPolicyOptions.set(policy, options);
-        if (name === "default") defaultPolicy = policy;
-        ttCreatedNames.push(name);
+        ttPolicies.add(policy);
         return policy;
       },
       isHTML(value) { factoryOf(this, "isHTML"); return !!(value && typeof value === "object" && trustedData.get(value)?.[0] === "TrustedHTML"); },
@@ -3966,9 +3976,10 @@
       enumerable: true, configurable: true,
     });
     // [StoreInSlot]: the same object at each read
-    accessor("emptyHTML", () => (emptyHTML ??= ttMake("TrustedHTML", "")));
-    accessor("emptyScript", () => (emptyScript ??= ttMake("TrustedScript", "")));
-    accessor("defaultPolicy", () => defaultPolicy);
+    const empty = type => { if (!ttEmpty.has(type)) ttEmpty.set(type, ttMake(type, "")); return ttEmpty.get(type); };
+    accessor("emptyHTML", () => empty("TrustedHTML"));
+    accessor("emptyScript", () => empty("TrustedScript"));
+    accessor("defaultPolicy", () => ttDefaultPolicy());
     defineOwn(P, Symbol.toStringTag, { value: "TrustedTypePolicyFactory", configurable: true });
     define(global, "TrustedTypePolicyFactory", TrustedTypePolicyFactory);
     tt.factory = objectCreate(P);

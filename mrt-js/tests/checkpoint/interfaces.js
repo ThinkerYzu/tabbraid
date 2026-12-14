@@ -110,9 +110,14 @@ var interfacesFixture = (() => {
   const path = new Path2D("M0 0");
   path.lineTo(1, 2);
   const imageData = new ImageData(new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]), 2);
+  // (task cdad1) trusted types: a default policy, another one, a TrustedHTML it made, emptyHTML
+  const defaultPolicy = trustedTypes.createPolicy("default", { createHTML: s => "<b>" + s + "</b>" });
+  const policy = trustedTypes.createPolicy("p", { createScriptURL: s => "/x/" + s });
+  const trustedHTML = defaultPolicy.createHTML("hi");
+  const emptyHTML = trustedTypes.emptyHTML;
   const perfObserver = new PerformanceObserver(() => {});
   perfObserver.observe({ entryTypes: ["mark"] });
-  return { video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { defaultPolicy, policy, trustedHTML, emptyHTML, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

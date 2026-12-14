@@ -79,6 +79,12 @@
   const ms = fx.mediaSource;
   if (!(ms instanceof MediaSource) || ms.readyState !== "open" || v.src !== fx.mediaURL || ms.sourceBuffers.length !== 0) fail("MediaSource " + ms.readyState);
   if (!(fx.buffered instanceof TimeRanges) || fx.buffered.length !== 0) fail("TimeRanges");
+  // (task cdad1) trusted types: the policies, their callbacks, the Trusted objects
+  if (trustedTypes.defaultPolicy !== fx.defaultPolicy || !(fx.policy instanceof TrustedTypePolicy) || fx.policy.name !== "p" ||
+      fx.defaultPolicy.name !== "default") fail("trusted types policies");
+  if (!trustedTypes.isHTML(fx.trustedHTML) || String(fx.trustedHTML) !== "<b>hi</b>" || trustedTypes.emptyHTML !== fx.emptyHTML ||
+      String(fx.emptyHTML) !== "" || String(fx.policy.createScriptURL("a")) !== "/x/a") fail("trusted types objects");
+  try { trustedTypes.createPolicy("default", {}); fail("second default policy"); } catch (e) { if (!(e instanceof TypeError)) throw e; }
   // (task cdad1) the 2d context's state, the gradient, the path and the image data
   const c2 = fx.ctx2d;
   if (!(c2 instanceof CanvasRenderingContext2D) || fx.canvas.getContext("2d") !== c2 || c2.canvas !== fx.canvas || fx.canvas.width !== 20) fail("2d context");
