@@ -553,13 +553,13 @@ static bool DebuggerGlobal_mutationObservers(JSContext* cx, unsigned argc, JS::V
 // The page window's registry: its definitions in order, each with the name, the constructor, the
 // lifecycle callbacks define() read from its prototype, the observed attributes and the flags; and
 // the definition of each element that has one (upgraded; an element's state is in the arena). The loader defines them again without reading the constructor or its prototype. Reactions
-// waiting and a definition or upgrade under way refuse the page in the census; a whenDefined promise
-// refuses it in the writer.
+// waiting and a definition or upgrade under way refuse the page in the census. A whenDefined promise
+// (task 06b7b) is saved as a pending promise the loader asks whenDefined for again.
 
 // customElementState() in the debugger global: {definitions: [[name, constructor, adopted,
 // attributeChanged, connected, connectedMove, disconnected, observedAttributes, formAssociated,
 // disableInternals, disableShadow]...], elements: [[node, definition index]...] (by node), promises:
-// the whenDefined promises waiting}, values wrapped for the caller. Reads only.
+// [[name, promise]...] the whenDefined promises waiting, by name}, values wrapped for the caller. Reads only.
 static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   MrtJs* js = tJs;
@@ -618,7 +618,24 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
   if (!JS_DefineProperty(cx, out, "definitions", v, JSPROP_ENUMERATE)) return false;
   v.setObject(*elementsArray);
   if (!JS_DefineProperty(cx, out, "elements", v, JSPROP_ENUMERATE)) return false;
-  v.setNumber(registry ? double(registry->mWhenDefinedPromiseMap.size()) : 0.0);
+  // (task 06b7b) the whenDefined promises waiting, [name, promise], by name
+  JS::RootedValueVector promises(cx);
+  if (registry) {
+    std::vector<std::string> names;
+    for (auto& [name, promise] : registry->mWhenDefinedPromiseMap) names.push_back(name);
+    std::sort(names.begin(), names.end());
+    for (const std::string& name : names) {
+      JS::RootedValueArray<2> pair(cx);
+      if (!NewString(cx, name.data(), name.size(), pair[0])) return false;
+      pair[1].setObject(*registry->mWhenDefinedPromiseMap[name].get());
+      if (!JS_WrapValue(cx, pair[1])) return false;
+      JSObject* array = JS::NewArrayObject(cx, pair);
+      if (!array || !promises.append(JS::ObjectValue(*array))) return false;
+    }
+  }
+  JS::RootedObject promisesArray(cx, JS::NewArrayObject(cx, promises));
+  if (!promisesArray) return false;
+  v.setObject(*promisesArray);
   if (!JS_DefineProperty(cx, out, "promises", v, JSPROP_ENUMERATE)) return false;
   args.rval().setObject(*out);
   return true;

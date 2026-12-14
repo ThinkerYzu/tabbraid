@@ -189,3 +189,20 @@ builtins.keyedInstance = new Keyed();
 builtins.thenTarget = { n: 1 };
 builtins.thenable = Promise.resolve(builtins.thenTarget);
 builtins.thenTarget.then = function (resolve) { resolve("hijacked"); };
+// Pending promises (task 06b7b): one nothing settles; one whose resolve and reject the page holds,
+// with a `then` chain and a `catch` it does not hold; one with a rejection handler only its reaction
+// holds; one resolved to that one (its spent resolve held); one resolved to a page thenable, whose
+// `then` holds the live resolve the engine gave it; and a whenDefined promise with a reaction. The
+// restored pages settle them (verify_pending_promises).
+const pending = builtins.pending = { log: [] };
+pending.forever = new Promise(() => {});
+pending.held = new Promise((resolve, reject) => { pending.resolve = resolve; pending.reject = reject; });
+pending.chain = pending.held.then(v => { pending.log.push("then " + v); return v * 2; }).then(v => { pending.log.push("then2 " + v); });
+pending.caught = pending.held.catch(() => pending.log.push("wrong catch"));
+pending.second = new Promise((resolve, reject) => { pending.rejectSecond = reject; });
+pending.second.then(() => pending.log.push("wrong then"), e => pending.log.push("rejected " + e));
+pending.follower = new Promise(resolve => { pending.spentResolve = resolve; resolve(pending.second); });
+pending.thenable = { then(onFulfilled) { pending.adopt = onFulfilled; } };
+pending.adopted = new Promise(resolve => resolve(pending.thenable));
+pending.defined = customElements.whenDefined("x-later");
+pending.defined.then(c => pending.log.push("defined " + c.name));

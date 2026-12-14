@@ -13,7 +13,8 @@
 // literal is; a class from its rewritten text, which makes its prototype and members; a scope with
 // const bindings a generator resumed in pass two: task a6bb2; one with bindings the source had not
 // initialized, a generator that never declares them: task ad7a0); then proxies, bound functions and
-// settled promises (task a6bb2); then the native
+// settled promises (task a6bb2), pending promises with their reactions and resolving functions (task
+// 06b7b); then the native
 // objects, whose makers take reflectors, records and prototypes made before; then the lists and
 // declarations, made again for their node and key (task 0f662); a compiled event handler is compiled
 // again from its body (task 994bc); then ranges, traversal and XML queries (task 67c73); then abort
@@ -465,7 +466,15 @@
   // of the page's runs.
   // (task ad7a0) a revocable proxy's revoke function, by the proxy's record
   const revokes = new Map();
-  const later = new Set([types.proxy, types.bound, types.promise, types.revoke]);
+  // (task 06b7b) a pending promise `new Promise` made: its pair of resolving functions, by its record;
+  // the promise whose reaction makes one, by its record; the names whenDefined makes ones for
+  const pairs = new Map();
+  const promiseParents = new Map();
+  records.forEach((entry, id) => {
+    if (entry.type === types.promise && entry.pending) entry.reactions.forEach(reaction => promiseParents.set(reaction[3], id));
+  });
+  const whenDefinedNames = new Map(graph.customElements.whenDefined.map(([name, id]) => [id, name]));
+  const later = new Set([types.proxy, types.bound, types.promise, types.revoke, types.resolver]);
   const making = new Set();
   function make(id) {
     const entry = records[id];
@@ -509,7 +518,44 @@
     case types.bound:
       cells[id] = bind.call(of(entry.target), of(entry.this), ...entry.args.map(of));
       break;
+    // (task 06b7b) a resolving function: of its promise's pair, or of a pair that already ran
+    case types.resolver: {
+      if (entry.promise !== null) {
+        make(entry.promise);
+        cells[id] = pairs.get(entry.promise)[entry.kind];
+        break;
+      }
+      let spent;
+      new g.Promise((resolve, reject) => { spent = { resolve, reject }; });
+      spent.resolve();
+      cells[id] = spent[entry.kind];
+      break;
+    }
     case types.promise: {
+      if (entry.pending) {
+        // (task 06b7b) made by the reaction of the promise it comes from, which makes it with the rest
+        // of that promise's reactions, in order
+        if (entry.made === "reaction") {
+          make(promiseParents.get(id));
+          break;
+        }
+        // (the registry's own whenDefined: the page's properties are not there yet)
+        cells[id] = entry.made === "whenDefined" ? g.customElements.whenDefined(whenDefinedNames.get(id)) :
+          new g.Promise((resolve, reject) => pairs.set(id, { resolve, reject }));
+        // Each reaction in order, by the bootstrap's `then`. The promise is as pass one made it, so
+        // `then` finds the bootstrap's Promise as its constructor. A promise resolved to this one
+        // ("follows") is made as `then` with no handlers makes one: it takes this one's state.
+        const react = parent => {
+          const then = realmOf(records[parent]).Promise.prototype.then;
+          for (const [kind, onFulfilled, onRejected, child] of records[parent].reactions) {
+            cells[child] = kind === "follows" ? then.call(cells[parent]) :
+              then.call(cells[parent], onFulfilled === null ? undefined : of(onFulfilled), onRejected === null ? undefined : of(onRejected));
+            react(child);
+          }
+        };
+        react(id);
+        break;
+      }
       const v = of(entry.value);
       if (entry.rejected) {
         cells[id] = realmNatives[entry.realm || 0].rejected(v, entry.handled);

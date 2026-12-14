@@ -343,6 +343,44 @@ mod linux {
 
     /// Check the promises of the built-ins fixture: they settle as saved, and no second
     /// unhandledrejection event comes after the restore.
+    /// Settle the built-ins fixture's pending promises (task 06b7b) on a restored page. The first
+    /// restore (`first`) checks none settled, resolves the held promise and checks its chain ran in
+    /// order; the others stay pending for the recapture. The last restore settles the rest: rejects
+    /// the promise a reaction and a follower wait on, calls the spent resolve (nothing happens) and
+    /// the thenable's live one, defines the awaited custom element, and checks the forever-pending
+    /// one still is.
+    fn verify_pending_promises(page: &mut Page, first: bool) {
+        let settle = if first {
+            r#"{
+              const p = builtins.pending;
+              if (p.log.length) throw Error("pending promises settled before " + p.log);
+              p.resolve(3);
+              p.reject("late");
+              p.chain.then(v => p.log.push("chain " + v));
+              p.caught.then(v => p.log.push("caught " + v));
+            }"#
+        } else {
+            r#"{
+              const p = builtins.pending;
+              if (p.log.join() !== "then 3,then2 6,caught 3,chain undefined") throw Error("pending promises: first restore " + p.log);
+              p.log.length = 0;
+              p.spentResolve(5);
+              p.rejectSecond("no");
+              p.follower.then(() => p.log.push("wrong follower"), e => p.log.push("follower " + e));
+              p.adopt("adopted");
+              p.adopted.then(v => p.log.push(v));
+              customElements.define("x-later", class XLater extends HTMLElement {});
+              Promise.race([p.forever, Promise.resolve("still pending")]).then(v => p.log.push(v));
+            }"#
+        };
+        assert!(page.eval(settle, "checkpoint-pending-promises"));
+        let expected = if first { "then 3,then2 6,caught 3,chain undefined" } else { "rejected no,adopted,defined XLater,follower no,still pending" };
+        let check = format!(
+            r#"if (builtins.pending.log.join() !== "{expected}") throw Error("pending promises: " + builtins.pending.log);"#
+        );
+        assert!(page.eval(&check, "checkpoint-pending-promises"));
+    }
+
     fn verify_builtin_promises(page: &mut Page) {
         assert!(page.eval(
             r#"builtins.results = [];
@@ -1613,20 +1651,26 @@ mod linux {
             ("checkpointRoot.held = (function () { return () => arguments; })();", "unsupported JS state: arguments object of a call"),
             ("var held = { m() { return () => super.x; } }.m();",
              "unsupported JS state: arrow function using arguments, super, new.target or eval inside a function or method"),
-            // (task a6bb2) what waits on the scheduling of resumed work (task 06b7b)
-            ("checkpointRoot.held = new Promise(() => {});", "unsupported JS state: pending Promise (task 06b7b)"),
-            ("checkpointRoot.held = (function* () { yield 1; })();", "unsupported JS state: suspended Generator (task 06b7b)"),
+            // (task 06b7b) suspended frames, which the pinned engine cannot make again (task 5a535), and
+            // pending promises a saved reaction does not settle
+            ("checkpointRoot.held = (function* () { yield 1; })();", "unsupported JS state: suspended Generator (task 5a535)"),
+            ("checkpointRoot.held = (async () => { await new Promise(() => {}); })();",
+             "unsupported JS state: async function in flight (task 5a535)"),
+            ("checkpointRoot.held = new Promise(() => {}); Promise.all([checkpointRoot.held]);",
+             "unsupported JS state: Promise reaction made by Promise.all, finally or the runtime (task 602f2)"),
+            // (a `then` of a promise the page does not hold: as a runtime's native promise would be)
+            ("checkpointRoot.held = new Promise(() => {}).then(() => {});", "unsupported JS state: pending Promise settled outside the page (task cdad1)"),
             ("checkpointRoot.held = Promise.resolve(new Proxy({}, {}));", "unsupported JS state: Promise fulfilled with a proxy"),
             ("checkpointRoot.held = new Proxy(new Event('x'), {});", "unsupported JS state: Proxy holding a native object (task 602f2)"),
             // (refused for good, task ad7a0)
             ("checkpointRoot.held = new FinalizationRegistry(() => {});", "unsupported JS state: FinalizationRegistry"),
             ("checkpointRoot.held = new Map().keys();", "unsupported JS state: Map Iterator"),
-            ("checkpointRoot.held = Promise.withResolvers().resolve;", "unsupported JS state: native function (anonymous) that is no built-in"),
+            ("checkpointRoot.held = [1].values().map(x => x);", "unsupported JS state: suspended Iterator Helper (task 5a535)"),
             // (task 1db3e) module scripts that did not run to their end
             ("__mrtModuleScript('data:text/javascript,export%20let%20e%20%3D%201%3B%20throw%201', null);",
              "unsupported JS state: module script that threw (task 602f2)"),
             ("__mrtModuleScript('data:text/javascript,await%20new%20Promise(()%20%3D%3E%20%7B%7D)', null);",
-             "unsupported JS state: module awaiting at its top level (task 06b7b)"),
+             "unsupported JS state: module awaiting at its top level (task 5a535)"),
             // A changed built-in is page state the bootstrap does not hold.
             ("Array.prototype.held = 1;", "unsupported JS state: modified built-in: Array"),
             ("Math.max = Math.min;", "unsupported JS state: modified built-in: Math"),
@@ -1679,10 +1723,10 @@ mod linux {
             ("natives.held = new TaskController();", "runtime object TaskSignal (task cdad1)"),
             // scheduler.postTask tasks whose promise something can see or that follow a TaskSignal, a
             // scheduler.yield continuation (task 80601 saves the others)
-            ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task 06b7b)"),
-            ("natives.held = scheduler.postTask(() => {});", "(task 06b7b)"),
+            ("scheduler.postTask(() => {}).then(() => {});", "postTask promise awaited or with reactions (task cdad1)"),
+            ("natives.held = scheduler.postTask(() => {});", "(task cdad1)"),
             ("scheduler.postTask(() => {}, { signal: new TaskController().signal });", "postTask task following a TaskSignal (task cdad1)"),
-            ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 06b7b)"),
+            ("scheduler.postTask(async () => { await scheduler.yield(); }); __mrt.runNextTimer(1e9);", "(task 5a535)"),
             // a compression stream the page used (task 80601 saves unused ones)
             ("natives.held = new CompressionStream('gzip'); void natives.held.readable;", "CompressionStream whose streams the page used (task 3ccb9)"),
             // a form's RadioNodeList of a name: a query list of the runtime's no node keeps
@@ -1940,6 +1984,8 @@ mod linux {
             verify_builtins(page);
             page.shrink_gc();
             verify_builtins(page);
+            // (task 06b7b) the pending promises, after the minor and compacting collections
+            verify_pending_promises(page, recapture.is_some());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("built-ins recapture");
             }

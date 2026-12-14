@@ -25,7 +25,8 @@
 // no longer holds (its class made again from its text). Since task 1db3e the page's module scripts:
 // a module's scope is a record with `module`, every module of the loader is an entry of the graph's
 // `modules` (its imports and exports, its scope or its exports' values), a namespace is the value
-// ["m", index] and import.meta an object record with `meta`. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
+// ["m", index] and import.meta an object record with `meta`. Since task 06b7b pending promises with
+// their reactions, and promises' resolving functions. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
 // nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
@@ -73,9 +74,21 @@
   // The runtime's state against the baseline's fingerprint. `isPage` tells the page's objects: those
   // saved, the reflectors, and functions of page scripts. Returns what the rules save.
   // (task 5da5c) once per window: `realm` its global, baseline and runtime fingerprint.
-  function checkRuntime(realm, isPage, isBuiltin, lazy, rules, tasks) {
+  // (task 06b7b) `savedPending(promise)`: whether the walk saved a pending promise, which a resolving
+  // function in the runtime's slots would settle (a restore would not give the runtime that function).
+  function checkRuntime(realm, isPage, isBuiltin, lazy, rules, tasks, savedPending) {
     const { baseline, runtimeBaseline } = realm;
     const { tags, slots } = runtimeState(dbg, realm.global, baseline.names, isPage, isBuiltin);
+    for (const list of slots.values()) {
+      for (const slot of list) {
+        const v = slot.value;
+        if (!(v instanceof Debugger.Object) || !v.callable || v.script) continue;
+        const state = resolvingFunction(v.unsafeDereference());
+        if (state && state[1] !== null && savedPending(v.makeDebuggeeValue(state[1]))) {
+          throw new Error("pending Promise the runtime settles (task " + tasks.runtime + ")");
+        }
+      }
+    }
     const scopeOf = key => key.slice(0, key.indexOf(" "));
     const baseScopes = new Set(Object.keys(runtimeBaseline).filter(key => !key.startsWith("g.")).map(scopeOf));
     const saved = [];
@@ -460,6 +473,12 @@
     const ids = new Map();
     const records = [];
     const envIds = new Map();
+    // (task 06b7b) the pending promises' records -> {byDefault, used} (promiseFlags), the reaction that
+    // settles one made by a reaction (record -> [promise record, kind]), and the resolving functions of
+    // a pending promise ([resolver record, promise record])
+    const pendingPromises = new Map();
+    const promiseOrigins = new Map();
+    const liveResolvers = [];
     const weak = [];
     let strings = 0;
 
@@ -998,8 +1017,7 @@
         return Object.assign(common(object, types.wrapper, null, skip), { kind: object.class, value: value(primitive) });
       }
       case "Promise": {
-        // (a pending promise's reactions are jobs the restored page cannot be given yet)
-        if (object.promiseState === "pending") throw new Error("pending Promise (task " + tasks.resume + ")");
+        if (object.promiseState === "pending") return pendingPromiseRecord(object);
         const result = common(object, types.promise);
         if (object.promiseState === "rejected") {
           return Object.assign(result, { rejected: true, value: value(object.promiseReason),
@@ -1375,11 +1393,81 @@
       return result;
     }
 
+    // A pending promise (task 06b7b): how the loader makes it and its reactions in order, from the
+    // Debugger's getPromiseReactions. A promise with the engine's default resolving functions, or one
+    // already resolved to another promise, is settled only by the reaction that made it ("then", the
+    // result of a `then`) or that it follows ("follows", resolved to this promise): such a promise is
+    // made "reaction", which the walk's end checks (promiseOrigins). Any other is made "executor", by
+    // `new Promise`: its resolve and reject functions are RESOLVER records. A reaction that resumes a
+    // frame (an await) is refused with the frames (task 5a535); one the engine made for
+    // Promise.all, finally or a runtime's native code takes a native handler and is refused by it.
+    function pendingPromiseRecord(object) {
+      const raw = object.unsafeDereference();
+      const id = ids.get(object);
+      const [byDefault, used, async] = promiseFlags(raw);
+      const handled = promiseHandled(raw);
+      const result = Object.assign(common(object, types.promise),
+        { pending: true, rejected: false, value: ["u"], handled: false, made: "executor", reactions: [] });
+      pendingPromises.set(id, { byDefault, used, async });
+      const reactions = object.getPromiseReactions();
+      if (reactions.length > limits.entries) throw new Error("too many entries");
+      if (handled && !reactions.length) throw later("pending Promise marked handled");
+      result.handled = handled;
+      const child = (promise, kind) => {
+        const ref = value(promise);
+        if (ref[0] !== "r" || records[ref[1]] === null || records[ref[1]].type !== types.promise || !records[ref[1]].pending) {
+          throw new Error("Promise reaction");
+        }
+        if (promiseOrigins.has(ref[1])) throw new Error("Promise settled by two reactions");
+        promiseOrigins.set(ref[1], [id, kind]);
+        return ref[1];
+      };
+      reactions.forEach((reaction, index) => {
+        if (reaction instanceof Debugger.Frame) {
+          const callee = reaction.callee;
+          throw new Error((callee && callee.isGeneratorFunction ? "suspended AsyncGenerator" : "async function in flight") +
+            " (task " + tasks.resume + ")");
+        }
+        if (reaction instanceof Debugger.Object) {
+          result.reactions.push(["follows", null, null, child(reaction, "follows")]);
+          return;
+        }
+        if (!(reaction.result instanceof Debugger.Object)) throw later("Promise reaction with no promise");
+        // (a handler the engine made, a native function no built-in, which no resolving function is)
+        const handler = h => {
+          if (h === undefined) return null;
+          if (h instanceof Debugger.Object && h.callable && !h.script && !table.has(h) && !resolvingFunction(h.unsafeDereference())) {
+            throw later("Promise reaction made by Promise.all, finally or the runtime");
+          }
+          return value(h);
+        };
+        const onFulfilled = handler(reaction.resolve), onRejected = handler(reaction.reject);
+        result.reactions.push(["then", onFulfilled, onRejected, child(reaction.result, "then")]);
+      });
+      return result;
+    }
+
+    // A promise's resolve or reject function (task 06b7b): its pending promise, or none once either
+    // of its pair ran (then it does nothing when called, as the loader's spent pair).
+    function resolverRecord(object, state) {
+      const result = Object.assign(common(object, types.resolver), { kind: state[0], promise: null });
+      if (state[1] !== null) {
+        const ref = value(debuggee(state[1]));
+        if (ref[0] !== "r") throw new Error("resolving function");
+        result.promise = ref[1];
+        liveResolvers.push([ids.get(object), ref[1]]);
+      }
+      return result;
+    }
+
     // A native function that is no built-in (task ad7a0). A Proxy's revoke function: its proxy, which
     // the loader makes revocable, or none once it ran (then it must look like one: anonymous, length 0,
-    // no other properties). Any other is refused for good: a native function the engine made for one
-    // object (a promise's resolving functions, an async iterator's steps) cannot be made again apart.
+    // no other properties). A promise's resolve or reject function (task 06b7b). Any other is refused
+    // for good: a native function the engine made for one object (Promise.all's element functions, an
+    // async iterator's steps) cannot be made again apart.
     function nativeFunctionRecord(object) {
+      const resolving = resolvingFunction(object.unsafeDereference());
+      if (resolving) return resolverRecord(object, resolving);
       const revoked = revokeTarget(object.unsafeDereference());
       const names = object.getOwnPropertyNames();
       const looks = object.name === undefined && own(object, "length") === 0 && names.every(n => n === "length" || n === "name") &&
@@ -2519,7 +2607,7 @@
         }
         if (typeof source !== "string") throw new Error("postTask task following a TaskSignal (task " + tasks.runtime + ")");
         if (promise.promiseState !== "pending" || ids.has(promise) || promise.getPromiseReactions().length) {
-          throw new Error("postTask promise awaited or with reactions (task " + tasks.resume + ")");
+          throw new Error("postTask promise awaited or with reactions (task " + tasks.runtime + ")");
         }
         const realm = realmOf(run);
         const taskOrder = own(t, "order"), scheduled = own(t, "scheduled");
@@ -2782,7 +2870,19 @@
     // one (node IDs: an element's reflector may not exist). A constructor written as a class, or
     // callbacks written as methods, are refused by the walk (task a6bb2).
     const ceState = customElementState();
-    if (ceState.promises) throw new Error("customElements.whenDefined promise (task " + tasks.resume + ")");
+    // (task 06b7b) the whenDefined promises waiting: the loader asks whenDefined for them again
+    const whenDefined = Array.from(ceState.promises, pair => {
+      const [name, promise] = Array.from(pair);
+      if (typeof name !== "string" || name.length > limits.name) throw new Error("whenDefined promise");
+      const ref = value(debuggee(promise));
+      if (ref[0] !== "r" || records[ref[1]].type !== types.promise || !records[ref[1]].pending ||
+          !pendingPromises.get(ref[1]).byDefault || promiseOrigins.has(ref[1])) {
+        throw new Error("whenDefined promise");
+      }
+      records[ref[1]].made = "whenDefined";
+      promiseOrigins.set(ref[1], [null, "whenDefined"]);
+      return [name, ref[1]];
+    });
     const customElements = {
       definitions: Array.from(ceState.definitions, d => {
         const [name, constructor, ...rest] = Array.from(d);
@@ -2798,6 +2898,7 @@
         if (index >= ceState.definitions.length) throw new Error("custom element of another registry");
         return [node, index];
       }),
+      whenDefined,
     };
     if (customElements.elements.length > limits.entries) throw new Error("too many entries");
     // The window's live blob: URLs (task e39c6): the process table's entries this window made.
@@ -3163,11 +3264,32 @@
       }
     }
     if (strings > limits.strings) throw new Error("too much string data");
+    // (task 06b7b) How each pending promise is made. One a reaction settles is made by it; the result
+    // of a `then` has the engine's resolving functions (a Promise subclass's would have its own). One
+    // with the engine's resolving functions that no saved reaction settles is settled by the runtime's
+    // native code (a fetch, a stream) or by a promise the walk did not reach. A live resolving
+    // function's promise is one `new Promise` made.
+    for (const [id, flags] of pendingPromises) {
+      const origin = promiseOrigins.get(id);
+      if (origin && origin[1] === "whenDefined") continue;
+      if (origin) {
+        if (origin[1] === "then" && !flags.byDefault) throw later("Promise reaction of a Promise subclass");
+        records[id].made = "reaction";
+        continue;
+      }
+      // (an async function's or async generator's, settled when its frame goes on)
+      if (flags.async) throw new Error("async function in flight (task " + tasks.resume + ")");
+      if (flags.byDefault) throw new Error("pending Promise settled outside the page (task " + tasks.runtime + ")");
+    }
+    for (const [, promise] of liveResolvers) {
+      if (!pendingPromises.has(promise) || records[promise].made !== "executor") throw new Error("resolving function");
+    }
     // The page's objects, which the runtime's slots may hold only where a rule allows.
     const isPage = object => ids.has(object) || nodeIds.has(object) || portStateObjects.has(object) ||
       (object.callable && !!object.script && !isRuntimeScript(object.script));
     for (const realm of realms) {
-      Object.assign(realm, checkRuntime(realm, isPage, object => table.has(object), realm.lazy, spec.runtime.rules, tasks));
+      Object.assign(realm, checkRuntime(realm, isPage, object => table.has(object), realm.lazy, spec.runtime.rules, tasks,
+        promise => pendingPromises.has(ids.get(promise))));
       // (task 5da5c) the window's name, through its own getter (bridge.js's; a page's replaces it with
       // a page function, which is not called)
       realm.name = "";

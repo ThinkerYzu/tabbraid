@@ -33,6 +33,7 @@
 #include <js/PropertyAndElement.h>
 #include <js/PropertySpec.h>
 #include <js/Proxy.h>
+#include <js/shadow/Function.h>
 #include <js/SourceText.h>
 #include <js/StableStringChars.h>
 #include <js/String.h>
@@ -9185,6 +9186,102 @@ NATIVE(DebuggerGlobal_revokeTarget) {
 #endif
 }
 
+// promiseFlags(promise) in the debugger global (task 06b7b): [whether the promise has the engine's
+// default resolving functions (made by `then`, an async function or JS::NewPromiseObject, never seen
+// by script), whether those were used, whether it is an async function's]. Read from
+// PromiseSlot_Flags (reserved slot 0; PROMISE_FLAG_DEFAULT_RESOLVING_FUNCTIONS 0x08,
+// ..._ALREADY_RESOLVED 0x10, PROMISE_FLAG_ASYNC 0x20 in vm/PromiseObject.h),
+// the pinned engine's layout, which the built-ins fixture checks.
+NATIVE(DebuggerGlobal_promiseFlags) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject object(cx, args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr);
+  if (!object || !JS::IsPromiseObject(object)) {
+    JS_ReportErrorASCII(cx, "promiseFlags: not a promise");
+    return false;
+  }
+  JS::Value flags = JS::GetReservedSlot(object, 0);
+  if (!flags.isInt32()) {
+    JS_ReportErrorASCII(cx, "promiseFlags: unexpected slots");
+    return false;
+  }
+  JS::RootedValueArray<3> items(cx);
+  items[0].setBoolean(flags.toInt32() & 0x08);
+  items[1].setBoolean(flags.toInt32() & 0x10);
+  items[2].setBoolean(flags.toInt32() & 0x20);
+  JSObject* result = JS::NewArrayObject(cx, items);
+  if (!result) return false;
+  args.rval().setObject(*result);
+  return true;
+}
+
+// The JSNatives of a promise's resolve and reject functions (static in the engine's Promise.cpp),
+// taken from a pair the first resolvingFunction call makes: a native function keeps its JSNative as
+// a private value in its NativeFuncOrInterpretedEnvSlot (js/shadow/Function.h).
+static JSNative sPromiseResolveNative = nullptr;
+static JSNative sPromiseRejectNative = nullptr;
+
+static JSNative CheckpointNativeOf(JSObject* function) {
+  auto* shadow = reinterpret_cast<JS::shadow::Function*>(function);
+  return reinterpret_cast<JSNative>(shadow->fixedSlots()[JS::shadow::Function::NativeFuncOrInterpretedEnvSlot].toPrivate());
+}
+
+NATIVE(CheckpointReferenceExecutor) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (args.get(0).isObject() && args.get(1).isObject()) {
+    sPromiseResolveNative = CheckpointNativeOf(&args[0].toObject());
+    sPromiseRejectNative = CheckpointNativeOf(&args[1].toObject());
+  }
+  args.rval().setUndefined();
+  return true;
+}
+
+// resolvingFunction(function) in the debugger global (task 06b7b): for a promise's resolve or
+// reject function (the pair `new Promise` passes its executor, or a thenable's `then` gets),
+// ["resolve" or "reject", its promise], or [kind, null] once either of the pair ran (the engine
+// clears both); undefined for any other function. The promise is its extended slot 0
+// (ResolveFunctionSlot_Promise, RejectFunctionSlot_Promise in builtin/Promise.cpp), read as
+// homeObject reads a slot, in a release engine only.
+NATIVE(DebuggerGlobal_resolvingFunction) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* object = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (!object || !JS_ObjectIsFunction(object)) return true;
+#ifdef JS_DEBUG
+  return true;
+#else
+  if (!sPromiseResolveNative) {
+    JSFunction* executor = JS_NewFunction(cx, CheckpointReferenceExecutor, 2, 0, "executor");
+    if (!executor) return false;
+    JS::RootedObject executorObject(cx, JS_GetFunctionObject(executor));
+    if (!JS::NewPromiseObject(cx, executorObject)) return false;
+    if (!sPromiseResolveNative || !sPromiseRejectNative || sPromiseResolveNative == sPromiseRejectNative) {
+      JS_ReportErrorASCII(cx, "resolvingFunction: no reference pair");
+      return false;
+    }
+  }
+  const char* kind = JS_IsNativeFunction(object, sPromiseResolveNative) ? "resolve" :
+                     JS_IsNativeFunction(object, sPromiseRejectNative) ? "reject" : nullptr;
+  if (!kind || !js::FunctionHasNativeReserved(object)) return true;
+  JS::RootedValue promise(cx, js::GetFunctionNativeReserved(object, 0));
+  JS::RootedObject promiseObject(cx, promise.isObject() ? &promise.toObject() : nullptr);
+  if (!promise.isUndefined() && !(promiseObject && JS::IsPromiseObject(promiseObject))) {
+    JS_ReportErrorASCII(cx, "resolvingFunction: unexpected slots");
+    return false;
+  }
+  if (promise.isUndefined()) promise.setNull();
+  if (!JS_WrapValue(cx, &promise)) return false;
+  JS::RootedValueArray<2> items(cx);
+  JSString* text = JS_NewStringCopyZ(cx, kind);
+  if (!text) return false;
+  items[0].setString(text);
+  items[1].set(promise);
+  JSObject* result = JS::NewArrayObject(cx, items);
+  if (!result) return false;
+  args.rval().setObject(*result);
+  return true;
+#endif
+}
+
 // isDefined(object, name) in the debugger global: whether `object` (of another compartment) already
 // has an own property `name`, without calling its resolve hook. The checkpoint's bootstrap table
 // walks only the globals that exist, so it never makes a lazily created one.
@@ -9236,6 +9333,8 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "iteratorState", DebuggerGlobal_iteratorState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "revokeTarget", DebuggerGlobal_revokeTarget, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "resizableView", DebuggerGlobal_resizableView, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "promiseFlags", DebuggerGlobal_promiseFlags, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "resolvingFunction", DebuggerGlobal_resolvingFunction, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeState", DebuggerGlobal_nativeState, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "checkpointModules", DebuggerGlobal_checkpointModules, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "moduleIndexOf", DebuggerGlobal_moduleIndexOf, 1, 0) ||

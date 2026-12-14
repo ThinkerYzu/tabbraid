@@ -53,9 +53,9 @@ use std::path::{Path, PathBuf};
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 26;
+pub const FORMAT_VERSION: u64 = 27;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 21;
+pub const REGISTRY_VERSION: u64 = 22;
 /// The task that adds the JS classes and function forms the writer refuses (since task ad7a0
 /// closed the ones it listed).
 pub const JS_TASK: &str = "602f2";
@@ -76,9 +76,10 @@ pub const FRAMES_TASK: &str = "355af";
 /// The task that saves the runtime's JS-written interface objects and the runtime state no rule
 /// covers (after task b7da4, which covered those its rules name).
 pub const RUNTIME_TASK: &str = "cdad1";
-/// The task that decides how a restored page resumes a pending promise, a suspended generator or an
-/// async function in flight (after task a6bb2).
-pub const RESUME_TASK: &str = "06b7b";
+/// The task that would resume a suspended generator or async generator, an async function in flight,
+/// an iterator helper or a module awaiting at its top level with engine support: refused in the
+/// pinned engine (task 06b7b, which saves pending promises).
+pub const RESUME_TASK: &str = "5a535";
 
 /// The runtime's own scripts. Their state is made again by loading them, not saved as a graph.
 const RUNTIME_FILES: &[&str] = &["prelude.js", "bridge.js"];
@@ -773,7 +774,10 @@ pub mod types {
     /// A Number, String, Boolean, Symbol or BigInt object: its class and primitive value.
     pub const WRAPPER: u16 = 66;
     /// A settled promise: rejected or fulfilled, its value or reason, and whether a rejection was
-    /// handled.
+    /// handled. Since task 06b7b also a pending one: `pending`, how it is made (`made`: "executor",
+    /// by `new Promise` with a pair of resolving functions; "reaction", by a reaction of another
+    /// pending promise; "whenDefined", by customElements.whenDefined) and its `reactions` in order,
+    /// ["then", onFulfilled, onRejected, result] or ["follows", null, null, promise resolved to it].
     pub const PROMISE: u16 = 67;
     /// A bound function: target, bound this and arguments; object fields (its length and name).
     pub const BOUND_FUNCTION: u16 = 68;
@@ -799,6 +803,9 @@ pub mod types {
     /// `target` the driver's id of the frame, or "parent" (a frame runtime's embedder). Made again by
     /// the record realm's bridge.js (remoteWindow).
     pub const REMOTE_WINDOW: u16 = 76;
+    /// (task 06b7b) A promise's resolve or reject function: `kind` and its pending promise's record,
+    /// made by `new Promise` (the loader's pair), or null once either of the pair ran; object fields.
+    pub const RESOLVER: u16 = 77;
     /// Whether `t` is the record type of a native class with a maker (its prototype may be ["d"]).
     pub fn is_native(t: u16) -> bool {
         t == NODE
@@ -860,6 +867,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::CROSS_ORIGIN_VIEW, "CrossOriginView", false, Policy::Save),
     // (task 64af4) a proxy of a window of another runtime, a scripted Proxy of the runtime's
     entry(types::REMOTE_WINDOW, "RemoteWindow", false, Policy::Save),
+    // (task 06b7b) a promise's resolve or reject function
+    entry(types::RESOLVER, "ResolvingFunction", false, Policy::Save),
     // Reflectors (ordinary and legacy): preserved ones and those the graph reaches are saved node
     // records; the others are made again by lookup.
     entry(types::NODE, "Node", true, Policy::Save),
@@ -1234,6 +1243,7 @@ fn record_types() -> Value {
         "weakRef": types::WEAK_REF,
         "revoke": types::REVOKE,
         "listIterator": types::LIST_ITERATOR,
+        "resolver": types::RESOLVER,
     });
     let mut all = types;
     all.as_object_mut().unwrap().extend(builtins.as_object().unwrap().clone());
@@ -2398,6 +2408,12 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     let mut members_seen = HashSet::new();
     // (task ad7a0) the proxies a saved revoke function revokes
     let mut revoked = HashSet::new();
+    // (task 06b7b) each pending promise a reaction makes -> the promise whose reaction it is; those
+    // made by a reaction and by whenDefined; the live resolving functions ([promise, kind], once each)
+    let mut promise_parents: HashMap<usize, usize> = HashMap::new();
+    let mut reaction_made = Vec::new();
+    let mut when_defined_made = HashSet::new();
+    let mut live_resolvers = HashSet::new();
     let mut homes: HashMap<usize, ((String, String, u64), Vec<(String, String)>)> = HashMap::new();
     // (task 1db3e) the modules whose import.meta and scope have records
     let mut metas = HashSet::new();
@@ -2944,8 +2960,55 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 value(&record["value"], false)?;
                 let rejected = record["rejected"].as_bool().ok_or_else(invalid)?;
                 let handled = record["handled"].as_bool().ok_or_else(invalid)?;
-                if !rejected && handled {
-                    return Err(invalid());
+                if record.get("pending").is_none() {
+                    if !rejected && handled {
+                        return Err(invalid());
+                    }
+                } else {
+                    // (task 06b7b) a pending promise: handled exactly when it has reactions, each
+                    // ["then", onFulfilled or null, onRejected or null, result] or ["follows", null, null,
+                    // promise], whose last is a pending promise made by that reaction, which no other makes
+                    let reactions = record["reactions"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+                    if record["pending"] != true || rejected || record["value"] != json!(["u"]) || handled == reactions.is_empty() {
+                        return Err(invalid());
+                    }
+                    match record["made"].as_str() {
+                        Some("executor") => {}
+                        Some("reaction") => reaction_made.push(id),
+                        Some("whenDefined") if realm == 0 => {
+                            when_defined_made.insert(id);
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    for reaction in reactions {
+                        let r = reaction.as_array().filter(|r| r.len() == 4).ok_or_else(invalid)?;
+                        match r[0].as_str() {
+                            Some("then") => {
+                                for handler in &r[1..3] {
+                                    if !handler.is_null() {
+                                        value(handler, true)?;
+                                    }
+                                }
+                            }
+                            Some("follows") if r[1].is_null() && r[2].is_null() => {}
+                            _ => return Err(invalid()),
+                        }
+                        let child = reference(&r[3], &|t| t == types::PROMISE)?;
+                        if child == id || records[child]["made"] != "reaction" || promise_parents.insert(child, id).is_some() {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+            // (task 06b7b) a resolving function: of a promise `new Promise` made, once per kind, or spent
+            types::RESOLVER => {
+                with_object(record)?;
+                let kind = record["kind"].as_str().filter(|k| matches!(*k, "resolve" | "reject")).ok_or_else(invalid)?;
+                if !record["promise"].is_null() {
+                    let promise = reference(&record["promise"], &|t| t == types::PROMISE)?;
+                    if records[promise]["made"] != "executor" || !live_resolvers.insert((promise, kind.to_string())) {
+                        return Err(invalid());
+                    }
                 }
             }
             types::BOUND_FUNCTION => {
@@ -3565,6 +3628,23 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
     }
     let mut delayed = HashSet::new();
 
+    // (task 06b7b) A promise made by a reaction is made by one, and its makers' chain ends at a promise
+    // made otherwise (no cycle).
+    for &id in &reaction_made {
+        let mut at = id;
+        let mut steps = 0;
+        while let Some(&parent) = promise_parents.get(&at) {
+            at = parent;
+            steps += 1;
+            if steps > count {
+                return Err(invalid());
+            }
+        }
+        if steps == 0 || records[at]["made"] == "reaction" {
+            return Err(invalid());
+        }
+    }
+
     // Custom element definitions (task e39c6): [name, constructor, five callbacks (an object or null),
     // observed attribute names, three flags], names unique; elements [node ID, definition index] by
     // node, each once.
@@ -3585,6 +3665,21 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
         if !observed.iter().all(|n| n.as_str().is_some_and(|n| n.len() <= MAX_NAME_BYTES)) || !d[8..].iter().all(Value::is_boolean) {
             return Err(invalid());
         }
+    }
+    // (task 06b7b) the whenDefined promises waiting: [name, promise made "whenDefined"], each once,
+    // for a name not defined
+    let waiting = ce.get("whenDefined").and_then(Value::as_array).filter(|w| w.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut listed = HashSet::new();
+    for entry in waiting {
+        let pair = entry.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        pair[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && n.contains('-') && names.insert(*n)).ok_or_else(invalid)?;
+        let promise = reference(&pair[1], &|t| t == types::PROMISE)?;
+        if !when_defined_made.contains(&promise) || !listed.insert(promise) {
+            return Err(invalid());
+        }
+    }
+    if listed.len() != when_defined_made.len() {
+        return Err(invalid());
     }
     let elements = ce.get("elements").and_then(Value::as_array).filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut last = 0;
