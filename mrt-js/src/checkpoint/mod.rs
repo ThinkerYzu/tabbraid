@@ -82,9 +82,11 @@ const NATIVE_TASKS: &[(&str, &str)] = &[
 pub const FRAMES_TASK: &str = "355af";
 /// The task that saves the runtime state no rule covers and the tasks the runtime queued for itself
 /// that are none of the saved kinds (after tasks b7da4 and cdad1, which covered the JS-written
-/// interface objects and the state their rules name, and 750b8, which covered bridge.js's event,
-/// settle and call tasks and the runtime's pending promises the page sees).
-pub const RUNTIME_TASK: &str = "3c5e4";
+/// interface objects and the state their rules name, 750b8, which covered bridge.js's event,
+/// settle and call tasks and the runtime's pending promises the page sees, and 3c5e4, which covered
+/// images' load and error tasks, details toggles, text selection events, FileReader steps and Blob
+/// reads).
+pub const RUNTIME_TASK: &str = "9f3f1";
 /// The task that would resume a suspended generator or async generator, an async function in flight,
 /// an iterator helper or a module awaiting at its top level with engine support: refused in the
 /// pinned engine (task 06b7b, which saves pending promises).
