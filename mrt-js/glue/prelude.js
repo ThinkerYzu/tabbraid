@@ -4129,16 +4129,19 @@
     // the bridge request just answered kept the global waiting `ms` (bridge.js bridge): not the page's time
     bridgeTime(ms) { clock.blocked += mathMax(0, ms); },
     bridgeWaitMs() { return clock.blocked; },
-    queueAt(fn, at) { addTimer(fn, mathMax(0, (Number(at) || 0) - clock.now), [], false); },
+    // (task 5f15f: from the time now, not the clock as last read, which a runtime that waited for its
+    // turn in the merged loop has not read since: the message first queued after the wait was due
+    // that much later, after one its sender sent later)
+    queueAt(fn, at) { addTimer(fn, mathMax(0, (Number(at) || 0) - clockNow()), [], false); },
     // as queueAt, but a time already past is kept: the task runs among those due by now in its
     // place by due time, not after them (bridge.js receiveResponse's polls, task 79471)
     queueNetworkPoll(fn, at) {
-      const id = addTimer(fn, mathMax(0, (Number(at) || 0) - clock.now), [], false), t = timers.get(id);
+      const id = addTimer(fn, mathMax(0, (Number(at) || 0) - clockNow()), [], false), t = timers.get(id);
       if (Number(at) < t.at) t.at = Number(at);
       t.networkPoll = true;
     },
     // the same, a task of the runtime's own (runtimeTask)
-    queueRuntimeAt(fn, at) { runtimeTask(addTimer(fn, mathMax(0, (Number(at) || 0) - clock.now), [], false)); },
+    queueRuntimeAt(fn, at) { runtimeTask(addTimer(fn, mathMax(0, (Number(at) || 0) - clockNow()), [], false)); },
     runNextTimer,
     // once profileTimers was called, what the timer runNextTimer ran last was, for the interactive
     // loop's profile (realsite's MRT_TIMER_PROFILE, GAPS A22): its kind, delay and the start of its

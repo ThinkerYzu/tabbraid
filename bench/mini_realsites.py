@@ -241,8 +241,9 @@ if os.environ.get("MISSING_LOG") != "0" and not VIEWER_HTTP:
     os.environ.setdefault("MRT_MISSING_LOG", "1")
 NO_FIREFOX = os.environ.get("NO_FIREFOX") == "1" or bool(VIEWER_HTTP)
 # (task 64af4) Persistent checkpoints of the page and its frame runtimes, on the real-clock path of
-# the HTTP viewer (VIEWER_HTTP): CHECKPOINT_PROFILE=ID starts every runtime prepared for checkpoints
-# (realsite --checkpoint-profile, and its partition); CHECKPOINT_SAVE=DIR with CHECKPOINT_SAVE_AFTER=S
+# the HTTP viewer (VIEWER_HTTP) and on the Firefox bridge (task 5f15f: the merged loop, or
+# INTERACTIVE=1 with MRT_FRAME_REAL_CLOCK=1): CHECKPOINT_PROFILE=ID starts every runtime prepared
+# for checkpoints (realsite --checkpoint-profile, and its partition); CHECKPOINT_SAVE=DIR with CHECKPOINT_SAVE_AFTER=S
 # has them all saved together S seconds after the page started (Frames.checkpoint: published to DIR
 # all at once, or nothing), then CHECKPOINT_EXIT=1 stops the run; CHECKPOINT_RESTORE=DIR starts the
 # page and its frames from DIR's images instead of their documents (Frames.restore_frames).
@@ -250,8 +251,8 @@ CHECKPOINT_PROFILE = os.environ.get("CHECKPOINT_PROFILE")
 CHECKPOINT_SAVE = os.environ.get("CHECKPOINT_SAVE")
 CHECKPOINT_SAVE_AFTER = float(os.environ.get("CHECKPOINT_SAVE_AFTER", "0") or 0)
 CHECKPOINT_RESTORE = os.environ.get("CHECKPOINT_RESTORE")
-if (CHECKPOINT_SAVE or CHECKPOINT_RESTORE) and not (CHECKPOINT_PROFILE and VIEWER_HTTP):
-    sys.exit("CHECKPOINT_SAVE and CHECKPOINT_RESTORE need CHECKPOINT_PROFILE and VIEWER_HTTP")
+if (CHECKPOINT_SAVE or CHECKPOINT_RESTORE) and not CHECKPOINT_PROFILE:
+    sys.exit("CHECKPOINT_SAVE and CHECKPOINT_RESTORE need CHECKPOINT_PROFILE")
 CHECKPOINT_MANIFEST = json.load(open(os.path.join(CHECKPOINT_RESTORE, "manifest.json"))) if CHECKPOINT_RESTORE else None
 
 
@@ -317,6 +318,10 @@ if BACKGROUND:
     if os.environ.get("BG_MIRROR") != "1":
         os.environ["MRT_NO_MIRROR"] = "1"
 REAL_FRAMES = INTERACTIVE and os.environ.get("MRT_FRAME_REAL_CLOCK") == "1"
+# (task 5f15f) an interactive bridge page whose frame runtimes stay at their first step of the merged
+# loop has no moment when all of them are at a boundary: its checkpoints need them on the real clock
+if CHECKPOINT_PROFILE and INTERACTIVE and not REAL_FRAMES and not VIEWER_HTTP:
+    sys.exit("CHECKPOINT_PROFILE with INTERACTIVE=1 needs MRT_FRAME_REAL_CLOCK=1 (frame runtimes on the real clock)")
 FRAMES_IN_PAGE = os.environ.get("FRAMES_IN_PAGE") == "1"
 # (bridge.js's becomeRootFrame gives a root window of the page's runtime the partition key's
 # foreign-ancestor bit, right for a frame of the page's site under another site's frame, wrong for a
@@ -2458,6 +2463,9 @@ class Frames:
         rt.site = site
         rt.frames.append((fid, url))
         rt.viewport = [w, h]
+        # (task 5f15f) what a checkpoint's manifest records of it, as _start_standalone keeps
+        rt.secure, rt.isolated = bool(secure), bool(isolated)
+        rt.ckpt_partition = f"{site or origin}^{self.page.site or site or origin}"
         # its browsing context's name, from its embedder (B390)
         rt.navigation = {"name": str(req.get("name") or "")}
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
@@ -2468,7 +2476,7 @@ class Frames:
         doc_args = write_document(html_file, doc["ok"])
         args = [REALSITE, html_file, url, "--origin", origin, "--secure-context", str(int(bool(secure))),
                 "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(w), str(h), "--frame", str(req.get("time") or 0)] + doc_args
-        args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + (["--interactive"] if REAL_FRAMES else [])
+        args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + (["--interactive"] if REAL_FRAMES else []) + checkpoint_args(rt.ckpt_partition)
         rt.log_path = os.path.join(OUT_DIR, f"{self.name}-frame{fid}.log")
         log = open(rt.log_path, "w")
         rt.proc = start_realsite(args, log)
@@ -2854,12 +2862,18 @@ class Frames:
         """A frame runtime's wait beside an interactive bridge page (REAL_FRAMES): answered when its
         next timer is due, when a message comes for it, when the driver asks for a cleanup or a
         pageout, or within 250 ms; with the page's tab visibility (the frame hibernates with it), and
-        `stop` once the page is stopping."""
+        `stop` once the page is stopping. (task 5f15f) A checkpoint under way: it saves now, or is
+        held here until all have, as wait_of does on the HTTP viewer's path."""
+        turn = self.checkpoint_turn(rt)
+        if turn is not None:
+            return turn
         if not req.get("busy"):
             due = 0.25 if req.get("until") is None else (req["until"] - req["now"]) / 1000
             end = time.time() + min(max(0.0, due), 0.25)
-            while time.time() < end and not (rt.queue or self.stopping or self.flags.get(id(rt))):
+            while time.time() < end and not (rt.queue or self.stopping or self.flags.get(id(rt)) or self.checkpoint_due(rt)):
                 time.sleep(0.01)
+        if self.checkpoint_due(rt):
+            return self.checkpoint_turn(rt)
         if self.stopping:
             return {"ok": {"stop": True}}
         reply = {"ok": {"events": [], "hidden": self.tab_hidden(), "media": []}}
@@ -2921,6 +2935,27 @@ class Frames:
                 self.ckpt_cv.wait(0.1)
             return None
 
+    def checkpoint_steps(self):
+        """(task 5f15f) A checkpoint on the merged loop (the Firefox bridge without INTERACTIVE): drive()
+        calls it at a step, when every runtime waits for its turn, so all are at a task boundary.
+        Each live runtime's step is answered with its image's path; it saves, reports, and asks its
+        step again (run_until_wait, its place among equal times kept). The loop is then held until the
+        checkpoint is published or rolled back, so no queue changes while the manifest is written."""
+        for rt in list(self.runtimes):
+            if rt.done or rt.waiting is None or not self.checkpoint_due(rt):
+                continue
+            turn = self.checkpoint_turn(rt)
+            if turn is None:
+                continue
+            since = rt.since
+            rt.waiting = None
+            rt.reply(turn)
+            self.run_until_wait(rt)
+            rt.since = since
+        with self.ckpt_cv:
+            while self.ckpt is not None and not self.stopping:
+                self.ckpt_cv.wait(0.1)
+
     def checkpoint(self, directory, timeout=30.0):
         """Save the page and every frame runtime together to `directory`: {"published": DIR, "runtimes":
         [...]} or {"error", "runtimes"}, each runtime's report as it gave it."""
@@ -2931,6 +2966,10 @@ class Frames:
         with self.ckpt_cv:
             if self.ckpt is not None:
                 return {"error": "a checkpoint is under way"}
+            if self.finishing:
+                # (the merged loop: every runtime was told to finish, none steps again)
+                shutil.rmtree(saving, ignore_errors=True)
+                return {"error": "the runtimes are finishing"}
             live = [rt for rt in self.runtimes if rt.proc is not None and not rt.done]
             image = lambda rt: "page.ckpt" if rt.id is None else f"frame{rt.id}.ckpt"
             self.ckpt = ck = {"paths": {id(rt): os.path.join(saving, image(rt)) for rt in live}, "asked": set(), "outcome": {}}
@@ -2976,7 +3015,7 @@ class Frames:
         def entry(rt):
             e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
-                 "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope}
+                 "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
                 e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor,
@@ -2988,16 +3027,44 @@ class Frames:
                 "frames": [entry(rt) for rt in sorted((rt for rt in live if rt.id is not None), key=lambda rt: rt.id)],
                 "nextFrame": self.next_frame, "contexts": self.contexts, "contextLoaded": sorted(self.context_loaded),
                 # the ports whose ends are in different runtimes: [endpoint, its runtime's id, its peer]
-                "framePorts": [[ident, owner.id, peer] for ident, (owner, peer) in self.frame_ports.items()]}
+                "framePorts": [[ident, owner.id, peer] for ident, (owner, peer) in self.frame_ports.items()],
+                # (task 5f15f) every frame the driver routes, a root window's included (the Firefox bridge
+                # runs a frame of a site that has a runtime there, DESIGN G3): the runtime that runs it
+                # and the one that embeds it (null: the page's), its origin, its opener's, its <iframe>'s
+                # URL in the bridge tab, and whether it loaded
+                "frameTable": [{"id": fid, "host": host.id, "parent": None if fid not in self.frame_parent or self.frame_parent[fid].id is None
+                                else self.frame_parent[fid].id, "origin": self.frame_origin.get(fid), "openerOrigin": self.frame_opener_origin.get(fid),
+                                "url": self.frame_url.get(fid), "loaded": fid in self.frame_loaded}
+                               for fid, host in sorted(self.frame_host.items()) if not host.done],
+                "closedContexts": sorted(self.closed_contexts), "refused": self.refused}
 
     def restore_frames(self, manifest):
         """Start the frame runtimes of a checkpoint's manifest from their images, each under its id and
         in its place, as _start_standalone starts one from its document, and give each (the page too)
-        the messages queued for it at the save."""
+        the messages queued for it at the save.
+
+        (task 5f15f) On the Firefox bridge, the bridge tab's <iframe>s of every frame and context are
+        made first, under their ids, so that each runtime's first request is served in its own
+        context; a frame runtime starts on the real clock (REAL_FRAMES) or in the merged loop, run to
+        its first step; and each root window is routed to the runtime that runs it again."""
         self.page.queue = list(manifest["page"]["queue"])
+        self.page.time = manifest["page"].get("time", 0.0)
+        if manifest["page"].get("site"):
+            self.page.site = manifest["page"]["site"]
         self.next_frame = manifest["nextFrame"]
         self.contexts = list(manifest["contexts"])
         self.context_loaded = set(manifest["contextLoaded"])
+        table = manifest.get("frameTable") or []
+        self.closed_contexts = set(manifest.get("closedContexts") or [])
+        self.refused = list(manifest.get("refused") or [])
+        if not NO_FIREFOX:
+            for f in table:
+                if f["url"] is not None and f"mrt-frame-{f['id']}" not in self.closed_contexts:
+                    self.frame_url[f["id"]] = f["url"]
+            if not self.dropped and not self.tabless:
+                with self.mlock:
+                    made, loaded = self.make_bridge_frames()
+                print(f"  checkpoint: {len(made)} frames made again in the bridge tab, {loaded} loaded", flush=True)
         for e in manifest["frames"]:
             fid = e["id"]
             parent = self.page if e["parent"] is None else self.frame_host[e["parent"]]
@@ -3008,6 +3075,7 @@ class Frames:
             rt.frames = [tuple(f) for f in e["frames"]]
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
             rt.queue = list(e["queue"])
+            rt.time = e.get("time", 0.0)
             rt.loaded = e["loaded"]
             # (its ports keep their ids, which carry its scope)
             rt.port_scope = e["portScope"]
@@ -3019,7 +3087,9 @@ class Frames:
             w, h = e["viewport"] or (300, 150)
             args = [REALSITE, "-", e["url"], "--origin", e["origin"], "--secure-context", str(int(bool(e["secure"]))),
                     "--cross-origin-isolated", str(int(bool(e["isolated"]))), "--viewport", str(w), str(h), "--frame", "0"]
-            args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"] + checkpoint_args(e["partition"], e["image"])
+            # (the merged loop of the Firefox bridge steps its frame runtimes: task 5f15f)
+            real_clock = NO_FIREFOX or REAL_FRAMES
+            args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + (["--interactive"] if real_clock else []) + checkpoint_args(e["partition"], e["image"])
             with self.serving:
                 self.frame_parent[fid] = parent
                 if e["openerOrigin"] is not None:
@@ -3033,10 +3103,33 @@ class Frames:
                 if self.viewer:
                     self.viewer.add_frame(fid)
                 rt.proc = start_realsite(args, log, env)
+                rt.log_path = log.name
             log.close()
+            if not real_clock:
+                # (its requests until its first step, served here before the page's loop starts)
+                self.run_until_wait(rt)
+                if rt.done:
+                    rt.error = rt.error or "ended before its first step"
+                continue
             thread = threading.Thread(target=self.serve_frame, args=(rt,), name=f"frame{fid}", daemon=True)
             self.threads.append(thread)
             thread.start()
+        # (task 5f15f) the root windows: each frame the driver routes to a runtime other than its own
+        with self.serving:
+            by_id = {r.id: r for r in self.runtimes}
+            self.page.frames = [(f["id"], f["url"]) for f in table if f["host"] is None]
+            for f in table:
+                host, parent = by_id.get(f["host"]), by_id.get(f["parent"])
+                if host is None or parent is None or f["id"] in self.frame_host:
+                    continue
+                self.frame_host[f["id"]] = host
+                self.frame_parent[f["id"]] = parent
+                if f["origin"] is not None:
+                    self.frame_origin[f["id"]] = f["origin"]
+                if f["openerOrigin"] is not None:
+                    self.frame_opener_origin[f["id"]] = f["openerOrigin"]
+                if f["loaded"]:
+                    self.frame_loaded.add(f["id"])
         # the ports whose ends are in different runtimes, each with its runtime again
         with self.serving:
             for ident, owner, peer in manifest["framePorts"]:
@@ -3105,6 +3198,18 @@ class Frames:
         self.setup_tab()
         self.cookies_changed = True
         self.context = None
+        made, loaded = self.make_bridge_frames()
+        self.dropped = False
+        made_by = {"by": {k: req.get(k) for k in ("op", "call", "url", "area") if req.get(k) is not None}, "pid": self.tab_pid(), "wall_s": round(time.time() - t0, 1)}
+        if self.tabless and self.tab_made is None:
+            self.tab_made = {"made": req.get("t"), "gen": self.gen, **made_by}
+        else:
+            self.recovery.append({"rebuild": req.get("t"), "gen": self.gen, **made_by, "frames": len(made), "frames_loaded": loaded})
+
+    def make_bridge_frames(self):
+        """The <iframe>s of a new bridge tab, under their ids: each frame's (mrt-frame-N, root windows'
+        included) and each loaded context's (mrt-ctx-N), on their URLs, each waited for as Frames.open
+        waits. Returns how many were made and how many loaded."""
         made = [(f"mrt-frame-{fid}", url) for fid, url in self.frame_url.items()]
         made += [(f"mrt-ctx-{cid}", self.contexts[cid]) for cid in sorted(self.context_loaded)]
         loaded = 0
@@ -3115,12 +3220,8 @@ class Frames:
             self.m.switch_to_frame(self.m.find_element("id", element_id))
             loaded += self.frame_navigated(FRAME_WAIT)
         self.m.switch_to_frame()
-        self.dropped = False
-        made_by = {"by": {k: req.get(k) for k in ("op", "call", "url", "area") if req.get(k) is not None}, "pid": self.tab_pid(), "wall_s": round(time.time() - t0, 1)}
-        if self.tabless and self.tab_made is None:
-            self.tab_made = {"made": req.get("t"), "gen": self.gen, **made_by}
-        else:
-            self.recovery.append({"rebuild": req.get("t"), "gen": self.gen, **made_by, "frames": len(made), "frames_loaded": loaded})
+        self.context = None
+        return made, loaded
 
     def site(self, url):
         return self.site_of(url)
@@ -3512,6 +3613,8 @@ class Frames:
                 active.waiting = req
                 self.seq += 1
                 active.since = self.seq
+                if self.ckpt is not None and not self.finishing:
+                    self.checkpoint_steps()
                 if self.finishing:
                     active.waiting = None
                     active.reply({"ok": {"finish": True}})
@@ -3592,6 +3695,10 @@ class Frames:
         never while the wait sleeps."""
         if self.viewer:
             return self.wait_of(self.page, req)
+        # (task 5f15f) a checkpoint under way: the page saves now, or is held here until all have
+        turn = self.checkpoint_turn(self.page)
+        if turn is not None:
+            return turn
         if self.leaving or self.hidden or self.hidden_override is not None:
             # the page's waits while the tab is hidden or being shown (LOCK_TRACE, task 40579)
             waits = self.input.setdefault("waits_watched", [])
@@ -3641,9 +3748,16 @@ class Frames:
                     events = self.take_input()
                 if events or self.media or self.page_events or (REAL_FRAMES and self.page.queue) or self.flags.get(id(self.page)) or time.time() >= end:
                     break
+                if self.checkpoint_due(self.page):
+                    break
                 time.sleep(min(0.03, max(0.0, end - time.time())))
         if stop:
             return self.stop_reply()
+        if self.checkpoint_due(self.page):
+            # (asked while it waited: it saves first; the input taken goes with the next answer)
+            with self.serving:
+                self.page_events = events + self.page_events
+            return self.checkpoint_turn(self.page)
         if os.environ.get("INTERACTIVE_DEBUG"):
             print(f"  wait {req} stop={stop} dropped={self.dropped}", flush=True)
         return {"ok": self.answer(events)}
