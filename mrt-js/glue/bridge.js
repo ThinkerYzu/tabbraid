@@ -77,6 +77,12 @@
     if (kind === "storage" && nullableString(a) && nullableString(b) && nullableString(c) && typeof d === "string") {
       return storageEventTask(a, b, c, d);
     }
+    // (task 9f3f1) an inserted module script's run; a frame's load (its HTML, or null for its URL's);
+    // both started after the document's load, which nothing blocks any more
+    if (kind === "insertedModule" && a && typeof a === "object" && !isWorker) return insertedModuleTask(a, unblockNothing);
+    if (kind === "frameLoad" && a && typeof a === "object" && (b === null || typeof b === "string") && typeof c === "string" && !isWorker) {
+      return global.__mrt.frameLoadTask(a, b, c, unblockNothing);
+    }
     if (kind === "navigate" && (a === null || (a && typeof a === "object")) && !isWorker) {
       navigation.pending = a;
       navigation.queued = true;
@@ -690,9 +696,12 @@
   let onloadBlockCount = 0, loadArmed = false, loadFired = false, onLoaded = null, loadGeneration = 0;
   // what blocks it now, by what it is (__mrt.onloadBlockers, for looking into a site)
   const onloadBlockers = new Set();
+  // the unblocking of what started after the load event: nothing (task 9f3f1: capture.js knows it by
+  // name, so a load the runtime queued after the load event is saved)
+  const unblockNothing = () => {};
   // Blocks the load event; the function returned unblocks it (once). Nothing after the load.
   function blockOnload(what = "") {
-    if (loadFired) return () => {};
+    if (loadFired) return unblockNothing;
     const generation = loadGeneration;
     onloadBlockCount++;
     const blocker = { what };
@@ -2164,11 +2173,16 @@
     while (orderedScripts.length && orderedScripts[0].ready <= clockNow()) orderedScripts.shift().run();
     if (orderedScripts.length && orderedScripts[0].ready !== Infinity) global.__mrt.queueAt(runOrderedScripts, orderedScripts[0].ready);
   };
+  // An inserted module script's run, in a task. (task 9f3f1: a maker whose scope capture.js savedTask
+  // knows, kind "insertedModule"; saved when the document's load has fired, so its unblocking does
+  // nothing)
+  const insertedModuleTask = (moduleTaskNode, moduleTaskUnblock) => () => {
+    try { runScriptElement(moduleTaskNode, true); } finally { moduleTaskUnblock(); }
+  };
   global.__mrt.insertedScript = node => {
     if (ran.has(node)) return;
     if (isModule(node)) {
-      const unblock = blockOnload("script module");
-      global.__mrt.queueTask(() => { try { runScriptElement(node, true); } finally { unblock(); } });
+      global.__mrt.queueTask(insertedModuleTask(node, blockOnload("script module")));
     } else if (node.hasAttribute("src")) {
       // fetched now, run when its answer arrives (SPEC decision 20); a script whose async was set to
       // false by script keeps its place among the others like it (Gecko's ordered async list:

@@ -356,6 +356,16 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js blobReadResolve", "timers"),
     ("bridge.js blobReadHop", "timers"),
     ("bridge.js detailsToggles", "timers"),
+    // (task 9f3f1) the scopes of bridge.js's insertedModuleTask and prelude.js's frameLoadTask (kinds
+    // insertedModule, frameLoad: saved once the document's load fired)
+    ("bridge.js moduleTaskNode", "timers"),
+    ("bridge.js moduleTaskUnblock", "timers"),
+    ("prelude.js frameTaskElement", "timers"),
+    ("prelude.js frameTaskHTML", "timers"),
+    ("prelude.js frameTaskURL", "timers"),
+    ("prelude.js frameTaskUnblock", "timers"),
+    // (task 9f3f1) what blocks the document's load, not fired yet
+    ("bridge.js onloadBlockers", "busy:document still loading (task 9f3f1)"),
     // (task 9f3f1) the scope of bridge.js's storageEventTask (kind storage)
     ("bridge.js storageTaskKey", "timers"),
     ("bridge.js storageTaskOld", "timers"),
@@ -4453,6 +4463,25 @@ fn validate_graph(graph: &Value) -> Result<Checked, Error> {
                 let t = saved["storage"].as_array().filter(|t| t.len() == 4).ok_or_else(invalid)?;
                 let text = |v: &Value| v.as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES);
                 if !t[..3].iter().all(|v| v.is_null() || text(v)) || !text(&t[3]) || !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task 9f3f1) an inserted module script's run: [element]; a frame's load: [frame element,
+            // its HTML or null, url]
+            Some("insertedModule") => {
+                let t = saved["insertedModule"].as_array().filter(|t| t.len() == 1).ok_or_else(invalid)?;
+                let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|t| t == types::NODE)?;
+                if !no_callback || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            Some("frameLoad") => {
+                let t = saved["frameLoad"].as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
+                let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
+                reference(&r[1], &|t| t == types::NODE)?;
+                let text = |v: &Value| v.as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES);
+                if !(t[1].is_null() || text(&t[1])) || !text(&t[2]) || !no_callback || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

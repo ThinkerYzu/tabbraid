@@ -2882,6 +2882,8 @@
         return false;
       }
       const env = callback.environment;
+      // (task 9f3f1) the document's load task: the page is still loading, which a save refuses
+      if (callback.name === "fireLoad" && env.find("loadFired")) throw new Error("document still loading (task " + tasks.runtime + ")");
       // (task 9f3f1) a navigation the window started ("navigate": its pending record, [[key,
       // primitive]...], or null when window.stop() canceled it)
       if (callback.name === "startNavigation" && env.find("navigation")) {
@@ -3009,6 +3011,30 @@
         if (!(el instanceof Debugger.Object) || !nodeIds.has(el)) throw new Error("selectionchange task");
         saved.kind = "selectionchange";
         saved.selectionchange = [value(el)];
+        return true;
+      }
+      // (task 9f3f1) an inserted module script's run ("insertedModule": [element]) and a frame's load
+      // ("frameLoad": [frame element, its HTML or null, url]), saved when the document's load has
+      // fired (their unblocking is bridge.js's unblockNothing); one before it is refused by name
+      const unblocksNothing = fn => fn instanceof Debugger.Object && fn.script && isRuntimeScript(fn.script) &&
+        (fn.name || fn.displayName) === "unblockNothing";
+      if (names.includes("moduleTaskNode")) {
+        const el = get("moduleTaskNode");
+        if (!(el instanceof Debugger.Object) || !nodeIds.has(el)) throw new Error("module script task");
+        if (!unblocksNothing(get("moduleTaskUnblock"))) throw new Error("document still loading (task " + tasks.runtime + ")");
+        saved.kind = "insertedModule";
+        saved.insertedModule = [value(el)];
+        return true;
+      }
+      if (names.includes("frameTaskElement")) {
+        const el = get("frameTaskElement"), html = get("frameTaskHTML"), url = get("frameTaskURL");
+        if (!(el instanceof Debugger.Object) || !nodeIds.has(el) || !(html === null || (typeof html === "string" && html.length <= limits.string)) ||
+            typeof url !== "string" || url.length > limits.string) {
+          throw new Error("frame load task");
+        }
+        if (!unblocksNothing(get("frameTaskUnblock"))) throw new Error("document still loading (task " + tasks.runtime + ")");
+        saved.kind = "frameLoad";
+        saved.frameLoad = [value(el), html, url];
         return true;
       }
       // (task 9f3f1) a storage event at the window whose task it is ("storage": [key, old value, new

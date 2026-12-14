@@ -203,6 +203,16 @@ var interfacesFixture = (() => {
     location.href = "javascript:void interfacesFixture.runtimeLog.push('javascript')";
     field.focus();
     runtimeLog.focused = field;
+    // (task 9f3f1) an inserted module script, run in a task; a frame's srcdoc document, loaded in a
+    // task, then its load event at the frame element
+    const moduleScript = document.createElement("script");
+    moduleScript.type = "module";
+    moduleScript.textContent = "interfacesFixture.runtimeLog.push('module ' + (document.currentScript === null))";
+    document.body.append(moduleScript);
+    const srcdocFrame = document.createElement("iframe");
+    srcdocFrame.addEventListener("load", () => runtimeLog.push("frame load " + srcdocFrame.contentDocument.body.textContent));
+    srcdocFrame.srcdoc = "<p>srcdoc</p>";
+    document.body.append(srcdocFrame);
     // (task 3c5e4) a FileReader's read, its steps to come; one aborted, whose steps do nothing; a
     // Blob's text(), its two hops to come
     const runtimeReader = new FileReader();

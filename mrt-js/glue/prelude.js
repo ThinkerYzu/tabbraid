@@ -3474,16 +3474,20 @@
         const state = frameStates.get(el);
         if (state) state.attrURL = url;
       }
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, html, url, unblock));
+      global.__mrt.queueTask(frameLoadTask(el, html, url, unblock));
     } else if (nav.kind === "javascript") {
       runFrameJavascriptURL(el, nav.url, initial);
     } else if (initial) {
       el.dispatchEvent(trustEvent(new Event("load")));
     } else if (nav.kind === "blank" && !blankFragmentOnly(el, nav.url.trim())) {
       const unblock = global.__mrt.blockOnload(nav.label);
-      global.__mrt.queueTask(() => global.__mrt.loadFrame(el, "", nav.url.trim(), unblock));
+      global.__mrt.queueTask(frameLoadTask(el, "", nav.url.trim(), unblock));
     }
   }
+  // A frame's load, started in a task. (task 9f3f1: a maker whose scope capture.js savedTask knows,
+  // kind "frameLoad"; saved when its parent's load has fired, so its unblocking does nothing)
+  const frameLoadTask = (frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock) => () =>
+    global.__mrt.loadFrame(frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock);
 
   // Each frame element's scheduling state in this window, from its insertion until its removal:
   // `started`, whether a navigation started since the insertion (a deferred one then starts as an
@@ -4124,6 +4128,7 @@
     mimeTypeMatches,
     runModuleScript,
     isModuleScript,
+    frameLoadTask,
     // page code the runtime calls (bridge.js): a callback with its microtask checkpoint
     enterCallback,
     leaveCallback,

@@ -1116,7 +1116,7 @@ mod linux {
         }
         for _ in 0..8 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 16 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 20 ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -1132,7 +1132,7 @@ mod linux {
         // (task 750b8) the runtime's tasks pending at the save ran once each, in their order
         assert_eq!(page.eval_string("interfacesFixture.runtimeLog.join()", "checkpoint-interfaces-verify"), 
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,reader loadstart 0/6,image error true true,reader progress 6/6,\
+             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,reader loadstart 0/6,image error true true,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
     }
 
@@ -1865,12 +1865,11 @@ mod linux {
     fn refuse_bridge(path: &Path) {
         let published = std::fs::read(path).ok();
         let cases = [
-            // (task 9f3f1) loads the runtime queued for itself: an inserted module script, a frame's
-            // document; and a Web Locks request
-            ("const s = document.createElement('script'); s.type = 'module'; s.textContent = 'window.m = 1'; document.body.append(s);",
-             "runtime state holding a page object: bridge.js node (task 9f3f1)"),
-            ("const f = document.createElement('iframe'); f.srcdoc = '<p>x'; document.body.append(f);",
-             "runtime state holding a page object: prelude.js el (task 9f3f1)"),
+            // (task 9f3f1) a load queued while a document is still loading: a frame's, whose inline script
+            // inserted a module script (the frame's load task run first)
+            ("const f = document.createElement('iframe'); f.srcdoc = '<script>const s = document.createElement(\"script\"); s.type = \"module\"; \
+              s.textContent = \"1\"; document.head.append(s);</' + 'script>'; document.body.append(f); __mrt.runNextTimer(1e9);",
+             "document still loading (task 9f3f1)"),
             ("navigator.locks.request('a', () => {});", "runtime state bridge.js lockClientId (task 9f3f1)"),
             ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
             ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
@@ -2750,9 +2749,10 @@ mod linux {
             // (task 3c5e4) and two details toggles (the first dropped by the second click), a
             // selectionchange, a select event, two FileReader steps (the aborted reader's doing
             // nothing), a Blob read's hop and an image's error
-            // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation
+            // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation, an
+            // inserted module script's run and a frame's srcdoc load
             assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
-                "storage", "navigate", "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
+                "storage", "navigate", "insertedModule", "frameLoad", "readerStep", "readerStep", "blobRead", "image"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry
             assert!(image["graph"]["focus"][0][0] == "r" && image["graph"]["focus"][1].as_u64() > Some(0), "{}", image["graph"]["focus"]);
             // The tables of the interfaces' objects ("objects" rules): the points' and the reader's.
@@ -2834,6 +2834,11 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{storage}/1/storage/3"), json!(null)), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{storage}/1/storage/1"), json!(1)), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{navigate}/1/navigate/0/1"), call_callback.clone()), "invalid graph");
+            // a module script's run of no node, a frame's load with a number for its HTML or no url
+            let (module, frame) = (timer("insertedModule"), timer("frameLoad"));
+            assert_eq!(changed(&format!("/graph/timers/list/{module}/1/insertedModule/0"), call_callback.clone()), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{frame}/1/frameLoad/1"), json!(1)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{frame}/1/frameLoad/2"), json!(null)), "invalid graph");
             assert_eq!(changed("/graph/focus/0", call_callback.clone()), "invalid graph");
             assert_eq!(changed("/graph/focus", json!([["z"], -1])), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{cache}/2/0/2/0/1"), call_callback), "invalid graph");
