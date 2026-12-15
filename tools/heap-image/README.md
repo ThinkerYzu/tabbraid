@@ -7,15 +7,20 @@ imaged as characters and made again on restore: atoms by atomizing in the page's
 as new tenured strings. Since task 72925 the loader places every cell in one contiguous range on Linux:
 one chunk-aligned mapping of whole GC chunks, handed to the page's zone chunk by chunk, whose arenas
 come from the GC's own arena allocation and go on the zone's arena lists, so the GC counts, sweeps,
-compacts and frees them as any other. It needs an engine built with `heap-image.patch`; the default
-engine and image format are unchanged.
+compacts and frees them as any other. Since task c268c (engine format 4) an object reference in the
+image is its target's offset in that range: writer and loader compute the same layout from how many
+cells each alloc kind has, the loader refuses any offset that is not the start of a cell it places,
+and a reference is restored as the range's start plus its offset (the free-list loader maps the
+offset back to the cell). It needs an engine built with `heap-image.patch`; the default engine and
+image format are unchanged.
 
 | File | What it is |
 |---|---|
 | `heap-image.patch` | The engine patch: `js/experimental/HeapImage.h` (`JS::HeapImage::Write`, `Read`, `RelocatingGC`), `vm/HeapImage.cpp`, shell testing functions |
 | `mozconfig-heap`, `mozconfig-heap-debug` | The optimized engine realsite links, and a debug engine with GC zeal for the checks |
 | `build-engine.sh SRC` | Applies the patch to a Firefox checkout at the engine pin and builds both |
-| `shell_test.js`, `run-checks.sh SRC` | The engine checks: cross-process restore (strings of every form included), mutation, minor and relocating GC, a full GC that collects atoms, zeal modes 4, 5, 7, 10, 11, 14 and 15, one-byte refusals, allocation failures; each read on both loaders, the contiguous one checked for every cell in its range |
+| `shell_test.js`, `run-checks.sh SRC` | The engine checks: cross-process restore (strings of every form included), mutation, minor and relocating GC, a full GC that collects atoms, zeal modes 4, 5, 7, 10, 11, 14 and 15, one-byte refusals, object offsets that name no cell, allocation failures; each read on both loaders, the contiguous one checked for every cell in its range at the offset the writer gave it |
+| `format3-small.bin` | A 35-cell image of format 3 (the engine before c268c), which the checks expect refused by its version |
 
 Build realsite against the experiment's engine (its own target directory keeps the default build apart):
 

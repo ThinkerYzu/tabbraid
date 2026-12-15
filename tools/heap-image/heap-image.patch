@@ -1,9 +1,9 @@
 diff --git a/js/public/experimental/HeapImage.h b/js/public/experimental/HeapImage.h
 new file mode 100644
-index 000000000000..5e9b371a1456
+index 000000000000..9634910205d5
 --- /dev/null
 +++ b/js/public/experimental/HeapImage.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,142 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -44,13 +44,17 @@ index 000000000000..5e9b371a1456
 +// The image format's version; the image also records the layout constants it
 +// depends on, so another layout is refused by name. (2, TabBraid 2f8a2: cells
 +// and their words in a compact, variable-length form; 3, TabBraid 520ac:
-+// string values)
-+constexpr uint32_t FormatVersion = 3;
++// string values; 4, TabBraid c268c: an object reference is its target's
++// offset from the start of the range the contiguous loader maps, in the cell
++// layout both sides compute from the cells' alloc kinds)
++constexpr uint32_t FormatVersion = 4;
 +// A candidate that is not in the image.
 +constexpr uint32_t NotAdmitted = UINT32_MAX;
 +
 +using Bytes = js::Vector<uint8_t, 0, js::SystemAllocPolicy>;
 +using Indices = js::Vector<uint32_t, 0, js::SystemAllocPolicy>;
++// (TabBraid c268c) each cell's byte offset from the start of its range
++using Offsets = js::Vector<uint64_t, 0, js::SystemAllocPolicy>;
 +
 +struct WriteStats {
 +  uint32_t cells = 0;
@@ -58,6 +62,8 @@ index 000000000000..5e9b371a1456
 +  uint32_t refused = 0;
 +  // entries of the string table: property names and string values (520ac)
 +  uint32_t strings = 0;
++  // (TabBraid c268c) the bytes of the range the cells take: whole chunks
++  uint64_t rangeBytes = 0;
 +};
 +
 +struct ReadStats {
@@ -106,10 +112,11 @@ index 000000000000..5e9b371a1456
 +// `cellOf[i]` is candidate i's cell index, or NotAdmitted. Runs in cx's
 +// realm: an object of another realm is not admitted. Candidates may be
 +// cross-compartment wrappers; they are unwrapped. Returns false only on OOM,
-+// reported on cx.
++// reported on cx. `offsets`, if given, gets each cell's offset in the range
++// a contiguous Read places it at (TabBraid c268c), for tests.
 +extern JS_PUBLIC_API bool Write(JSContext* cx, HandleObjectVector candidates,
 +                                Bytes& out, Indices& cellOf,
-+                                WriteStats* stats);
++                                WriteStats* stats, Offsets* offsets = nullptr);
 +
 +// Restore an image in cx's realm: `cells` gets the restored objects in cell
 +// order, at addresses of this process. Every check runs on the bytes before
@@ -123,6 +130,9 @@ index 000000000000..5e9b371a1456
 +// allocation, so the GC counts, marks, sweeps, compacts and releases them
 +// like any other. A cell's off-cell storage (dynamic slots, an elements
 +// buffer), its shape and its strings are allocated as usual, outside it.
++// (TabBraid c268c) Each cell lands at the offset in the range the image's
++// object references name, and a reference becomes the range's start plus its
++// offset; the free-list loader maps the offset back to the cell it names.
 +extern JS_PUBLIC_API bool Read(JSContext* cx, const uint8_t* bytes,
 +                               size_t length, MutableHandleObjectVector cells,
 +                               ReadStats* stats,
@@ -221,10 +231,10 @@ index 0a62964f3392..d1e1dcf63cc7 100644
      "../public/experimental/JSStencil.h",
 diff --git a/js/src/vm/HeapImage.cpp b/js/src/vm/HeapImage.cpp
 new file mode 100644
-index 000000000000..b2407f2e5842
+index 000000000000..379b53a991b2
 --- /dev/null
 +++ b/js/src/vm/HeapImage.cpp
-@@ -0,0 +1,1836 @@
+@@ -0,0 +1,2117 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -240,8 +250,11 @@ index 000000000000..b2407f2e5842
 +//   version    u32 FormatVersion
 +//   layout     u8 debug build, u8 sizeof(Value), u8 sizeof(NativeObject),
 +//              u8 sizeof(ObjectElements), u8 sizeof(ObjectSlots),
-+//              u32 ArenaSize, u8 n, then n x (u8 alloc kind, u16 thing size,
-+//              u8 slots) for the object kinds the loader allocates
++//              u32 ArenaSize, u32 ChunkSize, u16 ArenasPerChunk,
++//              u32 FirstArenaOffset, u16 ArenaHeaderSize, u8 CellAlignBytes
++//              (format 4), u8 n, then n x (u8 alloc kind, u16 thing size,
++//              u8 slots, u16 first thing offset (format 4)) for the object
++//              kinds the loader allocates
 +//   strings    u32 n, then per string u8 flags (bit 0 two-byte, bit 1 atom),
 +//              var length, the chars (two-byte ones as u16s): the property
 +//              names, which must be atoms, and the string values (format 3,
@@ -249,7 +262,9 @@ index 000000000000..b2407f2e5842
 +//   shapes     u32 n, then per shape u8 class (0 plain, 1 array), u8 fixed
 +//              slots, u32 object flags, u32 key count, the keys' string
 +//              indices in slot order
-+//   cells      var n, then per cell var shape index, and
++//   cells      var n, then (format 4) one var per object kind, in CellKinds
++//              order: how many cells have that kind; then per cell var shape
++//              index, and
 +//                plain object: its slot span words (the span and the alloc
 +//                              kind follow from the shape's keys and fixed
 +//                              slots)
@@ -263,8 +278,10 @@ index 000000000000..b2407f2e5842
 +//   4 int32: var zigzag(value - previous), where previous is the last int32
 +//     of the same column, 0 at first. A plain object's column is its slot
 +//     in every cell of its shape; an array's column is its own elements.
-+//   5 object: var zigzag(cell index - previous), where previous is the last
-+//     object word's cell index in the whole section, 0 at first
++//   5 object: var zigzag(offset - previous), where offset is the target cell's
++//     offset in the cell range (below) in units of CellAlignBytes, and
++//     previous is the last object word's offset in the whole section, 0 at
++//     first (format 4, TabBraid c268c; formats 2 and 3 held the cell index)
 +//   6 string: var zigzag(string index - previous), where previous is the last
 +//     string word's index in the whole section, 0 at first (format 3)
 +//   8 + k (k = 0 to 8) double: the k high bytes of its bits, highest first;
@@ -273,8 +290,23 @@ index 000000000000..b2407f2e5842
 +// So the sequential ids, small integers and short-mantissa doubles of a data
 +// model cost one to five bytes a word, not eight.
 +//
-+// A word decodes to a JS::Value's bits, except an object word, whose cell
-+// index the loader turns into the restored cell's address, and a string word,
++// The cell range (format 4, TabBraid c268c). Writer and loader compute the same
++// layout from the per-kind counts (CellLayout): the cells of each object kind,
++// kinds in CellKinds order, fill consecutive arenas in cell order; arena a of
++// the range is arena a % ArenasPerChunk of chunk a / ArenasPerChunk, and its
++// cells start at the kind's first thing offset. An object word names its
++// target by its offset from the start of the range, which the check pass
++// refuses unless it is the start of a cell the layout places: not past the
++// range, in a chunk's header, in an arena no cell uses, in an arena's header
++// or padding, inside a cell, or in a slot of a kind's last arena that no cell
++// fills. Every cell is a plain object or an array, and an object word may name
++// either, so the start of any cell is a target of the right kind. The
++// contiguous loader places each cell at its offset and resolves a reference
++// as the range's start plus the offset; the free-list loader maps the offset
++// back to the cell index.
++//
++// A word decodes to a JS::Value's bits, except an object word, whose offset
++// the loader turns into the restored cell's address, and a string word,
 +// whose string index it turns into a string it made. There is no tag for any
 +// other GC thing, so no word can be a pointer the loader did not write.
 +// Shapes are not copied: the loader makes each one in this process through an
@@ -414,6 +446,101 @@ index 000000000000..b2407f2e5842
 +  return CellKindIndex(kind) < CellKindCount;
 +}
 +
++// The alloc kind the loader gives a cell (the writer computes it too, for the
++// offsets, TabBraid c268c): a plain object's from its shape's fixed slots, an
++// array's from its elements form and capacity.
++static gc::AllocKind PlainCellKind(size_t nfixed) {
++  return gc::GetGCObjectKind(nfixed);
++}
++static gc::AllocKind ArrayCellKind(uint8_t form, uint32_t capacity) {
++  return form == ElementsFixed
++             ? gc::GetGCObjectKind(size_t(capacity) +
++                                   ObjectElements::VALUES_PER_HEADER)
++             : gc::AllocKind::OBJECT4;
++}
++
++// (TabBraid c268c) Where each cell lies in the range: the layout the
++// contiguous loader builds (task 72925), computed from how many cells each
++// kind has. Writer and loader both use it, so an offset the writer puts in an
++// object word is the offset the loader places its target at.
++class CellLayout {
++ public:
++  size_t perKind[CellKindCount] = {};
++  size_t firstArena[CellKindCount] = {};
++  size_t arenasOfKind[CellKindCount] = {};
++  size_t totalArenas = 0;
++  size_t chunkCount = 0;
++
++  // Compute the arenas and chunks once perKind holds the counts.
++  void finish() {
++    totalArenas = 0;
++    for (size_t k = 0; k < CellKindCount; k++) {
++      firstArena[k] = totalArenas;
++      arenasOfKind[k] =
++          HowMany(perKind[k], gc::Arena::thingsPerArena(CellKinds[k]));
++      totalArenas += arenasOfKind[k];
++    }
++    chunkCount = HowMany(totalArenas, gc::ArenasPerChunk);
++  }
++  uint64_t rangeBytes() const { return uint64_t(chunkCount) * gc::ChunkSize; }
++
++  // Arena `a`'s offset: in chunk a / ArenasPerChunk, after its header, the
++  // arenas in index order (ArenaChunk::fetchNextFreeArena takes the lowest
++  // free one, and a new chunk has them all free).
++  static uint64_t arenaOffset(size_t a) {
++    return uint64_t(a / gc::ArenasPerChunk) * gc::ChunkSize +
++           gc::FirstArenaOffset + (a % gc::ArenasPerChunk) * gc::ArenaSize;
++  }
++  // The offset of the `slot`th cell of the kind at CellKinds[k].
++  uint64_t offsetOf(size_t k, size_t slot) const {
++    gc::AllocKind kind = CellKinds[k];
++    size_t per = gc::Arena::thingsPerArena(kind);
++    return arenaOffset(firstArena[k] + slot / per) +
++           gc::Arena::firstThingOffset(kind) +
++           (slot % per) * gc::Arena::thingSize(kind);
++  }
++  // The kind and slot of the cell starting at `offset`, or why no cell does.
++  const char* resolve(uint64_t offset, size_t* kOut, size_t* slotOut) const {
++    if (offset >= rangeBytes()) {
++      return "object offset: out of range";
++    }
++    size_t inChunk = size_t(offset % gc::ChunkSize);
++    if (inChunk < gc::FirstArenaOffset) {
++      return "object offset: chunk header";
++    }
++    size_t a = size_t(offset / gc::ChunkSize) * gc::ArenasPerChunk +
++               (inChunk - gc::FirstArenaOffset) / gc::ArenaSize;
++    if (a >= totalArenas) {
++      return "object offset: unused arena";
++    }
++    size_t k = 0;
++    while (a >= firstArena[k] + arenasOfKind[k]) {
++      k++;
++    }
++    gc::AllocKind kind = CellKinds[k];
++    size_t inArena = (inChunk - gc::FirstArenaOffset) % gc::ArenaSize;
++    if (inArena < gc::ArenaHeaderSize) {
++      return "object offset: arena header";
++    }
++    size_t first = gc::Arena::firstThingOffset(kind);
++    if (inArena < first) {
++      return "object offset: arena padding";
++    }
++    size_t size = gc::Arena::thingSize(kind);
++    size_t index = (inArena - first) / size;
++    if (inArena - first != index * size) {
++      return "object offset: not a cell start";
++    }
++    size_t slot = (a - firstArena[k]) * gc::Arena::thingsPerArena(kind) + index;
++    if (slot >= perKind[k]) {
++      return "object offset: unused cell slot";
++    }
++    *kOut = k;
++    *slotOut = slot;
++    return nullptr;
++  }
++};
++
 +// (TabBraid 72925) Whether Read can place the cells in one mapped range: the
 +// GC releases an empty chunk with its own munmap, which on Linux may unmap a
 +// part of a larger mapping.
@@ -522,11 +649,18 @@ index 000000000000..b2407f2e5842
 +  w.u8(sizeof(ObjectElements));
 +  w.u8(sizeof(ObjectSlots));
 +  w.u32(gc::ArenaSize);
++  // (format 4, TabBraid c268c) what the cell range's layout depends on
++  w.u32(uint32_t(gc::ChunkSize));
++  w.u16(uint16_t(gc::ArenasPerChunk));
++  w.u32(uint32_t(gc::FirstArenaOffset));
++  w.u16(uint16_t(gc::ArenaHeaderSize));
++  w.u8(uint8_t(gc::CellAlignBytes));
 +  w.u8(std::size(CellKinds));
 +  for (gc::AllocKind kind : CellKinds) {
 +    w.u8(uint8_t(kind));
 +    w.u16(uint16_t(gc::Arena::thingSize(kind)));
 +    w.u8(uint8_t(gc::GetGCKindSlots(kind)));
++    w.u16(uint16_t(gc::Arena::firstThingOffset(kind)));
 +  }
 +}
 +
@@ -597,7 +731,8 @@ index 000000000000..b2407f2e5842
 +JS_PUBLIC_API bool JS::HeapImage::Write(JSContext* cx,
 +                                        HandleObjectVector candidates,
 +                                        Bytes& out, Indices& cellOf,
-+                                        WriteStats* stats) {
++                                        WriteStats* stats,
++                                        Offsets* offsetsOut) {
 +  JS::AutoCheckCannotGC nogc(cx);
 +  Realm* realm = cx->realm();
 +  JSObject* objectProto = cx->global()->maybeGetPrototype(JSProto_Object);
@@ -719,9 +854,13 @@ index 000000000000..b2407f2e5842
 +    int32_t verdict = -1;
 +    if (obj->is<PlainObject>()) {
 +      PlainObject* plain = &obj->as<PlainObject>();
++      // (c268c) its fixed slots must be a cell kind's: the loader's kind
++      size_t nfixed = plain->numFixedSlots();
 +      good = plain->staticPrototype() == objectProto && plain->isExtensible() &&
 +             plain->getDenseCapacity() == 0 &&
-+             plain->getDenseInitializedLength() == 0;
++             plain->getDenseInitializedLength() == 0 &&
++             IsCellKind(PlainCellKind(nfixed)) &&
++             gc::GetGCKindSlots(PlainCellKind(nfixed)) == nfixed;
 +      if (good && !shapeVerdict(plain, ClassPlain, &verdict)) {
 +        ReportOutOfMemory(cx);
 +        return false;
@@ -816,6 +955,44 @@ index 000000000000..b2407f2e5842
 +      }
 +    }
 +  }
++  // (TabBraid c268c) Each cell's kind as the loader gives it, its slot among
++  // the cells of that kind, and so its offset in the range.
++  CellLayout layout;
++  Vector<uint64_t, 0, SystemAllocPolicy> offsetOf;
++  Vector<uint8_t, 0, SystemAllocPolicy> kindOf;
++  if (!offsetOf.reserve(cells) || !kindOf.reserve(cells)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  for (size_t i = 0; i < n; i++) {
++    if (!admitted[i]) {
++      continue;
++    }
++    NativeObject* obj = &objects[i]->as<NativeObject>();
++    gc::AllocKind kind =
++        obj->is<PlainObject>()
++            ? PlainCellKind(obj->numFixedSlots())
++            : ArrayCellKind(
++                  obj->hasDynamicElements() ? ElementsBuffer : ElementsFixed,
++                  obj->getDenseCapacity());
++    size_t k = CellKindIndex(kind);
++    MOZ_RELEASE_ASSERT(k < CellKindCount);
++    kindOf.infallibleAppend(uint8_t(k));
++    // (the slot for now; the offset once every count is known)
++    offsetOf.infallibleAppend(layout.perKind[k]++);
++  }
++  layout.finish();
++  for (uint32_t c = 0; c < cells; c++) {
++    offsetOf[c] = layout.offsetOf(kindOf[c], size_t(offsetOf[c]));
++  }
++  if (offsetsOut) {
++    offsetsOut->clear();
++    if (!offsetsOut->appendAll(offsetOf)) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++  }
++
 +  // The string values of the cells, in the order the cells and their words
 +  // are written (task 520ac): so a page's strings, each used once, have
 +  // consecutive indices and their words cost two bytes.
@@ -852,13 +1029,14 @@ index 000000000000..b2407f2e5842
 +  }
 +
 +  // A word in format 2's compact form: `column` is its column's last int32,
-+  // `lastObject` the section's last object word's cell index, `lastString`
-+  // the last string word's string index.
-+  uint32_t lastObject = 0;
++  // `lastObject` the section's last object word's offset in CellAlignBytes
++  // units (format 4), `lastString` the last string word's string index.
++  uint64_t lastObject = 0;
 +  uint32_t lastString = 0;
 +  auto word = [&](Writer& w, const Value& v, int32_t& column) {
 +    if (v.isObject()) {
-+      uint32_t target = cellOf[index.lookup(&v.toObject())->value()];
++      uint32_t cell = cellOf[index.lookup(&v.toObject())->value()];
++      uint64_t target = offsetOf[cell] / gc::CellAlignBytes;
 +      w.u8(TagObject);
 +      w.var(ZigZag(int64_t(target) - int64_t(lastObject)));
 +      lastObject = target;
@@ -926,6 +1104,9 @@ index 000000000000..b2407f2e5842
 +    }
 +  }
 +  w.var(cells);
++  for (size_t k = 0; k < CellKindCount; k++) {
++    w.var(layout.perKind[k]);
++  }
 +  for (size_t i = 0; i < n; i++) {
 +    if (!admitted[i]) {
 +      continue;
@@ -958,6 +1139,7 @@ index 000000000000..b2407f2e5842
 +    stats->shapes = usedShapes.length();
 +    stats->refused = uint32_t(n) - cells;
 +    stats->strings = stringList.length();
++    stats->rangeBytes = layout.rangeBytes();
 +  }
 +  return true;
 +}
@@ -1057,21 +1239,26 @@ index 000000000000..b2407f2e5842
 +};
 +
 +// The decoding state of format 2's words: each plain shape's columns (the
-+// last int32 of each slot), the last object word's cell index and the last
-+// string word's string index.
++// last int32 of each slot), the last object word's offset in CellAlignBytes
++// units (format 4) and the last string word's string index.
 +struct WordState {
 +  Vector<Vector<int32_t, 8, SystemAllocPolicy>, 0, SystemAllocPolicy> columns;
-+  uint32_t lastObject = 0;
++  uint64_t lastObject = 0;
 +  uint32_t lastString = 0;
 +  uint32_t strings = 0;  // the string table's entry count
 +};
 +
-+// Decode one word into `bits` (a Value's bits, or the object tag and a cell
-+// index below `cells`), updating `column` and the state; false if the bytes
-+// are not a valid word. The check pass and the write pass both decode every
-+// word, in the same order from the same state.
-+bool DecodeWord(Reader& r, int32_t& column, WordState& state, uint32_t cells,
-+                uint64_t* bits) {
++// Decode one word into `bits` (a Value's bits, or the object tag over the
++// byte offset of a cell `layout` places), updating `column` and the state;
++// false if the bytes are not a valid word, with `*why` set when it is an
++// object word whose offset names no cell. The check pass and the write pass
++// both decode every word, in the same order from the same state; the write
++// pass passes no layout, since the check pass has resolved every offset.
++// (inlined: as a call, its object path's offset check cost both passes about
++// 1 ms per 200,000 cells, TabBraid c268c)
++MOZ_ALWAYS_INLINE bool DecodeWord(Reader& r, int32_t& column,
++                                  WordState& state, const CellLayout* layout,
++                                  uint64_t* bits, const char** why = nullptr) {
 +  uint8_t tag;
 +  if (!r.u8(&tag)) {
 +    return false;
@@ -1108,11 +1295,25 @@ index 000000000000..b2407f2e5842
 +        return false;
 +      }
 +      int64_t target = int64_t(state.lastObject) + UnZigZag(delta);
-+      if (target < 0 || target >= int64_t(cells)) {
++      if (target < 0) {
++        if (why) {
++          *why = "object offset: out of range";
++        }
 +        return false;
 +      }
-+      state.lastObject = uint32_t(target);
-+      *bits = ObjectTagBits | uint64_t(target);
++      // (a var is at most 35 bits, so the units fit 38 bits of bytes)
++      uint64_t offset = uint64_t(target) * gc::CellAlignBytes;
++      size_t k, slot;
++      if (layout) {
++        if (const char* bad = layout->resolve(offset, &k, &slot)) {
++          if (why) {
++            *why = bad;
++          }
++          return false;
++        }
++      }
++      state.lastObject = uint64_t(target);
++      *bits = ObjectTagBits | offset;
 +      return true;
 +    }
 +    case TagString: {
@@ -1306,6 +1507,24 @@ index 000000000000..b2407f2e5842
 +  if (!r.var32(&cellCount) || cellCount > r.left()) {
 +    return Invalid(cx, "cell count");
 +  }
++  // (format 4) the cells of each kind, and so the layout of the range
++  CellLayout layout;
++  {
++    uint64_t sum = 0;
++    for (size_t k = 0; k < CellKindCount; k++) {
++      uint32_t count;
++      if (!r.var32(&count)) {
++        return Invalid(cx, "kind counts");
++      }
++      layout.perKind[k] = count;
++      sum += count;
++    }
++    if (sum != cellCount) {
++      return Invalid(cx, "kind counts do not sum to the cell count");
++    }
++    layout.finish();
++  }
++  size_t seenOfKind[CellKindCount] = {};
 +  Vector<ReadCell, 0, SystemAllocPolicy> cells;
 +  if (!cells.reserve(cellCount)) {
 +    ReportOutOfMemory(cx);
@@ -1334,7 +1553,7 @@ index 000000000000..b2407f2e5842
 +    }
 +    const ReadShape& s = shapes[c.shape];
 +    if (s.clasp == ClassPlain) {
-+      c.kind = gc::GetGCObjectKind(s.nfixed);
++      c.kind = PlainCellKind(s.nfixed);
 +      c.form = ElementsNone;
 +      c.capacity = 0;
 +      c.count = s.keyCount;
@@ -1353,21 +1572,23 @@ index 000000000000..b2407f2e5842
 +        return Invalid(cx, "array length or capacity");
 +      }
 +      if (c.form == ElementsFixed) {
-+        c.kind = gc::GetGCObjectKind(size_t(c.capacity) +
-+                                     ObjectElements::VALUES_PER_HEADER);
++        c.kind = ArrayCellKind(c.form, c.capacity);
 +        if (!IsCellKind(c.kind) ||
 +            gc::GetGCKindSlots(c.kind) !=
 +                c.capacity + ObjectElements::VALUES_PER_HEADER) {
 +          return Invalid(cx, "fixed elements do not fit a cell");
 +        }
 +      } else if (c.form == ElementsBuffer) {
-+        c.kind = gc::AllocKind::OBJECT4;
++        c.kind = ArrayCellKind(c.form, c.capacity);
 +        buffers++;
 +      } else {
 +        return Invalid(cx, "array elements form");
 +      }
 +    }
 +    c.kindIndex = uint8_t(CellKindIndex(c.kind));
++    if (++seenOfKind[c.kindIndex] > layout.perKind[c.kindIndex]) {
++      return Invalid(cx, "more cells of a kind than its count");
++    }
 +    if (c.count > r.left()) {
 +      return Invalid(cx, "truncated words");
 +    }
@@ -1377,8 +1598,9 @@ index 000000000000..b2407f2e5842
 +      int32_t& column =
 +          s.clasp == ClassPlain ? state.columns[c.shape][w] : arrayColumn;
 +      uint64_t bits;
-+      if (!DecodeWord(r, column, state, cellCount, &bits)) {
-+        return Invalid(cx, "value word");
++      const char* why = nullptr;
++      if (!DecodeWord(r, column, state, &layout, &bits, &why)) {
++        return Invalid(cx, why ? why : "value word");
 +      }
 +      if ((bits & ~PayloadMask) == StringTagBits) {
 +        stringIsValue[bits & PayloadMask] = true;
@@ -1389,6 +1611,8 @@ index 000000000000..b2407f2e5842
 +  if (r.left() != 0) {
 +    return Invalid(cx, "bytes after the last cell");
 +  }
++  // (every kind's count was checked not to be passed: with the sum equal to
++  // the cell count, each is met exactly)
 +  TimeStamp checked = TimeStamp::Now();
 +
 +  // --- make the shapes in this process, through a template object each
@@ -1477,6 +1701,27 @@ index 000000000000..b2407f2e5842
 +    return false;
 +  }
 +  size_t base = cellsOut.length();
++  // (c268c) the contiguous range's start: a reference is it plus its offset
++  uintptr_t rangeBase = 0;
++  // (c268c) For the free-list loader, the cell indices by kind and slot:
++  // kind k's cells start at kindStart[k] in byKind, in cell order. Made
++  // before any cell, so a failure here leaves nothing to undo.
++  Vector<uint32_t, 0, SystemAllocPolicy> byKind;
++  size_t kindStart[CellKindCount] = {};
++  if (!contiguous) {
++    if (!byKind.resize(cellCount)) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++    size_t next[CellKindCount];
++    for (size_t k = 0, at = 0; k < CellKindCount; k++) {
++      kindStart[k] = next[k] = at;
++      at += layout.perKind[k];
++    }
++    for (uint32_t i = 0; i < cellCount; i++) {
++      byKind[next[cells[i].kindIndex]++] = i;
++    }
++  }
 +  TimeStamp allocated;
 +  uint64_t relocations = 0;
 +  {
@@ -1609,21 +1854,13 @@ index 000000000000..b2407f2e5842
 +      // range mapped last, so every failure comes before anything is
 +      // registered and leaves nothing but freed buffers; from the mapping
 +      // on, nothing fails.
-+      size_t perKind[CellKindCount] = {};
-+      for (const ReadCell& c : cells) {
-+        perKind[c.kindIndex]++;
-+      }
-+      size_t firstArena[CellKindCount];
-+      size_t arenasOfKind[CellKindCount];
-+      size_t totalArenas = 0;
-+      for (size_t k = 0; k < CellKindCount; k++) {
-+        firstArena[k] = totalArenas;
-+        arenasOfKind[k] =
-+            HowMany(perKind[k], gc::Arena::thingsPerArena(CellKinds[k]));
-+        totalArenas += arenasOfKind[k];
-+      }
-+      size_t chunkCount = HowMany(totalArenas, gc::ArenasPerChunk);
-+      size_t rangeBytes = chunkCount * gc::ChunkSize;
++      // (c268c) the layout the image's offsets were computed with
++      const size_t* perKind = layout.perKind;
++      const size_t* firstArena = layout.firstArena;
++      const size_t* arenasOfKind = layout.arenasOfKind;
++      size_t totalArenas = layout.totalArenas;
++      size_t chunkCount = layout.chunkCount;
++      size_t rangeBytes = size_t(layout.rangeBytes());
 +
 +      Vector<void*, 0, SystemAllocPolicy> cellBuffers;
 +      Vector<uint32_t, 0, SystemAllocPolicy> cellDynamic;
@@ -1705,8 +1942,10 @@ index 000000000000..b2407f2e5842
 +          }
 +          gc::Arena* arena = HeapImageAccess::allocateArena(gcrt, chunk, zone,
 +                                                            CellKinds[kind]);
-+          // in address order: a kind's arenas are one stretch of the range
-+          MOZ_ASSERT_IF(!arenas.empty(), uintptr_t(arena) > uintptr_t(arenas.back()));
++          // (c268c) where the layout, and so the image's offsets, put it
++          MOZ_RELEASE_ASSERT(uintptr_t(arena) ==
++                             uintptr_t(range) +
++                                 CellLayout::arenaOffset(arenas.length()));
 +          arena->init(gcrt, CellKinds[kind]);
 +          arenas.infallibleAppend(arena);
 +        }
@@ -1719,17 +1958,13 @@ index 000000000000..b2407f2e5842
 +        stats->registerMs = (TimeStamp::Now() - registerStart).ToMilliseconds();
 +      }
 +
-+      // The cells, constructed in place as the GC's own allocator does.
++      // The cells, constructed in place as the GC's own allocator does, each
++      // at its offset in the layout.
 +      size_t used[CellKindCount] = {};
 +      for (uint32_t i = 0; i < cellCount; i++) {
 +        const ReadCell& c = cells[i];
 +        size_t k = c.kindIndex;
-+        size_t per = gc::Arena::thingsPerArena(c.kind);
-+        gc::Arena* arena = arenas[firstArena[k] + used[k] / per];
-+        void* at = reinterpret_cast<void*>(
-+            uintptr_t(arena) + gc::Arena::firstThingOffset(c.kind) +
-+            (used[k] % per) * gc::Arena::thingSize(c.kind));
-+        used[k]++;
++        void* at = static_cast<char*>(range) + layout.offsetOf(k, used[k]++);
 +        NativeObject* obj;
 +        if (shapes[c.shape].clasp == ClassArray) {
 +          obj = new (mozilla::KnownNotNull, at) ArrayObject();
@@ -1765,6 +2000,7 @@ index 000000000000..b2407f2e5842
 +          }
 +        }
 +      }
++      rangeBase = uintptr_t(range);
 +      if (stats) {
 +        stats->rangeStart = uint64_t(uintptr_t(range));
 +        stats->rangeBytes = rangeBytes;
@@ -1793,9 +2029,19 @@ index 000000000000..b2407f2e5842
 +      for (uint32_t w = 0; w < n; w++) {
 +        uint64_t bits;
 +        MOZ_ALWAYS_TRUE(DecodeWord(words, columns ? columns[w] : arrayColumn,
-+                                   writeState, cellCount, &bits));
++                                   writeState, nullptr, &bits));
 +        if ((bits & ~PayloadMask) == ObjectTagBits) {
-+          bits = JS::ObjectValue(*table[bits & PayloadMask]).asRawBits();
++          uint64_t offset = bits & PayloadMask;
++          JSObject* target;
++          if (contiguous) {
++            // checked above to start a cell the layout placed there
++            target = reinterpret_cast<JSObject*>(rangeBase + offset);
++          } else {
++            size_t k, slot;
++            MOZ_ALWAYS_TRUE(!layout.resolve(offset, &k, &slot));
++            target = table[byKind[kindStart[k] + slot]];
++          }
++          bits = JS::ObjectValue(*target).asRawBits();
 +          relocations++;
 +        } else if ((bits & ~PayloadMask) == StringTagBits) {
 +          bits = JS::StringValue(madeStrings[bits & PayloadMask]).asRawBits();
@@ -1863,9 +2109,12 @@ index 000000000000..b2407f2e5842
 +// ascend in cell order.
 +static uint32_t lastInRange = 0;
 +static bool lastAscending = false;
++// (task c268c) each cell's address minus the range's start, read with them
++static js::Vector<double, 0, js::SystemAllocPolicy> lastOffsets;
 +
 +// heapImageWrite(array): {bytes: Uint8Array, cellOf: [cell index or -1 per
-+// element], cells, shapes, refused}
++// element], cells, shapes, refused, strings, offsets: [each cell's offset in
++// the range (task c268c)], rangeBytes}
 +static bool HeapImageWriteFn(JSContext* cx, unsigned argc, Value* vp) {
 +  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
 +  if (!args.get(0).isObject() || !args[0].toObject().is<ArrayObject>()) {
@@ -1883,7 +2132,8 @@ index 000000000000..b2407f2e5842
 +  Bytes bytes;
 +  Indices cellOf;
 +  JS::HeapImage::WriteStats stats;
-+  if (!JS::HeapImage::Write(cx, candidates, bytes, cellOf, &stats)) {
++  JS::HeapImage::Offsets offsets;
++  if (!JS::HeapImage::Write(cx, candidates, bytes, cellOf, &stats, &offsets)) {
 +    return false;
 +  }
 +  Rooted<JS::Uint8Array> out(cx, JS::Uint8Array::create(cx, bytes.length()));
@@ -1923,7 +2173,22 @@ index 000000000000..b2407f2e5842
 +      !JS_DefineProperty(cx, result, "refused", stats.refused,
 +                         JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "strings", stats.strings,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "rangeBytes", double(stats.rangeBytes),
 +                         JSPROP_ENUMERATE)) {
++    return false;
++  }
++  Rooted<ArrayObject*> offsetList(
++      cx, NewDenseFullyAllocatedArray(cx, offsets.length()));
++  if (!offsetList) {
++    return false;
++  }
++  offsetList->ensureDenseInitializedLength(0, offsets.length());
++  for (size_t i = 0; i < offsets.length(); i++) {
++    offsetList->initDenseElement(i, JS::DoubleValue(double(offsets[i])));
++  }
++  v.setObject(*offsetList);
++  if (!JS_DefineProperty(cx, result, "offsets", v, JSPROP_ENUMERATE)) {
 +    return false;
 +  }
 +  args.rval().setObject(*result);
@@ -1972,12 +2237,19 @@ index 000000000000..b2407f2e5842
 +    JS::AutoCheckCannotGC nogc(cx);
 +    lastInRange = 0;
 +    lastAscending = true;
++    lastOffsets.clear();
++    if (!lastOffsets.reserve(cells.length())) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
 +    uintptr_t lastOfKind[size_t(gc::AllocKind::LIMIT)] = {};
 +    for (JSObject* cell : cells) {
 +      uintptr_t at = uintptr_t(cell);
 +      if (at >= stats.rangeStart && at < stats.rangeStart + stats.rangeBytes) {
 +        lastInRange++;
 +      }
++      lastOffsets.infallibleAppend(
++          stats.contiguous ? double(at - stats.rangeStart) : -1);
 +      size_t kind = size_t(cell->asTenured().getAllocKind());
 +      lastAscending &= at > lastOfKind[kind];
 +      lastOfKind[kind] = at;
@@ -2044,6 +2316,24 @@ index 000000000000..b2407f2e5842
 +  return true;
 +}
 +
++// heapImageCellOffsets(): the last heapImageRead's cells' addresses minus its
++// range's start, read right after the read (task c268c); -1 each when the
++// read used the free lists
++static bool HeapImageCellOffsetsFn(JSContext* cx, unsigned argc, Value* vp) {
++  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
++  Rooted<ArrayObject*> list(
++      cx, NewDenseFullyAllocatedArray(cx, lastOffsets.length()));
++  if (!list) {
++    return false;
++  }
++  list->ensureDenseInitializedLength(0, lastOffsets.length());
++  for (size_t i = 0; i < lastOffsets.length(); i++) {
++    list->initDenseElement(i, JS::NumberValue(lastOffsets[i]));
++  }
++  args.rval().setObject(*list);
++  return true;
++}
++
 +// relocatingGC(): a shrinking GC that relocates every arena
 +static bool RelocatingGCFn(JSContext* cx, unsigned argc, Value* vp) {
 +  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -2056,6 +2346,7 @@ index 000000000000..b2407f2e5842
 +    JS_FN("heapImageWrite", HeapImageWriteFn, 1, 0),
 +    JS_FN("heapImageRead", HeapImageReadFn, 2, 0),
 +    JS_FN("heapImageStats", HeapImageStatsFn, 0, 0),
++    JS_FN("heapImageCellOffsets", HeapImageCellOffsetsFn, 0, 0),
 +    JS_FN("relocatingGC", RelocatingGCFn, 0, 0), JS_FS_END};
 +
 +bool js::DefineHeapImageTestingFunctions(JSContext* cx, HandleObject obj) {

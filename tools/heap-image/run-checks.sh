@@ -4,6 +4,7 @@
 # zeal mode on the debug engine, the one-byte refusals, the allocation-failure paths (oomTest), and
 # synthetic-js's 100,000 records on the optimized engine. (task 72925) Each read check runs on both
 # loaders: cells in one mapped range (contiguous, the default) and cells from the free lists (indexed).
+# (task c268c) The refusals include object offsets that name no cell and an image of format 3.
 #
 #   tools/heap-image/run-checks.sh /path/to/firefox-checkout
 set -eu
@@ -19,7 +20,7 @@ for loader in contiguous indexed; do
     "$debug" "$here/shell_test.js" read "$work/small" "$zeal" "$loader"
   done
 done
-"$debug" "$here/shell_test.js" refuse "$work/small"
+"$debug" "$here/shell_test.js" refuse "$work/small" "$here/format3-small.bin"
 "$debug" "$here/shell_test.js" write "$work/oom" 10
 for contiguous in true false; do
   "$debug" -e "const b = os.file.readFile('$work/oom/image.bin', 'binary'); let runs = 0;
