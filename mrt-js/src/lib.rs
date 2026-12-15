@@ -544,10 +544,11 @@ impl Page {
     /// (task ecc1f) Restore a heap image's cells in the page's realm and stage them for restore.js
     /// (`checkpointHeapCells`): the cell count and the engine's numbers (cells, buffers, templates,
     /// check, shapes and install milliseconds, install's alloc and write passes in milliseconds and
-    /// the relocated object words, task 363f4), or None when the engine refused the image or the
-    /// glue was built without the experiment's engine.
-    pub(crate) fn checkpoint_heap_image(&mut self, bytes: &[u8]) -> Option<(u64, [f64; 9])> {
-        let mut stats = [0.0; 9];
+    /// the relocated object words, task 363f4; the string values made and their milliseconds, task
+    /// 520ac), or None when the engine refused the image or the glue was built without the
+    /// experiment's engine.
+    pub(crate) fn checkpoint_heap_image(&mut self, bytes: &[u8]) -> Option<(u64, [f64; 11])> {
+        let mut stats = [0.0; 11];
         let n = unsafe { mrt_js_heap_image_read(self.js, bytes.as_ptr(), bytes.len(), stats.as_mut_ptr()) };
         u64::try_from(n).ok().map(|n| (n, stats))
     }

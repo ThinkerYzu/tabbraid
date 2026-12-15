@@ -1,9 +1,9 @@
 diff --git a/js/public/experimental/HeapImage.h b/js/public/experimental/HeapImage.h
 new file mode 100644
-index 000000000000..be93f9b19abc
+index 000000000000..545a05872757
 --- /dev/null
 +++ b/js/public/experimental/HeapImage.h
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,104 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -21,8 +21,10 @@ index 000000000000..be93f9b19abc
 +// enumerable, configurable data properties with atom keys, extensible, with no
 +// elements and Object.prototype as prototype; ArrayObjects with no property but
 +// length, packed, extensible, writable length and Array.prototype as
-+// prototype. Values: int32, double, boolean, undefined, null and objects that
-+// are themselves admitted (the admitted set is closed under its out-edges).
++// prototype. Values: int32, double, boolean, undefined, null, strings (TabBraid
++// 520ac: written as their characters, made again as atoms or tenured strings)
++// and objects that are themselves admitted (the admitted set is closed under
++// its out-edges).
 +
 +#ifndef js_experimental_HeapImage_h
 +#define js_experimental_HeapImage_h
@@ -41,8 +43,9 @@ index 000000000000..be93f9b19abc
 +
 +// The image format's version; the image also records the layout constants it
 +// depends on, so another layout is refused by name. (2, TabBraid 2f8a2: cells
-+// and their words in a compact, variable-length form)
-+constexpr uint32_t FormatVersion = 2;
++// and their words in a compact, variable-length form; 3, TabBraid 520ac:
++// string values)
++constexpr uint32_t FormatVersion = 3;
 +// A candidate that is not in the image.
 +constexpr uint32_t NotAdmitted = UINT32_MAX;
 +
@@ -53,6 +56,8 @@ index 000000000000..be93f9b19abc
 +  uint32_t cells = 0;
 +  uint32_t shapes = 0;
 +  uint32_t refused = 0;
++  // entries of the string table: property names and string values (520ac)
++  uint32_t strings = 0;
 +};
 +
 +struct ReadStats {
@@ -61,10 +66,14 @@ index 000000000000..be93f9b19abc
 +  uint32_t shapes = 0;
 +  // objects made through the normal creation path: one template per shape
 +  uint32_t templates = 0;
++  // string values made in this process, atoms included (task 520ac)
++  uint32_t strings = 0;
 +  // object words rewritten to this process's cell addresses (task 363f4)
 +  uint64_t relocations = 0;
 +  double checkMs = 0;
 +  double shapesMs = 0;
++  // making the string values (task 520ac)
++  double stringsMs = 0;
 +  // allocMs + writeMs (task 363f4): allocMs takes the tenured cells and
 +  // buffers from the engine's allocators and leaves them traceable; writeMs
 +  // copies the words and relocates the object words
@@ -144,10 +153,10 @@ index 0a62964f3392..d1e1dcf63cc7 100644
      "../public/experimental/JSStencil.h",
 diff --git a/js/src/vm/HeapImage.cpp b/js/src/vm/HeapImage.cpp
 new file mode 100644
-index 000000000000..70cab90a780a
+index 000000000000..f3a5129cb5ad
 --- /dev/null
 +++ b/js/src/vm/HeapImage.cpp
-@@ -0,0 +1,1355 @@
+@@ -0,0 +1,1548 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -165,7 +174,10 @@ index 000000000000..70cab90a780a
 +//              u8 sizeof(ObjectElements), u8 sizeof(ObjectSlots),
 +//              u32 ArenaSize, u8 n, then n x (u8 alloc kind, u16 thing size,
 +//              u8 slots) for the object kinds the loader allocates
-+//   strings    u32 n, then per string u8 two-byte, u32 length, the chars
++//   strings    u32 n, then per string u8 flags (bit 0 two-byte, bit 1 atom),
++//              var length, the chars (two-byte ones as u16s): the property
++//              names, which must be atoms, and the string values (format 3,
++//              TabBraid task 520ac)
 +//   shapes     u32 n, then per shape u8 class (0 plain, 1 array), u8 fixed
 +//              slots, u32 object flags, u32 key count, the keys' string
 +//              indices in slot order
@@ -185,6 +197,8 @@ index 000000000000..70cab90a780a
 +//     in every cell of its shape; an array's column is its own elements.
 +//   5 object: var zigzag(cell index - previous), where previous is the last
 +//     object word's cell index in the whole section, 0 at first
++//   6 string: var zigzag(string index - previous), where previous is the last
++//     string word's index in the whole section, 0 at first (format 3)
 +//   8 + k (k = 0 to 8) double: the k high bytes of its bits, highest first;
 +//     the low 8 - k bytes are zero. Only the canonical NaN.
 +//
@@ -192,11 +206,21 @@ index 000000000000..70cab90a780a
 +// model cost one to five bytes a word, not eight.
 +//
 +// A word decodes to a JS::Value's bits, except an object word, whose cell
-+// index the loader turns into the restored cell's address. There is no tag
-+// for any other GC thing, so no word can be a pointer the loader did not
-+// write. Shapes are not copied: the loader makes each one in
-+// this process through an ordinary template object, then compares it with
-+// the entry.
++// index the loader turns into the restored cell's address, and a string word,
++// whose string index it turns into a string it made. There is no tag for any
++// other GC thing, so no word can be a pointer the loader did not write.
++// Shapes are not copied: the loader makes each one in this process through an
++// ordinary template object, then compares it with the entry.
++//
++// Strings (task 520ac). A string is imaged as its characters, never as its
++// cell: whatever its form in the source (inline, out-of-line, dependent,
++// external, an atom reference or a rope), the writer writes the characters it
++// stands for, and the loader makes one string per entry. An atom entry is made
++// by atomizing in this zone, which marks the atom in the zone's atom bitmap
++// (gc/AtomMarking.h), as every atom a zone's cells name must be; any other by
++// copying into a new tenured string, so a tenured cell never names a nursery
++// string and needs no post barrier. Each distinct source string is one entry,
++// so cells that share a string share it again after the restore.
 +
 +#include "js/experimental/HeapImage.h"
 +
@@ -258,8 +282,14 @@ index 000000000000..70cab90a780a
 +static constexpr uint8_t TagTrue = 3;
 +static constexpr uint8_t TagInt32 = 4;
 +static constexpr uint8_t TagObject = 5;
++static constexpr uint8_t TagString = 6;  // format 3, task 520ac
 +static constexpr uint8_t TagDouble = 8;  // 8 + the bytes that follow, 0 to 8
 +static constexpr unsigned MaxVarBytes = 5;
++
++// A string entry's flags (format 3).
++static constexpr uint8_t StringTwoByte = 1;
++static constexpr uint8_t StringAtom = 2;
++static constexpr uint8_t StringEntryFlags = StringTwoByte | StringAtom;
 +
 +static uint64_t ZigZag(int64_t v) {
 +  return (uint64_t(v) << 1) ^ uint64_t(v >> 63);
@@ -284,6 +314,9 @@ index 000000000000..70cab90a780a
 +    ObjectElements::FIXED | ObjectElements::MAYBE_IN_ITERATION;
 +
 +static constexpr uint64_t ObjectTagBits = JSVAL_SHIFTED_TAG_OBJECT;
++// a decoded string word: the string tag over the entry's index, until the
++// loader puts the string it made in its place
++static constexpr uint64_t StringTagBits = JSVAL_SHIFTED_TAG_STRING;
 +static constexpr uint64_t PayloadMask = JS::detail::ValueGCThingPayloadMask;
 +
 +static bool IsCellKind(gc::AllocKind kind) {
@@ -336,6 +369,7 @@ index 000000000000..70cab90a780a
 + public:
 +  explicit Writer(Bytes& out) : out_(out) {}
 +  bool ok() const { return ok_; }
++  void fail() { ok_ = false; }
 +  void bytes(const void* p, size_t n) {
 +    if (ok_ && !out_.append(static_cast<const uint8_t*>(p), n)) {
 +      ok_ = false;
@@ -395,8 +429,9 @@ index 000000000000..70cab90a780a
 +                         SystemAllocPolicy>;
 +using ObjectMap = HashMap<JSObject*, uint32_t, DefaultHasher<JSObject*>,
 +                          SystemAllocPolicy>;
-+using AtomMap = HashMap<JSAtom*, uint32_t, DefaultHasher<JSAtom*>,
-+                        SystemAllocPolicy>;
++// a string's entry in the string table, by the source string's address
++using StringMap = HashMap<JSString*, uint32_t, DefaultHasher<JSString*>,
++                          SystemAllocPolicy>;
 +
 +struct ShapeEntry {
 +  Shape* shape;
@@ -406,7 +441,48 @@ index 000000000000..70cab90a780a
 +
 +bool AdmittedValue(const Value& v) {
 +  return v.isInt32() || v.isDouble() || v.isBoolean() || v.isUndefined() ||
-+         v.isNull() || v.isObject();
++         v.isNull() || v.isObject() || v.isString();
++}
++
++using StringStack = Vector<JSString*, 16, SystemAllocPolicy>;
++
++// Write the characters `str` stands for (task 520ac), as two-byte units when
++// `twoByte`: a linear string's own, or a rope's leaves left to right, walked
++// with an explicit stack so a deep rope cannot overflow the C stack. Nothing
++// is flattened: the save leaves the page's strings as they are.
++void WriteChars(Writer& w, JSString* str, bool twoByte, StringStack& stack,
++                const JS::AutoRequireNoGC& nogc) {
++  static_assert(std::endian::native == std::endian::little,
++                "two-byte chars are copied as little-endian u16s");
++  stack.clear();
++  if (!stack.append(str)) {
++    w.fail();
++    return;
++  }
++  while (!stack.empty() && w.ok()) {
++    JSString* s = stack.popCopy();
++    if (s->isRope()) {
++      JSRope& rope = s->asRope();
++      if (!stack.append(rope.rightChild()) || !stack.append(rope.leftChild())) {
++        w.fail();
++        return;
++      }
++      continue;
++    }
++    JSLinearString& linear = s->asLinear();
++    size_t n = linear.length();
++    if (linear.hasTwoByteChars()) {
++      MOZ_ASSERT(twoByte);
++      w.bytes(linear.twoByteChars(nogc), n * sizeof(char16_t));
++    } else if (twoByte) {
++      const JS::Latin1Char* chars = linear.latin1Chars(nogc);
++      for (size_t c = 0; c < n; c++) {
++        w.u16(chars[c]);
++      }
++    } else {
++      w.bytes(linear.latin1Chars(nogc), n);
++    }
++  }
 +}
 +
 +}  // namespace
@@ -436,8 +512,18 @@ index 000000000000..70cab90a780a
 +  ObjectMap index;
 +  ShapeMap shapes;
 +  Vector<ShapeEntry, 0, SystemAllocPolicy> shapeTable;
-+  AtomMap atoms;
-+  Vector<JSAtom*, 0, SystemAllocPolicy> atomList;
++  StringMap strings;
++  Vector<JSString*, 0, SystemAllocPolicy> stringList;
++  // the string table's entry for `str`, added at the end when it is new
++  auto stringEntry = [&](JSString* str, uint32_t* id) -> bool {
++    auto p = strings.lookupForAdd(str);
++    if (p) {
++      *id = p->value();
++      return true;
++    }
++    *id = stringList.length();
++    return stringList.append(str) && strings.add(p, str, *id);
++  };
 +  if (!index.reserve(n)) {
 +    ReportOutOfMemory(cx);
 +    return false;
@@ -473,15 +559,9 @@ index 000000000000..70cab90a780a
 +            good = false;
 +            break;
 +          }
-+          JSAtom* atom = key.toAtom();
 +          uint32_t id;
-+          if (auto a = atoms.lookup(atom)) {
-+            id = a->value();
-+          } else {
-+            id = atomList.length();
-+            if (!atomList.append(atom) || !atoms.putNew(atom, id)) {
-+              return false;
-+            }
++          if (!stringEntry(key.toAtom(), &id)) {
++            return false;
 +          }
 +          entry.keys[iter->slot()] = id;
 +        }
@@ -629,15 +709,57 @@ index 000000000000..70cab90a780a
 +      }
 +    }
 +  }
++  // The string values of the cells, in the order the cells and their words
++  // are written (task 520ac): so a page's strings, each used once, have
++  // consecutive indices and their words cost two bytes.
++  auto addStrings = [&](const Value* values, uint32_t count) -> bool {
++    for (uint32_t k = 0; k < count; k++) {
++      uint32_t id;
++      if (values[k].isString() && !stringEntry(values[k].toString(), &id)) {
++        return false;
++      }
++    }
++    return true;
++  };
++  for (size_t i = 0; i < n; i++) {
++    if (!admitted[i]) {
++      continue;
++    }
++    NativeObject* obj = &objects[i]->as<NativeObject>();
++    bool ok = true;
++    if (obj->is<PlainObject>()) {
++      for (uint32_t s = 0; ok && s < obj->slotSpan(); s++) {
++        const Value& v = obj->getSlot(s);
++        ok = addStrings(&v, 1);
++      }
++    } else {
++      for (uint32_t e = 0; ok && e < obj->getDenseInitializedLength(); e++) {
++        const Value& v = obj->getDenseElement(e);
++        ok = addStrings(&v, 1);
++      }
++    }
++    if (!ok) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++  }
++
 +  // A word in format 2's compact form: `column` is its column's last int32,
-+  // `lastObject` the section's last object word's cell index.
++  // `lastObject` the section's last object word's cell index, `lastString`
++  // the last string word's string index.
 +  uint32_t lastObject = 0;
++  uint32_t lastString = 0;
 +  auto word = [&](Writer& w, const Value& v, int32_t& column) {
 +    if (v.isObject()) {
 +      uint32_t target = cellOf[index.lookup(&v.toObject())->value()];
 +      w.u8(TagObject);
 +      w.var(ZigZag(int64_t(target) - int64_t(lastObject)));
 +      lastObject = target;
++    } else if (v.isString()) {
++      uint32_t id = strings.lookup(v.toString())->value();
++      w.u8(TagString);
++      w.var(ZigZag(int64_t(id) - int64_t(lastString)));
++      lastString = id;
 +    } else if (v.isInt32()) {
 +      w.u8(TagInt32);
 +      w.var(ZigZag(int64_t(v.toInt32()) - int64_t(column)));
@@ -665,18 +787,13 @@ index 000000000000..70cab90a780a
 +  // 4. Emit.
 +  Writer w(out);
 +  WriteLayout(w);
-+  w.u32(atomList.length());
-+  for (JSAtom* atom : atomList) {
-+    w.u8(atom->hasTwoByteChars() ? 1 : 0);
-+    w.u32(atom->length());
-+    if (atom->hasTwoByteChars()) {
-+      const char16_t* chars = atom->twoByteChars(nogc);
-+      for (size_t c = 0; c < atom->length(); c++) {
-+        w.u16(uint16_t(chars[c]));
-+      }
-+    } else {
-+      w.bytes(atom->latin1Chars(nogc), atom->length());
-+    }
++  w.u32(stringList.length());
++  StringStack stack;
++  for (JSString* str : stringList) {
++    bool twoByte = str->hasTwoByteChars();
++    w.u8((twoByte ? StringTwoByte : 0) | (str->isAtom() ? StringAtom : 0));
++    w.var(str->length());
++    WriteChars(w, str, twoByte, stack, nogc);
 +  }
 +  w.u32(usedShapes.length());
 +  for (uint32_t s : usedShapes) {
@@ -733,6 +850,7 @@ index 000000000000..70cab90a780a
 +    stats->cells = cells;
 +    stats->shapes = usedShapes.length();
 +    stats->refused = uint32_t(n) - cells;
++    stats->strings = stringList.length();
 +  }
 +  return true;
 +}
@@ -814,6 +932,13 @@ index 000000000000..70cab90a780a
 +  const uint8_t* keys;  // keyCount x u32
 +};
 +
++// A string entry (format 3): its flags, length and characters in the image.
++struct ReadString {
++  uint8_t flags;
++  uint32_t length;
++  const uint8_t* chars;  // length bytes, or length u16s when two-byte
++};
++
 +struct ReadCell {
 +  gc::AllocKind kind;
 +  uint8_t form;
@@ -824,10 +949,13 @@ index 000000000000..70cab90a780a
 +};
 +
 +// The decoding state of format 2's words: each plain shape's columns (the
-+// last int32 of each slot) and the last object word's cell index.
++// last int32 of each slot), the last object word's cell index and the last
++// string word's string index.
 +struct WordState {
 +  Vector<Vector<int32_t, 8, SystemAllocPolicy>, 0, SystemAllocPolicy> columns;
 +  uint32_t lastObject = 0;
++  uint32_t lastString = 0;
++  uint32_t strings = 0;  // the string table's entry count
 +};
 +
 +// Decode one word into `bits` (a Value's bits, or the object tag and a cell
@@ -879,11 +1007,24 @@ index 000000000000..70cab90a780a
 +      *bits = ObjectTagBits | uint64_t(target);
 +      return true;
 +    }
++    case TagString: {
++      uint64_t delta;
++      if (!r.var(&delta)) {
++        return false;
++      }
++      int64_t id = int64_t(state.lastString) + UnZigZag(delta);
++      if (id < 0 || id >= int64_t(state.strings)) {
++        return false;
++      }
++      state.lastString = uint32_t(id);
++      *bits = StringTagBits | uint64_t(id);
++      return true;
++    }
 +    default:
 +      break;
 +  }
 +  if (tag < TagDouble || tag > TagDouble + 8) {
-+    return false;  // no tag for strings, symbols, BigInts or other GC things
++    return false;  // no tag for symbols, BigInts or other GC things
 +  }
 +  unsigned k = tag - TagDouble;
 +  if (r.left() < k) {
@@ -901,6 +1042,29 @@ index 000000000000..70cab90a780a
 +  }
 +  *bits = JS::DoubleValue(d).asRawBits();
 +  return true;
++}
++
++// Make string entry `s` in cx's zone (task 520ac): an atom entry atomized
++// (which marks it in the zone), any other entry as a new tenured string.
++JSString* MakeString(JSContext* cx, const ReadString& s, bool atom) {
++  if (s.flags & StringTwoByte) {
++    Vector<char16_t, 32, SystemAllocPolicy> chars;
++    if (!chars.resize(s.length)) {
++      ReportOutOfMemory(cx);
++      return nullptr;
++    }
++    memcpy(chars.begin(), s.chars, size_t(s.length) * sizeof(char16_t));
++    if (atom) {
++      return AtomizeChars(cx, chars.begin(), s.length);
++    }
++    return NewStringCopyN<CanGC>(cx, chars.begin(), s.length,
++                                 gc::Heap::Tenured);
++  }
++  auto* chars = reinterpret_cast<const JS::Latin1Char*>(s.chars);
++  if (atom) {
++    return AtomizeChars(cx, chars, s.length);
++  }
++  return NewStringCopyN<CanGC>(cx, chars, s.length, gc::Heap::Tenured);
 +}
 +
 +bool Refuse(JSContext* cx, const char* what, const char* detail) {
@@ -957,24 +1121,28 @@ index 000000000000..70cab90a780a
 +
 +  // --- strings
 +  uint32_t stringCount;
-+  if (!r.u32(&stringCount) || stringCount > r.left() / 5) {
++  if (!r.u32(&stringCount) || stringCount > r.left() / 2) {
 +    return Invalid(cx, "string count");
 +  }
-+  Vector<const uint8_t*, 0, SystemAllocPolicy> strings;
-+  if (!strings.reserve(stringCount)) {
++  Vector<ReadString, 0, SystemAllocPolicy> strings;
++  // whether a value word names the entry: only those are made as values
++  Vector<bool, 0, SystemAllocPolicy> stringIsValue;
++  if (!strings.reserve(stringCount) ||
++      !stringIsValue.appendN(false, stringCount)) {
 +    ReportOutOfMemory(cx);
 +    return false;
 +  }
 +  for (uint32_t i = 0; i < stringCount; i++) {
-+    const uint8_t* at = r.at();
-+    uint8_t twoByte;
-+    uint32_t len;
-+    if (!r.u8(&twoByte) || twoByte > 1 || !r.u32(&len) ||
-+        len > JSString::MAX_LENGTH ||
-+        !r.skip(size_t(len) * (twoByte ? 2 : 1))) {
++    ReadString s;
++    if (!r.u8(&s.flags) || (s.flags & ~StringEntryFlags) != 0 ||
++        !r.var32(&s.length) || s.length > JSString::MAX_LENGTH) {
 +      return Invalid(cx, "string");
 +    }
-+    strings.infallibleAppend(at);
++    s.chars = r.at();
++    if (!r.skip(size_t(s.length) * ((s.flags & StringTwoByte) ? 2 : 1))) {
++      return Invalid(cx, "string");
++    }
++    strings.infallibleAppend(s);
 +  }
 +
 +  // --- shapes
@@ -1013,8 +1181,12 @@ index 000000000000..70cab90a780a
 +      }
 +    }
 +    for (uint32_t k = 0; k < s.keyCount; k++) {
-+      if (mozilla::LittleEndian::readUint32(s.keys + 4 * k) >= stringCount) {
++      uint32_t key = mozilla::LittleEndian::readUint32(s.keys + 4 * k);
++      if (key >= stringCount) {
 +        return Invalid(cx, "key index");
++      }
++      if (!(strings[key].flags & StringAtom)) {
++        return Invalid(cx, "key names a string that is not an atom");
 +      }
 +    }
 +    shapes.infallibleAppend(s);
@@ -1031,6 +1203,7 @@ index 000000000000..70cab90a780a
 +    return false;
 +  }
 +  WordState state;
++  state.strings = stringCount;
 +  if (!state.columns.resize(shapeCount)) {
 +    ReportOutOfMemory(cx);
 +    return false;
@@ -1097,6 +1270,9 @@ index 000000000000..70cab90a780a
 +      if (!DecodeWord(r, column, state, cellCount, &bits)) {
 +        return Invalid(cx, "value word");
 +      }
++      if ((bits & ~PayloadMask) == StringTagBits) {
++        stringIsValue[bits & PayloadMask] = true;
++      }
 +    }
 +    cells.infallibleAppend(c);
 +  }
@@ -1126,27 +1302,13 @@ index 000000000000..70cab90a780a
 +      return false;
 +    }
 +    for (uint32_t k = 0; k < s.keyCount; k++) {
-+      const uint8_t* str =
++      const ReadString& key =
 +          strings[mozilla::LittleEndian::readUint32(s.keys + 4 * k)];
-+      uint32_t len = mozilla::LittleEndian::readUint32(str + 1);
-+      JSAtom* atom;
-+      if (str[0]) {
-+        Vector<char16_t, 32, SystemAllocPolicy> chars;
-+        if (!chars.resize(len)) {
-+          ReportOutOfMemory(cx);
-+          return false;
-+        }
-+        for (uint32_t c = 0; c < len; c++) {
-+          chars[c] = char16_t(mozilla::LittleEndian::readUint16(str + 5 + 2 * c));
-+        }
-+        atom = AtomizeChars(cx, chars.begin(), len);
-+      } else {
-+        atom = AtomizeChars(cx, reinterpret_cast<const JS::Latin1Char*>(str + 5),
-+                            len);
-+      }
-+      if (!atom) {
++      JSString* made = MakeString(cx, key, true);
++      if (!made) {
 +        return false;
 +      }
++      JSAtom* atom = &made->asAtom();
 +      if (atom->isIndex()) {
 +        return Invalid(cx, "index key");
 +      }
@@ -1168,6 +1330,29 @@ index 000000000000..70cab90a780a
 +  }
 +  TimeStamp shaped = TimeStamp::Now();
 +
++  // --- make the string values, each entry once, rooted until the install
++  // writes them (task 520ac)
++  JS::RootedVector<JSString*> madeStrings(cx);
++  if (!madeStrings.appendN(nullptr, stringCount)) {
++    return false;
++  }
++  uint32_t stringValues = 0;
++  for (uint32_t i = 0; i < stringCount; i++) {
++    if (!stringIsValue[i]) {
++      continue;
++    }
++    JSString* str = MakeString(cx, strings[i], strings[i].flags & StringAtom);
++    if (!str) {
++      return false;
++    }
++    madeStrings[i].set(str);
++    stringValues++;
++  }
++  if (stats) {
++    stats->strings = stringValues;
++  }
++  TimeStamp stringsMade = TimeStamp::Now();
++
 +  // --- install: no GC from here, and none in progress
 +  if (JS::IsIncrementalGCInProgress(cx)) {
 +    JS::FinishIncrementalGC(cx, JS::GCReason::API);
@@ -1185,6 +1370,14 @@ index 000000000000..70cab90a780a
 +      made.infallibleAppend(&t->shape()->asShared());
 +    }
 +    Zone* zone = cx->zone();
++#ifdef DEBUG
++    // a cell of this zone may name an atom only if the zone has marked it
++    for (JSString* str : madeStrings) {
++      MOZ_ASSERT_IF(str, str->isTenured());
++      MOZ_ASSERT_IF(str && str->isAtom() && !str->isPermanentAtom(),
++                    AtomIsMarked(zone, &str->asAtom()));
++    }
++#endif
 +    bool failed = false;
 +
 +    // Allocate every cell and buffer, each left traceable (its fixed slots,
@@ -1283,6 +1476,7 @@ index 000000000000..70cab90a780a
 +    // the words again, from the state the check pass started with
 +    WordState& writeState = state;
 +    writeState.lastObject = 0;
++    writeState.lastString = 0;
 +    for (auto& shapeColumns : writeState.columns) {
 +      for (int32_t& column : shapeColumns) {
 +        column = 0;
@@ -1298,6 +1492,8 @@ index 000000000000..70cab90a780a
 +        if ((bits & ~PayloadMask) == ObjectTagBits) {
 +          bits = JS::ObjectValue(*table[bits & PayloadMask]).asRawBits();
 +          relocations++;
++        } else if ((bits & ~PayloadMask) == StringTagBits) {
++          bits = JS::StringValue(madeStrings[bits & PayloadMask]).asRawBits();
 +        }
 +        dest[w].unbarrieredSet(JS::Value::fromRawBits(bits));
 +      }
@@ -1332,8 +1528,9 @@ index 000000000000..70cab90a780a
 +    stats->shapes = shapeCount;
 +    stats->checkMs = (checked - start).ToMilliseconds();
 +    stats->shapesMs = (shaped - checked).ToMilliseconds();
-+    stats->installMs = (installed - shaped).ToMilliseconds();
-+    stats->allocMs = (allocated - shaped).ToMilliseconds();
++    stats->stringsMs = (stringsMade - shaped).ToMilliseconds();
++    stats->installMs = (installed - stringsMade).ToMilliseconds();
++    stats->allocMs = (allocated - stringsMade).ToMilliseconds();
 +    stats->writeMs = (installed - allocated).ToMilliseconds();
 +    stats->relocations = relocations;
 +  }
@@ -1413,6 +1610,8 @@ index 000000000000..70cab90a780a
 +      !JS_DefineProperty(cx, result, "cells", stats.cells, JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "shapes", stats.shapes, JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "refused", stats.refused,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "strings", stats.strings,
 +                         JSPROP_ENUMERATE)) {
 +    return false;
 +  }
@@ -1473,6 +1672,9 @@ index 000000000000..70cab90a780a
 +                         JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "checkMs", s.checkMs, JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "shapesMs", s.shapesMs,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "strings", s.strings, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "stringsMs", s.stringsMs,
 +                         JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "installMs", s.installMs,
 +                         JSPROP_ENUMERATE) ||

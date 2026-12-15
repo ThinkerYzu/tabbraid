@@ -10,6 +10,9 @@
 // the forms the plan names: an object reachable twice, a cycle, a property and an element naming
 // the same object, an array with fixed elements, an object with dynamic slots, -0, NaN and the
 // infinities. Objects the image must refuse are candidates too and must come back as not admitted.
+// (task 520ac) Strings: todo records with rope titles, Latin-1, two-byte, lone surrogate, empty,
+// inline and long strings, a dependent string, atoms (one the reading process never makes itself),
+// one string named by many cells, strings in array elements.
 
 const [mode, dir, extra] = scriptArgs;
 
@@ -47,6 +50,10 @@ function digest(root) {
     if (v !== null && typeof v === "object") return id(v);
     if (Object.is(v, -0)) return "-0";
     if (typeof v === "number" && v !== v) return "NaN";
+    // (task 520ac) strings by their code units, so the digest stays ASCII
+    if (typeof v === "string") {
+      return "string:" + JSON.stringify(v.replace(/[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
+    }
     return typeof v + ":" + String(v);
   };
   const list = [root];
@@ -77,10 +84,26 @@ function fixture(records) {
   for (let i = 0; i < 24; i++) wide["k" + i] = i % 3 === 0 ? shared : i; // dynamic slots
   const numbers = { negZero: -0, nan: NaN, inf: Infinity, ninf: -Infinity, big: 2 ** 40, frac: 0.1, t: true, u: undefined, n: null };
   const both = { prop: shared, list: [shared, a] }; // a property and an element naming one object
-  const root = { store, shared, a, b, fixed, wide, numbers, both, empty: {}, emptyArray: [] };
+  // (task 520ac) strings
+  const todos = [];
+  const sharedTitle = "shared " + "title " + records; // a rope named by many cells
+  for (let i = 0; i < records; i++) {
+    todos.push({ id: i, title: "Task number " + i + ": write the report for project " + (i % 37), note: i % 10 ? sharedTitle : "", done: false });
+  }
+  const base = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(5);
+  const texts = {
+    latin1: "text", twoByte: "h\u00e9llo \u2603", lone: "\ud800x", empty: "", inline: "short",
+    long: "x".repeat(3000) + "y", dependent: base.substring(3, 70), twoByteRope: "\u00e9" + records + "\u2603",
+    deepRope: (() => { let r = ""; for (let i = 0; i < 2000; i++) r = r + String.fromCharCode(97 + i % 26); return r; })(),
+    atom: "id", index: "42",
+    // an atom made from a computed name: the reading process never atomizes it itself
+    imageOnlyAtom: Object.keys({ ["imageOnlyAtom" + records]: 1 })[0],
+    list: ["a", sharedTitle, "\u00e9" + records, sharedTitle],
+  };
+  const root = { store, shared, a, b, fixed, wide, numbers, both, empty: {}, emptyArray: [], todos, texts };
   // refused, each for one reason; `holder` only because it points at a refused object
   const refusedObjects = {
-    string: { s: "text" },
+    symbol: { s: Symbol("x") },
     frozen: Object.freeze({ x: 1 }),
     holey: [1, , 3],
     sealedArray: Object.seal([1, 2]),
@@ -94,7 +117,7 @@ function fixture(records) {
     usedAsProto: (() => { const o = { p: 1 }; Object.create(o); return o; })(),
     bigint: { n: 1n },
   };
-  refusedObjects.holder = { inner: refusedObjects.string };
+  refusedObjects.holder = { inner: refusedObjects.symbol };
   return { root, refusedObjects };
 }
 
@@ -132,7 +155,8 @@ if (mode === "write") {
   os.file.writeTypedArrayToFile(dir + "/digest.txt", ascii(digest(root)));
   os.file.writeTypedArrayToFile(dir + "/addresses.txt",
     ascii(candidates.slice(0, 50).map(o => objectAddress(o)).join("\n")));
-  print("WRITE cells=" + image.cells + " shapes=" + image.shapes + " refused=" + image.refused + " bytes=" + image.bytes.length);
+  print("WRITE cells=" + image.cells + " shapes=" + image.shapes + " refused=" + image.refused + " strings=" + image.strings +
+    " bytes=" + image.bytes.length);
   quit(0);
 }
 
@@ -163,6 +187,16 @@ if (mode === "read") {
   const store = root.store;
   const n = store.length;
   check(store[n - 1].id === n - 1 && store[7].cell === 2 && store[7].value === 3.5, "records");
+  // (task 520ac) strings: contents, and one string per distinct source string
+  const texts = root.texts, todos = root.todos;
+  check(todos[7].title === "Task number 7: write the report for project 7" && todos[11].note === "shared title " + todos.length, "todo strings");
+  check(texts.twoByte === "h\u00e9llo \u2603" && texts.lone === "\ud800x" && texts.empty === "" && texts.long.length === 3001, "texts");
+  check(texts.imageOnlyAtom === "imageOnlyAtom" + todos.length && texts.list[2] === "\u00e9" + todos.length, "atoms and elements");
+  // every distinct value string made once: todos' titles, the shared title, the note "" and the texts
+  check(stats.strings > todos.length && stats.strings < todos.length + 30, "strings made: " + stats.strings);
+  // a full GC that collects atoms: an atom only the restored cells name must survive it
+  gc();
+  check(texts.imageOnlyAtom === "imageOnlyAtom" + todos.length && texts.atom === "id", "atoms after a full GC");
   // addresses of this process, not the writer's
   const here = order.slice(0, 50).map(o => objectAddress(o));
   for (let i = 0; i < here.length; i++) check(here[i] !== sourceAddresses[i], "cell " + i + " at its source address");
@@ -182,6 +216,7 @@ if (mode === "read") {
   delete store[2].done;
   root.fixed.push(3, 4, 5); // fixed elements grow into a buffer
   root.wide.k0 = null;
+  todos[0].title += " (edited)"; // a rope over a restored string
   check(store[0].id === "changed" && store[1].extra.added && !("done" in store[2]) && root.fixed[4] === 5, "mutation");
   // minor GC: nursery objects stored into restored objects and elements
   for (let i = 0; i < 100; i++) store[i * 3].young = { i };
@@ -195,14 +230,17 @@ if (mode === "read") {
   for (let i = 0; i < 100; i++) delete store[i * 3].young;
   store[0].id = 0;
   store[2].done = false; // re-added last: the shape differs, the digest of values not
+  todos[0].title = todos[0].title.slice(0, -" (edited)".length);
 
   // compacting GC: every arena relocates
-  const addressesBefore = order.slice(0, 2000).map(o => objectAddress(o));
-  // (zeal off for this one GC: under mode 4 the pre-barrier verifier keeps it from compacting)
+  // (zeal off for this one GC: under mode 4 the pre-barrier verifier keeps it from compacting; and,
+  // task 520ac, for reading the addresses on both sides of it: a zeal 14 compacting GC during a read
+  // can move a cell after its address was read, and the relocating GC then put it back there)
   if (zealMode) gczeal(0);
+  const addressesBefore = order.slice(0, 2000).map(o => objectAddress(o));
   relocatingGC();
-  if (zealMode) gczeal(zealMode, zealFrequency);
   const addressesAfter = order.slice(0, 2000).map(o => objectAddress(o));
+  if (zealMode) gczeal(zealMode, zealFrequency);
   let moved = 0;
   for (let i = 0; i < addressesBefore.length; i++) if (addressesBefore[i] !== addressesAfter[i]) moved++;
   check(moved === addressesBefore.length, "cells moved by a relocating GC: " + moved + " of " + addressesBefore.length);
@@ -216,7 +254,8 @@ if (mode === "read") {
   gc();
   if (zealMode) gczeal(0);
   print("READ ok zeal=" + zealMode + " cells=" + stats.cells + " shapes=" + stats.shapes + " buffers=" + stats.buffers +
-    " checkMs=" + stats.checkMs.toFixed(2) + " shapesMs=" + stats.shapesMs.toFixed(2) + " installMs=" + stats.installMs.toFixed(2) +
+    " strings=" + stats.strings + " checkMs=" + stats.checkMs.toFixed(2) + " shapesMs=" + stats.shapesMs.toFixed(2) +
+    " stringsMs=" + stats.stringsMs.toFixed(2) + " installMs=" + stats.installMs.toFixed(2) +
     " (allocMs=" + stats.allocMs.toFixed(2) + " writeMs=" + stats.writeMs.toFixed(2) + " relocations=" + stats.relocations + ")" +
     " moved=" + moved + (earlier ? " differs-from-earlier-restore" : ""));
   quit(0);
@@ -230,8 +269,17 @@ if (mode === "refuse") {
   let at = 8 + 4 + 5 + 4;
   const kinds = good[at]; at += 1 + kinds * 4;
   const layoutEnd = at;
+  // (task 2f8a2, format 2) var counts; (task 520ac, format 3) string entries: flags, var length, chars
+  const varAt = p => { let v = 0, n = 0; for (;;) { const b = good[p + n]; v += (b & 0x7f) * 2 ** (7 * n); n++; if (!(b & 0x80)) return { v, n }; } };
+  const unzigzag = v => (v % 2 ? -(v + 1) / 2 : v / 2);
   const stringCount = view.getUint32(at, true); at += 4;
-  for (let i = 0; i < stringCount; i++) { const two = good[at]; const len = view.getUint32(at + 1, true); at += 5 + len * (two ? 2 : 1); }
+  const stringAt = [];
+  for (let i = 0; i < stringCount; i++) {
+    stringAt.push(at);
+    const flags = good[at];
+    const len = varAt(at + 1);
+    at += 1 + len.n + len.v * (flags & 1 ? 2 : 1);
+  }
   const shapesAt = at;
   const shapeCount = view.getUint32(at, true); at += 4;
   const shapeInfo = [];
@@ -240,10 +288,9 @@ if (mode === "refuse") {
     const keys = view.getUint32(at + 6, true);
     at += 10 + keys * 4;
   }
-  // (task 2f8a2, format 2) the cells: var counts, a tag byte and a variable payload per word
-  const varAt = p => { let v = 0, n = 0; for (;;) { const b = good[p + n]; v += (b & 0x7f) * 2 ** (7 * n); n++; if (!(b & 0x80)) return { v, n }; } };
-  const unzigzag = v => (v % 2 ? -(v + 1) / 2 : v / 2);
+  // the cells: a tag byte and a variable payload per word
   const cellsAt = at;
+  const firstKey = view.getUint32(shapeInfo.find(s => view.getUint32(s.at + 6, true) > 0).at + 10, true);
   const cellCount = varAt(at);
   at += cellCount.n;
   const firstCell = at;
@@ -251,7 +298,8 @@ if (mode === "refuse") {
   // Walk every word, decoding object indices: the first array cell (the root's store), a one-byte
   // object payload that some byte value sends out of range, and the NaN double's second byte.
   let arrayCell = -1, arrayLengthAt = -1, firstWordAt = -1, objectPayloadAt = -1, outOfRange = -1, nanAt = -1;
-  let lastObject = 0;
+  let stringPayloadAt = -1, stringOutOfRange = -1;
+  let lastObject = 0, lastString = 0;
   for (let c = 0; c < cellCount.v; c++) {
     const cellAt = at;
     const shape = varAt(at);
@@ -269,8 +317,20 @@ if (mode === "refuse") {
     for (let w = 0; w < words; w++) {
       const tag = good[at];
       if (firstWordAt < 0 && arrayCell === cellAt) firstWordAt = at;
-      if (tag === 4 || tag === 5) {
+      if (tag === 4 || tag === 5 || tag === 6) {
         const payload = varAt(at + 1);
+        if (tag === 6) {
+          // (a payload's last byte changed, so its length stays: the first value of it that sends the
+          // index out of range)
+          if (stringPayloadAt < 0 && payload.n <= 2) {
+            const low = payload.n === 2 ? good[at + 1] & 0x7f : 0, scale = payload.n === 2 ? 128 : 1;
+            for (let b = 0; b < 128; b++) {
+              const target = lastString + unzigzag(low + b * scale);
+              if (target < 0 || target >= stringCount) { stringPayloadAt = at + payload.n; stringOutOfRange = b; break; }
+            }
+          }
+          lastString += unzigzag(payload.v);
+        }
         if (tag === 5) {
           if (objectPayloadAt < 0 && payload.n === 1) {
             for (let b = 0; b < 128; b++) {
@@ -290,7 +350,8 @@ if (mode === "refuse") {
     }
   }
   check(at === good.length, "walk ended at " + at + " of " + good.length);
-  check(arrayCell >= 0 && objectPayloadAt >= 0 && nanAt >= 0, "walk found no array, object word or NaN");
+  check(arrayCell >= 0 && objectPayloadAt >= 0 && nanAt >= 0 && stringPayloadAt >= 0,
+    "walk found no array, object word, string word or NaN");
   const cases = [
     ["magic", 0, b => b ^ 1],
     ["version", 8, b => b + 1],
@@ -303,7 +364,10 @@ if (mode === "refuse") {
     ["cell shape index", firstCell, b => 0x7f],
     ["array length past capacity", arrayLengthAt, b => 0x7f],
     ["array elements form", arrayCell + 1, b => 0],
-    ["value word: string tag", firstWordAt, b => 6],
+    ["value word: unknown tag", firstWordAt, b => 7],
+    ["value word: string index", stringPayloadAt, b => stringOutOfRange],
+    ["string flags", stringAt[0], b => b | 0x80],
+    ["key names a string that is not an atom", stringAt[firstKey], b => b & ~2],
     ["value word: double past 8 bytes", firstWordAt, b => 17],
     ["value word: cell index", objectPayloadAt, b => outOfRange],
     ["value word: non-canonical NaN", nanAt, b => 0xf9],
