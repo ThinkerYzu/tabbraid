@@ -28,6 +28,8 @@ usage:
                     --restore), so every test's asynchronous part runs on a restored page; a page
                     the save refuses runs on in its source process, and its entry names the reason
                     (`checkpoint`: restored, refused: <reason>, or none: no task after load)
+  WPT_CHECKPOINT_JSON=1  with WPT_CHECKPOINT, save JSON images (format 35, realsite --checkpoint-json)
+                    instead of binary ones, to compare the formats (task dbd7c)
   WPT_KEEP=1        keep the work dir in /tmp (logs, per-file results, wptserve's files; about
                     80 MB a run); without it the dir is removed when the run ends
 The task: 3ac91 (DOM and Web IDL conformance), stage 11 df66f; TESTING-GUIDE "DOM and Web IDL conformance".
@@ -54,6 +56,7 @@ TIMEOUT = int(os.environ.get("WPT_TIMEOUT", "60"))
 FILTER = re.compile(os.environ.get("WPT_FILTER", ""))
 HIBERNATE = os.environ.get("WPT_HIBERNATE") == "1"
 CHECKPOINT = os.environ.get("WPT_CHECKPOINT") == "1"
+CHECKPOINT_JSON = os.environ.get("WPT_CHECKPOINT_JSON") == "1"
 KEEP = os.environ.get("WPT_KEEP") == "1"
 # wptserve's python: any python3 with its site packages (the tree brings its own third-party modules)
 SERVE_PYTHON = os.environ.get("WPT_SERVE_PYTHON", "/usr/bin/python3")
@@ -186,7 +189,7 @@ def run_one(test, ports, work, timeout=None):
     env.update(NO_FIREFOX="1", FIREFOX_BIN="/nonexistent/firefox",
                REALSITES_PROFILE=str(work / "empty-profile"), ONLY=case,
                EXTRA_SITES=json.dumps({case: url}), MINI_OUT=str(out), MINI_DIR=str(logs),
-               REALSITE_ARGS=f"--console --timer-limit {TIMER_LIMIT_MS.get(timeout, 15_000)}", WALL_LIMIT=str(TIMEOUT), API_ENV=str(work / "wpt-env.json"), API_CA=str(work / "certs" / "cacert.pem"), TESTDRIVER="1",
+               REALSITE_ARGS=f"--console --timer-limit {TIMER_LIMIT_MS.get(timeout, 15_000)}" + (" --checkpoint-json" if CHECKPOINT and CHECKPOINT_JSON else ""), WALL_LIMIT=str(TIMEOUT), API_ENV=str(work / "wpt-env.json"), API_CA=str(work / "certs" / "cacert.pem"), TESTDRIVER="1",
                MISSING_LOG="0",   # its proxies would sit in the prototype chains the tests walk
                MRT_END_ON_CONSOLE="WPTRESULT ")
     if HIBERNATE:

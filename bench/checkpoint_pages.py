@@ -34,7 +34,7 @@ For every page:
   USS and peak RSS, and USS after the same cleanup).
 
 usage:
-  python3 -S bench/checkpoint_pages.py [page ...]   default: every page below
+  python3 -S bench/checkpoint_pages.py [page ...]   default: every page in PAGES (EXTRA_PAGES by name)
   CHECKPOINT_PAGES_OUT=FILE   results JSON (default: bench/checkpoint_pages.json)
   CYCLES=N (default 5)  RUNS=N (default 5)  FLIPS=N single-bit flips per page (default 40)
   MEASURE_ONLY=1   only the three paths' measurements (no cycles, killed saves or damaged images)
@@ -203,6 +203,18 @@ root.addEventListener("click", () => { clicks++; });
 for (let i = 0; i < 2000; i += 7) document.getElementById("b" + i).click();
 </script></body></html>"""
 
+# (task dbd7c) synthetic-js with its data model scaled to `n` records, to put an image near the size
+# limit (MAX_IMAGE_BYTES, 16 MiB): near-limit-json's JSON image (format 35) and near-limit-binary's
+# binary one (format 37) sit just under it; the JSON image of near-limit-binary is over it
+def scaled_store(n):
+    html = (ROOT / "pages" / "synthetic-js.html").read_text(encoding="utf-8")
+    assert "i < 100000;" in html
+    return html.replace("i < 100000;", f"i < {n};").replace("<title>synthetic-js", f"<title>store-{n}")
+
+
+NEAR_LIMIT_JSON_RECORDS = int(os.environ.get("NEAR_LIMIT_JSON_RECORDS", "131000"))
+NEAR_LIMIT_BINARY_RECORDS = int(os.environ.get("NEAR_LIMIT_BINARY_RECORDS", "515000"))
+
 # Each page: its file (pages/ or generated), and the input: a function body run as a control record
 # after the layout is read; it changes the state and returns a string.
 INPUT_PREFIX = "document.body.getBoundingClientRect(); "
@@ -216,6 +228,12 @@ PAGES = {
     "frames-local": (FRAMES_LOCAL, "ping(); return String(pongs.length);"),
     "listeners": (LISTENERS, "document.getElementById('b1').click(); return String(clicks);"),
 }
+# (task dbd7c) not in the default list: run them by name
+EXTRA_PAGES = {
+    "near-limit-json": (scaled_store(NEAR_LIMIT_JSON_RECORDS), PAGES["synthetic-js"][1]),
+    "near-limit-binary": (scaled_store(NEAR_LIMIT_BINARY_RECORDS), PAGES["synthetic-js"][1]),
+}
+ALL_PAGES = {**PAGES, **EXTRA_PAGES}
 
 
 def private_kib(pid):
@@ -388,7 +406,7 @@ def ms(t0):
 
 class Page:
     def __init__(self, name, work):
-        spec, self.input = PAGES[name]
+        spec, self.input = ALL_PAGES[name]
         self.name = name
         self.dir = work / name
         self.dir.mkdir(parents=True)
@@ -666,7 +684,10 @@ def measure_once(page, image):
         page.first_input(rt)
         rt.settle(5)
         visible = private_kib(rt.p.pid)
+        # (task dbd7c) the source's peak resident size before and after the save: a rise is the save's
+        peak_before = status_kib(rt.p.pid, "VmHWM")
         pause, report = rt.checkpoint(image)
+        peak_after = status_kib(rt.p.pid, "VmHWM")
         save_phases = rt.save_phases() or {}
     finally:
         rt.stop()
@@ -677,7 +698,8 @@ def measure_once(page, image):
         page.first_input(rt)
         to_input = ms(rt.spawned)
         sample["checkpoint"] = {"source_private_kib": visible, "save_pause_ms": round(pause, 1), "image_bytes": report.get("bytes"),
-                                "records": report.get("records"), "spawn_to_ready_ms": round(first, 1), "spawn_to_input_ms": round(to_input, 1),
+                                "records": report.get("records"), "source_peak_rss_before_save_kib": peak_before,
+                                "source_peak_rss_kib": peak_after, "save_peak_rise_kib": peak_after - peak_before, "spawn_to_ready_ms": round(first, 1), "spawn_to_input_ms": round(to_input, 1),
                                 "restored_private_kib": private_kib(rt.p.pid), "restored_peak_rss_kib": status_kib(rt.p.pid, "VmHWM")}
         sample["checkpoint"].update({"save_" + k + "_ms": v for k, v in save_phases.items()})
         phases = rt.restore_phases() or {}
