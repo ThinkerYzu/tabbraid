@@ -3238,6 +3238,10 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         }
     };
     let slots = slots.ok_or_else(invalid)?;
+    // (task 1d903) the tape's own key for restore.js, never the image's (handoff.rs Tape::new)
+    if graph.get("heapRuns").is_some() {
+        return Err(invalid());
+    }
     // (task 0dc13) each record as another record's check reads it (slots.rs: Slot::view)
     let (plain, stand_ins) = (json!({}), slots::stand_ins(slots));
     let records: Vec<&Value> = slots.iter().enumerate().map(|(id, slot)| slot.view(id, &plain, &stand_ins)).collect();
@@ -3427,18 +3431,37 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         None => 0,
         Some(n) => n.as_u64().filter(|&n| n >= 1 && n as usize <= MAX_RECORDS).ok_or_else(invalid)?,
     };
-    let mut heap_seen = HashSet::new();
+    // (task 1d903) which cells a placeholder named, and how many
+    let mut heap_seen = vec![false; heap_cells as usize];
+    let mut heap_named = 0u64;
+    let mut name_cell = |cell: u64| -> bool {
+        match heap_seen.get_mut(cell as usize) {
+            Some(seen) if !*seen => {
+                *seen = true;
+                heap_named += 1;
+                true
+            }
+            _ => false,
+        }
+    };
     for (id, slot) in slots.iter().enumerate() {
+        let kind = types_of[id];
+        // (task 1d903) a binary image's placeholder, checked as the one below without making its map
+        if let Slot::Heap { cell, .. } = slot {
+            if !matches!(kind, types::OBJECT | types::ARRAY) || !name_cell(u64::from(*cell)) {
+                return Err(invalid());
+            }
+            continue;
+        }
         // (task 0dc13) the record as the image wrote it, made for this check where slots.rs holds it
         // in parts
         let made = slot.value();
         let record: &Value = &made;
-        let kind = types_of[id];
         // (task ecc1f) a heap image cell's placeholder: a plain object or an array of the page's realm
         // whose values are in the cell; nothing else to check here (the engine checks the cell)
         if let Some(heap) = record.get("heap") {
-            let cell = heap.as_u64().filter(|&c| c < heap_cells).ok_or_else(invalid)?;
-            if !matches!(kind, types::OBJECT | types::ARRAY) || record.as_object().is_none_or(|m| m.len() != 2) || !heap_seen.insert(cell) {
+            let cell = heap.as_u64().ok_or_else(invalid)?;
+            if !matches!(kind, types::OBJECT | types::ARRAY) || record.as_object().is_none_or(|m| m.len() != 2) || !name_cell(cell) {
                 return Err(invalid());
             }
             continue;
@@ -5371,7 +5394,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         }
     }
 
-    if heap_seen.len() as u64 != heap_cells {
+    if heap_named != heap_cells {
         return Err(invalid());
     }
     Ok(Checked {

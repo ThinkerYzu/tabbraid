@@ -197,6 +197,10 @@ pub(crate) enum Slot {
     Shaped { ty: Value, shape: Value, realm: Option<Value>, data: Vec<Prim> },
     /// any other record with `data` or `elements` lists: the other keys in `rest`
     Split { rest: Map<String, Value>, data: Option<Vec<Prim>>, elements: Option<Vec<Prim>> },
+    /// (task 1d903) a heap image cell's placeholder `{type, heap}`, read from a binary image's kind
+    /// 3 record: its type and cell index, with no map. The validator checks it without making its
+    /// `Value`, and the tape leaves it out of restore.js's records (handoff.rs `heapRuns`).
+    Heap { ty: Value, cell: u32 },
 }
 
 impl Slot {
@@ -206,6 +210,7 @@ impl Slot {
             Slot::Full(v) => &v["type"],
             Slot::Shaped { ty, .. } => ty,
             Slot::Split { rest, .. } => rest.get("type").unwrap_or(&Value::Null),
+            Slot::Heap { ty, .. } => ty,
         }
     }
 
@@ -234,18 +239,25 @@ impl Slot {
                 }
                 std::borrow::Cow::Owned(Value::Object(m))
             }
+            Slot::Heap { ty, cell } => std::borrow::Cow::Owned(heap_value(ty, *cell)),
         }
     }
 
     /// The record as another record's check reads it (record `id`): whole, but without `data` and
     /// `elements`, from `stand_ins` (made by [`stand_ins`]); `plain` (`{}`) for a shaped record
-    /// without a realm.
+    /// without a realm and (task 1d903) for a heap placeholder, whose `type` and `heap` no other
+    /// record's check reads.
     pub(crate) fn view<'a>(&'a self, id: usize, plain: &'a Value, stand_ins: &'a std::collections::HashMap<usize, Value>) -> &'a Value {
         match self {
             Slot::Full(v) => v,
             _ => stand_ins.get(&id).unwrap_or(plain),
         }
     }
+}
+
+/// A heap image cell's placeholder in its image form, `{type, heap}`.
+fn heap_value(ty: &Value, cell: u32) -> Value {
+    Value::Object(Map::from_iter([("type".to_string(), ty.clone()), ("heap".to_string(), Value::from(cell))]))
 }
 
 /// The stand-ins [`Slot::view`] returns for the records it does not hold as a `Value`: for each
@@ -346,6 +358,7 @@ impl Serialize for Slot {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             Slot::Full(v) => v.serialize(s),
+            Slot::Heap { ty, cell } => heap_value(ty, *cell).serialize(s),
             Slot::Shaped { ty, shape, realm, data } => {
                 let mut m = s.serialize_map(None)?;
                 m.serialize_entry("type", ty)?;

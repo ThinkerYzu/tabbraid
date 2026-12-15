@@ -39,11 +39,36 @@
 //
 // graph: the validated graph; types: the registry's record type IDs
 ((graph, types) => {
-  const { records, globals, lexicals } = graph;
+  const { globals, lexicals } = graph;
+  // (task 1d903) A binary image's heap image placeholders are not in `graph.records` (handoff.rs
+  // Tape::new): `graph.heapRuns` lists them as [first record id, first cell, count], in id order,
+  // and `graph.records` holds the other records in id order. They go back at their ids into a sparse
+  // `records`, whose holes are the placeholders, and every pass over the records goes over
+  // `recordIds`, the ids of the others, so an imaged record costs no pass anything. A placeholder's
+  // cell is the heap image's cell, set below.
+  const heapRuns = graph.heapRuns || [];
+  let records = graph.records, recordIds = null;
+  if (heapRuns.length) {
+    const others = records;
+    records = [];
+    recordIds = [];
+    let at = 0, id = 0;
+    const next = () => { records[id] = others[at++]; recordIds.push(id++); };
+    for (const [first, , count] of heapRuns) {
+      while (id < first) next();
+      id = first + count;
+    }
+    while (at < others.length) next();
+    records.length = id;
+  }
+  // `records.forEach`, `records.some` and `for ... of records` over the records that are there
+  const eachRecord = recordIds ? f => { for (const id of recordIds) f(records[id], id); } : f => records.forEach(f);
+  const someRecord = recordIds ? f => recordIds.some(id => f(records[id], id)) : f => records.some(f);
+  const presentRecords = recordIds ? recordIds.map(id => records[id]) : records;
   // (task 55c8e) A plain object of a shared shape takes its prototype and extensibility from the
   // shape (mod.rs has checked them; capture.js `compact`). Its values, and a dense array's elements,
   // are defined in pass two straight from the record (task 0dc13: not expanded into properties first).
-  for (const entry of records) {
+  for (const entry of presentRecords) {
     if (entry.shape !== undefined) {
       const [proto, extensible] = graph.shapes[entry.shape];
       entry.proto = proto;
@@ -142,7 +167,14 @@
   const heapCells = globalThis.checkpointHeapCells || [];
   delete globalThis.checkpointHeapCells;
   // Unique symbols first (task a6bb2): other records' values name them.
-  const cells = records.map(entry => entry.type === types.symbol ? (entry.description === null ? makeSymbol() : makeSymbol(entry.description)) : undefined);
+  const cells = new Array(records.length).fill(undefined);
+  eachRecord((entry, id) => {
+    if (entry.type === types.symbol) cells[id] = entry.description === null ? makeSymbol() : makeSymbol(entry.description);
+  });
+  // (task 1d903) the placeholders' cells
+  for (const [first, cell, count] of heapRuns) {
+    for (let i = 0; i < count; i++) cells[first + i] = heapCells[cell + i];
+  }
   // (task 3180d) An arguments object of window `g`, mapped (a sloppy function's) or not (a strict
   // one's), of a call with no arguments: pass two gives it the saved properties.
   const argumentsMakers = new Map();
@@ -257,18 +289,18 @@
   const modules = graph.modules || [];
   const moduleNamespaces = [];
   const metaRecords = new Map();
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type === types.object && entry.meta !== undefined) {
       metaRecords.set(entry.meta, id);
       madeByProgram.add(id);
     }
   });
-  records.forEach(entry => {
+  eachRecord(entry => {
     // (a class the page held only through a member has no prototype record: task ad7a0)
     if (entry.type === types.class && entry.prototype !== null) madeByProgram.add(entry.prototype);
     if (entry.type === types.function && entry.home !== undefined) madeByProgram.add(entry.home);
   });
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type !== types.symbol && !madeByProgram.has(id)) cells[id] = firstCell(entry);
   });
   // Views over the buffers just made (task a6bb2); a detached buffer is detached after its views. A
@@ -276,13 +308,13 @@
   // it tracks the buffer's length, while its buffer has its maximum length (a view may be out of
   // bounds at the saved one), which the buffer gets back after.
   const grown = new Set();
-  records.forEach(entry => {
+  eachRecord(entry => {
     if ((entry.type === types.typed || entry.type === types.dataView) && entry.resizable && !grown.has(entry.buffer)) {
       grown.add(entry.buffer);
       resize.call(cells[entry.buffer], records[entry.buffer].max);
     }
   });
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const g = realmOf(entry);
     const make = entry.type === types.typed ? g[entry.kind] : entry.type === types.dataView ? g.DataView : null;
     if (!make) return;
@@ -305,7 +337,7 @@
   // script of its global since task a6bb2: an eval's `let` stays in the eval).
   const children = new Map();
   const functionsOf = new Map();
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const realm = entry.realm || 0;
     if (entry.type === types.environment) {
       const key = entry.parent === null ? "root:" + realm : entry.parent;
@@ -489,7 +521,7 @@
     });
   });
   // (task a6bb2) the members of the classes just made, from the class or its prototype
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type !== types.member) return;
     const cls = cells[entry.cls];
     const [isStatic, kind, key] = records[entry.cls].members[entry.index];
@@ -501,9 +533,9 @@
   // no constructor body or field initializer runs (classes.js): the base-most class constructs it when
   // it has no heritage; each derived one stamps it through its constructor's super(), which a loader
   // function returning the object stands for during that call.
-  if (records.some(entry => entry.stamp)) {
+  if (someRecord(entry => entry.stamp)) {
     for (const g of realmGlobals) defineProperty(g, "$mrtCheckpointStamping", { value: true, configurable: true });
-    records.forEach((entry, id) => {
+    eachRecord((entry, id) => {
       if (!entry.stamp) return;
       let object = cells[id];
       entry.stamp.forEach(([cls], i) => {
@@ -539,7 +571,7 @@
   // the promise whose reaction makes one, by its record; the names whenDefined makes ones for
   const pairs = new Map();
   const promiseParents = new Map();
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type === types.promise && entry.pending) {
       entry.reactions.forEach(reaction => reaction[3] === null || promiseParents.set(reaction[3], id));
     }
@@ -563,7 +595,7 @@
   // records in reverse order makes quadratic in the records)
   const takers = new Map();
   const pending = [];
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (!later.has(entry.type)) return;
     for (const v of takenBy(entry, id)) {
       if (!v || v[0] !== "r" || typeof v[1] !== "number" || !records[v[1]]) continue;
@@ -690,11 +722,11 @@
     making.delete(id);
     return cells[id];
   }
-  records.forEach((entry, id) => deferred.has(id) || make(id));
+  eachRecord((entry, id) => deferred.has(id) || make(id));
 
   // The native objects, now that the cells they take exist.
   const ref = id => id === null ? null : cells[id];
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     // (["d"]: the maker's own prototype)
     const proto = () => entry.proto[0] === "d" ? undefined : value(entry.proto);
@@ -734,7 +766,7 @@
     }
     throw new Error("no getter " + name);
   };
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     const cls = listClass(entry.type);
     if (!cls) return;
@@ -760,10 +792,10 @@
     }
     }
   });
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.make === "radio" && listClass(entry.type)) cells[id] = realmOf(entry).__mrt.radioList(cells[entry.collection], entry.key);
   });
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     if (entry.type === types.attr && entry.childNodes !== null) natives.attrChildNodes(cells[id], cells[entry.childNodes]);
   });
@@ -771,7 +803,7 @@
   // range boundary is a node ID or an Attr; an expression is compiled again from its source with the
   // saved namespace answers; an XSLTProcessor last, since a parameter may be an XPathResult.
   const point = v => v[0] === "n" ? v[1] : value(v);
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     const proto = () => entry.proto[0] === "d" ? undefined : value(entry.proto);
     switch (entry.type) {
@@ -797,7 +829,7 @@
       break;
     }
   });
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     if (entry.type !== types.XSLTProcessor) return;
     const params = entry.params.map(([ns, local, kind, v]) => [ns, local, kind, kind === 4 ? v.map(value) : value(v)]);
@@ -807,13 +839,13 @@
   // Abort graphs (task e39c6), now that a reason's object exists: the signals, then the links between
   // them (AbortSignal.any's sources and dependents), then the controllers over them. Their
   // listeners' followers are made after the lists, below.
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     if (entry.type !== types.AbortSignal) return;
     cells[id] = natives.signal(entry.aborted, entry.lazy, entry.lazy || !entry.aborted ? undefined : value(entry.reason), entry.dependent,
       entry.proto[0] === "d" ? undefined : value(entry.proto));
   });
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     if (entry.type === types.AbortSignal) natives.abortLinks(cells[id], entry.sources.map(ref), entry.dependents.map(ref));
     if (entry.type === types.AbortController) {
@@ -831,7 +863,7 @@
   for (const id of graph.observers) {
     for (const [target, ...options] of records[id].receivers) natives.observe(cells[id], target, ...options);
   }
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     if (entry.type !== types.MutationRecord) return;
     cells[id] = natives.mutationRecord(...entry.slots.map(value), entry.proto[0] === "d" ? undefined : value(entry.proto));
@@ -847,7 +879,7 @@
   // (task ad7a0) Weak references and array and string iterators, now that every object exists: an
   // iterator made by the bootstrap's own method of its kind over its target, then moved to its saved
   // position (a done Array Iterator to none).
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const g = realmOf(entry);
     if (entry.type === types.weakRef) {
       // (a cleared one: over an object nothing holds, which the next collection clears)
@@ -866,10 +898,10 @@
   // (task 602f2) The proxies, bound functions and promises that take a native object, now that every
   // other object exists. They still have no property or prototype of the page's.
   deferredMade = true;
-  records.forEach((entry, id) => deferred.has(id) && make(id));
+  eachRecord((entry, id) => deferred.has(id) && make(id));
   // (task 11b1a) The streams' steps' args, now that every object exists (an iterator ReadableStream.from
   // reads, a native object). Nothing has called a step yet: they are reactions and sources' methods.
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type === types.step) realmOf(entry).__mrt.fillStreamStep(cells[id], realmOf(entry).Array.from(entry.args, value));
   });
 
@@ -880,7 +912,7 @@
     if (!desc || typeof desc.value !== "function") throw new Error("bad class");
     return desc.value;
   };
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type === types.class && entry.statics) helperOf(cells[id], "$mrtCheckpointStatic").call(cells[id], entry.statics.map(value));
     if (entry.stamp) {
       for (const [cls, values] of entry.stamp) helperOf(cells[cls], "$mrtCheckpointPrivate").call(cells[cls], cells[id], values.map(value));
@@ -908,7 +940,7 @@
   };
   // (task 1db3e) the exports of the modules whose scope no saved function reached
   for (const [i, setter] of moduleSetters) setter(modules[i].values.map(([, v]) => value(v)));
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type === types.listener || entry.type === types.symbol || entry.type === types.proxy) return;
     const cell = holderOf(entry, cells[id]);
     if (entry.type === types.environment) {
@@ -966,7 +998,7 @@
   });
   // (task 11b1a) Each CompressionStream or DecompressionStream whose streams the page read, over its
   // saved TransformStream, whose properties are all set now
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type !== types.object || !entry.compression || entry.compression.length !== 3) return;
     realmOf(entry).__mrt.setCompressionStream(cells[id], entry.compression[0], entry.compression[1], value(["r", entry.compression[2]]));
   });
@@ -993,25 +1025,25 @@
     if (consts.length) defineProperty(g, "$mrtCheckpointConsts", { value: consts.map(([, v]) => value(v)), configurable: true });
   });
   // (task cdad1) Branded proxies (a CSSRuleList's), now that their targets have their prototypes.
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type === types.proxy && entry.brand) brand(cells[id]);
   });
   // Detached buffers (task a6bb2), now that their views exist.
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.type === types.buffer && entry.detached) transfer.call(cells[id]);
   });
-  for (const entry of records) {
+  for (const entry of presentRecords) {
     if (entry.type !== types.listener) continue;
     natives.listeners(value(entry.target),
       entry.entries.map(([type, callback, flags, id, incumbent]) => [type, value(callback), flags, id, incumbent]), entry.nextId);
   }
   // Each signal's listener followers (task e39c6), in the signal's order.
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     if (entry.type !== types.AbortSignal) return;
     for (const [list, entryId] of entry.followers) natives.follow(cells[id], value(records[list].target), entryId);
   });
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     const natives = nativesOf(entry);
     if (entry.preserved) natives.preserve(cells[id]);
   });
@@ -1148,7 +1180,7 @@
   // (task 355af) the hub's nested workers, registered again under their ids
   for (const [tag, id, parent, ended] of graph.nestedWorkers) globalThis.__mrt.restoreNested(tag, id, parent, ended);
   // (task 355af) each SharedWorker's port and shared worker, now that its port exists
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (!entry.sharedWorker) return;
     const [port, key, worker, type, credentials, tag] = entry.sharedWorker;
     realmOf(entry).__mrt.attachSharedWorker(cells[id], cells[port], key, key === null ? -1 : worker, type, credentials, tag);
@@ -1160,7 +1192,7 @@
   for (const id of graph.remotePorts) globalThis.__mrt.setRemotePort(id);
   // The ports' deliveries (task 5da5c): a started port with messages queued gets its next delivery task
   // again, after the saved timers.
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (entry.port && entry.port[3] && !entry.port[4]) realmOf(entry).__mrt.resumePort(cells[id]);
   });
   // The window's blob: URLs (task e39c6), in the process's table.
@@ -1170,7 +1202,7 @@
   // Recover external services after the page's objects and listeners exist. Keys are checked
   // before opening database handles, and the socket events run once the restored page takes a turn.
   const services = [];
-  records.forEach((entry, id) => {
+  eachRecord((entry, id) => {
     if (!entry.service) return;
     const [kind, ...data] = entry.service;
     const g = realmOf(entry);

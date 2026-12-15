@@ -39,7 +39,8 @@
 //! array whose other properties are data properties with string names (var type, var realm or 0,
 //! value prototype, u8 extensible, var property count and per property var string index, u8
 //! flags, value, then var element count and the elements); 3 (task ecc1f) a heap image cell's
-//! placeholder `{type, heap}` (var type, var cell index). A value is a u8 tag and its payload:
+//! placeholder `{type, heap}` (var type, var cell index), read as a [`Slot::Heap`] with no map (task
+//! 1d903). A value is a u8 tag and its payload:
 //! see [`tag`].
 //!
 //! The decoder gives back the [`ImageDoc`] the JSON reader would have made from the same image
@@ -466,6 +467,14 @@ fn encode_record(w: &mut Writer, strings: &mut Strings, slot: &Slot, shapes: Opt
                 return;
             }
         }
+        Slot::Heap { ty, cell } => {
+            if let Some(ty) = ty.as_u64().filter(|&t| u32::try_from(t).is_ok()) {
+                w.u8(kind::HEAP);
+                w.var(ty);
+                w.var(u64::from(*cell));
+                return;
+            }
+        }
         Slot::Full(Value::Object(m)) if m.len() == 2 => {
             // (task ecc1f) a heap image cell's placeholder
             if let (Some(ty), Some(cell)) = (m.get("type").and_then(Value::as_u64), m.get("heap").and_then(Value::as_u64))
@@ -832,12 +841,9 @@ pub(crate) fn decode_graph(bytes: &[u8]) -> Result<Graph, Malformed> {
                         Slot::Split { rest: m, data: None, elements: Some(elements) }
                     }
                     kind::HEAP => {
-                        let ty = r.var32()?;
-                        let cell = r.var32()?;
-                        let mut m = Map::new();
-                        m.insert("type".into(), Value::from(ty));
-                        m.insert("heap".into(), Value::from(cell));
-                        Slot::Full(Value::Object(m))
+                        // (task 1d903) no map: see Slot::Heap
+                        let ty = Value::from(r.var32()?);
+                        Slot::Heap { ty, cell: r.var32()? }
                     }
                     _ => return Err(Malformed),
                 });

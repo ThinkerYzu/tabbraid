@@ -201,6 +201,8 @@ impl Writer<'_> {
         };
         match slot {
             Slot::Full(v) => self.value(v, STRING),
+            // ([`Tape::new`] leaves these out of `records`: in its image form for any other caller)
+            Slot::Heap { .. } => self.value(&slot.value(), STRING),
             Slot::Shaped { ty, shape, realm, data } => {
                 let mut n = 0;
                 for (k, v) in [("type", Some(ty)), ("shape", Some(shape)), ("realm", realm.as_ref())] {
@@ -239,6 +241,12 @@ impl Tape {
     /// The tape of validated `graph` (taken, and dropped here): the graph's keys and `records`, as
     /// `slots::loader_json` and JSON.parse would make them, each record held as slots without its
     /// values.
+    ///
+    /// (task 1d903) A heap image placeholder ([`Slot::Heap`]) is not written: `records` holds the
+    /// other records in id order, and `heapRuns` says where the placeholders were, as
+    /// `[first record id, first cell, count]` for each run of consecutive ids with consecutive
+    /// cells, in id order. restore.js puts the other records back at their ids from the runs. A
+    /// graph without placeholders gets no `heapRuns` and is written as before.
     pub(crate) fn new(graph: Graph) -> Tape {
         let records = graph.records.as_deref().unwrap_or(&[]);
         let mut tape = Tape { graph: Vec::new(), held: Vec::new(), offsets: vec![u32::MAX; records.len()] };
@@ -246,7 +254,8 @@ impl Tape {
         let mut n = 0;
         if let Value::Object(rest) = &graph.rest {
             for (k, v) in rest {
-                if k == "records" {
+                // (the validator refuses a graph with `heapRuns`: only this writes it)
+                if k == "records" || k == "heapRuns" {
                     continue;
                 }
                 w.text(ATOM, k);
@@ -254,11 +263,33 @@ impl Tape {
                 n += 1;
             }
         }
+        let mut runs: Vec<[u32; 3]> = Vec::new();
         w.text(ATOM, "records");
-        for (slot, offset) in records.iter().zip(tape.offsets.iter_mut()) {
+        let mut written = 0;
+        for (id, (slot, offset)) in records.iter().zip(tape.offsets.iter_mut()).enumerate() {
+            if let Slot::Heap { cell, .. } = slot {
+                let id = id as u32;
+                match runs.last_mut() {
+                    Some([first, first_cell, count]) if *first + *count == id && *first_cell + *count == *cell => *count += 1,
+                    _ => runs.push([id, *cell, 1]),
+                }
+                continue;
+            }
             w.record(slot, &mut tape.held, offset);
+            written += 1;
         }
-        w.list(OP_ARRAY, records.len());
+        w.list(OP_ARRAY, written);
+        if !runs.is_empty() {
+            w.text(ATOM, "heapRuns");
+            for run in &runs {
+                for v in run {
+                    w.number(f64::from(*v));
+                }
+                w.list(OP_ARRAY, 3);
+            }
+            w.list(OP_ARRAY, runs.len());
+            n += 1;
+        }
         w.list(OP_OBJECT, n + 1);
         tape.graph.shrink_to_fit();
         tape.held.shrink_to_fit();
@@ -510,6 +541,54 @@ mod tests {
             record.insert(if data { "data" } else { "elements" }.into(), Value::Array(values));
         }
         made
+    }
+
+    /// (task 1d903) Heap image placeholders read from a binary image are held without a map and
+    /// left out of the tape's records: `heapRuns` says where they were, one run per stretch of
+    /// consecutive ids and cells, and the other records keep their order and their held values.
+    #[test]
+    fn tape_leaves_heap_placeholders_out() {
+        let graph = serde_json::json!({
+            "shapes": [[["i", ["Object", "prototype"]], true, ["a"]]],
+            "heapCells": 5,
+            "records": [
+                {"type": 1, "shape": 0, "data": [["r", 1]]},
+                {"type": 1, "heap": 0},
+                {"type": 2, "heap": 1},
+                {"type": 9, "description": null},
+                {"type": 1, "heap": 3},
+                {"type": 1, "heap": 4},
+                {"type": 1, "heap": 2},
+            ],
+        });
+        let read: Graph = serde_json::from_value(graph).unwrap();
+        let bytes = binary::encode_graph(&read);
+        let decoded = binary::decode_graph(&bytes).unwrap();
+        let cells: Vec<Option<u32>> = decoded
+            .records
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|slot| match slot {
+                Slot::Heap { cell, .. } => Some(*cell),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cells, [None, Some(0), Some(1), None, Some(3), Some(4), Some(2)]);
+        // (kind 3 again when written back, and the same form as the map it replaces)
+        assert_eq!(binary::encode_graph(&decoded), bytes);
+        assert_eq!(decoded.records.as_deref().unwrap()[2].value().into_owned(), serde_json::json!({"type": 2, "heap": 1}));
+        let tape = Tape::new(decoded);
+        let mut out = Values::default();
+        (Reader { bytes: &tape.graph, at: 0 }).replay_all(&mut out).unwrap();
+        let made = out.0.pop().unwrap();
+        assert_eq!(made["heapRuns"], serde_json::json!([[1.0, 0.0, 2.0], [4.0, 3.0, 2.0], [6.0, 2.0, 1.0]]));
+        let records = made["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["held"], true);
+        assert_eq!(records[1], serde_json::json!({"type": 9.0, "description": null}));
+        assert_eq!(tape.offsets.len(), 7);
+        assert!(tape.offsets[0] != u32::MAX && tape.offsets[1..].iter().all(|&o| o == u32::MAX));
     }
 
     /// Every value form a shaped object or an array can hold, a JSON-form record, and refs; read
