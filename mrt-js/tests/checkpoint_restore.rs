@@ -406,6 +406,9 @@ mod linux {
             "[]",
             "({ records: 5, shapes: [] })",
             r#"({ b: 1, a: [1, , undefined, () => 1, NaN, -0, Infinity], "\u{e000}": 1, "😀": 2, "é": 3, "10": 4, "9": 5, u: undefined, f() {} })"#,
+            // (task 6faff) keys with no surrogate, sorted by the engine's sort; toJSON with an index key
+            r#"({ b: 1, "\u{e000}": 2, "é": 3, "10": 4, "9": 5, B: 6, "": 7, x: [{ c: 1, a: 2 }, { toJSON(k) { return k + typeof k; } }] })"#,
+            r#"({ shapes: [[["z"], true, ["a"]]], records: [{ type: 3, shape: 0, data: [["n", 1], { toJSON(k) { return ["s", k + typeof k]; } }] }] })"#,
             "({ n: [2 ** 53, 2 ** 53 + 2, 2 ** 60, -(2 ** 60), 2 ** 63, -(2 ** 63), 2 ** 64, 1e21 - 65536, 1e21, 1.5, -1.5e-300, 5e-324] })",
             "({ d: new Date(0), j: { toJSON(k) { return [k, 1]; } } })",
             r#"({ shapes: [[["r", 1], true, ["a", "b"]], [["z"], false, []]], records: [

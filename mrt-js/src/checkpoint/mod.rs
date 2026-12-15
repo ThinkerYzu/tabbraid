@@ -1470,6 +1470,22 @@ fn debugger_eval(page: &mut Page, script: &str, filename: &str) -> String {
     page.eval_string(&format!("__mrtDebuggerEval({literal})"), filename)
 }
 
+/// (task 6faff) The largest nursery the save's walk runs with: a page whose GC heap is at least half
+/// of it walks with a nursery the size of its heap, up to this (`__mrtDebuggerEval` in the glue). The
+/// walk's Debugger makes every minor GC trace one wrapper per object reached so far, so with the
+/// nursery the walk's garbage leaves (2 MiB) its time grew with the square of the records. On
+/// `near-limit-binary` (515,014 records, a 40 MB heap) 32 MiB takes the walk from 3.95 to 2.96 s;
+/// 8 and 16 MiB gave 3.47 and 3.42 s. Given to every page, it cost the small ones (3 MB heaps) up to
+/// 17 ms and 21 MB more peak; they keep their own.
+const SAVE_NURSERY_BYTES: u32 = 32 << 20;
+
+/// [`debugger_eval`] with a nursery that grows with the page's heap, up to `nursery` bytes, while
+/// `script` runs ([`SAVE_NURSERY_BYTES`]).
+fn debugger_eval_nursery(page: &mut Page, script: &str, filename: &str, nursery: u32) -> String {
+    let literal = serde_json::to_string(script).unwrap();
+    page.eval_string(&format!("__mrtDebuggerEval({literal}, {nursery})"), filename)
+}
+
 /// Record `page`'s bootstrap state, which [`save`] compares the page against and the image
 /// carries. Call it after making the page and before any page code runs; a page saved without
 /// it is refused. Costs a walk of the built-ins and the store of them a save compares against (task
@@ -1950,7 +1966,7 @@ fn capture(page: &mut Page, worker: bool, debugger_reads: bool, form: GraphForm)
             baseline.runtime
         );
         page.host_mut().checkpoint_services = true;
-        let result = debugger_eval(page, &capture, "checkpoint-capture");
+        let result = debugger_eval_nursery(page, &capture, "checkpoint-capture", SAVE_NURSERY_BYTES);
         page.host_mut().checkpoint_services = false;
         result
     } else {

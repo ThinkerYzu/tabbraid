@@ -9165,7 +9165,7 @@ void mrt_js_graph_end(MrtJs* js) {
 
 #include "native_checkpoint.h"
 
-// __mrtDebuggerEval(source): a debugging aid (the string census, GAPS B89), as Gecko's worker
+// __mrtDebuggerEval(source[, nursery]): a debugging aid (the string census, GAPS B89), as Gecko's worker
 // debugger global is one: `source` runs in a new global of its own compartment and zone, with
 // `Debugger` defined and this global as `target`; its result as a string, or the exception's text.
 static const JSClass kDebuggerGlobalClass = {"MrtDebuggerGlobal", JSCLASS_GLOBAL_FLAGS, &JS::DefaultGlobalClassOps};
@@ -9575,7 +9575,24 @@ NATIVE(Global_mrtDebuggerEval) {
     copts.setFileAndLine("debugger-eval", 1);
     JS::SourceText<mozilla::Utf8Unit> text;
     if (!text.init(cx, src.data(), src.size(), JS::SourceOwnership::Borrowed)) return false;
-    if (!JS::Evaluate(cx, copts, text, &result)) {
+    // (task 6faff) With `nursery`, a page whose GC heap is at least half that many bytes runs
+    // `source` with a nursery as large as its heap, up to `nursery` bytes, then with the runtime's own
+    // minimum again. Every minor GC traces all of the Debugger's wrappers (Debugger::
+    // traceForMovingGC), one per object the checkpoint walk has reached, so at the nursery the walk's
+    // garbage leaves (2 MiB) a 515,000-record page (a 40 MB heap) spent 1 s of a 4 s walk in minor
+    // GCs of 5 ms each. A nursery that grows with the heap keeps their cost in step with the page; a
+    // small page keeps its own, which costs it nothing in time or peak memory.
+    uint32_t minNursery = JS_GetGCParameter(cx, JSGC_MIN_NURSERY_BYTES);
+    uint32_t nursery = 0;
+    if (args.length() > 1 && args[1].isNumber()) {
+      double cap = std::min(args[1].toNumber(), double(JS_GetGCParameter(cx, JSGC_MAX_NURSERY_BYTES)));
+      double heap = JS_GetGCParameter(cx, JSGC_BYTES);
+      if (heap >= cap / 2 && std::min(heap, cap) > minNursery) nursery = uint32_t(std::min(heap, cap));
+    }
+    if (nursery) JS_SetGCParameter(cx, JSGC_MIN_NURSERY_BYTES, nursery);
+    bool evaluated = JS::Evaluate(cx, copts, text, &result);
+    if (nursery) JS_SetGCParameter(cx, JSGC_MIN_NURSERY_BYTES, minNursery);
+    if (!evaluated) {
       JS::RootedValue error(cx);
       if (!JS_GetPendingException(cx, &error)) return false;
       JS_ClearPendingException(cx);
