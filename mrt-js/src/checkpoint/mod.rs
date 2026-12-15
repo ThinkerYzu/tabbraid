@@ -57,6 +57,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod slots;
+pub mod binary;
 
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
@@ -1323,6 +1324,9 @@ pub struct Config {
     pub partition: String,
     #[doc(hidden)]
     pub fault: Fault,
+    /// (task c39cc) Write the binary image (format 36, [`binary`]) instead of the JSON one (35).
+    /// Restore reads either. Off by default until task ef234 converts the rest of the image.
+    pub binary: bool,
 }
 
 /// Why a save or restore failed.
@@ -1751,13 +1755,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     let records = result["records"].as_u64().unwrap_or(0) as usize;
     let windows = &captured.windows;
 
-    let image = json!({
-        "format": FORMAT,
-        "version": FORMAT_VERSION,
-        "registry": REGISTRY_VERSION,
-        "build": build,
-        "profile": config.profile,
-        "partition": config.partition,
+    let mut image = json!({
         "bridge": page.bridge_url,
         // (task 64af4) what the page's global was made from: its origin, secure context and isolation
         "global": { "origin": page.global.origin, "secure": page.global.secure_context, "isolated": page.global.cross_origin_isolated },
@@ -1786,9 +1784,22 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         }).collect::<Vec<_>>(),
         "workerIds": worker_ids,
         "host": page.host_mut().checkpoint_state(),
-        // (task 55c8e: base64, not a list of numbers, which took 2.7 bytes of the image per byte)
-        "arena": base64_encode(&page.dom().to_bytes()),
     });
+    let arena = page.dom().to_bytes();
+    if config.binary {
+        return save_binary(path, config, &build, image, &arena, captured, records);
+    }
+    // (the header's keys; serde_json's maps keep keys sorted, so the bytes are as before c39cc)
+    let header = image.as_object_mut().unwrap();
+    header.insert("format".into(), json!(FORMAT));
+    header.insert("version".into(), json!(FORMAT_VERSION));
+    header.insert("registry".into(), json!(REGISTRY_VERSION));
+    header.insert("build".into(), json!(build));
+    header.insert("profile".into(), json!(config.profile));
+    header.insert("partition".into(), json!(config.partition));
+    // (task 55c8e: base64, not a list of numbers, which took 2.7 bytes of the image per byte)
+    header.insert("arena".into(), json!(base64_encode(&arena)));
+    drop(arena);
     let mut bytes = serde_json::to_vec(&image).unwrap();
     drop(image);
     // (task 1868e) the graph as capture.js wrote it, the image's last key: not read into a Value and
@@ -1809,6 +1820,27 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     publish(path, &seal, &bytes, config.fault)?;
     save_lap("publish");
     Ok(SaveReport { bytes: SEAL_BYTES + bytes.len(), records })
+}
+
+/// (task c39cc) The rest of [`save`] for a binary image: `meta` is the image's keys but the header's,
+/// the arena's and the graph's. The graph capture.js wrote is read into slots and written as the
+/// binary graph section; the size limit, the digest and the publication are the JSON image's.
+fn save_binary(path: &Path, config: &Config, build: &str, meta: Value, arena: &[u8], captured: Captured, records: usize) -> Result<SaveReport, Error> {
+    let graph: Graph = serde_json::from_str(captured.graph()).map_err(|_| Error::Ineligible("graph not readable".into()))?;
+    drop(captured);
+    save_lap("graph_read");
+    let graph = binary::encode_graph(&graph);
+    save_lap("graph_encode");
+    let header = binary::Header { registry: REGISTRY_VERSION as u32, build, profile: &config.profile, partition: &config.partition };
+    let (seal, bytes) = binary::encode_image(&header, &meta, arena, &graph)?;
+    drop(graph);
+    if (seal.len() + bytes.len()) as u64 > MAX_IMAGE_BYTES {
+        return Err(Error::Ineligible("image too large".into()));
+    }
+    save_lap("serialize");
+    publish(path, &seal, &bytes, config.fault)?;
+    save_lap("publish");
+    Ok(SaveReport { bytes: seal.len() + bytes.len(), records })
 }
 
 /// What [`capture`] took from a page or a worker.
@@ -2350,35 +2382,47 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         return Err(Rejected("image too large"));
     }
     restore_lap("open_read");
-    // (task 05aad) the digest line, checked before any of the body is read: a changed byte anywhere,
-    // which could still be a well-formed image of another page, is refused here
-    let body = unseal(&input).ok_or(Rejected("corrupt image"))?;
-    restore_lap("open_digest");
-    // (task 0dc13) the graph's records as slots, not a Value tree (slots.rs)
-    let slots::ImageDoc { rest: image, graph } = serde_json::from_slice(body).map_err(|_| Rejected("invalid image"))?;
-    drop(input);
-    restore_lap("open_parse");
-    if image["format"].as_str() != Some(FORMAT) || image["version"].as_u64() != Some(FORMAT_VERSION) {
-        return Err(Rejected("incompatible format"));
-    }
-    if image["registry"].as_u64() != Some(REGISTRY_VERSION) {
-        return Err(Rejected("incompatible type registry"));
-    }
-    if image["build"].as_str() != Some(build.as_str()) {
-        return Err(Rejected("incompatible build"));
-    }
-    if image["profile"].as_str() != Some(config.profile.as_str()) {
-        return Err(Rejected("other profile"));
-    }
-    if image["partition"].as_str() != Some(config.partition.as_str()) {
-        return Err(Rejected("other partition"));
-    }
+    // (task c39cc) a binary image checks its digest and header in binary::decode, in the same order
+    let (image, arena, graph) = if binary::is_binary(&input) {
+        let header = binary::Header { registry: REGISTRY_VERSION as u32, build: &build, profile: &config.profile, partition: &config.partition };
+        let binary::Decoded { meta, arena, graph } = binary::decode(&input, &header)?;
+        drop(input);
+        (meta, Some(arena), Some(graph))
+    } else {
+        // (task 05aad) the digest line, checked before any of the body is read: a changed byte anywhere,
+        // which could still be a well-formed image of another page, is refused here
+        let body = unseal(&input).ok_or(Rejected("corrupt image"))?;
+        restore_lap("open_digest");
+        // (task 0dc13) the graph's records as slots, not a Value tree (slots.rs)
+        let slots::ImageDoc { rest: image, graph } = serde_json::from_slice(body).map_err(|_| Rejected("invalid image"))?;
+        drop(input);
+        restore_lap("open_parse");
+        if image["format"].as_str() != Some(FORMAT) || image["version"].as_u64() != Some(FORMAT_VERSION) {
+            return Err(Rejected("incompatible format"));
+        }
+        if image["registry"].as_u64() != Some(REGISTRY_VERSION) {
+            return Err(Rejected("incompatible type registry"));
+        }
+        if image["build"].as_str() != Some(build.as_str()) {
+            return Err(Rejected("incompatible build"));
+        }
+        if image["profile"].as_str() != Some(config.profile.as_str()) {
+            return Err(Rejected("other profile"));
+        }
+        if image["partition"].as_str() != Some(config.partition.as_str()) {
+            return Err(Rejected("other partition"));
+        }
+        (image, None, graph)
+    };
     let bridge = match &image["bridge"] {
         Value::Null => None,
         Value::String(url) if !url.is_empty() && url.len() <= MAX_NAME_BYTES * 8 => Some(url.clone()),
         _ => return Err(Rejected("invalid image")),
     };
-    let bytes = image["arena"].as_str().and_then(base64_decode).ok_or(Rejected("invalid DOM arena"))?;
+    let bytes = match arena {
+        Some(bytes) => bytes,
+        None => image["arena"].as_str().and_then(base64_decode).ok_or(Rejected("invalid DOM arena"))?,
+    };
     // Cap the arena's header counts by its size before the shared decoder allocates.
     let counts = bytes.get(8..32).ok_or(Rejected("invalid DOM arena"))?;
     if counts.chunks_exact(4).any(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize > bytes.len()) {

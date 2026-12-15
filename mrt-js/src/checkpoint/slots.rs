@@ -37,7 +37,7 @@ pub(crate) enum Prim {
 }
 
 impl Prim {
-    fn from_value(v: Value) -> Prim {
+    pub(crate) fn from_value(v: Value) -> Prim {
         if let Value::Array(a) = &v
             && a.len() == 2
             && let Value::String(t) = &a[0]
@@ -58,8 +58,16 @@ impl Prim {
         Prim::Other(Box::new(v))
     }
 
+    /// (task c39cc) The value as the image wrote it, taking it.
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            Prim::Other(v) => *v,
+            p => p.value(),
+        }
+    }
+
     /// The value as the image wrote it.
-    fn value(&self) -> Value {
+    pub(crate) fn value(&self) -> Value {
         let tagged = |tag: u8, payload: Value| Value::Array(vec![Value::String((tag as char).to_string()), payload]);
         match self {
             Prim::Num(t, n) => tagged(*t, Value::Number(n.clone())),

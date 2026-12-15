@@ -38,6 +38,7 @@ usage:
   CYCLES=N (default 5)  RUNS=N (default 5)  FLIPS=N single-bit flips per page (default 40)
   MEASURE_ONLY=1   only the three paths' measurements (no cycles, killed saves or damaged images)
   MRT_RESTORE_CLEANUP=0   (passed to realsite) no cleanup after a restore, as before task c91fd
+  CHECKPOINT_BINARY=1   save binary images (task c39cc; with MEASURE_ONLY=1)
 """
 import hashlib
 import json
@@ -61,6 +62,9 @@ CYCLES = int(os.environ.get("CYCLES", "5"))
 RUNS = int(os.environ.get("RUNS", "5"))
 FLIPS = int(os.environ.get("FLIPS", "40"))
 MEASURE_ONLY = os.environ.get("MEASURE_ONLY") == "1"
+# (task c39cc) CHECKPOINT_BINARY=1 saves binary images (realsite --checkpoint-binary); the damaged-image
+# cases read JSON images, so use it with MEASURE_ONLY=1
+BINARY = os.environ.get("CHECKPOINT_BINARY") == "1"
 ORIGIN = "https://pages.test"
 
 # The probe: run before the page's scripts. __probeDigest() is what the driver's control records call.
@@ -237,6 +241,8 @@ class Runtime:
                 "--checkpoint-profile", profile, "--checkpoint-partition", partition]
         if restore:
             args += ["--restore", str(restore)]
+        if BINARY:
+            args += ["--checkpoint-binary"]
         self.spawned = time.perf_counter()
         self.spawned_epoch_ms = time.time() * 1000
         self.stderr_file = tempfile.TemporaryFile(mode="w+")
@@ -673,7 +679,9 @@ def summarize(samples):
 def main():
     names = sys.argv[1:] or list(PAGES)
     work = Path(tempfile.mkdtemp(prefix="mrt-checkpoint-pages-"))
-    results = {"profile": PROFILE, "cycles": CYCLES, "runs": RUNS,
+    if BINARY and not MEASURE_ONLY:
+        sys.exit("CHECKPOINT_BINARY=1 needs MEASURE_ONLY=1 (the damaged-image cases read JSON images)")
+    results = {"profile": PROFILE, "cycles": CYCLES, "runs": RUNS, "binary": BINARY,
                "revision": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
                "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pages": {}}
     try:

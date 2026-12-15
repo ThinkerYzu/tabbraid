@@ -135,8 +135,9 @@ mod linux {
     const PARTITION: &str = "http://localhost^http://localhost";
 
     /// The embedder's side of the entry point: this test's profile.
+    /// (task c39cc) Under CHECKPOINT_BINARY a save writes the binary image.
     fn config(fault: Fault) -> Config {
-        Config { profile: PROFILE.into(), partition: PARTITION.into(), fault }
+        Config { profile: PROFILE.into(), partition: PARTITION.into(), fault, binary: std::env::var_os("CHECKPOINT_BINARY").is_some() }
     }
 
     /// A page opted in to checkpoints: its bootstrap recorded before its scripts run.
@@ -248,6 +249,115 @@ mod linux {
         assert!(image["graph"]["shapes"].as_array().is_some_and(|s| !s.is_empty()), "no shapes");
         println!("fresh-process plain-data checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         same_graph_through_debugger("capture-plain", &plain);
+    }
+
+    /// (task c39cc) The plain-data and built-ins fixtures through binary images: saved by a fresh
+    /// process, each restores twice (the second from the restored page's own binary save); the
+    /// binary image holds what the same fixture's JSON image does. Then damaged and changed binary
+    /// images are refused for the reasons the JSON image's checks give.
+    fn binary_cycles(dir: &Path, run: &dyn Fn(&str, &Path, Option<&Path>) -> String, restored: &dyn Fn(String) -> [usize; 4]) {
+        use checkpoint::binary;
+        let run_binary = |mode: &str, path: &Path, recapture: Option<&Path>| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([OsStr::new(mode), path.as_os_str()])
+                .args(recapture)
+                .env("CHECKPOINT_BINARY", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let as_json = |path: &Path| -> Value {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(binary::is_binary(&bytes), "{} is not a binary image", path.display());
+            serde_json::from_slice(&binary::json_body(&bytes).expect("binary image readable")).unwrap()
+        };
+        for mode in ["capture-plain", "capture-builtins"] {
+            let (json_path, first, next) = (dir.join("binary.json"), dir.join("binary.bin"), dir.join("binary-next.bin"));
+            let [records, bytes, ..]: [usize; 4] = serde_json::from_str(&run_binary(mode, &first, None)).unwrap();
+            restored(run_binary("restore", &first, Some(&next)));
+            restored(run_binary("restore", &next, None));
+            as_json(&next);
+            let [_, json_bytes, ..]: [usize; 4] = serde_json::from_str(&run(mode, &json_path, None)).unwrap();
+            // The same image through the codec: the JSON image, made binary and read back.
+            let json_image = read_image(&json_path);
+            let body = serde_json::to_vec(&json_image).unwrap();
+            let there = binary::convert_json_body(&body).expect("convertible");
+            let mut back: Value = serde_json::from_slice(&binary::json_body(&there).unwrap()).unwrap();
+            back["version"] = json_image["version"].clone();
+            assert!(back == json_image, "{mode}: the JSON image changed through the binary form");
+            // The page saved binary by another process: the same content, but for the built-ins
+            // fixture's event time stamps (the ms since its load, which depends on the machine's load).
+            let (mut a, mut b) = (json_image, as_json(&first));
+            for image in [&mut a, &mut b] {
+                image["graph"]["clock"] = Value::Null;
+                image.as_object_mut().unwrap().remove("version");
+            }
+            if mode == "capture-builtins" {
+                for image in [&mut a, &mut b] {
+                    let shapes = image["graph"]["shapes"].clone();
+                    for record in image["graph"]["records"].as_array_mut().unwrap() {
+                        let Some(shape) = record["shape"].as_u64() else { continue };
+                        let names = shapes[shape as usize][2].as_array().unwrap();
+                        if let Some(at) = names.iter().position(|n| n == "timeStamp") {
+                            record["data"][at] = Value::Null;
+                        }
+                    }
+                }
+            }
+            if a != b {
+                let (x, y) = (a.to_string(), b.to_string());
+                let at = x.bytes().zip(y.bytes()).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len()));
+                let near = |s: &str| String::from_utf8_lossy(&s.as_bytes()[at.saturating_sub(80)..(at + 80).min(s.len())]).into_owned();
+                panic!("{mode}: the binary image differs from the JSON one at {at}: {} / {}", near(&x), near(&y));
+            }
+            println!("{mode}: binary image passed two restore cycles and holds the JSON image's content ({records} records, {bytes} bytes; JSON {json_bytes})");
+        }
+        // The plain fixture's binary image, damaged or changed.
+        run_binary("capture-plain", &dir.join("binary.bin"), None);
+        let image = std::fs::read(dir.join("binary.bin")).unwrap();
+        let changed = dir.join("binary-changed.bin");
+        let refused = |bytes: &[u8]| -> String {
+            std::fs::write(&changed, bytes).unwrap();
+            run("restore", &changed, None).trim().to_string()
+        };
+        // (a flip in the magic makes it an image without a JSON digest line)
+        for at in [0, 8, 40, 41, image.len() / 2, image.len() - 1] {
+            let mut flipped = image.clone();
+            flipped[at] ^= 0x10;
+            assert_eq!(refused(&flipped), "corrupt image", "bit at {at}");
+        }
+        assert_eq!(refused(&image[..image.len() - 1]), "corrupt image");
+        assert_eq!(refused(&[&image[..], b"\0"].concat()), "corrupt image");
+        assert_eq!(refused(&image[..binary::SEAL_BYTES]), "corrupt image");
+        // sealed again: the header's checks behind the digest
+        let body = binary::unseal(&image).unwrap().to_vec();
+        let resealed = |body: &[u8]| [binary::seal(body), body.to_vec()].concat();
+        for (at, why) in [(0, "incompatible format"), (4, "incompatible type registry"), (10, "incompatible build")] {
+            let mut v = body.clone();
+            v[at] ^= 1;
+            assert_eq!(refused(&resealed(&v)), why);
+        }
+        assert_eq!(refused(&resealed(&body[..body.len() - 1])), "invalid image");
+        let json: Value = serde_json::from_slice(&binary::json_body(&image).unwrap()).unwrap();
+        let converted = |change: &dyn Fn(&mut Value)| -> String {
+            let mut json = json.clone();
+            change(&mut json);
+            refused(&binary::convert_json_body(&serde_json::to_vec(&json).unwrap()).expect("convertible"))
+        };
+        assert!(converted(&|_| {}).starts_with('['), "a converted image restores");
+        assert_eq!(converted(&|j| j["profile"] = json!("other")), "other profile");
+        assert_eq!(converted(&|j| j["partition"] = json!("other")), "other partition");
+        // a reference past the records (refused by the decoder, or carried as JSON past u32 and refused
+        // by the validator), a value more than the shape's names, a shape that does not exist
+        let count = json["graph"]["records"].as_array().unwrap().len();
+        let shaped = json["graph"]["records"].as_array().unwrap().iter().position(|r| r["shape"].is_u64()).unwrap();
+        assert_eq!(converted(&|j| j["graph"]["records"][shaped]["data"][0] = json!(["r", count])), "invalid graph");
+        assert_eq!(converted(&|j| j["graph"]["records"][shaped]["data"][0] = json!(["r", u32::MAX as u64 + 1])), "invalid graph");
+        assert_eq!(converted(&|j| j["graph"]["records"][shaped]["data"].as_array_mut().unwrap().push(json!(["u"]))), "invalid graph");
+        assert_eq!(converted(&|j| j["graph"]["records"][shaped]["shape"] = json!(9999)), "invalid graph");
+        assert_eq!(converted(&|j| j["arena"] = json!("AAAA")), "invalid DOM arena");
+        println!("damaged and changed binary images were refused");
     }
 
     /// (task 1868e) The fixture `mode` saved at `path` saves the same graph in a fresh process that
@@ -2910,6 +3020,11 @@ mod linux {
             println!("unsupported worker state was refused, and the source and its workers went on");
             return;
         }
+        // (task c39cc) CHECKPOINT_ONLY=binary runs only the binary image's cycles and refusals.
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("binary") {
+            binary_cycles(&dir.0, &run, &restored);
+            return;
+        }
         // (task 602f2) CHECKPOINT_ONLY=builtins runs only the built-ins fixture's two restore cycles.
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("builtins") {
             let builtins = dir.0.join("builtins.json");
@@ -2918,6 +3033,7 @@ mod linux {
             restored(run("restore", &builtins, Some(&builtins_next)));
             restored(run("restore", &builtins_next, None));
             plain_cycles(&dir.0, &run, &restored);
+            binary_cycles(&dir.0, &run, &restored);
             println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             engine_made_class(&builtins);
             dead_zone_cycles(&dir.0, &builtins, &run, &restored);
@@ -3728,6 +3844,7 @@ mod linux {
         restored(run("restore", &builtins_next, None));
         println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         plain_cycles(&dir.0, &run, &restored);
+        binary_cycles(&dir.0, &run, &restored);
         engine_made_class(&builtins);
         dead_zone_cycles(&dir.0, &builtins, &run, &restored);
         // (task a6bb2) a class text or a method key whose evaluation would run code, a member index
