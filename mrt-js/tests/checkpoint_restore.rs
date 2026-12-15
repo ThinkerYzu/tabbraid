@@ -31,6 +31,7 @@ mod linux {
     const FACTORY: &str = include_str!("checkpoint/factory.js");
     const SCRIPT: &str = include_str!("checkpoint/script.js");
     const BUILTINS: &str = include_str!("checkpoint/builtins.js");
+    const PLAIN: &str = include_str!("checkpoint/plain.js");
     const UNICODE: &str = include_str!("checkpoint/unicode.js");
     const FORMS: &str = include_str!("checkpoint/forms.js");
     const NATIVES: &str = include_str!("checkpoint/natives.js");
@@ -217,6 +218,69 @@ mod linux {
         assert!(page.eval(FORMS, "forms.js"));
         run_due(&mut page);
         page
+    }
+
+    /// (task 1868e) The plain-data fixture (plain.js): plain objects and arrays in every form, with
+    /// nothing that depends on the clock.
+    fn plain_fixture() -> Page {
+        let mut page = prepared(Dom::parse("<!doctype html><body><p>plain fixture</p></body>"));
+        // (document.all, from the test aid: this page has no bridge)
+        assert!(page.checkpoint_fixture_members());
+        assert!(page.eval(PLAIN, "plain.js"));
+        verify_plain(&mut page);
+        page
+    }
+
+    /// A page's `plain` is what makePlain() makes.
+    fn verify_plain(page: &mut Page) {
+        assert!(page.eval("plainCheck(plain, makePlain());", "checkpoint-plain-verify"), "plain fixture differs");
+    }
+
+    /// (task 1868e) The plain-data fixture across two fresh-process restores, the second from the
+    /// restored page's own save, and saved again with every object read through the Debugger.
+    fn plain_cycles(dir: &Path, run: &dyn Fn(&str, &Path, Option<&Path>) -> String, restored: &dyn Fn(String) -> [usize; 4]) {
+        let plain = dir.join("plain.json");
+        let plain_next = dir.join("plain-next.json");
+        let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-plain", &plain, None)).unwrap();
+        restored(run("restore", &plain, Some(&plain_next)));
+        restored(run("restore", &plain_next, None));
+        let image = read_image(&plain);
+        assert!(image["graph"]["shapes"].as_array().is_some_and(|s| !s.is_empty()), "no shapes");
+        println!("fresh-process plain-data checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        same_graph_through_debugger("capture-plain", &plain);
+    }
+
+    /// (task 1868e) The fixture `mode` saved at `path` saves the same graph in a fresh process that
+    /// reads every object through the Debugger (Fault::DebuggerReads): plainObjectData's plain objects
+    /// and arrays are the records the Debugger's reads make. (In a fresh process: the built-ins
+    /// fixture, saved twice in a row in one process, is refused the second time as a cross-realm
+    /// reference, with or without plainObjectData.)
+    fn same_graph_through_debugger(mode: &str, path: &Path) {
+        let other = path.with_extension("debugger");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([OsStr::new(mode), other.as_os_str()])
+            .env("CHECKPOINT_DEBUGGER_READS", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let (mut native, mut debugger) = (read_image(path), read_image(&other));
+        let _ = std::fs::remove_file(&other);
+        for image in [&mut native, &mut debugger] {
+            image["graph"]["clock"] = Value::Null;
+        }
+        let records = native["graph"]["records"].as_array().map_or(0, Vec::len);
+        if native["graph"] != debugger["graph"] {
+            let (a, b) = (native["graph"].to_string(), debugger["graph"].to_string());
+            let at = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+            let near = |s: &str| String::from_utf8_lossy(&s.as_bytes()[at.saturating_sub(80)..(at + 80).min(s.len())]).into_owned();
+            panic!("{mode}: graphs differ at {at}: {} / {}", near(&a), near(&b));
+        }
+        println!("{mode}: the same graph read through the Debugger ({records} records)");
+    }
+
+    /// The fault a fixture's save runs with: Fault::DebuggerReads under CHECKPOINT_DEBUGGER_READS.
+    fn fixture_fault() -> Fault {
+        if std::env::var_os("CHECKPOINT_DEBUGGER_READS").is_some() { Fault::DebuggerReads } else { Fault::None }
     }
 
     /// (task d1db6) The built-ins fixture's image holds RangeError, which the engine made itself after
@@ -2449,6 +2513,17 @@ mod linux {
             }
             return [0; 4];
         }
+        if page.eval_number("typeof plainCheck === 'function' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_plain(page);
+            // The census runs a minor collection; the shrinking full GC compacts.
+            page.checkpoint_fixture_census().expect("minor GC census");
+            page.shrink_gc();
+            verify_plain(page);
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("plain recapture");
+            }
+            return [0; 4];
+        }
         if page.eval_number("typeof natives === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             verify_natives(page, false);
             // The census runs a minor collection; the shrinking full GC compacts.
@@ -2837,6 +2912,7 @@ mod linux {
             let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(&run("capture-builtins", &builtins, None)).unwrap();
             restored(run("restore", &builtins, Some(&builtins_next)));
             restored(run("restore", &builtins_next, None));
+            plain_cycles(&dir.0, &run, &restored);
             println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             engine_made_class(&builtins);
             dead_zone_cycles(&dir.0, &builtins, &run, &restored);
@@ -3646,6 +3722,7 @@ mod linux {
         restored(run("restore", &builtins, Some(&builtins_next)));
         restored(run("restore", &builtins_next, None));
         println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        plain_cycles(&dir.0, &run, &restored);
         engine_made_class(&builtins);
         dead_zone_cycles(&dir.0, &builtins, &run, &restored);
         // (task a6bb2) a class text or a method key whose evaluation would run code, a member index
@@ -4737,7 +4814,15 @@ mod linux {
                 // The source sees the same behavior the restored pages are checked against.
                 verify_natives(&mut page, false);
                 let path = PathBuf::from(args.next().unwrap());
-                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("natives save");
+                let report = checkpoint::save(&mut page, &path, &config(fixture_fault())).expect("natives save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("capture-plain") => {
+                let mut page = plain_fixture();
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(fixture_fault())).expect("plain save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
@@ -4746,7 +4831,7 @@ mod linux {
                 let mut page = builtins_fixture();
                 verify_builtins(&mut page);
                 let path = PathBuf::from(args.next().unwrap());
-                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("built-ins save");
+                let report = checkpoint::save(&mut page, &path, &config(fixture_fault())).expect("built-ins save");
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));

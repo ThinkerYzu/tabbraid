@@ -1296,7 +1296,7 @@ pub fn registry_entry(class: &str) -> Option<&'static TypeEntry> {
     REGISTRY.iter().find(|entry| entry.class == class)
 }
 
-/// Where a save stops early, for lifecycle tests.
+/// Where a save stops early, for lifecycle tests; or (DebuggerReads) how it reads the page.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fault {
@@ -1306,6 +1306,9 @@ pub enum Fault {
     FailBeforePublish,
     /// End the process without cleanup after writing the temporary image, before publication.
     ExitBeforePublish,
+    /// (task 1868e) Save as usual, but read every object through the Debugger, not plain objects
+    /// and arrays through plainObjectData: a test compares the two images' graphs.
+    DebuggerReads,
 }
 
 /// What a save or restore needs from the embedder.
@@ -1484,7 +1487,7 @@ fn bootstrap_census(page: &mut Page) -> Result<HashMap<String, usize>, Error> {
 /// What the writer needs: record type IDs, limits, staging names, the tasks it names in
 /// refusals, the preserved reflectors, the frame windows' baselines (task 5da5c), and whether the
 /// global is a worker's (task 355af).
-fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool) -> Value {
+fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool, debugger_reads: bool) -> Value {
     json!({
         "types": record_types(),
         "limits": {
@@ -1511,6 +1514,8 @@ fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool) -> Value {
         "runtime": runtime_spec(worker),
         "windows": windows,
         "worker": worker,
+        // (task 1868e) plain objects and arrays read by plainObjectData (Fault::DebuggerReads: not)
+        "plainNative": !debugger_reads,
     })
 }
 
@@ -1651,7 +1656,7 @@ fn publish(path: &Path, seal: &[u8], bytes: &[u8], fault: Fault) -> Result<(), E
     file.write_all(seal).and_then(|()| file.write_all(bytes)).and_then(|()| file.sync_all()).map_err(fail)?;
     drop(file);
     match fault {
-        Fault::None => {}
+        Fault::None | Fault::DebuggerReads => {}
         Fault::FailBeforePublish => {
             let _ = std::fs::remove_file(&tmp);
             return Err(Error::Write("save failed before publication".into()));
@@ -1730,7 +1735,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     // A temporary image is never read. One left by an interrupted save is discarded.
     let _ = std::fs::remove_file(temporary(path));
     SAVE_PHASES.with(|p| *p.borrow_mut() = (Some(std::time::Instant::now()), Vec::new()));
-    let mut captured = capture(page, false)?;
+    let captured = capture(page, false, config.fault == Fault::DebuggerReads)?;
     // (task 355af) The shared pause: the page is at a task boundary and its workers wait for it, so
     // each worker saves its state now. One that cannot refuses the page's save, and nothing is
     // published: the page and every worker go on as they were (the writers only read).
@@ -1742,13 +1747,11 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         return Err(Error::Ineligible("too many workers".into()));
     }
     save_lap("workers");
-    // (task 0dc13) moved into the image below, not copied
-    let graph = captured.result["graph"].take();
     let result = &captured.result;
-    let records = graph["records"].as_array().map_or(0, Vec::len);
+    let records = result["records"].as_u64().unwrap_or(0) as usize;
     let windows = &captured.windows;
 
-    let mut image = json!({
+    let image = json!({
         "format": FORMAT,
         "version": FORMAT_VERSION,
         "registry": REGISTRY_VERSION,
@@ -1764,7 +1767,6 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
             "hashes": result["bootstrap"]["hashes"],
             "made": result["bootstrap"]["made"],
         },
-        "graph": null,
         // (task 5da5c) the frame windows in realm order: what makes each again, and its bootstrap's hash
         "windows": windows.iter().zip(&captured.window_hashes).map(|(w, hash)| json!({
             "doc": w.doc, "frame": w.frame, "initialDoc": w.initial_doc, "origin": w.origin, "secure": w.secure,
@@ -1787,9 +1789,16 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         // (task 55c8e: base64, not a list of numbers, which took 2.7 bytes of the image per byte)
         "arena": base64_encode(&page.dom().to_bytes()),
     });
-    image["graph"] = graph;
-    let bytes = serde_json::to_vec(&image).unwrap();
+    let mut bytes = serde_json::to_vec(&image).unwrap();
     drop(image);
+    // (task 1868e) the graph as capture.js wrote it, the image's last key: not read into a Value and
+    // written again (13 MB on synthetic-js, 250 ms of the save's pause)
+    debug_assert_eq!(bytes.last(), Some(&b'}'));
+    bytes.pop();
+    bytes.extend_from_slice(b",\"graph\":");
+    bytes.extend_from_slice(captured.graph().as_bytes());
+    bytes.push(b'}');
+    drop(captured);
     if (SEAL_BYTES + bytes.len()) as u64 > MAX_IMAGE_BYTES {
         return Err(Error::Ineligible("image too large".into()));
     }
@@ -1804,8 +1813,11 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
 
 /// What [`capture`] took from a page or a worker.
 struct Captured {
-    /// capture.js's result: {graph, bootstrap, counts}
+    /// capture.js's result but the graph: {bootstrap, counts, records}
     result: Value,
+    /// (task 1868e) capture.js's text: the result's line, then from `graph_at` the graph's JSON
+    text: String,
+    graph_at: usize,
     /// the hash of the baseline the page was checked against
     base: String,
     /// (task 5da5c) the frame windows the census admitted, and the hashes of their baselines
@@ -1813,10 +1825,17 @@ struct Captured {
     window_hashes: Vec<String>,
 }
 
+impl Captured {
+    /// The graph's JSON, as capture.js wrote it.
+    fn graph(&self) -> &str {
+        &self.text[self.graph_at..]
+    }
+}
+
 /// Check `page` (a window's page, or a worker's: `worker`) against its baseline and the registry,
 /// and walk its realms: the part of a save before anything is written. On an error the page keeps
 /// running unchanged.
-fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
+fn capture(page: &mut Page, worker: bool, debugger_reads: bool) -> Result<Captured, Error> {
     let baseline = page.checkpoint_baseline.clone().ok_or(Error::Ineligible("no bootstrap baseline".into()))?;
 
     // Collect first: garbage is not page state, and an earlier capture's debugger leaves debug
@@ -1858,10 +1877,10 @@ fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
     // ID and the preserved Attrs; page code never runs while they are defined.
     let preserved = page.checkpoint_preserved_nodes();
     let staged = page.checkpoint_stage_reflectors();
-    let result = if staged {
+    let text = if staged {
         let capture = format!(
             "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME}, {CLASSES})",
-            writer_spec(&preserved, &window_specs, worker),
+            writer_spec(&preserved, &window_specs, worker, debugger_reads),
             baseline.json,
             baseline.runtime
         );
@@ -1877,11 +1896,18 @@ fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
         return Err(Error::Ineligible("reflectors could not be staged".into()));
     }
     save_lap("walk");
-    let result: Value =
-        serde_json::from_str(&result).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
+    // (task 1868e) only the first line is read here; {error} has no second
+    let (head, graph_at) = match text.find('\n') {
+        Some(at) => (&text[..at], at + 1),
+        None => (text.as_str(), text.len()),
+    };
+    let result: Value = serde_json::from_str(head).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
     save_lap("parse");
     if let Some(error) = result["error"].as_str() {
         return Err(Error::Ineligible(format!("unsupported JS state: {error}")));
+    }
+    if graph_at == text.len() {
+        return Err(Error::Ineligible("JS graph capture failed".into()));
     }
     // Every instance of a saved native class the census found must be one the writer saved.
     let saved = &result["counts"];
@@ -1889,18 +1915,19 @@ fn capture(page: &mut Page, worker: bool) -> Result<Captured, Error> {
         "Node" => None,
         _ => Some(saved[class].as_u64().unwrap_or(0) as usize),
     })?;
-    Ok(Captured { result, base: baseline.hash, windows, window_hashes })
+    Ok(Captured { result, text, graph_at, base: baseline.hash, windows, window_hashes })
 }
 
 /// (task 355af) A worker's part of its page's checkpoint, on the worker's thread: its bootstrap and
 /// its graph, as the page's image carries them for it. The worker keeps running either way.
 pub(crate) fn capture_worker(page: &mut Page) -> Result<Value, Error> {
-    let captured = capture(page, true)?;
+    let captured = capture(page, true, false)?;
+    let graph: Value = serde_json::from_str(captured.graph()).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
     let result = captured.result;
     Ok(json!({
         "bootstrap": { "base": captured.base, "lazy": result["bootstrap"]["lazy"], "hashes": result["bootstrap"]["hashes"],
             "made": result["bootstrap"]["made"] },
-        "graph": result["graph"],
+        "graph": graph,
     }))
 }
 
@@ -2045,9 +2072,10 @@ fn save_lap(name: &'static str) {
 /// (task 0dc13) The phases of the last [`save`] on this thread, in order, as (name, milliseconds):
 /// `census` (the GC and the census of native objects), `admit` (runtime services, frame windows'
 /// baselines, admission), `walk` (capture.js walks the realm and writes its records as JSON),
-/// `parse` (that JSON read back as a `Value`) and the checks of what it saved, `workers` (the
-/// workers' own saves), `serialize` (the image assembled and written as JSON), `digest` (its SHA-256, task 05aad) and `publish` (written
-/// to disk). Partial after a refused save.
+/// `parse` (the line before the graph read back as a `Value`, task 1868e) and the checks of what it
+/// saved, `workers` (the workers' own saves), `serialize` (the image assembled and written as JSON,
+/// the graph's JSON put in as capture.js wrote it), `digest` (its SHA-256, task 05aad) and `publish`
+/// (written to disk). Partial after a refused save.
 pub fn save_phases() -> Vec<(&'static str, f64)> {
     SAVE_PHASES.with(|p| p.borrow().1.clone())
 }

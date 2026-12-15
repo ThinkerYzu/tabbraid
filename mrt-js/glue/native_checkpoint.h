@@ -342,6 +342,66 @@ static bool DebuggerGlobal_nativeClass(JSContext* cx, unsigned argc, JS::Value* 
   return true;
 }
 
+// plainObjectData(object) in the debugger global (task 1868e): a page's plain object (class Object)
+// or array, not a proxy, whose own properties are all string-keyed data properties, read in one call:
+// [prototype, extensible, then for each own property in the order the Debugger lists them: name,
+// flags (1 writable, 2 enumerable, 4 configurable), value], wrapped into the caller's compartment.
+// Null for any other object, or one with a symbol key, a private name or an accessor: the writer reads
+// those through the Debugger (src/checkpoint/capture.js). Only an ordinary object's own descriptors
+// are read: no page code runs. Saves a large page's records the dozen Debugger calls each takes.
+static bool DebuggerGlobal_plainObjectData(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setNull();
+  JS::RootedObject obj(cx, args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr);
+  if (!obj || js::IsProxy(obj)) return true;
+  JS::RootedVector<JS::Value> out(cx);
+  {
+    JSAutoRealm ar(cx, obj);
+    bool isArray = false;
+    if (JS::GetClass(obj) != js::ObjectClassPtr) {
+      if (!JS::IsArrayObject(cx, obj, &isArray)) return false;
+      if (!isArray) return true;
+    }
+    JS::RootedObject proto(cx);
+    bool extensible = false;
+    if (!JS_GetPrototype(cx, obj, &proto) || !JS_IsExtensible(cx, obj, &extensible)) return false;
+    JS::RootedIdVector ids(cx);
+    if (!js::GetPropertyKeys(cx, obj, JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS | JSITER_PRIVATE, &ids)) return false;
+    if (!out.reserve(2 + 3 * ids.length())) return false;
+    out.infallibleAppend(proto ? JS::ObjectValue(*proto) : JS::NullValue());
+    out.infallibleAppend(JS::BooleanValue(extensible));
+    JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
+    JS::RootedValue key(cx);
+    for (size_t k = 0; k < ids.length(); k++) {
+      JS::RootedId id(cx, ids[k]);
+      if (id.isSymbol()) return true;
+      if (!JS_GetOwnPropertyDescriptorById(cx, obj, id, &desc)) return false;
+      if (desc.isNothing() || desc->isAccessorDescriptor()) return true;
+      if (!JS_IdToValue(cx, id, &key)) return false;
+      if (!key.isString()) {
+        // (an index: its name, as the Debugger gives it)
+        JSString* name = JS::ToString(cx, key);
+        if (!name) return false;
+        key.setString(name);
+      }
+      int flags = (desc->writable() ? 1 : 0) | (desc->enumerable() ? 2 : 0) | (desc->configurable() ? 4 : 0);
+      out.infallibleAppend(key);
+      out.infallibleAppend(JS::Int32Value(flags));
+      out.infallibleAppend(desc->value());
+    }
+  }
+  JS::RootedValue v(cx);
+  for (size_t i = 0; i < out.length(); i++) {
+    v = out[i];
+    if (!JS_WrapValue(cx, &v)) return false;
+    out[i].set(v);
+  }
+  JSObject* list = JS::NewArrayObject(cx, out);
+  if (!list) return false;
+  args.rval().setObject(*list);
+  return true;
+}
+
 // sessionStorageState() in the debugger global: the tab's sessionStorage (task 0f662), page state
 // the runtime keeps per origin (MrtJs::sessionStorage), as [[origin, [[key, value]...]]...] in
 // insertion order. Origins with no items are left out. Reads only.

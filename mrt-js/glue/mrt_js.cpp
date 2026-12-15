@@ -9396,6 +9396,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "checkpointModules", DebuggerGlobal_checkpointModules, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "moduleIndexOf", DebuggerGlobal_moduleIndexOf, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "nativeClass", DebuggerGlobal_nativeClass, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "plainObjectData", DebuggerGlobal_plainObjectData, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "sessionStorageState", DebuggerGlobal_sessionStorageState, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "mutationObservers", DebuggerGlobal_mutationObservers, 0, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "customElementState", DebuggerGlobal_customElementState, 0, 0) ||

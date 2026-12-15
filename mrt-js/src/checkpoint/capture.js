@@ -30,7 +30,7 @@
 // `modules` (its imports and exports, its scope or its exports' values), a namespace is the value
 // ["m", index] and import.meta an object record with `meta`. Since task 06b7b pending promises with
 // their reactions, and promises' resolving functions. Native objects (reflectors, Attrs, events, listener lists, collections...) are read through
-// nativeState (glue/native_checkpoint.h). Returns JSON {graph, bootstrap, counts} or {error} naming
+// nativeState (glue/native_checkpoint.h). Returns a line of JSON {bootstrap, counts, records} and the graph's JSON after it (task 1868e), or {error} naming
 // the first state it cannot save; `counts` is how many objects of each native class it saved.
 //
 // The runtime's own JS state (prelude.js, bridge.js) is checked last, against the fingerprint the
@@ -45,7 +45,7 @@
 // window's session history; a frame window's is in its `frames` entry). An object a JS-written interface made (brands, in
 // prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
 //
-// spec: {types, limits, task, tasks, staging, loading, locks, driverTask (refusals for good, task 30f05), preserved: [node IDs], runtime: {files, rules, interfaces}}
+// spec: {types, limits, task, tasks, staging, loading, locks, driverTask (refusals for good, task 30f05), preserved: [node IDs], runtime: {files, rules, interfaces}, plainNative (task 1868e: plain objects and arrays read by plainObjectData)}
 // baseline: what checkpoint::prepare recorded ({names, lexicals, hashes})
 // runtimeBaseline: the baseline's runtime fingerprint (runtime.js tags)
 // bootstrapTable, runtimeState: the functions in bootstrap.js and runtime.js
@@ -67,7 +67,11 @@
     }
   } }))(globalThis.Reflect.parse);
   try {
-    const text = JSON.stringify(capture());
+    // (task 1868e) a line of the rest ({bootstrap, counts, records: the graph's record count}), then
+    // the graph, which the writer puts into the image as this text: it reads only the first line
+    const { graph, ...rest } = capture();
+    rest.records = graph.records.length;
+    const text = JSON.stringify(rest) + "\n" + JSON.stringify(graph);
     // (task 602f2) A lone surrogate anywhere else (a property key, a name, a source) is escaped by
     // JSON.stringify, and the image's JSON parser refuses the escape: refused here by name, for good.
     if (/(?:^|[^\\])(?:\\\\)*\\ud[89a-f]/.test(text)) throw new Error("lone surrogate in a key, name or source");
@@ -503,6 +507,9 @@
       // (task 64af4) its frames whose documents run in other runtimes, and its proxies of their windows
       realm.remote = { frames: hook("remoteFrameState"), targets: hook("remoteWindowTargets"), window: hook("remoteWindow"),
         target: hook("remoteWindowTarget"), roots: hook("rootWindowState") };
+      // (task 80601) its compression streams' state; looked up once per walk (task 1868e: no page code
+      // runs during it), not once per plain object
+      realm.compressionState = hook("compressionState");
     }
     const portHooks = realms[0].ports;
     const portStateObjects = new Set();
@@ -661,13 +668,15 @@
       if (nodeIds.has(object)) return ["r", nodeRecord(nodeIds.get(object), object)];
       // a window (task 5da5c: a frame's too, through its WindowProxy): its realm's path
       if (realmByGlobal.has(object)) return windowValue(realmByGlobal.get(object).index);
-      if (object.class === "Window" || object.class === "Proxy") {
+      // (task 1868e: each read once, for the many objects of a large page)
+      const cls = object.class, isProxy = object.isProxy;
+      if (cls === "Window" || cls === "Proxy") {
         const native = nativeOf(object);
         if (native && native.kind === "window") return windowValue(native.realm);
       }
       // (task 64af4) a window's proxy of a window of another runtime (a frame's, by the driver's id,
       // or "parent", a frame runtime's embedder): made again by that window's bridge.js
-      if (object.isProxy) {
+      if (isProxy) {
         const hooks = realmOf(object).remote;
         const target = hooks && hooks.target ? hooks.target(object.unsafeDereference()) : undefined;
         if (target !== undefined) {
@@ -684,7 +693,7 @@
       }
       // (task 64af4) a window's cross-origin view of another window of this runtime: made again by
       // the viewer's bridge.js
-      if (object.isProxy && viewTargetRaw) {
+      if (isProxy && viewTargetRaw) {
         const target = viewTargetRaw(object.unsafeDereference());
         if (target !== undefined) {
           const index = checkpointRealmOf(target);
@@ -701,7 +710,7 @@
       }
       // (task 64af4) a wrapper in one window's compartment of another window's object: that object,
       // which the engine wraps again when the restored reference crosses
-      if (!object.isProxy) {
+      if (!isProxy) {
         const unwrapped = object.unwrap();
         if (unwrapped && unwrapped !== object) return value(unwrapped);
       }
@@ -711,13 +720,13 @@
       // a module's namespace (task 1db3e): that of the module made again
       if (namespaceIndex.has(object)) return ["m", namespaceIndex.get(object)];
       // (a list or declaration is a native proxy, which the Debugger reports by its target's class)
-      const listClass = object.isProxy || object.class === "Object" ? nativeClass(object.unsafeDereference()) : null;
+      const listClass = isProxy || cls === "Object" ? nativeClass(object.unsafeDereference()) : null;
       const id = add(null);
       ids.set(object, id);
       const realm = realmOf(object);
       // (a scripted Proxy, task a6bb2: its target and handler, never its traps)
       records[id] = listClass in types.lists ? collectionRecord(object, listClass) :
-        object.isProxy ? proxyRecord(object) : record(object, realm);
+        isProxy ? proxyRecord(object) : record(object, realm, cls);
       // (task 5da5c) the window whose realm makes it again, when not the page's
       if (realm.index) records[id].realm = realm.index;
       return ["r", id];
@@ -728,26 +737,98 @@
     // configurable data properties with string names names a shape (prototype, extensibility, names)
     // shared with the objects that have the same, and keeps only its values ("data"). A dense array
     // (indices 0 to length - 1, no other index) keeps its elements as a list ("elements"). The
-    // loader checks both and gives the records their full form again (restore.js).
+    // loader checks both and gives the records their full form again (restore.js). Since task 1868e
+    // a record plainCommon made has its properties as `names`, `values` and `flags` (null when every
+    // one is 7) until here, which gives it its shape, its elements or its `props`.
     function compact(records) {
       const shapes = [], shapeIds = new Map();
-      const plainField = new Set(["type", "proto", "extensible", "props", "realm"]);
       const dataProperty = p => typeof p[0] === "string" && p[1] === "d" && p[3] === 7;
-      for (const record of records) {
-        if (record.type === types.object && record.proto[0] !== "d" && Object.keys(record).every(k => plainField.has(k)) &&
-            record.props.every(dataProperty)) {
-          const shape = [record.proto, record.extensible, record.props.map(p => p[0])];
-          const key = JSON.stringify(shape);
-          let id = shapeIds.get(key);
-          if (id === undefined) {
-            id = shapes.push(shape) - 1;
-            shapeIds.set(key, id);
+      // (task 1868e) a shape is found by a string key made without JSON.stringify (names are
+      // length-prefixed, so no two lists share one), or as the last shape of the same prototype
+      const protoKeys = new Map(), lastShapes = new Map();
+      const protoKey = proto => {
+        if (proto[0] === "r") return "r" + proto[1];
+        if (proto[0] !== "i" || proto.length > 3) return "x" + JSON.stringify(proto);
+        // (a path's array is its bootstrap table entry's, the same for every record that names it)
+        let key = protoKeys.get(proto[1]);
+        if (key === undefined) protoKeys.set(proto[1], key = "i" + JSON.stringify(proto[1]));
+        return proto.length > 2 ? key + "@" + proto[2] : key;
+      };
+      const shapeOf = (proto, extensible, n, nameAt) => {
+        const base = protoKey(proto) + (extensible ? "|e" : "|s");
+        let id = lastShapes.get(base);
+        if (id !== undefined) {
+          const names = shapes[id][2];
+          let same = names.length === n;
+          for (let j = 0; same && j < n; j++) same = names[j] === nameAt(j);
+          if (same) return id;
+        }
+        let key = base + n;
+        for (let j = 0; j < n; j++) key += "|" + nameAt(j).length + ":" + nameAt(j);
+        id = shapeIds.get(key);
+        if (id === undefined) {
+          id = shapes.push([proto, extensible, Array.from({ length: n }, (_, j) => nameAt(j))]) - 1;
+          shapeIds.set(key, id);
+        }
+        lastShapes.set(base, id);
+        return id;
+      };
+      // only these fields: no stamp, channel, compression, brand or other native part
+      const plainFields = (record, fields) => {
+        for (const k in record) if (!fields.has(k)) return false;
+        return true;
+      };
+      const propsFields = new Set(["type", "proto", "extensible", "props", "realm"]);
+      const listFields = new Set(["type", "proto", "extensible", "names", "values", "flags", "realm"]);
+      const shaped = (record, shape, data) => record.realm === undefined ? { type: record.type, shape, data } :
+        { type: record.type, shape, data, realm: record.realm };
+      // a plainCommon record's `props`, and the record without its lists
+      const toProps = record => {
+        const { names, values, flags } = record;
+        record.props = names.map((name, j) => [name, "d", values[j], flags ? flags[j] : 7]);
+        delete record.names;
+        delete record.values;
+        delete record.flags;
+      };
+      for (let i = 0; i < records.length; i++) {
+        const record = records[i];
+        if (record.type === types.object && record.names !== undefined) {
+          const { names, values } = record;
+          if (record.flags !== null || !plainFields(record, listFields)) {
+            toProps(record);
+            continue;
           }
-          record.shape = id;
-          record.data = record.props.map(p => p[2]);
-          delete record.proto;
-          delete record.extensible;
-          delete record.props;
+          records[i] = shaped(record, shapeOf(record.proto, record.extensible, names.length, j => names[j]), values);
+        } else if (record.type === types.object) {
+          const { proto, props } = record;
+          if (proto[0] === "d" || !plainFields(record, propsFields) || !props.every(dataProperty)) continue;
+          const data = props.map(p => p[2]);
+          records[i] = shaped(record, shapeOf(proto, record.extensible, props.length, j => props[j][0]), data);
+        } else if (record.type === types.array && record.names !== undefined) {
+          const { names, values, flags } = record;
+          const at = names.indexOf("length");
+          const length = at < 0 ? undefined : values[at];
+          const n = length && length[0] === "n" && typeof length[1] === "number" ? length[1] : 0;
+          const elements = new Array(n), rest = [];
+          let count = 0, dense = n > 0;
+          for (let j = 0; dense && j < names.length; j++) {
+            if (arrayIndex(names[j])) {
+              if ((flags ? flags[j] : 7) !== 7) dense = false;
+              elements[Number(names[j])] = values[j];
+              count++;
+            } else {
+              rest.push([names[j], "d", values[j], flags ? flags[j] : 7]);
+            }
+          }
+          if (!dense || count !== n) {
+            toProps(record);
+            continue;
+          }
+          delete record.names;
+          delete record.values;
+          delete record.flags;
+          record.elements = elements;
+          record.props = rest;
         } else if (record.type === types.array) {
           const length = record.props.find(p => p[0] === "length");
           const n = length && length[1] === "d" && length[2][0] === "n" && typeof length[2][1] === "number" ? length[2][1] : 0;
@@ -771,10 +852,10 @@
     // `skip` filters names a native record owns (an event's isTrusted).
     // A symbol key (task a6bb2) is its symbol's value; the key of a native object's listener list is
     // the list record's, not a property.
-    function properties(object, native, skip) {
-      const names = object.getOwnPropertyNames().filter(name => !skip || !skip(object, name));
+    function properties(object, native, skip, ownSymbols = object.getOwnPropertySymbols()) {
+      const names = skip ? object.getOwnPropertyNames().filter(name => !skip(object, name)) : object.getOwnPropertyNames();
       const key = native && native.listeners ? native.listenersKey : undefined;
-      const symbols = object.getOwnPropertySymbols().filter(symbol => {
+      const symbols = ownSymbols.filter(symbol => {
         if (symbol !== key) return true;
         const desc = object.getOwnPropertyDescriptor(symbol);
         if (!(desc.value instanceof Debugger.Object) || desc.value.class !== "ListenerList") throw new Error("listener list key");
@@ -795,7 +876,13 @@
 
     // A native object's prototype is ["d"] when it is the one the loader's maker gives it, which
     // may have no path (an interface without a global name).
-    function common(object, type, native, skip) {
+    function common(object, type, native, skip, symbols) {
+      // (task 1868e) a plain object or array of data properties only: read by one native call, not
+      // the dozen Debugger calls below (most records of a large page's data are such)
+      if (spec.plainNative && !native && !skip && (type === types.object || type === types.array) && !(symbols && symbols.length)) {
+        const data = plainObjectData(object.unsafeDereference());
+        if (data) return plainCommon(object, type, data);
+      }
       // (a page's private fields and methods are saved for a plain object only, which its classes
       // stamp again: task ad7a0; the runtime's makers make their own again: a Blob's bytes, a branded
       // object's)
@@ -803,7 +890,31 @@
         throw later("private field or method of an object no class made");
       }
       const proto = native && native.defaultProto && object.proto === debuggee(native.defaultProto) ? ["d"] : value(object.proto);
-      return { type, proto, extensible: object.isExtensible(), props: properties(object, native, skip) };
+      return { type, proto, extensible: object.isExtensible(), props: properties(object, native, skip, symbols) };
+    }
+
+    // The record common() makes, from plainObjectData's [prototype, extensible, (name, flags,
+    // value)...]: what the Debugger's reads give, with the properties as lists until compact().
+    function plainCommon(object, type, data) {
+      // (an object by Object(v) === v, not typeof: document.all's is "undefined")
+      const made = v => Object(v) === v ? object.makeDebuggeeValue(v) : v;
+      const proto = value(made(data[0]));
+      const n = (data.length - 2) / 3;
+      if (n > limits.objectProperties) throw new Error("too many properties");
+      const names = new Array(n), values = new Array(n);
+      let flags = null;
+      for (let i = 0, j = 2; i < n; i++, j += 3) {
+        const name = data[j];
+        if (name.length > limits.name) throw new Error("property name too long");
+        names[i] = name;
+        values[i] = value(made(data[j + 2]));
+        if (data[j + 1] !== 7) {
+          if (!flags) flags = new Array(n).fill(7);
+          flags[i] = data[j + 1];
+        }
+      }
+      // (compact() gives it its shape, elements or props)
+      return { type, proto, extensible: data[1], names, values, flags };
     }
 
     // A native object's record: its JS side (prototype, extensibility, own properties) and the
@@ -875,31 +986,31 @@
 
     // A plain object: page data, or an object a JS-written interface made (branded), saved only if
     // its interface's rule says so, with its brand and its listener list (an EventTarget's).
-    function objectRecord(object, nativeTarget = false) {
+    function objectRecord(object, nativeTarget = false, realm = realmOf(object)) {
       // a module's import.meta (task 1db3e): the made module's, with the page's own properties
       if (metaIndex.has(object)) return metaRecord(object, metaIndex.get(object));
       // a Blob or File (task e39c6), whose bytes are in a private field: bridge.js's blobState
       const blob = blobStateRaw ? blobStateRaw(object.unsafeDereference()) : null;
       if (blob !== null) return blobRecord(object, blob);
       const brand = brandOf(object);
-      const native = nativeTarget || object.getOwnPropertySymbols().length ? nativeOf(object) : null;
+      const symbols = object.getOwnPropertySymbols();
+      const native = nativeTarget || symbols.length ? nativeOf(object) : null;
       if (brand === undefined) {
         if (native && native.listeners) throw later("listener list of an object no EventTarget made");
-        const result = common(object, types.object);
+        const result = common(object, types.object, null, null, symbols);
         // (task ad7a0) an instance of classes with private elements: stamped again by them
         const stamp = stampOf(object);
         if (stamp) result.stamp = stamp;
         // a MessageChannel (task 5da5c): its two ports, which its window's bridge.js keeps for it
-        const hooks = realmOf(object).ports;
+        const hooks = realm.ports;
         const ports = hooks.channel ? hooks.channel(object.unsafeDereference()) : null;
         if (ports) result.channel = [value(debuggee(ports[0])), value(debuggee(ports[1]))];
         // a CompressionStream or DecompressionStream (task 80601): one whose streams were never read is
         // made again by its constructor from its format and direction; (task 11b1a) one whose streams
         // the page read is made over its TransformStream, saved as any (its codec is checked there)
-        const mrt = own(realmOf(object).global, "__mrt");
-        const stateOf = mrt instanceof Debugger.Object ? own(mrt, "compressionState") : undefined;
-        if (stateOf instanceof Debugger.Object && stateOf.callable && stateOf.script && isRuntimeScript(stateOf.script)) {
-          const st = stateOf.unsafeDereference()(object.unsafeDereference());
+        const stateOf = realm.compressionState;
+        if (stateOf) {
+          const st = stateOf(object.unsafeDereference());
           if (st !== null && st[0] === "codec") {
             // (task 11b1a) a compression TransformStream: its codec, a native object, cannot be made
             // again once it took input it has not flushed (zlib's and Brotli's state is not exportable).
@@ -1037,9 +1148,25 @@
     // constructs it with; null for none. Its private names (the engine lists an instance's base class
     // first, each class's accessors before its fields) must be those classes' instance elements.
     const privateClasses = new Map();
+    // (task 1868e) each prototype's chain of such classes, found once: the many objects of a large
+    // page share a few prototypes, and no page code runs during the walk to change them
+    const chains = new Map();
     function stampOf(object) {
+      const proto = object.proto;
+      let chain = chains.get(proto);
+      if (chain === undefined) chains.set(proto, chain = classChain(proto));
+      return chain.length ? stampWith(object, chain) : unstamped(object);
+    }
+    // An object no class with private elements made: it has no private names.
+    function unstamped(object) {
+      if (object.getOwnPrivateProperties().length) throw later("private field or method of a class not on its prototype chain");
+      return null;
+    }
+    // The classes with private elements on the chain from `proto`, base-most first, each with its
+    // private elements: [[constructor, privates]...].
+    function classChain(proto) {
       const chain = [];
-      for (let p = object.proto; p instanceof Debugger.Object; p = p.proto) {
+      for (let p = proto; p instanceof Debugger.Object; p = p.proto) {
         const desc = p.getOwnPropertyDescriptor("constructor");
         const ctor = desc && desc.value;
         if (!(ctor instanceof Debugger.Object) || !ctor.isClassConstructor || !ctor.script || isRuntimeScript(ctor.script) ||
@@ -1052,11 +1179,10 @@
         }
         if (privateClasses.get(ctor)) chain.unshift([ctor, privateClasses.get(ctor)]);
       }
+      return chain;
+    }
+    function stampWith(object, chain) {
       const names = object.getOwnPrivateProperties();
-      if (!chain.length) {
-        if (names.length) throw later("private field or method of a class not on its prototype chain");
-        return null;
-      }
       // (no instance: a subclass's prototype object, or one made by Object.create, has none of its
       // classes' private names; one whose classes have only private methods shows none, and is taken
       // as an instance unless it is a class's prototype object)
@@ -1121,9 +1247,9 @@
       return Object.assign(common(object, types.object), { arguments: mapped });
     }
 
-    function record(object, realm) {
-      switch (object.class) {
-      case "Object": return objectRecord(object);
+    function record(object, realm, cls = object.class) {
+      switch (cls) {
+      case "Object": return objectRecord(object, false, realm);
       case "Array": return common(object, types.array);
       case "Arguments": return argumentsRecord(object);
       case "Function": return functionRecord(object, realm);

@@ -347,6 +347,16 @@ class Runtime:
                 return {k: round(v, 1) if isinstance(v, float) else v for k, v in phases.items()}
         return None
 
+    def save_phases(self):
+        """(task 1868e) The last save's phases in ms, from realsite's `save phases` line (each
+        phase's own time, not cumulative); None without the line."""
+        self.stderr_file.seek(0)
+        found = None
+        for line in self.stderr_file.read().splitlines():
+            if line.startswith("realsite: save phases "):
+                found = json.loads(line.split("realsite: save phases ", 1)[1])
+        return found and {k: round(v, 1) for k, v in found.items()}
+
     def tail(self, n=3000):
         self.stderr_file.seek(0)
         return self.stderr_file.read()[-n:]
@@ -613,6 +623,7 @@ def measure_once(page, image):
         rt.settle(5)
         visible = private_kib(rt.p.pid)
         pause, report = rt.checkpoint(image)
+        save_phases = rt.save_phases() or {}
     finally:
         rt.stop()
     rt = page.run(restore=image)
@@ -624,6 +635,7 @@ def measure_once(page, image):
         sample["checkpoint"] = {"source_private_kib": visible, "save_pause_ms": round(pause, 1), "image_bytes": report.get("bytes"),
                                 "records": report.get("records"), "spawn_to_ready_ms": round(first, 1), "spawn_to_input_ms": round(to_input, 1),
                                 "restored_private_kib": private_kib(rt.p.pid), "restored_peak_rss_kib": status_kib(rt.p.pid, "VmHWM")}
+        sample["checkpoint"].update({"save_" + k + "_ms": v for k, v in save_phases.items()})
         phases = rt.restore_phases() or {}
         sample["checkpoint"].update({"restore_" + k.removesuffix("_ms") + "_ms": v for k, v in phases.items() if not k.endswith("_kib")})
         # (task 0dc13) the peak resident size as each phase closed
