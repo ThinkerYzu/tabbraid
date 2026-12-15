@@ -1,9 +1,9 @@
 diff --git a/js/public/experimental/HeapImage.h b/js/public/experimental/HeapImage.h
 new file mode 100644
-index 000000000000..2885827528d3
+index 000000000000..be93f9b19abc
 --- /dev/null
 +++ b/js/public/experimental/HeapImage.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -40,8 +40,9 @@ index 000000000000..2885827528d3
 +namespace HeapImage {
 +
 +// The image format's version; the image also records the layout constants it
-+// depends on, so another layout is refused by name.
-+constexpr uint32_t FormatVersion = 1;
++// depends on, so another layout is refused by name. (2, TabBraid 2f8a2: cells
++// and their words in a compact, variable-length form)
++constexpr uint32_t FormatVersion = 2;
 +// A candidate that is not in the image.
 +constexpr uint32_t NotAdmitted = UINT32_MAX;
 +
@@ -143,10 +144,10 @@ index 0a62964f3392..d1e1dcf63cc7 100644
      "../public/experimental/JSStencil.h",
 diff --git a/js/src/vm/HeapImage.cpp b/js/src/vm/HeapImage.cpp
 new file mode 100644
-index 000000000000..1fc5f41e367c
+index 000000000000..70cab90a780a
 --- /dev/null
 +++ b/js/src/vm/HeapImage.cpp
-@@ -0,0 +1,1186 @@
+@@ -0,0 +1,1355 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -168,20 +169,38 @@ index 000000000000..1fc5f41e367c
 +//   shapes     u32 n, then per shape u8 class (0 plain, 1 array), u8 fixed
 +//              slots, u32 object flags, u32 key count, the keys' string
 +//              indices in slot order
-+//   cells      u32 n, then per cell u8 alloc kind, u8 elements form (0 none,
-+//              1 fixed, 2 buffer), u32 shape index, and
-+//                plain object: u32 slot span, slot span words
-+//                array:        u32 capacity, u32 length, length words
++//   cells      var n, then per cell var shape index, and
++//                plain object: its slot span words (the span and the alloc
++//                              kind follow from the shape's keys and fixed
++//                              slots)
++//                array:        u8 elements form (1 fixed, 2 buffer), var
++//                              capacity, var length, then length words
 +//
-+// A word is copied unless it is an object Value: its payload is then the
-+// target's cell index, and the loader writes the restored cell's address.
-+// Every other GC-thing tag is refused, so no copied word can be a pointer the
-+// loader did not write. Shapes are not copied: the loader makes each one in
++// `var` is unsigned LEB128 (7 bits a byte, low first), at most 5 bytes. A
++// word is a tag byte and its payload (format 2, TabBraid task 2f8a2):
++//
++//   0 undefined, 1 null, 2 false, 3 true: no payload
++//   4 int32: var zigzag(value - previous), where previous is the last int32
++//     of the same column, 0 at first. A plain object's column is its slot
++//     in every cell of its shape; an array's column is its own elements.
++//   5 object: var zigzag(cell index - previous), where previous is the last
++//     object word's cell index in the whole section, 0 at first
++//   8 + k (k = 0 to 8) double: the k high bytes of its bits, highest first;
++//     the low 8 - k bytes are zero. Only the canonical NaN.
++//
++// So the sequential ids, small integers and short-mantissa doubles of a data
++// model cost one to five bytes a word, not eight.
++//
++// A word decodes to a JS::Value's bits, except an object word, whose cell
++// index the loader turns into the restored cell's address. There is no tag
++// for any other GC thing, so no word can be a pointer the loader did not
++// write. Shapes are not copied: the loader makes each one in
 +// this process through an ordinary template object, then compares it with
 +// the entry.
 +
 +#include "js/experimental/HeapImage.h"
 +
++#include "mozilla/Casting.h"
 +#include "mozilla/EndianUtils.h"
 +#include "mozilla/FloatingPoint.h"
 +#include "mozilla/TimeStamp.h"
@@ -231,6 +250,23 @@ index 000000000000..1fc5f41e367c
 +static constexpr uint8_t ElementsNone = 0;
 +static constexpr uint8_t ElementsFixed = 1;
 +static constexpr uint8_t ElementsBuffer = 2;
++
++// Word tags (format 2), above.
++static constexpr uint8_t TagUndefined = 0;
++static constexpr uint8_t TagNull = 1;
++static constexpr uint8_t TagFalse = 2;
++static constexpr uint8_t TagTrue = 3;
++static constexpr uint8_t TagInt32 = 4;
++static constexpr uint8_t TagObject = 5;
++static constexpr uint8_t TagDouble = 8;  // 8 + the bytes that follow, 0 to 8
++static constexpr unsigned MaxVarBytes = 5;
++
++static uint64_t ZigZag(int64_t v) {
++  return (uint64_t(v) << 1) ^ uint64_t(v >> 63);
++}
++static int64_t UnZigZag(uint64_t v) {
++  return int64_t(v >> 1) ^ -int64_t(v & 1);
++}
 +
 +// The object flags a shape may have, here and in the image: an array's shape
 +// always has HasNonWritableOrAccessorPropExclProto, for its length.
@@ -320,6 +356,15 @@ index 000000000000..1fc5f41e367c
 +    uint8_t b[8];
 +    mozilla::LittleEndian::writeUint64(b, v);
 +    bytes(b, 8);
++  }
++  void var(uint64_t v) {
++    uint8_t b[10];
++    size_t n = 0;
++    do {
++      b[n++] = uint8_t(v & 0x7f) | (v >= 0x80 ? 0x80 : 0);
++      v >>= 7;
++    } while (v);
++    bytes(b, n);
 +  }
 +};
 +
@@ -584,15 +629,37 @@ index 000000000000..1fc5f41e367c
 +      }
 +    }
 +  }
-+  auto word = [&](const Value& v) -> uint64_t {
++  // A word in format 2's compact form: `column` is its column's last int32,
++  // `lastObject` the section's last object word's cell index.
++  uint32_t lastObject = 0;
++  auto word = [&](Writer& w, const Value& v, int32_t& column) {
 +    if (v.isObject()) {
-+      uint32_t target = index.lookup(&v.toObject())->value();
-+      return ObjectTagBits | uint64_t(cellOf[target]);
++      uint32_t target = cellOf[index.lookup(&v.toObject())->value()];
++      w.u8(TagObject);
++      w.var(ZigZag(int64_t(target) - int64_t(lastObject)));
++      lastObject = target;
++    } else if (v.isInt32()) {
++      w.u8(TagInt32);
++      w.var(ZigZag(int64_t(v.toInt32()) - int64_t(column)));
++      column = v.toInt32();
++    } else if (v.isDouble()) {
++      uint64_t bits = JS::CanonicalizedDoubleValue(v.toDouble()).asRawBits();
++      unsigned k = 8;
++      while (k > 0 && (bits & ((uint64_t(0xff) << (8 * (8 - k))))) == 0) {
++        k--;
++      }
++      w.u8(uint8_t(TagDouble + k));
++      for (unsigned i = 0; i < k; i++) {
++        w.u8(uint8_t(bits >> (56 - 8 * i)));
++      }
++    } else if (v.isBoolean()) {
++      w.u8(v.toBoolean() ? TagTrue : TagFalse);
++    } else if (v.isNull()) {
++      w.u8(TagNull);
++    } else {
++      MOZ_ASSERT(v.isUndefined());
++      w.u8(TagUndefined);
 +    }
-+    if (v.isDouble()) {
-+      return JS::CanonicalizedDoubleValue(v.toDouble()).asRawBits();
-+    }
-+    return v.asRawBits();
 +  };
 +
 +  // 4. Emit.
@@ -622,37 +689,39 @@ index 000000000000..1fc5f41e367c
 +      w.u32(k);
 +    }
 +  }
-+  w.u32(cells);
++  // each used shape's columns: the last int32 of each slot
++  Vector<Vector<int32_t, 8, SystemAllocPolicy>, 0, SystemAllocPolicy> columns;
++  if (!columns.resize(usedShapes.length())) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  for (size_t u = 0; u < usedShapes.length(); u++) {
++    if (!columns[u].appendN(0, shapeTable[usedShapes[u]].keys.length())) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++  }
++  w.var(cells);
 +  for (size_t i = 0; i < n; i++) {
 +    if (!admitted[i]) {
 +      continue;
 +    }
 +    NativeObject* obj = &objects[i]->as<NativeObject>();
 +    uint32_t shape = uint32_t(shapeIndex[shapeOf[i]]);
++    w.var(shape);
 +    if (obj->is<PlainObject>()) {
-+      uint32_t nfixed = obj->numFixedSlots();
-+      w.u8(uint8_t(gc::GetGCObjectKind(nfixed)));
-+      w.u8(ElementsNone);
-+      w.u32(shape);
-+      w.u32(obj->slotSpan());
++      MOZ_ASSERT(obj->slotSpan() == columns[shape].length());
 +      for (uint32_t s = 0; s < obj->slotSpan(); s++) {
-+        w.u64(word(obj->getSlot(s)));
++        word(w, obj->getSlot(s), columns[shape][s]);
 +      }
 +    } else {
 +      uint32_t length = obj->getDenseInitializedLength();
-+      uint32_t cap = obj->getDenseCapacity();
-+      if (obj->hasDynamicElements()) {
-+        w.u8(uint8_t(gc::AllocKind::OBJECT4));
-+        w.u8(ElementsBuffer);
-+      } else {
-+        w.u8(uint8_t(gc::GetGCObjectKind(cap + 2)));
-+        w.u8(ElementsFixed);
-+      }
-+      w.u32(shape);
-+      w.u32(cap);
-+      w.u32(length);
++      w.u8(obj->hasDynamicElements() ? ElementsBuffer : ElementsFixed);
++      w.var(obj->getDenseCapacity());
++      w.var(length);
++      int32_t column = 0;
 +      for (uint32_t e = 0; e < length; e++) {
-+        w.u64(word(obj->getDenseElement(e)));
++        word(w, obj->getDenseElement(e), column);
 +      }
 +    }
 +  }
@@ -711,6 +780,30 @@ index 000000000000..1fc5f41e367c
 +    p_ += 4;
 +    return true;
 +  }
++  // An unsigned LEB128 of at most MaxVarBytes bytes.
++  bool var(uint64_t* v) {
++    uint64_t result = 0;
++    for (unsigned i = 0; i < MaxVarBytes; i++) {
++      if (left() < 1) {
++        return false;
++      }
++      uint8_t b = *p_++;
++      result |= uint64_t(b & 0x7f) << (7 * i);
++      if (!(b & 0x80)) {
++        *v = result;
++        return true;
++      }
++    }
++    return false;
++  }
++  bool var32(uint32_t* v) {
++    uint64_t wide;
++    if (!var(&wide) || wide > UINT32_MAX) {
++      return false;
++    }
++    *v = uint32_t(wide);
++    return true;
++  }
 +};
 +
 +struct ReadShape {
@@ -727,8 +820,88 @@ index 000000000000..1fc5f41e367c
 +  uint32_t shape;
 +  uint32_t capacity;  // arrays
 +  uint32_t count;     // slot span or length
-+  const uint8_t* words;
++  const uint8_t* words;  // the first word's tag
 +};
++
++// The decoding state of format 2's words: each plain shape's columns (the
++// last int32 of each slot) and the last object word's cell index.
++struct WordState {
++  Vector<Vector<int32_t, 8, SystemAllocPolicy>, 0, SystemAllocPolicy> columns;
++  uint32_t lastObject = 0;
++};
++
++// Decode one word into `bits` (a Value's bits, or the object tag and a cell
++// index below `cells`), updating `column` and the state; false if the bytes
++// are not a valid word. The check pass and the write pass both decode every
++// word, in the same order from the same state.
++bool DecodeWord(Reader& r, int32_t& column, WordState& state, uint32_t cells,
++                uint64_t* bits) {
++  uint8_t tag;
++  if (!r.u8(&tag)) {
++    return false;
++  }
++  switch (tag) {
++    case TagUndefined:
++      *bits = JS::UndefinedValue().asRawBits();
++      return true;
++    case TagNull:
++      *bits = JS::NullValue().asRawBits();
++      return true;
++    case TagFalse:
++      *bits = JS::FalseValue().asRawBits();
++      return true;
++    case TagTrue:
++      *bits = JS::TrueValue().asRawBits();
++      return true;
++    case TagInt32: {
++      uint64_t delta;
++      if (!r.var(&delta)) {
++        return false;
++      }
++      int64_t value = int64_t(column) + UnZigZag(delta);
++      if (value < INT32_MIN || value > INT32_MAX) {
++        return false;
++      }
++      column = int32_t(value);
++      *bits = JS::Int32Value(column).asRawBits();
++      return true;
++    }
++    case TagObject: {
++      uint64_t delta;
++      if (!r.var(&delta)) {
++        return false;
++      }
++      int64_t target = int64_t(state.lastObject) + UnZigZag(delta);
++      if (target < 0 || target >= int64_t(cells)) {
++        return false;
++      }
++      state.lastObject = uint32_t(target);
++      *bits = ObjectTagBits | uint64_t(target);
++      return true;
++    }
++    default:
++      break;
++  }
++  if (tag < TagDouble || tag > TagDouble + 8) {
++    return false;  // no tag for strings, symbols, BigInts or other GC things
++  }
++  unsigned k = tag - TagDouble;
++  if (r.left() < k) {
++    return false;
++  }
++  uint64_t raw = 0;
++  for (unsigned i = 0; i < k; i++) {
++    uint8_t b;
++    r.u8(&b);
++    raw |= uint64_t(b) << (56 - 8 * i);
++  }
++  double d = mozilla::BitwiseCast<double>(raw);
++  if (std::isnan(d) && raw != JS::CanonicalizedDoubleValue(d).asRawBits()) {
++    return false;
++  }
++  *bits = JS::DoubleValue(d).asRawBits();
++  return true;
++}
 +
 +bool Refuse(JSContext* cx, const char* what, const char* detail) {
 +  JS_ReportErrorASCII(cx, "%s heap image: %s", what, detail);
@@ -736,33 +909,6 @@ index 000000000000..1fc5f41e367c
 +}
 +bool Invalid(JSContext* cx, const char* detail) {
 +  return Refuse(cx, "invalid", detail);
-+}
-+
-+// Whether a word may be copied, or names a cell below `cells`.
-+bool CheckWord(uint64_t bits, uint32_t cells) {
-+  JS::Value v = JS::Value::fromRawBits(bits);
-+  if (v.isDouble()) {
-+    double d = v.toDouble();
-+    return !std::isnan(d) ||
-+           bits == JS::CanonicalizedDoubleValue(d).asRawBits();
-+  }
-+  if (v.isInt32()) {
-+    return JS::Int32Value(v.toInt32()).asRawBits() == bits;
-+  }
-+  if (v.isBoolean()) {
-+    return bits == JS::TrueValue().asRawBits() ||
-+           bits == JS::FalseValue().asRawBits();
-+  }
-+  if (v.isUndefined()) {
-+    return bits == JS::UndefinedValue().asRawBits();
-+  }
-+  if (v.isNull()) {
-+    return bits == JS::NullValue().asRawBits();
-+  }
-+  if ((bits & ~PayloadMask) == ObjectTagBits) {
-+    return (bits & PayloadMask) < cells;
-+  }
-+  return false;  // string, symbol, BigInt, magic, private GC thing
 +}
 +
 +}  // namespace
@@ -874,9 +1020,9 @@ index 000000000000..1fc5f41e367c
 +    shapes.infallibleAppend(s);
 +  }
 +
-+  // --- cells
++  // --- cells, every word decoded and checked
 +  uint32_t cellCount;
-+  if (!r.u32(&cellCount) || cellCount > r.left() / 10) {
++  if (!r.var32(&cellCount) || cellCount > r.left()) {
 +    return Invalid(cx, "cell count");
 +  }
 +  Vector<ReadCell, 0, SystemAllocPolicy> cells;
@@ -884,36 +1030,40 @@ index 000000000000..1fc5f41e367c
 +    ReportOutOfMemory(cx);
 +    return false;
 +  }
++  WordState state;
++  if (!state.columns.resize(shapeCount)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  for (uint32_t i = 0; i < shapeCount; i++) {
++    if (!state.columns[i].appendN(0, shapes[i].keyCount)) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++  }
 +  uint32_t buffers = 0;
 +  for (uint32_t i = 0; i < cellCount; i++) {
 +    ReadCell c;
-+    uint8_t kind;
-+    if (!r.u8(&kind) || !r.u8(&c.form) || !r.u32(&c.shape)) {
++    if (!r.var32(&c.shape)) {
 +      return Invalid(cx, "truncated cell");
-+    }
-+    c.kind = gc::AllocKind(kind);
-+    if (!IsCellKind(c.kind)) {
-+      return Invalid(cx, "cell alloc kind");
 +    }
 +    if (c.shape >= shapeCount) {
 +      return Invalid(cx, "shape index");
 +    }
 +    const ReadShape& s = shapes[c.shape];
-+    uint32_t kindSlots = uint32_t(gc::GetGCKindSlots(c.kind));
 +    if (s.clasp == ClassPlain) {
++      c.kind = gc::GetGCObjectKind(s.nfixed);
++      c.form = ElementsNone;
 +      c.capacity = 0;
-+      if (!r.u32(&c.count)) {
-+        return Invalid(cx, "truncated cell");
-+      }
-+      if (c.form != ElementsNone || kindSlots != s.nfixed ||
-+          c.count != s.keyCount) {
-+        return Invalid(cx, "plain cell kind, form or slot span");
++      c.count = s.keyCount;
++      if (!IsCellKind(c.kind) || gc::GetGCKindSlots(c.kind) != s.nfixed) {
++        return Invalid(cx, "plain cell kind");
 +      }
 +      if (c.count > s.nfixed) {
 +        buffers++;  // dynamic slots
 +      }
 +    } else {
-+      if (!r.u32(&c.capacity) || !r.u32(&c.count)) {
++      if (!r.u8(&c.form) || !r.var32(&c.capacity) || !r.var32(&c.count)) {
 +        return Invalid(cx, "truncated cell");
 +      }
 +      if (c.count > c.capacity ||
@@ -921,27 +1071,33 @@ index 000000000000..1fc5f41e367c
 +        return Invalid(cx, "array length or capacity");
 +      }
 +      if (c.form == ElementsFixed) {
-+        if (kindSlots < ObjectElements::VALUES_PER_HEADER ||
-+            c.capacity != kindSlots - ObjectElements::VALUES_PER_HEADER) {
-+          return Invalid(cx, "fixed elements do not fit the cell");
++        c.kind = gc::GetGCObjectKind(size_t(c.capacity) +
++                                     ObjectElements::VALUES_PER_HEADER);
++        if (!IsCellKind(c.kind) ||
++            gc::GetGCKindSlots(c.kind) !=
++                c.capacity + ObjectElements::VALUES_PER_HEADER) {
++          return Invalid(cx, "fixed elements do not fit a cell");
 +        }
 +      } else if (c.form == ElementsBuffer) {
++        c.kind = gc::AllocKind::OBJECT4;
 +        buffers++;
 +      } else {
 +        return Invalid(cx, "array elements form");
 +      }
 +    }
-+    c.words = r.at();
-+    if (c.count > r.left() / 8) {
++    if (c.count > r.left()) {
 +      return Invalid(cx, "truncated words");
 +    }
++    c.words = r.at();
++    int32_t arrayColumn = 0;
 +    for (uint32_t w = 0; w < c.count; w++) {
-+      if (!CheckWord(mozilla::LittleEndian::readUint64(c.words + 8 * w),
-+                     cellCount)) {
++      int32_t& column =
++          s.clasp == ClassPlain ? state.columns[c.shape][w] : arrayColumn;
++      uint64_t bits;
++      if (!DecodeWord(r, column, state, cellCount, &bits)) {
 +        return Invalid(cx, "value word");
 +      }
 +    }
-+    r.skip(size_t(c.count) * 8);
 +    cells.infallibleAppend(c);
 +  }
 +  if (r.left() != 0) {
@@ -1124,9 +1280,21 @@ index 000000000000..1fc5f41e367c
 +    // carries a cell index (checked above) and becomes that cell's address.
 +    allocated = TimeStamp::Now();
 +    JSObject** table = cellsOut.begin() + base;
-+    auto copy = [&](HeapSlot* dest, const uint8_t* words, uint32_t n) {
++    // the words again, from the state the check pass started with
++    WordState& writeState = state;
++    writeState.lastObject = 0;
++    for (auto& shapeColumns : writeState.columns) {
++      for (int32_t& column : shapeColumns) {
++        column = 0;
++      }
++    }
++    auto copy = [&](Reader& words, HeapSlot* dest, uint32_t n,
++                    int32_t* columns) {
++      int32_t arrayColumn = 0;
 +      for (uint32_t w = 0; w < n; w++) {
-+        uint64_t bits = mozilla::LittleEndian::readUint64(words + 8 * w);
++        uint64_t bits;
++        MOZ_ALWAYS_TRUE(DecodeWord(words, columns ? columns[w] : arrayColumn,
++                                   writeState, cellCount, &bits));
 +        if ((bits & ~PayloadMask) == ObjectTagBits) {
 +          bits = JS::ObjectValue(*table[bits & PayloadMask]).asRawBits();
 +          relocations++;
@@ -1138,19 +1306,21 @@ index 000000000000..1fc5f41e367c
 +      const ReadCell& c = cells[i];
 +      const ReadShape& s = shapes[c.shape];
 +      NativeObject* obj = &table[i]->as<NativeObject>();
++      Reader words(c.words, size_t(bytes + length - c.words));
 +      if (s.clasp == ClassArray) {
 +        HeapSlot* elements = HeapImageAccess::rawElements(obj);
 +        HeapImageAccess::initHeader(
 +            ObjectElements::fromElements(elements),
 +            c.form == ElementsFixed ? ObjectElements::FIXED : 0, c.capacity,
 +            c.count);
-+        copy(elements, c.words, c.count);
++        copy(words, elements, c.count, nullptr);
 +      } else {
++        int32_t* columns = writeState.columns[c.shape].begin();
 +        uint32_t inFixed = c.count < s.nfixed ? c.count : uint32_t(s.nfixed);
-+        copy(HeapImageAccess::fixedSlots(obj), c.words, inFixed);
++        copy(words, HeapImageAccess::fixedSlots(obj), inFixed, columns);
 +        if (c.count > inFixed) {
-+          copy(HeapImageAccess::rawSlots(obj), c.words + 8 * size_t(inFixed),
-+               c.count - inFixed);
++          copy(words, HeapImageAccess::rawSlots(obj), c.count - inFixed,
++               columns + inFixed);
 +        }
 +      }
 +    }

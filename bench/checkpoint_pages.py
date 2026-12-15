@@ -65,6 +65,8 @@ CYCLES = int(os.environ.get("CYCLES", "5"))
 RUNS = int(os.environ.get("RUNS", "5"))
 FLIPS = int(os.environ.get("FLIPS", "40"))
 MEASURE_ONLY = os.environ.get("MEASURE_ONLY") == "1"
+# (task 2f8a2) a directory to copy each measured run's saved image into, as <page>-<binary|heap>.ckpt
+KEEP_IMAGES = os.environ.get("KEEP_IMAGES")
 # (task ef234) realsite saves binary images unless CHECKPOINT_JSON=1 (--checkpoint-json); restore reads
 # both, and the damaged-image cases take either
 BINARY = os.environ.get("CHECKPOINT_JSON") != "1"
@@ -718,6 +720,11 @@ def measure_once(page, image):
         peak_before = status_kib(rt.p.pid, "VmHWM")
         pause, report = rt.checkpoint(image)
         peak_after = status_kib(rt.p.pid, "VmHWM")
+        if KEEP_IMAGES and image.exists():
+            # (task 2f8a2) a copy of the saved image, to compare image sizes and compression afterwards
+            arm = "heap" if os.environ.get("MRT_HEAP_IMAGE") == "1" else "binary"
+            Path(KEEP_IMAGES).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(image, Path(KEEP_IMAGES) / f"{page.name}-{arm}.ckpt")
         save_phases = rt.save_phases() or {}
     finally:
         rt.stop()

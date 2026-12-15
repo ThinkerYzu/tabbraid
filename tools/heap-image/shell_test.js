@@ -240,19 +240,57 @@ if (mode === "refuse") {
     const keys = view.getUint32(at + 6, true);
     at += 10 + keys * 4;
   }
+  // (task 2f8a2, format 2) the cells: var counts, a tag byte and a variable payload per word
+  const varAt = p => { let v = 0, n = 0; for (;;) { const b = good[p + n]; v += (b & 0x7f) * 2 ** (7 * n); n++; if (!(b & 0x80)) return { v, n }; } };
+  const unzigzag = v => (v % 2 ? -(v + 1) / 2 : v / 2);
   const cellsAt = at;
-  at += 4;
+  const cellCount = varAt(at);
+  at += cellCount.n;
   const firstCell = at;
-  const firstShape = view.getUint32(firstCell + 2, true);
-  // the first array cell (the root's store), for its words
-  let arrayCell = -1, wordAt = -1;
-  for (let c = 0, p = firstCell; c < 10; c++) {
-    const shape = view.getUint32(p + 2, true);
-    if (shapeInfo[shape].clasp === 1) { arrayCell = p; wordAt = p + 14; break; }
-    const span = view.getUint32(p + 6, true);
-    p += 10 + span * 8;
+  const firstShape = varAt(firstCell).v;
+  // Walk every word, decoding object indices: the first array cell (the root's store), a one-byte
+  // object payload that some byte value sends out of range, and the NaN double's second byte.
+  let arrayCell = -1, arrayLengthAt = -1, firstWordAt = -1, objectPayloadAt = -1, outOfRange = -1, nanAt = -1;
+  let lastObject = 0;
+  for (let c = 0; c < cellCount.v; c++) {
+    const cellAt = at;
+    const shape = varAt(at);
+    at += shape.n;
+    let words;
+    if (shapeInfo[shape.v].clasp === 1) {
+      const capacity = varAt(at + 1);
+      const length = varAt(at + 1 + capacity.n);
+      if (arrayCell < 0) { arrayCell = cellAt; arrayLengthAt = at + 1 + capacity.n + length.n - 1; }
+      at += 1 + capacity.n + length.n;
+      words = length.v;
+    } else {
+      words = view.getUint32(shapeInfo[shape.v].at + 6, true);
+    }
+    for (let w = 0; w < words; w++) {
+      const tag = good[at];
+      if (firstWordAt < 0 && arrayCell === cellAt) firstWordAt = at;
+      if (tag === 4 || tag === 5) {
+        const payload = varAt(at + 1);
+        if (tag === 5) {
+          if (objectPayloadAt < 0 && payload.n === 1) {
+            for (let b = 0; b < 128; b++) {
+              const target = lastObject + unzigzag(b);
+              if (target < 0 || target >= cellCount.v) { objectPayloadAt = at + 1; outOfRange = b; break; }
+            }
+          }
+          lastObject += unzigzag(payload.v);
+        }
+        at += 1 + payload.n;
+      } else if (tag >= 8) {
+        if (tag === 10 && good[at + 1] === 0x7f && good[at + 2] === 0xf8) nanAt = at + 2;
+        at += 1 + (tag - 8);
+      } else {
+        at += 1;
+      }
+    }
   }
-  check(arrayCell >= 0, "no array cell in the first ten");
+  check(at === good.length, "walk ended at " + at + " of " + good.length);
+  check(arrayCell >= 0 && objectPayloadAt >= 0 && nanAt >= 0, "walk found no array, object word or NaN");
   const cases = [
     ["magic", 0, b => b ^ 1],
     ["version", 8, b => b + 1],
@@ -261,13 +299,14 @@ if (mode === "refuse") {
     ["shape class", shapeInfo[0].at, b => 7],
     ["shape flags", shapeInfo[0].at + 5, b => 0x80],
     ["shape count", shapesAt + 3, b => 0x7f],
-    ["cell count", cellsAt + 3, b => 0x7f],
-    ["cell alloc kind", firstCell, b => 0xfe],
-    ["cell shape index", firstCell + 5, b => 0x7f],
-    ["array length past capacity", arrayCell + 13, b => 0x7f],
+    ["cell count", cellsAt + cellCount.n - 1, b => b - 1],
+    ["cell shape index", firstCell, b => 0x7f],
+    ["array length past capacity", arrayLengthAt, b => 0x7f],
     ["array elements form", arrayCell + 1, b => 0],
-    ["value word: string tag", wordAt + 6, b => 0xfb],
-    ["value word: cell index", wordAt + 3, b => 0x7f],
+    ["value word: string tag", firstWordAt, b => 6],
+    ["value word: double past 8 bytes", firstWordAt, b => 17],
+    ["value word: cell index", objectPayloadAt, b => outOfRange],
+    ["value word: non-canonical NaN", nanAt, b => 0xf9],
     ["trailing byte", good.length, null],
   ];
   let refused = 0;
