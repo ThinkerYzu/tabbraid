@@ -217,6 +217,7 @@ if (mode === "read") {
   if (zealMode) gczeal(0);
   print("READ ok zeal=" + zealMode + " cells=" + stats.cells + " shapes=" + stats.shapes + " buffers=" + stats.buffers +
     " checkMs=" + stats.checkMs.toFixed(2) + " shapesMs=" + stats.shapesMs.toFixed(2) + " installMs=" + stats.installMs.toFixed(2) +
+    " (allocMs=" + stats.allocMs.toFixed(2) + " writeMs=" + stats.writeMs.toFixed(2) + " relocations=" + stats.relocations + ")" +
     " moved=" + moved + (earlier ? " differs-from-earlier-restore" : ""));
   quit(0);
 }

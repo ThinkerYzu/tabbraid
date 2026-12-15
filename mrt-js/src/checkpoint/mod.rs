@@ -2426,8 +2426,11 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
     if let Some(heap) = &image.heap {
         match page.checkpoint_heap_image(heap) {
             Some((cells, stats)) if cells == image.heap_cells => {
-                for (name, value) in ["heap_cells", "heap_buffers", "heap_templates", "heap_check", "heap_shapes", "heap_install"].iter().zip(stats) {
-                    restore_note(*name, value);
+                // (task 363f4) install split into its alloc and write passes, and the relocated words
+                const NAMES: [&str; 9] = ["heap_cells", "heap_buffers", "heap_templates", "heap_check", "heap_shapes",
+                                          "heap_install", "heap_alloc", "heap_write", "heap_relocations"];
+                for (name, value) in NAMES.iter().zip(stats) {
+                    restore_note(name, value);
                 }
             }
             Some(_) => return Err(Error::Rejected("invalid heap image")),

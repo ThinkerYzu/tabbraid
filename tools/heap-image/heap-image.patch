@@ -1,9 +1,9 @@
 diff --git a/js/public/experimental/HeapImage.h b/js/public/experimental/HeapImage.h
 new file mode 100644
-index 000000000000..fdaafaeff4b8
+index 000000000000..2885827528d3
 --- /dev/null
 +++ b/js/public/experimental/HeapImage.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,94 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -60,9 +60,16 @@ index 000000000000..fdaafaeff4b8
 +  uint32_t shapes = 0;
 +  // objects made through the normal creation path: one template per shape
 +  uint32_t templates = 0;
++  // object words rewritten to this process's cell addresses (task 363f4)
++  uint64_t relocations = 0;
 +  double checkMs = 0;
 +  double shapesMs = 0;
++  // allocMs + writeMs (task 363f4): allocMs takes the tenured cells and
++  // buffers from the engine's allocators and leaves them traceable; writeMs
++  // copies the words and relocates the object words
 +  double installMs = 0;
++  double allocMs = 0;
++  double writeMs = 0;
 +};
 +
 +// Write the image of the admitted candidates, in candidate order, to `out`.
@@ -136,10 +143,10 @@ index 0a62964f3392..d1e1dcf63cc7 100644
      "../public/experimental/JSStencil.h",
 diff --git a/js/src/vm/HeapImage.cpp b/js/src/vm/HeapImage.cpp
 new file mode 100644
-index 000000000000..eddf49707908
+index 000000000000..1fc5f41e367c
 --- /dev/null
 +++ b/js/src/vm/HeapImage.cpp
-@@ -0,0 +1,1175 @@
+@@ -0,0 +1,1186 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -1013,6 +1020,8 @@ index 000000000000..eddf49707908
 +    return false;
 +  }
 +  size_t base = cellsOut.length();
++  TimeStamp allocated;
++  uint64_t relocations = 0;
 +  {
 +    gc::AutoSuppressGC suppress(cx);
 +    MOZ_RELEASE_ASSERT(!JS::IsIncrementalGCInProgress(cx));
@@ -1113,12 +1122,14 @@ index 000000000000..eddf49707908
 +    // Write the words: tenured cells naming tenured cells, with no
 +    // incremental marking, need no barriers. A word with the object tag
 +    // carries a cell index (checked above) and becomes that cell's address.
++    allocated = TimeStamp::Now();
 +    JSObject** table = cellsOut.begin() + base;
 +    auto copy = [&](HeapSlot* dest, const uint8_t* words, uint32_t n) {
 +      for (uint32_t w = 0; w < n; w++) {
 +        uint64_t bits = mozilla::LittleEndian::readUint64(words + 8 * w);
 +        if ((bits & ~PayloadMask) == ObjectTagBits) {
 +          bits = JS::ObjectValue(*table[bits & PayloadMask]).asRawBits();
++          relocations++;
 +        }
 +        dest[w].unbarrieredSet(JS::Value::fromRawBits(bits));
 +      }
@@ -1152,6 +1163,9 @@ index 000000000000..eddf49707908
 +    stats->checkMs = (checked - start).ToMilliseconds();
 +    stats->shapesMs = (shaped - checked).ToMilliseconds();
 +    stats->installMs = (installed - shaped).ToMilliseconds();
++    stats->allocMs = (allocated - shaped).ToMilliseconds();
++    stats->writeMs = (installed - allocated).ToMilliseconds();
++    stats->relocations = relocations;
 +  }
 +  return true;
 +}
@@ -1291,6 +1305,10 @@ index 000000000000..eddf49707908
 +      !JS_DefineProperty(cx, result, "shapesMs", s.shapesMs,
 +                         JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "installMs", s.installMs,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "allocMs", s.allocMs, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "writeMs", s.writeMs, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "relocations", double(s.relocations),
 +                         JSPROP_ENUMERATE)) {
 +    return false;
 +  }

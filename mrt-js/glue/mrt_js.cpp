@@ -11721,8 +11721,9 @@ int mrt_js_heap_image_supported(void) {
 // (task ecc1f) Restore a heap image's cells in the page's realm (JS::HeapImage::Read: every check on
 // the bytes, then raw tenured cells with their values) and stage them for restore.js as the page
 // global's `checkpointHeapCells`, in cell order. Returns the cell count; -1 when the engine refused
-// the image (its reason on stderr), -2 without the experiment's engine. `stats`: cells, buffers,
-// templates, check, shapes and install milliseconds.
+// the image (its reason on stderr), -2 without the experiment's engine. `stats` (9 numbers): cells,
+// buffers, templates, check, shapes and install milliseconds, then install's two passes in
+// milliseconds (alloc, write) and the relocated object words (task 363f4).
 int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, double* stats) {
 #ifdef MRT_HEAP_IMAGE
   JSContext* cx = js->cx;
@@ -11758,6 +11759,9 @@ int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, doubl
   stats[3] = s.checkMs;
   stats[4] = s.shapesMs;
   stats[5] = s.installMs;
+  stats[6] = s.allocMs;
+  stats[7] = s.writeMs;
+  stats[8] = double(s.relocations);
   return int64_t(cells.length());
 #else
   return -2;

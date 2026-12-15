@@ -11,7 +11,8 @@ volatile, and the digest leaves it out.
 
 For every page:
 - cycles: the page loads and settles, then CYCLES times: digest, save, exit; a fresh process
-  restores the image, its digest must equal the source's, an input changes the state, and that
+  restores the image, its digest must equal the source's, before and after the runtime's cleanup (a
+  shrinking GC, task 363f4), an input changes the state, and that
   process saves for the next. Each restore must land the page's objects at different addresses
   (ASLR: every process is fresh), which the digest does not see; the state must survive anyway.
 - interrupted saves: with a good image published at the path, a source is killed (SIGKILL) at
@@ -453,6 +454,12 @@ def cycles(page):
             if not entry["same"]:
                 entry["diff"] = {k: (before.get(k), after.get(k)) for k in before if before.get(k) != after.get(k)}
                 out["ok"] = False
+            # (task 363f4) and again after the runtime's cleanup, a shrinking GC that moves the
+            # restored objects (heap image cells included)
+            rt.answer({"cleanup": True})
+            entry["same_after_gc"] = rt.digest() == before
+            if not entry["same_after_gc"]:
+                out["ok"] = False
             entry["input"] = page.first_input(rt)
             rt.settle(5)
             before = rt.digest()
@@ -763,6 +770,7 @@ def main():
     names = sys.argv[1:] or list(PAGES)
     work = Path(tempfile.mkdtemp(prefix="mrt-checkpoint-pages-"))
     results = {"profile": PROFILE, "cycles": CYCLES, "runs": RUNS, "binary": BINARY,
+               "heap_image": os.environ.get("MRT_HEAP_IMAGE") == "1", "realsite": REALSITE,
                "revision": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
                "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pages": {}}
     try:
