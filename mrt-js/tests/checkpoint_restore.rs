@@ -2442,7 +2442,16 @@ mod linux {
 
     fn restore(path: &Path, recapture: Option<&Path>) -> Result<[usize; 4], String> {
         let result = match checkpoint::restore(path, &config(Fault::None)) {
-            Ok(mut page) => Ok(verify_restored(&mut page, recapture)),
+            Ok(mut page) => {
+                // (task 6284c) a binary image's graph reaches restore.js with no JSON written or
+                // parsed; a JSON image's through one of each
+                let binary = checkpoint::binary::is_binary(&std::fs::read(path).unwrap());
+                let phases: Vec<&str> = checkpoint::restore_phases().iter().map(|p| p.0).collect();
+                let expected = if binary { (0, 0) } else { (1, 1) };
+                assert_eq!(checkpoint::loader_json_uses(), expected, "loader JSON of {}", path.display());
+                assert_eq!(phases.contains(&"graph_build"), binary, "{phases:?}");
+                Ok(verify_restored(&mut page, recapture))
+            }
             Err(error) => Err(error.reason()),
         };
         mrt_js::shutdown();

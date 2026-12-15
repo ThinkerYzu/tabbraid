@@ -57,6 +57,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod slots;
+mod handoff;
 pub mod binary;
 
 /// The image's format name.
@@ -1982,8 +1983,9 @@ struct Image {
     hashes: Value,
     /// (task b9d00) the lazy names the source recorded as made, and the hash each had then
     made: Value,
-    /// The validated graph's JSON in the loader's form (slots.rs), for restore.js.
-    graph: Vec<u8>,
+    /// The validated graph for restore.js: the loader's JSON (slots.rs) of a JSON image, the slots
+    /// of a binary one (task 6284c, handoff.rs).
+    graph: LoaderGraph,
     /// Names of the global lexical bindings, to declare before the graph is made.
     lexicals: Vec<String>,
     /// (task a6bb2) names of the global const bindings, declared after the graph with its values
@@ -2121,14 +2123,36 @@ fn restore_note(name: &'static str, ms: f64) {
 /// (task c91fd) The phases of the last [`restore`] on this thread, in order, as (name, milliseconds):
 /// the image read (`open_read`), its digest checked (`open_digest`, task 05aad), parsed with its records as slots (`open_parse`, task 0dc13), its DOM
 /// arena decoded (`open_arena`), its graph validated (`open_check`) and written as the loader's JSON
-/// (`open_loader_json`), and the rest of `open` (header and workers); `bootstrap` (the new page's
-/// runtime and bridge), `check` (its baseline, checked against the image's, the runtime bindings
-/// applied), `windows` (host state, frame windows and global bindings), `graph_parse` (the loader's
-/// JSON parsed in the page realm), `graph` (restore.js makes the records), `tables` (const bindings
+/// (`open_loader_json`) for a JSON image, as builder operations (`open_tape`, task 6284c) for a
+/// binary one, and the rest of `open` (header and workers); `bootstrap`
+/// (the new page's runtime and bridge), `check` (its baseline, checked against the image's, the
+/// runtime bindings applied), `windows` (host state, frame windows and global bindings), `graph_parse`
+/// (a JSON image's loader JSON parsed in the page realm) or `graph_build` (a binary image's graph made
+/// there from its slots, task 6284c), `graph` (restore.js makes the records), `tables` (const bindings
 /// and the runtime's node-keyed tables), `gc` (the loader's garbage collected) and `workers`. Empty
 /// before the first restore; partial after a refused one.
 pub fn restore_phases() -> Vec<(&'static str, f64)> {
     RESTORE_PHASES.with(|p| p.borrow().1.clone())
+}
+
+thread_local! {
+    /// (task 6284c) The loader's JSON written for restore.js and parsed in a page realm, on this thread.
+    static LOADER_JSON: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// (task 6284c) A test aid: how many times this thread wrote the loader's JSON of a graph
+/// (`slots::loader_json`) and parsed one in a page realm, as (written, parsed). A binary image's
+/// restore does neither.
+pub fn loader_json_uses() -> (usize, usize) {
+    LOADER_JSON.with(std::cell::Cell::get)
+}
+
+/// Count a use of the loader's JSON (see [`loader_json_uses`]).
+fn count_loader_json(written: usize, parsed: usize) {
+    LOADER_JSON.with(|c| {
+        let (w, p) = c.get();
+        c.set((w + written, p + parsed));
+    })
 }
 
 /// (task 355af) Make a worker's state again on its new thread from its part of its page's image
@@ -2138,7 +2162,7 @@ pub fn restore_phases() -> Vec<(&'static str, f64)> {
 pub(crate) fn restore_worker(page: &mut Page, image: &str, config: &str) -> Result<(), Error> {
     let mut image: Value = serde_json::from_str(image).map_err(|_| Error::Rejected("invalid image"))?;
     let graph = Graph::from_value(image["graph"].take());
-    let image = read_body(&image["bootstrap"], graph, None, &Value::Null)?;
+    let image = read_body(&image["bootstrap"], graph, None, &Value::Null, false)?;
     if !image.windows.is_empty() {
         return Err(Error::Rejected("invalid image"));
     }
@@ -2275,13 +2299,27 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         return Err(Error::Rejected("invalid graph"));
     }
     restore_lap("windows");
-    // (task 0dc13) parsed straight from the loader's JSON, not from a script holding it as a literal
-    let parsed = page.checkpoint_parse_graph(&image.graph);
-    restore_lap("graph_parse");
+    // (task 0dc13) parsed straight from the loader's JSON, not from a script holding it as a literal;
+    // (task 6284c) a binary image's made from its slots, which fill reads while restore.js runs
+    let (parsed, filling) = match &image.graph {
+        LoaderGraph::Json(json) => {
+            let parsed = page.checkpoint_parse_graph(json);
+            count_loader_json(0, 1);
+            restore_lap("graph_parse");
+            (parsed, None)
+        }
+        LoaderGraph::Slots(tape) => {
+            let filling = handoff::Filling::new(page.js, tape);
+            let parsed = handoff::build(page.js, tape);
+            restore_lap("graph_build");
+            (parsed, Some(filling))
+        }
+    };
     let script = format!("({RESTORE})((() => {{ const g = globalThis.$mrtGraph; delete globalThis.$mrtGraph; return g; }})(), {});", record_types());
     page.host_mut().checkpoint_services = true;
     let ok = parsed && page.eval(&script, "checkpoint-restore");
     page.host_mut().checkpoint_services = false;
+    drop(filling);
     page.eval("delete globalThis.checkpointNatives;", "checkpoint-restore");
     if !ok {
         page.eval("delete globalThis.checkpointCells; delete globalThis.checkpointHandlers;", "checkpoint-restore");
@@ -2383,7 +2421,8 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     }
     restore_lap("open_read");
     // (task c39cc) a binary image checks its digest and header in binary::decode, in the same order
-    let (image, arena, graph) = if binary::is_binary(&input) {
+    let binary = binary::is_binary(&input);
+    let (image, arena, graph) = if binary {
         let header = binary::Header { registry: REGISTRY_VERSION as u32, build: &build, profile: &config.profile, partition: &config.partition };
         let binary::Decoded { meta, arena, graph } = binary::decode(&input, &header)?;
         drop(input);
@@ -2437,7 +2476,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         cross_origin_isolated: global["isolated"].as_bool().ok_or(Rejected("invalid image"))?,
     };
     let graph = graph.unwrap_or_else(|| Graph::from_value(Value::Null));
-    let mut body = read_body(&image["bootstrap"], graph, Some(&image["windows"]), &image["host"])?;
+    let mut body = read_body(&image["bootstrap"], graph, Some(&image["windows"]), &image["host"], binary)?;
     body.bridge = bridge;
     body.global = global;
     // (task 355af) the workers: each one's start and its own image, validated now as the page's is,
@@ -2461,7 +2500,8 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         if !serde_json::from_str::<Value>(&start.config).is_ok_and(|c| c.is_object()) {
             return Err(Rejected("invalid worker"));
         }
-        let worker = read_body(&w["bootstrap"], Graph::from_value(w["graph"].clone()), None, &Value::Null)?;
+        // (its graph stays the worker's image JSON, read again on its thread, until task ef234)
+        let worker = read_body(&w["bootstrap"], Graph::from_value(w["graph"].clone()), None, &Value::Null, true)?;
         if !worker.windows.is_empty() || !worker.worker_objects.is_empty() {
             return Err(Rejected("invalid worker"));
         }
@@ -2478,7 +2518,10 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
 /// Read and validate the part of an image a page or a worker (task 355af) is made from: its
 /// bootstrap, its graph, its frame windows (a page's `windows`; None for a worker, which has none)
 /// and its Host state.
-fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Value) -> Result<Image, Error> {
+///
+/// (task 6284c) `slots`: keep the validated graph as the value builder's operations (a binary
+/// image's, handoff.rs) rather than writing the loader's JSON.
+fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Value, slots: bool) -> Result<Image, Error> {
     use Error::Rejected;
     let base = bootstrap["base"].as_str().ok_or(Rejected("incompatible bootstrap"))?.to_string();
     let lazy = bootstrap["lazy"].as_array().ok_or(Rejected("incompatible bootstrap"))?;
@@ -2535,8 +2578,16 @@ fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Va
     if listed_roots != open_roots {
         return Err(Rejected("invalid image"));
     }
-    let graph = slots::loader_json(&graph);
-    restore_lap("open_loader_json");
+    let graph = if slots {
+        let tape = handoff::Tape::new(graph);
+        restore_lap("open_tape");
+        LoaderGraph::Slots(tape)
+    } else {
+        let json = slots::loader_json(&graph);
+        count_loader_json(1, 0);
+        restore_lap("open_loader_json");
+        LoaderGraph::Json(json)
+    };
     Ok(Image {
         bridge: None,
         global: crate::GlobalOptions::localhost(),
@@ -2559,6 +2610,16 @@ fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Va
         worker_ids: 0,
         worker_objects: checked.workers,
     })
+}
+
+/// (task 6284c) How the validated graph reaches restore.js.
+enum LoaderGraph {
+    /// A JSON image's: the loader's JSON, parsed in the page realm (`graph_parse`).
+    Json(Vec<u8>),
+    /// A binary image's: the validated slots as the glue's value builder operations (`open_tape`),
+    /// replayed in the page realm (`graph_build`) and read by `checkpointNatives.fill`, with no JSON
+    /// in between (handoff.rs).
+    Slots(handoff::Tape),
 }
 
 /// What [`validate_graph`] found.

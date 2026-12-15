@@ -2738,9 +2738,100 @@ static bool CheckpointNatives_loadModules(JSContext* cx, unsigned argc, JS::Valu
   return true;
 }
 
+// (task 6284c) The record checkpointNatives.fill is defining: its cell, the loader's cells, restore.js's
+// `value`, and for a shaped object its shape's names.
+struct CheckpointFill {
+  JS::HandleObject cell;
+  JS::HandleObject cells;
+  JS::HandleValue value;
+  // a shaped object's names as property keys (rooted by MrtJs::fillIds); unused for an array's
+  // elements
+  JS::GCVector<jsid, 8, js::SystemAllocPolicy>& ids;
+  bool data;
+};
+
+// fill(id, cell, cells, value, names): define record `id`'s values on `cell` straight from the
+// validated graph the Rust loader holds (a binary image's, task 6284c), without a list of them in
+// JS: a shaped object's values under its shape's `names`, or with `names` null an array's elements,
+// each a writable, enumerable, configurable data property, as restore.js's defineData does.
+static bool CheckpointNatives_fill(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  MrtJs* js = tJs;
+  if (!args.get(0).isInt32() || args[0].toInt32() < 0 || !args.get(1).isObject() || !args.get(2).isObject() ||
+      !args.get(3).isObject() || !JS::IsCallable(&args[3].toObject()) || !(args.get(4).isNull() || args.get(4).isObject()) ||
+      js->checkpointFill) {
+    return CheckpointFail(cx, "fill");
+  }
+  JS::RootedObject cell(cx, &args[1].toObject()), cells(cx, &args[2].toObject());
+  JS::RootedObject names(cx, args[4].isObject() ? &args[4].toObject() : nullptr);
+  // (the names' keys once per shape, kept while the next records are of the same shape: the loader
+  // made the names atoms)
+  if (!js->fillIds) {
+    js->fillNames = std::make_unique<JS::PersistentRootedObject>(cx);
+    js->fillIds = std::make_unique<JS::PersistentRooted<JS::GCVector<jsid, 8, js::SystemAllocPolicy>>>(cx);
+  }
+  auto& ids = js->fillIds->get();
+  if (names && names != js->fillNames->get()) {
+    js->fillNames->set(nullptr);
+    ids.clear();
+    uint32_t count = 0;
+    bool isArray = false;
+    if (!JS::IsArrayObject(cx, names, &isArray) || !isArray || !JS::GetArrayLength(cx, names, &count) || !ids.reserve(count)) {
+      return CheckpointFail(cx, "fill names");
+    }
+    JS::RootedValue name(cx);
+    JS::RootedId id(cx);
+    JS::RootedString key(cx);
+    for (uint32_t i = 0; i < count; i++) {
+      if (!JS_GetElement(cx, names, i, &name)) return false;
+      if (!name.isString()) return CheckpointFail(cx, "fill name");
+      key = name.toString();
+      if (!JS_StringToId(cx, key, &id)) return false;
+      ids.infallibleAppend(id);
+    }
+    js->fillNames->set(names);
+  }
+  CheckpointFill fill{cell, cells, args[3], ids, bool(names)};
+  js->checkpointFill = &fill;
+  int ok = mrt_checkpoint_fill(js, uint32_t(args[0].toInt32()), names ? 1 : 0);
+  js->checkpointFill = nullptr;
+  if (!ok) return JS_IsExceptionPending(cx) ? false : CheckpointFail(cx, "fill record");
+  args.rval().setUndefined();
+  return true;
+}
+
+// Define value `index` of the record being filled: of `kind` (MRT_GRAPH_*) as the builder makes it,
+// a record's cell (MRT_GRAPH_REF), or the tagged value on top of the builder's stack, decoded by
+// restore.js's `value` (MRT_GRAPH_TAGGED). 0 on failure, with the exception pending.
+int mrt_js_fill_put(MrtJs* js, uint32_t index, int kind, double number, const char* text, size_t len) {
+  JSContext* cx = js->cx;
+  CheckpointFill* fill = js->checkpointFill;
+  if (!fill) return 0;
+  JS::RootedValue v(cx);
+  if (kind == MRT_GRAPH_REF) {
+    if (!(number >= 0 && number < 4294967295.0) || !JS_GetElement(cx, fill->cells, uint32_t(number), &v)) return 0;
+  } else if (kind == MRT_GRAPH_TAGGED) {
+    auto* stack = GraphStack(js);
+    if (js->graphFailed || stack->empty()) {
+      js->graphFailed = false;
+      stack->clear();
+      return CheckpointFail(cx, "fill value"), 0;
+    }
+    JS::RootedValue tagged(cx, stack->popCopy());
+    if (!JS::Call(cx, JS::UndefinedHandleValue, fill->value, JS::HandleValueArray(tagged), &v)) return 0;
+  } else if (!GraphValue(cx, kind, number, text, len, &v)) {
+    return 0;
+  }
+  if (!fill->data) return JS_DefineElement(cx, fill->cell, index, v, JSPROP_ENUMERATE) ? 1 : 0;
+  if (index >= fill->ids.length()) return CheckpointFail(cx, "fill name"), 0;
+  JS::RootedId id(cx, fill->ids[index]);
+  return JS_DefinePropertyById(cx, fill->cell, id, v, JSPROP_ENUMERATE) ? 1 : 0;
+}
+
 static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("node", CheckpointNatives_node, 2, 0),
     JS_FN("legacyTarget", CheckpointNatives_legacyTarget, 1, 0),
+    JS_FN("fill", CheckpointNatives_fill, 5, 0),
     JS_FN("preserve", CheckpointNatives_preserve, 1, 0),
     JS_FN("attr", CheckpointNatives_attr, 7, 0),
     JS_FN("implementation", CheckpointNatives_implementation, 1, 0),

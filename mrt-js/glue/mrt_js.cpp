@@ -19,6 +19,7 @@
 #include <js/friend/ErrorMessages.h>
 #include <js/friend/WindowProxy.h>
 #include <js/GCAPI.h>
+#include <js/GCVector.h>
 #include <js/Initialization.h>
 #include <js/JSON.h>
 #include <js/MapAndSet.h>
@@ -464,6 +465,8 @@ class SessionStorageCache {
   DataSet mDataSet;
 };
 
+struct CheckpointFill;
+
 struct MrtJs {
   void* host = nullptr;
   JSContext* cx = nullptr;
@@ -580,6 +583,17 @@ struct MrtJs {
   std::unique_ptr<JS::PersistentRooted<JS::Symbol*>> listenersKey;
   // prelude.js's INCUMBENTS, the incumbents of the listeners being called (native_dispatch.h)
   std::unique_ptr<JS::PersistentRootedObject> incumbents;
+  // (task 6284c) The checkpoint loader's value builder (mrt_js_graph_*): the values made so far
+  // from the validated graph, which the next array or object takes from the top. Made on first use,
+  // released by mrt_js_graph_end. graphFailed: an operation failed; the rest do nothing and
+  // finish reports it.
+  std::unique_ptr<JS::PersistentRooted<JS::GCVector<JS::Value, 0, js::SystemAllocPolicy>>> graphStack;
+  bool graphFailed = false;
+  // (task 6284c) the record checkpointNatives.fill is defining, while Rust calls mrt_js_fill_put;
+  // the last shape names fill was given and their property keys, for the next object of that shape
+  struct CheckpointFill* checkpointFill = nullptr;
+  std::unique_ptr<JS::PersistentRootedObject> fillNames;
+  std::unique_ptr<JS::PersistentRooted<JS::GCVector<jsid, 8, js::SystemAllocPolicy>>> fillIds;
 };
 
 // One context per thread, so the hooks that get no closure find it here.
@@ -9025,6 +9039,128 @@ NATIVE(WorkerScope_runScript) {
   if (!JS_ExecuteScript(cx, script, &rval)) return false;
   args.rval().setInt32(0);
   return true;
+}
+
+// ---- (task 6284c) the checkpoint loader's value builder ----
+//
+// A binary image's graph reaches restore.js without JSON: the Rust loader walks the validated graph
+// and makes each value here, leaves first, on a rooted stack; an array or an object takes its parts
+// from the top. The values are those JSON.parse would make of the loader's JSON (an object's keys
+// defined in the order given, as JSON.parse defines them).
+
+// The builder's stack, made on first use.
+static JS::GCVector<JS::Value, 0, js::SystemAllocPolicy>* GraphStack(MrtJs* js) {
+  if (!js->graphStack) {
+    js->graphStack = std::make_unique<JS::PersistentRooted<JS::GCVector<JS::Value, 0, js::SystemAllocPolicy>>>(js->cx);
+  }
+  return &js->graphStack->get();
+}
+
+// Note a failed operation (its pending exception cleared).
+static void GraphFail(MrtJs* js) {
+  JS_ClearPendingException(js->cx);
+  js->graphFailed = true;
+}
+
+// A value of `kind` (MRT_GRAPH_*): `number` for a number, `len` bytes of UTF-8 at `text` for a
+// string or an atom (a property name), `len` UTF-16 code units at `text` for MRT_GRAPH_UTF16.
+static bool GraphValue(JSContext* cx, int kind, double number, const char* text, size_t len, JS::MutableHandleValue out) {
+  switch (kind) {
+  case MRT_GRAPH_UNDEFINED: out.setUndefined(); return true;
+  case MRT_GRAPH_NULL: out.setNull(); return true;
+  case MRT_GRAPH_FALSE: out.setBoolean(false); return true;
+  case MRT_GRAPH_TRUE: out.setBoolean(true); return true;
+  case MRT_GRAPH_NUMBER: out.setNumber(number); return true;
+  case MRT_GRAPH_STRING:
+  case MRT_GRAPH_ATOM: {
+    bool ascii = true;
+    for (size_t i = 0; i < len && ascii; i++) ascii = static_cast<unsigned char>(text[i]) < 0x80;
+    JSString* str = kind == MRT_GRAPH_ATOM && ascii ? JS_AtomizeStringN(cx, text, len)
+                    : ascii ? JS_NewStringCopyN(cx, text, len)
+                            : JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(text, len));
+    if (!str) return false;
+    out.setString(str);
+    return true;
+  }
+  case MRT_GRAPH_UTF16: {
+    JSString* str = JS_NewUCStringCopyN(cx, reinterpret_cast<const char16_t*>(text), len);
+    if (!str) return false;
+    out.setString(str);
+    return true;
+  }
+  }
+  return false;
+}
+
+int mrt_js_graph_begin(MrtJs* js) {
+  GraphStack(js)->clear();
+  js->graphFailed = false;
+  return 1;
+}
+
+void mrt_js_graph_push(MrtJs* js, int kind, double number, const char* text, size_t len) {
+  if (js->graphFailed) return;
+  JSContext* cx = js->cx;
+  JSAutoRealm realm(cx, *js->global);
+  JS::RootedValue v(cx);
+  if (!GraphValue(cx, kind, number, text, len, &v) || !GraphStack(js)->append(v)) GraphFail(js);
+}
+
+void mrt_js_graph_array(MrtJs* js, size_t n) {
+  if (js->graphFailed) return;
+  JSContext* cx = js->cx;
+  JSAutoRealm realm(cx, *js->global);
+  auto* stack = GraphStack(js);
+  if (n > stack->length()) return GraphFail(js);
+  size_t start = stack->length() - n;
+  JSObject* array = JS::NewArrayObject(cx, JS::HandleValueArray::fromMarkedLocation(n, stack->begin() + start));
+  if (!array) return GraphFail(js);
+  stack->shrinkTo(start);
+  if (!stack->append(JS::ObjectValue(*array))) GraphFail(js);
+}
+
+void mrt_js_graph_object(MrtJs* js, size_t n) {
+  if (js->graphFailed) return;
+  JSContext* cx = js->cx;
+  JSAutoRealm realm(cx, *js->global);
+  auto* stack = GraphStack(js);
+  if (n > stack->length() / 2) return GraphFail(js);
+  size_t start = stack->length() - 2 * n;
+  JS::RootedObject object(cx, JS_NewPlainObject(cx));
+  if (!object) return GraphFail(js);
+  JS::RootedString key(cx);
+  JS::RootedId id(cx);
+  JS::RootedValue v(cx);
+  for (size_t i = 0; i < n; i++) {
+    const JS::Value& k = (*stack)[start + 2 * i];
+    if (!k.isString()) return GraphFail(js);
+    key = k.toString();
+    v = (*stack)[start + 2 * i + 1];
+    if (!JS_StringToId(cx, key, &id) || !JS_DefinePropertyById(cx, object, id, v, JSPROP_ENUMERATE)) return GraphFail(js);
+  }
+  stack->shrinkTo(start);
+  if (!stack->append(JS::ObjectValue(*object))) GraphFail(js);
+}
+
+int mrt_js_graph_finish(MrtJs* js) {
+  JSContext* cx = js->cx;
+  JSAutoRealm realm(cx, *js->global);
+  auto* stack = GraphStack(js);
+  bool ok = !js->graphFailed && stack->length() == 1 && stack->back().isObject();
+  JS::RootedValue graph(cx, ok ? stack->back() : JS::UndefinedValue());
+  stack->clear();
+  if (!ok || !JS_DefineProperty(cx, *js->global, "$mrtGraph", graph, JSPROP_ENUMERATE)) {
+    JS_ClearPendingException(cx);
+    return 0;
+  }
+  return 1;
+}
+
+void mrt_js_graph_end(MrtJs* js) {
+  js->graphStack.reset();
+  js->fillNames.reset();
+  js->fillIds.reset();
+  js->graphFailed = false;
 }
 
 #include "native_checkpoint.h"

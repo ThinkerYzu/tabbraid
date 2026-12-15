@@ -38,8 +38,8 @@
 //! see [`tag`].
 //!
 //! The decoder gives back the [`ImageDoc`] the JSON reader would have made from the same image
-//! (slots.rs), so the validator, `loader_json` and restore.js are the same for both formats. A
-//! record or value of another form than these is carried as JSON, so any image the JSON writer can
+//! (slots.rs), so the validator and restore.js are the same for both formats; the graph then
+//! reaches restore.js from those slots without JSON (task 6284c, handoff.rs). A record or value of another form than these is carried as JSON, so any image the JSON writer can
 //! write has a binary form with the same content. The decoder refuses, before it allocates or uses
 //! them, a count larger than the bytes left could hold, a count past the image's limits, an unknown
 //! tag or kind, a string or shape index out of its table, a record reference past the record count,

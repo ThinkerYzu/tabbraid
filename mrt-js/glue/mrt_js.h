@@ -78,6 +78,32 @@ int mrt_js_checkpoint_stage_reflectors(MrtJs* js);
 // Checkpoint loader only. Define checkpointNatives, the loader's makers of native objects.
 int mrt_js_checkpoint_stage_natives(MrtJs* js);
 int mrt_js_checkpoint_parse_graph(MrtJs* js, const char* text, size_t len);
+// (task 6284c) Checkpoint loader only: the value builder that makes a binary image's graph in the
+// page realm without JSON (mrt_js.cpp), and checkpointNatives.fill's way back (native_checkpoint.h).
+enum {
+  MRT_GRAPH_UNDEFINED = 0,
+  MRT_GRAPH_NULL = 1,
+  MRT_GRAPH_FALSE = 2,
+  MRT_GRAPH_TRUE = 3,
+  MRT_GRAPH_NUMBER = 4,
+  MRT_GRAPH_STRING = 5,
+  MRT_GRAPH_ATOM = 6,
+  MRT_GRAPH_UTF16 = 7,
+  // mrt_js_fill_put only: record `number`'s cell; the value on top of the builder's stack, a tagged
+  // value, decoded by restore.js's `value`
+  MRT_GRAPH_REF = 8,
+  MRT_GRAPH_TAGGED = 9,
+};
+int mrt_js_graph_begin(MrtJs* js);
+void mrt_js_graph_push(MrtJs* js, int kind, double number, const char* text, size_t len);
+void mrt_js_graph_array(MrtJs* js, size_t n);
+void mrt_js_graph_object(MrtJs* js, size_t n);
+int mrt_js_graph_finish(MrtJs* js);
+void mrt_js_graph_end(MrtJs* js);
+int mrt_js_fill_put(MrtJs* js, uint32_t index, int kind, double number, const char* text, size_t len);
+// Implemented by the Rust loader: define record `id`'s held values on the cell checkpointNatives.fill
+// was given, through mrt_js_fill_put; `data` 1 for a shaped object's values, 0 for an array's elements.
+int mrt_checkpoint_fill(MrtJs* js, uint32_t id, int data);
 // Frame windows in persistent checkpoints (task 5da5c)
 void mrt_js_checkpoint_set_window_script(MrtJs* js, const char* src, size_t len);
 size_t mrt_js_checkpoint_window_count(MrtJs* js);

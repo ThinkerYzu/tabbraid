@@ -924,8 +924,12 @@
     if (entry.arguments !== undefined) for (const key of ownKeys(cell)) deleteProperty(cell, key);
     // (task 0dc13) a dense array's elements, then its other properties; a shaped object's values, in
     // its shape's order: writable, enumerable, configurable data properties. The loader (slots.rs)
-    // gives a number, a string or a boolean bare, and any other value tagged.
-    if (entry.elements) {
+    // gives a number, a string or a boolean bare, and any other value tagged. (task 6284c) A binary
+    // image's record holds neither: `held` says which the loader holds (true: a shaped object's
+    // values), and fill defines them from its slots (handoff.rs).
+    if (entry.held !== undefined) {
+      natives.fill(id, cell, cells, value, entry.held ? graph.shapes[entry.shape][2] : null);
+    } else if (entry.elements) {
       for (let i = 0; i < entry.elements.length; i++) defineData(cell, String(i), entry.elements[i]);
     } else if (entry.data) {
       const names = graph.shapes[entry.shape][2];
