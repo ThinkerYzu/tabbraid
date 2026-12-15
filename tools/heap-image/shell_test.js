@@ -3,7 +3,7 @@
 // image and digest; `read` restores the image in a fresh process and checks it.
 //
 //   js shell_test.js write <dir> [records]
-//   js shell_test.js read <dir> [zeal mode[:frequency]]
+//   js shell_test.js read <dir> [zeal mode[:frequency]] [contiguous|indexed]
 //   js shell_test.js refuse <dir>
 //
 // The fixture is synthetic-js's data model (records of five numbers or booleans in one array) plus
@@ -13,6 +13,10 @@
 // (task 520ac) Strings: todo records with rope titles, Latin-1, two-byte, lone surrogate, empty,
 // inline and long strings, a dependent string, atoms (one the reading process never makes itself),
 // one string named by many cells, strings in array elements.
+// (task 72925) A read places the cells in one mapped range (contiguous, the default) or takes each
+// from the zone's free lists (indexed, the earlier loader); the contiguous read checks that every
+// cell lies in the range, each kind's cells in ascending addresses, the zone's heap grew by the
+// range's arenas, and the cells left it at the relocating GC.
 
 const [mode, dir, extra] = scriptArgs;
 
@@ -164,12 +168,27 @@ if (mode === "read") {
   // a zeal mode, and optionally its frequency: "14" or "14:5000"
   const zealMode = extra ? Number(extra.split(":")[0]) : 0;
   const zealFrequency = extra && extra.includes(":") ? Number(extra.split(":")[1]) : zealMode === 7 ? 1 : 50;
+  const contiguous = scriptArgs[3] !== "indexed";
   const bytes = os.file.readFile(dir + "/image.bin", "binary");
   const expected = os.file.readFile(dir + "/digest.txt");
   const sourceAddresses = os.file.readFile(dir + "/addresses.txt").split("\n");
+  const heapBefore = gcparam("gcBytes");
   if (zealMode) gczeal(zealMode, zealFrequency);
-  const cells = heapImageRead(bytes);
+  const cells = heapImageRead(bytes, { contiguous });
   const stats = heapImageStats();
+  const heapAfter = gcparam("gcBytes");
+  check(stats.contiguous === contiguous, "contiguous " + stats.contiguous);
+  if (contiguous) {
+    // (task 72925) every cell in the range, the range whole aligned chunks, the arenas counted
+    check(stats.inRange === cells.length, stats.inRange + " of " + cells.length + " cells in the range");
+    check(stats.ascending, "a kind's cells not in ascending addresses");
+    check(stats.rangeStart % 2 ** 20 === 0 && stats.rangeBytes === stats.chunks * 2 ** 20, "range not whole aligned chunks");
+    check(stats.chunks === Math.ceil(stats.arenas / 252), stats.arenas + " arenas in " + stats.chunks + " chunks");
+    // (no GC between the two reads without zeal: the zone's heap holds at least the range's arenas)
+    if (!zealMode) check(heapAfter - heapBefore >= stats.arenas * 4096, "heap grew " + (heapAfter - heapBefore) + " for " + stats.arenas + " arenas");
+  } else {
+    check(stats.inRange === 0 && stats.chunks === 0, "indexed read made a range");
+  }
   const root = cells[0];
   check(stats.templates === stats.shapes, "objects made through the creation path: " + stats.templates + " for " + stats.shapes + " shapes");
   check(cells.length === stats.cells, "cell count");
@@ -238,6 +257,12 @@ if (mode === "read") {
   // can move a cell after its address was read, and the relocating GC then put it back there)
   if (zealMode) gczeal(0);
   const addressesBefore = order.slice(0, 2000).map(o => objectAddress(o));
+  const inRange = a => { const x = parseInt(a, 16); return x >= stats.rangeStart && x < stats.rangeStart + stats.rangeBytes; };
+  // (task 72925) before the relocating GC, the sampled cells are still in the range, unless a
+  // zeal mode whose GCs compact (the incremental ones run shrinking GCs in a debug build, and 14) has
+  // moved them already, as it moves any tenured cell
+  const inRangeBefore = addressesBefore.filter(inRange).length;
+  if (contiguous && [0, 4, 5, 7].includes(zealMode)) check(inRangeBefore === addressesBefore.length, inRangeBefore + " sampled cells in the range before the relocating GC");
   relocatingGC();
   const addressesAfter = order.slice(0, 2000).map(o => objectAddress(o));
   if (zealMode) gczeal(zealMode, zealFrequency);
@@ -257,7 +282,9 @@ if (mode === "read") {
     " strings=" + stats.strings + " checkMs=" + stats.checkMs.toFixed(2) + " shapesMs=" + stats.shapesMs.toFixed(2) +
     " stringsMs=" + stats.stringsMs.toFixed(2) + " installMs=" + stats.installMs.toFixed(2) +
     " (allocMs=" + stats.allocMs.toFixed(2) + " writeMs=" + stats.writeMs.toFixed(2) + " relocations=" + stats.relocations + ")" +
-    " moved=" + moved + (earlier ? " differs-from-earlier-restore" : ""));
+    " moved=" + moved + (earlier ? " differs-from-earlier-restore" : "") +
+    (contiguous ? " range: chunks=" + stats.chunks + " arenas=" + stats.arenas + " registerMs=" + stats.registerMs.toFixed(2) +
+      " inRange=" + stats.inRange + " sampledInRangeBefore=" + inRangeBefore : " indexed"));
   quit(0);
 }
 

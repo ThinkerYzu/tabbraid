@@ -11724,14 +11724,18 @@ int mrt_js_heap_image_supported(void) {
 // the image (its reason on stderr), -2 without the experiment's engine. `stats` (11 numbers): cells,
 // buffers, templates, check, shapes and install milliseconds, then install's two passes in
 // milliseconds (alloc, write) and the relocated object words (task 363f4), then the string values
-// made and the milliseconds that took (task 520ac).
-int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, double* stats) {
+// made and the milliseconds that took (task 520ac). (task 72925) `contiguous` places the cells in one
+// mapped range registered with the GC, else each comes from the zone's free lists; then 4 more
+// numbers: 1 if the range was used, its registration milliseconds (part of alloc), chunks and arenas.
+int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, int contiguous, double* stats) {
 #ifdef MRT_HEAP_IMAGE
   JSContext* cx = js->cx;
   JSAutoRealm realm(cx, *js->global);
   JS::RootedVector<JSObject*> cells(cx);
   JS::HeapImage::ReadStats s;
-  if (!JS::HeapImage::Read(cx, data, len, &cells, &s)) {
+  JS::HeapImage::ReadOptions options;
+  options.contiguous = contiguous != 0;
+  if (!JS::HeapImage::Read(cx, data, len, &cells, &s, options)) {
     JS::ExceptionStack exnStack(cx);
     if (JS::StealPendingExceptionStack(cx, &exnStack)) {
       JS::ErrorReportBuilder builder(cx);
@@ -11765,6 +11769,10 @@ int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, doubl
   stats[8] = double(s.relocations);
   stats[9] = s.strings;
   stats[10] = s.stringsMs;
+  stats[11] = s.contiguous ? 1 : 0;
+  stats[12] = s.registerMs;
+  stats[13] = s.chunks;
+  stats[14] = s.arenas;
   return int64_t(cells.length());
 #else
   return -2;

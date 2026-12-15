@@ -1,9 +1,9 @@
 diff --git a/js/public/experimental/HeapImage.h b/js/public/experimental/HeapImage.h
 new file mode 100644
-index 000000000000..545a05872757
+index 000000000000..5e9b371a1456
 --- /dev/null
 +++ b/js/public/experimental/HeapImage.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,132 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -80,6 +80,26 @@ index 000000000000..545a05872757
 +  double installMs = 0;
 +  double allocMs = 0;
 +  double writeMs = 0;
++  // (TabBraid 72925) Whether the cells were placed in one contiguous range,
++  // and that range: one aligned mapping of `chunks` GC chunks starting at
++  // `rangeStart`, of which `arenas` arenas hold the cells. registerMs, part
++  // of allocMs, maps the range, commits the pages its arenas use and hands
++  // its chunks and arenas to the GC (the off-cell buffers, allocated before
++  // it, are not part of it).
++  bool contiguous = false;
++  uint64_t rangeStart = 0;
++  uint64_t rangeBytes = 0;
++  uint32_t chunks = 0;
++  uint32_t arenas = 0;
++  double registerMs = 0;
++};
++
++struct ReadOptions {
++  // (TabBraid 72925) Place every cell in one contiguous, chunk-aligned range
++  // whose arenas are registered with the GC, instead of taking each cell from
++  // the zone's free lists. Linux only; elsewhere the cells are taken one by
++  // one whatever this says.
++  bool contiguous = true;
 +};
 +
 +// Write the image of the admitted candidates, in candidate order, to `out`.
@@ -96,9 +116,17 @@ index 000000000000..545a05872757
 +// any cell is allocated. Returns false with a pending error whose message
 +// starts "invalid heap image" or "incompatible heap image" when the image is
 +// refused, or on OOM.
++//
++// With options.contiguous (the default, on Linux) the cells are tenured cells
++// of a range mapped for them: one mapping of whole GC chunks, each chunk
++// given to cx's zone and each arena taken through the GC's own arena
++// allocation, so the GC counts, marks, sweeps, compacts and releases them
++// like any other. A cell's off-cell storage (dynamic slots, an elements
++// buffer), its shape and its strings are allocated as usual, outside it.
 +extern JS_PUBLIC_API bool Read(JSContext* cx, const uint8_t* bytes,
 +                               size_t length, MutableHandleObjectVector cells,
-+                               ReadStats* stats);
++                               ReadStats* stats,
++                               const ReadOptions& options = ReadOptions());
 +
 +// For tests: a non-incremental shrinking GC with reason DEBUG_GC, which
 +// relocates every arena of every collected zone.
@@ -139,6 +167,46 @@ index 887914ab842b..75ad16028bb8 100644
  [[nodiscard]] bool DefineTestingFunctions(JSContext* cx, HandleObject obj,
                                            bool fuzzingSafe,
                                            bool disableOOMFunctions);
+diff --git a/js/src/gc/ArenaList.h b/js/src/gc/ArenaList.h
+index 1c7978d68bad..d04e5ae9fbfc 100644
+--- a/js/src/gc/ArenaList.h
++++ b/js/src/gc/ArenaList.h
+@@ -25,6 +25,7 @@ class SliceBudget;
+ 
+ namespace js {
+ 
++class HeapImageAccess;  // vm/HeapImage.cpp (experiment)
+ class Nursery;
+ 
+ namespace gcstats {
+@@ -362,6 +363,7 @@ class ArenaLists {
+   friend class BackgroundUnmarkTask;
+   friend class GCRuntime;
+   friend class js::Nursery;
++  friend class js::HeapImageAccess;  // vm/HeapImage.cpp (experiment)
+   friend class TenuringTracer;
+ };
+ 
+diff --git a/js/src/gc/GCRuntime.h b/js/src/gc/GCRuntime.h
+index ec25a94acb09..894c8b2e3d18 100644
+--- a/js/src/gc/GCRuntime.h
++++ b/js/src/gc/GCRuntime.h
+@@ -42,6 +42,7 @@ class FinalizationRegistryObject;
+ class FinalizationRecordObject;
+ class FinalizationQueueObject;
+ class GlobalObject;
++class HeapImageAccess;  // vm/HeapImage.cpp (experiment)
+ class VerifyPreTracer;
+ class WeakRefObject;
+ 
+@@ -806,6 +807,7 @@ class GCRuntime {
+ 
+   // For ArenaLists::allocateFromArena()
+   friend class ArenaLists;
++  friend class js::HeapImageAccess;  // vm/HeapImage.cpp (experiment)
+   Arena* allocateArena(ArenaChunk* chunk, Zone* zone, AllocKind kind,
+                        ShouldCheckThresholds checkThresholds);
+ 
 diff --git a/js/src/moz.build b/js/src/moz.build
 index 0a62964f3392..d1e1dcf63cc7 100644
 --- a/js/src/moz.build
@@ -153,10 +221,10 @@ index 0a62964f3392..d1e1dcf63cc7 100644
      "../public/experimental/JSStencil.h",
 diff --git a/js/src/vm/HeapImage.cpp b/js/src/vm/HeapImage.cpp
 new file mode 100644
-index 000000000000..f3a5129cb5ad
+index 000000000000..b2407f2e5842
 --- /dev/null
 +++ b/js/src/vm/HeapImage.cpp
-@@ -0,0 +1,1548 @@
+@@ -0,0 +1,1836 @@
 +/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -230,11 +298,22 @@ index 000000000000..f3a5129cb5ad
 +#include "mozilla/TimeStamp.h"
 +
 +#include <string.h>
++#ifdef XP_LINUX
++#  include <sys/mman.h>
++// (task 72925) Linux 5.14's madvise advice; the build sysroot's headers may
++// predate it. An older kernel refuses it with EINVAL.
++#  ifndef MADV_POPULATE_WRITE
++#    define MADV_POPULATE_WRITE 23
++#  endif
++#endif
 +
 +#include "builtin/Array.h"
 +#include "builtin/TestingFunctions.h"
 +#include "gc/GC.h"
 +#include "gc/GCInternals.h"
++#include "gc/GCLock.h"
++#include "gc/GCProbes.h"
++#include "gc/Memory.h"
 +#include "js/experimental/TypedData.h"
 +#include "js/GCAPI.h"
 +#include "js/HashTable.h"
@@ -251,6 +330,7 @@ index 000000000000..f3a5129cb5ad
 +#include "vm/Shape.h"
 +
 +#include "gc/BufferAllocator-inl.h"
++#include "gc/Heap-inl.h"
 +#include "gc/ObjectKind-inl.h"
 +#include "vm/JSContext-inl.h"
 +#include "vm/NativeObject-inl.h"
@@ -319,14 +399,29 @@ index 000000000000..f3a5129cb5ad
 +static constexpr uint64_t StringTagBits = JSVAL_SHIFTED_TAG_STRING;
 +static constexpr uint64_t PayloadMask = JS::detail::ValueGCThingPayloadMask;
 +
-+static bool IsCellKind(gc::AllocKind kind) {
-+  for (gc::AllocKind k : CellKinds) {
-+    if (k == kind) {
-+      return true;
++static constexpr size_t CellKindCount = std::size(CellKinds);
++
++// A cell kind's place in CellKinds, or CellKindCount for any other kind.
++static size_t CellKindIndex(gc::AllocKind kind) {
++  for (size_t i = 0; i < CellKindCount; i++) {
++    if (CellKinds[i] == kind) {
++      return i;
 +    }
 +  }
-+  return false;
++  return CellKindCount;
 +}
++static bool IsCellKind(gc::AllocKind kind) {
++  return CellKindIndex(kind) < CellKindCount;
++}
++
++// (TabBraid 72925) Whether Read can place the cells in one mapped range: the
++// GC releases an empty chunk with its own munmap, which on Linux may unmap a
++// part of a larger mapping.
++#ifdef XP_LINUX
++static constexpr bool ContiguousSupported = true;
++#else
++static constexpr bool ContiguousSupported = false;
++#endif
 +
 +namespace js {
 +
@@ -353,6 +448,18 @@ index 000000000000..f3a5129cb5ad
 +  static uint32_t elementFlags(const NativeObject* obj) {
 +    return obj->getElementsHeader()->flags & ObjectElements::FlagsMask;
 +  }
++  // (TabBraid 72925) An arena of `chunk`, the zone's current chunk, taken
++  // through the GC's arena allocation, which counts it in the zone's heap
++  // size and moves the chunk to the zone's full chunks when it fills.
++  static gc::Arena* allocateArena(gc::GCRuntime* gc, gc::ArenaChunk* chunk,
++                                  Zone* zone, gc::AllocKind kind) {
++    return gc->allocateArena(chunk, zone, kind,
++                             gc::ShouldCheckThresholds::DontCheckThresholds);
++  }
++  static gc::ArenaList& arenaList(Zone* zone, gc::AllocKind kind) {
++    return zone->arenas.arenaList(kind);
++  }
++  static size_t heapBytes(gc::GCRuntime* gc) { return gc->heapSize.bytes(); }
 +};
 +
 +}  // namespace js
@@ -941,6 +1048,7 @@ index 000000000000..f3a5129cb5ad
 +
 +struct ReadCell {
 +  gc::AllocKind kind;
++  uint8_t kindIndex;  // kind's place in CellKinds (task 72925)
 +  uint8_t form;
 +  uint32_t shape;
 +  uint32_t capacity;  // arrays
@@ -1080,7 +1188,8 @@ index 000000000000..f3a5129cb5ad
 +JS_PUBLIC_API bool JS::HeapImage::Read(JSContext* cx, const uint8_t* bytes,
 +                                       size_t length,
 +                                       MutableHandleObjectVector cellsOut,
-+                                       ReadStats* stats) {
++                                       ReadStats* stats,
++                                       const ReadOptions& options) {
 +  TimeStamp start = TimeStamp::Now();
 +  Reader r(bytes, length);
 +
@@ -1258,6 +1367,7 @@ index 000000000000..f3a5129cb5ad
 +        return Invalid(cx, "array elements form");
 +      }
 +    }
++    c.kindIndex = uint8_t(CellKindIndex(c.kind));
 +    if (c.count > r.left()) {
 +      return Invalid(cx, "truncated words");
 +    }
@@ -1357,6 +1467,12 @@ index 000000000000..f3a5129cb5ad
 +  if (JS::IsIncrementalGCInProgress(cx)) {
 +    JS::FinishIncrementalGC(cx, JS::GCReason::API);
 +  }
++  const bool contiguous = options.contiguous && ContiguousSupported;
++  gc::GCRuntime* gcrt = &cx->runtime()->gc;
++  if (contiguous) {
++    // (72925) the arena lists the install adds to are not being swept
++    gcrt->waitBackgroundSweepEnd();
++  }
 +  if (!cellsOut.reserve(cellsOut.length() + cellCount)) {
 +    return false;
 +  }
@@ -1380,51 +1496,32 @@ index 000000000000..f3a5129cb5ad
 +#endif
 +    bool failed = false;
 +
-+    // Allocate every cell and buffer, each left traceable (its fixed slots,
-+    // dynamic slots and an array's elements undefined or empty), so a failure
-+    // leaves only unreachable cells the next GC frees. A cell's buffer is
-+    // allocated first: a cell never names storage it lacks.
-+    for (uint32_t i = 0; i < cellCount; i++) {
-+      const ReadCell& c = cells[i];
++    // A cell's off-cell storage: an array's elements buffer, or a plain
++    // object's dynamic slots (`*ndynamic` of them). 0 when it has none.
++    auto bufferBytesOf = [&](const ReadCell& c, uint32_t* ndynamic) {
 +      const ReadShape& s = shapes[c.shape];
-+      SharedShape* shape = made[c.shape];
-+      uint32_t kindSlots = uint32_t(gc::GetGCKindSlots(c.kind));
-+      size_t bufferBytes = 0;
-+      uint32_t ndynamic = 0;
++      *ndynamic = 0;
 +      if (s.clasp == ClassArray && c.form == ElementsBuffer) {
-+        bufferBytes =
-+            (size_t(c.capacity) + ObjectElements::VALUES_PER_HEADER) *
-+            sizeof(HeapSlot);
-+      } else if (s.clasp == ClassPlain) {
-+        ndynamic = NativeObject::calculateDynamicSlots(s.nfixed, c.count,
-+                                                       &PlainObject::class_);
-+        bufferBytes = ndynamic ? ObjectSlots::allocSize(ndynamic) : 0;
++        return (size_t(c.capacity) + ObjectElements::VALUES_PER_HEADER) *
++               sizeof(HeapSlot);
 +      }
-+      void* buffer = nullptr;
-+      if (bufferBytes) {
-+        buffer = gc::AllocBuffer(zone, bufferBytes, false);
-+        if (!buffer) {
-+          failed = true;
-+          break;
-+        }
++      if (s.clasp == ClassPlain) {
++        *ndynamic = NativeObject::calculateDynamicSlots(s.nfixed, c.count,
++                                                        &PlainObject::class_);
++        return *ndynamic ? ObjectSlots::allocSize(*ndynamic) : size_t(0);
 +      }
-+      NativeObject* obj;
-+      if (s.clasp == ClassArray) {
-+        obj = cx->newCell<ArrayObject, NoGC>(c.kind, gc::Heap::Tenured,
-+                                             &ArrayObject::class_, nullptr);
-+      } else {
-+        obj = cx->newCell<PlainObject, NoGC>(c.kind, gc::Heap::Tenured,
-+                                             &PlainObject::class_, nullptr);
-+      }
-+      if (!obj) {
-+        if (buffer) {
-+          gc::FreeBuffer(zone, buffer);
-+        }
-+        failed = true;
-+        break;
-+      }
++      return size_t(0);
++    };
++
++    // Make `obj`, a constructed cell of c's kind, a traceable object of c's
++    // shape whose fixed slots, dynamic slots and elements hold undefined or
++    // nothing; `buffer` (bufferBytesOf's size) becomes its off-cell storage.
++    auto initCell = [&](NativeObject* obj, const ReadCell& c, void* buffer,
++                        uint32_t ndynamic) {
++      const ReadShape& s = shapes[c.shape];
++      uint32_t kindSlots = uint32_t(gc::GetGCKindSlots(c.kind));
 +      MOZ_ASSERT(obj->isTenured());
-+      obj->initShape(shape);
++      obj->initShape(made[c.shape]);
 +      HeapImageAccess::setRawSlots(obj,
 +                                   const_cast<HeapSlot*>(emptyObjectSlots));
 +      HeapSlot* fixed = HeapImageAccess::fixedSlots(obj);
@@ -1458,14 +1555,222 @@ index 000000000000..f3a5129cb5ad
 +          HeapImageAccess::setRawSlots(obj, slots);
 +        }
 +      }
-+      cellsOut.infallibleAppend(obj);
-+    }
-+    if (failed) {
-+      // Every allocated cell is a valid object whose slots and elements hold
-+      // undefined or nothing, and nothing reaches it.
-+      cellsOut.shrinkBy(cellsOut.length() - base);
-+      ReportOutOfMemory(cx);
-+      return false;
++    };
++
++    if (!contiguous) {
++      // Allocate every cell and buffer from the zone's free lists, each left
++      // traceable, so a failure leaves only unreachable cells the next GC
++      // frees. A cell's buffer is allocated first: a cell never names
++      // storage it lacks.
++      for (uint32_t i = 0; i < cellCount; i++) {
++        const ReadCell& c = cells[i];
++        const ReadShape& s = shapes[c.shape];
++        uint32_t ndynamic;
++        size_t bufferBytes = bufferBytesOf(c, &ndynamic);
++        void* buffer = nullptr;
++        if (bufferBytes) {
++          buffer = gc::AllocBuffer(zone, bufferBytes, false);
++          if (!buffer) {
++            failed = true;
++            break;
++          }
++        }
++        NativeObject* obj;
++        if (s.clasp == ClassArray) {
++          obj = cx->newCell<ArrayObject, NoGC>(c.kind, gc::Heap::Tenured,
++                                               &ArrayObject::class_, nullptr);
++        } else {
++          obj = cx->newCell<PlainObject, NoGC>(c.kind, gc::Heap::Tenured,
++                                               &PlainObject::class_, nullptr);
++        }
++        if (!obj) {
++          if (buffer) {
++            gc::FreeBuffer(zone, buffer);
++          }
++          failed = true;
++          break;
++        }
++        initCell(obj, c, buffer, ndynamic);
++        cellsOut.infallibleAppend(obj);
++      }
++      if (failed) {
++        // Every allocated cell is a valid object whose slots and elements
++        // hold undefined or nothing, and nothing reaches it.
++        cellsOut.shrinkBy(cellsOut.length() - base);
++        ReportOutOfMemory(cx);
++        return false;
++      }
++    } else {
++      // (TabBraid 72925) Every cell in one range: a single chunk-aligned
++      // mapping of whole chunks, each made a chunk of this zone, its arenas
++      // taken in address order through the GC's arena allocation. A kind's
++      // arenas are consecutive, in CellKinds order, and its cells fill them
++      // in cell order. The off-cell buffers are allocated first and the
++      // range mapped last, so every failure comes before anything is
++      // registered and leaves nothing but freed buffers; from the mapping
++      // on, nothing fails.
++      size_t perKind[CellKindCount] = {};
++      for (const ReadCell& c : cells) {
++        perKind[c.kindIndex]++;
++      }
++      size_t firstArena[CellKindCount];
++      size_t arenasOfKind[CellKindCount];
++      size_t totalArenas = 0;
++      for (size_t k = 0; k < CellKindCount; k++) {
++        firstArena[k] = totalArenas;
++        arenasOfKind[k] =
++            HowMany(perKind[k], gc::Arena::thingsPerArena(CellKinds[k]));
++        totalArenas += arenasOfKind[k];
++      }
++      size_t chunkCount = HowMany(totalArenas, gc::ArenasPerChunk);
++      size_t rangeBytes = chunkCount * gc::ChunkSize;
++
++      Vector<void*, 0, SystemAllocPolicy> cellBuffers;
++      Vector<uint32_t, 0, SystemAllocPolicy> cellDynamic;
++      Vector<gc::Arena*, 0, SystemAllocPolicy> arenas;
++      bool ok = cellBuffers.reserve(cellCount) &&
++                cellDynamic.reserve(cellCount) && arenas.reserve(totalArenas);
++      for (uint32_t i = 0; ok && i < cellCount; i++) {
++        uint32_t ndynamic;
++        size_t bufferBytes = bufferBytesOf(cells[i], &ndynamic);
++        void* buffer = nullptr;
++        if (bufferBytes) {
++          buffer = gc::AllocBuffer(zone, bufferBytes, false);
++          ok = buffer != nullptr;
++        }
++        cellBuffers.infallibleAppend(buffer);
++        cellDynamic.infallibleAppend(ndynamic);
++      }
++      TimeStamp registerStart = TimeStamp::Now();
++      void* range = nullptr;
++      if (ok && chunkCount) {
++        // the heap limit the GC applies to each arena it allocates, here to
++        // all of them at once; then a simulated failure for oomTest
++        if (HeapImageAccess::heapBytes(gcrt) + totalArenas * gc::ArenaSize >
++                gcrt->tunables.gcMaxBytes() ||
++            js::oom::ShouldFailWithOOM()) {
++          ok = false;
++        } else {
++          range = gc::MapAlignedPages(rangeBytes, gc::ChunkSize);
++          ok = range != nullptr;
++        }
++      }
++      if (!ok) {
++        for (void* buffer : cellBuffers) {
++          if (buffer) {
++            gc::FreeBuffer(zone, buffer);
++          }
++        }
++        ReportOutOfMemory(cx);
++        return false;
++      }
++
++      // Give each chunk to the zone as its current chunk and take its
++      // arenas. A chunk that fills leaves the current chunk for the zone's
++      // full chunks; the last one, if it has arenas left, goes to its
++      // available chunks for ordinary allocation.
++      if (chunkCount) {
++        AutoLockGC lock(gcrt);
++        gcrt->clearCurrentChunk(zone, lock);
++      }
++      size_t kind = 0;
++      for (size_t ci = 0; ci < chunkCount; ci++) {
++        void* at = static_cast<char*>(range) + ci * gc::ChunkSize;
++        gcrt->stats().count(gcstats::COUNT_NEW_CHUNK);
++        gc::ArenaChunk* chunk =
++            gc::ArenaChunk::init(at, gcrt, /* allMemoryCommitted = */ true);
++        chunk->info.zone = zone;
++#if defined(XP_LINUX) && defined(MADV_POPULATE_WRITE)
++        // Fault in the pages the arenas will use with one call, not one
++        // fault per page as the install first writes each (after init,
++        // which may have decommitted the chunk). Best effort: a kernel
++        // before 5.14 refuses it and the pages fault in as written.
++        {
++          // (the arenas end the chunk: its unused ones are the last)
++          size_t used = std::min(gc::ArenasPerChunk,
++                                 totalArenas - ci * gc::ArenasPerChunk);
++          size_t bytes =
++              gc::ChunkSize - (gc::ArenasPerChunk - used) * gc::ArenaSize;
++          (void)madvise(at, bytes, MADV_POPULATE_WRITE);
++        }
++#endif
++        {
++          AutoLockGC lock(gcrt);
++          gcrt->setCurrentChunk(zone, chunk, lock);
++        }
++        size_t n = std::min(gc::ArenasPerChunk, totalArenas - arenas.length());
++        for (size_t j = 0; j < n; j++) {
++          while (arenas.length() >= firstArena[kind] + arenasOfKind[kind]) {
++            kind++;
++          }
++          gc::Arena* arena = HeapImageAccess::allocateArena(gcrt, chunk, zone,
++                                                            CellKinds[kind]);
++          // in address order: a kind's arenas are one stretch of the range
++          MOZ_ASSERT_IF(!arenas.empty(), uintptr_t(arena) > uintptr_t(arenas.back()));
++          arena->init(gcrt, CellKinds[kind]);
++          arenas.infallibleAppend(arena);
++        }
++        if (chunk->info.isCurrentChunk) {
++          AutoLockGC lock(gcrt);
++          gcrt->clearCurrentChunk(zone, lock);
++        }
++      }
++      if (stats) {
++        stats->registerMs = (TimeStamp::Now() - registerStart).ToMilliseconds();
++      }
++
++      // The cells, constructed in place as the GC's own allocator does.
++      size_t used[CellKindCount] = {};
++      for (uint32_t i = 0; i < cellCount; i++) {
++        const ReadCell& c = cells[i];
++        size_t k = c.kindIndex;
++        size_t per = gc::Arena::thingsPerArena(c.kind);
++        gc::Arena* arena = arenas[firstArena[k] + used[k] / per];
++        void* at = reinterpret_cast<void*>(
++            uintptr_t(arena) + gc::Arena::firstThingOffset(c.kind) +
++            (used[k] % per) * gc::Arena::thingSize(c.kind));
++        used[k]++;
++        NativeObject* obj;
++        if (shapes[c.shape].clasp == ClassArray) {
++          obj = new (mozilla::KnownNotNull, at) ArrayObject();
++        } else {
++          obj = new (mozilla::KnownNotNull, at) PlainObject();
++        }
++        gc::gcprobes::TenuredAlloc(at, c.kind);
++        zone->noteTenuredAlloc();
++        initCell(obj, c, cellBuffers[i], cellDynamic[i]);
++        cellsOut.infallibleAppend(obj);
++      }
++
++      // Each arena's free span, and its place in the zone's arena list for
++      // its kind: a full arena at the back, a kind's last arena, when its
++      // cells do not fill it, at the front with its free cells in one span.
++      for (size_t k = 0; k < CellKindCount; k++) {
++        gc::AllocKind cellKind = CellKinds[k];
++        size_t per = gc::Arena::thingsPerArena(cellKind);
++        gc::ArenaList& list = HeapImageAccess::arenaList(zone, cellKind);
++        for (size_t a = 0; a < arenasOfKind[k]; a++) {
++          gc::Arena* arena = arenas[firstArena[k] + a];
++          size_t inArena =
++              a + 1 < arenasOfKind[k] ? per : perKind[k] - per * a;
++          if (inArena == per) {
++            arena->getFirstFreeSpan()->initAsEmpty();
++            list.pushBack(arena);
++          } else {
++            arena->getFirstFreeSpan()->initFinal(
++                gc::Arena::firstThingOffset(cellKind) +
++                    inArena * gc::Arena::thingSize(cellKind),
++                gc::Arena::lastThingOffset(cellKind), arena);
++            list.pushFront(arena);
++          }
++        }
++      }
++      if (stats) {
++        stats->rangeStart = uint64_t(uintptr_t(range));
++        stats->rangeBytes = rangeBytes;
++        stats->chunks = uint32_t(chunkCount);
++        stats->arenas = uint32_t(totalArenas);
++      }
 +    }
 +
 +    // Write the words: tenured cells naming tenured cells, with no
@@ -1533,6 +1838,7 @@ index 000000000000..f3a5129cb5ad
 +    stats->allocMs = (allocated - stringsMade).ToMilliseconds();
 +    stats->writeMs = (installed - allocated).ToMilliseconds();
 +    stats->relocations = relocations;
++    stats->contiguous = contiguous;
 +  }
 +  return true;
 +}
@@ -1552,6 +1858,11 @@ index 000000000000..f3a5129cb5ad
 +
 +
 +static JS::HeapImage::ReadStats lastReadStats;
++// (task 72925) Of the last heapImageRead's cells, read before anything else
++// could allocate: how many lie in its range, and whether each kind's cells
++// ascend in cell order.
++static uint32_t lastInRange = 0;
++static bool lastAscending = false;
 +
 +// heapImageWrite(array): {bytes: Uint8Array, cellOf: [cell index or -1 per
 +// element], cells, shapes, refused}
@@ -1619,9 +1930,21 @@ index 000000000000..f3a5129cb5ad
 +  return true;
 +}
 +
-+// heapImageRead(bytes): the restored cells, in cell order
++// heapImageRead(bytes[, {contiguous}]): the restored cells, in cell order.
++// contiguous (default true, task 72925): place them in one mapped range.
 +static bool HeapImageReadFn(JSContext* cx, unsigned argc, Value* vp) {
 +  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
++  JS::HeapImage::ReadOptions options;
++  if (args.get(1).isObject()) {
++    RootedObject opts(cx, &args[1].toObject());
++    RootedValue v(cx);
++    if (!JS_GetProperty(cx, opts, "contiguous", &v)) {
++      return false;
++    }
++    if (!v.isUndefined()) {
++      options.contiguous = JS::ToBoolean(v);
++    }
++  }
 +  JSObject* obj = args.get(0).isObject() ? &args[0].toObject() : nullptr;
 +  Rooted<JS::Uint8Array> view(cx, JS::Uint8Array::unwrap(obj));
 +  if (!view) {
@@ -1641,10 +1964,25 @@ index 000000000000..f3a5129cb5ad
 +  JS::RootedVector<JSObject*> cells(cx);
 +  JS::HeapImage::ReadStats stats;
 +  if (!JS::HeapImage::Read(cx, bytes.begin(), bytes.length(), &cells,
-+                           &stats)) {
++                           &stats, options)) {
 +    return false;
 +  }
 +  lastReadStats = stats;
++  {
++    JS::AutoCheckCannotGC nogc(cx);
++    lastInRange = 0;
++    lastAscending = true;
++    uintptr_t lastOfKind[size_t(gc::AllocKind::LIMIT)] = {};
++    for (JSObject* cell : cells) {
++      uintptr_t at = uintptr_t(cell);
++      if (at >= stats.rangeStart && at < stats.rangeStart + stats.rangeBytes) {
++        lastInRange++;
++      }
++      size_t kind = size_t(cell->asTenured().getAllocKind());
++      lastAscending &= at > lastOfKind[kind];
++      lastOfKind[kind] = at;
++    }
++  }
 +  Rooted<ArrayObject*> list(cx, NewDenseFullyAllocatedArray(cx, cells.length()));
 +  if (!list) {
 +    return false;
@@ -1681,6 +2019,24 @@ index 000000000000..f3a5129cb5ad
 +      !JS_DefineProperty(cx, result, "allocMs", s.allocMs, JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "writeMs", s.writeMs, JSPROP_ENUMERATE) ||
 +      !JS_DefineProperty(cx, result, "relocations", double(s.relocations),
++                         JSPROP_ENUMERATE) ||
++      // (task 72925) the range; its start as a number (below 2^53 on
++      // x86-64 and arm64), to compare with objectAddress
++      !JS_DefineProperty(cx, result, "contiguous",
++                         s.contiguous ? JS::TrueHandleValue : JS::FalseHandleValue,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "rangeStart", double(s.rangeStart),
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "rangeBytes", double(s.rangeBytes),
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "chunks", s.chunks, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "arenas", s.arenas, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "registerMs", s.registerMs,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "inRange", lastInRange,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "ascending",
++                         lastAscending ? JS::TrueHandleValue : JS::FalseHandleValue,
 +                         JSPROP_ENUMERATE)) {
 +    return false;
 +  }
@@ -1698,7 +2054,7 @@ index 000000000000..f3a5129cb5ad
 +
 +static const JSFunctionSpec HeapImageTestingFunctions[] = {
 +    JS_FN("heapImageWrite", HeapImageWriteFn, 1, 0),
-+    JS_FN("heapImageRead", HeapImageReadFn, 1, 0),
++    JS_FN("heapImageRead", HeapImageReadFn, 2, 0),
 +    JS_FN("heapImageStats", HeapImageStatsFn, 0, 0),
 +    JS_FN("relocatingGC", RelocatingGCFn, 0, 0), JS_FS_END};
 +

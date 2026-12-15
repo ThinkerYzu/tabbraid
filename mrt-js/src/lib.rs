@@ -13,7 +13,7 @@ mod host;
 pub mod procmem;
 mod worker;
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::collections::HashMap;
 
 pub use host::{linked_sheets_bytes, replay_flushes, take_task_times, Host, TaskTimes};
@@ -192,7 +192,7 @@ unsafe extern "C" {
     fn mrt_js_checkpoint_stage_natives(js: *mut MrtJs) -> i32;
     fn mrt_js_checkpoint_parse_graph(js: *mut MrtJs, text: *const c_char, len: usize) -> i32;
     fn mrt_js_heap_image_supported() -> i32;
-    fn mrt_js_heap_image_read(js: *mut MrtJs, data: *const u8, len: usize, stats: *mut f64) -> i64;
+    fn mrt_js_heap_image_read(js: *mut MrtJs, data: *const u8, len: usize, contiguous: c_int, stats: *mut f64) -> i64;
     fn mrt_js_checkpoint_set_window_script(js: *mut MrtJs, src: *const c_char, len: usize);
     fn mrt_js_checkpoint_window_count(js: *mut MrtJs) -> usize;
     fn mrt_js_checkpoint_window_eval(js: *mut MrtJs, realm: usize, src: *const c_char, len: usize, out_len: *mut usize) -> *const c_char;
@@ -545,11 +545,14 @@ impl Page {
     /// (`checkpointHeapCells`): the cell count and the engine's numbers (cells, buffers, templates,
     /// check, shapes and install milliseconds, install's alloc and write passes in milliseconds and
     /// the relocated object words, task 363f4; the string values made and their milliseconds, task
-    /// 520ac), or None when the engine refused the image or the glue was built without the
-    /// experiment's engine.
-    pub(crate) fn checkpoint_heap_image(&mut self, bytes: &[u8]) -> Option<(u64, [f64; 11])> {
-        let mut stats = [0.0; 11];
-        let n = unsafe { mrt_js_heap_image_read(self.js, bytes.as_ptr(), bytes.len(), stats.as_mut_ptr()) };
+    /// 520ac; whether the cells went into one contiguous range, its registration milliseconds, chunks
+    /// and arenas, task 72925), or None when the engine refused the image or the glue was built without
+    /// the experiment's engine. `contiguous` picks the range loader over the free-list one.
+    pub(crate) fn checkpoint_heap_image(&mut self, bytes: &[u8], contiguous: bool) -> Option<(u64, [f64; 15])> {
+        let mut stats = [0.0; 15];
+        let n = unsafe {
+            mrt_js_heap_image_read(self.js, bytes.as_ptr(), bytes.len(), c_int::from(contiguous), stats.as_mut_ptr())
+        };
         u64::try_from(n).ok().map(|n| (n, stats))
     }
 
