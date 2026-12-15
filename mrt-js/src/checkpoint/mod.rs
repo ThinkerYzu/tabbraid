@@ -2647,9 +2647,6 @@ const RESERVED: &[&str] = &[
     "undefined", "var", "void", "while", "with", "yield",
 ];
 
-/// A binding name the loader can declare with `let` in generated code: an identifier, not
-/// reserved, not the loader's own but for the `this` binding of a rebuilt call scope (task ad7a0),
-/// which the saved sources of its arrow functions name.
 /// (task 30f05) Plain data as a bridge answer is: null, a boolean, a number, a string, an array or an
 /// object of such, at most four levels deep, within the image's limits.
 fn plain_data(v: &Value, depth: usize) -> bool {
@@ -2665,6 +2662,14 @@ fn plain_data(v: &Value, depth: usize) -> bool {
     }
 }
 
+/// Words reserved only in strict code (task 3180d), which sloppy code may declare and a sloppy
+/// rebuilt scope declares again. Not `yield`, which a scope rebuilt as a generator (const bindings)
+/// reserves, nor `let`, which `let` cannot declare. capture.js's SLOPPY_NAMES lists the same.
+const STRICT_RESERVED: &[&str] = &["implements", "interface", "package", "private", "protected", "public", "static"];
+
+/// A binding name the loader can declare with `let` in generated code: an identifier, not
+/// reserved, not the loader's own but for the `this` binding of a rebuilt call scope (task ad7a0),
+/// which the saved sources of its arrow functions name.
 fn binding_name(name: &str) -> bool {
     let mut chars = name.chars();
     // (task 602f2) Unicode names: no alphabetic or numeric character is punctuation, a quote or white
@@ -3233,6 +3238,16 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                         for v in values {
                             value(v, false)?;
                         }
+                    }
+                }
+                // (task 3180d) an arguments object: mapped or not, made by its own maker, so none of
+                // the other makers' fields
+                if let Some(mapped) = record.get("arguments") {
+                    if kind != types::OBJECT || !mapped.is_boolean() ||
+                        ["stamp", "brand", "port", "channel", "request", "meta", "compression", "worker", "sharedWorker",
+                         "nestedWorker", "service"].iter().any(|k| record.get(k).is_some())
+                    {
+                        return Err(invalid());
                     }
                 }
                 // (task 1db3e) a module's import.meta, which its made module gives, each once
@@ -4050,7 +4065,9 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                         ((p[2] == true && !p[1].is_null()) || (p[2] == "uninitialized" && p[1].is_null()))))
                         .ok_or_else(invalid)?;
                     // (a module's scope may hold the names a made module gives: task 1db3e)
-                    let name = pair[0].as_str().filter(|n| binding_name(n) || (module.is_some() && module_binding_name(n)))
+                    // (a sloppy scope's may be a word reserved in strict code: task 3180d)
+                    let name = pair[0].as_str().filter(|n| binding_name(n) || (!strict && STRICT_RESERVED.contains(n)) ||
+                        (module.is_some() && module_binding_name(n)))
                         .ok_or_else(invalid)?;
                     if !names.insert(name) || (module.is_some() && pair.len() == 3 && pair[2] == "uninitialized") {
                         return Err(invalid());

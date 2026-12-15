@@ -45,6 +45,21 @@ function tick() { n++; document.getElementById('p').textContent = n;
 setTimeout(tick, 20);
 </script>"""
 
+# (task 3180d) A page whose ticks go through arguments objects closures hold: a sloppy wrapper
+# without parameters (debounce's `args = arguments`), a strict function's, and testharness.js's form,
+# an outer function with a parameter whose call never names `arguments`.
+ARGUMENTS = """<!doctype html><p id=p>0</p><script>
+var later = (function (scope) {
+  var held = null;
+  return function () { var context = this, args = arguments; held = function () { return context.base + args[0] + args.length; }; return held; };
+})(self);
+var strictArgs = (function () { "use strict"; const args = arguments; return () => args; })("s", 2);
+var n = 0, step = later.call({ base: 100 }, 1, "x");
+function tick() { n++; const a = strictArgs();
+  console.log('ARGS ' + n + ' ' + step() + ' ' + Object.prototype.toString.call(a) + ' ' + a[0] + a[1] + ' ' + a.length);
+  if (n < 5000) setTimeout(tick, 20); }
+setTimeout(tick, 20);
+</script>"""
 
 # A frame runtime's page (realsite --frame): it holds its embedder's proxy, answers each message
 # from it with the count of messages so far, and logs each with whether its source is that proxy.
@@ -158,6 +173,21 @@ class Checkpoints(unittest.TestCase):
         restored = Runtime(self.args() + ["--restore", str(image)], stop_after(20, save=10, path=again)).run()
         self.assertEqual(restored.code, 0, restored.stderr[-2000:])
         self.assertNotIn("error", restored.saved[0], restored.saved[0])
+
+    def test_arguments_objects(self):
+        """(task 3180d) Arguments objects that closures hold survive a save and a restore: the
+        restored page's ticks read the same values, and the strict one is still an Arguments object."""
+        (self.root / "page.html").write_text(ARGUMENTS)
+        image = self.root / "page.ckpt"
+        source = Runtime(self.args(), stop_after(30, save=20, path=image)).run()
+        self.assertEqual(source.code, 0, source.stderr[-2000:])
+        self.assertNotIn("error", source.saved[0], source.saved[0])
+        restored = Runtime(self.args() + ["--restore", str(image)], stop_after(20)).run()
+        self.assertEqual(restored.code, 0, restored.stderr[-2000:])
+        self.assertIn("realsite: restored from", restored.stderr)
+        lines = [line.split("ARGS ", 1)[1].split(" ", 1)[1] for line in restored.stderr.splitlines() if "ARGS " in line]
+        self.assertTrue(lines, restored.stderr[-2000:])
+        self.assertEqual(set(lines), {"103 [object Arguments] s2 2"})
 
     def test_frame_runtime(self):
         """A frame runtime (--frame) saved and restored: its embedder's proxy keeps its identity and

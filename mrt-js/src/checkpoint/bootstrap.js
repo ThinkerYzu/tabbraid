@@ -166,6 +166,12 @@ function bootstrapTable(dbg, global, seeds, force) {
     const made = global.executeInGlobal(source);
     if (made && made.return instanceof Debugger.Object && made.return.proto) addSeed(name, made.return.proto);
   }
+  // (task 3180d) %ThrowTypeError%, the getter and setter of a strict call's arguments object's
+  // `callee`, which no global reaches
+  const strictArguments = global.executeInGlobal("(function () { \"use strict\"; return arguments; })()");
+  const callee = strictArguments && strictArguments.return instanceof Debugger.Object &&
+    strictArguments.return.getOwnPropertyDescriptor("callee");
+  if (callee && callee.get instanceof Debugger.Object && !callee.get.script) addSeed("%ThrowTypeError%", callee.get);
   const typed = isDefined(raw, "Uint8Array") && global.getOwnPropertyDescriptor("Uint8Array");
   if (typed && typed.value instanceof Debugger.Object && typed.value.proto) addSeed("%TypedArray%", typed.value.proto);
   // (task ad7a0) the prototypes of array and string iterators, the prototypes of new ones the

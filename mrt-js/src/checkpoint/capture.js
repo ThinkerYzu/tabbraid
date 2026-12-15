@@ -827,10 +827,13 @@
     }
 
     // The listener list of a target (`target` its value) as a record. An event handler's place, a
-    // listener with an AbortSignal and one another window added are refused by name.
+    // listener with an AbortSignal and one another window added are refused by name. A list whose
+    // listeners were all removed is left out (task 3180d): it orders nothing, no signal follows it,
+    // and the loader takes only lists with entries (counted all the same: the target's new list is it).
     function listRecord(target, native) {
       const list = native.listeners;
       counted("ListenerList");
+      if (!list.entries.length) return;
       const result = { type: types.listener, target, nextId: list.nextId, entries: null };
       const index = add(result);
       lists.push(result);
@@ -1097,10 +1100,32 @@
         lastModified: name === undefined ? null : lastModified });
     }
 
+    // An arguments object (task 3180d), held by a binding or property after its call: an object
+    // record marked `arguments`, true for a mapped one (sloppy code), false for an unmapped one
+    // (strict code, or parameters that are not simple names). The loader makes one of that kind
+    // and gives it the saved own properties. A mapped object of a function with parameters is
+    // refused for good: its elements share their slots with the call's parameters, which no restored
+    // object can do. Mapped is told by `callee`, a data property only on a mapped one.
+    function argumentsRecord(object) {
+      const callee = object.getOwnPropertyDescriptor("callee");
+      const mapped = !!callee && "value" in callee;
+      if (mapped) {
+        const fn = callee.value;
+        if (!(fn instanceof Debugger.Object) || !fn.callable || !fn.parameterNames) throw later("arguments object whose callee is not its function");
+        // (refused for good, task 3180d)
+        if (fn.parameterNames.length) throw new Error("arguments object of a call with parameters");
+      } else if (!callee) {
+        // (its callee deleted: whether it was mapped is not known)
+        throw later("arguments object without its callee");
+      }
+      return Object.assign(common(object, types.object), { arguments: mapped });
+    }
+
     function record(object, realm) {
       switch (object.class) {
       case "Object": return objectRecord(object);
       case "Array": return common(object, types.array);
+      case "Arguments": return argumentsRecord(object);
       case "Function": return functionRecord(object, realm);
       case "ArrayBuffer": {
         // (its expandos, prototype and extensibility, task 602f2: as any object's)
@@ -2433,8 +2458,17 @@
     // has no arguments, home object, new.target or direct eval of that call's)
     const ARROW_RELATIVES = "arrow function using arguments, super, new.target or eval inside a function or method";
     // (task 602f2: a Unicode identifier, a letter-like start and letters or digits after it, as the
-    // image check's binding_name accepts: no combining mark or connector other than _)
-    const identifier = /^(?:[$_]|(?=\p{Alphabetic})\p{ID_Start})(?:[$\u200C\u200D]|(?=[\p{Alphabetic}\p{Nd}])\p{ID_Continue})*$/u;
+    // image check's binding_name accepts: no combining mark or connector other than _, which task
+    // 3180d allowed after the first character too, as binding_name does)
+    const identifier = /^(?:[$_]|(?=\p{Alphabetic})\p{ID_Start})(?:[$_\u200C\u200D]|(?=[\p{Alphabetic}\p{Nd}])\p{ID_Continue})*$/u;
+    // (task 3180d) the words mod.rs's binding_name refuses (RESERVED), and those of them a sloppy
+    // scope may declare (STRICT_RESERVED)
+    const RESERVED = new Set(["arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+      "default", "delete", "do", "else", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if",
+      "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "package", "private", "protected",
+      "public", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void",
+      "while", "with", "yield"]);
+    const SLOPPY_NAMES = new Set(["implements", "interface", "package", "private", "protected", "public", "static"]);
     // (task 5da5c) `realm`: the window whose functions close over it; a scope is one window's.
     function environment(env, topStrict, realm) {
       if (!env) return null;
@@ -2452,6 +2486,13 @@
         if (known !== null && (records[known].realm || 0) !== realm) throw new Error("scope shared by two windows");
         return known;
       }
+      // (task 3180d) A binding named `arguments` under a function (its arguments object, or a `var`
+      // or `let` of that name) is left out: no restorable closure reads it. A function or method
+      // within has its own, and an arrow function naming it there is refused for good
+      // (ARROW_RELATIVES). The engine makes the object for a debuggee's calls that never name it
+      // (testharness.js's outer function), so it is common. The object itself is saved where
+      // something else holds it (argumentsRecord). Only a sloppy global-level block's `let
+      // arguments` is read by a closure: refused.
       const names = env.names().filter(name => {
         if (name !== "arguments") return true;
         const bound = env.getVariable(name);
@@ -2459,9 +2500,8 @@
             (bound.missingArguments || bound.optimizedOut)) {
           return false;
         }
-        // (refused for good, task ad7a0: a sloppy function's arguments object shares its slots with
-        // the call's parameters, which no rebuilt scope can do)
-        throw new Error("arguments object of a call");
+        if (underFunction(env)) return false;
+        throw later("binding named arguments outside a function");
       });
       if (env.scopeKind === "class body" && names.length) throw later("class body binding");
       // (task ad7a0) a function call's `this`, kept because an arrow function or eval uses it
@@ -2482,7 +2522,12 @@
       envIds.set(env, id);
       result.bindings = names.map(name => {
         // (a restored scope's `this` binding, task ad7a0, is an ordinary one)
-        if (!identifier.test(name) || (name.startsWith("$mrtCheckpoint") && name !== THIS_BINDING)) throw later("binding name " + name);
+        // (task 3180d) a reserved word, as the image check's binding_name refuses: a sloppy scope's
+        // may be one reserved only in strict code
+        if (!identifier.test(name) || (name.startsWith("$mrtCheckpoint") && name !== THIS_BINDING) ||
+            (RESERVED.has(name) && (strict || !SLOPPY_NAMES.has(name)))) {
+          throw later("binding name " + name);
+        }
         const bound = env.getVariable(name);
         if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
           // (task ad7a0) a binding not initialized yet: declared where the rebuilt scope never runs

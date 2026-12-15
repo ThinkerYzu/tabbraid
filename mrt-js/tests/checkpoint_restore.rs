@@ -420,6 +420,20 @@ mod linux {
               const fresh = new Options();
               if (fresh.opts.size !== f.effects - 2 || f.effects !== f.effectsAtSave + 3) fail("constructor defaults after restore");
               f.effects = f.effectsAtSave;
+              // (task 3180d) arguments objects held by closures
+              const toTag = o => Object.prototype.toString.call(o);
+              const sa = f.sloppyArgs();
+              if (toTag(sa) !== "[object Arguments]" || sa.length !== 3 || sa[0] !== 1 || sa[1] !== "two" || sa[2].three !== 3 ||
+                  sa.extra !== "x" || [...sa].length !== 3 || typeof sa.callee !== "function" || Array.isArray(sa)) fail("mapped arguments object");
+              const st = f.strictArgs(), thrower = Object.getOwnPropertyDescriptor(st, "callee");
+              if (toTag(st) !== "[object Arguments]" || st.length !== 2 || st[1] !== "q" || [...st].join() !== "p,q" ||
+                  !thrower || thrower.get !== thrower.set || thrower.configurable) fail("unmapped arguments object");
+              let threw = false;
+              try { st.callee; } catch (e) { threw = e instanceof TypeError; }
+              if (!threw) fail("unmapped arguments object's callee");
+              if (f.debounced() !== 15 || f.debounce.call({ base: 1 }, 4, 5)() !== 10) fail("debounce over arguments");
+              if (f.namesArguments() !== "kept") fail("closure of a call naming arguments");
+              step(f.sloppyName, "sloppy binding named with a strict reserved word");
             }"#,
             "checkpoint-builtins-verify",
         ));
@@ -2059,7 +2073,16 @@ mod linux {
               const c = C.make(); Object.setPrototypeOf(c, o); return c; })();",
              "unsupported JS state: private field or method of a class not on its prototype chain (task a5339)"),
             // (refused for good, task ad7a0)
-            ("checkpointRoot.held = (function () { return () => arguments; })();", "unsupported JS state: arguments object of a call"),
+            ("checkpointRoot.held = (function () { return () => arguments; })();",
+             "unsupported JS state: arrow function using arguments, super, new.target or eval inside a function or method"),
+            // (refused for good, task 3180d: its elements share slots with the parameters)
+            ("checkpointRoot.held = (function (a) { return arguments; })(1);", "unsupported JS state: arguments object of a call with parameters"),
+            ("checkpointRoot.held = (function () { delete arguments.callee; return arguments; })();",
+             "unsupported JS state: arguments object without its callee"),
+            ("{ let arguments = 1; checkpointRoot.held = () => arguments; }",
+             "unsupported JS state: binding named arguments outside a function"),
+            ("checkpointRoot.held = (function () { var let = 1; return function () { return let; }; })();",
+             "unsupported JS state: binding name let"),
             ("var held = { m() { return () => super.x; } }.m();",
              "unsupported JS state: arrow function using arguments, super, new.target or eval inside a function or method"),
             // (task 06b7b) suspended frames, which the pinned engine cannot make again (task 5a535), and

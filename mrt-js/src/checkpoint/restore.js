@@ -88,6 +88,8 @@
     "%AsyncFunction.prototype%": g => getPrototypeOf(g === globalThis ? async function () {} : g.eval("(async function () {})")),
     "%AsyncGeneratorFunction.prototype%": g => getPrototypeOf(g === globalThis ? async function* () {} : g.eval("(async function* () {})")),
     "%TypedArray%": g => getPrototypeOf(getOwnPropertyDescriptor(g, "Uint8Array").value),
+    // (task 3180d) the getter of a strict call's arguments object's `callee`
+    "%ThrowTypeError%": g => getOwnPropertyDescriptor(g.eval("(function () { \"use strict\"; return arguments; })()"), "callee").get,
     // (task ad7a0) the prototypes of new array and string iterators
     "%ArrayIteratorPrototype%": g => getPrototypeOf(getOwnPropertyDescriptor(g.Array.prototype, "values").value.call(new g.Array())),
     "%StringIteratorPrototype%": g => getPrototypeOf(getOwnPropertyDescriptor(g.String.prototype, makeSymbol.iterator).value.call("")),
@@ -137,6 +139,17 @@
 
   // Unique symbols first (task a6bb2): other records' values name them.
   const cells = records.map(entry => entry.type === types.symbol ? (entry.description === null ? makeSymbol() : makeSymbol(entry.description)) : undefined);
+  // (task 3180d) An arguments object of window `g`, mapped (a sloppy function's) or not (a strict
+  // one's), of a call with no arguments: pass two gives it the saved properties.
+  const argumentsMakers = new Map();
+  function makeArguments(g, mapped) {
+    if (!argumentsMakers.has(g)) {
+      const text = "[function () { return arguments; }, function () { \"use strict\"; return arguments; }]";
+      argumentsMakers.set(g, g === globalThis ? indirectEval(text) : g.eval(text));
+    }
+    return argumentsMakers.get(g)[mapped ? 0 : 1]();
+  }
+
   function firstCell(entry) {
     // (made in the record's window, task 5da5c)
     const g = realmOf(entry);
@@ -144,7 +157,8 @@
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
     // (task 80601) a CompressionStream or DecompressionStream never used, by its constructor; (task
     // 11b1a) one whose streams the page read made bare, and put over its stream below
-    case types.object: return entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
+    // (task 3180d) an arguments object: one of its kind, made by a call in its window
+    case types.object: return entry.arguments !== undefined ? makeArguments(g, entry.arguments) : entry.port ? g.__mrt.makePort(...entry.port) : entry.request ? g.__mrt.makeRequest() :
       entry.compression ? g.__mrt.makeCompression(entry.compression[0], entry.compression[1], entry.compression.length === 3) :
       entry.worker ? g.__mrt.makeWorker(...entry.worker) : entry.sharedWorker ? g.__mrt.makeSharedWorker() :
       entry.nestedWorker ? g.__mrt.makeNestedWorker(...entry.nestedWorker) : new g.Object();
@@ -905,6 +919,9 @@
     if (entry.type === types.error || entry.type === types.class || (madeByProgram.has(id) && entry.meta === undefined) || entry.stamp) {
       for (const key of [...getOwnPropertyNames(cell), ...getOwnPropertySymbols(cell)]) delete cell[key];
     }
+    // (task 3180d) an arguments object's too, but an unmapped one's callee, which cannot be deleted
+    // and is saved as it was made
+    if (entry.arguments !== undefined) for (const key of ownKeys(cell)) deleteProperty(cell, key);
     // (task 0dc13) a dense array's elements, then its other properties; a shaped object's values, in
     // its shape's order: writable, enumerable, configurable data properties. The loader (slots.rs)
     // gives a number, a string or a boolean bare, and any other value tagged.

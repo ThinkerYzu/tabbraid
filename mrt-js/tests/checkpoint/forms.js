@@ -5,6 +5,7 @@
 // objects, and a pending promise whose reaction is that bound function; Intl and Temporal objects;
 // classes with private elements whose constructors have defaults and patterns. (A global `let` left
 // in its dead zone is made by a script that throws first, which the test runs after this one.)
+// Arguments objects that closures hold (task 3180d).
 var forms = { log: [], effects: 0 };
 forms.lone = "chunk\ud83d";
 forms.loneMap = new Map([["k", "\udc00tail"]]);
@@ -64,3 +65,18 @@ class Sub extends Options {
 forms.options = new Options({ size: 2, tags: ["t"], "quoted key": 4 }, "L", "E");
 forms.sub = new Sub(5);
 forms.effectsAtSave = forms.effects;
+// (task 3180d) arguments objects a closure holds after their call: a sloppy function's without
+// parameters (mapped) with an expando, a strict one's (unmapped), a debounce wrapper's that a
+// queued closure applies, and a call whose own `arguments` binding no closure names (a mapped
+// object of a function with parameters, left out of the saved scope)
+forms.sloppyArgs = (function () { var args = arguments; args.extra = "x"; return function () { return args; }; })(1, "two", { three: 3 });
+forms.strictArgs = (function (a) { "use strict"; const args = arguments; return () => args; })("p", "q");
+forms.debounce = (function (fn) {
+  var pending = null;
+  return function () { var context = this, args = arguments; pending = function () { return fn.apply(context, args); }; return pending; };
+})(function (a, b) { return this.base + a + b; });
+forms.debounced = forms.debounce.call({ base: 10 }, 2, 3);
+forms.namesArguments = (function (p) { if (arguments.length !== 1) throw Error("setup"); return function () { return p; }; })("kept");
+// (task 3180d) a sloppy scope's binding named with a word reserved only in strict code, and one
+// with an underscore after its first character
+forms.sloppyName = (function () { var interface = 0, snake_case = 1; return function () { snake_case++; return ++interface; }; })();
