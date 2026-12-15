@@ -50,7 +50,10 @@
 // runtimeBaseline: the baseline's runtime fingerprint (runtime.js tags)
 // bootstrapTable, runtimeState: the functions in bootstrap.js and runtime.js
 // classes: the functions in classes.js (task a6bb2)
-((spec, baseline, runtimeBaseline, bootstrapTable, runtimeState, classes) => {
+// encode: encode.js (task c9ec5). With spec.binary the graph is not returned as JSON: encode.js
+// makes the image's binary graph section of it, handed over through checkpointGraphOut, and only
+// the first line is returned. spec.checkEncoder (tests) returns the graph's JSON after it as well.
+((spec, baseline, runtimeBaseline, bootstrapTable, runtimeState, classes, encode) => {
   const dbg = new Debugger();
   // (task 1db3e) a module's code parses only with the module goal (import.meta): code a script does
   // not parse is tried as a module, whose goal is the stricter one
@@ -68,10 +71,17 @@
   } }))(globalThis.Reflect.parse);
   try {
     // (task 1868e) a line of the rest ({bootstrap, counts, records: the graph's record count}), then
-    // the graph, which the writer puts into the image as this text: it reads only the first line
+    // the graph, which the JSON writer puts into the image as this text: it reads only the first
+    // line. (task c9ec5) A binary save gets the line alone, with encode.js's time (encodeMs).
     const { graph, ...rest } = capture();
     rest.records = graph.records.length;
-    const text = JSON.stringify(rest) + "\n" + JSON.stringify(graph);
+    if (spec.binary) {
+      const start = Date.now();
+      const { bytes, length } = encode.graph(graph);
+      checkpointGraphOut(bytes, length);
+      rest.encodeMs = Date.now() - start;
+    }
+    const text = spec.binary && !spec.checkEncoder ? JSON.stringify(rest) : JSON.stringify(rest) + "\n" + JSON.stringify(graph);
     // (task 602f2) A lone surrogate anywhere else (a property key, a name, a source) is escaped by
     // JSON.stringify, and the image's JSON parser refuses the escape: refused here by name, for good.
     if (/(?:^|[^\\])(?:\\\\)*\\ud[89a-f]/.test(text)) throw new Error("lone surrogate in a key, name or source");

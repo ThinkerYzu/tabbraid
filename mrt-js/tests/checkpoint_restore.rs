@@ -162,7 +162,7 @@ mod linux {
     /// The embedder's side of the entry point: this test's profile.
     /// (task ef234) A save writes the binary image, or under CHECKPOINT_JSON the JSON one.
     fn config(fault: Fault) -> Config {
-        Config { profile: PROFILE.into(), partition: PARTITION.into(), fault, json: json_images() }
+        Config { profile: PROFILE.into(), partition: PARTITION.into(), fault, json: json_images(), check_encoder: true }
     }
 
     /// A page opted in to checkpoints: its bootstrap recorded before its scripts run.
@@ -297,6 +297,9 @@ mod linux {
         };
         let run_binary = |mode: &str, path: &Path, recapture: Option<&Path>| child(false, mode, path, recapture);
         let run = |mode: &str, path: &Path, recapture: Option<&Path>| child(true, mode, path, recapture);
+        // (task c9ec5) encode.js's corner cases (each binary save here checks it against binary.rs too)
+        assert_eq!(run_binary("encoder", dir, None).trim(), "ok");
+        println!("encode.js wrote binary.rs's graph sections");
         let as_json = |path: &Path| -> Value {
             let bytes = std::fs::read(path).unwrap();
             assert!(binary::is_binary(&bytes), "{} is not a binary image", path.display());
@@ -389,6 +392,60 @@ mod linux {
         assert_eq!(converted(&|j| j["graph"]["records"][shaped]["shape"] = json!(9999)), "invalid graph");
         assert_eq!(converted(&|j| j["arena"] = json!("AAAA")), "invalid DOM arena");
         println!("damaged and changed binary images were refused");
+    }
+
+    /// (task c9ec5) encode.js's graph section is binary.rs's, byte for byte, for graphs with every
+    /// form the JSON route gives its own reading: keys in UTF-8 order (a surrogate pair against
+    /// U+E000 and up), integers past 2^53, i64 and u64, -0, non-finite numbers, holes, undefined,
+    /// functions and toJSON, tagged values and records just outside their binary forms, a shapes table
+    /// that is not one; and a lone surrogate anywhere is refused.
+    fn encoder_cases(page: &mut Page) {
+        let cases = [
+            "({ records: [] })",
+            "({})",
+            "[]",
+            "({ records: 5, shapes: [] })",
+            r#"({ b: 1, a: [1, , undefined, () => 1, NaN, -0, Infinity], "\u{e000}": 1, "😀": 2, "é": 3, "10": 4, "9": 5, u: undefined, f() {} })"#,
+            "({ n: [2 ** 53, 2 ** 53 + 2, 2 ** 60, -(2 ** 60), 2 ** 63, -(2 ** 63), 2 ** 64, 1e21 - 65536, 1e21, 1.5, -1.5e-300, 5e-324] })",
+            "({ d: new Date(0), j: { toJSON(k) { return [k, 1]; } } })",
+            r#"({ shapes: [[["r", 1], true, ["a", "b"]], [["z"], false, []]], records: [
+                { type: 3, shape: 0, data: [["n", 1], ["n", -0.5], ["n", "-0"], ["n", "NaN"], ["n", "Infinity"], ["n", "-Infinity"], ["n", "x"]] },
+                { type: 3, shape: 1, realm: 2, data: [["s", "é😀"], ["S", "d800"], ["N", "123"], ["b", true], ["b", false], ["u"], ["z"]] },
+                { type: 3, shape: 1, data: [["r", 0], ["y", 1], ["r", -1], ["r", 1.5], ["r", 2 ** 32], ["y", "x"], ["s", 1], ["b", 1], ["x", true], ["é", 1], ["u", 1], ["n", null], ["n", NaN], ["n", [1]], ["n", {}], undefined, , null, 7, "s"] },
+                { type: 3, shape: 2, data: [] },
+                { type: 3, shape: 0, realm: 0, data: [] },
+                { type: 3, shape: 0, realm: null, data: [] },
+                { type: -1, shape: 0, data: [] },
+                { type: 2 ** 32, shape: 0, data: [] },
+                { type: 3, shape: 0, data: [], extra: 1 },
+                { type: 3, shape: 0, data: [], elements: [] },
+                { type: 3, shape: 0, data: [], realm: undefined, f() {} },
+                { type: 3, shape: 0, data: 5 },
+                { type: 4, proto: ["r", 0], extensible: true, props: [["length", "d", ["n", 2], 2], ["x", "d", ["s", "y"], 7]], elements: [["n", 1], , ["u"]] },
+                { type: 4, realm: 3, proto: ["z"], extensible: false, props: [], elements: [] },
+                { type: 4, proto: ["z"], extensible: false, props: [["x", "a", ["n", 1], 7]], elements: [] },
+                { type: 4, proto: ["z"], extensible: false, props: [["x", "d", ["n", 1], 256]], elements: [] },
+                { type: 4, proto: ["z"], extensible: false, props: [["x", "d", ["n", 1]]], elements: [] },
+                { type: 4, proto: ["z"], extensible: 1, props: [], elements: [] },
+                { type: 4, proto: ["z"], extensible: false, props: [], elements: [], data: [] },
+                { type: 4, proto: ["z"], extensible: false, props: [], elements: [], other: 1 },
+                { type: 4, extensible: false, props: [], elements: [] },
+                { type: 5, bindings: [["a", ["n", 1]]], strict: true },
+                null, undefined, [1, 2], 7, "text",
+              ], clock: 12.5, runtime: [["k", ["s", "v"]]] })"#,
+            r#"({ shapes: [[["r", 1], 1, ["a"]]], records: [{ type: 3, shape: 0, data: [] }] })"#,
+            r#"({ shapes: [[["r", 1], true, ["a", 1]]], records: [] })"#,
+            r#"({ shapes: 7, records: [{ type: 3, shape: 0, data: [] }] })"#,
+        ];
+        for case in cases {
+            if let Err(why) = checkpoint::check_encoder(page, case) {
+                panic!("encoder case {case}: {why}");
+            }
+        }
+        for case in [r#"({ "\ud800": 1 })"#, r#"({ a: "x\udc00" })"#, r#"({ shapes: [[["z"], true, ["\ud800"]]] })"#, r#"({ records: [{ type: 3, shape: 0, data: [["s", "\udbff"]] }], shapes: [[["z"], true, ["a"]]] })"#] {
+            assert_eq!(checkpoint::check_encoder(page, case), Err("lone surrogate in a key, name or source".into()), "{case}");
+        }
+        assert!(checkpoint::check_encoder(page, "({ a: 1n })").is_err(), "a BigInt is refused");
     }
 
     /// (task 1868e) The fixture `mode` saved at `path` saves the same graph in a fresh process that
@@ -4996,6 +5053,14 @@ mod linux {
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            // (task c9ec5) encode.js against binary.rs's encoder, on graphs the walk does not make
+            Some("encoder") => {
+                let mut page = Page::new(Dom::parse("<!DOCTYPE html><p>"));
+                encoder_cases(&mut page);
+                drop(page);
+                mrt_js::shutdown();
+                println!("ok");
             }
             Some("capture-plain") => {
                 let mut page = plain_fixture();

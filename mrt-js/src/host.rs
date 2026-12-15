@@ -90,6 +90,9 @@ pub struct Host {
     /// Stage 6's bridge: requests out on stdout, replies in on stdin (one JSON line each).
     pub bridge: bool,
     pub(crate) checkpoint_services: bool,
+    /// (task c9ec5) the binary graph section the checkpoint writer handed over
+    /// (mrt_checkpoint_graph_out), until the save takes it
+    pub(crate) checkpoint_graph: Option<Vec<u8>>,
     fetch_channels: std::collections::HashMap<u32, crate::direct_fetch::FetchChannel>,
     fetch_reports: Vec<String>,
     /// Calls made over the direct channels since the launcher last heard: live fetch jobs, image
@@ -326,6 +329,7 @@ impl Host {
             resizes: Vec::new(),
             bridge: false,
             checkpoint_services: false,
+            checkpoint_graph: None,
             fetch_channels: std::collections::HashMap::new(),
             fetch_reports: Vec::new(),
             direct_job_calls: [0; 8],
@@ -2964,6 +2968,14 @@ extern "C" fn mrt_bridge(h: *mut c_void, req: *const c_char, len: usize, checkpo
 #[unsafe(no_mangle)]
 extern "C" fn mrt_checkpoint_services_allowed(h: *mut c_void) -> i32 {
     i32::from(unsafe { host(h) }.checkpoint_services)
+}
+
+/// (task c9ec5) The debugger global's checkpointGraphOut: keep the `len` bytes at `data`, the graph
+/// section capture.js encoded, for the save to take.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_checkpoint_graph_out(h: *mut c_void, data: *const u8, len: usize) {
+    let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data, len) }.to_vec() };
+    unsafe { host(h) }.checkpoint_graph = Some(bytes);
 }
 
 /// The connection `env` is asked on (MRT_DIRECT_ENV, task 3ff29), one for the runtime's windows and

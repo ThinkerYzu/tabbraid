@@ -311,6 +311,8 @@ int32_t mrt_style_op(void* host, int32_t op, const char* css, size_t css_len, co
 // 0 when the page has no bridge (jscount and the tests).
 int32_t mrt_bridge(void* host, const char* req, size_t len, bool checkpoint, const char** out, size_t* out_len);
 int32_t mrt_checkpoint_services_allowed(void* host);
+// (task c9ec5) the binary graph section the checkpoint writer made (checkpointGraphOut), copied by Rust
+void mrt_checkpoint_graph_out(void* host, const uint8_t* data, size_t len);
 // Dedicated and shared workers (DESIGN, "Workers: the build plan"; GAPS B85): a worker's context and
 // global, made on its own thread (worker.rs), a SharedWorkerGlobalScope when `shared`; the page's
 // requests to its workers (__mrtWorker: JSON in, JSON out); what a worker hands its parent at the end

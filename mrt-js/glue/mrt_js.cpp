@@ -9187,6 +9187,31 @@ NATIVE(DebuggerGlobal_weakKeys) {
   return true;
 }
 
+// checkpointGraphOut(bytes, length) in the debugger global (task c9ec5): hands the first `length`
+// bytes of Uint8Array `bytes`, the binary graph section capture.js encoded, to the page's host
+// (mrt_checkpoint_graph_out), so the save takes the graph without any JSON text.
+NATIVE(DebuggerGlobal_checkpointGraphOut) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  JSObject* array = args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr;
+  if (!array || !JS_IsUint8Array(array) || !args.get(1).isNumber()) {
+    JS_ReportErrorASCII(cx, "checkpointGraphOut: not a Uint8Array and a length");
+    return false;
+  }
+  double wanted = args[1].toNumber();
+  if (!(wanted >= 0 && wanted <= double(JS_GetTypedArrayLength(array)))) {
+    JS_ReportErrorASCII(cx, "checkpointGraphOut: length past the array");
+    return false;
+  }
+  JS::AutoCheckCannotGC nogc;
+  bool shared;
+  size_t length;
+  uint8_t* data;
+  js::GetUint8ArrayLengthAndData(array, &length, &shared, &data);
+  mrt_checkpoint_graph_out(tJs->host, data, size_t(wanted));
+  return true;
+}
+
 // promiseHandled(promise) in the debugger global (task a6bb2): whether a settled page promise has a
 // handler, or was marked handled (JS::GetPromiseIsHandled). The writer saves it so the loader can
 // leave a handled rejection out of the runtime's rejection tracking.
@@ -9520,6 +9545,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "weakKeys", DebuggerGlobal_weakKeys, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "promiseHandled", DebuggerGlobal_promiseHandled, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "checkpointGraphOut", DebuggerGlobal_checkpointGraphOut, 2, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "homeObject", DebuggerGlobal_homeObject, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "lexicalThis", DebuggerGlobal_lexicalThis, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "fieldKeys", DebuggerGlobal_fieldKeys, 1, 0) ||

@@ -40,8 +40,9 @@ enum Command {
     Terminate,
     /// (task 355af) Save the worker's state for its page's persistent checkpoint, at the page's task
     /// boundary (the worker waits for commands between its tasks, so it is at one too). The reply's
-    /// `info` is the JSON {image} or {error}. Reads only: the worker goes on either way.
-    Checkpoint,
+    /// `info` is the JSON {image} or {error}, and (task c9ec5) for a binary save the reply's `graph`
+    /// the graph section. Reads only: the worker goes on either way.
+    Checkpoint(crate::checkpoint::GraphForm),
 }
 
 /// A worker's answer to each command.
@@ -56,6 +57,8 @@ struct Reply {
     closed: bool,
     /// The answer to `Gc` (the milliseconds the idle GC waited) or to `Memory` (a JSON object).
     info: String,
+    /// (task c9ec5) The answer to a binary `Checkpoint`: the worker's graph section.
+    graph: Option<Vec<u8>>,
 }
 
 /// What a worker was started with (task 355af): its config (bridge.js's JSON), its global's origin
@@ -144,9 +147,11 @@ impl Workers {
 
     /// (task 355af) The shared pause of a persistent checkpoint: each live worker saves its state
     /// (`Command::Checkpoint`) while the page's thread waits, as for any of its tasks. Returns, in id
-    /// order, each live worker's id, start and image (JSON), and the length of the list (ended
-    /// workers' ids stay taken). On the first refusal, its reason: nothing changed in any worker.
-    pub(crate) fn checkpoint(&mut self) -> Result<(Vec<(usize, WorkerStart, String)>, usize), String> {
+    /// order, each live worker's id, start, image ({bootstrap}, and {graph} for a JSON save) and (task
+    /// c9ec5) graph section for a binary save (`form`), and the length of the list (ended workers'
+    /// ids stay taken). On the first refusal, its reason: nothing changed in any worker.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn checkpoint(&mut self, form: crate::checkpoint::GraphForm) -> Result<(Vec<(usize, WorkerStart, serde_json::Value, Option<Vec<u8>>)>, usize), String> {
         let mut saved = Vec::new();
         for (id, w) in self.list.iter_mut().enumerate() {
             // (a worker that called close() ended its thread: an ended one, as a terminated worker)
@@ -156,12 +161,15 @@ impl Workers {
             if config["type"] != "classic" {
                 return Err(format!("module worker (task {})", crate::checkpoint::FRAMES_TASK));
             }
-            let reply = w.ask(Command::Checkpoint).ok_or_else(|| "worker ended during the checkpoint".to_string())?;
-            let result: serde_json::Value = serde_json::from_str(&reply.info).map_err(|_| "worker checkpoint failed".to_string())?;
+            let reply = w.ask(Command::Checkpoint(form)).ok_or_else(|| "worker ended during the checkpoint".to_string())?;
+            let mut result: serde_json::Value = serde_json::from_str(&reply.info).map_err(|_| "worker checkpoint failed".to_string())?;
             if let Some(error) = result["error"].as_str() {
                 return Err(format!("worker: {error}"));
             }
-            saved.push((id, w.start.clone(), result["image"].to_string()));
+            if form.binary && reply.graph.is_none() {
+                return Err("worker checkpoint failed".into());
+            }
+            saved.push((id, w.start.clone(), result["image"].take(), reply.graph));
         }
         Ok((saved, self.list.len()))
     }
@@ -235,7 +243,7 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Op
         match crate::checkpoint::restore_worker(&mut page, &image, &config) {
             Ok(()) => info = "ok".into(),
             Err(error) => {
-                let _ = replies.send(Reply { next: None, out: Vec::new(), console: Vec::new(), closed: true, info: error.reason() });
+                let _ = replies.send(Reply { next: None, out: Vec::new(), console: Vec::new(), closed: true, info: error.reason(), graph: None });
                 return;
             }
         }
@@ -248,7 +256,7 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Op
         let missing_log = std::env::var_os("MRT_MISSING_LOG").is_some();
         page.eval(&format!("__mrt.workerStart({}, {at}, {missing_log})", crate::js_string(&config)), "worker");
     }
-    let reply = |page: &mut Page, info: String| {
+    let reply = |page: &mut Page, info: String, graph: Option<Vec<u8>>| {
         // Workers have no wait exchange to carry their final fetch diagnostics.
         page.host_mut().flush_direct_fetch_reports();
         let out = std::mem::take(&mut page.host_mut().worker_out);
@@ -261,13 +269,14 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Op
             Instant::now().checked_add(Duration::from_secs_f64(((next - now) / 1000.0).max(0.0)))
         };
         let console = std::mem::take(&mut page.host_mut().console);
-        let _ = replies.send(Reply { next, out, console, closed, info });
+        let _ = replies.send(Reply { next, out, console, closed, info, graph });
         closed
     };
-    if reply(&mut page, std::mem::take(&mut info)) {
+    if reply(&mut page, std::mem::take(&mut info), None) {
         return;
     }
     while let Ok(command) = commands.recv() {
+        let mut graph = None;
         match command {
             Command::Post(data, at) => {
                 page.eval(&format!("__mrt.workerReceive({}, {at})", crate::js_string(&data)), "worker");
@@ -300,15 +309,18 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Op
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.json")), census);
                 }
             }
-            Command::Checkpoint => {
-                info = match crate::checkpoint::capture_worker(&mut page) {
-                    Ok(image) => serde_json::json!({ "image": image }).to_string(),
+            Command::Checkpoint(form) => {
+                info = match crate::checkpoint::capture_worker(&mut page, form) {
+                    Ok((image, bytes)) => {
+                        graph = bytes;
+                        serde_json::json!({ "image": image }).to_string()
+                    }
                     Err(error) => serde_json::json!({ "error": error.reason() }).to_string(),
                 };
             }
             Command::Terminate => return,
         }
-        if reply(&mut page, std::mem::take(&mut info)) {
+        if reply(&mut page, std::mem::take(&mut info), graph) {
             return;
         }
     }

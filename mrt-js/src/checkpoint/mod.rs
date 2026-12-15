@@ -916,6 +916,7 @@ const BASELINE: &str = include_str!("baseline.js");
 const CAPTURE: &str = include_str!("capture.js");
 const CHECK: &str = include_str!("check.js");
 const CLASSES: &str = include_str!("classes.js");
+const ENCODE: &str = include_str!("encode.js");
 const RESTORE: &str = include_str!("restore.js");
 const RUNTIME: &str = include_str!("runtime.js");
 const EXTERNAL: &str = include_str!("external.js");
@@ -1328,6 +1329,25 @@ pub struct Config {
     /// (task ef234) Write the JSON image (format 35) instead of the binary one ([`binary`], the
     /// default since ef234). Kept only to compare the two formats (task dbd7c); restore reads both.
     pub json: bool,
+    /// (task c9ec5) For tests: a binary save also has capture.js write the graph's JSON, and is
+    /// refused unless capture.js's binary graph sections (the page's and each worker's) are the
+    /// bytes [`binary`]'s encoder makes of that JSON.
+    #[doc(hidden)]
+    pub check_encoder: bool,
+}
+
+/// (task c9ec5) How [`capture`] gets the graph from capture.js: as its JSON text (a JSON image), or
+/// as the binary graph section encode.js makes (`binary`), with the JSON as well to compare (`check`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GraphForm {
+    pub(crate) binary: bool,
+    pub(crate) check: bool,
+}
+
+impl GraphForm {
+    fn of(config: &Config) -> GraphForm {
+        GraphForm { binary: !config.json, check: !config.json && config.check_encoder }
+    }
 }
 
 /// Why a save or restore failed.
@@ -1492,8 +1512,11 @@ fn bootstrap_census(page: &mut Page) -> Result<HashMap<String, usize>, Error> {
 /// What the writer needs: record type IDs, limits, staging names, the tasks it names in
 /// refusals, the preserved reflectors, the frame windows' baselines (task 5da5c), and whether the
 /// global is a worker's (task 355af).
-fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool, debugger_reads: bool) -> Value {
+fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool, debugger_reads: bool, form: GraphForm) -> Value {
     json!({
+        // (task c9ec5) the graph as binary bytes, not JSON text; and both, to compare
+        "binary": form.binary,
+        "checkEncoder": form.check,
         "types": record_types(),
         "limits": {
             "records": MAX_RECORDS,
@@ -1740,14 +1763,15 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     // A temporary image is never read. One left by an interrupted save is discarded.
     let _ = std::fs::remove_file(temporary(path));
     SAVE_PHASES.with(|p| *p.borrow_mut() = (Some(std::time::Instant::now()), Vec::new()));
-    let captured = capture(page, false, config.fault == Fault::DebuggerReads)?;
+    let form = GraphForm::of(config);
+    let mut captured = capture(page, false, config.fault == Fault::DebuggerReads, form)?;
     // (task 355af) The shared pause: the page is at a task boundary and its workers wait for it, so
     // each worker saves its state now. One that cannot refuses the page's save, and nothing is
     // published: the page and every worker go on as they were (the writers only read).
     if !page.host_mut().worker_pending.iter().all(|(_, items)| items.is_empty()) {
         return Err(Error::Ineligible(format!("message from a worker on its way (task {FRAMES_TASK})")));
     }
-    let (workers, worker_ids) = page.host_mut().workers.checkpoint().map_err(|why| Error::Ineligible(format!("unsupported worker state: {why}")))?;
+    let (workers, worker_ids) = page.host_mut().workers.checkpoint(form).map_err(|why| Error::Ineligible(format!("unsupported worker state: {why}")))?;
     if workers.len() > MAX_WORKERS || worker_ids > MAX_WORKER_IDS {
         return Err(Error::Ineligible("too many workers".into()));
     }
@@ -1775,20 +1799,28 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         })).collect::<Vec<_>>(),
         // (task 355af) the live workers by id, each with what started it and its own state; the
         // length of the page's worker list, whose ended ids stay taken
-        "workers": workers.iter().map(|(id, start, image)| {
-            let image: Value = serde_json::from_str(image).unwrap_or(Value::Null);
-            json!({
+        // (task c9ec5) a binary save's worker graphs are not in it: they are graph sections of their own
+        "workers": workers.iter().map(|(id, start, image, _)| {
+            let mut worker = json!({
                 "id": id, "config": start.config, "origin": start.origin, "secure": start.secure, "isolated": start.isolated,
                 "shared": start.shared,
-                "bootstrap": image["bootstrap"], "graph": image["graph"],
-            })
+                "bootstrap": image["bootstrap"],
+            });
+            if !form.binary {
+                worker["graph"] = image["graph"].clone();
+            }
+            worker
         }).collect::<Vec<_>>(),
         "workerIds": worker_ids,
         "host": page.host_mut().checkpoint_state(),
     });
     let arena = page.dom().to_bytes();
-    if !config.json {
-        return save_binary(path, config, &build, image, &arena, captured, records);
+    if form.binary {
+        let graph = captured.graph_bytes.take().ok_or(Error::Ineligible("JS graph capture failed".into()))?;
+        drop(captured);
+        let workers = workers.into_iter().map(|(.., graph)| graph.ok_or(Error::Ineligible("unsupported worker state: worker checkpoint failed".into())))
+            .collect::<Result<Vec<_>, _>>()?;
+        return save_binary(path, config, &build, image, &arena, &graph, &workers, records);
     }
     // (the header's keys; serde_json's maps keep keys sorted, so the bytes are as before c39cc)
     let header = image.as_object_mut().unwrap();
@@ -1824,22 +1856,13 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
 }
 
 /// (task c39cc) The rest of [`save`] for a binary image: `meta` is the image's keys but the header's,
-/// the arena's and the graph's. The graph capture.js wrote is read into slots and written as the
-/// binary graph section; the size limit, the digest and the publication are the JSON image's.
-fn save_binary(path: &Path, config: &Config, build: &str, mut meta: Value, arena: &[u8], captured: Captured, records: usize) -> Result<SaveReport, Error> {
-    let graph: Graph = serde_json::from_str(captured.graph()).map_err(|_| Error::Ineligible("graph not readable".into()))?;
-    drop(captured);
-    save_lap("graph_read");
-    let graph = binary::encode_graph(&graph);
-    // (task ef234) each worker's graph a graph section of its own, not part of the meta tree
-    let workers: Vec<Vec<u8>> = meta["workers"].as_array_mut().map(Vec::as_mut_slice).unwrap_or_default().iter_mut()
-        .map(|w| binary::encode_graph(&Graph::from_value(w.as_object_mut().and_then(|w| w.remove("graph")).unwrap_or(Value::Null))))
-        .collect();
-    save_lap("graph_encode");
+/// the arena's and the graph's. (task c9ec5) `graph` and `workers` are the graph sections capture.js
+/// made (encode.js), the page's and each worker's in meta's `workers` order, put in as they are; the
+/// size limit, the digest and the publication are the JSON image's.
+#[allow(clippy::too_many_arguments)]
+fn save_binary(path: &Path, config: &Config, build: &str, meta: Value, arena: &[u8], graph: &[u8], workers: &[Vec<u8>], records: usize) -> Result<SaveReport, Error> {
     let header = binary::Header { registry: REGISTRY_VERSION as u32, build, profile: &config.profile, partition: &config.partition };
-    let (seal, bytes) = binary::encode_image(&header, &meta, arena, &graph, &workers)?;
-    drop(graph);
-    drop(workers);
+    let (seal, bytes) = binary::encode_image(&header, &meta, arena, graph, workers)?;
     if (seal.len() + bytes.len()) as u64 > MAX_IMAGE_BYTES {
         return Err(Error::Ineligible("image too large".into()));
     }
@@ -1853,9 +1876,12 @@ fn save_binary(path: &Path, config: &Config, build: &str, mut meta: Value, arena
 struct Captured {
     /// capture.js's result but the graph: {bootstrap, counts, records}
     result: Value,
-    /// (task 1868e) capture.js's text: the result's line, then from `graph_at` the graph's JSON
+    /// (task 1868e) capture.js's text: the result's line, then from `graph_at` the graph's JSON (none
+    /// for a binary save, task c9ec5, but to check its encoder)
     text: String,
     graph_at: usize,
+    /// (task c9ec5) for a binary save, the graph section encode.js made
+    graph_bytes: Option<Vec<u8>>,
     /// the hash of the baseline the page was checked against
     base: String,
     /// (task 5da5c) the frame windows the census admitted, and the hashes of their baselines
@@ -1873,7 +1899,7 @@ impl Captured {
 /// Check `page` (a window's page, or a worker's: `worker`) against its baseline and the registry,
 /// and walk its realms: the part of a save before anything is written. On an error the page keeps
 /// running unchanged.
-fn capture(page: &mut Page, worker: bool, debugger_reads: bool) -> Result<Captured, Error> {
+fn capture(page: &mut Page, worker: bool, debugger_reads: bool, form: GraphForm) -> Result<Captured, Error> {
     let baseline = page.checkpoint_baseline.clone().ok_or(Error::Ineligible("no bootstrap baseline".into()))?;
 
     // Collect first: garbage is not page state, and an earlier capture's debugger leaves debug
@@ -1915,10 +1941,11 @@ fn capture(page: &mut Page, worker: bool, debugger_reads: bool) -> Result<Captur
     // ID and the preserved Attrs; page code never runs while they are defined.
     let preserved = page.checkpoint_preserved_nodes();
     let staged = page.checkpoint_stage_reflectors();
+    page.host_mut().checkpoint_graph = None;
     let text = if staged {
         let capture = format!(
-            "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME}, {CLASSES})",
-            writer_spec(&preserved, &window_specs, worker, debugger_reads),
+            "({CAPTURE})({}, {}, {}, {BOOTSTRAP}, {RUNTIME}, {CLASSES}, {ENCODE})",
+            writer_spec(&preserved, &window_specs, worker, debugger_reads, form),
             baseline.json,
             baseline.runtime
         );
@@ -1929,6 +1956,7 @@ fn capture(page: &mut Page, worker: bool, debugger_reads: bool) -> Result<Captur
     } else {
         String::new()
     };
+    let graph_bytes = page.host_mut().checkpoint_graph.take();
     page.eval("delete globalThis.checkpointReflectors; delete globalThis.checkpointAttrs;", "checkpoint-capture");
     if !staged {
         return Err(Error::Ineligible("reflectors could not be staged".into()));
@@ -1944,8 +1972,18 @@ fn capture(page: &mut Page, worker: bool, debugger_reads: bool) -> Result<Captur
     if let Some(error) = result["error"].as_str() {
         return Err(Error::Ineligible(format!("unsupported JS state: {error}")));
     }
-    if graph_at == text.len() {
+    // (task c9ec5) encode.js's time, inside the walk's
+    if let Some(ms) = result["encodeMs"].as_f64() {
+        save_note("graph_encode", ms);
+    }
+    if (!form.binary || form.check) && graph_at == text.len() || form.binary && graph_bytes.is_none() {
         return Err(Error::Ineligible("JS graph capture failed".into()));
+    }
+    if form.check {
+        let graph: Graph = serde_json::from_str(&text[graph_at..]).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
+        if graph_bytes.as_deref() != Some(&binary::encode_graph(&graph)[..]) {
+            return Err(Error::Ineligible("encode.js's graph section differs from binary.rs's (task c9ec5)".into()));
+        }
     }
     // Every instance of a saved native class the census found must be one the writer saved.
     let saved = &result["counts"];
@@ -1953,20 +1991,48 @@ fn capture(page: &mut Page, worker: bool, debugger_reads: bool) -> Result<Captur
         "Node" => None,
         _ => Some(saved[class].as_u64().unwrap_or(0) as usize),
     })?;
-    Ok(Captured { result, text, graph_at, base: baseline.hash, windows, window_hashes })
+    Ok(Captured { result, text, graph_at, graph_bytes, base: baseline.hash, windows, window_hashes })
+}
+
+/// (task c9ec5) For tests: whether encode.js makes of graph `expr` (a JS expression, evaluated in a
+/// debugger global of `page`) the graph section [`binary`]'s encoder makes of its JSON text. Err:
+/// encode.js's error (it refuses a lone surrogate) or where the two differ.
+#[doc(hidden)]
+pub fn check_encoder(page: &mut Page, expr: &str) -> Result<(), String> {
+    page.host_mut().checkpoint_graph = None;
+    let script = format!(
+        "(() => {{ const g = ({expr}); try {{ const {{ bytes, length }} = ({ENCODE}).graph(g); \
+         checkpointGraphOut(bytes, length); }} catch (e) {{ return 'error: ' + e.message; }} return JSON.stringify(g); }})()"
+    );
+    let text = debugger_eval(page, &script, "checkpoint-encode");
+    let bytes = page.host_mut().checkpoint_graph.take();
+    if let Some(error) = text.strip_prefix("error: ") {
+        return Err(error.to_string());
+    }
+    let graph: Graph = serde_json::from_str(&text).map_err(|e| format!("JSON not readable: {e}: {text}"))?;
+    let expected = binary::encode_graph(&graph);
+    let bytes = bytes.ok_or("no graph section")?;
+    if bytes != expected {
+        let at = bytes.iter().zip(&expected).position(|(a, b)| a != b).unwrap_or(bytes.len().min(expected.len()));
+        return Err(format!("differs at byte {at} of {} / {}: {text}", bytes.len(), expected.len()));
+    }
+    Ok(())
 }
 
 /// (task 355af) A worker's part of its page's checkpoint, on the worker's thread: its bootstrap and
-/// its graph, as the page's image carries them for it. The worker keeps running either way.
-pub(crate) fn capture_worker(page: &mut Page) -> Result<Value, Error> {
-    let captured = capture(page, true, false)?;
-    let graph: Value = serde_json::from_str(captured.graph()).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
-    let result = captured.result;
-    Ok(json!({
+/// its graph, as the page's image carries them for it. The worker keeps running either way. (task
+/// c9ec5) For a binary save the graph is the graph section encode.js made, beside the JSON.
+pub(crate) fn capture_worker(page: &mut Page, form: GraphForm) -> Result<(Value, Option<Vec<u8>>), Error> {
+    let mut captured = capture(page, true, false, form)?;
+    let result = &captured.result;
+    let mut image = json!({
         "bootstrap": { "base": captured.base, "lazy": result["bootstrap"]["lazy"], "hashes": result["bootstrap"]["hashes"],
             "made": result["bootstrap"]["made"] },
-        "graph": graph,
-    }))
+    });
+    if !form.binary {
+        image["graph"] = serde_json::from_str(captured.graph()).map_err(|_| Error::Ineligible("JS graph capture failed".into()))?;
+    }
+    Ok((image, captured.graph_bytes.take()))
 }
 
 /// A validated image, ready to allocate.
@@ -2115,9 +2181,17 @@ fn save_lap(name: &'static str) {
 /// `parse` (the line before the graph read back as a `Value`, task 1868e) and the checks of what it
 /// saved, `workers` (the workers' own saves), `serialize` (the image assembled and written as JSON,
 /// the graph's JSON put in as capture.js wrote it), `digest` (its SHA-256, task 05aad) and `publish`
-/// (written to disk). Partial after a refused save.
+/// (written to disk). (task c9ec5) A binary save has `graph_encode` after `walk`, the part of the
+/// walk encode.js took to make the binary graph section (listed, not taken from `walk`), and its
+/// `serialize` includes the digest. Partial after a refused save.
 pub fn save_phases() -> Vec<(&'static str, f64)> {
     SAVE_PHASES.with(|p| p.borrow().1.clone())
+}
+
+/// (task c9ec5) A part of the save's current phase timed on its own (inside a script): listed, but
+/// not taken from the phase's time.
+fn save_note(name: &'static str, ms: f64) {
+    SAVE_PHASES.with(|p| p.borrow_mut().1.push((name, ms)))
 }
 
 /// (task c91fd) A part of the current phase timed on its own (inside a script): listed, but not
