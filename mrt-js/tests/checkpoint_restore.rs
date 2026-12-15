@@ -16,16 +16,41 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    /// (task 05aad) The JSON body of the image at `path`, whose digest line must match it.
+    /// (task 05aad) The JSON body of the image at `path`, whose digest line must match it; (task
+    /// ef234) of a binary image, the JSON image with its content (`binary::json_body`).
     fn read_image(path: impl AsRef<Path>) -> Value {
         let bytes = std::fs::read(path).unwrap();
+        if checkpoint::binary::is_binary(&bytes) {
+            return serde_json::from_slice(&checkpoint::binary::json_body(&bytes).expect("binary image readable")).unwrap();
+        }
         serde_json::from_slice(checkpoint::unseal(&bytes).expect("image digest")).unwrap()
     }
 
-    /// (task 05aad) Write `image` at `path` as a save would: its digest line, then its JSON body. A
-    /// changed image written so is refused by the check its change is about, not by the digest.
+    /// Whether this run saves JSON images (format 35): CHECKPOINT_JSON, set for a whole run or for a
+    /// child by [`binary_cycles`]. Binary images (task ef234) otherwise.
+    fn json_images() -> bool {
+        std::env::var_os("CHECKPOINT_JSON").is_some()
+    }
+
+    /// (task 05aad) Write `image` at `path` as a save would, sealed: a changed image written so is
+    /// refused by the check its change is about, not by the digest. (task ef234) As a binary image,
+    /// as saves write, unless the run saves JSON or the change leaves no binary form (another format
+    /// or version, an arena that is not base64): then as a JSON image of format 35.
     fn write_image(path: impl AsRef<Path>, image: &Value) {
-        std::fs::write(path, checkpoint::seal(&serde_json::to_vec(image).unwrap())).unwrap();
+        let version = image["version"].as_u64();
+        if !json_images()
+            && image["format"] == checkpoint::FORMAT
+            && (version == Some(checkpoint::FORMAT_VERSION) || version == Some(checkpoint::binary::BINARY_VERSION as u64))
+            && let Some(bytes) = checkpoint::binary::convert_json_body(&serde_json::to_vec(image).unwrap())
+        {
+            std::fs::write(path, bytes).unwrap();
+            return;
+        }
+        let mut image = image.clone();
+        if version == Some(checkpoint::binary::BINARY_VERSION as u64) {
+            image["version"] = json!(checkpoint::FORMAT_VERSION);
+        }
+        std::fs::write(path, checkpoint::seal(&serde_json::to_vec(&image).unwrap())).unwrap();
     }
 
     const FACTORY: &str = include_str!("checkpoint/factory.js");
@@ -135,9 +160,9 @@ mod linux {
     const PARTITION: &str = "http://localhost^http://localhost";
 
     /// The embedder's side of the entry point: this test's profile.
-    /// (task c39cc) Under CHECKPOINT_BINARY a save writes the binary image.
+    /// (task ef234) A save writes the binary image, or under CHECKPOINT_JSON the JSON one.
     fn config(fault: Fault) -> Config {
-        Config { profile: PROFILE.into(), partition: PARTITION.into(), fault, binary: std::env::var_os("CHECKPOINT_BINARY").is_some() }
+        Config { profile: PROFILE.into(), partition: PARTITION.into(), fault, json: json_images() }
     }
 
     /// A page opted in to checkpoints: its bootstrap recorded before its scripts run.
@@ -254,19 +279,24 @@ mod linux {
     /// (task c39cc) The plain-data and built-ins fixtures through binary images: saved by a fresh
     /// process, each restores twice (the second from the restored page's own binary save); the
     /// binary image holds what the same fixture's JSON image does. Then damaged and changed binary
-    /// images are refused for the reasons the JSON image's checks give.
-    fn binary_cycles(dir: &Path, run: &dyn Fn(&str, &Path, Option<&Path>) -> String, restored: &dyn Fn(String) -> [usize; 4]) {
+    /// images are refused for the reasons the JSON image's checks give. (task ef234) Each child is
+    /// told its format, whatever this run's: binary, the default, or JSON (CHECKPOINT_JSON).
+    fn binary_cycles(dir: &Path, restored: &dyn Fn(String) -> [usize; 4]) {
         use checkpoint::binary;
-        let run_binary = |mode: &str, path: &Path, recapture: Option<&Path>| {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([OsStr::new(mode), path.as_os_str()])
-                .args(recapture)
-                .env("CHECKPOINT_BINARY", "1")
-                .output()
-                .unwrap();
+        let child = |json: bool, mode: &str, path: &Path, recapture: Option<&Path>| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args([OsStr::new(mode), path.as_os_str()]).args(recapture);
+            if json {
+                command.env("CHECKPOINT_JSON", "1");
+            } else {
+                command.env_remove("CHECKPOINT_JSON");
+            }
+            let output = command.output().unwrap();
             assert!(output.status.success(), "{:?}", output);
             String::from_utf8(output.stdout).unwrap()
         };
+        let run_binary = |mode: &str, path: &Path, recapture: Option<&Path>| child(false, mode, path, recapture);
+        let run = |mode: &str, path: &Path, recapture: Option<&Path>| child(true, mode, path, recapture);
         let as_json = |path: &Path| -> Value {
             let bytes = std::fs::read(path).unwrap();
             assert!(binary::is_binary(&bytes), "{} is not a binary image", path.display());
@@ -281,6 +311,7 @@ mod linux {
             let [_, json_bytes, ..]: [usize; 4] = serde_json::from_str(&run(mode, &json_path, None)).unwrap();
             // The same image through the codec: the JSON image, made binary and read back.
             let json_image = read_image(&json_path);
+            assert_eq!(json_image["version"], checkpoint::FORMAT_VERSION, "{mode}: not a JSON image");
             let body = serde_json::to_vec(&json_image).unwrap();
             let there = binary::convert_json_body(&body).expect("convertible");
             let mut back: Value = serde_json::from_slice(&binary::json_body(&there).unwrap()).unwrap();
@@ -1343,9 +1374,13 @@ mod linux {
         if !last {
             return;
         }
-        for _ in 0..8 {
+        // (task ef234) Until the reader's last step too: the count includes the permission and
+        // geolocation answers, due by wall time, which can make it before the reader's load and
+        // loadend have run (seen in 3c5e4, 6284c, and every full run with CHECKPOINT_JSON in ef234).
+        for _ in 0..32 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 33 ? 1 : 0",
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 33 && \
+                interfacesFixture.runtimeLog.some(e => String(e).startsWith('reader loadend')) ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
                 break;
@@ -2445,12 +2480,18 @@ mod linux {
             Ok(mut page) => {
                 // (task 6284c) a binary image's graph reaches restore.js with no JSON written or
                 // parsed; a JSON image's through one of each
+                // (task ef234) and so do its workers' graphs, on their own threads: one of each per
+                // worker for a JSON image
+                // (read after the check: the fixtures' runtime tasks are due by the page's clock, which
+                // follows wall time)
+                let (uses, phases) = (checkpoint::loader_json_uses(), checkpoint::restore_phases());
+                let addresses = verify_restored(&mut page, recapture);
                 let binary = checkpoint::binary::is_binary(&std::fs::read(path).unwrap());
-                let phases: Vec<&str> = checkpoint::restore_phases().iter().map(|p| p.0).collect();
-                let expected = if binary { (0, 0) } else { (1, 1) };
-                assert_eq!(checkpoint::loader_json_uses(), expected, "loader JSON of {}", path.display());
-                assert_eq!(phases.contains(&"graph_build"), binary, "{phases:?}");
-                Ok(verify_restored(&mut page, recapture))
+                let workers = read_image(path)["workers"].as_array().map_or(0, Vec::len);
+                let expected = if binary { (0, 0) } else { (1 + workers, 1 + workers) };
+                assert_eq!(uses, expected, "loader JSON of {}", path.display());
+                assert_eq!(phases.iter().any(|p| p.0 == "graph_build"), binary, "{phases:?}");
+                Ok(addresses)
             }
             Err(error) => Err(error.reason()),
         };
@@ -3031,7 +3072,7 @@ mod linux {
         }
         // (task c39cc) CHECKPOINT_ONLY=binary runs only the binary image's cycles and refusals.
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("binary") {
-            binary_cycles(&dir.0, &run, &restored);
+            binary_cycles(&dir.0, &restored);
             return;
         }
         // (task 602f2) CHECKPOINT_ONLY=builtins runs only the built-ins fixture's two restore cycles.
@@ -3042,7 +3083,7 @@ mod linux {
             restored(run("restore", &builtins, Some(&builtins_next)));
             restored(run("restore", &builtins_next, None));
             plain_cycles(&dir.0, &run, &restored);
-            binary_cycles(&dir.0, &run, &restored);
+            binary_cycles(&dir.0, &restored);
             println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             engine_made_class(&builtins);
             dead_zone_cycles(&dir.0, &builtins, &run, &restored);
@@ -3700,7 +3741,13 @@ mod linux {
         assert_eq!(run("restore", &invalid, None).trim(), "invalid image");
         // (task 05aad) the digest line: a changed byte of the body or of the digest, a body without
         // its line, an empty or truncated image are refused before the body is parsed
+        // (task ef234: on the JSON image of the same content; the binary image's digest is
+        // binary_cycles')
         let sealed = std::fs::read(&checkpoint).unwrap();
+        let sealed = match checkpoint::binary::json_body(&sealed) {
+            Some(body) => checkpoint::seal(&body).into_iter().chain(body).collect(),
+            None => sealed,
+        };
         let corrupt = |bytes: &[u8]| {
             std::fs::write(&invalid, bytes).unwrap();
             assert_eq!(run("restore", &invalid, None).trim(), "corrupt image");
@@ -3853,7 +3900,7 @@ mod linux {
         restored(run("restore", &builtins_next, None));
         println!("fresh-process built-ins checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         plain_cycles(&dir.0, &run, &restored);
-        binary_cycles(&dir.0, &run, &restored);
+        binary_cycles(&dir.0, &restored);
         engine_made_class(&builtins);
         dead_zone_cycles(&dir.0, &builtins, &run, &restored);
         // (task a6bb2) a class text or a method key whose evaluation would run code, a member index

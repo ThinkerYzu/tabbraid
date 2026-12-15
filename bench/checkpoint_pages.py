@@ -20,8 +20,9 @@ For every page:
   a whole new one that restores, and nothing else is left beside it but a .tmp the next save removes.
 - malformed images: truncated, JSON fields changed, another profile, an empty file, trailing bytes:
   each restore must be refused (exit status 4, "checkpoint refused") before the runtime asks anything.
-  The JSON-field cases are sealed again (a new digest line), so they test the checks behind the digest;
-  an unsealed body and a flipped digest digit are refused as "corrupt image". Then FLIPS images with
+  The field cases are sealed again (a new digest), so they test the checks behind the digest: a JSON
+  image's fields set to null, or a binary image's (task ef234) header fields, part lengths and graph
+  changed; an unsealed body and a flipped digest bit are refused as "corrupt image". Then FLIPS images with
   one bit flipped at a random place, and six with 1 to 6 flips: each refused as "corrupt image" (the
   digest line, task 05aad); never a crash.
 - measured, RUNS times each in their own processes: in-process hibernation (USS visible and hidden,
@@ -38,7 +39,8 @@ usage:
   CYCLES=N (default 5)  RUNS=N (default 5)  FLIPS=N single-bit flips per page (default 40)
   MEASURE_ONLY=1   only the three paths' measurements (no cycles, killed saves or damaged images)
   MRT_RESTORE_CLEANUP=0   (passed to realsite) no cleanup after a restore, as before task c91fd
-  CHECKPOINT_BINARY=1   save binary images (task c39cc; with MEASURE_ONLY=1)
+  CHECKPOINT_JSON=1   save JSON images (format 35) instead of binary ones, the default since task
+                      ef234 (realsite --checkpoint-json), to compare the two formats
 """
 import hashlib
 import json
@@ -62,9 +64,9 @@ CYCLES = int(os.environ.get("CYCLES", "5"))
 RUNS = int(os.environ.get("RUNS", "5"))
 FLIPS = int(os.environ.get("FLIPS", "40"))
 MEASURE_ONLY = os.environ.get("MEASURE_ONLY") == "1"
-# (task c39cc) CHECKPOINT_BINARY=1 saves binary images (realsite --checkpoint-binary); the damaged-image
-# cases read JSON images, so use it with MEASURE_ONLY=1
-BINARY = os.environ.get("CHECKPOINT_BINARY") == "1"
+# (task ef234) realsite saves binary images unless CHECKPOINT_JSON=1 (--checkpoint-json); restore reads
+# both, and the damaged-image cases take either
+BINARY = os.environ.get("CHECKPOINT_JSON") != "1"
 ORIGIN = "https://pages.test"
 
 # The probe: run before the page's scripts. __probeDigest() is what the driver's control records call.
@@ -241,8 +243,8 @@ class Runtime:
                 "--checkpoint-profile", profile, "--checkpoint-partition", partition]
         if restore:
             args += ["--restore", str(restore)]
-        if BINARY:
-            args += ["--checkpoint-binary"]
+        if not BINARY:
+            args += ["--checkpoint-json"]
         self.spawned = time.perf_counter()
         self.spawned_epoch_ms = time.time() * 1000
         self.stderr_file = tempfile.TemporaryFile(mode="w+")
@@ -511,6 +513,38 @@ def seal(body):
     return SEAL_PREFIX + hashlib.sha256(body).hexdigest().encode() + b"\n" + body
 
 
+# (task c39cc, ef234) A binary image: the magic, the body's SHA-256, then the body.
+BINARY_MAGIC = b"\0tbckpt\n"
+BINARY_SEAL_BYTES = len(BINARY_MAGIC) + 32
+
+
+def seal_binary(body):
+    return BINARY_MAGIC + hashlib.sha256(body).digest() + body
+
+
+def binary_field_cases(body):
+    """A binary image's body changed behind its digest (sealed again): each header field, a part's
+    length past the end, the last byte of the last part gone, a byte after it."""
+    cases = {}
+    def changed(at, x=1):
+        b = bytearray(body)
+        b[at] ^= x
+        return seal_binary(bytes(b))
+    cases["field-version"] = changed(0)
+    cases["field-registry"] = changed(4)
+    at = 8
+    for name in ("build", "profile", "partition"):
+        n = int.from_bytes(body[at:at + 2], "little")
+        if n:
+            cases[f"field-{name}"] = changed(at + 2)
+        at += 2 + n
+    # the meta part's length (a u64) past the end
+    cases["field-meta-length"] = changed(at + 7, 0x40)
+    cases["field-last-byte"] = seal_binary(body[:-1])
+    cases["field-trailing"] = seal_binary(body + b"\0")
+    return cases
+
+
 def malformed(page):
     """Each damaged image must be refused before the runtime asks anything (exit 4), never a crash."""
     good = page.dir / "cycle0.ckpt"
@@ -526,19 +560,23 @@ def malformed(page):
             pos = rng.randrange(len(b))
             b[pos] ^= 1 << rng.randrange(8)
         cases[f"flipped-{1 + i}"] = bytes(b)
-    body = data[SEAL_BYTES:]
+    binary = data.startswith(BINARY_MAGIC)
+    body = data[BINARY_SEAL_BYTES if binary else SEAL_BYTES:]
     cases["unsealed"] = body
     digest = bytearray(data)
-    digest[len(SEAL_PREFIX)] ^= 1
+    digest[len(BINARY_MAGIC) if binary else len(SEAL_PREFIX)] ^= 1
     cases["flipped-digest"] = bytes(digest)
-    try:
-        doc = json.loads(body.decode("utf-8"))
-        for key in list(doc)[:8]:
-            changed = dict(doc)
-            changed[key] = None
-            cases[f"field-null-{key}"] = seal(json.dumps(changed).encode())
-    except (UnicodeDecodeError, ValueError):
-        pass
+    if binary:
+        cases.update(binary_field_cases(body))
+    else:
+        try:
+            doc = json.loads(body.decode("utf-8"))
+            for key in list(doc)[:8]:
+                changed = dict(doc)
+                changed[key] = None
+                cases[f"field-null-{key}"] = seal(json.dumps(changed).encode())
+        except (UnicodeDecodeError, ValueError):
+            pass
     results = {}
     for name, body in cases.items():
         path = page.dir / "malformed" / f"{name}.ckpt"
@@ -589,7 +627,7 @@ def malformed(page):
     ok = all(r["exit"] == 4 and r["refused"] and not r["asked_wait"] for r in results.values())
     # (task 05aad) every damaged image without a new digest line is refused by the digest
     ok = ok and all(r["reason"] == "corrupt image" for name, r in results.items()
-                    if not name.startswith("field-null-") and name != "other-profile")
+                    if not name.startswith("field-") and name != "other-profile")
     # a flip, even inside a string or a number, must be refused as a corrupt image: not restored, not a crash
     ok = ok and fuzz["refused"] == FLIPS
     return {"ok": ok, "cases": results, "flips": fuzz}
@@ -679,8 +717,6 @@ def summarize(samples):
 def main():
     names = sys.argv[1:] or list(PAGES)
     work = Path(tempfile.mkdtemp(prefix="mrt-checkpoint-pages-"))
-    if BINARY and not MEASURE_ONLY:
-        sys.exit("CHECKPOINT_BINARY=1 needs MEASURE_ONLY=1 (the damaged-image cases read JSON images)")
     results = {"profile": PROFILE, "cycles": CYCLES, "runs": RUNS, "binary": BINARY,
                "revision": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
                "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pages": {}}

@@ -1,4 +1,5 @@
-//! (task c39cc) The binary checkpoint image (format 36), beside the JSON one (format 35).
+//! (task c39cc) The binary checkpoint image, beside the JSON one (format 35). Since task ef234 it is
+//! format 37, the image every save writes, and holds no JSON text: format 36 is refused.
 //!
 //! The layout is specified in the project's DESIGN.md ("Binary checkpoint image"). In short, all
 //! integers little-endian, every variable part length-prefixed, nothing holding a pointer or an
@@ -12,10 +13,11 @@
 //! build     str16     GNU build IDs, as the JSON image's `build`
 //! profile   str16
 //! partition str16
-//! meta      blob      JSON object: the image's other keys (bridge, global, bootstrap, windows,
-//!                     workers, workerIds, host), until task ef234 converts them
+//! meta      blob      a value tree (`tree`, keys inline): the image's other keys (bridge, global,
+//!                     bootstrap, windows, workers without their graphs, workerIds, host)
 //! arena     blob      the DOM arena's bytes (Dom::to_bytes), not base64
 //! graph     blob      the graph section, below
+//! workers   u32 n, then n blobs: each worker's graph section, in meta's `workers` order (ef234)
 //! ```
 //!
 //! `str16` is a u16 byte count and UTF-8 text; `blob` a u64 byte count and the bytes. In the graph
@@ -26,11 +28,11 @@
 //! strings   var count, then per string: var byte count, UTF-8   (property and shape names)
 //! shapes    u8 0 (none: `shapes`, if any, is in `rest`) or 1, then var count and per shape:
 //!           value prototype, u8 extensible (0 or 1), var n, n x var string index
-//! rest      var byte count, JSON object: the graph's keys but `records` (and `shapes` when 1)
+//! rest      a value tree: the graph's keys but `records` (and `shapes` when 1)
 //! records   u8 0 (none) or 1, then var count and per record: u8 kind and its body
 //! ```
 //!
-//! Record kinds: 0 a record in its JSON form (var byte count, JSON); 1 a shaped object of the
+//! Record kinds: 0 a record of any other form as a value tree (its keys from the string table); 1 a shaped object of the
 //! binary shapes table (var type, var shape, var realm or 0 for none, var n, n values); 2 a dense
 //! array whose other properties are data properties with string names (var type, var realm or 0,
 //! value prototype, u8 extensible, var property count and per property var string index, u8
@@ -39,11 +41,13 @@
 //!
 //! The decoder gives back the [`ImageDoc`] the JSON reader would have made from the same image
 //! (slots.rs), so the validator and restore.js are the same for both formats; the graph then
-//! reaches restore.js from those slots without JSON (task 6284c, handoff.rs). A record or value of another form than these is carried as JSON, so any image the JSON writer can
-//! write has a binary form with the same content. The decoder refuses, before it allocates or uses
-//! them, a count larger than the bytes left could hold, a count past the image's limits, an unknown
+//! reaches restore.js from those slots without JSON (task 6284c, handoff.rs). A record or value of
+//! another form than these is carried as a value tree, so any image the JSON writer can write has a
+//! binary form with the same content, and none of it is JSON text. The decoder refuses, before it
+//! allocates or uses them, a count larger than the bytes left could hold, a count past the image's limits, an unknown
 //! tag or kind, a string or shape index out of its table, a record reference past the record count,
-//! text that is not UTF-8, a JSON part that does not parse and bytes after the last part.
+//! text that is not UTF-8, a tree nested past [`tree::MAX_DEPTH`] or with a key twice, and bytes
+//! after the last part.
 
 use super::slots::{Graph, ImageDoc, Prim, Slot};
 use super::{Error, MAX_IMAGE_BYTES, MAX_OBJECT_PROPERTIES, MAX_RECORDS};
@@ -53,14 +57,15 @@ use std::collections::HashMap;
 /// The first eight bytes of a binary image. A JSON image starts with `tabbraid-checkpoint`.
 pub const MAGIC: &[u8; 8] = b"\0tbckpt\n";
 /// The binary image's format version. The JSON image stays at [`super::FORMAT_VERSION`].
-pub const BINARY_VERSION: u32 = 36;
+/// (task ef234: 37, every part binary; 36, task c39cc, carried JSON text and is refused)
+pub const BINARY_VERSION: u32 = 37;
 /// The bytes before the part the digest covers: [`MAGIC`] and the SHA-256 digest.
 pub const SEAL_BYTES: usize = MAGIC.len() + 32;
 
 /// The value tags. Each names the tagged JSON value (capture.js `value`) it stands for.
 pub mod tag {
-    /// var byte count, a JSON value: any value of another form
-    pub const JSON: u8 = 0;
+    /// a value tree ([`super::tree`]): any value of another form
+    pub const TREE: u8 = 0;
     /// `["u"]`
     pub const UNDEFINED: u8 = 1;
     /// `["z"]`
@@ -90,9 +95,35 @@ pub mod tag {
 
 const SPECIALS: [&str; 4] = ["-0", "NaN", "Infinity", "-Infinity"];
 
+/// (task ef234) The value tree: a JSON value in binary form, a u8 tag and its payload. It carries
+/// every part of an image without a binary form of its own (a record of another kind, a tagged
+/// value of another form, the graph's other keys, the meta part), so no part is JSON text. An
+/// object's key is a var index of the graph section's string table, or in the meta part (which has
+/// no table) a var byte count and UTF-8.
+pub mod tree {
+    pub const NULL: u8 = 0;
+    pub const FALSE: u8 = 1;
+    pub const TRUE: u8 = 2;
+    /// zigzag var, as [`super::tag::INT`]
+    pub const INT: u8 = 3;
+    /// u64, 8 bytes, past i64
+    pub const UINT: u8 = 4;
+    /// the f64's 8 bytes; never NaN or infinite
+    pub const FLOAT: u8 = 5;
+    /// var byte count, UTF-8
+    pub const STRING: u8 = 6;
+    /// var n, n trees
+    pub const ARRAY: u8 = 7;
+    /// var n, n keys each followed by its tree; no key twice
+    pub const OBJECT: u8 = 8;
+    /// The deepest nesting of arrays and objects read, serde_json's own limit for JSON text.
+    pub const MAX_DEPTH: usize = 128;
+}
+
 /// Record kinds (see the module comment).
 mod kind {
-    pub const JSON: u8 = 0;
+    /// a value tree (task ef234; JSON text in format 36)
+    pub const TREE: u8 = 0;
     pub const SHAPED: u8 = 1;
     pub const ARRAY: u8 = 2;
 }
@@ -143,7 +174,7 @@ impl Writer {
         }
     }
     /// A count or an index, a [`Writer::var`] of at most u32; `None` past u32 (the caller then
-    /// carries the part as JSON or fails).
+    /// carries the part as a value tree or fails).
     fn count(&mut self, n: usize) -> Option<()> {
         self.var(u32::try_from(n).ok()? as u64);
         Some(())
@@ -162,48 +193,78 @@ impl Writer {
         self.u64(bytes.len() as u64);
         self.out.extend_from_slice(bytes);
     }
-    fn json(&mut self, v: &Value) -> Option<()> {
-        let text = serde_json::to_vec(v).ok()?;
-        self.count(text.len())?;
-        self.out.extend_from_slice(&text);
-        Some(())
+    /// (task ef234) `v` as a value tree (see [`tree`]): an object's keys as indices of the graph
+    /// section's string table (`keys`), or inline text where there is none (the meta part).
+    fn tree(&mut self, v: &Value, keys: &mut Option<&mut Strings>) {
+        match v {
+            Value::Null => self.u8(tree::NULL),
+            Value::Bool(b) => self.u8(if *b { tree::TRUE } else { tree::FALSE }),
+            Value::Number(n) => self.number(n, tree::INT, tree::UINT, tree::FLOAT),
+            Value::String(s) => {
+                self.u8(tree::STRING);
+                self.text(s).expect("string larger than an image");
+            }
+            Value::Array(items) => {
+                self.u8(tree::ARRAY);
+                self.count(items.len()).expect("array larger than an image");
+                for item in items {
+                    self.tree(item, keys);
+                }
+            }
+            Value::Object(map) => {
+                self.u8(tree::OBJECT);
+                self.count(map.len()).expect("object larger than an image");
+                for (key, item) in map {
+                    match keys {
+                        Some(strings) => self.var(strings.id(key).expect("strings past u32") as u64),
+                        None => self.text(key).expect("key larger than an image"),
+                    }
+                    self.tree(item, keys);
+                }
+            }
+        }
+    }
+    /// A JSON number as the integer it is (zigzag var under `int`, 8 bytes under `uint` past
+    /// i64), or as its f64's 8 bytes under `float`.
+    fn number(&mut self, n: &Number, int: u8, uint: u8, float: u8) {
+        if let Some(i) = n.as_i64() {
+            self.u8(int);
+            // (zigzag: small negative integers short too)
+            self.var(((i << 1) ^ (i >> 63)) as u64);
+        } else if let Some(u) = n.as_u64() {
+            self.u8(uint);
+            self.u64(u);
+        } else {
+            self.u8(float);
+            self.out.extend_from_slice(&n.as_f64().unwrap_or(0.0).to_bits().to_le_bytes());
+        }
     }
 }
 
-/// The property and shape names, each written once.
+/// The property, shape and key names, each written once.
 #[derive(Default)]
-struct Strings<'a> {
-    list: Vec<&'a str>,
-    index: HashMap<&'a str, u32>,
+struct Strings {
+    list: Vec<String>,
+    index: HashMap<String, u32>,
 }
 
-impl<'a> Strings<'a> {
-    fn id(&mut self, s: &'a str) -> Option<u32> {
+impl Strings {
+    fn id(&mut self, s: &str) -> Option<u32> {
         if let Some(&id) = self.index.get(s) {
             return Some(id);
         }
         let id = u32::try_from(self.list.len()).ok()?;
-        self.list.push(s);
-        self.index.insert(s, id);
+        self.list.push(s.to_string());
+        self.index.insert(s.to_string(), id);
         Some(id)
     }
 }
 
-/// Write `p` as a tagged value; its JSON form when no tag fits.
-fn write_prim(w: &mut Writer, p: &Prim) {
+/// Write `p` as a tagged value; as a value tree ([`tag::TREE`]) when no tag fits.
+fn write_prim(w: &mut Writer, strings: &mut Strings, p: &Prim) {
     let done = match p {
         Prim::Num(b'n', n) => {
-            if let Some(i) = n.as_i64() {
-                w.u8(tag::INT);
-                // (zigzag: small negative integers short too)
-                w.var(((i << 1) ^ (i >> 63)) as u64);
-            } else if let Some(u) = n.as_u64() {
-                w.u8(tag::UINT);
-                w.u64(u);
-            } else {
-                w.u8(tag::FLOAT);
-                w.out.extend_from_slice(&n.as_f64().unwrap_or(0.0).to_bits().to_le_bytes());
-            }
+            w.number(n, tag::INT, tag::UINT, tag::FLOAT);
             true
         }
         Prim::Num(t @ (b'r' | b'y'), n) => match n.as_u64().and_then(|id| u32::try_from(id).ok()) {
@@ -249,18 +310,18 @@ fn write_prim(w: &mut Writer, p: &Prim) {
         _ => false,
     };
     if !done {
-        w.u8(tag::JSON);
+        w.u8(tag::TREE);
         // (a value too large for a u32 count cannot be in an image of MAX_IMAGE_BYTES)
-        w.json(&p.value()).expect("value larger than an image");
+        w.tree(&p.value(), &mut Some(strings));
     }
 }
 
 /// Write a `Value` holding a tagged value (a prototype, a property's value).
-fn write_value(w: &mut Writer, v: &Value) {
-    write_prim(w, &Prim::from_value(v.clone()));
+fn write_value(w: &mut Writer, strings: &mut Strings, v: &Value) {
+    write_prim(w, strings, &Prim::from_value(v.clone()));
 }
 
-/// A shaped record's fields as the binary form writes them, or `None` to write it as JSON.
+/// A shaped record's fields as the binary form writes them, or `None` to write it as a value tree.
 fn shaped_fields(ty: &Value, shape: &Value, realm: &Option<Value>) -> Option<(u32, u32, u32)> {
     let ty = u32::try_from(ty.as_u64()?).ok()?;
     let shape = u32::try_from(shape.as_u64()?).ok()?;
@@ -273,7 +334,7 @@ fn shaped_fields(ty: &Value, shape: &Value, realm: &Option<Value>) -> Option<(u3
 
 /// A dense array record's own properties as `(name, flags, value)`, when every one is a data
 /// property with a string name and flags of one byte; and its type, realm, prototype and
-/// extensibility. `None` to write it as JSON.
+/// extensibility. `None` to write it as a value tree.
 #[allow(clippy::type_complexity)]
 fn array_fields(rest: &Map<String, Value>) -> Option<(u32, u32, &Value, bool, Vec<(&str, u8, &Value)>)> {
     if !rest.keys().all(|k| matches!(k.as_str(), "type" | "realm" | "proto" | "extensible" | "props")) {
@@ -296,7 +357,7 @@ fn array_fields(rest: &Map<String, Value>) -> Option<(u32, u32, &Value, bool, Ve
 }
 
 /// The shapes table (`graph.shapes`) as `(prototype, extensible, names)`, or `None` to leave it in
-/// the graph's JSON part.
+/// the graph's value-tree part.
 fn shapes_fields(shapes: &Value) -> Option<Vec<(&Value, bool, Vec<&str>)>> {
     let mut out = Vec::new();
     for s in shapes.as_array()? {
@@ -326,7 +387,7 @@ pub(crate) fn encode_graph(graph: &Graph) -> Vec<u8> {
             body.u8(1);
             body.count(shapes.len()).expect("shapes past u32");
             for (proto, ext, names) in &shapes {
-                write_value(&mut body, proto);
+                write_value(&mut body, &mut strings, proto);
                 body.u8(*ext as u8);
                 body.count(names.len()).expect("names past u32");
                 for name in names {
@@ -337,7 +398,7 @@ pub(crate) fn encode_graph(graph: &Graph) -> Vec<u8> {
         }
         None => body.u8(0),
     }
-    body.json(&Value::Object(rest)).expect("graph larger than an image");
+    body.tree(&Value::Object(rest), &mut Some(&mut strings));
     // records
     match &graph.records {
         None => body.u8(0),
@@ -359,8 +420,8 @@ pub(crate) fn encode_graph(graph: &Graph) -> Vec<u8> {
 }
 
 /// Write record `slot`; `shapes` is the binary shapes table's length (`None`: the table is in the
-/// JSON part, and a shaped record goes as JSON too).
-fn encode_record<'a>(w: &mut Writer, strings: &mut Strings<'a>, slot: &'a Slot, shapes: Option<usize>) {
+/// value-tree part, and a shaped record goes as a tree too).
+fn encode_record(w: &mut Writer, strings: &mut Strings, slot: &Slot, shapes: Option<usize>) {
     match slot {
         Slot::Shaped { ty, shape, realm, data } => {
             if let Some((ty, shape, realm)) = shaped_fields(ty, shape, realm)
@@ -373,7 +434,7 @@ fn encode_record<'a>(w: &mut Writer, strings: &mut Strings<'a>, slot: &'a Slot, 
                 w.var(realm as u64);
                 w.count(data.len()).unwrap();
                 for p in data {
-                    write_prim(w, p);
+                    write_prim(w, strings, p);
                 }
                 return;
             }
@@ -385,30 +446,33 @@ fn encode_record<'a>(w: &mut Writer, strings: &mut Strings<'a>, slot: &'a Slot, 
                 w.u8(kind::ARRAY);
                 w.var(ty as u64);
                 w.var(realm as u64);
-                write_value(w, proto);
+                write_value(w, strings, proto);
                 w.u8(ext as u8);
                 w.count(props.len()).unwrap();
                 for (name, flags, value) in props {
                     w.var(strings.id(name).expect("strings past u32") as u64);
                     w.u8(flags);
-                    write_value(w, value);
+                    write_value(w, strings, value);
                 }
                 w.count(elements.len()).unwrap();
                 for p in elements {
-                    write_prim(w, p);
+                    write_prim(w, strings, p);
                 }
                 return;
             }
         }
         _ => {}
     }
-    w.u8(kind::JSON);
-    w.json(&slot.value()).expect("record larger than an image");
+    w.u8(kind::TREE);
+    w.tree(&slot.value(), &mut Some(strings));
 }
 
 /// A whole binary image: `(seal, body)`, the magic and digest and what the digest covers, to be
 /// written one after the other (as the JSON save writes its digest line and body).
-pub(crate) fn encode_image(header: &Header, meta: &Value, arena: &[u8], graph: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+///
+/// (task ef234) `workers` are the graph sections of the image's workers, in the order of the meta
+/// part's `workers`, which holds no graph.
+pub(crate) fn encode_image(header: &Header, meta: &Value, arena: &[u8], graph: &[u8], workers: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let too_long = || Error::Ineligible("image header field too long".into());
     let mut w = Writer { out: Vec::with_capacity(64 + arena.len() + graph.len()) };
     w.u32(BINARY_VERSION);
@@ -416,9 +480,16 @@ pub(crate) fn encode_image(header: &Header, meta: &Value, arena: &[u8], graph: &
     w.str16(header.build).ok_or_else(too_long)?;
     w.str16(header.profile).ok_or_else(too_long)?;
     w.str16(header.partition).ok_or_else(too_long)?;
-    w.blob(&serde_json::to_vec(meta).unwrap());
+    let mut tree = Writer { out: Vec::new() };
+    tree.tree(meta, &mut None);
+    w.blob(&tree.out);
+    drop(tree);
     w.blob(arena);
     w.blob(graph);
+    w.u32(u32::try_from(workers.len()).map_err(|_| Error::Ineligible("too many workers".into()))?);
+    for worker in workers {
+        w.blob(worker);
+    }
     Ok((seal(&w.out), w.out))
 }
 
@@ -517,9 +588,66 @@ impl<'a> Reader<'a> {
         let n = usize::try_from(self.u64()?).map_err(|_| Malformed)?;
         self.take(n)
     }
-    fn json<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, Malformed> {
-        let n = self.var32()? as usize;
-        serde_json::from_slice(self.take(n)?).map_err(|_| Malformed)
+    /// (task ef234) A [`Writer::tree`]: keys from `strings`, or inline when `None`.
+    fn tree(&mut self, strings: Option<&[&str]>, depth: usize) -> Result<Value, Malformed> {
+        Ok(match self.u8()? {
+            tree::NULL => Value::Null,
+            tree::FALSE => Value::Bool(false),
+            tree::TRUE => Value::Bool(true),
+            tree::INT => Value::Number(self.int()?),
+            tree::UINT => Value::Number(self.uint()?),
+            tree::FLOAT => Value::Number(self.float()?),
+            tree::STRING => Value::String(self.text()?.to_string()),
+            t @ (tree::ARRAY | tree::OBJECT) => {
+                if depth >= tree::MAX_DEPTH {
+                    return Err(Malformed);
+                }
+                if t == tree::ARRAY {
+                    // (a tag byte each at least)
+                    let n = self.count(1, MAX_IMAGE_BYTES as usize)?;
+                    let mut items = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        items.push(self.tree(strings, depth + 1)?);
+                    }
+                    Value::Array(items)
+                } else {
+                    // (a key byte and a tag byte each at least)
+                    let n = self.count(2, MAX_IMAGE_BYTES as usize)?;
+                    let mut map = Map::new();
+                    for _ in 0..n {
+                        let key = match strings {
+                            Some(list) => *list.get(self.var32()? as usize).ok_or(Malformed)?,
+                            None => self.text()?,
+                        };
+                        let item = self.tree(strings, depth + 1)?;
+                        // (the writer writes each key once: a second is not its)
+                        if map.insert(key.to_string(), item).is_some() {
+                            return Err(Malformed);
+                        }
+                    }
+                    Value::Object(map)
+                }
+            }
+            _ => return Err(Malformed),
+        })
+    }
+    /// A zigzag var integer ([`Writer::number`]).
+    fn int(&mut self) -> Result<Number, Malformed> {
+        let z = self.var()?;
+        Ok(Number::from((z >> 1) as i64 ^ -((z & 1) as i64)))
+    }
+    /// A u64 past i64 ([`Writer::number`]).
+    fn uint(&mut self) -> Result<Number, Malformed> {
+        let u = self.u64()?;
+        // (an integer i64 holds is written as an int: another form of it is not the writer's)
+        if i64::try_from(u).is_ok() {
+            return Err(Malformed);
+        }
+        Ok(Number::from(u))
+    }
+    /// An f64 of a JSON number: never NaN or infinite.
+    fn float(&mut self) -> Result<Number, Malformed> {
+        Number::from_f64(f64::from_bits(self.u64()?)).ok_or(Malformed)
     }
     fn end(&self) -> Result<(), Malformed> {
         if self.left() == 0 { Ok(()) } else { Err(Malformed) }
@@ -528,31 +656,23 @@ impl<'a> Reader<'a> {
 
 /// What the graph section's values may name: the record count, for [`tag::REF`] and
 /// [`tag::SYMBOL`].
-struct Bounds {
+struct Bounds<'s> {
     records: usize,
+    /// the graph section's string table, for value trees' keys
+    strings: &'s [&'s str],
 }
 
 fn read_prim(r: &mut Reader, b: &Bounds) -> Result<Prim, Malformed> {
     let tagged = |t: &str| Prim::Other(Box::new(Value::Array(vec![Value::String(t.into())])));
     Ok(match r.u8()? {
-        tag::JSON => Prim::from_value(r.json()?),
+        tag::TREE => Prim::from_value(r.tree(Some(b.strings), 0)?),
         tag::UNDEFINED => tagged("u"),
         tag::NULL => tagged("z"),
         tag::FALSE => Prim::Bool(b'b', false),
         tag::TRUE => Prim::Bool(b'b', true),
-        tag::INT => {
-            let z = r.var()?;
-            Prim::Num(b'n', Number::from((z >> 1) as i64 ^ -((z & 1) as i64)))
-        }
-        tag::UINT => {
-            let u = r.u64()?;
-            // (an integer i64 holds is written as INT: another form of it is not the writer's)
-            if i64::try_from(u).is_ok() {
-                return Err(Malformed);
-            }
-            Prim::Num(b'n', Number::from(u))
-        }
-        tag::FLOAT => Prim::Num(b'n', Number::from_f64(f64::from_bits(r.u64()?)).ok_or(Malformed)?),
+        tag::INT => Prim::Num(b'n', r.int()?),
+        tag::UINT => Prim::Num(b'n', r.uint()?),
+        tag::FLOAT => Prim::Num(b'n', r.float()?),
         tag::SPECIAL => Prim::Text(b'n', (*SPECIALS.get(r.u8()? as usize).ok_or(Malformed)?).into()),
         tag::STRING => Prim::Text(b's', r.text()?.into()),
         tag::BIGINT => Prim::Text(b'N', r.text()?.into()),
@@ -592,7 +712,7 @@ pub(crate) fn decode_graph(bytes: &[u8]) -> Result<Graph, Malformed> {
     let string = |r: &mut Reader| -> Result<&str, Malformed> { strings.get(r.var32()? as usize).copied().ok_or(Malformed) };
     // Shapes and arrays' prototypes are read before the record count is: a reference in them is
     // checked once it is known.
-    let unbounded = Bounds { records: usize::MAX };
+    let unbounded = Bounds { records: usize::MAX, strings: &strings };
     let shapes = match r.u8()? {
         0 => None,
         1 => {
@@ -617,7 +737,7 @@ pub(crate) fn decode_graph(bytes: &[u8]) -> Result<Graph, Malformed> {
         }
         _ => return Err(Malformed),
     };
-    let mut rest = match r.json::<Value>()? {
+    let mut rest = match r.tree(Some(&strings), 0)? {
         Value::Object(m) => m,
         _ => return Err(Malformed),
     };
@@ -626,12 +746,13 @@ pub(crate) fn decode_graph(bytes: &[u8]) -> Result<Graph, Malformed> {
         1 => {
             // (a kind byte and at least one byte after it)
             let n = r.count(2, MAX_RECORDS)?;
-            let b = Bounds { records: n };
+            let b = Bounds { records: n, strings: &strings };
             let shape_count = shapes.as_ref().map_or(0, Vec::len);
             let mut records = Vec::with_capacity(n);
             for _ in 0..n {
                 records.push(match r.u8()? {
-                    kind::JSON => r.json::<Slot>()?,
+                    // (from the tree, not from text: Slot's reader takes any serde source)
+                    kind::TREE => serde_json::from_value::<Slot>(r.tree(Some(&strings), 0)?).map_err(|_| Malformed)?,
                     kind::SHAPED => {
                         let ty = Value::from(r.var32()?);
                         let shape = r.var32()?;
@@ -712,6 +833,40 @@ pub(crate) struct Decoded {
     pub(crate) meta: Value,
     pub(crate) arena: Vec<u8>,
     pub(crate) graph: Graph,
+    /// (task ef234) the workers' graphs, in the order of the meta part's `workers`
+    pub(crate) workers: Vec<Graph>,
+}
+
+/// The parts after the header: the meta part, the arena, the graph section and the workers' graph
+/// sections, each checked to be all there (`invalid image`) but not read.
+fn parts<'a>(r: &mut Reader<'a>) -> Result<(&'a [u8], &'a [u8], &'a [u8], Vec<&'a [u8]>), Malformed> {
+    let (meta, arena, graph) = (r.blob()?, r.blob()?, r.blob()?);
+    // (each worker's section at least its 8-byte length)
+    let n = r.u32()? as usize;
+    if n > super::MAX_WORKERS || n.saturating_mul(8) > r.left() {
+        return Err(Malformed);
+    }
+    let mut workers = Vec::with_capacity(n);
+    for _ in 0..n {
+        workers.push(r.blob()?);
+    }
+    r.end()?;
+    Ok((meta, arena, graph, workers))
+}
+
+/// The meta part: an object without the header's keys or the parts' (`invalid image` otherwise).
+fn meta(bytes: &[u8]) -> Result<Map<String, Value>, Malformed> {
+    let mut r = Reader { bytes, at: 0 };
+    let Value::Object(m) = r.tree(None, 0)? else { return Err(Malformed) };
+    r.end()?;
+    if ["format", "version", "registry", "build", "profile", "partition", "arena", "graph"].iter().any(|k| m.contains_key(*k)) {
+        return Err(Malformed);
+    }
+    // (a worker's graph is a section of its own)
+    if m.get("workers").and_then(Value::as_array).is_some_and(|w| w.iter().any(|w| w.get("graph").is_some())) {
+        return Err(Malformed);
+    }
+    Ok(m)
 }
 
 /// Check a binary `image` (whole, at most [`MAX_IMAGE_BYTES`]) and read it.
@@ -742,20 +897,17 @@ pub(crate) fn decode(image: &[u8], expect: &Header) -> Result<Decoded, Error> {
     if r.str16().map_err(invalid)? != expect.partition {
         return Err(Rejected("other partition"));
     }
-    let meta = r.blob().map_err(invalid)?;
-    let arena = r.blob().map_err(invalid)?;
-    let graph = r.blob().map_err(invalid)?;
-    r.end().map_err(invalid)?;
-    let meta: Value = serde_json::from_slice(meta).map_err(|_| Rejected("invalid image"))?;
-    // (the header's keys and the parts' are not in it)
-    let Value::Object(m) = &meta else { return Err(Rejected("invalid image")) };
-    if ["format", "version", "registry", "build", "profile", "partition", "arena", "graph"].iter().any(|k| m.contains_key(*k)) {
+    let (meta_part, arena, graph, workers) = parts(&mut r).map_err(invalid)?;
+    let meta = Value::Object(meta(meta_part).map_err(invalid)?);
+    // (task ef234) as many worker sections as workers listed
+    if meta["workers"].as_array().map_or(0, Vec::len) != workers.len() {
         return Err(Rejected("invalid image"));
     }
     super::restore_lap("open_parse");
     let graph = decode_graph(graph).map_err(|_| Rejected("invalid graph"))?;
+    let workers = workers.into_iter().map(decode_graph).collect::<Result<Vec<_>, _>>().map_err(|_| Rejected("invalid graph"))?;
     super::restore_lap("open_graph_decode");
-    Ok(Decoded { meta, arena: arena.to_vec(), graph })
+    Ok(Decoded { meta, arena: arena.to_vec(), graph, workers })
 }
 
 /// The binary image with the same content as the JSON image whose body (the part after its digest
@@ -775,8 +927,14 @@ pub fn convert_json_body(body: &[u8]) -> Option<Vec<u8>> {
     let (build, profile, partition) = (text(&mut m, "build")?, text(&mut m, "profile")?, text(&mut m, "partition")?);
     let arena = super::base64_decode(&text(&mut m, "arena")?)?;
     let graph = encode_graph(&graph.unwrap_or(Graph { rest: Value::Object(Map::new()), records: None }));
+    // (task ef234) each worker's graph a section of its own
+    let mut workers = Vec::new();
+    for w in m.get_mut("workers").and_then(Value::as_array_mut).map(Vec::as_mut_slice).unwrap_or_default() {
+        let graph = w.as_object_mut()?.remove("graph").unwrap_or(Value::Null);
+        workers.push(encode_graph(&Graph::from_value(graph)));
+    }
     let header = Header { registry, build: &build, profile: &profile, partition: &partition };
-    let (seal, body) = encode_image(&header, &Value::Object(m), &arena, &graph).ok()?;
+    let (seal, body) = encode_image(&header, &Value::Object(m), &arena, &graph, &workers).ok()?;
     Some([seal, body].concat())
 }
 
@@ -789,13 +947,23 @@ pub fn json_body(image: &[u8]) -> Option<Vec<u8>> {
     let version = r.u32().ok()?;
     let registry = r.u32().ok()?;
     let (build, profile, partition) = (r.str16().ok()?, r.str16().ok()?, r.str16().ok()?);
-    let (meta, arena, graph) = (r.blob().ok()?, r.blob().ok()?, r.blob().ok()?);
-    r.end().ok()?;
-    let Value::Object(mut m) = serde_json::from_slice(meta).ok()? else { return None };
-    let Graph { rest, records } = decode_graph(graph).ok()?;
-    let Value::Object(mut graph) = rest else { return None };
-    if let Some(records) = records {
-        graph.insert("records".into(), Value::Array(records.iter().map(|s| s.value().into_owned()).collect()));
+    let (meta_part, arena, graph, workers) = parts(&mut r).ok()?;
+    let mut m = meta(meta_part).ok()?;
+    let json = |g: Graph| -> Option<Value> {
+        let Graph { rest, records } = g;
+        let Value::Object(mut graph) = rest else { return None };
+        if let Some(records) = records {
+            graph.insert("records".into(), Value::Array(records.iter().map(|s| s.value().into_owned()).collect()));
+        }
+        Some(Value::Object(graph))
+    };
+    let graph = json(decode_graph(graph).ok()?)?;
+    let listed = m.get_mut("workers").and_then(Value::as_array_mut).map(Vec::as_mut_slice).unwrap_or_default();
+    if listed.len() != workers.len() {
+        return None;
+    }
+    for (w, section) in listed.iter_mut().zip(workers) {
+        w.as_object_mut()?.insert("graph".into(), json(decode_graph(section).ok()?)?);
     }
     m.insert("format".into(), Value::from(super::FORMAT));
     m.insert("version".into(), Value::from(version));
@@ -804,7 +972,7 @@ pub fn json_body(image: &[u8]) -> Option<Vec<u8>> {
     m.insert("profile".into(), Value::from(profile));
     m.insert("partition".into(), Value::from(partition));
     m.insert("arena".into(), Value::from(super::base64_encode(arena)));
-    m.insert("graph".into(), Value::Object(graph));
+    m.insert("graph".into(), graph);
     serde_json::to_vec(&Value::Object(m)).ok()
 }
 
@@ -885,6 +1053,18 @@ mod tests {
         );
         let bytes = encode_graph(&g);
         assert!(!bytes.windows(4).any(|w| w == b"type"), "a record went as JSON");
+        // (task ef234) and no record, value or key of any other form goes as JSON text: its keys are
+        // the string table's, once each
+        let g = graph_of(
+            r#"{"frames":[{"a":[1,2.5,-3,null,true,"x"]}],"modules":[],"records":[{"type":7,"scope":["r",0],"names":["a"],"source":"function f() { return {\"x\": 1}; }"},
+            {"type":7,"scope":["r",0],"names":["b"],"source":"g"},
+            {"type":2,"proto":["i",["Array","prototype"]],"extensible":true,"props":[],"elements":[["W","iterator"],["i",["Object","prototype"]]]}]}"#,
+        );
+        let bytes = encode_graph(&g);
+        for text in [&b"\"type\""[..], b"\"scope\"", b"[\"r\"", b"\"frames\""] {
+            assert!(!bytes.windows(text.len()).any(|w| w == text), "{} as JSON text", String::from_utf8_lossy(text));
+        }
+        assert_eq!(bytes.windows(5).filter(|w| w == b"scope").count(), 1, "a key not in the string table");
         // and a large array of shaped objects is smaller than its JSON
         let mut json = String::from(r#"{"shapes":[[["i",["Object","prototype"]],true,["id","row","cell","value","done"]]],"records":["#);
         for i in 0..1000 {
@@ -942,7 +1122,7 @@ mod tests {
         let mut w = Writer { out: Vec::new() };
         w.var(0);
         w.u8(0);
-        w.json(&Value::Object(Map::new()));
+        w.tree(&Value::Object(Map::new()), &mut None);
         w.u8(1);
         w.var(count);
         w.out.extend_from_slice(records);
@@ -952,18 +1132,46 @@ mod tests {
     #[test]
     fn malformed_parts_refused() {
         let ok = |b: &[u8]| decode_graph(b).is_ok();
-        // a JSON record, then the same with each malformation
-        let rec = [kind::JSON, 2, b'{', b'}'];
+        // a tree record (`{}`), then the same with each malformation
+        let rec = [kind::TREE, tree::OBJECT, 0];
         assert!(ok(&hand(&rec, 1)));
         // a count past the bytes left, before any allocation; past u32
         assert!(!ok(&hand(&rec, u32::MAX as u64)));
         assert!(!ok(&hand(&rec, 1 << 40)));
         assert!(!ok(&hand(&rec, 2)));
-        // a JSON length past the end, and a JSON part that does not parse
-        assert!(!ok(&hand(&[kind::JSON, 100, b'{', b'}'], 1)));
-        assert!(!ok(&hand(&[kind::JSON, 2, b'[', b'}'], 1)));
         // an unknown kind
-        assert!(!ok(&hand(&[9, 2, b'{', b'}'], 1)));
+        assert!(!ok(&hand(&[9, tree::OBJECT, 0], 1)));
+        // (task ef234) value trees: each malformation in a tree record
+        let t = |bytes: &[u8]| ok(&hand(&[&[kind::TREE][..], bytes].concat(), 1));
+        assert!(t(&[tree::ARRAY, 2, tree::NULL, tree::TRUE]));
+        assert!(!t(&[99]), "unknown tree tag");
+        assert!(!t(&[tree::ARRAY, 3, tree::NULL, tree::TRUE]), "array count past the bytes left");
+        assert!(!t(&[tree::STRING, 100, b'a']), "string past the end");
+        assert!(!t(&[tree::STRING, 1, 0xff]), "not UTF-8");
+        assert!(!t(&[tree::OBJECT, 1, 0, tree::NULL]), "key past the string table");
+        assert!(!t(&[&[tree::FLOAT][..], &f64::INFINITY.to_bits().to_le_bytes()].concat()), "infinite float");
+        assert!(!t(&[&[tree::UINT][..], &7u64.to_le_bytes()].concat()), "UINT an INT holds");
+        assert!(!t(&[tree::INT, 0x80, 0]), "overlong varint");
+        let deep = |n: usize| [vec![tree::ARRAY, 1].repeat(n), vec![tree::NULL]].concat();
+        assert!(t(&deep(tree::MAX_DEPTH)));
+        assert!(!t(&deep(tree::MAX_DEPTH + 1)), "nested past the depth limit");
+        // a key twice, with a string table holding it
+        let twice = |n: u8| {
+            let mut w = Writer { out: Vec::new() };
+            w.var(1);
+            w.text("k").unwrap();
+            w.u8(0);
+            w.tree(&Value::Object(Map::new()), &mut None);
+            w.u8(1);
+            w.var(1);
+            w.out.extend_from_slice(&[kind::TREE, tree::OBJECT, n]);
+            for _ in 0..n {
+                w.out.extend_from_slice(&[0, tree::NULL]);
+            }
+            decode_graph(&w.out).is_ok()
+        };
+        assert!(twice(1));
+        assert!(!twice(2), "a key twice");
         // a shaped record without a shapes table
         assert!(!ok(&hand(&[kind::SHAPED, 1, 0, 0, 0], 1)));
         // a value's tag, reference, string and number checks, in an array's elements
@@ -993,12 +1201,13 @@ mod tests {
     fn image_header_checked_in_order() {
         let header = Header { registry: 7, build: "exe:1;mozjs:2", profile: "p", partition: "q" };
         let graph = encode_graph(&graph_of(r#"{"frames":[],"records":[]}"#));
-        let (seal_, body) = encode_image(&header, &serde_json::json!({"host": null}), b"arena", &graph).unwrap();
+        let (seal_, body) = encode_image(&header, &serde_json::json!({"host": null}), b"arena", &graph, &[]).unwrap();
         let image = [seal_.clone(), body.clone()].concat();
         assert!(is_binary(&image));
         let d = decode(&image, &header).ok().unwrap();
         assert_eq!(d.arena, b"arena");
         assert_eq!(d.meta, serde_json::json!({"host": null}));
+        assert!(d.workers.is_empty());
         let reason = |image: &[u8], h: &Header| decode(image, h).err().unwrap().reason();
         let other = |f: &dyn Fn(&mut Header)| {
             let mut h = Header { ..header };
@@ -1019,16 +1228,38 @@ mod tests {
         assert_eq!(reason(&[&image[..], b"x"].concat(), &header), "corrupt image");
         // sealed again: the checks behind the digest
         let resealed = |body: &[u8]| [seal(body), body.to_vec()].concat();
-        let mut v = body.clone();
-        v[0] = 35;
-        assert_eq!(reason(&resealed(&v), &header), "incompatible format");
+        // (task ef234) every other version, the c39cc binary layout (36) among them
+        for version in [35u8, 36, 38] {
+            let mut v = body.clone();
+            v[0] = version;
+            assert_eq!(reason(&resealed(&v), &header), "incompatible format", "version {version}");
+        }
         assert_eq!(reason(&resealed(&body[..body.len() - 1]), &header), "invalid image");
         assert_eq!(reason(&resealed(&[&body[..], b"x"].concat()), &header), "invalid image");
         // a meta part holding a header key
-        let (s, b) = encode_image(&header, &serde_json::json!({"profile": "p"}), b"", &graph).unwrap();
+        let (s, b) = encode_image(&header, &serde_json::json!({"profile": "p"}), b"", &graph, &[]).unwrap();
         assert_eq!(reason(&[s, b].concat(), &header), "invalid image");
         // a graph section the decoder refuses
-        let (s, b) = encode_image(&header, &serde_json::json!({}), b"", &graph[..graph.len() - 1]).unwrap();
+        let (s, b) = encode_image(&header, &serde_json::json!({}), b"", &graph[..graph.len() - 1], &[]).unwrap();
         assert_eq!(reason(&[s, b].concat(), &header), "invalid graph");
+        // (task ef234) workers' graph sections: one per listed worker, each decoded, none in meta
+        let two = serde_json::json!({"workers": [{"id": 0}, {"id": 1}]});
+        let worker = encode_graph(&graph_of(r#"{"records":[{"type":1,"proto":["z"],"extensible":true,"props":[]}]}"#));
+        let (s, b) = encode_image(&header, &two, b"", &graph, &[worker.clone(), graph.clone()]).unwrap();
+        let d = decode(&[s, b].concat(), &header).ok().unwrap();
+        assert_eq!(d.workers.len(), 2);
+        assert_eq!(d.workers[0].records.as_ref().map(Vec::len), Some(1));
+        let (s, b) = encode_image(&header, &two, b"", &graph, std::slice::from_ref(&worker)).unwrap();
+        assert_eq!(reason(&[s, b].concat(), &header), "invalid image", "a worker without its section");
+        let (s, b) = encode_image(&header, &serde_json::json!({"workers": [{"id": 0, "graph": {}}]}), b"", &graph, &[worker.clone()]).unwrap();
+        assert_eq!(reason(&[s, b].concat(), &header), "invalid image", "a worker graph in meta");
+        let (s, b) = encode_image(&header, &serde_json::json!({"workers": [{"id": 0}]}), b"", &graph, &[worker[..worker.len() - 1].to_vec()]).unwrap();
+        assert_eq!(reason(&[s, b].concat(), &header), "invalid graph");
+        // and they go back to the JSON form and in again, each worker's graph in its entry
+        let (s, b) = encode_image(&header, &two, b"", &graph, &[worker.clone(), graph.clone()]).unwrap();
+        let image = [s, b].concat();
+        let json: Value = serde_json::from_slice(&json_body(&image).unwrap()).unwrap();
+        assert_eq!(json["workers"][0]["graph"]["records"][0]["type"], 1);
+        assert_eq!(convert_json_body(&serde_json::to_vec(&json).unwrap()).unwrap(), image);
     }
 }

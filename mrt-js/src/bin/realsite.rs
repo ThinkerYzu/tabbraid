@@ -1379,14 +1379,14 @@ fn main() {
     // prepare the page so the driver can have it saved at a wait (`checkpoint` in the answer; the
     // interactive path) or at a step (the merged loop, task 5f15f); with --restore IMAGE too, the
     // page is made from that image instead of the document, and goes on where its source stopped,
-    // in the loop it was saved in; (task c39cc) --checkpoint-binary saves binary images (restore
-    // reads either)
+    // in the loop it was saved in; (task ef234) saves write binary images, or with
+    // --checkpoint-json JSON ones, to compare the formats (restore reads either)
     let checkpoints = match (text_opt("--checkpoint-profile"), text_opt("--checkpoint-partition")) {
         (Some(profile), Some(partition)) => Some(Checkpoints {
             config: mrt_js::checkpoint::Config {
                 profile,
                 partition,
-                binary: args.iter().any(|a| a == "--checkpoint-binary"),
+                json: args.iter().any(|a| a == "--checkpoint-json"),
                 ..Default::default()
             },
             restore: text_opt("--restore").map(std::path::PathBuf::from),

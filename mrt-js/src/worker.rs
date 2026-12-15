@@ -169,7 +169,7 @@ impl Workers {
     /// (task 355af) Make a saved worker again under its id, from its start and image (validated by
     /// the page's loader): its thread, its global and JS half, then its state as the image has it. Its
     /// script does not run again. Err: why the worker could not be made; its thread has ended.
-    pub(crate) fn restore(&mut self, id: usize, start: WorkerStart, image: String, echo: bool) -> Result<(), String> {
+    pub(crate) fn restore(&mut self, id: usize, start: WorkerStart, image: Box<crate::checkpoint::Image>, echo: bool) -> Result<(), String> {
         if self.list.get(id).is_some_and(Option::is_some) {
             return Err("worker id taken".into());
         }
@@ -197,7 +197,7 @@ impl Workers {
 }
 
 /// Start a worker's thread (`worker_main`), without waiting for its first reply.
-fn spawn(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<String>) -> WorkerThread {
+fn spawn(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<Box<crate::checkpoint::Image>>) -> WorkerThread {
     let (commands, worker_commands) = channel();
     let (worker_replies, replies) = channel();
     let for_thread = start.clone();
@@ -223,7 +223,7 @@ impl Drop for Workers {
 /// On a page opted in to checkpoints (`prepare`) the worker records its baseline before its script
 /// is loaded (task 355af). With `image`, the worker is made again from a checkpoint instead: its
 /// state is restored and its script is not loaded; the first reply's `info` is "ok" or why not.
-fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<String>, commands: Receiver<Command>, replies: Sender<Reply>) {
+fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<Box<crate::checkpoint::Image>>, commands: Receiver<Command>, replies: Sender<Reply>) {
     let WorkerStart { config, origin, secure, isolated, shared } = start;
     let global = GlobalOptions { origin, secure_context: secure, cross_origin_isolated: isolated };
     let mut page = Page::new_worker(&global, shared);

@@ -1325,9 +1325,9 @@ pub struct Config {
     pub partition: String,
     #[doc(hidden)]
     pub fault: Fault,
-    /// (task c39cc) Write the binary image (format 36, [`binary`]) instead of the JSON one (35).
-    /// Restore reads either. Off by default until task ef234 converts the rest of the image.
-    pub binary: bool,
+    /// (task ef234) Write the JSON image (format 35) instead of the binary one ([`binary`], the
+    /// default since ef234). Kept only to compare the two formats (task dbd7c); restore reads both.
+    pub json: bool,
 }
 
 /// Why a save or restore failed.
@@ -1787,7 +1787,7 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
         "host": page.host_mut().checkpoint_state(),
     });
     let arena = page.dom().to_bytes();
-    if config.binary {
+    if !config.json {
         return save_binary(path, config, &build, image, &arena, captured, records);
     }
     // (the header's keys; serde_json's maps keep keys sorted, so the bytes are as before c39cc)
@@ -1826,15 +1826,20 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
 /// (task c39cc) The rest of [`save`] for a binary image: `meta` is the image's keys but the header's,
 /// the arena's and the graph's. The graph capture.js wrote is read into slots and written as the
 /// binary graph section; the size limit, the digest and the publication are the JSON image's.
-fn save_binary(path: &Path, config: &Config, build: &str, meta: Value, arena: &[u8], captured: Captured, records: usize) -> Result<SaveReport, Error> {
+fn save_binary(path: &Path, config: &Config, build: &str, mut meta: Value, arena: &[u8], captured: Captured, records: usize) -> Result<SaveReport, Error> {
     let graph: Graph = serde_json::from_str(captured.graph()).map_err(|_| Error::Ineligible("graph not readable".into()))?;
     drop(captured);
     save_lap("graph_read");
     let graph = binary::encode_graph(&graph);
+    // (task ef234) each worker's graph a graph section of its own, not part of the meta tree
+    let workers: Vec<Vec<u8>> = meta["workers"].as_array_mut().map(Vec::as_mut_slice).unwrap_or_default().iter_mut()
+        .map(|w| binary::encode_graph(&Graph::from_value(w.as_object_mut().and_then(|w| w.remove("graph")).unwrap_or(Value::Null))))
+        .collect();
     save_lap("graph_encode");
     let header = binary::Header { registry: REGISTRY_VERSION as u32, build, profile: &config.profile, partition: &config.partition };
-    let (seal, bytes) = binary::encode_image(&header, &meta, arena, &graph)?;
+    let (seal, bytes) = binary::encode_image(&header, &meta, arena, &graph, &workers)?;
     drop(graph);
+    drop(workers);
     if (seal.len() + bytes.len()) as u64 > MAX_IMAGE_BYTES {
         return Err(Error::Ineligible("image too large".into()));
     }
@@ -1965,7 +1970,7 @@ pub(crate) fn capture_worker(page: &mut Page) -> Result<Value, Error> {
 }
 
 /// A validated image, ready to allocate.
-struct Image {
+pub(crate) struct Image {
     /// The URL the source page loaded the bridge at; None for a page without the bridge.
     bridge: Option<String>,
     /// (task 64af4) what the source page's global was made from
@@ -2000,9 +2005,10 @@ struct Image {
     /// bootstrap, and its state
     windows: Vec<(crate::CheckpointWindow, String)>,
     frames: Vec<FrameChecked>,
-    /// (task 355af) the live workers: id, start and the JSON of their own image ({bootstrap, graph}),
+    /// (task 355af) the live workers: id, start and their own image, checked by [`open`] (task
+    /// ef234: not JSON text read again on the worker's thread),
     /// and the length of the page's worker list
-    workers: Vec<(usize, crate::worker::WorkerStart, String)>,
+    workers: Vec<(usize, crate::worker::WorkerStart, Box<Image>)>,
     worker_ids: usize,
     /// the worker ids the graph's live Workers name
     worker_objects: Vec<u64>,
@@ -2018,7 +2024,7 @@ struct Image {
 pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     RESTORE_PHASES.with(|p| *p.borrow_mut() = (Some(std::time::Instant::now()), Vec::new()));
     RESTORE_PEAKS.with(|p| p.borrow_mut().clear());
-    let (dom, image) = open(path, config)?;
+    let (dom, mut image) = open(path, config)?;
     restore_lap("open");
     let mut page = Page::with_global(dom, &image.global);
     // A bridge page's runtime is made again by loading the bridge at the source's URL; its requests
@@ -2036,8 +2042,8 @@ pub fn restore(path: &Path, config: &Config) -> Result<Page, Error> {
     // end with it.
     let echo = page.host_mut().echo_console;
     page.host_mut().checkpoint_workers = true;
-    for (id, start, worker) in &image.workers {
-        page.host_mut().workers.restore(*id, start.clone(), worker.clone(), echo).map_err(|_| Error::Rejected("invalid worker"))?;
+    for (id, start, worker) in std::mem::take(&mut image.workers) {
+        page.host_mut().workers.restore(id, start, worker, echo).map_err(|_| Error::Rejected("invalid worker"))?;
     }
     page.host_mut().workers.reserve(image.worker_ids);
     restore_lap("workers");
@@ -2135,39 +2141,35 @@ pub fn restore_phases() -> Vec<(&'static str, f64)> {
     RESTORE_PHASES.with(|p| p.borrow().1.clone())
 }
 
-thread_local! {
-    /// (task 6284c) The loader's JSON written for restore.js and parsed in a page realm, on this thread.
-    static LOADER_JSON: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
+/// (task 6284c) The loader's JSON written for restore.js and parsed in a page realm; (task ef234)
+/// in the whole process, so a worker's thread's count too.
+static LOADER_JSON: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
 
-/// (task 6284c) A test aid: how many times this thread wrote the loader's JSON of a graph
-/// (`slots::loader_json`) and parsed one in a page realm, as (written, parsed). A binary image's
-/// restore does neither.
+/// (task 6284c) A test aid: how many times this process wrote the loader's JSON of a graph
+/// (`slots::loader_json`) and parsed one in a page or worker realm, as (written, parsed). A binary
+/// image's restore does neither, for its page or its workers (task ef234).
 pub fn loader_json_uses() -> (usize, usize) {
-    LOADER_JSON.with(std::cell::Cell::get)
+    use std::sync::atomic::Ordering::Relaxed;
+    (LOADER_JSON[0].load(Relaxed), LOADER_JSON[1].load(Relaxed))
 }
 
 /// Count a use of the loader's JSON (see [`loader_json_uses`]).
 fn count_loader_json(written: usize, parsed: usize) {
-    LOADER_JSON.with(|c| {
-        let (w, p) = c.get();
-        c.set((w + written, p + parsed));
-    })
+    use std::sync::atomic::Ordering::Relaxed;
+    LOADER_JSON[0].fetch_add(written, Relaxed);
+    LOADER_JSON[1].fetch_add(parsed, Relaxed);
 }
 
 /// (task 355af) Make a worker's state again on its new thread from its part of its page's image
 /// (`image`, the JSON of {bootstrap, graph}), the worker made with `config` as its Worker was: its
 /// baseline recorded as `prepare` does, checked against the image's, its config given back
 /// (bridge.js's workerResume) without loading its script, then its graph. The worker can be saved again.
-pub(crate) fn restore_worker(page: &mut Page, image: &str, config: &str) -> Result<(), Error> {
-    let mut image: Value = serde_json::from_str(image).map_err(|_| Error::Rejected("invalid image"))?;
-    let graph = Graph::from_value(image["graph"].take());
-    let image = read_body(&image["bootstrap"], graph, None, &Value::Null, false)?;
+pub(crate) fn restore_worker(page: &mut Page, image: &Image, config: &str) -> Result<(), Error> {
     if !image.windows.is_empty() {
         return Err(Error::Rejected("invalid image"));
     }
     page.host_mut().checkpoint_workers = true;
-    restore_into(page, &image, Some(config))
+    restore_into(page, image, Some(config))
 }
 
 /// Make the state of `image` in `page`, a fresh page with its runtime loaded (a window's, or with
@@ -2422,11 +2424,11 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     restore_lap("open_read");
     // (task c39cc) a binary image checks its digest and header in binary::decode, in the same order
     let binary = binary::is_binary(&input);
-    let (image, arena, graph) = if binary {
+    let (image, arena, graph, mut worker_graphs) = if binary {
         let header = binary::Header { registry: REGISTRY_VERSION as u32, build: &build, profile: &config.profile, partition: &config.partition };
-        let binary::Decoded { meta, arena, graph } = binary::decode(&input, &header)?;
+        let binary::Decoded { meta, arena, graph, workers } = binary::decode(&input, &header)?;
         drop(input);
-        (meta, Some(arena), Some(graph))
+        (meta, Some(arena), Some(graph), Some(workers.into_iter()))
     } else {
         // (task 05aad) the digest line, checked before any of the body is read: a changed byte anywhere,
         // which could still be a well-formed image of another page, is refused here
@@ -2451,7 +2453,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         if image["partition"].as_str() != Some(config.partition.as_str()) {
             return Err(Rejected("other partition"));
         }
-        (image, None, graph)
+        (image, None, graph, None)
     };
     let bridge = match &image["bridge"] {
         Value::Null => None,
@@ -2476,13 +2478,14 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         cross_origin_isolated: global["isolated"].as_bool().ok_or(Rejected("invalid image"))?,
     };
     let graph = graph.unwrap_or_else(|| Graph::from_value(Value::Null));
+    let mut image = image;
     let mut body = read_body(&image["bootstrap"], graph, Some(&image["windows"]), &image["host"], binary)?;
     body.bridge = bridge;
     body.global = global;
     // (task 355af) the workers: each one's start and its own image, validated now as the page's is,
     // before any page or thread is made; ids unique and below the list's length
-    let listed = image["workers"].as_array().filter(|w| w.len() <= MAX_WORKERS).ok_or(Rejected("invalid image"))?;
     let worker_ids = image["workerIds"].as_u64().map(|n| n as usize).filter(|&n| n <= MAX_WORKER_IDS).ok_or(Rejected("invalid image"))?;
+    let listed = image["workers"].as_array_mut().filter(|w| w.len() <= MAX_WORKERS).ok_or(Rejected("invalid image"))?;
     let mut last = None;
     for w in listed {
         let id = w["id"].as_u64().map(|n| n as usize).filter(|&id| id < worker_ids && last.is_none_or(|last| id > last))
@@ -2500,12 +2503,18 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         if !serde_json::from_str::<Value>(&start.config).is_ok_and(|c| c.is_object()) {
             return Err(Rejected("invalid worker"));
         }
-        // (its graph stays the worker's image JSON, read again on its thread, until task ef234)
-        let worker = read_body(&w["bootstrap"], Graph::from_value(w["graph"].clone()), None, &Value::Null, true)?;
+        // (task ef234) a binary image's worker graph is the section of its own the decoder read; it
+        // is validated here once, and the worker's thread takes the checked image as it is: a tape
+        // for a binary image, the loader's JSON for a JSON one (as the page's)
+        let graph = match worker_graphs.as_mut() {
+            Some(sections) => sections.next().ok_or(Rejected("invalid image"))?,
+            None => Graph::from_value(w["graph"].take()),
+        };
+        let worker = read_body(&w["bootstrap"], graph, None, &Value::Null, binary)?;
         if !worker.windows.is_empty() || !worker.worker_objects.is_empty() {
             return Err(Rejected("invalid worker"));
         }
-        body.workers.push((id, start, json!({ "bootstrap": w["bootstrap"], "graph": w["graph"] }).to_string()));
+        body.workers.push((id, start, Box::new(worker)));
     }
     body.worker_ids = worker_ids;
     // (a live Worker names a worker of the page's list: live, or ended since)
