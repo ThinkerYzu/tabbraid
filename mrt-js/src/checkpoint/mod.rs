@@ -2430,11 +2430,12 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         match page.checkpoint_heap_image(heap, contiguous) {
             Some((cells, stats)) if cells == image.heap_cells => {
                 // (task 363f4) install split into its alloc and write passes, and the relocated words;
-                // (task 520ac) the string values made, and the time that took; (task 72925) the range
-                const NAMES: [&str; 15] = ["heap_cells", "heap_buffers", "heap_templates", "heap_check", "heap_shapes",
+                // (task 520ac) the string values made, and the time that took; (task 72925) the range;
+                // (task e8572) its start address
+                const NAMES: [&str; 16] = ["heap_cells", "heap_buffers", "heap_templates", "heap_check", "heap_shapes",
                                            "heap_install", "heap_alloc", "heap_write", "heap_relocations",
                                            "heap_strings", "heap_string_make", "heap_contiguous", "heap_register",
-                                           "heap_chunks", "heap_arenas"];
+                                           "heap_chunks", "heap_arenas", "heap_range_start"];
                 for (name, value) in NAMES.iter().zip(stats) {
                     restore_note(name, value);
                 }

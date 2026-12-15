@@ -32,5 +32,5 @@ export MRT_ENGINE_SOURCE=1 MRT_JS_OBJDIR=SRC/obj-js-heap CARGO_TARGET_DIR=/some/
 build.rs finds `js/experimental/HeapImage.h` and compiles the glue with it. A save uses the heap image only
 with `MRT_HEAP_IMAGE=1`; a restore reads one whenever the image has it, into the contiguous range unless
 `MRT_HEAP_IMAGE_LOADER=indexed` selects the loader before it (each cell from the zone's free lists).
-The restore reports the range as `restore_heap_contiguous`, `_register` (ms), `_chunks` and `_arenas`. `bench/checkpoint_pages.py` runs
+The restore reports the range as `restore_heap_contiguous`, `_register` (ms), `_chunks`, `_arenas` and `_range_start` (its address, 0 on the free lists). `bench/checkpoint_pages.py` runs
 the pages with `REALSITE_BIN` pointing at that realsite.

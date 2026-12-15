@@ -11727,6 +11727,8 @@ int mrt_js_heap_image_supported(void) {
 // made and the milliseconds that took (task 520ac). (task 72925) `contiguous` places the cells in one
 // mapped range registered with the GC, else each comes from the zone's free lists; then 4 more
 // numbers: 1 if the range was used, its registration milliseconds (part of alloc), chunks and arenas.
+// (task e8572) Then the range's start address (0 on the free lists), so that restores in fresh
+// processes can be shown to have relocated the cells to different bases.
 int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, int contiguous, double* stats) {
 #ifdef MRT_HEAP_IMAGE
   JSContext* cx = js->cx;
@@ -11773,6 +11775,7 @@ int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, int c
   stats[12] = s.registerMs;
   stats[13] = s.chunks;
   stats[14] = s.arenas;
+  stats[15] = double(s.rangeStart);
   return int64_t(cells.length());
 #else
   return -2;

@@ -546,10 +546,10 @@ impl Page {
     /// check, shapes and install milliseconds, install's alloc and write passes in milliseconds and
     /// the relocated object words, task 363f4; the string values made and their milliseconds, task
     /// 520ac; whether the cells went into one contiguous range, its registration milliseconds, chunks
-    /// and arenas, task 72925), or None when the engine refused the image or the glue was built without
-    /// the experiment's engine. `contiguous` picks the range loader over the free-list one.
-    pub(crate) fn checkpoint_heap_image(&mut self, bytes: &[u8], contiguous: bool) -> Option<(u64, [f64; 15])> {
-        let mut stats = [0.0; 15];
+    /// and arenas, task 72925; the range's start address, 0 on the free lists, task e8572), or None
+    /// when the engine refused the image or the glue was built without the experiment's engine. `contiguous` picks the range loader over the free-list one.
+    pub(crate) fn checkpoint_heap_image(&mut self, bytes: &[u8], contiguous: bool) -> Option<(u64, [f64; 16])> {
+        let mut stats = [0.0; 16];
         let n = unsafe {
             mrt_js_heap_image_read(self.js, bytes.as_ptr(), bytes.len(), c_int::from(contiguous), stats.as_mut_ptr())
         };
