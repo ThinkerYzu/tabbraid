@@ -560,7 +560,30 @@ def binary_field_cases(body):
     cases["field-meta-length"] = changed(at + 7, 0x40)
     cases["field-last-byte"] = seal_binary(body[:-1])
     cases["field-trailing"] = seal_binary(body + b"\0")
+    cases.update(heap_cases(body, at))
     return cases
+
+
+def heap_cases(body, at):
+    """(task ecc1f) A binary image with a heap image part (MRT_HEAP_IMAGE=1 on the experiment's engine),
+    changed behind its digest: the part gone while the graph names its cells, the engine's magic and
+    format version, a byte after the part. `at` is where the meta part starts."""
+    for _ in range(3):  # meta, arena, graph
+        at += 8 + int.from_bytes(body[at:at + 8], "little")
+    n = int.from_bytes(body[at:at + 4], "little")
+    at += 4
+    for _ in range(n):
+        at += 8 + int.from_bytes(body[at:at + 8], "little")
+    if at >= len(body):
+        return {}
+    heap = at + 1 + 8  # the marker byte, the blob's length, then the engine's bytes
+    def changed(pos, x=1):
+        b = bytearray(body)
+        b[pos] ^= x
+        return seal_binary(bytes(b))
+    return {"field-heap-removed": seal_binary(body[:at]), "field-heap-magic": changed(heap), "field-heap-version": changed(heap + 8),
+            "field-heap-cell-trailing": seal_binary(body[:heap - 8] + (int.from_bytes(body[heap - 8:heap], "little") + 1).to_bytes(8, "little")
+                                                    + body[heap:] + b"\0")}
 
 
 def malformed(page):

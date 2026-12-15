@@ -191,6 +191,8 @@ unsafe extern "C" {
     fn mrt_js_checkpoint_stage_reflectors(js: *mut MrtJs) -> i32;
     fn mrt_js_checkpoint_stage_natives(js: *mut MrtJs) -> i32;
     fn mrt_js_checkpoint_parse_graph(js: *mut MrtJs, text: *const c_char, len: usize) -> i32;
+    fn mrt_js_heap_image_supported() -> i32;
+    fn mrt_js_heap_image_read(js: *mut MrtJs, data: *const u8, len: usize, stats: *mut f64) -> i64;
     fn mrt_js_checkpoint_set_window_script(js: *mut MrtJs, src: *const c_char, len: usize);
     fn mrt_js_checkpoint_window_count(js: *mut MrtJs) -> usize;
     fn mrt_js_checkpoint_window_eval(js: *mut MrtJs, realm: usize, src: *const c_char, len: usize, out_len: *mut usize) -> *const c_char;
@@ -537,6 +539,16 @@ impl Page {
     /// `$mrtGraph` on its global, without a script of it. False if it is not JSON.
     pub(crate) fn checkpoint_parse_graph(&mut self, json: &[u8]) -> bool {
         unsafe { mrt_js_checkpoint_parse_graph(self.js, json.as_ptr().cast(), json.len()) != 0 }
+    }
+
+    /// (task ecc1f) Restore a heap image's cells in the page's realm and stage them for restore.js
+    /// (`checkpointHeapCells`): the cell count and the engine's numbers (cells, buffers, templates,
+    /// check, shapes and install milliseconds), or None when the engine refused the image or the
+    /// glue was built without the experiment's engine.
+    pub(crate) fn checkpoint_heap_image(&mut self, bytes: &[u8]) -> Option<(u64, [f64; 6])> {
+        let mut stats = [0.0; 6];
+        let n = unsafe { mrt_js_heap_image_read(self.js, bytes.as_ptr(), bytes.len(), stats.as_mut_ptr()) };
+        u64::try_from(n).ok().map(|n| (n, stats))
     }
 
     /// The baseline script each window this page makes runs when it is made (task 5da5c), as
@@ -969,4 +981,10 @@ pub fn js_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// (task ecc1f) Whether this build's engine and glue have the heap image experiment
+/// (js/experimental/HeapImage.h, found by build.rs).
+pub fn heap_image_engine() -> bool {
+    unsafe { mrt_js_heap_image_supported() != 0 }
 }

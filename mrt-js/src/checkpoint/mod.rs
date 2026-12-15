@@ -925,7 +925,8 @@ const TABLES: &str = include_str!("tables.js");
 
 /// Page globals the writer and loader define while they run; never page state.
 const STAGING: &[&str] =
-    &["checkpointReflectors", "checkpointAttrs", "checkpointNatives", "checkpointCells", "checkpointHandlers", "checkpointWindowList"];
+    &["checkpointReflectors", "checkpointAttrs", "checkpointNatives", "checkpointCells", "checkpointHandlers", "checkpointWindowList",
+      "checkpointHeapCells"];
 
 /// The bootstrap state of a page, recorded by [`prepare`] before page code runs.
 #[derive(Clone, Debug)]
@@ -1342,11 +1343,15 @@ pub struct Config {
 pub(crate) struct GraphForm {
     pub(crate) binary: bool,
     pub(crate) check: bool,
+    /// (task ecc1f) the heap image experiment: opt-in with MRT_HEAP_IMAGE=1, on a binary save with
+    /// an engine built with it; the page's own graph only, never a worker's
+    pub(crate) heap: bool,
 }
 
 impl GraphForm {
     fn of(config: &Config) -> GraphForm {
-        GraphForm { binary: !config.json, check: !config.json && config.check_encoder }
+        let heap = !config.json && std::env::var("MRT_HEAP_IMAGE").as_deref() == Ok("1") && crate::heap_image_engine();
+        GraphForm { binary: !config.json, check: !config.json && config.check_encoder, heap }
     }
 }
 
@@ -1533,6 +1538,8 @@ fn writer_spec(preserved: &[u32], windows: &[Value], worker: bool, debugger_read
         // (task c9ec5) the graph as binary bytes, not JSON text; and both, to compare
         "binary": form.binary,
         "checkEncoder": form.check,
+        // (task ecc1f) the heap image experiment, for the page's graph
+        "heapImage": form.heap && !worker,
         "types": record_types(),
         "limits": {
             "records": MAX_RECORDS,
@@ -1833,10 +1840,11 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
     let arena = page.dom().to_bytes();
     if form.binary {
         let graph = captured.graph_bytes.take().ok_or(Error::Ineligible("JS graph capture failed".into()))?;
+        let heap = captured.heap_bytes.take();
         drop(captured);
         let workers = workers.into_iter().map(|(.., graph)| graph.ok_or(Error::Ineligible("unsupported worker state: worker checkpoint failed".into())))
             .collect::<Result<Vec<_>, _>>()?;
-        return save_binary(path, config, &build, image, &arena, &graph, &workers, records);
+        return save_binary(path, config, &build, image, &arena, &graph, &workers, heap.as_deref(), records);
     }
     // (the header's keys; serde_json's maps keep keys sorted, so the bytes are as before c39cc)
     let header = image.as_object_mut().unwrap();
@@ -1876,9 +1884,19 @@ pub fn save(page: &mut Page, path: &Path, config: &Config) -> Result<SaveReport,
 /// made (encode.js), the page's and each worker's in meta's `workers` order, put in as they are; the
 /// size limit, the digest and the publication are the JSON image's.
 #[allow(clippy::too_many_arguments)]
-fn save_binary(path: &Path, config: &Config, build: &str, meta: Value, arena: &[u8], graph: &[u8], workers: &[Vec<u8>], records: usize) -> Result<SaveReport, Error> {
+fn save_binary(
+    path: &Path,
+    config: &Config,
+    build: &str,
+    meta: Value,
+    arena: &[u8],
+    graph: &[u8],
+    workers: &[Vec<u8>],
+    heap: Option<&[u8]>,
+    records: usize,
+) -> Result<SaveReport, Error> {
     let header = binary::Header { registry: REGISTRY_VERSION as u32, build, profile: &config.profile, partition: &config.partition };
-    let (seal, bytes) = binary::encode_image(&header, &meta, arena, graph, workers)?;
+    let (seal, bytes) = binary::encode_image_with_heap(&header, &meta, arena, graph, workers, heap)?;
     if (seal.len() + bytes.len()) as u64 > MAX_IMAGE_BYTES {
         return Err(Error::Ineligible("image too large".into()));
     }
@@ -1898,6 +1916,8 @@ struct Captured {
     graph_at: usize,
     /// (task c9ec5) for a binary save, the graph section encode.js made
     graph_bytes: Option<Vec<u8>>,
+    /// (task ecc1f) the heap image the engine wrote, when the graph names its cells
+    heap_bytes: Option<Vec<u8>>,
     /// the hash of the baseline the page was checked against
     base: String,
     /// (task 5da5c) the frame windows the census admitted, and the hashes of their baselines
@@ -1973,6 +1993,7 @@ fn capture(page: &mut Page, worker: bool, debugger_reads: bool, form: GraphForm)
         String::new()
     };
     let graph_bytes = page.host_mut().checkpoint_graph.take();
+    let heap_bytes = page.host_mut().checkpoint_heap.take();
     page.eval("delete globalThis.checkpointReflectors; delete globalThis.checkpointAttrs;", "checkpoint-capture");
     if !staged {
         return Err(Error::Ineligible("reflectors could not be staged".into()));
@@ -2007,7 +2028,12 @@ fn capture(page: &mut Page, worker: bool, debugger_reads: bool, form: GraphForm)
         "Node" => None,
         _ => Some(saved[class].as_u64().unwrap_or(0) as usize),
     })?;
-    Ok(Captured { result, text, graph_at, graph_bytes, base: baseline.hash, windows, window_hashes })
+    // (task ecc1f) the heap image, when the graph names its cells
+    let heap_bytes = heap_bytes.filter(|_| result["heapCells"].as_u64().unwrap_or(0) > 0);
+    if let Some(cells) = result["heapCells"].as_u64() {
+        save_note("heap_cells", cells as f64);
+    }
+    Ok(Captured { result, text, graph_at, graph_bytes, heap_bytes, base: baseline.hash, windows, window_hashes })
 }
 
 /// (task c9ec5) For tests: whether encode.js makes of graph `expr` (a JS expression, evaluated in a
@@ -2094,6 +2120,10 @@ pub(crate) struct Image {
     worker_ids: usize,
     /// the worker ids the graph's live Workers name
     worker_objects: Vec<u64>,
+    /// (task ecc1f) the page's heap image (checked by the engine when it restores the cells) and its
+    /// cell count, which the graph's placeholders name; none for a worker
+    heap: Option<Vec<u8>>,
+    heap_cells: u64,
 }
 
 /// Restore the page saved at `path` (opt-in; in a fresh process, or any process of the same build).
@@ -2391,6 +2421,21 @@ fn restore_into(page: &mut Page, image: &Image, worker: Option<&str>) -> Result<
         return Err(Error::Rejected("invalid graph"));
     }
     restore_lap("windows");
+    // (task ecc1f) the heap image's cells, made by the engine as raw tenured cells with their values,
+    // staged for restore.js as checkpointHeapCells; a build without the experiment's engine refuses it
+    if let Some(heap) = &image.heap {
+        match page.checkpoint_heap_image(heap) {
+            Some((cells, stats)) if cells == image.heap_cells => {
+                for (name, value) in ["heap_cells", "heap_buffers", "heap_templates", "heap_check", "heap_shapes", "heap_install"].iter().zip(stats) {
+                    restore_note(*name, value);
+                }
+            }
+            Some(_) => return Err(Error::Rejected("invalid heap image")),
+            None if crate::heap_image_engine() => return Err(Error::Rejected("invalid heap image")),
+            None => return Err(Error::Rejected("heap image needs the experiment's engine (task ecc1f)")),
+        }
+        restore_lap("heap_image");
+    }
     // (task 0dc13) parsed straight from the loader's JSON, not from a script holding it as a literal;
     // (task 6284c) a binary image's made from its slots, which fill reads while restore.js runs
     let (parsed, filling) = match &image.graph {
@@ -2514,11 +2559,11 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     restore_lap("open_read");
     // (task c39cc) a binary image checks its digest and header in binary::decode, in the same order
     let binary = binary::is_binary(&input);
-    let (image, arena, graph, mut worker_graphs) = if binary {
+    let (image, arena, graph, mut worker_graphs, heap) = if binary {
         let header = binary::Header { registry: REGISTRY_VERSION as u32, build: &build, profile: &config.profile, partition: &config.partition };
-        let binary::Decoded { meta, arena, graph, workers } = binary::decode(&input, &header)?;
+        let binary::Decoded { meta, arena, graph, workers, heap } = binary::decode(&input, &header)?;
         drop(input);
-        (meta, Some(arena), Some(graph), Some(workers.into_iter()))
+        (meta, Some(arena), Some(graph), Some(workers.into_iter()), heap)
     } else {
         // (task 05aad) the digest line, checked before any of the body is read: a changed byte anywhere,
         // which could still be a well-formed image of another page, is refused here
@@ -2543,7 +2588,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         if image["partition"].as_str() != Some(config.partition.as_str()) {
             return Err(Rejected("other partition"));
         }
-        (image, None, graph, None)
+        (image, None, graph, None, None)
     };
     let bridge = match &image["bridge"] {
         Value::Null => None,
@@ -2572,6 +2617,11 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     let mut body = read_body(&image["bootstrap"], graph, Some(&image["windows"]), &image["host"], binary)?;
     body.bridge = bridge;
     body.global = global;
+    // (task ecc1f) a heap image part exactly when the graph has placeholders for its cells
+    if heap.is_some() != (body.heap_cells > 0) {
+        return Err(Rejected("invalid image"));
+    }
+    body.heap = heap;
     // (task 355af) the workers: each one's start and its own image, validated now as the page's is,
     // before any page or thread is made; ids unique and below the list's length
     let worker_ids = image["workerIds"].as_u64().map(|n| n as usize).filter(|&n| n <= MAX_WORKER_IDS).ok_or(Rejected("invalid image"))?;
@@ -2601,7 +2651,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
             None => Graph::from_value(w["graph"].take()),
         };
         let worker = read_body(&w["bootstrap"], graph, None, &Value::Null, binary)?;
-        if !worker.windows.is_empty() || !worker.worker_objects.is_empty() {
+        if !worker.windows.is_empty() || !worker.worker_objects.is_empty() || worker.heap_cells > 0 {
             return Err(Rejected("invalid worker"));
         }
         body.workers.push((id, start, Box::new(worker)));
@@ -2708,6 +2758,8 @@ fn read_body(bootstrap: &Value, graph: Graph, windows: Option<&Value>, host: &Va
         workers: Vec::new(),
         worker_ids: 0,
         worker_objects: checked.workers,
+        heap: None,
+        heap_cells: checked.heap_cells,
     })
 }
 
@@ -2733,6 +2785,9 @@ struct Checked {
     tables: Value,
     clock: Option<f64>,
     frames: Vec<FrameChecked>,
+    /// (task ecc1f) the heap image's cell count (the graph's `heapCells`): each a placeholder
+    /// record's, once
+    heap_cells: u64,
 }
 
 /// A window's own state, as [`validate_graph`] found it.
@@ -3364,12 +3419,27 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
     // (task 1db3e) the modules whose import.meta and scope have records
     let mut metas = HashSet::new();
     let mut module_scopes = HashMap::new();
+    // (task ecc1f) the heap image's cells, each named by one placeholder record {type, heap}
+    let heap_cells = match graph.get("heapCells") {
+        None => 0,
+        Some(n) => n.as_u64().filter(|&n| n >= 1 && n as usize <= MAX_RECORDS).ok_or_else(invalid)?,
+    };
+    let mut heap_seen = HashSet::new();
     for (id, slot) in slots.iter().enumerate() {
         // (task 0dc13) the record as the image wrote it, made for this check where slots.rs holds it
         // in parts
         let made = slot.value();
         let record: &Value = &made;
         let kind = types_of[id];
+        // (task ecc1f) a heap image cell's placeholder: a plain object or an array of the page's realm
+        // whose values are in the cell; nothing else to check here (the engine checks the cell)
+        if let Some(heap) = record.get("heap") {
+            let cell = heap.as_u64().filter(|&c| c < heap_cells).ok_or_else(invalid)?;
+            if !matches!(kind, types::OBJECT | types::ARRAY) || record.as_object().is_none_or(|m| m.len() != 2) || !heap_seen.insert(cell) {
+                return Err(invalid());
+            }
+            continue;
+        }
         let native = types::is_native(kind);
         // (task 5da5c) the window whose realm makes it: none for a node or a listener list, which
         // the restored DOM's windows make
@@ -5298,5 +5368,19 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         }
     }
 
-    Ok(Checked { workers: worker_ids.into_iter().chain(shared_ids).collect(), lexicals: top.lexicals, consts: top.consts, dead: top.dead, sources, runtime: top.runtime, tables: top.tables, clock: top.clock, frames: frame_states })
+    if heap_seen.len() as u64 != heap_cells {
+        return Err(invalid());
+    }
+    Ok(Checked {
+        workers: worker_ids.into_iter().chain(shared_ids).collect(),
+        lexicals: top.lexicals,
+        consts: top.consts,
+        dead: top.dead,
+        sources,
+        runtime: top.runtime,
+        tables: top.tables,
+        clock: top.clock,
+        frames: frame_states,
+        heap_cells,
+    })
 }

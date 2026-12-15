@@ -1,0 +1,298 @@
+// (task ecc1f) The heap image experiment's engine checks, run in the patched SpiderMonkey shell
+// (tools/heap-image/run-shell-tests.sh). Two processes: `write` builds the fixture and writes its
+// image and digest; `read` restores the image in a fresh process and checks it.
+//
+//   js shell_test.js write <dir> [records]
+//   js shell_test.js read <dir> [zeal mode[:frequency]]
+//   js shell_test.js refuse <dir>
+//
+// The fixture is synthetic-js's data model (records of five numbers or booleans in one array) plus
+// the forms the plan names: an object reachable twice, a cycle, a property and an element naming
+// the same object, an array with fixed elements, an object with dynamic slots, -0, NaN and the
+// infinities. Objects the image must refuse are candidates too and must come back as not admitted.
+
+const [mode, dir, extra] = scriptArgs;
+
+function fail(message) {
+  print("FAIL " + message);
+  quit(1);
+}
+function check(cond, message) {
+  if (!cond) fail(message);
+}
+// the shell has no TextEncoder; every text written here is ASCII
+function ascii(text) {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) fail("not ASCII");
+    bytes[i] = text.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// A canonical text of the graph from `root`: every object by first-visit number, its class, its
+// prototype, its own property names and descriptor bits in order, and its values; -0 and NaN by name.
+function digest(root) {
+  const seen = new Map();
+  const out = [];
+  const id = v => {
+    if (!seen.has(v)) {
+      seen.set(v, seen.size);
+      list.push(v);
+    }
+    return "#" + seen.get(v);
+  };
+  seen.set(root, 0);
+  const show = v => {
+    if (v !== null && typeof v === "object") return id(v);
+    if (Object.is(v, -0)) return "-0";
+    if (typeof v === "number" && v !== v) return "NaN";
+    return typeof v + ":" + String(v);
+  };
+  const list = [root];
+  for (let i = 0; i < list.length; i++) {
+    const o = list[i];
+    const proto = Object.getPrototypeOf(o);
+    const kind = Array.isArray(o) ? "A" : "O";
+    const p = proto === Object.prototype ? "Op" : proto === Array.prototype ? "Ap" : "?";
+    const props = Reflect.ownKeys(o).map(k => {
+      const d = Object.getOwnPropertyDescriptor(o, k);
+      const bits = (d.writable ? "w" : "-") + (d.enumerable ? "e" : "-") + (d.configurable ? "c" : "-");
+      return String(k) + "/" + bits + "=" + show(d.value);
+    });
+    out.push(i + ":" + kind + p + (Object.isExtensible(o) ? "" : "!") + "{" + props.join(",") + "}");
+  }
+  return out.join("\n");
+}
+
+function fixture(records) {
+  const store = [];
+  for (let i = 0; i < records; i++) store.push({ id: i, row: (i / 5) | 0, cell: i % 5, value: i * 0.5, done: false });
+  const shared = { name: 1, label: 2 };
+  const a = { kind: 1, peer: null, shared };
+  const b = { kind: 2, peer: a, shared };
+  a.peer = b; // a cycle
+  const fixed = [1, 2]; // fixed elements
+  const wide = {};
+  for (let i = 0; i < 24; i++) wide["k" + i] = i % 3 === 0 ? shared : i; // dynamic slots
+  const numbers = { negZero: -0, nan: NaN, inf: Infinity, ninf: -Infinity, big: 2 ** 40, frac: 0.1, t: true, u: undefined, n: null };
+  const both = { prop: shared, list: [shared, a] }; // a property and an element naming one object
+  const root = { store, shared, a, b, fixed, wide, numbers, both, empty: {}, emptyArray: [] };
+  // refused, each for one reason; `holder` only because it points at a refused object
+  const refusedObjects = {
+    string: { s: "text" },
+    frozen: Object.freeze({ x: 1 }),
+    holey: [1, , 3],
+    sealedArray: Object.seal([1, 2]),
+    accessor: { get g() { return 1; } },
+    fn: function () {},
+    proto: Object.create({ z: 1 }),
+    nonEnumerable: Object.defineProperty({}, "h", { value: 1, writable: true, configurable: true }),
+    indexKey: { 0: 1 },
+    symbolKey: { [Symbol.iterator]: 1 },
+    dictionary: (() => { const o = { p: 1, q: 2, r: 3 }; delete o.q; return o; })(),
+    usedAsProto: (() => { const o = { p: 1 }; Object.create(o); return o; })(),
+    bigint: { n: 1n },
+  };
+  refusedObjects.holder = { inner: refusedObjects.string };
+  return { root, refusedObjects };
+}
+
+// Every object reachable from `root` through own data property values, in first-visit order.
+function reachable(root) {
+  const seen = new Set([root]);
+  const list = [root];
+  for (let i = 0; i < list.length; i++) {
+    for (const k of Reflect.ownKeys(list[i])) {
+      const d = Object.getOwnPropertyDescriptor(list[i], k);
+      const v = d.value;
+      if (v !== null && typeof v === "object" && !seen.has(v)) {
+        seen.add(v);
+        list.push(v);
+      }
+    }
+  }
+  return list;
+}
+
+if (mode === "write") {
+  const records = extra ? Number(extra) : 1000;
+  const { root, refusedObjects } = fixture(records);
+  const candidates = reachable(root);
+  const refusedList = Object.values(refusedObjects);
+  const all = candidates.concat(refusedList);
+  const image = heapImageWrite(all);
+  for (let i = 0; i < candidates.length; i++) check(image.cellOf[i] >= 0, "candidate " + i + " not admitted");
+  const names = Object.keys(refusedObjects);
+  for (let i = 0; i < refusedList.length; i++) {
+    check(image.cellOf[candidates.length + i] === -1, "refused object admitted: " + names[i]);
+  }
+  check(image.cells === candidates.length, "cell count");
+  os.file.writeTypedArrayToFile(dir + "/image.bin", image.bytes);
+  os.file.writeTypedArrayToFile(dir + "/digest.txt", ascii(digest(root)));
+  os.file.writeTypedArrayToFile(dir + "/addresses.txt",
+    ascii(candidates.slice(0, 50).map(o => objectAddress(o)).join("\n")));
+  print("WRITE cells=" + image.cells + " shapes=" + image.shapes + " refused=" + image.refused + " bytes=" + image.bytes.length);
+  quit(0);
+}
+
+if (mode === "read") {
+  // a zeal mode, and optionally its frequency: "14" or "14:5000"
+  const zealMode = extra ? Number(extra.split(":")[0]) : 0;
+  const zealFrequency = extra && extra.includes(":") ? Number(extra.split(":")[1]) : zealMode === 7 ? 1 : 50;
+  const bytes = os.file.readFile(dir + "/image.bin", "binary");
+  const expected = os.file.readFile(dir + "/digest.txt");
+  const sourceAddresses = os.file.readFile(dir + "/addresses.txt").split("\n");
+  if (zealMode) gczeal(zealMode, zealFrequency);
+  const cells = heapImageRead(bytes);
+  const stats = heapImageStats();
+  const root = cells[0];
+  check(stats.templates === stats.shapes, "objects made through the creation path: " + stats.templates + " for " + stats.shapes + " shapes");
+  check(cells.length === stats.cells, "cell count");
+  // the cell order is the writer's candidate order: reachable(root) of the restored root
+  const order = reachable(root);
+  for (let i = 0; i < order.length; i++) check(order[i] === cells[i], "cell " + i + " is not the object at its place");
+  check(digest(root) === expected, "restored graph differs from the source");
+  // identity, aliases, cycles, values
+  check(root.a.peer.peer === root.a, "cycle");
+  check(root.a.shared === root.b.shared && root.shared === root.a.shared, "alias");
+  check(root.both.prop === root.both.list[0] && root.both.list[1] === root.a, "property and element alias");
+  check(Object.is(root.numbers.negZero, -0) && Number.isNaN(root.numbers.nan) && root.numbers.inf === Infinity && root.numbers.ninf === -Infinity, "special numbers");
+  check(root.wide.k23 === 23 && root.wide.k21 === root.shared, "dynamic slots");
+  check(root.fixed.length === 2 && root.fixed[1] === 2, "fixed elements");
+  const store = root.store;
+  const n = store.length;
+  check(store[n - 1].id === n - 1 && store[7].cell === 2 && store[7].value === 3.5, "records");
+  // addresses of this process, not the writer's
+  const here = order.slice(0, 50).map(o => objectAddress(o));
+  for (let i = 0; i < here.length; i++) check(here[i] !== sourceAddresses[i], "cell " + i + " at its source address");
+  // and not an earlier restoring process's (each read leaves its addresses for the next)
+  let earlier = null;
+  try {
+    earlier = os.file.readFile(dir + "/restored-addresses.txt").split("\n");
+  } catch (e) {}
+  let sameAsEarlier = 0;
+  if (earlier) for (let i = 0; i < here.length; i++) if (here[i] === earlier[i]) sameAsEarlier++;
+  check(sameAsEarlier === 0, sameAsEarlier + " cells at an earlier restore's address");
+  os.file.writeTypedArrayToFile(dir + "/restored-addresses.txt", ascii(here.join("\n")));
+
+  // mutation: the usual paths work on restored cells
+  store[0].id = "changed";
+  store[1].extra = { added: true }; // a new property: a shape change
+  delete store[2].done;
+  root.fixed.push(3, 4, 5); // fixed elements grow into a buffer
+  root.wide.k0 = null;
+  check(store[0].id === "changed" && store[1].extra.added && !("done" in store[2]) && root.fixed[4] === 5, "mutation");
+  // minor GC: nursery objects stored into restored objects and elements
+  for (let i = 0; i < 100; i++) store[i * 3].young = { i };
+  const before = n;
+  for (let i = 0; i < 5000; i++) store.push({ id: before + i, young: [i] }); // grows the elements buffer
+  minorgc();
+  for (let i = 0; i < 100; i++) check(store[i * 3].young.i === i, "nursery object in a restored slot");
+  check(store[before + 4999].young[0] === 4999 && store.length === before + 5000, "elements buffer growth");
+  store.length = before;
+  delete store[1].extra;
+  for (let i = 0; i < 100; i++) delete store[i * 3].young;
+  store[0].id = 0;
+  store[2].done = false; // re-added last: the shape differs, the digest of values not
+
+  // compacting GC: every arena relocates
+  const addressesBefore = order.slice(0, 2000).map(o => objectAddress(o));
+  // (zeal off for this one GC: under mode 4 the pre-barrier verifier keeps it from compacting)
+  if (zealMode) gczeal(0);
+  relocatingGC();
+  if (zealMode) gczeal(zealMode, zealFrequency);
+  const addressesAfter = order.slice(0, 2000).map(o => objectAddress(o));
+  let moved = 0;
+  for (let i = 0; i < addressesBefore.length; i++) if (addressesBefore[i] !== addressesAfter[i]) moved++;
+  check(moved === addressesBefore.length, "cells moved by a relocating GC: " + moved + " of " + addressesBefore.length);
+  root.fixed.length = 2;
+  // store[2]'s property order changed (done re-added last); put it back to compare the rest
+  const s2 = store[2];
+  delete s2.id; delete s2.row; delete s2.cell; delete s2.value; delete s2.done;
+  Object.assign(s2, { id: 2, row: 0, cell: 2, value: 1, done: false });
+  root.wide.k0 = root.shared;
+  check(digest(root) === expected, "graph after mutation round trip and relocating GC");
+  gc();
+  if (zealMode) gczeal(0);
+  print("READ ok zeal=" + zealMode + " cells=" + stats.cells + " shapes=" + stats.shapes + " buffers=" + stats.buffers +
+    " checkMs=" + stats.checkMs.toFixed(2) + " shapesMs=" + stats.shapesMs.toFixed(2) + " installMs=" + stats.installMs.toFixed(2) +
+    " moved=" + moved + (earlier ? " differs-from-earlier-restore" : ""));
+  quit(0);
+}
+
+if (mode === "refuse") {
+  // Each check refused by one changed byte: the bytes are read with the image's own layout, so the
+  // offsets come from walking it here.
+  const good = os.file.readFile(dir + "/image.bin", "binary");
+  const view = new DataView(good.buffer);
+  let at = 8 + 4 + 5 + 4;
+  const kinds = good[at]; at += 1 + kinds * 4;
+  const layoutEnd = at;
+  const stringCount = view.getUint32(at, true); at += 4;
+  for (let i = 0; i < stringCount; i++) { const two = good[at]; const len = view.getUint32(at + 1, true); at += 5 + len * (two ? 2 : 1); }
+  const shapesAt = at;
+  const shapeCount = view.getUint32(at, true); at += 4;
+  const shapeInfo = [];
+  for (let i = 0; i < shapeCount; i++) {
+    shapeInfo.push({ at, clasp: good[at] });
+    const keys = view.getUint32(at + 6, true);
+    at += 10 + keys * 4;
+  }
+  const cellsAt = at;
+  at += 4;
+  const firstCell = at;
+  const firstShape = view.getUint32(firstCell + 2, true);
+  // the first array cell (the root's store), for its words
+  let arrayCell = -1, wordAt = -1;
+  for (let c = 0, p = firstCell; c < 10; c++) {
+    const shape = view.getUint32(p + 2, true);
+    if (shapeInfo[shape].clasp === 1) { arrayCell = p; wordAt = p + 14; break; }
+    const span = view.getUint32(p + 6, true);
+    p += 10 + span * 8;
+  }
+  check(arrayCell >= 0, "no array cell in the first ten");
+  const cases = [
+    ["magic", 0, b => b ^ 1],
+    ["version", 8, b => b + 1],
+    ["layout", layoutEnd - 2, b => b + 1],
+    ["string count", layoutEnd + 3, b => 0xff],
+    ["shape class", shapeInfo[0].at, b => 7],
+    ["shape flags", shapeInfo[0].at + 5, b => 0x80],
+    ["shape count", shapesAt + 3, b => 0x7f],
+    ["cell count", cellsAt + 3, b => 0x7f],
+    ["cell alloc kind", firstCell, b => 0xfe],
+    ["cell shape index", firstCell + 5, b => 0x7f],
+    ["array length past capacity", arrayCell + 13, b => 0x7f],
+    ["array elements form", arrayCell + 1, b => 0],
+    ["value word: string tag", wordAt + 6, b => 0xfb],
+    ["value word: cell index", wordAt + 3, b => 0x7f],
+    ["trailing byte", good.length, null],
+  ];
+  let refused = 0;
+  for (const [name, offset, change] of cases) {
+    let bytes;
+    if (change === null) {
+      bytes = new Uint8Array(good.length + 1);
+      bytes.set(good);
+    } else {
+      bytes = new Uint8Array(good);
+      bytes[offset] = change(bytes[offset]) & 0xff;
+    }
+    let message = null;
+    try {
+      heapImageRead(bytes);
+    } catch (e) {
+      message = String(e.message || e);
+    }
+    check(message !== null && /^(invalid|incompatible) heap image/.test(message), name + ": not refused (" + message + ")");
+    print("REFUSED " + name + ": " + message);
+    refused++;
+  }
+  // the good image still loads after all the refusals
+  check(heapImageRead(good).length > 0, "good image after refusals");
+  print("REFUSE ok " + refused + " cases, first shape " + firstShape);
+  quit(0);
+}
+
+fail("usage: shell_test.js write|read|refuse <dir> [arg]");

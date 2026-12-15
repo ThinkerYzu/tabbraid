@@ -1073,6 +1073,13 @@ parser/vendor/nsHtml5UTF16Buffer.h
 parser/vendor/nsHtml5UTF16BufferCppSupplement.h
 parser/vendor/nsHtml5UTF16BufferHSupplement.h
 tools/build-wheel.py
+tools/heap-image/README.md
+tools/heap-image/build-engine.sh
+tools/heap-image/heap-image.patch
+tools/heap-image/mozconfig-heap
+tools/heap-image/mozconfig-heap-debug
+tools/heap-image/run-checks.sh
+tools/heap-image/shell_test.js
 tools/release-wheel.sh
 tools/smoke-wheel.sh
 tools/wheel-notices.py

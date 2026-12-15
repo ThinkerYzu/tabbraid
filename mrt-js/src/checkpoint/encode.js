@@ -23,7 +23,7 @@
     TAG_FLOAT = 7, TAG_SPECIAL = 8, TAG_STRING = 9, TAG_REF = 10, TAG_SYMBOL = 11, TAG_BIGINT = 12, TAG_UTF16 = 13;
   const TREE_NULL = 0, TREE_FALSE = 1, TREE_TRUE = 2, TREE_INT = 3, TREE_UINT = 4, TREE_FLOAT = 5, TREE_STRING = 6,
     TREE_ARRAY = 7, TREE_OBJECT = 8;
-  const KIND_TREE = 0, KIND_SHAPED = 1, KIND_ARRAY = 2;
+  const KIND_TREE = 0, KIND_SHAPED = 1, KIND_ARRAY = 2, KIND_HEAP = 3;
   const SPECIALS = ["-0", "NaN", "Infinity", "-Infinity"];
   const SURROGATE = "lone surrogate in a key, name or source";
   const U32 = 0xffffffff;
@@ -365,9 +365,10 @@
     // one of these per record, and the walk's Debugger makes every minor GC cost its whole
     // wrapper table, so garbage here grew the time faster than the record count
     let hasData = false, hasElements = false, hasType = false, hasShape = false, hasRealm = false,
-      hasProto = false, hasExtensible = false, hasProps = false, hasOther = false;
+      hasProto = false, hasExtensible = false, hasProps = false, hasHeap = false, hasOther = false;
     for (let i = 0; i < keys.length; i++) {
       switch (keys[i]) {
+      case "heap": hasHeap = true; break;
       case "data": hasData = true; break;
       case "elements": hasElements = true; break;
       case "type": hasType = true; break;
@@ -377,6 +378,16 @@
       case "extensible": hasExtensible = true; break;
       case "props": hasProps = true; break;
       default: hasOther = true;
+      }
+    }
+    // (task ecc1f) a heap image cell's placeholder: {type, heap}
+    if (hasHeap && hasType && keys.length === 2) {
+      const type = json(r.type, "type"), cell = json(r.heap, "heap");
+      if (isU32(type) && isU32(cell)) {
+        u8(KIND_HEAP);
+        varint(type);
+        varint(cell);
+        return;
       }
     }
     const data = hasData ? json(r.data, "data") : undefined;

@@ -137,6 +137,10 @@
     return object;
   }
 
+  // (task ecc1f) The heap image's cells, restored by the engine as raw cells before this ran, in cell
+  // order: a placeholder record {type, heap} is its cell, with every value already in place.
+  const heapCells = globalThis.checkpointHeapCells || [];
+  delete globalThis.checkpointHeapCells;
   // Unique symbols first (task a6bb2): other records' values name them.
   const cells = records.map(entry => entry.type === types.symbol ? (entry.description === null ? makeSymbol() : makeSymbol(entry.description)) : undefined);
   // (task 3180d) An arguments object of window `g`, mapped (a sloppy function's) or not (a strict
@@ -153,6 +157,7 @@
   function firstCell(entry) {
     // (made in the record's window, task 5da5c)
     const g = realmOf(entry);
+    if (entry.heap !== undefined) return heapCells[entry.heap];
     switch (entry.type) {
     // (a MessagePort, task 5da5c: made again with its state by its window's bridge.js)
     // (task 80601) a CompressionStream or DecompressionStream never used, by its constructor; (task

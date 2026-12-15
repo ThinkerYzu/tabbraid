@@ -313,6 +313,10 @@ int32_t mrt_bridge(void* host, const char* req, size_t len, bool checkpoint, con
 int32_t mrt_checkpoint_services_allowed(void* host);
 // (task c9ec5) the binary graph section the checkpoint writer made (checkpointGraphOut), copied by Rust
 void mrt_checkpoint_graph_out(void* host, const uint8_t* data, size_t len);
+// (task ecc1f) the heap image the writer made (checkpointHeapImage), copied by Rust
+void mrt_checkpoint_heap_out(void* host, const uint8_t* data, size_t len);
+int mrt_js_heap_image_supported(void);
+int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, double* stats);
 // Dedicated and shared workers (DESIGN, "Workers: the build plan"; GAPS B85): a worker's context and
 // global, made on its own thread (worker.rs), a SharedWorkerGlobalScope when `shared`; the page's
 // requests to its workers (__mrtWorker: JSON in, JSON out); what a worker hands its parent at the end

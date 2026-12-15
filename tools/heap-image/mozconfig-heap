@@ -1,0 +1,6 @@
+# (task ecc1f) The heap image experiment's optimized engine: docs/build.md's configuration, its own objdir
+ac_add_options --enable-project=js
+ac_add_options --enable-optimize
+ac_add_options --disable-debug
+ac_add_options --disable-jemalloc
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-js-heap

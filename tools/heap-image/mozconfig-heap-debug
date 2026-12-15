@@ -1,0 +1,7 @@
+# TabBraid task ecc1f: debug engine with GC zeal, for the GC checks
+ac_add_options --enable-project=js
+ac_add_options --enable-optimize
+ac_add_options --enable-debug
+ac_add_options --enable-gczeal
+ac_add_options --disable-jemalloc
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-js-heap-debug

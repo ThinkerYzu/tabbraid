@@ -22,6 +22,9 @@ fn main() {
     let bin = &engine.lib;
     let libname = &engine.name;
     let objdir = std::env::var("MRT_JS_OBJDIR").unwrap_or_default();
+    // (task ecc1f) the heap image experiment: only an engine built from its patch has this header
+    // (tools/heap-image); the glue then defines checkpointHeapImage and the loader's entry point
+    let heap_image = Path::new(include).join("js/experimental/HeapImage.h").exists();
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=glue/mrt_js.cpp");
@@ -65,6 +68,7 @@ fn main() {
         .arg("-isystem").arg(&include)
         // the defines the tree's own js build compiles with (XP_UNIX, XP_LINUX, ...)
         .arg("-include").arg(&engine.confdefs)
+        .args(if heap_image { &["-DMRT_HEAP_IMAGE"][..] } else { &[][..] })
         .arg(format!("-I{}", dir.join("glue").display()))
         // the tree's zlib.h, whose zconf.h includes mozzconf.h: zlib's functions as libz-rs-sys's
         // MOZ_Z_ symbols, as Gecko's C++ calls them

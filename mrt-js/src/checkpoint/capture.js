@@ -45,7 +45,7 @@
 // window's session history; a frame window's is in its `frames` entry). An object a JS-written interface made (brands, in
 // prelude.js) is saved only if spec.runtime.interfaces says so, with its brand.
 //
-// spec: {types, limits, task, tasks, staging, loading, locks, driverTask (refusals for good, task 30f05), preserved: [node IDs], runtime: {files, rules, interfaces}, plainNative (task 1868e: plain objects and arrays read by plainObjectData)}
+// spec: {types, limits, task, tasks, staging, loading, locks, driverTask (refusals for good, task 30f05), preserved: [node IDs], runtime: {files, rules, interfaces}, plainNative (task 1868e: plain objects and arrays read by plainObjectData), heapImage (task ecc1f: offer compact plain objects and arrays to the engine's heap image)}
 // baseline: what checkpoint::prepare recorded ({names, lexicals, hashes})
 // runtimeBaseline: the baseline's runtime fingerprint (runtime.js tags)
 // bootstrapTable, runtimeState: the functions in bootstrap.js and runtime.js
@@ -75,6 +75,8 @@
     // line. (task c9ec5) A binary save gets the line alone, with encode.js's time (encodeMs).
     const { graph, ...rest } = capture();
     rest.records = graph.records.length;
+    // (task ecc1f) the heap image's cell count, which tells the save to take the image
+    if (graph.heapCells) rest.heapCells = graph.heapCells;
     if (spec.binary) {
       const start = Date.now();
       const { bytes, length } = encode.graph(graph);
@@ -750,6 +752,38 @@
     // loader checks both and gives the records their full form again (restore.js). Since task 1868e
     // a record plainCommon made has its properties as `names`, `values` and `flags` (null when every
     // one is 7) until here, which gives it its shape, its elements or its `props`.
+    // (task ecc1f) The heap image experiment, opt-in (spec.heapImage) on an engine built with it: the
+    // page realm's compact plain objects and dense arrays are offered to the engine, which admits those
+    // it can image as raw cells (closed under their values) and writes the image
+    // (checkpointHeapImage, handed to the host). An admitted record becomes a placeholder
+    // {type, heap: its cell index}; references to it are unchanged. Returns the cell count, or 0.
+    function heapImage(records) {
+      if (!spec.heapImage || typeof checkpointHeapImage !== "function") return 0;
+      const objectOf = new Array(records.length);
+      for (const [object, id] of ids) objectOf[id] = object;
+      const arrayKeys = new Set(["type", "proto", "extensible", "props", "elements"]);
+      const candidates = [], candidateIds = [];
+      for (let id = 0; id < records.length; id++) {
+        const r = records[id];
+        if (!r || r.realm !== undefined || !objectOf[id]) continue;
+        const shaped = r.type === types.object && r.shape !== undefined && r.data !== undefined;
+        const array = r.type === types.array && r.elements !== undefined && r.props.length === 1 && r.props[0][0] === "length" &&
+          Object.keys(r).every(k => arrayKeys.has(k));
+        if (!shaped && !array) continue;
+        candidates.push(objectOf[id].unsafeDereference());
+        candidateIds.push(id);
+      }
+      if (!candidates.length) return 0;
+      const cellOf = checkpointHeapImage(candidates);
+      let cells = 0;
+      for (let i = 0; i < candidateIds.length; i++) {
+        if (cellOf[i] < 0) continue;
+        records[candidateIds[i]] = { type: records[candidateIds[i]].type, heap: cellOf[i] };
+        cells++;
+      }
+      return cells;
+    }
+
     function compact(records) {
       const shapes = [], shapeIds = new Map();
       const dataProperty = p => typeof p[0] === "string" && p[1] === "d" && p[3] === 7;
@@ -4361,8 +4395,9 @@
       history: realm.history, focus: realm.focus, builtins: realm.builtins,
       bootstrap: { lazy: realm.lazy, hashes: Object.fromEntries(realm.lazy.map(name => [name, realm.hashes[name]])), made: realm.made } }));
     const shapes = compact(records);
+    const heapCells = heapImage(records);
     return {
-      graph: { records, shapes, globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
+      graph: { records, shapes, ...(heapCells ? { heapCells } : {}), globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
         resizeObservers, intersectionObservers, webTasks, animations,
         frames, name: realms[0].name, history: realms[0].history, builtins: realms[0].builtins, focus: realms[0].focus, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },

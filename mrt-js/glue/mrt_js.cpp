@@ -76,6 +76,9 @@
 #include "zlib.h"
 
 #include "mrt_js.h"
+#ifdef MRT_HEAP_IMAGE
+#include "js/experimental/HeapImage.h"
+#endif
 #include "html_interfaces.h"
 #include "xpath/mrt_xpath.h"
 #include "xpath/mrt_xslt.h"
@@ -9212,6 +9215,46 @@ NATIVE(DebuggerGlobal_checkpointGraphOut) {
   return true;
 }
 
+#ifdef MRT_HEAP_IMAGE
+// checkpointHeapImage(objects) in the debugger global (task ecc1f, the heap image experiment; only
+// with an engine that has js/experimental/HeapImage.h): the engine images the page objects it admits
+// as raw cells (JS::HeapImage::Write, in the page's realm) and the image goes to the page's host
+// (mrt_checkpoint_heap_out). Returns, per object, its cell index or -1.
+NATIVE(DebuggerGlobal_checkpointHeapImage) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject list(cx, args.get(0).isObject() ? &args[0].toObject() : nullptr);
+  bool isArray = false;
+  uint32_t length = 0;
+  if (!list || !JS::IsArrayObject(cx, list, &isArray) || !isArray || !JS::GetArrayLength(cx, list, &length)) {
+    JS_ReportErrorASCII(cx, "checkpointHeapImage: not an array");
+    return false;
+  }
+  JS::RootedVector<JSObject*> candidates(cx);
+  JS::RootedValue v(cx);
+  for (uint32_t i = 0; i < length; i++) {
+    if (!JS_GetElement(cx, list, i, &v)) return false;
+    // (the page's object behind the debugger realm's wrapper)
+    if (!candidates.append(v.isObject() ? js::UncheckedUnwrap(&v.toObject()) : nullptr)) return false;
+  }
+  JS::HeapImage::Bytes bytes;
+  JS::HeapImage::Indices cellOf;
+  JS::HeapImage::WriteStats stats;
+  {
+    JSAutoRealm realm(cx, *tJs->global);
+    if (!JS::HeapImage::Write(cx, candidates, bytes, cellOf, &stats)) return false;
+  }
+  mrt_checkpoint_heap_out(tJs->host, bytes.begin(), bytes.length());
+  JS::RootedValueVector cells(cx);
+  for (uint32_t cell : cellOf) {
+    if (!cells.append(JS::Int32Value(cell == JS::HeapImage::NotAdmitted ? -1 : int32_t(cell)))) return false;
+  }
+  JSObject* result = JS::NewArrayObject(cx, cells);
+  if (!result) return false;
+  args.rval().setObject(*result);
+  return true;
+}
+#endif
+
 // promiseHandled(promise) in the debugger global (task a6bb2): whether a settled page promise has a
 // handler, or was marked handled (JS::GetPromiseIsHandled). The writer saves it so the loader can
 // leave a handled rejection out of the runtime's rejection tracking.
@@ -9546,6 +9589,9 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "isDefined", DebuggerGlobal_isDefined, 2, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "promiseHandled", DebuggerGlobal_promiseHandled, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "checkpointGraphOut", DebuggerGlobal_checkpointGraphOut, 2, 0) ||
+#ifdef MRT_HEAP_IMAGE
+        !JS_DefineFunction(cx, dbgGlobal, "checkpointHeapImage", DebuggerGlobal_checkpointHeapImage, 1, 0) ||
+#endif
         !JS_DefineFunction(cx, dbgGlobal, "homeObject", DebuggerGlobal_homeObject, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "lexicalThis", DebuggerGlobal_lexicalThis, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "fieldKeys", DebuggerGlobal_fieldKeys, 1, 0) ||
@@ -11661,6 +11707,61 @@ int mrt_js_checkpoint_parse_graph(MrtJs* js, const char* text, size_t len) {
     return 0;
   }
   return 1;
+}
+
+// (task ecc1f) Whether this glue was built with the heap image experiment's engine.
+int mrt_js_heap_image_supported(void) {
+#ifdef MRT_HEAP_IMAGE
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+// (task ecc1f) Restore a heap image's cells in the page's realm (JS::HeapImage::Read: every check on
+// the bytes, then raw tenured cells with their values) and stage them for restore.js as the page
+// global's `checkpointHeapCells`, in cell order. Returns the cell count; -1 when the engine refused
+// the image (its reason on stderr), -2 without the experiment's engine. `stats`: cells, buffers,
+// templates, check, shapes and install milliseconds.
+int64_t mrt_js_heap_image_read(MrtJs* js, const uint8_t* data, size_t len, double* stats) {
+#ifdef MRT_HEAP_IMAGE
+  JSContext* cx = js->cx;
+  JSAutoRealm realm(cx, *js->global);
+  JS::RootedVector<JSObject*> cells(cx);
+  JS::HeapImage::ReadStats s;
+  if (!JS::HeapImage::Read(cx, data, len, &cells, &s)) {
+    JS::ExceptionStack exnStack(cx);
+    if (JS::StealPendingExceptionStack(cx, &exnStack)) {
+      JS::ErrorReportBuilder builder(cx);
+      if (builder.init(cx, exnStack, JS::ErrorReportBuilder::NoSideEffects) && builder.toStringResult()) {
+        fprintf(stderr, "checkpoint: %s\n", builder.toStringResult().c_str());
+      }
+    }
+    JS_ClearPendingException(cx);
+    return -1;
+  }
+  JS::RootedValueVector values(cx);
+  for (JSObject* cell : cells) {
+    if (!values.append(JS::ObjectValue(*cell))) {
+      JS_ClearPendingException(cx);
+      return -1;
+    }
+  }
+  JS::RootedObject array(cx, JS::NewArrayObject(cx, values));
+  if (!array || !JS_DefineProperty(cx, *js->global, "checkpointHeapCells", array, 0)) {
+    JS_ClearPendingException(cx);
+    return -1;
+  }
+  stats[0] = s.cells;
+  stats[1] = s.buffers;
+  stats[2] = s.templates;
+  stats[3] = s.checkMs;
+  stats[4] = s.shapesMs;
+  stats[5] = s.installMs;
+  return int64_t(cells.length());
+#else
+  return -2;
+#endif
 }
 
 // Define `checkpointNatives` on the page global: the checkpoint loader's makers of native objects

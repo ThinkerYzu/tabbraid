@@ -18,6 +18,8 @@
 //! arena     blob      the DOM arena's bytes (Dom::to_bytes), not base64
 //! graph     blob      the graph section, below
 //! workers   u32 n, then n blobs: each worker's graph section, in meta's `workers` order (ef234)
+//! heap      optional (task ecc1f): u8 1, then a blob, the page's heap image in the engine's own
+//!           format (js/experimental/HeapImage.h); present exactly when the graph has `heapCells`
 //! ```
 //!
 //! `str16` is a u16 byte count and UTF-8 text; `blob` a u64 byte count and the bytes. In the graph
@@ -36,7 +38,8 @@
 //! binary shapes table (var type, var shape, var realm or 0 for none, var n, n values); 2 a dense
 //! array whose other properties are data properties with string names (var type, var realm or 0,
 //! value prototype, u8 extensible, var property count and per property var string index, u8
-//! flags, value, then var element count and the elements). A value is a u8 tag and its payload:
+//! flags, value, then var element count and the elements); 3 (task ecc1f) a heap image cell's
+//! placeholder `{type, heap}` (var type, var cell index). A value is a u8 tag and its payload:
 //! see [`tag`].
 //!
 //! The decoder gives back the [`ImageDoc`] the JSON reader would have made from the same image
@@ -126,6 +129,8 @@ mod kind {
     pub const TREE: u8 = 0;
     pub const SHAPED: u8 = 1;
     pub const ARRAY: u8 = 2;
+    /// (task ecc1f) a heap image cell's placeholder, `{type, heap}`: var type, var cell index
+    pub const HEAP: u8 = 3;
 }
 
 /// Whether `image` is a binary image (by its magic; its digest is checked by [`decode`]).
@@ -461,6 +466,18 @@ fn encode_record(w: &mut Writer, strings: &mut Strings, slot: &Slot, shapes: Opt
                 return;
             }
         }
+        Slot::Full(Value::Object(m)) if m.len() == 2 => {
+            // (task ecc1f) a heap image cell's placeholder
+            if let (Some(ty), Some(cell)) = (m.get("type").and_then(Value::as_u64), m.get("heap").and_then(Value::as_u64))
+                && u32::try_from(ty).is_ok()
+                && u32::try_from(cell).is_ok()
+            {
+                w.u8(kind::HEAP);
+                w.var(ty);
+                w.var(cell);
+                return;
+            }
+        }
         _ => {}
     }
     w.u8(kind::TREE);
@@ -473,6 +490,19 @@ fn encode_record(w: &mut Writer, strings: &mut Strings, slot: &Slot, shapes: Opt
 /// (task ef234) `workers` are the graph sections of the image's workers, in the order of the meta
 /// part's `workers`, which holds no graph.
 pub(crate) fn encode_image(header: &Header, meta: &Value, arena: &[u8], graph: &[u8], workers: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    encode_image_with_heap(header, meta, arena, graph, workers, None)
+}
+
+/// [`encode_image`], with (task ecc1f) the page's heap image part after the workers' sections when
+/// `heap` is given: u8 1 and a blob.
+pub(crate) fn encode_image_with_heap(
+    header: &Header,
+    meta: &Value,
+    arena: &[u8],
+    graph: &[u8],
+    workers: &[Vec<u8>],
+    heap: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let too_long = || Error::Ineligible("image header field too long".into());
     let mut w = Writer { out: Vec::with_capacity(64 + arena.len() + graph.len()) };
     w.u32(BINARY_VERSION);
@@ -489,6 +519,10 @@ pub(crate) fn encode_image(header: &Header, meta: &Value, arena: &[u8], graph: &
     w.u32(u32::try_from(workers.len()).map_err(|_| Error::Ineligible("too many workers".into()))?);
     for worker in workers {
         w.blob(worker);
+    }
+    if let Some(heap) = heap {
+        w.u8(1);
+        w.blob(heap);
     }
     Ok((seal(&w.out), w.out))
 }
@@ -797,6 +831,14 @@ pub(crate) fn decode_graph(bytes: &[u8]) -> Result<Graph, Malformed> {
                         }
                         Slot::Split { rest: m, data: None, elements: Some(elements) }
                     }
+                    kind::HEAP => {
+                        let ty = r.var32()?;
+                        let cell = r.var32()?;
+                        let mut m = Map::new();
+                        m.insert("type".into(), Value::from(ty));
+                        m.insert("heap".into(), Value::from(cell));
+                        Slot::Full(Value::Object(m))
+                    }
                     _ => return Err(Malformed),
                 });
             }
@@ -835,11 +877,15 @@ pub(crate) struct Decoded {
     pub(crate) graph: Graph,
     /// (task ef234) the workers' graphs, in the order of the meta part's `workers`
     pub(crate) workers: Vec<Graph>,
+    /// (task ecc1f) the page's heap image (the engine's own format, checked by it), if the image has one
+    pub(crate) heap: Option<Vec<u8>>,
 }
 
-/// The parts after the header: the meta part, the arena, the graph section and the workers' graph
-/// sections, each checked to be all there (`invalid image`) but not read.
-fn parts<'a>(r: &mut Reader<'a>) -> Result<(&'a [u8], &'a [u8], &'a [u8], Vec<&'a [u8]>), Malformed> {
+/// The parts after the header: the meta part, the arena, the graph section, the workers' graph
+/// sections and (task ecc1f) the heap image part if there is one, each checked to be all there
+/// (`invalid image`) but not read.
+#[allow(clippy::type_complexity)]
+fn parts<'a>(r: &mut Reader<'a>) -> Result<(&'a [u8], &'a [u8], &'a [u8], Vec<&'a [u8]>, Option<&'a [u8]>), Malformed> {
     let (meta, arena, graph) = (r.blob()?, r.blob()?, r.blob()?);
     // (each worker's section at least its 8-byte length)
     let n = r.u32()? as usize;
@@ -850,8 +896,16 @@ fn parts<'a>(r: &mut Reader<'a>) -> Result<(&'a [u8], &'a [u8], &'a [u8], Vec<&'
     for _ in 0..n {
         workers.push(r.blob()?);
     }
+    let heap = if r.left() > 0 {
+        if r.u8()? != 1 {
+            return Err(Malformed);
+        }
+        Some(r.blob()?)
+    } else {
+        None
+    };
     r.end()?;
-    Ok((meta, arena, graph, workers))
+    Ok((meta, arena, graph, workers, heap))
 }
 
 /// The meta part: an object without the header's keys or the parts' (`invalid image` otherwise).
@@ -897,7 +951,7 @@ pub(crate) fn decode(image: &[u8], expect: &Header) -> Result<Decoded, Error> {
     if r.str16().map_err(invalid)? != expect.partition {
         return Err(Rejected("other partition"));
     }
-    let (meta_part, arena, graph, workers) = parts(&mut r).map_err(invalid)?;
+    let (meta_part, arena, graph, workers, heap) = parts(&mut r).map_err(invalid)?;
     let meta = Value::Object(meta(meta_part).map_err(invalid)?);
     // (task ef234) as many worker sections as workers listed
     if meta["workers"].as_array().map_or(0, Vec::len) != workers.len() {
@@ -907,7 +961,7 @@ pub(crate) fn decode(image: &[u8], expect: &Header) -> Result<Decoded, Error> {
     let graph = decode_graph(graph).map_err(|_| Rejected("invalid graph"))?;
     let workers = workers.into_iter().map(decode_graph).collect::<Result<Vec<_>, _>>().map_err(|_| Rejected("invalid graph"))?;
     super::restore_lap("open_graph_decode");
-    Ok(Decoded { meta, arena: arena.to_vec(), graph, workers })
+    Ok(Decoded { meta, arena: arena.to_vec(), graph, workers, heap: heap.map(<[u8]>::to_vec) })
 }
 
 /// The binary image with the same content as the JSON image whose body (the part after its digest
@@ -947,7 +1001,11 @@ pub fn json_body(image: &[u8]) -> Option<Vec<u8>> {
     let version = r.u32().ok()?;
     let registry = r.u32().ok()?;
     let (build, profile, partition) = (r.str16().ok()?, r.str16().ok()?, r.str16().ok()?);
-    let (meta_part, arena, graph, workers) = parts(&mut r).ok()?;
+    let (meta_part, arena, graph, workers, heap) = parts(&mut r).ok()?;
+    // (task ecc1f) a heap image has no JSON form
+    if heap.is_some() {
+        return None;
+    }
     let mut m = meta(meta_part).ok()?;
     let json = |g: Graph| -> Option<Value> {
         let Graph { rest, records } = g;

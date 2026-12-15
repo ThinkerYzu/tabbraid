@@ -1,0 +1,1349 @@
+diff --git a/js/public/experimental/HeapImage.h b/js/public/experimental/HeapImage.h
+new file mode 100644
+index 000000000000..fdaafaeff4b8
+--- /dev/null
++++ b/js/public/experimental/HeapImage.h
+@@ -0,0 +1,87 @@
++/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Experimental relocatable heap images (TabBraid task ecc1f).
++//
++// A heap image holds plain objects and dense arrays as the words of their GC
++// cells, so a process of the same build can restore them by allocating raw
++// tenured cells and copying the words in, instead of creating each object and
++// defining its properties. Only the admitted forms below are imaged; an image
++// is valid only for the build that wrote it (the caller checks the build ID).
++//
++// Admitted: PlainObjects of a shared shape whose properties are all writable,
++// enumerable, configurable data properties with atom keys, extensible, with no
++// elements and Object.prototype as prototype; ArrayObjects with no property but
++// length, packed, extensible, writable length and Array.prototype as
++// prototype. Values: int32, double, boolean, undefined, null and objects that
++// are themselves admitted (the admitted set is closed under its out-edges).
++
++#ifndef js_experimental_HeapImage_h
++#define js_experimental_HeapImage_h
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "jstypes.h"
++
++#include "js/AllocPolicy.h"
++#include "js/TypeDecls.h"
++#include "js/Vector.h"
++
++namespace JS {
++namespace HeapImage {
++
++// The image format's version; the image also records the layout constants it
++// depends on, so another layout is refused by name.
++constexpr uint32_t FormatVersion = 1;
++// A candidate that is not in the image.
++constexpr uint32_t NotAdmitted = UINT32_MAX;
++
++using Bytes = js::Vector<uint8_t, 0, js::SystemAllocPolicy>;
++using Indices = js::Vector<uint32_t, 0, js::SystemAllocPolicy>;
++
++struct WriteStats {
++  uint32_t cells = 0;
++  uint32_t shapes = 0;
++  uint32_t refused = 0;
++};
++
++struct ReadStats {
++  uint32_t cells = 0;
++  uint32_t buffers = 0;
++  uint32_t shapes = 0;
++  // objects made through the normal creation path: one template per shape
++  uint32_t templates = 0;
++  double checkMs = 0;
++  double shapesMs = 0;
++  double installMs = 0;
++};
++
++// Write the image of the admitted candidates, in candidate order, to `out`.
++// `cellOf[i]` is candidate i's cell index, or NotAdmitted. Runs in cx's
++// realm: an object of another realm is not admitted. Candidates may be
++// cross-compartment wrappers; they are unwrapped. Returns false only on OOM,
++// reported on cx.
++extern JS_PUBLIC_API bool Write(JSContext* cx, HandleObjectVector candidates,
++                                Bytes& out, Indices& cellOf,
++                                WriteStats* stats);
++
++// Restore an image in cx's realm: `cells` gets the restored objects in cell
++// order, at addresses of this process. Every check runs on the bytes before
++// any cell is allocated. Returns false with a pending error whose message
++// starts "invalid heap image" or "incompatible heap image" when the image is
++// refused, or on OOM.
++extern JS_PUBLIC_API bool Read(JSContext* cx, const uint8_t* bytes,
++                               size_t length, MutableHandleObjectVector cells,
++                               ReadStats* stats);
++
++// For tests: a non-incremental shrinking GC with reason DEBUG_GC, which
++// relocates every arena of every collected zone.
++extern JS_PUBLIC_API void RelocatingGC(JSContext* cx);
++
++}  // namespace HeapImage
++}  // namespace JS
++
++#endif  // js_experimental_HeapImage_h
+diff --git a/js/src/builtin/TestingFunctions.cpp b/js/src/builtin/TestingFunctions.cpp
+index ead8b401b58e..b63c800441e8 100644
+--- a/js/src/builtin/TestingFunctions.cpp
++++ b/js/src/builtin/TestingFunctions.cpp
+@@ -11744,6 +11744,11 @@ bool js::DefineTestingFunctions(JSContext* cx, HandleObject obj,
+     return false;
+   }
+ 
++  // (TabBraid task ecc1f) the heap image experiment's functions
++  if (!DefineHeapImageTestingFunctions(cx, obj)) {
++    return false;
++  }
++
+   return JS_DefineFunctionsWithHelp(cx, obj, TestingFunctions);
+ }
+ 
+diff --git a/js/src/builtin/TestingFunctions.h b/js/src/builtin/TestingFunctions.h
+index 887914ab842b..75ad16028bb8 100644
+--- a/js/src/builtin/TestingFunctions.h
++++ b/js/src/builtin/TestingFunctions.h
+@@ -11,6 +11,10 @@ namespace js {
+ 
+ [[nodiscard]] bool InitTestingFunctions();
+ 
++// vm/HeapImage.cpp (TabBraid task ecc1f)
++[[nodiscard]] bool DefineHeapImageTestingFunctions(JSContext* cx,
++                                                   HandleObject obj);
++
+ [[nodiscard]] bool DefineTestingFunctions(JSContext* cx, HandleObject obj,
+                                           bool fuzzingSafe,
+                                           bool disableOOMFunctions);
+diff --git a/js/src/moz.build b/js/src/moz.build
+index 0a62964f3392..d1e1dcf63cc7 100644
+--- a/js/src/moz.build
++++ b/js/src/moz.build
+@@ -223,6 +223,7 @@ EXPORTS.js.experimental += [
+     "../public/experimental/CodeCoverage.h",
+     "../public/experimental/CompileScript.h",
+     "../public/experimental/CTypes.h",
++    "../public/experimental/HeapImage.h",
+     "../public/experimental/Intl.h",
+     "../public/experimental/JitInfo.h",
+     "../public/experimental/JSStencil.h",
+diff --git a/js/src/vm/HeapImage.cpp b/js/src/vm/HeapImage.cpp
+new file mode 100644
+index 000000000000..eddf49707908
+--- /dev/null
++++ b/js/src/vm/HeapImage.cpp
+@@ -0,0 +1,1175 @@
++/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Experimental relocatable heap images (TabBraid task ecc1f): see
++// js/public/experimental/HeapImage.h for what is admitted.
++//
++// Image layout. Integers are little-endian and unaligned; a word is a
++// JS::Value's 64 bits.
++//
++//   magic      8 bytes "SMHEAPI\n"
++//   version    u32 FormatVersion
++//   layout     u8 debug build, u8 sizeof(Value), u8 sizeof(NativeObject),
++//              u8 sizeof(ObjectElements), u8 sizeof(ObjectSlots),
++//              u32 ArenaSize, u8 n, then n x (u8 alloc kind, u16 thing size,
++//              u8 slots) for the object kinds the loader allocates
++//   strings    u32 n, then per string u8 two-byte, u32 length, the chars
++//   shapes     u32 n, then per shape u8 class (0 plain, 1 array), u8 fixed
++//              slots, u32 object flags, u32 key count, the keys' string
++//              indices in slot order
++//   cells      u32 n, then per cell u8 alloc kind, u8 elements form (0 none,
++//              1 fixed, 2 buffer), u32 shape index, and
++//                plain object: u32 slot span, slot span words
++//                array:        u32 capacity, u32 length, length words
++//
++// A word is copied unless it is an object Value: its payload is then the
++// target's cell index, and the loader writes the restored cell's address.
++// Every other GC-thing tag is refused, so no copied word can be a pointer the
++// loader did not write. Shapes are not copied: the loader makes each one in
++// this process through an ordinary template object, then compares it with
++// the entry.
++
++#include "js/experimental/HeapImage.h"
++
++#include "mozilla/EndianUtils.h"
++#include "mozilla/FloatingPoint.h"
++#include "mozilla/TimeStamp.h"
++
++#include <string.h>
++
++#include "builtin/Array.h"
++#include "builtin/TestingFunctions.h"
++#include "gc/GC.h"
++#include "gc/GCInternals.h"
++#include "js/experimental/TypedData.h"
++#include "js/GCAPI.h"
++#include "js/HashTable.h"
++#include "js/PropertyAndElement.h"
++#include "js/PropertySpec.h"
++#include "js/Wrapper.h"
++#include "vm/ArrayObject.h"
++#include "vm/GlobalObject.h"
++#include "vm/JSAtomUtils.h"
++#include "vm/JSContext.h"
++#include "vm/NativeObject.h"
++#include "vm/PlainObject.h"
++#include "vm/Realm.h"
++#include "vm/Shape.h"
++
++#include "gc/BufferAllocator-inl.h"
++#include "gc/ObjectKind-inl.h"
++#include "vm/JSContext-inl.h"
++#include "vm/NativeObject-inl.h"
++
++using namespace js;
++using JS::HeapImage::Bytes;
++using JS::HeapImage::Indices;
++using mozilla::TimeStamp;
++
++static const char Magic[8] = {'S', 'M', 'H', 'E', 'A', 'P', 'I', '\n'};
++
++// The object kinds a cell may have: the unfinalized kinds plain objects and
++// arrays are made with.
++static const gc::AllocKind CellKinds[] = {
++    gc::AllocKind::OBJECT0, gc::AllocKind::OBJECT2,  gc::AllocKind::OBJECT4,
++    gc::AllocKind::OBJECT6, gc::AllocKind::OBJECT8,  gc::AllocKind::OBJECT12,
++    gc::AllocKind::OBJECT16};
++
++static constexpr uint8_t ClassPlain = 0;
++static constexpr uint8_t ClassArray = 1;
++static constexpr uint8_t ElementsNone = 0;
++static constexpr uint8_t ElementsFixed = 1;
++static constexpr uint8_t ElementsBuffer = 2;
++
++// The object flags a shape may have, here and in the image: an array's shape
++// always has HasNonWritableOrAccessorPropExclProto, for its length.
++static constexpr uint32_t AdmittedPlainFlags =
++    uint32_t(ObjectFlag::HasEnumerable);
++static constexpr uint32_t AdmittedArrayFlags =
++    uint32_t(ObjectFlag::HasEnumerable) |
++    uint32_t(ObjectFlag::HasNonWritableOrAccessorPropExclProto);
++static uint32_t AdmittedObjectFlags(uint8_t clasp) {
++  return clasp == 1 ? AdmittedArrayFlags : AdmittedPlainFlags;
++}
++// The ObjectElements flags an admitted array may have in its source; none are
++// written to the image but FIXED, which the loader sets from the form.
++static constexpr uint32_t AdmittedElementsFlags =
++    ObjectElements::FIXED | ObjectElements::MAYBE_IN_ITERATION;
++
++static constexpr uint64_t ObjectTagBits = JSVAL_SHIFTED_TAG_OBJECT;
++static constexpr uint64_t PayloadMask = JS::detail::ValueGCThingPayloadMask;
++
++static bool IsCellKind(gc::AllocKind kind) {
++  for (gc::AllocKind k : CellKinds) {
++    if (k == kind) {
++      return true;
++    }
++  }
++  return false;
++}
++
++namespace js {
++
++// The loader and writer: friends of NativeObject and ObjectElements, whose
++// fields they read and write directly.
++class HeapImageAccess {
++ public:
++  static void setRawElements(NativeObject* obj, HeapSlot* elements) {
++    obj->elements_ = elements;
++  }
++  static void setRawSlots(NativeObject* obj, HeapSlot* slots) {
++    obj->slots_ = slots;
++  }
++  static HeapSlot* rawSlots(NativeObject* obj) { return obj->slots_; }
++  static HeapSlot* fixedSlots(NativeObject* obj) { return obj->fixedSlots(); }
++  static HeapSlot* rawElements(NativeObject* obj) { return obj->elements_; }
++  static ObjectElements* initHeader(void* at, uint32_t flags,
++                                    uint32_t capacity, uint32_t length) {
++    auto* header = new (at) ObjectElements(capacity, length);
++    header->flags = flags;
++    header->initializedLength = length;
++    return header;
++  }
++  static uint32_t elementFlags(const NativeObject* obj) {
++    return obj->getElementsHeader()->flags & ObjectElements::FlagsMask;
++  }
++};
++
++}  // namespace js
++
++// ---------------------------------------------------------------------------
++// Writer
++
++namespace {
++
++class Writer {
++  Bytes& out_;
++  bool ok_ = true;
++
++ public:
++  explicit Writer(Bytes& out) : out_(out) {}
++  bool ok() const { return ok_; }
++  void bytes(const void* p, size_t n) {
++    if (ok_ && !out_.append(static_cast<const uint8_t*>(p), n)) {
++      ok_ = false;
++    }
++  }
++  void u8(uint8_t v) { bytes(&v, 1); }
++  void u16(uint16_t v) {
++    uint8_t b[2];
++    mozilla::LittleEndian::writeUint16(b, v);
++    bytes(b, 2);
++  }
++  void u32(uint32_t v) {
++    uint8_t b[4];
++    mozilla::LittleEndian::writeUint32(b, v);
++    bytes(b, 4);
++  }
++  void u64(uint64_t v) {
++    uint8_t b[8];
++    mozilla::LittleEndian::writeUint64(b, v);
++    bytes(b, 8);
++  }
++};
++
++void WriteLayout(Writer& w) {
++  w.bytes(Magic, sizeof(Magic));
++  w.u32(JS::HeapImage::FormatVersion);
++#ifdef DEBUG
++  w.u8(1);
++#else
++  w.u8(0);
++#endif
++  w.u8(sizeof(JS::Value));
++  w.u8(sizeof(NativeObject));
++  w.u8(sizeof(ObjectElements));
++  w.u8(sizeof(ObjectSlots));
++  w.u32(gc::ArenaSize);
++  w.u8(std::size(CellKinds));
++  for (gc::AllocKind kind : CellKinds) {
++    w.u8(uint8_t(kind));
++    w.u16(uint16_t(gc::Arena::thingSize(kind)));
++    w.u8(uint8_t(gc::GetGCKindSlots(kind)));
++  }
++}
++
++// A shape's verdict: its index in the shape table, or -1 when objects of it
++// are refused.
++using ShapeMap = HashMap<Shape*, int32_t, DefaultHasher<Shape*>,
++                         SystemAllocPolicy>;
++using ObjectMap = HashMap<JSObject*, uint32_t, DefaultHasher<JSObject*>,
++                          SystemAllocPolicy>;
++using AtomMap = HashMap<JSAtom*, uint32_t, DefaultHasher<JSAtom*>,
++                        SystemAllocPolicy>;
++
++struct ShapeEntry {
++  Shape* shape;
++  uint8_t clasp;
++  Vector<uint32_t, 8, SystemAllocPolicy> keys;
++};
++
++bool AdmittedValue(const Value& v) {
++  return v.isInt32() || v.isDouble() || v.isBoolean() || v.isUndefined() ||
++         v.isNull() || v.isObject();
++}
++
++}  // namespace
++
++JS_PUBLIC_API bool JS::HeapImage::Write(JSContext* cx,
++                                        HandleObjectVector candidates,
++                                        Bytes& out, Indices& cellOf,
++                                        WriteStats* stats) {
++  JS::AutoCheckCannotGC nogc(cx);
++  Realm* realm = cx->realm();
++  JSObject* objectProto = cx->global()->maybeGetPrototype(JSProto_Object);
++  JSObject* arrayProto = cx->global()->maybeGetPrototype(JSProto_Array);
++
++  size_t n = candidates.length();
++  out.clear();
++  cellOf.clear();
++  if (!cellOf.appendN(NotAdmitted, n)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  Vector<JSObject*, 0, SystemAllocPolicy> objects;
++  Vector<bool, 0, SystemAllocPolicy> admitted;
++  if (!objects.reserve(n) || !admitted.appendN(false, n)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  ObjectMap index;
++  ShapeMap shapes;
++  Vector<ShapeEntry, 0, SystemAllocPolicy> shapeTable;
++  AtomMap atoms;
++  Vector<JSAtom*, 0, SystemAllocPolicy> atomList;
++  if (!index.reserve(n)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++
++  // The verdict on one shape: an entry of the table, or -1.
++  auto shapeVerdict = [&](NativeObject* obj, uint8_t clasp,
++                          int32_t* result) -> bool {
++    Shape* shape = obj->shape();
++    if (auto p = shapes.lookup(shape)) {
++      *result = p->value();
++      return true;
++    }
++    int32_t verdict = -1;
++    ShapeEntry entry{shape, clasp, {}};
++    bool good = shape->isShared() &&
++                (shape->objectFlags().toRaw() & ~AdmittedObjectFlags(clasp)) == 0;
++    if (good) {
++      SharedShape* shared = &shape->asShared();
++      uint32_t span = shared->slotSpan();
++      if (clasp == ClassArray) {
++        good = span == 0 && shared->numFixedSlots() == 0;
++      } else if (span > 0) {
++        if (!entry.keys.appendN(UINT32_MAX, span)) {
++          return false;
++        }
++        for (SharedShapePropertyIter<NoGC> iter(shared); !iter.done();
++             iter++) {
++          PropertyKey key = iter->key();
++          if (!iter->isDataProperty() || !iter->writable() ||
++              !iter->enumerable() || !iter->configurable() || !key.isAtom() ||
++              iter->slot() >= span || entry.keys[iter->slot()] != UINT32_MAX) {
++            good = false;
++            break;
++          }
++          JSAtom* atom = key.toAtom();
++          uint32_t id;
++          if (auto a = atoms.lookup(atom)) {
++            id = a->value();
++          } else {
++            id = atomList.length();
++            if (!atomList.append(atom) || !atoms.putNew(atom, id)) {
++              return false;
++            }
++          }
++          entry.keys[iter->slot()] = id;
++        }
++        for (uint32_t k : entry.keys) {
++          if (k == UINT32_MAX) {
++            good = false;
++          }
++        }
++      }
++    }
++    if (good) {
++      verdict = int32_t(shapeTable.length());
++      if (!shapeTable.append(std::move(entry))) {
++        return false;
++      }
++    }
++    if (!shapes.putNew(shape, verdict)) {
++      return false;
++    }
++    *result = verdict;
++    return true;
++  };
++
++  // 1. Each candidate on its own.
++  Vector<int32_t, 0, SystemAllocPolicy> shapeOf;
++  if (!shapeOf.appendN(-1, n)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  for (size_t i = 0; i < n; i++) {
++    JSObject* obj = candidates[i] ? UncheckedUnwrap(candidates[i]) : nullptr;
++    objects.infallibleAppend(obj);
++    if (!obj || obj->nonCCWRealm() != realm) {
++      continue;
++    }
++    {
++      // the same object twice: only its first place is a candidate
++      auto p = index.lookupForAdd(obj);
++      if (p) {
++        continue;
++      }
++      if (!index.add(p, obj, uint32_t(i))) {
++        ReportOutOfMemory(cx);
++        return false;
++      }
++    }
++    bool good = false;
++    int32_t verdict = -1;
++    if (obj->is<PlainObject>()) {
++      PlainObject* plain = &obj->as<PlainObject>();
++      good = plain->staticPrototype() == objectProto && plain->isExtensible() &&
++             plain->getDenseCapacity() == 0 &&
++             plain->getDenseInitializedLength() == 0;
++      if (good && !shapeVerdict(plain, ClassPlain, &verdict)) {
++        ReportOutOfMemory(cx);
++        return false;
++      }
++      good = good && verdict >= 0;
++      for (uint32_t s = 0; good && s < plain->slotSpan(); s++) {
++        good = AdmittedValue(plain->getSlot(s));
++      }
++    } else if (obj->is<ArrayObject>()) {
++      ArrayObject* array = &obj->as<ArrayObject>();
++      uint32_t flags = HeapImageAccess::elementFlags(array);
++      good = array->staticPrototype() == arrayProto && array->isExtensible() &&
++             array->lengthIsWritable() &&
++             (flags & ~AdmittedElementsFlags) == 0 &&
++             array->getDenseInitializedLength() == array->length() &&
++             array->length() <= NativeObject::MAX_DENSE_ELEMENTS_COUNT;
++      if (good && !shapeVerdict(array, ClassArray, &verdict)) {
++        ReportOutOfMemory(cx);
++        return false;
++      }
++      good = good && verdict >= 0;
++      for (uint32_t e = 0; good && e < array->getDenseInitializedLength();
++           e++) {
++        good = AdmittedValue(array->getDenseElement(e));
++      }
++      if (good && !array->hasDynamicElements()) {
++        // fixed elements: the capacity must be a cell kind's
++        uint32_t cap = array->getDenseCapacity();
++        good = cap + ObjectElements::VALUES_PER_HEADER <=
++                   NativeObject::MAX_FIXED_SLOTS &&
++               IsCellKind(gc::GetGCObjectKind(cap + 2)) &&
++               gc::GetGCKindSlots(gc::GetGCObjectKind(cap + 2)) == cap + 2;
++      }
++    }
++    admitted[i] = good;
++    shapeOf[i] = verdict;
++  }
++
++  // 2. Close the set under its out-edges: an object whose value names an
++  // object outside it is refused, until nothing changes.
++  auto targetAdmitted = [&](const Value& v) {
++    if (!v.isObject()) {
++      return true;
++    }
++    auto p = index.lookup(&v.toObject());
++    return p && admitted[p->value()];
++  };
++  for (bool changed = true; changed;) {
++    changed = false;
++    for (size_t i = 0; i < n; i++) {
++      if (!admitted[i]) {
++        continue;
++      }
++      NativeObject* obj = &objects[i]->as<NativeObject>();
++      bool good = true;
++      if (obj->is<PlainObject>()) {
++        for (uint32_t s = 0; good && s < obj->slotSpan(); s++) {
++          good = targetAdmitted(obj->getSlot(s));
++        }
++      } else {
++        for (uint32_t e = 0; good && e < obj->getDenseInitializedLength();
++             e++) {
++          good = targetAdmitted(obj->getDenseElement(e));
++        }
++      }
++      if (!good) {
++        admitted[i] = false;
++        changed = true;
++      }
++    }
++  }
++
++  // 3. Number the cells and keep only the shapes they use.
++  uint32_t cells = 0;
++  Vector<int32_t, 0, SystemAllocPolicy> shapeIndex;
++  if (!shapeIndex.appendN(-1, shapeTable.length())) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  Vector<uint32_t, 0, SystemAllocPolicy> usedShapes;
++  for (size_t i = 0; i < n; i++) {
++    if (!admitted[i]) {
++      continue;
++    }
++    cellOf[i] = cells++;
++    int32_t s = shapeOf[i];
++    if (shapeIndex[s] < 0) {
++      shapeIndex[s] = int32_t(usedShapes.length());
++      if (!usedShapes.append(uint32_t(s))) {
++        ReportOutOfMemory(cx);
++        return false;
++      }
++    }
++  }
++  auto word = [&](const Value& v) -> uint64_t {
++    if (v.isObject()) {
++      uint32_t target = index.lookup(&v.toObject())->value();
++      return ObjectTagBits | uint64_t(cellOf[target]);
++    }
++    if (v.isDouble()) {
++      return JS::CanonicalizedDoubleValue(v.toDouble()).asRawBits();
++    }
++    return v.asRawBits();
++  };
++
++  // 4. Emit.
++  Writer w(out);
++  WriteLayout(w);
++  w.u32(atomList.length());
++  for (JSAtom* atom : atomList) {
++    w.u8(atom->hasTwoByteChars() ? 1 : 0);
++    w.u32(atom->length());
++    if (atom->hasTwoByteChars()) {
++      const char16_t* chars = atom->twoByteChars(nogc);
++      for (size_t c = 0; c < atom->length(); c++) {
++        w.u16(uint16_t(chars[c]));
++      }
++    } else {
++      w.bytes(atom->latin1Chars(nogc), atom->length());
++    }
++  }
++  w.u32(usedShapes.length());
++  for (uint32_t s : usedShapes) {
++    ShapeEntry& entry = shapeTable[s];
++    w.u8(entry.clasp);
++    w.u8(uint8_t(entry.shape->asShared().numFixedSlots()));
++    w.u32(entry.shape->objectFlags().toRaw());
++    w.u32(entry.keys.length());
++    for (uint32_t k : entry.keys) {
++      w.u32(k);
++    }
++  }
++  w.u32(cells);
++  for (size_t i = 0; i < n; i++) {
++    if (!admitted[i]) {
++      continue;
++    }
++    NativeObject* obj = &objects[i]->as<NativeObject>();
++    uint32_t shape = uint32_t(shapeIndex[shapeOf[i]]);
++    if (obj->is<PlainObject>()) {
++      uint32_t nfixed = obj->numFixedSlots();
++      w.u8(uint8_t(gc::GetGCObjectKind(nfixed)));
++      w.u8(ElementsNone);
++      w.u32(shape);
++      w.u32(obj->slotSpan());
++      for (uint32_t s = 0; s < obj->slotSpan(); s++) {
++        w.u64(word(obj->getSlot(s)));
++      }
++    } else {
++      uint32_t length = obj->getDenseInitializedLength();
++      uint32_t cap = obj->getDenseCapacity();
++      if (obj->hasDynamicElements()) {
++        w.u8(uint8_t(gc::AllocKind::OBJECT4));
++        w.u8(ElementsBuffer);
++      } else {
++        w.u8(uint8_t(gc::GetGCObjectKind(cap + 2)));
++        w.u8(ElementsFixed);
++      }
++      w.u32(shape);
++      w.u32(cap);
++      w.u32(length);
++      for (uint32_t e = 0; e < length; e++) {
++        w.u64(word(obj->getDenseElement(e)));
++      }
++    }
++  }
++  if (!w.ok()) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  if (stats) {
++    stats->cells = cells;
++    stats->shapes = usedShapes.length();
++    stats->refused = uint32_t(n) - cells;
++  }
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// Loader
++
++namespace {
++
++class Reader {
++  const uint8_t* p_;
++  const uint8_t* end_;
++
++ public:
++  Reader(const uint8_t* p, size_t n) : p_(p), end_(p + n) {}
++  size_t left() const { return size_t(end_ - p_); }
++  const uint8_t* at() const { return p_; }
++  bool skip(size_t n) {
++    if (left() < n) {
++      return false;
++    }
++    p_ += n;
++    return true;
++  }
++  bool u8(uint8_t* v) {
++    if (left() < 1) {
++      return false;
++    }
++    *v = *p_++;
++    return true;
++  }
++  bool u16(uint16_t* v) {
++    if (left() < 2) {
++      return false;
++    }
++    *v = mozilla::LittleEndian::readUint16(p_);
++    p_ += 2;
++    return true;
++  }
++  bool u32(uint32_t* v) {
++    if (left() < 4) {
++      return false;
++    }
++    *v = mozilla::LittleEndian::readUint32(p_);
++    p_ += 4;
++    return true;
++  }
++};
++
++struct ReadShape {
++  uint8_t clasp;
++  uint8_t nfixed;
++  uint32_t flags;
++  uint32_t keyCount;
++  const uint8_t* keys;  // keyCount x u32
++};
++
++struct ReadCell {
++  gc::AllocKind kind;
++  uint8_t form;
++  uint32_t shape;
++  uint32_t capacity;  // arrays
++  uint32_t count;     // slot span or length
++  const uint8_t* words;
++};
++
++bool Refuse(JSContext* cx, const char* what, const char* detail) {
++  JS_ReportErrorASCII(cx, "%s heap image: %s", what, detail);
++  return false;
++}
++bool Invalid(JSContext* cx, const char* detail) {
++  return Refuse(cx, "invalid", detail);
++}
++
++// Whether a word may be copied, or names a cell below `cells`.
++bool CheckWord(uint64_t bits, uint32_t cells) {
++  JS::Value v = JS::Value::fromRawBits(bits);
++  if (v.isDouble()) {
++    double d = v.toDouble();
++    return !std::isnan(d) ||
++           bits == JS::CanonicalizedDoubleValue(d).asRawBits();
++  }
++  if (v.isInt32()) {
++    return JS::Int32Value(v.toInt32()).asRawBits() == bits;
++  }
++  if (v.isBoolean()) {
++    return bits == JS::TrueValue().asRawBits() ||
++           bits == JS::FalseValue().asRawBits();
++  }
++  if (v.isUndefined()) {
++    return bits == JS::UndefinedValue().asRawBits();
++  }
++  if (v.isNull()) {
++    return bits == JS::NullValue().asRawBits();
++  }
++  if ((bits & ~PayloadMask) == ObjectTagBits) {
++    return (bits & PayloadMask) < cells;
++  }
++  return false;  // string, symbol, BigInt, magic, private GC thing
++}
++
++}  // namespace
++
++JS_PUBLIC_API bool JS::HeapImage::Read(JSContext* cx, const uint8_t* bytes,
++                                       size_t length,
++                                       MutableHandleObjectVector cellsOut,
++                                       ReadStats* stats) {
++  TimeStamp start = TimeStamp::Now();
++  Reader r(bytes, length);
++
++  // --- the layout
++  if (r.left() < sizeof(Magic) || memcmp(r.at(), Magic, sizeof(Magic)) != 0) {
++    return Invalid(cx, "no magic");
++  }
++  r.skip(sizeof(Magic));
++  uint32_t version;
++  if (!r.u32(&version)) {
++    return Invalid(cx, "truncated header");
++  }
++  if (version != FormatVersion) {
++    return Refuse(cx, "incompatible", "format version");
++  }
++  {
++    // the writer's own layout, byte for byte
++    Bytes expected;
++    Writer w(expected);
++    WriteLayout(w);
++    if (!w.ok()) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++    size_t layoutBytes = expected.length() - sizeof(Magic) - 4;
++    if (r.left() < layoutBytes) {
++      return Invalid(cx, "truncated header");
++    }
++    if (memcmp(r.at(), expected.begin() + sizeof(Magic) + 4, layoutBytes) !=
++        0) {
++      return Refuse(cx, "incompatible", "layout of another build");
++    }
++    r.skip(layoutBytes);
++  }
++  if (cx->realm()->hasAllocationMetadataBuilder()) {
++    return Refuse(cx, "incompatible", "realm has an allocation metadata builder");
++  }
++
++  // --- strings
++  uint32_t stringCount;
++  if (!r.u32(&stringCount) || stringCount > r.left() / 5) {
++    return Invalid(cx, "string count");
++  }
++  Vector<const uint8_t*, 0, SystemAllocPolicy> strings;
++  if (!strings.reserve(stringCount)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  for (uint32_t i = 0; i < stringCount; i++) {
++    const uint8_t* at = r.at();
++    uint8_t twoByte;
++    uint32_t len;
++    if (!r.u8(&twoByte) || twoByte > 1 || !r.u32(&len) ||
++        len > JSString::MAX_LENGTH ||
++        !r.skip(size_t(len) * (twoByte ? 2 : 1))) {
++      return Invalid(cx, "string");
++    }
++    strings.infallibleAppend(at);
++  }
++
++  // --- shapes
++  uint32_t shapeCount;
++  if (!r.u32(&shapeCount) || shapeCount > r.left() / 10) {
++    return Invalid(cx, "shape count");
++  }
++  Vector<ReadShape, 0, SystemAllocPolicy> shapes;
++  if (!shapes.reserve(shapeCount)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  for (uint32_t i = 0; i < shapeCount; i++) {
++    ReadShape s;
++    if (!r.u8(&s.clasp) || !r.u8(&s.nfixed) || !r.u32(&s.flags) ||
++        !r.u32(&s.keyCount)) {
++      return Invalid(cx, "truncated shape");
++    }
++    s.keys = r.at();
++    if (s.keyCount > r.left() / 4 || !r.skip(size_t(s.keyCount) * 4)) {
++      return Invalid(cx, "truncated shape");
++    }
++    if (s.clasp > ClassArray || (s.flags & ~AdmittedObjectFlags(s.clasp)) != 0) {
++      return Invalid(cx, "shape class or flags");
++    }
++    if (s.clasp == ClassArray && (s.nfixed != 0 || s.keyCount != 0)) {
++      return Invalid(cx, "array shape with keys or fixed slots");
++    }
++    if (s.clasp == ClassPlain) {
++      bool kindFound = false;
++      for (gc::AllocKind kind : CellKinds) {
++        kindFound |= gc::GetGCKindSlots(kind) == s.nfixed;
++      }
++      if (!kindFound || s.keyCount > SHAPE_MAXIMUM_SLOT) {
++        return Invalid(cx, "plain shape fixed slots or key count");
++      }
++    }
++    for (uint32_t k = 0; k < s.keyCount; k++) {
++      if (mozilla::LittleEndian::readUint32(s.keys + 4 * k) >= stringCount) {
++        return Invalid(cx, "key index");
++      }
++    }
++    shapes.infallibleAppend(s);
++  }
++
++  // --- cells
++  uint32_t cellCount;
++  if (!r.u32(&cellCount) || cellCount > r.left() / 10) {
++    return Invalid(cx, "cell count");
++  }
++  Vector<ReadCell, 0, SystemAllocPolicy> cells;
++  if (!cells.reserve(cellCount)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  uint32_t buffers = 0;
++  for (uint32_t i = 0; i < cellCount; i++) {
++    ReadCell c;
++    uint8_t kind;
++    if (!r.u8(&kind) || !r.u8(&c.form) || !r.u32(&c.shape)) {
++      return Invalid(cx, "truncated cell");
++    }
++    c.kind = gc::AllocKind(kind);
++    if (!IsCellKind(c.kind)) {
++      return Invalid(cx, "cell alloc kind");
++    }
++    if (c.shape >= shapeCount) {
++      return Invalid(cx, "shape index");
++    }
++    const ReadShape& s = shapes[c.shape];
++    uint32_t kindSlots = uint32_t(gc::GetGCKindSlots(c.kind));
++    if (s.clasp == ClassPlain) {
++      c.capacity = 0;
++      if (!r.u32(&c.count)) {
++        return Invalid(cx, "truncated cell");
++      }
++      if (c.form != ElementsNone || kindSlots != s.nfixed ||
++          c.count != s.keyCount) {
++        return Invalid(cx, "plain cell kind, form or slot span");
++      }
++      if (c.count > s.nfixed) {
++        buffers++;  // dynamic slots
++      }
++    } else {
++      if (!r.u32(&c.capacity) || !r.u32(&c.count)) {
++        return Invalid(cx, "truncated cell");
++      }
++      if (c.count > c.capacity ||
++          c.capacity > NativeObject::MAX_DENSE_ELEMENTS_COUNT) {
++        return Invalid(cx, "array length or capacity");
++      }
++      if (c.form == ElementsFixed) {
++        if (kindSlots < ObjectElements::VALUES_PER_HEADER ||
++            c.capacity != kindSlots - ObjectElements::VALUES_PER_HEADER) {
++          return Invalid(cx, "fixed elements do not fit the cell");
++        }
++      } else if (c.form == ElementsBuffer) {
++        buffers++;
++      } else {
++        return Invalid(cx, "array elements form");
++      }
++    }
++    c.words = r.at();
++    if (c.count > r.left() / 8) {
++      return Invalid(cx, "truncated words");
++    }
++    for (uint32_t w = 0; w < c.count; w++) {
++      if (!CheckWord(mozilla::LittleEndian::readUint64(c.words + 8 * w),
++                     cellCount)) {
++        return Invalid(cx, "value word");
++      }
++    }
++    r.skip(size_t(c.count) * 8);
++    cells.infallibleAppend(c);
++  }
++  if (r.left() != 0) {
++    return Invalid(cx, "bytes after the last cell");
++  }
++  TimeStamp checked = TimeStamp::Now();
++
++  // --- make the shapes in this process, through a template object each
++  JS::RootedVector<JSObject*> templates(cx);
++  Vector<SharedShape*, 0, SystemAllocPolicy> made;
++  if (!made.reserve(shapeCount)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++  // (made[] is filled under the GC suppression below: a GC while later
++  // templates are made may move the earlier shapes)
++  for (const ReadShape& s : shapes) {
++    Rooted<NativeObject*> obj(cx);
++    if (s.clasp == ClassArray) {
++      obj = NewDenseEmptyArray(cx);
++    } else {
++      gc::AllocKind kind = gc::GetGCObjectKind(s.nfixed);
++      obj = NewPlainObjectWithAllocKind(cx, kind, TenuredObject);
++    }
++    if (!obj || !templates.append(obj)) {
++      return false;
++    }
++    for (uint32_t k = 0; k < s.keyCount; k++) {
++      const uint8_t* str =
++          strings[mozilla::LittleEndian::readUint32(s.keys + 4 * k)];
++      uint32_t len = mozilla::LittleEndian::readUint32(str + 1);
++      JSAtom* atom;
++      if (str[0]) {
++        Vector<char16_t, 32, SystemAllocPolicy> chars;
++        if (!chars.resize(len)) {
++          ReportOutOfMemory(cx);
++          return false;
++        }
++        for (uint32_t c = 0; c < len; c++) {
++          chars[c] = char16_t(mozilla::LittleEndian::readUint16(str + 5 + 2 * c));
++        }
++        atom = AtomizeChars(cx, chars.begin(), len);
++      } else {
++        atom = AtomizeChars(cx, reinterpret_cast<const JS::Latin1Char*>(str + 5),
++                            len);
++      }
++      if (!atom) {
++        return false;
++      }
++      if (atom->isIndex()) {
++        return Invalid(cx, "index key");
++      }
++      RootedId id(cx, AtomToId(atom));
++      if (!NativeDefineDataProperty(cx, obj, id, JS::UndefinedHandleValue,
++                                    JSPROP_ENUMERATE)) {
++        return false;
++      }
++    }
++    Shape* shape = obj->shape();
++    if (!shape->isShared() || shape->objectFlags().toRaw() != s.flags ||
++        shape->asShared().numFixedSlots() != s.nfixed ||
++        shape->asShared().slotSpan() != s.keyCount) {
++      return Invalid(cx, "shape does not match this process's");
++    }
++  }
++  if (stats) {
++    stats->templates = templates.length();
++  }
++  TimeStamp shaped = TimeStamp::Now();
++
++  // --- install: no GC from here, and none in progress
++  if (JS::IsIncrementalGCInProgress(cx)) {
++    JS::FinishIncrementalGC(cx, JS::GCReason::API);
++  }
++  if (!cellsOut.reserve(cellsOut.length() + cellCount)) {
++    return false;
++  }
++  size_t base = cellsOut.length();
++  {
++    gc::AutoSuppressGC suppress(cx);
++    MOZ_RELEASE_ASSERT(!JS::IsIncrementalGCInProgress(cx));
++    for (JSObject* t : templates) {
++      made.infallibleAppend(&t->shape()->asShared());
++    }
++    Zone* zone = cx->zone();
++    bool failed = false;
++
++    // Allocate every cell and buffer, each left traceable (its fixed slots,
++    // dynamic slots and an array's elements undefined or empty), so a failure
++    // leaves only unreachable cells the next GC frees. A cell's buffer is
++    // allocated first: a cell never names storage it lacks.
++    for (uint32_t i = 0; i < cellCount; i++) {
++      const ReadCell& c = cells[i];
++      const ReadShape& s = shapes[c.shape];
++      SharedShape* shape = made[c.shape];
++      uint32_t kindSlots = uint32_t(gc::GetGCKindSlots(c.kind));
++      size_t bufferBytes = 0;
++      uint32_t ndynamic = 0;
++      if (s.clasp == ClassArray && c.form == ElementsBuffer) {
++        bufferBytes =
++            (size_t(c.capacity) + ObjectElements::VALUES_PER_HEADER) *
++            sizeof(HeapSlot);
++      } else if (s.clasp == ClassPlain) {
++        ndynamic = NativeObject::calculateDynamicSlots(s.nfixed, c.count,
++                                                       &PlainObject::class_);
++        bufferBytes = ndynamic ? ObjectSlots::allocSize(ndynamic) : 0;
++      }
++      void* buffer = nullptr;
++      if (bufferBytes) {
++        buffer = gc::AllocBuffer(zone, bufferBytes, false);
++        if (!buffer) {
++          failed = true;
++          break;
++        }
++      }
++      NativeObject* obj;
++      if (s.clasp == ClassArray) {
++        obj = cx->newCell<ArrayObject, NoGC>(c.kind, gc::Heap::Tenured,
++                                             &ArrayObject::class_, nullptr);
++      } else {
++        obj = cx->newCell<PlainObject, NoGC>(c.kind, gc::Heap::Tenured,
++                                             &PlainObject::class_, nullptr);
++      }
++      if (!obj) {
++        if (buffer) {
++          gc::FreeBuffer(zone, buffer);
++        }
++        failed = true;
++        break;
++      }
++      MOZ_ASSERT(obj->isTenured());
++      obj->initShape(shape);
++      HeapImageAccess::setRawSlots(obj,
++                                   const_cast<HeapSlot*>(emptyObjectSlots));
++      HeapSlot* fixed = HeapImageAccess::fixedSlots(obj);
++      if (s.clasp == ClassArray) {
++        if (c.form == ElementsFixed) {
++          ObjectElements* header = HeapImageAccess::initHeader(
++              fixed, ObjectElements::FIXED, c.capacity, 0);
++          HeapImageAccess::setRawElements(obj, header->elements());
++        } else {
++          // the fixed slots a dynamic array does not use: an empty fixed
++          // elements header, as initFixedElements leaves them
++          HeapImageAccess::initHeader(
++              fixed, ObjectElements::FIXED,
++              kindSlots - ObjectElements::VALUES_PER_HEADER, 0);
++          ObjectElements* header =
++              HeapImageAccess::initHeader(buffer, 0, c.capacity, 0);
++          HeapImageAccess::setRawElements(obj, header->elements());
++        }
++      } else {
++        obj->setEmptyElements();
++        for (uint32_t k = 0; k < kindSlots; k++) {
++          fixed[k].unbarrieredSet(JS::UndefinedValue());
++        }
++        if (ndynamic) {
++          auto* header = new (buffer) ObjectSlots(
++              ndynamic, 0, ObjectSlots::NoUniqueIdInDynamicSlots);
++          HeapSlot* slots = header->slots();
++          for (uint32_t k = 0; k < ndynamic; k++) {
++            slots[k].unbarrieredSet(JS::UndefinedValue());
++          }
++          HeapImageAccess::setRawSlots(obj, slots);
++        }
++      }
++      cellsOut.infallibleAppend(obj);
++    }
++    if (failed) {
++      // Every allocated cell is a valid object whose slots and elements hold
++      // undefined or nothing, and nothing reaches it.
++      cellsOut.shrinkBy(cellsOut.length() - base);
++      ReportOutOfMemory(cx);
++      return false;
++    }
++
++    // Write the words: tenured cells naming tenured cells, with no
++    // incremental marking, need no barriers. A word with the object tag
++    // carries a cell index (checked above) and becomes that cell's address.
++    JSObject** table = cellsOut.begin() + base;
++    auto copy = [&](HeapSlot* dest, const uint8_t* words, uint32_t n) {
++      for (uint32_t w = 0; w < n; w++) {
++        uint64_t bits = mozilla::LittleEndian::readUint64(words + 8 * w);
++        if ((bits & ~PayloadMask) == ObjectTagBits) {
++          bits = JS::ObjectValue(*table[bits & PayloadMask]).asRawBits();
++        }
++        dest[w].unbarrieredSet(JS::Value::fromRawBits(bits));
++      }
++    };
++    for (uint32_t i = 0; i < cellCount; i++) {
++      const ReadCell& c = cells[i];
++      const ReadShape& s = shapes[c.shape];
++      NativeObject* obj = &table[i]->as<NativeObject>();
++      if (s.clasp == ClassArray) {
++        HeapSlot* elements = HeapImageAccess::rawElements(obj);
++        HeapImageAccess::initHeader(
++            ObjectElements::fromElements(elements),
++            c.form == ElementsFixed ? ObjectElements::FIXED : 0, c.capacity,
++            c.count);
++        copy(elements, c.words, c.count);
++      } else {
++        uint32_t inFixed = c.count < s.nfixed ? c.count : uint32_t(s.nfixed);
++        copy(HeapImageAccess::fixedSlots(obj), c.words, inFixed);
++        if (c.count > inFixed) {
++          copy(HeapImageAccess::rawSlots(obj), c.words + 8 * size_t(inFixed),
++               c.count - inFixed);
++        }
++      }
++    }
++  }
++  TimeStamp installed = TimeStamp::Now();
++  if (stats) {
++    stats->cells = cellCount;
++    stats->buffers = buffers;
++    stats->shapes = shapeCount;
++    stats->checkMs = (checked - start).ToMilliseconds();
++    stats->shapesMs = (shaped - checked).ToMilliseconds();
++    stats->installMs = (installed - shaped).ToMilliseconds();
++  }
++  return true;
++}
++
++JS_PUBLIC_API void JS::HeapImage::RelocatingGC(JSContext* cx) {
++  // (an incremental GC in progress would be finished by this call with its
++  // own options, without compacting)
++  if (JS::IsIncrementalGCInProgress(cx)) {
++    JS::FinishIncrementalGC(cx, JS::GCReason::DEBUG_GC);
++  }
++  JS::PrepareForFullGC(cx);
++  JS::NonIncrementalGC(cx, JS::GCOptions::Shrink, JS::GCReason::DEBUG_GC);
++}
++
++// ---------------------------------------------------------------------------
++// Shell testing functions
++
++
++static JS::HeapImage::ReadStats lastReadStats;
++
++// heapImageWrite(array): {bytes: Uint8Array, cellOf: [cell index or -1 per
++// element], cells, shapes, refused}
++static bool HeapImageWriteFn(JSContext* cx, unsigned argc, Value* vp) {
++  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
++  if (!args.get(0).isObject() || !args[0].toObject().is<ArrayObject>()) {
++    JS_ReportErrorASCII(cx, "heapImageWrite: expected an array of objects");
++    return false;
++  }
++  Rooted<ArrayObject*> list(cx, &args[0].toObject().as<ArrayObject>());
++  JS::RootedVector<JSObject*> candidates(cx);
++  for (uint32_t i = 0; i < list->getDenseInitializedLength(); i++) {
++    const Value& v = list->getDenseElement(i);
++    if (!candidates.append(v.isObject() ? &v.toObject() : nullptr)) {
++      return false;
++    }
++  }
++  Bytes bytes;
++  Indices cellOf;
++  JS::HeapImage::WriteStats stats;
++  if (!JS::HeapImage::Write(cx, candidates, bytes, cellOf, &stats)) {
++    return false;
++  }
++  Rooted<JS::Uint8Array> out(cx, JS::Uint8Array::create(cx, bytes.length()));
++  if (!out) {
++    return false;
++  }
++  {
++    JS::AutoCheckCannotGC nogc(cx);
++    bool shared;
++    memcpy(out.get().getData(&shared, nogc).data(), bytes.begin(),
++           bytes.length());
++  }
++  Rooted<ArrayObject*> cells(cx, NewDenseFullyAllocatedArray(cx, cellOf.length()));
++  if (!cells) {
++    return false;
++  }
++  cells->ensureDenseInitializedLength(0, cellOf.length());
++  for (size_t i = 0; i < cellOf.length(); i++) {
++    cells->initDenseElement(
++        i, JS::Int32Value(cellOf[i] == JS::HeapImage::NotAdmitted
++                              ? -1
++                              : int32_t(cellOf[i])));
++  }
++  Rooted<PlainObject*> result(cx, NewPlainObject(cx));
++  RootedValue v(cx);
++  if (!result) {
++    return false;
++  }
++  v.setObject(*out.get().asObject());
++  if (!JS_DefineProperty(cx, result, "bytes", v, JSPROP_ENUMERATE)) {
++    return false;
++  }
++  v.setObject(*cells);
++  if (!JS_DefineProperty(cx, result, "cellOf", v, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "cells", stats.cells, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "shapes", stats.shapes, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "refused", stats.refused,
++                         JSPROP_ENUMERATE)) {
++    return false;
++  }
++  args.rval().setObject(*result);
++  return true;
++}
++
++// heapImageRead(bytes): the restored cells, in cell order
++static bool HeapImageReadFn(JSContext* cx, unsigned argc, Value* vp) {
++  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
++  JSObject* obj = args.get(0).isObject() ? &args[0].toObject() : nullptr;
++  Rooted<JS::Uint8Array> view(cx, JS::Uint8Array::unwrap(obj));
++  if (!view) {
++    JS_ReportErrorASCII(cx, "heapImageRead: expected a Uint8Array");
++    return false;
++  }
++  Bytes bytes;
++  {
++    JS::AutoCheckCannotGC nogc(cx);
++    bool shared;
++    mozilla::Span<uint8_t> span = view.get().getData(&shared, nogc);
++    if (!bytes.append(span.data(), span.size())) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++  }
++  JS::RootedVector<JSObject*> cells(cx);
++  JS::HeapImage::ReadStats stats;
++  if (!JS::HeapImage::Read(cx, bytes.begin(), bytes.length(), &cells,
++                           &stats)) {
++    return false;
++  }
++  lastReadStats = stats;
++  Rooted<ArrayObject*> list(cx, NewDenseFullyAllocatedArray(cx, cells.length()));
++  if (!list) {
++    return false;
++  }
++  list->ensureDenseInitializedLength(0, cells.length());
++  for (size_t i = 0; i < cells.length(); i++) {
++    list->initDenseElement(i, JS::ObjectValue(*cells[i]));
++  }
++  args.rval().setObject(*list);
++  return true;
++}
++
++// heapImageStats(): the last heapImageRead's counts and phase times
++static bool HeapImageStatsFn(JSContext* cx, unsigned argc, Value* vp) {
++  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
++  Rooted<PlainObject*> result(cx, NewPlainObject(cx));
++  if (!result) {
++    return false;
++  }
++  const JS::HeapImage::ReadStats& s = lastReadStats;
++  if (!JS_DefineProperty(cx, result, "cells", s.cells, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "buffers", s.buffers, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "shapes", s.shapes, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "templates", s.templates,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "checkMs", s.checkMs, JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "shapesMs", s.shapesMs,
++                         JSPROP_ENUMERATE) ||
++      !JS_DefineProperty(cx, result, "installMs", s.installMs,
++                         JSPROP_ENUMERATE)) {
++    return false;
++  }
++  args.rval().setObject(*result);
++  return true;
++}
++
++// relocatingGC(): a shrinking GC that relocates every arena
++static bool RelocatingGCFn(JSContext* cx, unsigned argc, Value* vp) {
++  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
++  JS::HeapImage::RelocatingGC(cx);
++  args.rval().setUndefined();
++  return true;
++}
++
++static const JSFunctionSpec HeapImageTestingFunctions[] = {
++    JS_FN("heapImageWrite", HeapImageWriteFn, 1, 0),
++    JS_FN("heapImageRead", HeapImageReadFn, 1, 0),
++    JS_FN("heapImageStats", HeapImageStatsFn, 0, 0),
++    JS_FN("relocatingGC", RelocatingGCFn, 0, 0), JS_FS_END};
++
++bool js::DefineHeapImageTestingFunctions(JSContext* cx, HandleObject obj) {
++  return JS_DefineFunctions(cx, obj, HeapImageTestingFunctions);
++}
+diff --git a/js/src/vm/NativeObject.h b/js/src/vm/NativeObject.h
+index da7c5cda1b4f..9fe5607cba85 100644
+--- a/js/src/vm/NativeObject.h
++++ b/js/src/vm/NativeObject.h
+@@ -253,6 +253,7 @@ class ObjectElements {
+ 
+  private:
+   friend class ::JSObject;
++  friend class HeapImageAccess;  // vm/HeapImage.cpp (experiment)
+   friend class ArrayObject;
+   friend class NativeObject;
+   friend class gc::TenuringTracer;
+@@ -678,6 +679,7 @@ class NativeObject : public JSObject {
+   GCData<HeapSlot*> elements_;
+ 
+   friend class ::JSObject;
++  friend class HeapImageAccess;  // vm/HeapImage.cpp (experiment)
+ 
+  private:
+   static void staticAsserts() {
+diff --git a/js/src/vm/moz.build b/js/src/vm/moz.build
+index 0fd3b857c692..a55d07a7723f 100644
+--- a/js/src/vm/moz.build
++++ b/js/src/vm/moz.build
+@@ -125,6 +125,7 @@ if CONFIG["ENABLE_EXPLICIT_RESOURCE_MANAGEMENT"]:
+ # Interpreter.cpp is gigantic and destroys incremental build times for any files
+ # unlucky enough to be unified with it.
+ SOURCES += [
++    "HeapImage.cpp",
+     "Interpreter.cpp",
+     "ProfilingStack.cpp",
+ ]

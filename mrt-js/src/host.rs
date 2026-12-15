@@ -93,6 +93,8 @@ pub struct Host {
     /// (task c9ec5) the binary graph section the checkpoint writer handed over
     /// (mrt_checkpoint_graph_out), until the save takes it
     pub(crate) checkpoint_graph: Option<Vec<u8>>,
+    /// (task ecc1f) the heap image the writer made (mrt_checkpoint_heap_out), until the save takes it
+    pub(crate) checkpoint_heap: Option<Vec<u8>>,
     fetch_channels: std::collections::HashMap<u32, crate::direct_fetch::FetchChannel>,
     fetch_reports: Vec<String>,
     /// Calls made over the direct channels since the launcher last heard: live fetch jobs, image
@@ -330,6 +332,7 @@ impl Host {
             bridge: false,
             checkpoint_services: false,
             checkpoint_graph: None,
+            checkpoint_heap: None,
             fetch_channels: std::collections::HashMap::new(),
             fetch_reports: Vec::new(),
             direct_job_calls: [0; 8],
@@ -2976,6 +2979,14 @@ extern "C" fn mrt_checkpoint_services_allowed(h: *mut c_void) -> i32 {
 extern "C" fn mrt_checkpoint_graph_out(h: *mut c_void, data: *const u8, len: usize) {
     let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data, len) }.to_vec() };
     unsafe { host(h) }.checkpoint_graph = Some(bytes);
+}
+
+/// (task ecc1f) The debugger global's checkpointHeapImage: keep the `len` bytes at `data`, the heap
+/// image the engine wrote, for the save to take.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_checkpoint_heap_out(h: *mut c_void, data: *const u8, len: usize) {
+    let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data, len) }.to_vec() };
+    unsafe { host(h) }.checkpoint_heap = Some(bytes);
 }
 
 /// The connection `env` is asked on (MRT_DIRECT_ENV, task 3ff29), one for the runtime's windows and
