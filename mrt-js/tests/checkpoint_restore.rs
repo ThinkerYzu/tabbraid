@@ -498,6 +498,11 @@ mod linux {
               if (f.debounced() !== 15 || f.debounce.call({ base: 1 }, 4, 5)() !== 10) fail("debounce over arguments");
               if (f.namesArguments() !== "kept") fail("closure of a call naming arguments");
               step(f.sloppyName, "sloppy binding named with a strict reserved word");
+              // (task 935e0) scopes holding bindings their objects do not
+              step(f.unaliased, "function scope with bindings no closure reads");
+              step(f.blockClosure, "block scope with a class no closure reads");
+              step(f.inSuspended, "closure in a scope a suspended frame never made");
+              if (typeof f.BlockLost !== "function" || f.BlockLost.name !== "BlockLost") fail("class of a block");
             }"#,
             "checkpoint-builtins-verify",
         ));

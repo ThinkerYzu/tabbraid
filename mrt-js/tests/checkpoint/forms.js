@@ -80,3 +80,11 @@ forms.namesArguments = (function (p) { if (arguments.length !== 1) throw Error("
 // (task 3180d) a sloppy scope's binding named with a word reserved only in strict code, and one
 // with an underscore after its first character
 forms.sloppyName = (function () { var interface = 0, snake_case = 1; return function () { snake_case++; return ++interface; }; })();
+// (task 935e0) bindings no closure reads, in a scope a closure holds after its frame ended: the
+// engine keeps them in the frame, not in the scope's object (saved as optimized out); in a function
+// body, and in a global-level block with a class
+forms.unaliased = (function () { let held = 0; let lost = { n: 1 }; lost.n++; const gone = lost.n; return () => held += gone - 1; })();
+{ let blockHeld = 0; class BlockLost {} forms.blockClosure = () => ++blockHeld; forms.BlockLost = BlockLost; }
+// (task 935e0) a closure in a scope the Debugger made up for a frame (optimizedOut): that of an
+// async function suspended for good, whose bindings no closure reads
+(async counter => { let p = new Promise(() => {}); forms.inSuspended = () => ++counter.n; await p; })({ n: 0 });

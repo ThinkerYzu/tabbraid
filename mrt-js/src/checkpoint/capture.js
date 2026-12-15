@@ -2509,8 +2509,9 @@
         }
       };
       let expression = null;
-      const header = before.match(/\bfunction\s*(\*?)\s*[\w$]*\s*$/);
-      if (header) expression = parse("(function" + header[1] + body + ")");
+      // (task 935e0) an async function's or arrow function's script starts after its `async`
+      const header = before.match(/(\basync\s+)?\bfunction\s*(\*?)\s*[\w$]*\s*$/);
+      if (header) expression = parse("(" + (header[1] ? "async " : "") + "function" + header[2] + body + ")");
       // A scope a restore made for const bindings (task a6bb2): a generator marked by its directive,
       // which stands for an arrow function scope.
       if (expression && expression.type === "FunctionExpression" && expression.generator && !expression.params.length &&
@@ -2518,7 +2519,8 @@
         expression = { type: "ArrowFunctionExpression", body: expression.body };
       }
       if (!expression || (expression.type !== "FunctionExpression" && expression.type !== "ArrowFunctionExpression")) {
-        expression = parse("(" + body + ")");
+        expression = parse("(" + (/\basync\s*$/.test(before) && !/\bfunction\s*$/.test(before) ? "async " : "") + body + ")");
+        if (!expression || expression.type !== "ArrowFunctionExpression") expression = parse("(" + body + ")");
         if (!expression || expression.type !== "ArrowFunctionExpression") expression = methodCallee(script, body, parse);
       }
       callees.set(script, expression);
@@ -2654,14 +2656,23 @@
             (RESERVED.has(name) && (strict || !SLOPPY_NAMES.has(name)))) {
           throw later("binding name " + name);
         }
+        // (task 935e0) A scope its frame never made an object for, as nothing captured it: one the
+        // Debugger made up while the frame ran (optimizedOut), and keeps after it ends. It reads the
+        // values from the frame and refuses to assign them. No closure reads them: saved as
+        // optimized out. (A suspended frame among them is refused where the walk reaches its
+        // generator or promise; one it does not reach can never go on.)
+        if (env.optimizedOut) return [name, null];
         const bound = env.getVariable(name);
         if (bound && typeof bound === "object" && !(bound instanceof Debugger.Object)) {
           // (task ad7a0) a binding not initialized yet: declared where the rebuilt scope never runs
           if (bound.uninitialized) return [name, null, "uninitialized"];
           return [name, null];  // optimized out: no closure reads it
         }
+        const constant = isConst(env, name, bound);
+        // (task 935e0) not held by the scope's object: optimized out
+        if (constant === null) return [name, null];
         // (a named function expression's own name is immutable, not const: restored as before)
-        return isConst(env, name, bound) && !env.scopeKind.endsWith("named lambda") ? [name, value(bound), true] : [name, value(bound)];
+        return constant && !env.scopeKind.endsWith("named lambda") ? [name, value(bound), true] : [name, value(bound)];
       });
       if (callThis !== undefined) result.bindings.push([THIS_BINDING, value(debuggee(callThis[0]))]);
       return id;
@@ -2698,7 +2709,9 @@
           return [local, null];  // optimized out: no closure reads it
         }
         // (the default export's binding, which no code can name, is made at the module's top level)
-        return local !== name || !isConst(env, name, bound) ? [local, value(bound)] : [local, value(bound), true];
+        const constant = isConst(env, name, bound);
+        if (constant === null) throw later("binding " + name + " of a module that its scope does not hold");
+        return local !== name || !constant ? [local, value(bound)] : [local, value(bound), true];
       });
       return id;
     }
@@ -2840,13 +2853,19 @@
     }
 
     // Whether `name` is a const binding of `env` (task a6bb2): the Debugger refuses to assign a const
-    // binding, and assigning any other its own value changes nothing.
+    // binding, and assigning any other its own value changes nothing. Null (task 935e0): the scope's
+    // object does not hold the binding, which only the frame that ended had.
     function isConst(env, name, bound) {
       try {
         env.setVariable(name, bound);
         return false;
       } catch (error) {
         if (/\bconst\b|read-only/.test(String(error && error.message))) return true;
+        // (task 935e0) A binding that no closure reads and whose frame has ended (a `let`, `class` or
+        // function of a block or function body, unaliased): the engine kept it in the frame, not in
+        // the scope's object, so the Debugger reads undefined and assigning tries to add a
+        // property to that non-extensible object.
+        if (bound === undefined && /is not extensible/.test(String(error && error.message))) return null;
         throw error;
       }
     }
@@ -3897,7 +3916,9 @@
           if (!bound.uninitialized) throw later("binding " + name);
           return [name, null, "uninitialized"];
         }
-        return isConst(lexicalEnv, name, bound) ? [name, value(bound), true] : [name, value(bound)];
+        const constant = isConst(lexicalEnv, name, bound);
+        if (constant === null) throw later("binding " + name);
+        return constant ? [name, value(bound), true] : [name, value(bound)];
       });
       // The runtime's tables keyed by nodes (rule "nodes": form control state, element scroll offsets,
       // the sheet objects of <style> and <link> elements): each entry with its node's record and its
