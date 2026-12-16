@@ -666,8 +666,8 @@
   const documentURL = doc => (__mrtNodeFlags(doc) & 32 ? "about:blank" : pageURL.href);
   if (!isWorker) getter(Document.prototype, "URL", function () { return documentURL(this); });
   if (!isWorker) getter(Document.prototype, "documentURI", function () { return documentURL(this); });
-  // Node.baseURI (WebIDL: on Node, not Document): the document's URL, as URL and documentURI here
-  if (!isWorker) getter(Node.prototype, "baseURI", () => pageURL.href);
+  // Node.baseURI (WebIDL: on Node, not Document): the node's base URL (nodeBase, below)
+  if (!isWorker) getter(Node.prototype, "baseURI", function () { return nodeBase(this); });
   // document.domain (HTML #relaxing-the-same-origin-restriction, Gecko's Document::GetDomain and
   // SetDomain): the origin's effective domain, the domain a setter left on the window's principal
   // (__mrtWindows 18) or else the host. Setting it to the host or a dot-suffix of it no shorter
@@ -2303,10 +2303,13 @@
     const prefix = (URL_PREFIX.exec(url) || [""])[0];
     return prefix + arrayFrom(url.slice(prefix.length).toWellFormed(), c => (c.codePointAt(0) > 0x7f ? encodeURIComponent(c) : c)).join("");
   };
-  // the native URL attributes' resolution (native_html.h's adapter): `v` against the page's URL,
-  // non-ASCII percent-encoded with `encode`; `v` itself when it does not resolve
+  // the native URL attributes' resolution (native_html.h's adapter): `v` against the document's base
+  // URL (its first <base href>: Gecko's nsGenericHTMLElement::GetURIAttr uses the element's base URI),
+  // non-ASCII percent-encoded with `encode`; `v` itself when it does not resolve. (The adapter is not
+  // given the element: one in another document, createHTMLDocument's or DOMParser's, resolves
+  // against the window's document's base too, where Firefox uses that document's URL: GAPS B404.)
   global.__mrt.reflectURL = (v, encode) => {
-    try { const r = resolve(v, pageURL.href); return encode ? encodeNonASCII(r) : r; } catch (e) { return v; }
+    try { const r = resolve(v, documentBase()); return encode ? encodeNonASCII(r) : r; } catch (e) { return v; }
   };
   if (!isWorker) for (const name of URL_ATTRS) reflectAs(name, ["url", name, "true"]);
   const STRING_ATTRS = { type: "type", rel: "rel", charset: "charset", crossOrigin: "crossorigin", integrity: "integrity",
@@ -2977,14 +2980,15 @@
       for (const name of ["HTMLAnchorElement", "HTMLScriptElement", "HTMLTitleElement"]) {
         def(name, "text", function () { return this.textContent; }, function (v) { this.textContent = String(v); });
       }
-      // the URL parts of a link (HTMLHyperlinkElementUtils), from its href, against the page's URL
+      // the URL parts of a link (HTMLHyperlinkElementUtils), from its href, against its base URL
+      // (nodeBase: <base href> applies)
       for (const part of HYPERLINK_PARTS) for (const name of HTML_ATTRIBUTE_OWNERS[part] || ["Element"]) {
         def(name, part, function () {
           const href = this.getAttribute("href");
           if (href === null) return "";
-          try { return new URL(href, currentPageURL().href)[part]; } catch (e) { return ""; }
+          try { return new URL(href, nodeBase(this))[part]; } catch (e) { return ""; }
         }, function (v) {
-          try { const u = new URL(this.getAttribute("href") || "", currentPageURL().href); u[part] = v; this.setAttribute("href", u.href); } catch (e) {}
+          try { const u = new URL(this.getAttribute("href") || "", nodeBase(this)); u[part] = v; this.setAttribute("href", u.href); } catch (e) {}
         });
       }
       // @END html-text
@@ -7645,13 +7649,27 @@
   // activation, which a new window consumes: GAPS B188)
   const navigation = { pending: null, queued: false, input: 0, activatedAt: -Infinity };
   const navigable = !isWorker && !isFrameWindow;
-  // The document's base URL: its first <base href>, else its URL (Document::GetDocBaseURI)
+  // The document's base URL: its first <base href>, else its URL (Document::GetDocBaseURI). Kept
+  // while the DOM's generation and the page's URL are unchanged: every URL attribute and link part
+  // read resolves against it, and finding no <base> walks the whole tree.
+  let documentBaseKept = null;
   function documentBase() {
+    const generation = domGeneration(1), page = pageURL.href;
+    if (documentBaseKept && documentBaseKept.generation === generation && documentBaseKept.page === page) return documentBaseKept.href;
+    let href = page;
     const base = global.document && global.document.querySelector("base[href]");
-    if (base) { try { return new URL(resolve(base.getAttribute("href"), pageURL.href)).href; } catch (e) {} }
-    return pageURL.href;
+    if (base) { try { href = new URL(resolve(base.getAttribute("href"), page)).href; } catch (e) {} }
+    documentBaseKept = { generation, page, href };
+    return href;
   }
-  // (prelude.js resolves a frame's src against it: Node.baseURI here is the document's URL alone)
+  // A node's base URL (nsINode::GetBaseURI): the window's document's base URL for a node of that
+  // document, else its document's URL (documentURL above: about:blank for createHTMLDocument's, the
+  // page's URL for DOMParser's, as Firefox gives them; a <base> inside such a document is not looked at)
+  const nodeBase = node => {
+    const doc = node.nodeType === 9 ? node : node.ownerDocument;
+    return !doc || doc === global.document ? documentBase() : documentURL(doc);
+  };
+  // (prelude.js resolves a frame's src against it)
   global.__mrt.documentBase = documentBase;
   // Trusted Types' pre-navigation check of a javascript: URL in the window that starts the navigation
   // (nsDocShell::PerformTrustedTypesPreNavigationCheck, sink "Location href"): the URL, its script

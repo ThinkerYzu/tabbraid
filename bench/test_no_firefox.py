@@ -502,6 +502,47 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
                 self.assertEqual(env["secure"], secure)
                 self.assertEqual(env["isolated"], isolated)
 
+    def test_base_href_is_the_base_url(self):
+        """Task 986ac: a document's <base href> is the base URL of its links' href and URL parts, its
+        URL attributes and Node.baseURI, read again when the <base> changes or goes (Gecko's
+        Document::GetDocBaseURI); another document (createHTMLDocument's, DOMParser's) has its URL.
+        The expected lines are Firefox Nightly 162's for the same page. Google's onboarding page
+        (gds.google.com/web/landing) has <base href="https://gds.google.com/"> and routes to
+        "./web/<card>": resolved against the page's URL instead, that is /web/web/<card>, which
+        matches none of its routes, and the page stayed blank. (Gecko keeps a link's parsed URL for
+        its URL parts until its href changes, so they are read before the <base> changes.)"""
+        self.root.joinpath("base-href.html").write_text('''<!doctype html><head><base href="/app/"></head><script>
+window.__log = [];
+const log = (...a) => __log.push(a.join(" ")), o = location.origin, rel = u => u.replace(o, "");
+const a = document.createElement("a"), img = document.createElement("img");
+a.setAttribute("href", "./web/card?i=0");
+img.setAttribute("src", "p.png");
+const show = () => log(rel(document.baseURI), rel(a.href), a.pathname, rel(img.src));
+show();
+const parsed = new DOMParser().parseFromString("<p>", "text/html");
+log(document.documentElement.baseURI === document.baseURI, document.implementation.createHTMLDocument("").baseURI, rel(parsed.baseURI));
+const b = document.createElement("a");
+b.setAttribute("href", "y?i=1");
+b.pathname = "/x";
+log(rel(b.getAttribute("href")));
+const base = document.querySelector("base");
+base.setAttribute("href", "https://example.org/b/c");
+log(a.href, img.src);
+base.remove();
+log(rel(document.baseURI), rel(a.href), rel(img.src));
+</script>''')
+        result, data = self.run_page("base-href")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "base-href.log").read_text()
+        lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+        self.assertEqual(lines, [
+            "/app/ /app/web/card?i=0 /app/web/card /app/p.png",
+            "true about:blank /base-href.html",
+            "/x?i=1",
+            "https://example.org/b/web/card?i=0 https://example.org/b/p.png",
+            "/base-href.html /web/card?i=0 /p.png",
+        ])
+
     def test_explicit_environment_override(self):
         env = self.environment_output("environment", API_ENV=str(self.recording))
         self.assertEqual(env["ua"], "mrt-test")
