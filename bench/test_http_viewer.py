@@ -6562,6 +6562,16 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["js_errors"],0,result)
         self.assertFalse(result["unsupported_ops"],result)
 
+    def test_navigation_first_document_request(self):
+        # (task 59fba) the viewer's first document goes out as a load the browser starts, as a typed
+        # URL does in Firefox: Google Accounts' ServiceLogin answers a cors/empty fetch with 401
+        self.document()
+        r = [r for r in self.nav_requests if r["path"] == "/nav-start"][0]
+        self.assertEqual((r["Sec-Fetch-Dest"], r["Sec-Fetch-Mode"], r["Sec-Fetch-Site"], r["Sec-Fetch-User"],
+                          r["Upgrade-Insecure-Requests"], r["Referer"], r["Origin"]),
+                         ("document", "navigate", "none", "?1", "1", None, None))
+        self.assertTrue(r["Accept"].startswith("text/html"))
+
     def test_navigation_startup_redirects(self):
         local = f"http://localhost:{self.server.server_port}"
         session, seq, elements = self.document()

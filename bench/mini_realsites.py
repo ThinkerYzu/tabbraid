@@ -4111,7 +4111,16 @@ def run(name, url, app=None):
             else:
                 tab_origin, tab_url = m.execute_script("return [window.origin, document.URL];", sandbox="bridge")
             doc_site = site_of(final) or tab_origin
-            doc_fetch = lambda r: fetch_reply(api.call(doc_site, doc_site, dict(r, origin=tab_origin, referrer=tab_url)))
+            if TABLESS:
+                # (task 59fba) no tab loaded it: the page's first document is a load the browser starts,
+                # as a typed URL is (document/navigate, Sec-Fetch-Site none, Sec-Fetch-User, no
+                # Referer). Google Accounts answers a non-navigation fetch of ServiceLogin with 401.
+                # (The script-source fallback below is sent the same way: a navigation already follows
+                # redirects across origins, and a script source's no-cors mode would undo it.)
+                doc_fetch = lambda r: fetch_reply(api.call(doc_site, doc_site, dict(
+                    {k: v for k, v in r.items() if k != "script"}, navigate=True, browser=True, user=True, origin="null", referrer="")))
+            else:
+                doc_fetch = lambda r: fetch_reply(api.call(doc_site, doc_site, dict(r, origin=tab_origin, referrer=tab_url)))
         else:
             doc_fetch = lambda r: op(m, r)
         if CHECKPOINT_MANIFEST is not None:

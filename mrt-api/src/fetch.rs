@@ -509,6 +509,10 @@ struct Request {
 struct Navigation {
     initiator_site: String,
     user: bool,
+    /// The browser itself started it, as a URL typed in the address bar does (a system triggering
+    /// principal): Sec-Fetch-Site is "none" on every hop, and the first hop's site stands in for
+    /// the initiator's in the SameSite check
+    browser: bool,
 }
 
 /// One answer off the network
@@ -825,6 +829,7 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
         navigation: navigate.then(|| Navigation {
             initiator_site: s("initiatorSite"),
             user: req.get("user").and_then(Value::as_bool).unwrap_or(false),
+            browser: req.get("browser").and_then(Value::as_bool).unwrap_or(false),
         }),
     };
     // Request's constructor: no-cors takes only CORS-safelisted methods
@@ -994,7 +999,10 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         } else {
             (url_site.clone(), top.to_string(), ancestor || url_site != top_site || site_of_str(site) != top_site, ancestor)
         };
-        if let Some(n) = &r.navigation {
+        if let Some(n) = &mut r.navigation {
+            if n.browser && url_list.len() == 1 {
+                n.initiator_site = url_site.clone();
+            }
             nav_same_site &= n.initiator_site == url_site;
         }
         if credentialed && !store_site.is_empty() {
@@ -1010,7 +1018,10 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         if trustworthy(&url) {
             h.push(("sec-fetch-dest".into(), r.destination.as_bytes().to_vec()));
             h.push(("sec-fetch-mode".into(), r.mode.as_bytes().to_vec()));
-            let site_value: &[u8] = if sec_fetch_same_origin(&r.origin, &url_list) {
+            // (SecFetch::IsUserTriggeredForSecFetchSite: a load the browser started is "none")
+            let site_value: &[u8] = if r.navigation.as_ref().is_some_and(|n| n.browser) {
+                b"none"
+            } else if sec_fetch_same_origin(&r.origin, &url_list) {
                 b"same-origin"
             } else if sec_fetch_same_site(request_origin_url.as_ref(), &url_list) {
                 b"same-site"
