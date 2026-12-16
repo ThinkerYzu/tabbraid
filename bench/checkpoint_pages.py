@@ -46,7 +46,13 @@ usage:
                   read from disk; the work directory must then be on a disk (TMPDIR), not a tmpfs
   MRT_CHECKPOINT_INPUT=mmap, MRT_CHECKPOINT_WARMUP=thread   (passed to realsite) how a restore reads
                   the image (tasks f65c5, bde1e)
+  INPUT_ARMS=buffered,mmap,mmap+thread   (task 44c63, with MEASURE_ONLY=1) compare input arms on the
+                  same image: each run saves once, then restores that image once per arm with the file
+                  in the page cache, then once per arm with it evicted (checked with mincore), the arms'
+                  order rotated each run. Each restore's state is compared with the source's. Results
+                  go in the page's "inputs" (samples by arm and cache state) instead of "samples".
 """
+import ctypes
 import hashlib
 import json
 import os
@@ -75,6 +81,11 @@ KEEP_IMAGES = os.environ.get("KEEP_IMAGES")
 # both, and the damaged-image cases take either
 BINARY = os.environ.get("CHECKPOINT_JSON") != "1"
 EVICT_IMAGE = os.environ.get("EVICT_IMAGE") == "1"
+# (task 44c63) each arm's realsite environment: MRT_CHECKPOINT_INPUT and MRT_CHECKPOINT_WARMUP
+INPUT_ARM_ENV = {"buffered": {}, "mmap": {"MRT_CHECKPOINT_INPUT": "mmap"},
+                 "mmap+thread": {"MRT_CHECKPOINT_INPUT": "mmap", "MRT_CHECKPOINT_WARMUP": "thread"}}
+INPUT_ARMS = [a for a in os.environ.get("INPUT_ARMS", "").split(",") if a]
+assert all(a in INPUT_ARM_ENV for a in INPUT_ARMS), f"INPUT_ARMS: one of {list(INPUT_ARM_ENV)}"
 ORIGIN = "https://pages.test"
 
 # The probe: run before the page's scripts. __probeDigest() is what the driver's control records call.
@@ -264,7 +275,7 @@ class Runtime:
     """One realsite --interactive, driven step by step. `pump()` answers the requests that are not
     waits and returns the next wait; every method that answers a wait reads on to the next one."""
 
-    def __init__(self, page_file, url, partition, restore=None, profile=PROFILE):
+    def __init__(self, page_file, url, partition, restore=None, profile=PROFILE, env=None):
         args = [REALSITE, str(page_file), url, "--interactive", "--console",
                 "--checkpoint-profile", profile, "--checkpoint-partition", partition]
         if restore:
@@ -275,7 +286,7 @@ class Runtime:
         self.spawned_epoch_ms = time.time() * 1000
         self.stderr_file = tempfile.TemporaryFile(mode="w+")
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr_file, text=True,
-                                  env=dict(os.environ, MRT_IDLE_GC_S="0", VIEWER_HTTP="1"))
+                                  env=env or dict(os.environ, MRT_IDLE_GC_S="0", VIEWER_HTTP="1"))
         self.task = 0
         self.saved = []
         self.controls = {}
@@ -423,8 +434,8 @@ class Page:
         self.url = f"{ORIGIN}/{name}.html"
         self.partition = f"{ORIGIN}^{ORIGIN}"
 
-    def run(self, restore=None, profile=PROFILE):
-        return Runtime(self.file, self.url, self.partition, restore, profile)
+    def run(self, restore=None, profile=PROFILE, env=None):
+        return Runtime(self.file, self.url, self.partition, restore, profile, env)
 
     def first_input(self, rt):
         return rt.control(INPUT_PREFIX + self.input)
@@ -698,6 +709,111 @@ def evict(path):
         os.close(fd)
 
 
+def resident_pages(path):
+    """(task 44c63) (pages of `path` in the page cache, its pages), by mincore on a mapping of it,
+    which does not read the pages it reports."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    size = path.stat().st_size
+    pages = -(-size // os.sysconf("SC_PAGESIZE"))
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, size, 1, 1, fd, 0)  # PROT_READ, MAP_SHARED
+        if addr in (None, ctypes.c_void_p(-1).value):
+            raise OSError(ctypes.get_errno(), "mmap")
+        try:
+            vec = ctypes.create_string_buffer(pages)
+            if libc.mincore(addr, size, vec) != 0:
+                raise OSError(ctypes.get_errno(), "mincore")
+            return sum(b & 1 for b in vec.raw), pages
+        finally:
+            libc.munmap(addr, size)
+    finally:
+        os.close(fd)
+
+
+def faults(pid):
+    """(task 44c63) The process's (minor, major) page faults so far, all its threads, from /proc/pid/stat."""
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[7]), int(fields[9])
+
+
+def measure_inputs(page, image, run):
+    """(task 44c63) One save, then its image restored once per input arm, cached and then evicted.
+    Returns {state: {arm: sample}}."""
+    rt = page.run()
+    try:
+        rt.settle()
+        page.first_input(rt)
+        rt.settle(5)
+        pause, report = rt.checkpoint(image)
+        if "error" in report:
+            raise RuntimeError(f"save refused: {report['error']}")
+        # what a restore must give after its first input: the source after the same input
+        page.first_input(rt)
+        expected = rt.digest()
+    finally:
+        rt.stop()
+    shift = run % len(INPUT_ARMS)
+    arms = INPUT_ARMS[shift:] + INPUT_ARMS[:shift]
+    out = {"save": {"save_pause_ms": round(pause, 1), "image_bytes": report.get("bytes"), "records": report.get("records"),
+                    "arm_order": arms}}
+    for state in ("cached", "evicted"):
+        out[state] = {}
+        for arm in arms:
+            if state == "cached":
+                image.read_bytes()
+            else:
+                evict(image)
+            resident, pages = resident_pages(image)
+            env = dict(os.environ, MRT_IDLE_GC_S="0", VIEWER_HTTP="1")
+            env.pop("MRT_CHECKPOINT_INPUT", None)
+            env.pop("MRT_CHECKPOINT_WARMUP", None)
+            env.update(INPUT_ARM_ENV[arm])
+            rt = page.run(restore=image, env=env)
+            try:
+                if rt.pump() is None:
+                    raise RuntimeError(f"{arm} {state}: restore ended: {rt.tail(600)}")
+                first = ms(rt.spawned)
+                page.first_input(rt)
+                to_input = ms(rt.spawned)
+                minflt, majflt = faults(rt.p.pid)
+                sample = {"resident_pages_before": resident, "pages": pages,
+                          "spawn_to_ready_ms": round(first, 1), "spawn_to_input_ms": round(to_input, 1),
+                          "process_minflt": minflt, "process_majflt": majflt,
+                          "restored_peak_rss_kib": status_kib(rt.p.pid, "VmHWM"), "restored_private_kib": private_kib(rt.p.pid)}
+                phases = rt.restore_phases() or {}
+                sample.update({"restore_" + k: v for k, v in phases.items()})
+                sample["same_state"] = rt.digest() == expected
+                rt.answer({"cleanup": True})
+                sample["restored_private_after_cleanup_kib"] = private_kib(rt.p.pid)
+                # the arm the restore says it took
+                sample["arm_ok"] = (phases.get("open_input") == (1 if arm != "buffered" else 0)
+                                    and phases.get("open_warm") == (1 if arm == "mmap+thread" else 0))
+            finally:
+                sample["exit"] = rt.stop()
+            out[state][arm] = sample
+    return out
+
+
+def summarize_inputs(runs):
+    """(task 44c63) Per cache state and arm, min/median/max of each numeric field over the runs."""
+    out = {}
+    for state in ("cached", "evicted"):
+        for arm in INPUT_ARMS:
+            fields = {}
+            for r in runs:
+                for k, v in r[state][arm].items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        fields.setdefault(k, []).append(v)
+            out.setdefault(state, {})[arm] = {k: {"min": min(v), "median": sorted(v)[len(v) // 2], "max": max(v)}
+                                              for k, v in fields.items()}
+    return out
+
+
 def measure_once(page, image):
     """One sample of the three paths, each in its own processes."""
     sample = {}
@@ -796,7 +912,7 @@ def main():
     results = {"profile": PROFILE, "cycles": CYCLES, "runs": RUNS, "binary": BINARY,
                "heap_image": os.environ.get("MRT_HEAP_IMAGE") == "1", "realsite": REALSITE,
                "input": os.environ.get("MRT_CHECKPOINT_INPUT", "buffered"), "warmup": os.environ.get("MRT_CHECKPOINT_WARMUP", "off"),
-               "evict_image": EVICT_IMAGE,
+               "evict_image": EVICT_IMAGE, "input_arms": INPUT_ARMS,
                "revision": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
                "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pages": {}}
     try:
@@ -812,6 +928,21 @@ def main():
                     print(f"   interrupted ok={entry['interrupted']['ok']}", flush=True)
                     entry["malformed"] = malformed(page)
                     print(f"   malformed ok={entry['malformed']['ok']}", flush=True)
+                if INPUT_ARMS:
+                    runs = [measure_inputs(page, page.dir / f"measure{i}.ckpt", i) for i in range(RUNS)]
+                    checks = [(st, a, r[st][a]) for r in runs for st in ("cached", "evicted") for a in INPUT_ARMS]
+                    entry["inputs"] = {"arms": INPUT_ARMS, "runs": runs, "summary": summarize_inputs(runs),
+                                       "ok": all(x["same_state"] and x["arm_ok"] and x["exit"] == 0
+                                                 and x["resident_pages_before"] == (x["pages"] if st == "cached" else 0)
+                                                 for st, a, x in checks)}
+                    for st in ("cached", "evicted"):
+                        for a in INPUT_ARMS:
+                            m = entry["inputs"]["summary"][st][a]
+                            print(f"   {st:7} {a:11} input {m['spawn_to_input_ms']['median']} ms, digest "
+                                  f"{m.get('restore_open_digest_ms', {}).get('median')} ms, majflt {m['process_majflt']['median']}", flush=True)
+                    print(f"   inputs ok={entry['inputs']['ok']}", flush=True)
+                    results["pages"][name] = entry
+                    continue
                 samples = [measure_once(page, page.dir / f"measure{i}.ckpt") for i in range(RUNS)]
                 entry["samples"] = samples
                 entry["summary"] = summarize(samples)
@@ -825,6 +956,7 @@ def main():
         OUT.write_text(json.dumps(results, indent=1) + "\n")
     print(f"results: {OUT}")
     bad = [n for n, e in results["pages"].items() if not e["cycles"]["ok"] and "refused" not in e["cycles"]
+           or not e.get("inputs", {"ok": True})["ok"]
            or not e.get("interrupted", {"ok": True}).get("ok", True) or not e.get("malformed", {"ok": True}).get("ok", True)]
     if bad:
         print("FAILED:", ", ".join(bad))

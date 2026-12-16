@@ -2558,8 +2558,17 @@ fn global_script(code: &str) -> String {
 /// `warm_pages` of `warm_total`, `warm_start_ms` and `warm_end_ms` since the file was mapped (at
 /// the end of `open_read`), and `warm_wait_ms`, the time this thread waited for it to stop. A
 /// refused image's input is dropped without them; the drop stops the thread the same way.
-fn unchanged(mut input: input::Input) -> Result<(), Error> {
+///
+/// (task 44c63) Also the page faults each thread took: this one's since `open` began
+/// (`open_minflt`, `open_majflt`: read, digest and decoding; `faults` is its count then), and the
+/// warmup thread's over its reads (`warm_minflt`, `warm_majflt`). Notes are counts, not times.
+fn unchanged(mut input: input::Input, faults: (u64, u64)) -> Result<(), Error> {
+    let now = input::thread_faults();
+    restore_note("open_minflt", (now.0 - faults.0) as f64);
+    restore_note("open_majflt", (now.1 - faults.1) as f64);
     if let Some(warm) = input.stop_warmup() {
+        restore_note("warm_minflt", warm.faults.0 as f64);
+        restore_note("warm_majflt", warm.faults.1 as f64);
         restore_note("warm_pages", warm.pages as f64);
         restore_note("warm_total", warm.total as f64);
         restore_note("warm_start_ms", warm.start_ms);
@@ -2579,6 +2588,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         return Err(Rejected("invalid profile ID"));
     }
     let build = build_id()?;
+    let faults = input::thread_faults();
     // (task f65c5) into a buffer, or through a private mapping (MRT_CHECKPOINT_INPUT=mmap): the
     // mapping's pages are read at their first access, in the digest check; (task bde1e) or ahead
     // of it by a warmup thread (MRT_CHECKPOINT_WARMUP=thread), which the digest check does not wait for
@@ -2591,7 +2601,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     let (image, arena, graph, mut worker_graphs, heap) = if binary {
         let header = binary::Header { registry: REGISTRY_VERSION as u32, build: &build, profile: &config.profile, partition: &config.partition };
         let binary::Decoded { meta, arena, graph, workers, heap } = binary::decode(&input, &header)?;
-        unchanged(input)?;
+        unchanged(input, faults)?;
         (meta, Some(arena), Some(graph), Some(workers.into_iter()), heap)
     } else {
         // (task 05aad) the digest line, checked before any of the body is read: a changed byte anywhere,
@@ -2600,7 +2610,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         restore_lap("open_digest");
         // (task 0dc13) the graph's records as slots, not a Value tree (slots.rs)
         let slots::ImageDoc { rest: image, graph } = serde_json::from_slice(body).map_err(|_| Rejected("invalid image"))?;
-        unchanged(input)?;
+        unchanged(input, faults)?;
         restore_lap("open_parse");
         if image["format"].as_str() != Some(FORMAT) || image["version"].as_u64() != Some(FORMAT_VERSION) {
             return Err(Rejected("incompatible format"));

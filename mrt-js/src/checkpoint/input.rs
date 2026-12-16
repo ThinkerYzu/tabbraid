@@ -78,6 +78,24 @@ pub struct Warm {
     pub end_ms: f64,
     /// How long the restore thread waited for it to stop when releasing the mapping.
     pub wait_ms: f64,
+    /// (task 44c63) The thread's own page faults while it read, minor and major (from the page
+    /// cache, and from the disk), as [`thread_faults`] counts them.
+    pub faults: (u64, u64),
+}
+
+/// (task 44c63) The calling thread's page faults so far, (minor, major), from
+/// `getrusage(RUSAGE_THREAD)`; (0, 0) where that is not available. A major fault waited for the
+/// disk; a minor one found the page in memory (the page cache, or a page the thread made).
+pub fn thread_faults() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getrusage writes one rusage into the zeroed struct it is given.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) } == 0 {
+            return (usage.ru_minflt as u64, usage.ru_majflt as u64);
+        }
+    }
+    (0, 0)
 }
 
 /// An image's bytes, as read.
@@ -218,6 +236,9 @@ struct WarmShared {
     /// Nanoseconds from the mapping to the first page read, and to the thread's end.
     start_ns: std::sync::atomic::AtomicU64,
     end_ns: std::sync::atomic::AtomicU64,
+    /// (task 44c63) The thread's minor and major page faults over its reads.
+    minflt: std::sync::atomic::AtomicU64,
+    majflt: std::sync::atomic::AtomicU64,
 }
 
 /// (task bde1e) The mapping's address, for the warmup thread to read through. The thread is
@@ -260,6 +281,7 @@ fn warm(ptr: *const u8, len: usize, mapped: std::time::Instant) -> Option<Warmer
             let pages = pages;
             let since = |t: std::time::Instant| t.duration_since(mapped).as_nanos() as u64;
             theirs.start_ns.store(since(std::time::Instant::now()), Relaxed);
+            let before = thread_faults();
             for at in page_starts(pages.1, page) {
                 if theirs.stop.load(Relaxed) {
                     break;
@@ -269,6 +291,9 @@ fn warm(ptr: *const u8, len: usize, mapped: std::time::Instant) -> Option<Warmer
                 unsafe { std::ptr::read_volatile(pages.0.add(at)) };
                 theirs.pages.fetch_add(1, Relaxed);
             }
+            let after = thread_faults();
+            theirs.minflt.store(after.0 - before.0, Relaxed);
+            theirs.majflt.store(after.1 - before.1, Relaxed);
             theirs.end_ns.store(since(std::time::Instant::now()), Relaxed);
         })
         .ok()?;
@@ -327,6 +352,7 @@ impl Mapping {
             start_ms: ms(&warmer.shared.start_ns),
             end_ms: ms(&warmer.shared.end_ns),
             wait_ms,
+            faults: (warmer.shared.minflt.load(Relaxed), warmer.shared.majflt.load(Relaxed)),
         })
     }
 
