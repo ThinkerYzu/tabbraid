@@ -245,9 +245,23 @@ Search form submission and immediate startup redirects are supported. Isolated l
 
 reCAPTCHA's frames are of `www.google.com`, the page's own origin, so the viewer displays them and passes your input to them. Their names and named lookup (`parent.frames[name]`) work, as do the cross-window MessagePort and ArrayBuffer transfers they use. Solving the check is left to you; the runtime does not automate it. Whether Google then accepts the result is not established. Rebuild and restart the service to load runtime fixes; reconnecting alone keeps the running executable. These compatibility fixes do not remove Google's traffic verification.
 
+### Gmail sign-in
+
+From the repository root, open Gmail in the standalone viewer:
+
+```sh
+python3 tools/view.py https://mail.google.com/
+```
+
+With a fresh native profile, the Gmail and Google Accounts ServiceLogin entry points reached Google's **Email or phone** field and **Next** without the previous **401 (malformed)** response. The viewer now sends the first document request as a top-level navigation.
+
+The viewer also honors the document's `<base href>` when resolving links. In a separate check with an already signed-in profile copy, Google's previously blank post-sign-in page rendered the home-address onboarding card. That check ended at the card. Google may still prompt for account verification during sign-in.
+
+If your viewer service started before these fixes were built, stop the launcher and start it again from the rebuilt checkout. [Build instructions](build.md)
+
 ### CSS transition completion
 
-Pages waiting for a CSS transition can proceed when its duration and delay expire. For example, submitting an email on the Gmail sign-in page removes its loading overlay and exposes the password screen. This does not establish successful account authentication.
+Pages waiting for a CSS transition can proceed when its duration and delay expire. For example, submitting an email on the Gmail sign-in page removes its loading overlay and exposes the password screen. That check ended at the password screen.
 
 Completion events run in the runtime and survive viewer detach/reconnect. Computed values still jump to their final values; interpolated CSS values, CSS keyframe animations, pseudo-element transitions and full CSS/Web Animations integration remain incomplete. Restart the service after rebuilding to use the change.
 
