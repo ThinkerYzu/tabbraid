@@ -42,6 +42,10 @@ usage:
   MRT_RESTORE_CLEANUP=0   (passed to realsite) no cleanup after a restore, as before task c91fd
   CHECKPOINT_JSON=1   save JSON images (format 35) instead of binary ones, the default since task
                       ef234 (realsite --checkpoint-json), to compare the two formats
+  EVICT_IMAGE=1   (task bde1e) drop each measured image from the page cache before its restore, for a
+                  read from disk; the work directory must then be on a disk (TMPDIR), not a tmpfs
+  MRT_CHECKPOINT_INPUT=mmap, MRT_CHECKPOINT_WARMUP=thread   (passed to realsite) how a restore reads
+                  the image (tasks f65c5, bde1e)
 """
 import hashlib
 import json
@@ -70,6 +74,7 @@ KEEP_IMAGES = os.environ.get("KEEP_IMAGES")
 # (task ef234) realsite saves binary images unless CHECKPOINT_JSON=1 (--checkpoint-json); restore reads
 # both, and the damaged-image cases take either
 BINARY = os.environ.get("CHECKPOINT_JSON") != "1"
+EVICT_IMAGE = os.environ.get("EVICT_IMAGE") == "1"
 ORIGIN = "https://pages.test"
 
 # The probe: run before the page's scripts. __probeDigest() is what the driver's control records call.
@@ -683,6 +688,16 @@ def malformed(page):
     return {"ok": ok, "cases": results, "flips": fuzz}
 
 
+def evict(path):
+    """(task bde1e) Write the file's pages out and drop them from the page cache."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
 def measure_once(page, image):
     """One sample of the three paths, each in its own processes."""
     sample = {}
@@ -728,6 +743,8 @@ def measure_once(page, image):
         save_phases = rt.save_phases() or {}
     finally:
         rt.stop()
+    if EVICT_IMAGE:
+        evict(image)
     rt = page.run(restore=image)
     try:
         rt.pump()
@@ -778,6 +795,8 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="mrt-checkpoint-pages-"))
     results = {"profile": PROFILE, "cycles": CYCLES, "runs": RUNS, "binary": BINARY,
                "heap_image": os.environ.get("MRT_HEAP_IMAGE") == "1", "realsite": REALSITE,
+               "input": os.environ.get("MRT_CHECKPOINT_INPUT", "buffered"), "warmup": os.environ.get("MRT_CHECKPOINT_WARMUP", "off"),
+               "evict_image": EVICT_IMAGE,
                "revision": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
                "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pages": {}}
     try:

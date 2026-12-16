@@ -2553,7 +2553,19 @@ fn global_script(code: &str) -> String {
 
 /// (task f65c5) Release the image's bytes once everything was copied out of them, refusing a
 /// mapped file that changed in place while it was read (see `input.rs`).
-fn unchanged(input: input::Input) -> Result<(), Error> {
+///
+/// (task bde1e) A warmup thread still reading is stopped first; what it did is listed as notes:
+/// `warm_pages` of `warm_total`, `warm_start_ms` and `warm_end_ms` since the file was mapped (at
+/// the end of `open_read`), and `warm_wait_ms`, the time this thread waited for it to stop. A
+/// refused image's input is dropped without them; the drop stops the thread the same way.
+fn unchanged(mut input: input::Input) -> Result<(), Error> {
+    if let Some(warm) = input.stop_warmup() {
+        restore_note("warm_pages", warm.pages as f64);
+        restore_note("warm_total", warm.total as f64);
+        restore_note("warm_start_ms", warm.start_ms);
+        restore_note("warm_end_ms", warm.end_ms);
+        restore_note("warm_wait_ms", warm.wait_ms);
+    }
     if input.changed() {
         return Err(Error::Rejected("image changed while read"));
     }
@@ -2568,9 +2580,11 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     }
     let build = build_id()?;
     // (task f65c5) into a buffer, or through a private mapping (MRT_CHECKPOINT_INPUT=mmap): the
-    // mapping's pages are read at their first access, in the digest check
-    let input = input::read(path, input::Arm::from_env())?;
+    // mapping's pages are read at their first access, in the digest check; (task bde1e) or ahead
+    // of it by a warmup thread (MRT_CHECKPOINT_WARMUP=thread), which the digest check does not wait for
+    let input = input::read_with(path, input::Arm::from_env(), input::Warmup::from_env())?;
     restore_note("open_input", input.kind() as f64);
+    restore_note("open_warm", input.warming() as u8 as f64);
     restore_lap("open_read");
     // (task c39cc) a binary image checks its digest and header in binary::decode, in the same order
     let binary = binary::is_binary(&input);

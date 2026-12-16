@@ -2550,6 +2550,18 @@ mod linux {
                     checkpoint::input::Arm::MappedFail => 2.0,
                 };
                 assert_eq!(input, Some(expected), "open_input for {arm:?}");
+                // (task bde1e) a warmup thread exactly when one was asked for and the file mapped,
+                // and what it did listed when the input was released
+                let phases = checkpoint::restore_phases();
+                let note = |name: &str| phases.iter().find(|p| p.0 == name).map(|p| p.1);
+                let warm = arm == checkpoint::input::Arm::Mapped && checkpoint::input::Warmup::from_env() == checkpoint::input::Warmup::Thread;
+                assert_eq!(note("open_warm"), Some(warm as u8 as f64), "open_warm for {arm:?}");
+                if warm {
+                    let (pages, total) = (note("warm_pages").unwrap(), note("warm_total").unwrap());
+                    assert!(pages <= total && total >= 1.0 && note("warm_end_ms").unwrap() >= note("warm_start_ms").unwrap(), "{phases:?}");
+                } else {
+                    assert_eq!(note("warm_pages"), None);
+                }
                 // (task 6284c) a binary image's graph reaches restore.js with no JSON written or
                 // parsed; a JSON image's through one of each
                 // (task ef234) and so do its workers' graphs, on their own threads: one of each per
@@ -2577,6 +2589,90 @@ mod linux {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
         let held: Vec<&str> = maps.lines().filter(|l| l.contains(name.to_str().unwrap())).collect();
         assert!(held.is_empty(), "{} still mapped: {held:?}", path.display());
+        // (task bde1e) and no warmup thread outlives its mapping
+        assert_eq!(warm_threads(), 0, "a warmup thread is left after reading {}", path.display());
+    }
+
+    /// (task bde1e) This process's live warmup threads (input.rs names them `checkpoint-warm`).
+    fn warm_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim() == "checkpoint-warm")
+            .count()
+    }
+
+    /// (task bde1e) The warmup thread, in this process, on files in the target directory (a disk
+    /// whose page cache can be dropped; /tmp is a tmpfs here): with the file dropped from the page
+    /// cache, nothing of a mapping is resident until read; the thread reads each page once, the
+    /// partial last one included, and leaves all of them resident; a thread stopped at once, or
+    /// dropped with its mapping, is joined and leaves nothing mapped.
+    fn warmup_reads() {
+        use checkpoint::input::{self, Arm, Input, Warmup};
+        use std::os::fd::AsRawFd;
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("warmup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir(dir);
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        // drop the file's pages from the page cache (it was synced, so they are clean)
+        let evict = |path: &Path| {
+            let f = std::fs::File::open(path).unwrap();
+            f.sync_all().unwrap();
+            assert_eq!(unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        };
+        // the mapping's pages in the page cache
+        let resident = |input: &Input| {
+            let mut v = vec![0u8; input.len().div_ceil(page)];
+            assert_eq!(unsafe { libc::mincore(input.as_ptr() as *mut libc::c_void, input.len(), v.as_mut_ptr()) }, 0);
+            v.iter().filter(|&&b| b & 1 == 1).count()
+        };
+        let path = dir.0.join("warm.bin");
+        let bytes: Vec<u8> = (0..5 * page + 123).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let total = bytes.len().div_ceil(page);
+        // without warmup, nothing is read until the bytes are
+        evict(&path);
+        let mut cold = input::read_with(&path, Arm::Mapped, Warmup::Off).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!cold.warming() && cold.stop_warmup().is_none());
+        assert_eq!(resident(&cold), 0, "pages resident with no reader: the page cache was not dropped");
+        drop(cold);
+        // with it, the thread reads each page, without anyone else touching the mapping
+        evict(&path);
+        let mut warm = input::read_with(&path, Arm::Mapped, Warmup::Thread).unwrap();
+        assert!(warm.warming());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while resident(&warm) < total && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let done = warm.stop_warmup().unwrap();
+        assert_eq!((done.pages, done.total, resident(&warm)), (total, total, total), "{done:?}");
+        assert!(done.start_ms <= done.end_ms && !warm.warming() && warm.stop_warmup().is_none(), "{done:?}");
+        assert!(*warm == *bytes);
+        drop(warm);
+        mapping_released(&path);
+        // a buffered read has nothing to warm
+        let buffered = input::read_with(&path, Arm::Buffered, Warmup::Thread).unwrap();
+        assert!(buffered.kind() == 0 && !buffered.warming() && warm_threads() == 0);
+        // a large image's thread stopped as soon as it starts (the restore refusing it at once), and
+        // one dropped with its mapping: joined, nothing left mapped
+        let large = dir.0.join("warm-large.bin");
+        std::fs::write(&large, vec![1u8; checkpoint::MAX_IMAGE_BYTES as usize]).unwrap();
+        evict(&large);
+        let mut early = input::read_with(&large, Arm::Mapped, Warmup::Thread).unwrap();
+        let stopped = early.stop_warmup().unwrap();
+        assert!(stopped.pages <= stopped.total && stopped.total == checkpoint::MAX_IMAGE_BYTES as usize / page, "{stopped:?}");
+        drop(early);
+        mapping_released(&large);
+        evict(&large);
+        drop(input::read_with(&large, Arm::Mapped, Warmup::Thread).unwrap());
+        mapping_released(&large);
+        println!(
+            "warmup read {total} of {total} pages ({} bytes, last partial) of a file out of the page cache; \
+             stopped at once it had read {} of {} pages, waited {:.2} ms",
+            bytes.len(), stopped.pages, stopped.total, stopped.wait_ms
+        );
     }
 
     /// (task f65c5) The two ways a restore reads an image (input.rs), against each other, in this
@@ -2645,14 +2741,18 @@ mod linux {
         drop(held);
         std::fs::write(&image, &bytes).unwrap();
         println!("input arms read the same bytes; fallback, limits, replacement and cleanup checked");
+        warmup_reads();
 
         // In fresh processes: the same image restored through each arm (each child asserts the arm it
         // used and that nothing stays mapped), the page then saved again: the same content each way.
+        // (task bde1e) `mmap+thread`: mapped, its pages read ahead by the warmup thread
         let child = |arm: &str, mode: &str, path: &Path, recapture: Option<&Path>| {
+            let (input, warmup) = arm.split_once('+').unwrap_or((arm, "off"));
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([OsStr::new(mode), path.as_os_str()])
                 .args(recapture)
-                .env("MRT_CHECKPOINT_INPUT", arm)
+                .env("MRT_CHECKPOINT_INPUT", input)
+                .env("MRT_CHECKPOINT_WARMUP", warmup)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{:?}", output);
@@ -2663,7 +2763,7 @@ mod linux {
             image["graph"]["clock"] = Value::Null;
             image
         };
-        let arms = ["buffered", "mmap", "mmap-fail"];
+        let arms = ["buffered", "mmap", "mmap-fail", "mmap+thread", "buffered+thread"];
         let mut saved = Vec::new();
         for arm in arms {
             let next = dir.join(format!("input-{arm}.bin"));
@@ -2693,7 +2793,7 @@ mod linux {
         for arm in arms {
             assert_eq!(child(arm, "restore", &invalid, None).trim(), "image too large", "oversized through {arm}");
         }
-        println!("plain fixture ({records} records) restored alike and refused alike through the buffered, mapped and fallback reads");
+        println!("plain fixture ({records} records) restored alike and refused alike through the buffered, mapped, fallback, mapped with warmup and buffered with warmup reads");
     }
 
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
