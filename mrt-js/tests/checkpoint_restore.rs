@@ -2536,8 +2536,20 @@ mod linux {
     }
 
     fn restore(path: &Path, recapture: Option<&Path>) -> Result<[usize; 4], String> {
-        let result = match checkpoint::restore(path, &config(Fault::None)) {
+        let result = checkpoint::restore(path, &config(Fault::None));
+        // (task f65c5) whichever way the image was read, nothing of it stays mapped, restored or refused
+        mapping_released(path);
+        let result = match result {
             Ok(mut page) => {
+                // (task f65c5) read the way MRT_CHECKPOINT_INPUT asked
+                let arm = checkpoint::input::Arm::from_env();
+                let input = checkpoint::restore_phases().iter().find(|p| p.0 == "open_input").map(|p| p.1);
+                let expected = match arm {
+                    checkpoint::input::Arm::Buffered => 0.0,
+                    checkpoint::input::Arm::Mapped => 1.0,
+                    checkpoint::input::Arm::MappedFail => 2.0,
+                };
+                assert_eq!(input, Some(expected), "open_input for {arm:?}");
                 // (task 6284c) a binary image's graph reaches restore.js with no JSON written or
                 // parsed; a JSON image's through one of each
                 // (task ef234) and so do its workers' graphs, on their own threads: one of each per
@@ -2557,6 +2569,131 @@ mod linux {
         };
         mrt_js::shutdown();
         result
+    }
+
+    /// (task f65c5) Fail if this process still maps the file at `path`.
+    fn mapping_released(path: &Path) {
+        let name = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let held: Vec<&str> = maps.lines().filter(|l| l.contains(name.to_str().unwrap())).collect();
+        assert!(held.is_empty(), "{} still mapped: {held:?}", path.display());
+    }
+
+    /// (task f65c5) The two ways a restore reads an image (input.rs), against each other, in this
+    /// process (no engine), then the plain fixture restored and refused through each in fresh
+    /// processes. CHECKPOINT_ONLY=input runs only this part.
+    fn input_arms(dir: &Path, run: &dyn Fn(&str, &Path, Option<&Path>) -> String, restored: &dyn Fn(String) -> [usize; 4]) {
+        use checkpoint::input::{self, Arm, Input};
+        let reason = |r: Result<Input, Error>| r.err().map(|e| e.reason()).unwrap_or_default();
+        let image = dir.join("input.bin");
+        let [records, ..]: [usize; 4] = serde_json::from_str(&run("capture-plain", &image, None)).unwrap();
+        let bytes = std::fs::read(&image).unwrap();
+        let maps = || std::fs::read_to_string("/proc/self/maps").unwrap();
+        let mapped_here = |path: &Path| maps().lines().any(|l| l.ends_with(std::fs::canonicalize(path).unwrap().to_str().unwrap()));
+        // the same bytes both ways; the mapping lives as long as the input and no longer
+        let buffered = input::read(&image, Arm::Buffered).unwrap();
+        let mapped = input::read(&image, Arm::Mapped).unwrap();
+        assert_eq!((buffered.kind(), mapped.kind()), (0, 1));
+        assert!(*buffered == *bytes && *mapped == *bytes);
+        assert!(mapped_here(&image));
+        drop(mapped);
+        assert!(!mapped_here(&image), "mapping left after drop");
+        // a failed mapping, and a file that cannot be mapped (a FIFO), read into a buffer instead
+        let failed = input::read(&image, Arm::MappedFail).unwrap();
+        assert!(failed.kind() == 2 && *failed == *bytes && !mapped_here(&image));
+        let fifo = dir.join("input.fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let writer = {
+            let (fifo, bytes) = (fifo.clone(), bytes.clone());
+            std::thread::spawn(move || std::fs::write(fifo, bytes).unwrap())
+        };
+        let piped = input::read(&fifo, Arm::Mapped).unwrap();
+        writer.join().unwrap();
+        assert!(piped.kind() == 2 && *piped == *bytes);
+        // empty, and past the limit (refused before mapping, a sparse file read by neither arm)
+        let empty = dir.join("input-empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(input::read(&empty, Arm::Mapped).unwrap().is_empty());
+        let large = dir.join("input-large.bin");
+        std::fs::File::create(&large).unwrap().set_len(checkpoint::MAX_IMAGE_BYTES + 1).unwrap();
+        assert_eq!(reason(input::read(&large, Arm::Mapped)), "image too large");
+        assert_eq!(reason(input::read(&large, Arm::Buffered)), "image too large");
+        assert_eq!(reason(input::read(&dir.join("missing.bin"), Arm::Mapped)), "open failed");
+        // An atomic replacement (a save publishing: a new file renamed over the path) while the image
+        // is mapped: the mapping keeps the image it opened, unchanged; the next read gets the new one.
+        let held = input::read(&image, Arm::Mapped).unwrap();
+        let replacement = checkpoint::temporary(&image);
+        let mut other = bytes.clone();
+        other[bytes.len() / 2] ^= 1;
+        std::fs::write(&replacement, &other).unwrap();
+        std::fs::rename(&replacement, &image).unwrap();
+        assert!(*held == *bytes && !held.changed(), "the mapped image changed under a rename");
+        assert!(*input::read(&image, Arm::Mapped).unwrap() == *other);
+        drop(held);
+        assert!(!maps().lines().any(|l| l.contains("/input.bin")), "the replaced image is still mapped");
+        // A change in place (not how images are published) is seen after the read.
+        std::fs::write(&image, &bytes).unwrap();
+        let held = input::read(&image, Arm::Mapped).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            use std::io::{Seek, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&image).unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes[..1]).unwrap();
+        }
+        assert!(held.changed(), "an in-place write went unseen");
+        drop(held);
+        std::fs::write(&image, &bytes).unwrap();
+        println!("input arms read the same bytes; fallback, limits, replacement and cleanup checked");
+
+        // In fresh processes: the same image restored through each arm (each child asserts the arm it
+        // used and that nothing stays mapped), the page then saved again: the same content each way.
+        let child = |arm: &str, mode: &str, path: &Path, recapture: Option<&Path>| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([OsStr::new(mode), path.as_os_str()])
+                .args(recapture)
+                .env("MRT_CHECKPOINT_INPUT", arm)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let content = |path: &Path| {
+            let mut image = read_image(path);
+            image["graph"]["clock"] = Value::Null;
+            image
+        };
+        let arms = ["buffered", "mmap", "mmap-fail"];
+        let mut saved = Vec::new();
+        for arm in arms {
+            let next = dir.join(format!("input-{arm}.bin"));
+            restored(child(arm, "restore", &image, Some(&next)));
+            restored(child(arm, "restore", &next, None));
+            saved.push(content(&next));
+        }
+        assert!(saved.iter().all(|s| *s == saved[0]), "the arms restored different pages");
+        // the damaged images, refused for the same reason through each arm
+        let invalid = dir.join("input-invalid.bin");
+        let mut flipped = bytes.clone();
+        flipped[bytes.len() / 3] ^= 4;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("truncated", bytes[..bytes.len() - 1].to_vec()),
+            ("seal only", bytes[..checkpoint::SEAL_BYTES].to_vec()),
+            ("trailing", [&bytes[..], b"\0"].concat()),
+            ("flipped", flipped),
+        ];
+        for (name, case) in &cases {
+            std::fs::write(&invalid, case).unwrap();
+            for arm in arms {
+                assert_eq!(child(arm, "restore", &invalid, None).trim(), "corrupt image", "{name} through {arm}");
+            }
+        }
+        std::fs::File::create(&invalid).unwrap().set_len(checkpoint::MAX_IMAGE_BYTES + 1).unwrap();
+        for arm in arms {
+            assert_eq!(child(arm, "restore", &invalid, None).trim(), "image too large", "oversized through {arm}");
+        }
+        println!("plain fixture ({records} records) restored alike and refused alike through the buffered, mapped and fallback reads");
     }
 
     /// Check a restored page, after GC too, and return its addresses. With `recapture`, save the
@@ -3128,6 +3265,11 @@ mod linux {
             println!("unsupported bridge state was refused");
             print!("{}", run_driven("refuse-workers", &bridge, None));
             println!("unsupported worker state was refused, and the source and its workers went on");
+            return;
+        }
+        // (task f65c5) CHECKPOINT_ONLY=input runs only the input arms' part; the full run includes it.
+        input_arms(&dir.0, &run, &restored);
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("input") {
             return;
         }
         // (task c39cc) CHECKPOINT_ONLY=binary runs only the binary image's cycles and refusals.

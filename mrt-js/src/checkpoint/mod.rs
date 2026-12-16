@@ -53,12 +53,13 @@ use crate::mrt_style::mrt_dom::Dom;
 use serde_json::{Value, json};
 use slots::{Graph, Slot};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 mod slots;
 mod handoff;
 pub mod binary;
+pub mod input;
 
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
@@ -2550,6 +2551,15 @@ fn global_script(code: &str) -> String {
     )
 }
 
+/// (task f65c5) Release the image's bytes once everything was copied out of them, refusing a
+/// mapped file that changed in place while it was read (see `input.rs`).
+fn unchanged(input: input::Input) -> Result<(), Error> {
+    if input.changed() {
+        return Err(Error::Rejected("image changed while read"));
+    }
+    Ok(())
+}
+
 /// Read and validate the image at `path`. No page exists yet.
 fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
     use Error::Rejected;
@@ -2557,22 +2567,17 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         return Err(Rejected("invalid profile ID"));
     }
     let build = build_id()?;
-    let mut input = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|_| Rejected("open failed"))?
-        .take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut input)
-        .map_err(|_| Rejected("read failed"))?;
-    if input.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(Rejected("image too large"));
-    }
+    // (task f65c5) into a buffer, or through a private mapping (MRT_CHECKPOINT_INPUT=mmap): the
+    // mapping's pages are read at their first access, in the digest check
+    let input = input::read(path, input::Arm::from_env())?;
+    restore_note("open_input", input.kind() as f64);
     restore_lap("open_read");
     // (task c39cc) a binary image checks its digest and header in binary::decode, in the same order
     let binary = binary::is_binary(&input);
     let (image, arena, graph, mut worker_graphs, heap) = if binary {
         let header = binary::Header { registry: REGISTRY_VERSION as u32, build: &build, profile: &config.profile, partition: &config.partition };
         let binary::Decoded { meta, arena, graph, workers, heap } = binary::decode(&input, &header)?;
-        drop(input);
+        unchanged(input)?;
         (meta, Some(arena), Some(graph), Some(workers.into_iter()), heap)
     } else {
         // (task 05aad) the digest line, checked before any of the body is read: a changed byte anywhere,
@@ -2581,7 +2586,7 @@ fn open(path: &Path, config: &Config) -> Result<(Dom, Image), Error> {
         restore_lap("open_digest");
         // (task 0dc13) the graph's records as slots, not a Value tree (slots.rs)
         let slots::ImageDoc { rest: image, graph } = serde_json::from_slice(body).map_err(|_| Rejected("invalid image"))?;
-        drop(input);
+        unchanged(input)?;
         restore_lap("open_parse");
         if image["format"].as_str() != Some(FORMAT) || image["version"].as_u64() != Some(FORMAT_VERSION) {
             return Err(Rejected("incompatible format"));
