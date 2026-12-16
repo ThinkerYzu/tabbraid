@@ -2,7 +2,9 @@
 
 [![TabBraid MCP server](https://glama.ai/mcp/servers/ThinkerYzu/tabbraid/badges/score.svg)](https://glama.ai/mcp/servers/ThinkerYzu/tabbraid)
 
-TabBraid lets you and an AI agent work on the same live web page. The agent can navigate, inspect, click, and type through MCP while you watch or interact in your browser. TabBraid runs the page in a small standalone runtime on your machine, so closing the viewer tab leaves the current page alive.
+TabBraid is a standalone browser runtime for working on live web pages with an AI agent. It loads pages, runs their JavaScript with SpiderMonkey, and keeps their DOM and JavaScript state in its own runtime process on your machine.
+
+The agent uses MCP to navigate, inspect, click, and type in that runtime. You can open a viewer in your browser to see and interact with the same page. Close the viewer and reconnect later to pick up where you left off.
 
 The Linux x86_64 wheel is about **32 MiB** to download, including the native runtime and SpiderMonkey. [PyPI release files](https://pypi.org/project/tabbraid/#files)
 
