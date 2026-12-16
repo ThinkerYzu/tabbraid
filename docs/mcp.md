@@ -30,7 +30,7 @@ Press Ctrl+C in the service terminal to stop it. Closing a page keeps the endpoi
 
 ### Run from PyPI with uvx
 
-The Linux x86_64 wheel requires glibc 2.39 or newer. The Apple Silicon wheel requires macOS 15 or later. Both need Python 3.11 or newer, Fontconfig, and system fonts. The files for each PyPI version show which wheels are available. For 0.1.2 on macOS, use the GitHub Actions wheel once its build passes. [PyPI package files](https://pypi.org/project/tabbraid/#files) · [macOS wheel instructions](build.md#install-the-macos-wheel-from-github-actions)
+The Linux x86_64 wheel requires glibc 2.39 or newer. The Apple Silicon wheel requires macOS 15 or later. Both need Python 3.11 or newer, Fontconfig, and system fonts. The files for each PyPI version show which wheels are available. [PyPI package files](https://pypi.org/project/tabbraid/#files) · [macOS wheel instructions](build.md#install-the-macos-wheel-from-github-actions)
 
 **Codex**
 
