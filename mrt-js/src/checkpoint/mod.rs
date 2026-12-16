@@ -570,6 +570,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // the XSLT engine's host (task 67c73), made on a window's first compile: its collator cache and
     // the last EXSLT error, which each compile and transform clears first
     ("bridge.js xsltHostBox.host", "rebuild"),
+    // The base URL is derived from the restored DOM and document URL (B405).
+    ("bridge.js documentBaseKept", "rebuild"),
     // Session history (task 0f663): the document's URL, which history.pushState, replaceState, a
     // fragment navigation and a traversal move, and the entries; the bridge is loaded again at the
     // URL it was loaded at (the principal URL), then given these. The image's entries win over the
