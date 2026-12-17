@@ -175,6 +175,14 @@ document.getElementById('state').textContent = JSON.stringify({visits, cookie, s
         self.assertEqual(self.state(child)['ua'], 'launcher-comparison')
         self.stop(child, recording=recording)
 
+    def test_parent_origin_reaches_service(self):
+        self.env["VIEWER_PARENT_ORIGIN"] = "http://127.0.0.1:8080"
+        child = self.start("--port", "0")
+        with urlopen(child["origin"] + "/?transport=parent") as response:
+            self.assertIn("frame-ancestors 'self' http://127.0.0.1:8080",
+                          response.headers["Content-Security-Policy"])
+        self.stop(child)
+
     def test_invalid_arguments_do_not_create_profiles(self):
         for args in ([], ['file:///tmp/page'], ['https://'], ['example.com'], ['http://localhost:bad/'],
                      [self.url, '--port', '-1'], [self.url, '--port', '65536']):

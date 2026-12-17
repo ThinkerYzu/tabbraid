@@ -137,6 +137,8 @@ def main():
                      'GDOC_URL', 'DISPLAY', 'WAYLAND_DISPLAY'}
             env = {k: v for k, v in os.environ.items()
                    if (not k.startswith(owned) and k not in flags) or k in ('VIEWER_MEDIA_REPLAY_UNLIMITED', 'MRT_LOOP_TRACE', 'MRT_DIRECT_FETCH', 'MRT_DIRECT_COOKIE', 'MRT_DIRECT_CRYPTO', 'MRT_DIRECT_WS', 'MRT_DIRECT_STORAGE', 'MRT_DIRECT_IDB', 'MRT_DIRECT_PERMISSIONS', 'MRT_DIRECT_WEBGL', 'MRT_DIRECT_ENV', 'MRT_DIRECT_MEDIA', 'MRT_DIRECT_DOCUMENT', 'MRT_FETCH_TRACE')}
+            if os.environ.get('VIEWER_PARENT_ORIGIN'):
+                env['VIEWER_PARENT_ORIGIN'] = os.environ['VIEWER_PARENT_ORIGIN']
             env.update(VIEWER_HTTP=f'127.0.0.1:{args.port}', NO_FIREFOX='1', API_PROCESS='all', REALSITES_PROFILE=str(seed),
                        MRT_VIEWER_STORE=str(profile / 'store'), MRT_CONSOLE_DIR=str(session / 'console'),
                        MINI_DIR=str(session), MINI_OUT=str(session / 'report.json'))

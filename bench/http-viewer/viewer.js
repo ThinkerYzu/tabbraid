@@ -207,12 +207,86 @@ function handleWindows(list) {
 const NAVIGATED = /^Document replaced by a navigation/;
 const resourceDone = new WeakSet(), resourceWatched = new WeakSet();
 const viewport = () => [Math.max(1, frame.clientWidth), Math.max(1, frame.clientHeight)];
-// The service's API (DESIGN "WebSocket transport"): every call but the runtime list goes over one
-// WebSocket. ?transport=auto (the default) falls back to HTTP long polling, until the page is reloaded,
-// when the socket cannot open; ws never polls; poll never opens a socket.
+// Direct viewers use WebSocket or HTTP. An embedded viewer can send the same
+// WebSocket envelopes through a dedicated message port owned by its parent.
 const transport = new URL(location.href).searchParams.get("transport") || "auto";
 const MAX_CALLS = 16, MAX_UNSENT = 16 * 1024 * 1024;
 let polling = transport === "poll", socketOpen = null, calls = new Map(), callId = 0;
+let parentRelay = null;
+const relayEncoder = new TextEncoder();
+
+function openParentRelay() {
+  if (parentRelay) return parentRelay;
+  if (window.parent === window) throw new Error("Parent transport requires an iframe");
+  const origin = new URL(location.href).searchParams.get("parentOrigin") ?? location.origin;
+  if (!/^https?:\/\//.test(origin) || URL.parse(origin)?.origin !== origin)
+    throw new Error("Invalid viewer parent origin");
+
+  const {port1: port, port2} = new MessageChannel();
+  const pending = new Map();
+  let bytes = 0, ready = false;
+  const {promise, resolve, reject} = Promise.withResolvers();
+  const handshake = setTimeout(() => close("Viewer parent relay unavailable"), 10000);
+  function close(message) {
+    if (parentRelay !== relay) return;
+    clearTimeout(handshake);
+    parentRelay = null;
+    port.close();
+    const error = new Error(message);
+    if (!ready) reject(error);
+    for (const call of pending.values()) {
+      clearTimeout(call.timer);
+      call.reject(error);
+    }
+    pending.clear();
+  }
+  port.onmessage = ({data}) => {
+    if (data?.type === "closed") {
+      close(ready ? "Viewer connection lost" : "Viewer parent relay unavailable");
+      return;
+    }
+    if (!ready && data?.type === "ready") {
+      clearTimeout(handshake);
+      ready = true;
+      resolve();
+      return;
+    }
+    if (!ready || typeof data !== "string") return;
+    let answer;
+    try { answer = JSON.parse(data); }
+    catch (error) { close("Invalid viewer relay reply"); return; }
+    const call = pending.get(answer?.id);
+    if (!call) return;
+    if (!("error" in answer || "ok" in answer)) {
+      close("Invalid viewer relay reply");
+      return;
+    }
+    pending.delete(answer.id);
+    clearTimeout(call.timer);
+    bytes -= call.size;
+    if ("error" in answer) call.reject(new Error(answer.error));
+    else call.resolve(answer.ok);
+  };
+  port.onmessageerror = () => close("Invalid viewer relay reply");
+  const relay = parentRelay = {port, call: async (op, body = {}) => {
+    await promise;
+    if (parentRelay !== relay) throw new Error("Viewer connection lost");
+    const id = ++callId, text = JSON.stringify({id, op, body});
+    const size = relayEncoder.encode(text).length;
+    if (pending.size >= MAX_CALLS || bytes + size > MAX_UNSENT)
+      throw new Error("Viewer connection congested");
+    const {promise: response, resolve, reject} = Promise.withResolvers();
+    const timer = setTimeout(() => close("Viewer parent relay timed out"), 30000);
+    pending.set(id, {resolve, reject, timer, size});
+    bytes += size;
+    port.postMessage(text);
+    return response;
+  }};
+  try { window.parent.postMessage({type: "tabbraid-viewer:connect", version: 1}, origin, [port2]); }
+  catch (error) { port2.close(); close("Viewer parent relay unavailable"); }
+  return relay;
+}
+
 function openSocket() {
   if (socketOpen) return socketOpen;
   return socketOpen = new Promise((resolve, reject) => {
@@ -243,6 +317,7 @@ async function http(path, body) {
   return result;
 }
 const api = async (path, body) => {
+  if (transport === "parent") return openParentRelay().call(path, body);
   if (polling || path === "runtimes") return http(path, body);
   let ws;
   try { ws = await openSocket(); }
@@ -867,6 +942,11 @@ async function attach() {
   historyState = null; historyPending = null; historyControls();
   let current = null;
   try {
+    if (transport === "parent") {
+      connect.disabled = true;
+      status.textContent = "Connecting through parent…";
+      await loadRuntimes();
+    }
     const result = await api("attach", {runtime: select.value, viewport: viewport()});
     newGPU(); newMedia(result.mediaEpoch);
     session = result.session; pageURL = result.url;
@@ -936,20 +1016,32 @@ async function reloadCopy(q) {
 }
 connect.onclick = attach;
 disconnect.onclick = () => { const current = session; disconnected("Disconnected; the runtime is still running"); if (current) api("detach", {session: current}).catch(() => {}); };
-window.addEventListener("pagehide", () => { if (session) fetch("/api/detach", {method: "POST", keepalive: true,
-  headers: {"X-Viewer-Token": token, "Content-Type": "application/json"}, body: JSON.stringify({session})}).catch(() => {}); });
+window.addEventListener("pagehide", () => {
+  if (!session) return;
+  if (transport === "parent") {
+    parentRelay?.port.postMessage(JSON.stringify({id: ++callId, op: "detach", body: {session}}));
+    return;
+  }
+  fetch("/api/detach", {method: "POST", keepalive: true,
+    headers: {"X-Viewer-Token": token, "Content-Type": "application/json"}, body: JSON.stringify({session})}).catch(() => {});
+});
 document.addEventListener("visibilitychange", send);
 window.addEventListener("resize", () => { ready = false; discardInput(); historyControls(); frame.style.pointerEvents = "none"; send(); });
 setInterval(() => { if (events.length) send(); }, 30);
 setInterval(sendMedia, 100);
 setInterval(send, 1000); // Keep the lease alive during asynchronous texture loads.
+async function loadRuntimes() {
+  const runtimes = await api("runtimes");
+  const chosen = runtimes.some(rt => rt.id === select.value)
+    ? select.value : new URL(location.href).searchParams.get("runtime");
+  select.replaceChildren(...runtimes.map(rt => new Option(rt.id, rt.id)));
+  if (chosen) select.value = chosen;
+}
 (async () => {
   if (!frame.contentDocument?.body) await new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
   listen(frame.contentWindow);
   try {
-    for (const rt of await api("runtimes")) { const option = document.createElement("option"); option.value = rt.id; option.textContent = rt.id; select.append(option); }
-    const chosen = new URL(location.href).searchParams.get("runtime");
-    if (chosen) select.value = chosen;
+    if (transport !== "parent") await loadRuntimes();
     await attach();
   } catch (e) { disconnected(e.message); }
 })();

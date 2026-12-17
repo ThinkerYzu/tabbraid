@@ -103,6 +103,7 @@ VIEWER_MCP_STDIO=1  with VIEWER_HTTP: serve MCP over the client's pipes (tools/v
                     The viewer stays on loopback; closing stdin ends the driver and the page.
 VIEWER_FRONTEND=asgi  serve the viewer on the ASGI frontend (bench/viewer_asgi.py) without MCP, for
                     checks; the standard library's serves it otherwise.
+VIEWER_PARENT_ORIGIN=ORIGIN  allow this exact HTTP(S) origin to embed the viewer for transport=parent.
 VIEWER_GL_MAX_BATCHES=N  tests: the viewer's WebGL replay journal holds N batches (10000) before it overflows.
 VIEWER_FRAME_AD_RULES=FILE  with VIEWER_HTTP: the opt-in ad frame pilot (task ded77, bench/frame_ad_rules.py):
                     a cross-site HTTP(S) frame matching a rule of FILE waits until it nears the viewport

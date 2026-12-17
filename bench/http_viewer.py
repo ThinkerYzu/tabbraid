@@ -1100,6 +1100,22 @@ ASSET_TYPES = {"/": ("index.html", "text/html; charset=utf-8"), "/media.js": ("m
                "/adopted.js": ("adopted.js", "text/javascript; charset=utf-8"), "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8")}
 
 
+def parent_origin():
+    origin = os.environ.get("VIEWER_PARENT_ORIGIN", "")
+    if not origin:
+        return ""
+    # An exact CSP host source, with no path, wildcard, credentials or header syntax.
+    try:
+        if re.fullmatch(r"https?://(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::[0-9]+)?", origin):
+            parsed = urlsplit(origin)
+            default_port = 443 if parsed.scheme == "https" else 80
+            if parsed.port != default_port:
+                return origin
+    except ValueError:
+        pass
+    raise ValueError("VIEWER_PARENT_ORIGIN must be an exact HTTP(S) origin, e.g. https://app.example")
+
+
 class BaseService:
     """What every frontend of the viewer service shares (DESIGN "Standalone viewer HTTP MCP
     service", hosting): the viewer it serves, the renderer's token, the access policy, the API ops,
@@ -1117,6 +1133,7 @@ class BaseService:
         if not ipaddress.ip_address(host).is_loopback or ":" in host:
             raise ValueError("VIEWER_HTTP must bind to an IPv4 loopback address, e.g. 127.0.0.1:8765")
         self.host, self.port = host, int(port)
+        self.parent_origin = parent_origin()
         self.viewer = viewer
         self.token = secrets.token_urlsafe(32)
         # the open WebSockets' connections, ended by drop_sockets and close
@@ -1160,9 +1177,11 @@ class BaseService:
             callback()
 
     def call(self, op, req):
-        """One API op for either transport: its result. Raises NotFound for an unknown op or
+        """One API op shared by the transports. Raises NotFound for an unknown op or
         runtime, and ValueError, KeyError or TypeError for a refused call (HTTP 409)."""
         viewer = self.viewer
+        if op == "runtimes":
+            return [{"id": viewer.name, "url": viewer.page_url, "pid": viewer.runtime_pid}] if viewer.name is not None else []
         if op == "attach":
             if viewer.name is None or req.get("runtime") != viewer.name:
                 raise NotFound("Unknown runtime")
@@ -1192,13 +1211,15 @@ class BaseService:
 
     # ---- the routes, for any frontend ----
 
-    @staticmethod
-    def response_headers(path, content_type, length):
+    def response_headers(self, path, content_type, length):
         """The headers of every answer but /media's"""
         if path == "/frame":
-            policy = "default-src http: https: data: blob:; script-src 'none'; style-src http: https: 'unsafe-inline'; object-src 'none'; frame-src 'none'; form-action 'none'; frame-ancestors 'self'"
+            policy = "default-src http: https: data: blob:; script-src 'none'; style-src http: https: 'unsafe-inline'; object-src 'none'; frame-src 'none'; form-action 'none'"
         else:
-            policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'; frame-ancestors 'self'; object-src 'none'"
+            policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'; object-src 'none'"
+        policy += "; frame-ancestors 'self'"
+        if self.parent_origin and path in ("/", "/frame"):
+            policy += " " + self.parent_origin
         return [("Content-Type", content_type), ("Content-Length", str(length)), ("Cache-Control", "no-store"),
                 ("Referrer-Policy", "no-referrer"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", policy)]
 
@@ -1237,8 +1258,7 @@ class BaseService:
                 quirks = parse_qs(query).get("mode") == ["quirks"]
                 return 200, (b"" if quirks else b"<!doctype html>") + b"<html><head></head><body></body></html>", "text/html; charset=utf-8"
             if path == "/api/runtimes":
-                viewer = self.viewer
-                return 200, [{"id": viewer.name, "url": viewer.page_url, "pid": viewer.runtime_pid}] if viewer.name is not None else [], "application/json"
+                return 200, self.call("runtimes", {}), "application/json"
             if path == "/api/poll":
                 q = parse_qs(query)
                 return 200, self.call("poll", {"session": q.get("session", [""])[0], "after": int(q.get("after", ["0"])[0])}), "application/json"
@@ -1259,7 +1279,7 @@ class BaseService:
             req = json.loads(read(length))
             if not isinstance(req, dict):
                 raise ValueError("request must be an object")
-            if not path.startswith("/api/") or path == "/api/poll":
+            if not path.startswith("/api/") or path in ("/api/poll", "/api/runtimes"):
                 raise NotFound("Not found")
             return 200, self.call(path[len("/api/"):], req)
         except NotFound as e:

@@ -305,6 +305,59 @@ The viewer page sends its calls (attach, updates, input, media and WebGL replies
 | `auto` (default) | WebSocket; if it cannot open, HTTP long polling and JSON POSTs until the page is reloaded |
 | `ws` | WebSocket only; a socket that cannot open shows "WebSocket unavailable" |
 | `poll` | HTTP long polling and JSON POSTs only |
+| `parent` | Viewer API calls go to the embedding page over `postMessage` and a transferred message port |
 
-Both transports carry the same calls with the same rules (snapshot gating, ordered input and its backpressure, session replacement, navigation, media and WebGL). A WebSocket lost after opening shows "Viewer connection lost. Click Connect to reattach."; the runtime keeps running and Connect opens a new socket. The report's `viewer` section counts each transport's calls and bytes (`http_api_*`, `ws_*`). The measured difference is in [testing](testing.md#transport-comparison).
+The transports share the viewer's snapshot gating, input ordering and backpressure, session replacement, navigation, media and WebGL rules. If a WebSocket or parent relay is lost, the runtime keeps running and **Connect** opens a new connection. The report's `viewer` section counts HTTP and WebSocket calls and bytes (`http_api_*`, `ws_*`). [Transport measurements](testing.md#transport-comparison)
 
+### Embed a viewer with a parent relay
+
+Load the iframe with `?transport=parent`. When the immediate parent has a different origin, set `VIEWER_PARENT_ORIGIN` when launching TabBraid and pass the same origin as the iframe URL's `parentOrigin`. Use the serialized origin including any non-default port, with no trailing slash. For example, with an app on `http://127.0.0.1:8080`:
+
+```sh
+VIEWER_PARENT_ORIGIN=http://127.0.0.1:8080 python3 tools/view.py --port 8765 https://example.org/
+```
+
+```html
+<iframe id="viewer" title="TabBraid viewer"
+  src="http://127.0.0.1:8765/?transport=parent&amp;parentOrigin=http%3A%2F%2F127.0.0.1%3A8080"></iframe>
+```
+
+The iframe URL can omit the viewer token. Keep the token from the launcher's viewer URL with the component that opens the upstream WebSocket. The iframe still loads its HTML, scripts, mirrored document and media from the viewer service. Its browser must be able to reach that service. If the app sandboxes the viewer iframe, the viewer needs script execution and its own origin to render and access its mirrored document.
+
+#### Connect the parent page
+
+Register the parent listener before assigning the iframe URL. The iframe sends `{type: "tabbraid-viewer:connect", version: 1}` and transfers one `MessagePort`. Validate the viewer's origin and the source window. Send `{type: "ready"}` when the upstream can accept requests and `{type: "closed"}` when it fails or disconnects. Forward text both ways, preserving the server's JSON envelopes. The viewer allows 10 seconds for the handshake and 30 seconds per unanswered request.
+
+This same-origin example opens the upstream WebSocket in the parent. For a cross-origin app, wire the port to the corresponding logical stream on the app's connection instead. That stream should provide the same ready, text and close notifications.
+
+```js
+const frame = document.querySelector("#viewer");
+const viewer = new URL(viewerURL); // The launcher's full viewer URL, including its token.
+let socket;
+window.addEventListener("message", (event) => {
+  if (event.source !== frame.contentWindow || event.origin !== viewer.origin ||
+      event.data?.type !== "tabbraid-viewer:connect" || event.data.version !== 1 ||
+      event.ports.length !== 1) return;
+
+  socket?.close();
+  const port = event.ports[0];
+  const endpoint = new URL("/api/ws", viewer);
+  endpoint.protocol = viewer.protocol === "https:" ? "wss:" : "ws:";
+  endpoint.searchParams.set("token", viewer.searchParams.get("token"));
+  const relay = socket = new WebSocket(endpoint);
+  relay.onopen = () => port.postMessage({type: "ready"});
+  relay.onmessage = ({data}) => port.postMessage(data);
+  relay.onclose = () => {
+    port.postMessage({type: "closed"});
+    port.close();
+  };
+  port.onmessage = ({data}) => {
+    if (relay.readyState === WebSocket.OPEN && typeof data === "string") relay.send(data);
+  };
+});
+frame.src = new URL("/?transport=parent", viewer);
+```
+
+#### Connect the app backend
+
+For each viewer relay, the app backend opens an upstream connection to `ws://127.0.0.1:8765/api/ws?token=…` and supplies `Origin: http://127.0.0.1:8765`. Open it from a backend that can reach the loopback service, such as a process on the same machine. Authenticate the app's own connection and associate its relay with that viewer. Carry requests and replies independently so input can reach the service while a poll is waiting. Close the upstream when the app removes the viewer or ends its relay. Use a separate upstream per active relay so request IDs and outstanding polls stay scoped to that viewer. TabBraid continues to serve one active viewer per service.

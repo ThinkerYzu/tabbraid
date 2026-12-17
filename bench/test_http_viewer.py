@@ -11,6 +11,7 @@ import collections
 import contextlib
 import functools
 import http.server
+from http import HTTPStatus
 import json
 import os
 from pathlib import Path
@@ -30,8 +31,9 @@ import threading
 import time
 import unittest
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 import http_viewer
 from http_viewer import Service, Viewer
@@ -655,6 +657,171 @@ class Protocol(unittest.TestCase):
         finally:
             firefox_exit.close(browser)
             service.close()
+
+    def test_parent_framing_policy(self):
+        viewer = Viewer.idle()
+        address = "127.0.0.1:0"
+        parent = "https://host.example:8443"
+        for setting in ("", parent):
+            with patch.dict(os.environ, {"VIEWER_PARENT_ORIGIN": setting}):
+                service = Service(address, viewer).start()
+            try:
+                for path in ("/", "/frame?mode=quirks", "/viewer.js"):
+                    with urlopen(service.origin + path) as response:
+                        policy = response.headers["Content-Security-Policy"]
+                    expected = "frame-ancestors 'self'"
+                    if setting and path != "/viewer.js":
+                        expected += " " + parent
+                    self.assertIn(expected, policy.split("; "))
+                with contextlib.closing(Socket(service, origin=parent)) as client:
+                    self.assertEqual(client.status, 403)
+            finally:
+                service.close()
+        for invalid in ("*", "https://*.example", parent + "/path", parent + "; script-src *"):
+            with patch.dict(os.environ, {"VIEWER_PARENT_ORIGIN": invalid}):
+                with self.assertRaisesRegex(ValueError, "exact HTTP"):
+                    Service(address, viewer)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_parent_relay(self):
+        """A cross-origin parent relays a tokenless iframe's API over its backend connection."""
+        try:
+            from websockets.exceptions import ConnectionClosed
+            from websockets.sync.client import connect
+            from websockets.sync.server import serve
+        except ImportError:
+            self.skipTest("install the viewer MCP requirements for the parent backend fixture")
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+
+        viewer = Viewer("demo", "https://example.test/", [800, 600])
+        html = {"i": 1, "n": "html", "a": [], "c": [
+            {"i": 2, "n": "head", "a": [], "c": []},
+            {"i": 3, "n": "body", "a": [], "c": [{"i": 4, "n": "input", "a": [["id", "field"]], "c": []}]}]}
+
+        def parent_script(viewer_url, socket_url):
+            return f"""
+const frame = document.createElement("iframe");
+frame.id = "viewer";
+frame.width = "800";
+frame.height = "600";
+const viewerOrigin = {json.dumps(service.origin)};
+let active;
+window.addEventListener("message", event => {{
+  if (event.source !== frame.contentWindow || event.origin !== viewerOrigin ||
+      event.data?.type !== "tabbraid-viewer:connect" || event.data.version !== 1 ||
+      event.ports.length !== 1) return;
+  active?.close();
+  const port = event.ports[0], socket = active = new WebSocket({json.dumps(socket_url)});
+  socket.onopen = () => port.postMessage({{type: "ready"}});
+  socket.onmessage = event => port.postMessage(event.data);
+  socket.onclose = () => port.postMessage({{type: "closed"}});
+  port.onmessage = event => socket.send(event.data);
+}});
+frame.src = {json.dumps(viewer_url)};
+document.body.append(frame);
+"""
+
+        def parent_page(peer, request):
+            if request.path == "/relay" and request.headers.get("Origin") == parent:
+                return None
+            if request.path != "/":
+                return peer.respond(HTTPStatus.FORBIDDEN, "Unexpected request")
+            query = urlencode({"transport": "parent", "parentOrigin": parent})
+            script = parent_script(service.origin + "/?" + query, "ws" + parent[4:] + "/relay")
+            response = peer.respond(HTTPStatus.OK, f"<!doctype html><body><script>{script}</script>")
+            response.headers["Content-Type"] = "text/html; charset=utf-8"
+            return response
+
+        def relay(peer):
+            upstream_url = "ws" + service.origin[4:] + "/api/ws?" + urlencode({"token": service.token})
+            with connect(upstream_url, origin=service.origin, compression=None, proxy=None, close_timeout=1) as upstream:
+                def replies():
+                    try:
+                        for reply in upstream:
+                            peer.send(reply)
+                    except ConnectionClosed:
+                        pass
+                    finally:
+                        peer.close()
+
+                reader = threading.Thread(target=replies, daemon=True)
+                reader.start()
+                try:
+                    for request in peer:
+                        upstream.send(request)
+                except ConnectionClosed:
+                    pass
+                finally:
+                    upstream.close()
+                    reader.join(timeout=2)
+
+        def until(check, what):
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                if check():
+                    return
+                time.sleep(0.03)
+            self.fail(what)
+
+        def status():
+            return browser.execute_script('return document.getElementById("status").textContent')
+
+        def connected(old):
+            until(lambda: viewer.session and viewer.session != old, "no new attachment")
+            session = viewer.session
+            viewer.wait({"now": 0, "busy": True})
+            viewer.publish([["mode", 2], ["c", 0, [html]]], session)
+            until(lambda: status().startswith("Connected"), "not connected")
+            return session
+
+        def type_and_check(text):
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.assertEqual(browser.execute_script("return document.compatMode"), "BackCompat")
+            browser.find_element("id", "field").send_keys(text)
+            browser.switch_to_parent_frame()
+            until(lambda: any(e.get("value", [None])[0] == text
+                              for e in viewer.wait({"now": 0, "busy": True})["ok"]["events"]), "typing not relayed")
+
+        with serve(relay, "127.0.0.1", 0, process_request=parent_page, close_timeout=1) as backend:
+            parent = f"http://127.0.0.1:{backend.socket.getsockname()[1]}"
+            with patch.dict(os.environ, {"VIEWER_PARENT_ORIGIN": parent}):
+                service = Service("127.0.0.1:0", viewer).start()
+            worker = threading.Thread(target=backend.serve_forever, daemon=True)
+            worker.start()
+            browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+                "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+            try:
+                browser.start_session()
+                browser.set_context("content")
+                browser.navigate(parent)
+                browser.switch_to_frame(browser.find_element("id", "viewer"))
+                first = connected(None)
+                type_and_check("a")
+                service.drop_sockets()
+                until(lambda: status() == "Viewer connection lost. Click Connect to reattach.", "loss not shown")
+                browser.find_element("id", "attach").click()
+                connected(first)
+                type_and_check("b")
+                browser.find_element("id", "detach").click()
+                until(lambda: viewer.session is None, "detach not relayed")
+                self.assertEqual(viewer.stats["http_api_calls"], 0)
+                self.assertEqual(viewer.stats["ws_connections"], 2)
+                browser.switch_to_frame()
+                browser.navigate(service.origin + "/?transport=parent")
+                until(lambda: status().startswith("Parent transport requires an iframe"), "unembedded mode fell back")
+                self.assertEqual(viewer.stats["ws_connections"], 2)
+                # The same host adapter can open the service socket directly on the viewer origin.
+                same_origin = "ws" + service.origin[4:] + "/api/ws?" + urlencode({"token": service.token})
+                browser.execute_script(parent_script(service.origin + "/?transport=parent", same_origin))
+                browser.switch_to_frame(browser.find_element("id", "viewer"))
+                connected(None)
+                type_and_check("c")
+                self.assertEqual(viewer.stats["ws_connections"], 3)
+                self.assertEqual(viewer.stats["http_api_calls"], 0)
+            finally:
+                firefox_exit.close(browser)
+                service.close()
 
     def test_navigation_state_and_commit(self):
         viewer = Viewer("demo", "https://a.test/", [800, 600])
