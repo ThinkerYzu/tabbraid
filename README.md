@@ -134,6 +134,8 @@ python3 tools/view.py https://example.com/
 
 Use the viewer toolbar's **Back** and **Forward** buttons for runtime history. The browser's own history buttons operate the viewer service page. See [viewer options](docs/viewer.md#launcher-and-profiles) for profiles, ports and comparison environments, or the [local demo](docs/viewer.md#local-demo-service) for a synthetic page.
 
+When embedding the viewer from this checkout, use `?transport=parent` to carry its API calls over the host application's connection. The guide covers same-origin and cross-origin setup. [Embed a viewer with a parent relay](docs/viewer.md#embed-a-viewer-with-a-parent-relay)
+
 ## How it works
 
 The project explores how much state and memory a page needs when its execution is separated from the browser that displays it. The runtime uses Firefox's SpiderMonkey JavaScript engine and HTML parser, Stylo for CSS, and its own DOM and layout integration. A native API process supplies network access, cookies, storage, cryptography and WebGL. A Python driver connects these components and serves the viewer.
