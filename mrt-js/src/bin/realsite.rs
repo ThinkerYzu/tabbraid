@@ -289,6 +289,7 @@ fn run_tasks(page: &mut Page, limit: u32, frame: bool, checkpoints: Option<&Chec
     // MRT_CHECKPOINT_AT=MS with MRT_CHECKPOINT_IMAGE=PATH (task 4726a, bench/wpt_run.py's
     // WPT_CHECKPOINT): on a page prepared for checkpoints, save it before its first task due at MS
     // or later, then become a fresh process made from the image (restore_by_exec)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut checkpoint_at: Option<f64> = if frame || restoring_already() { None } else {
         std::env::var("MRT_CHECKPOINT_AT").ok().and_then(|v| v.parse().ok())
     };
@@ -304,6 +305,7 @@ fn run_tasks(page: &mut Page, limit: u32, frame: bool, checkpoints: Option<&Chec
             }
         }
         let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(at) = checkpoint_at {
             if next >= at {
                 checkpoint_at = None;
@@ -787,6 +789,7 @@ fn take_input(page: &mut Page, reply: &str, hib: &mut Hibernation, upkeep: &mut 
 
 /// Whether this process was made from a checkpoint image (--restore): an image's page is not saved
 /// again by MRT_CHECKPOINT_AT.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn restoring_already() -> bool {
     std::env::args().any(|a| a == "--restore")
 }
@@ -797,6 +800,7 @@ fn restoring_already() -> bool {
 /// the save refuses goes on here; either way stderr says which ("checkpoint: restoring by exec" or
 /// "checkpoint: refused: <reason>"). Only a page whose frames all run in this runtime: a frame of
 /// another runtime would need the driver's pause across runtimes (task 64af4).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn restore_by_exec(page: &mut Page, next: f64, checkpoints: Option<&Checkpoints>) {
     use std::os::unix::process::CommandExt;
     let (Some(c), Some(path)) = (checkpoints, std::env::var_os("MRT_CHECKPOINT_IMAGE")) else {
@@ -825,6 +829,7 @@ fn restore_by_exec(page: &mut Page, next: f64, checkpoints: Option<&Checkpoints>
 /// (task 64af4) How this runtime's page takes part in persistent checkpoints: the profile and
 /// partition its images belong to, and the image it is made from, if any.
 struct Checkpoints {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     config: mrt_js::checkpoint::Config,
     restore: Option<std::path::PathBuf>,
 }
@@ -835,6 +840,7 @@ struct Checkpoints {
 /// stderr: the process then ends with status 4, having asked the driver nothing more.
 static RESTORE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn restored_page(path: &std::path::Path, config: &mrt_js::checkpoint::Config, echo: bool, max_flushes: usize, frame: bool) -> Option<Page> {
     let main_ms = MAIN_STARTED.get().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     let main_epoch_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0) - main_ms;
@@ -895,10 +901,11 @@ fn restored_page(path: &std::path::Path, config: &mrt_js::checkpoint::Config, ec
 /// outcome goes to the driver (`checkpointSaved`: the records and bytes, or the error). The page goes
 /// on either way; the driver holds it at its next wait while the other runtimes save. False when
 /// the answer asks nothing of the kind.
-fn take_checkpoint(page: &mut Page, reply: &str, checkpoints: Option<&Checkpoints>) -> bool {
+fn take_checkpoint(page: &mut Page, reply: &str, _checkpoints: Option<&Checkpoints>) -> bool {
     let Ok(answer) = serde_json::from_str::<serde_json::Value>(reply) else { return false };
     let Some(path) = answer["ok"]["checkpoint"].as_str() else { return false };
-    let outcome = match checkpoints {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let outcome = match _checkpoints {
         None => serde_json::json!({ "op": "checkpointSaved", "path": path, "error": "not prepared for checkpoints" }),
         Some(c) => match mrt_js::checkpoint::save(page, std::path::Path::new(path), &c.config) {
             Ok(report) => {
@@ -910,6 +917,8 @@ fn take_checkpoint(page: &mut Page, reply: &str, checkpoints: Option<&Checkpoint
             Err(e) => serde_json::json!({ "op": "checkpointSaved", "path": path, "error": e.reason() }),
         },
     };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let outcome = serde_json::json!({ "op": "checkpointSaved", "path": path, "error": "persistent checkpoints are supported on Linux and Android" });
     page.bridge_raw(&outcome.to_string());
     true
 }
@@ -939,11 +948,12 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         dom.set_content_type(mrt_js::mrt_style::mrt_dom::DOCUMENT, &essence);
     }
     let mut page = match &restore {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         Some(path) => match restored_page(path, &checkpoints.as_ref().unwrap().config, echo, max_flushes, frame.is_some()) {
             Some(page) => page,
             None => return,
         },
-        None => Page::with_global(dom, &global),
+        _ => Page::with_global(dom, &global),
     };
     if restore.is_none() {
         // (a page prepared for checkpoints gets its parser once its baseline is recorded: the census
@@ -959,6 +969,7 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         page.set_max_flushes(max_flushes);
         assert!(page.load_bridge(&url), "bridge.js threw");
         // (task 64af4) its baseline, before any page code: what a checkpoint compares the page against
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if checkpoints.is_some() {
             if let Err(e) = mrt_js::checkpoint::prepare(&mut page) {
                 eprintln!("realsite: not prepared for checkpoints: {}", e.reason());
@@ -1318,9 +1329,11 @@ fn is_potentially_trustworthy(url: &str) -> bool {
 
 /// (task c91fd) When main began: the restore's phases are logged from it, and the wall-clock time
 /// lets a driver tell how long the process took to reach main from its spawn.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 static MAIN_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn main() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     MAIN_STARTED.get_or_init(Instant::now);
     // before SpiderMonkey starts: its wasm signal handlers keep this one as the handler to chain to
     #[cfg(target_os = "linux")]
@@ -1381,6 +1394,7 @@ fn main() {
     // page is made from that image instead of the document, and goes on where its source stopped,
     // in the loop it was saved in; (task ef234) saves write binary images, or with
     // --checkpoint-json JSON ones, to compare the formats (restore reads either)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let checkpoints = match (text_opt("--checkpoint-profile"), text_opt("--checkpoint-partition")) {
         (Some(profile), Some(partition)) => Some(Checkpoints {
             config: mrt_js::checkpoint::Config {
@@ -1392,6 +1406,14 @@ fn main() {
             restore: text_opt("--restore").map(std::path::PathBuf::from),
         }),
         _ => None,
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let checkpoints: Option<Checkpoints> = {
+        if args.iter().any(|arg| matches!(arg.as_str(), "--checkpoint-profile" | "--checkpoint-partition" | "--checkpoint-json" | "--restore")) {
+            eprintln!("realsite: persistent checkpoints are supported on Linux and Android");
+            std::process::exit(4);
+        }
+        None
     };
     let restoring = checkpoints.as_ref().is_some_and(|c| c.restore.is_some());
     let raw = match &held {

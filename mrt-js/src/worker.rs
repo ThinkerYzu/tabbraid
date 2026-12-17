@@ -42,6 +42,7 @@ enum Command {
     /// boundary (the worker waits for commands between its tasks, so it is at one too). The reply's
     /// `info` is the JSON {image} or {error}, and (task c9ec5) for a binary save the reply's `graph`
     /// the graph section. Reads only: the worker goes on either way.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     Checkpoint(crate::checkpoint::GraphForm),
 }
 
@@ -150,6 +151,7 @@ impl Workers {
     /// order, each live worker's id, start, image ({bootstrap}, and {graph} for a JSON save) and (task
     /// c9ec5) graph section for a binary save (`form`), and the length of the list (ended workers'
     /// ids stay taken). On the first refusal, its reason: nothing changed in any worker.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[allow(clippy::type_complexity)]
     pub(crate) fn checkpoint(&mut self, form: crate::checkpoint::GraphForm) -> Result<(Vec<(usize, WorkerStart, serde_json::Value, Option<Vec<u8>>)>, usize), String> {
         let mut saved = Vec::new();
@@ -177,11 +179,12 @@ impl Workers {
     /// (task 355af) Make a saved worker again under its id, from its start and image (validated by
     /// the page's loader): its thread, its global and JS half, then its state as the image has it. Its
     /// script does not run again. Err: why the worker could not be made; its thread has ended.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn restore(&mut self, id: usize, start: WorkerStart, image: Box<crate::checkpoint::Image>, echo: bool) -> Result<(), String> {
         if self.list.get(id).is_some_and(Option::is_some) {
             return Err("worker id taken".into());
         }
-        let mut w = spawn(start, 0.0, echo, false, Some(image));
+        let mut w = spawn(start, 0.0, echo, WorkerLoad::Checkpoint(image));
         let first = w.replies.recv().map_err(|_| "worker failed".to_string())?;
         if first.info != "ok" || first.closed {
             w.join();
@@ -197,6 +200,7 @@ impl Workers {
 
     /// (task 355af) Take the length of a restored page's list to the source's: ids of workers that
     /// had ended stay taken, so the next worker gets the id it would have had.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn reserve(&mut self, len: usize) {
         while self.list.len() < len {
             self.list.push(None);
@@ -204,8 +208,17 @@ impl Workers {
     }
 }
 
+enum WorkerLoad {
+    Script {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        prepare: bool,
+    },
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Checkpoint(Box<crate::checkpoint::Image>),
+}
+
 /// Start a worker's thread (`worker_main`), without waiting for its first reply.
-fn spawn(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<Box<crate::checkpoint::Image>>) -> WorkerThread {
+fn spawn(start: WorkerStart, at: f64, echo: bool, load: WorkerLoad) -> WorkerThread {
     let (commands, worker_commands) = channel();
     let (worker_replies, replies) = channel();
     let for_thread = start.clone();
@@ -213,7 +226,7 @@ fn spawn(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<B
     let thread = std::thread::Builder::new()
         .name("mrt-worker".into())
         .stack_size(8 << 20)
-        .spawn(move || worker_main(for_thread, at, echo, prepare, image, worker_commands, worker_replies))
+        .spawn(move || worker_main(for_thread, at, echo, load, worker_commands, worker_replies))
         .expect("a worker's thread");
     WorkerThread { commands, replies, thread: Some(thread), next: None, start }
 }
@@ -228,10 +241,9 @@ impl Drop for Workers {
 
 /// A worker's thread: its context and global, its JS half, then commands until it ends. The page's
 /// thread waits for each reply, so this thread runs script only while the page's does not.
-/// On a page opted in to checkpoints (`prepare`) the worker records its baseline before its script
-/// is loaded (task 355af). With `image`, the worker is made again from a checkpoint instead: its
-/// state is restored and its script is not loaded; the first reply's `info` is "ok" or why not.
-fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Option<Box<crate::checkpoint::Image>>, commands: Receiver<Command>, replies: Sender<Reply>) {
+/// A worker can record its baseline before loading its script. When restoring from a checkpoint,
+/// the worker runs from the saved state and reports success or failure in the first reply.
+fn worker_main(start: WorkerStart, at: f64, echo: bool, load: WorkerLoad, commands: Receiver<Command>, replies: Sender<Reply>) {
     let WorkerStart { config, origin, secure, isolated, shared } = start;
     let global = GlobalOptions { origin, secure_context: secure, cross_origin_isolated: isolated };
     let mut page = Page::new_worker(&global, shared);
@@ -239,22 +251,30 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Op
     page.echo_console(echo);
     page.load_worker_bridge();
     let mut info = String::new();
-    if let Some(image) = image {
-        match crate::checkpoint::restore_worker(&mut page, &image, &config) {
-            Ok(()) => info = "ok".into(),
-            Err(error) => {
-                let _ = replies.send(Reply { next: None, out: Vec::new(), console: Vec::new(), closed: true, info: error.reason(), graph: None });
-                return;
+    match load {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        WorkerLoad::Checkpoint(image) => {
+            match crate::checkpoint::restore_worker(&mut page, &image, &config) {
+                Ok(()) => info = "ok".into(),
+                Err(error) => {
+                    let _ = replies.send(Reply { next: None, out: Vec::new(), console: Vec::new(), closed: true, info: error.reason(), graph: None });
+                    return;
+                }
             }
         }
-    } else {
-        // (a worker whose baseline fails is refused when its page is saved: it has none)
-        if prepare {
-            let _ = crate::checkpoint::prepare(&mut page);
+        WorkerLoad::Script {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            prepare,
+        } => {
+            // (a worker whose baseline fails is refused when its page is saved: it has none)
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if prepare {
+                let _ = crate::checkpoint::prepare(&mut page);
+            }
+            // (the missing-API log only with MRT_MISSING_LOG, as realsite's for a window)
+            let missing_log = std::env::var_os("MRT_MISSING_LOG").is_some();
+            page.eval(&format!("__mrt.workerStart({}, {at}, {missing_log})", crate::js_string(&config)), "worker");
         }
-        // (the missing-API log only with MRT_MISSING_LOG, as realsite's for a window)
-        let missing_log = std::env::var_os("MRT_MISSING_LOG").is_some();
-        page.eval(&format!("__mrt.workerStart({}, {at}, {missing_log})", crate::js_string(&config)), "worker");
     }
     let reply = |page: &mut Page, info: String, graph: Option<Vec<u8>>| {
         // Workers have no wait exchange to carry their final fetch diagnostics.
@@ -276,7 +296,10 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Op
         return;
     }
     while let Ok(command) = commands.recv() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut graph = None;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let graph = None;
         match command {
             Command::Post(data, at) => {
                 page.eval(&format!("__mrt.workerReceive({}, {at})", crate::js_string(&data)), "worker");
@@ -309,6 +332,7 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, prepare: bool, image: Op
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.json")), census);
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Command::Checkpoint(form) => {
                 info = match crate::checkpoint::capture_worker(&mut page, form) {
                     Ok((image, bytes)) => {
@@ -351,7 +375,10 @@ extern "C" fn mrt_worker_new(h: *mut c_void, config: *const c_char, config_len: 
         isolated: isolated != 0,
         shared: shared != 0,
     };
-    let mut w = spawn(start, at, h.echo_console, h.checkpoint_workers, None);
+    let mut w = spawn(start, at, h.echo_console, WorkerLoad::Script {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        prepare: h.checkpoint_workers,
+    });
     // its first reply: set up, its script's load queued
     let first = w.replies.recv().ok();
     let id = h.workers.list.len();

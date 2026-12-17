@@ -390,6 +390,7 @@ pub struct Page {
     host: Box<Host>,
     js: *mut MrtJs,
     /// The bootstrap state `checkpoint::prepare` recorded before page code ran; None until then.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) checkpoint_baseline: Option<checkpoint::Baseline>,
     /// The URL `load_bridge` gave the page: a checkpoint restores a bridge page by loading the bridge
     /// at it again. None for a page without the bridge.
@@ -411,7 +412,14 @@ impl Page {
         let raw = global.raw();
         let js = unsafe { mrt_js_new(&mut *host as *mut Host as *mut c_void, &raw) };
         assert!(!js.is_null(), "SpiderMonkey failed to start");
-        let mut page = Page { host, js, checkpoint_baseline: None, bridge_url: None, global: global.clone() };
+        let mut page = Page {
+            host,
+            js,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            checkpoint_baseline: None,
+            bridge_url: None,
+            global: global.clone(),
+        };
         assert!(page.eval(&PRELUDE_PARTS.0, "prelude.js"), "the prelude threw");
         // every frame's window evaluates it too (DESIGN, "Same-origin frames: the build plan", S3)
         unsafe { mrt_js_set_window_script(page.js, 0, PRELUDE_PARTS.0.as_ptr() as *const c_char, PRELUDE_PARTS.0.len()) };
@@ -426,7 +434,14 @@ impl Page {
         let raw = global.raw();
         let js = unsafe { mrt_js_new_worker(&mut *host as *mut Host as *mut c_void, &raw, shared as i32) };
         assert!(!js.is_null(), "SpiderMonkey failed to start a worker");
-        Page { host, js, checkpoint_baseline: None, bridge_url: None, global: global.clone() }
+        Page {
+            host,
+            js,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            checkpoint_baseline: None,
+            bridge_url: None,
+            global: global.clone(),
+        }
     }
 
     /// A worker's JS half: prelude.js and bridge.js, which leave out what is [Exposed=Window] only.
