@@ -1830,7 +1830,13 @@ class Runtime(unittest.TestCase):
                         data = b"<!doctype html><p>Forbidden"
                         self.send_response(403); self.send_header("Content-Type", "text/html")
                     else:
+                        # (B412) and a subgrid, which the runtime does not parse but the copy's
+                        # Firefox does, and the other ways CSS writes a URL
                         data = (b"#email { width: 414px; }\n#box { background: url(corp-image.png?plain) no-repeat; height: 40px; }\n"
+                                b"#grid { display: grid; grid-template-columns: [a] 72px [b] 30px [c] 1fr; }\n"
+                                b"#sub { grid-column: a / c; display: grid; grid-template-columns: subgrid; }\n#cell2 { grid-column: 2; }\n"
+                                b"/* url(comment.png) */\n#quoted { background-image: url( 'corp-image.png?plain' ), "
+                                b"image-set(\"corp-image.png?set\" 1x); --note: \"url(not-a-url)\"; }\n"
                                 if query != "plain" else b"#box { color: rgb(0, 128, 0); }\n")
                         self.send_response(200); self.send_header("Content-Type", "text/css")
                     self.send_header("Cache-Control", "no-store")
@@ -5580,6 +5586,12 @@ class Runtime(unittest.TestCase):
         css = unquote(href.partition(",")[2])
         self.assertIn("width: 414px", css)
         self.assertIn(f'url("{page}corp-image.png?plain")', css)
+        # (B412) the site's own text: a declaration the runtime drops is kept, each URL form made
+        # absolute, a comment and a string that only looks like a URL left as they were
+        self.assertIn("grid-template-columns: subgrid;", css)
+        self.assertIn(f'background-image: url("{page}corp-image.png?plain"), image-set("{page}corp-image.png?set" 1x)', css)
+        self.assertIn("/* url(comment.png) */", css)
+        self.assertIn('--note: "url(not-a-url)"', css)
         self.call("detach", {"session": a})
 
     def test_media_resources(self):
@@ -5724,9 +5736,12 @@ class Runtime(unittest.TestCase):
         browser.start_session()
         page = f"http://localhost:{self.server.server_port}/"
         state = """const box = document.getElementById('box'), cs = box && getComputedStyle(box);
+          const cell = document.getElementById('cell2'), grid = document.getElementById('grid');
           return box ? [getComputedStyle(document.getElementById('email')).width, cs.backgroundImage, cs.color,
-            document.getElementById('refused').href.startsWith('data:'), document.getElementById('plain').href.startsWith('data:')] : null;"""
-        want = ["414px", f'url("{page}corp-image.png?plain")', "rgb(0, 128, 0)", True, False]
+            document.getElementById('refused').href.startsWith('data:'), document.getElementById('plain').href.startsWith('data:'),
+            cell.getBoundingClientRect().left - grid.getBoundingClientRect().left] : null;"""
+        # (B412: the second cell sits in the parent grid's second column only through the subgrid)
+        want = ["414px", f'url("{page}corp-image.png?plain")', "rgb(0, 128, 0)", True, False, 72]
         seen = [None]
         try:
             for attempt in range(2):

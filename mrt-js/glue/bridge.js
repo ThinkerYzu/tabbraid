@@ -3046,7 +3046,7 @@
   // <style> or <link> is page state in the arena (SPEC decision 13): its rules once changed, and
   // `disabled`. CSSStyleRule.style edits reach the same parsed rules and arena operation log.
   // Other rule setters and CSSGroupingRule mutation remain GAPS B117.
-  const CSSOM = { generation: 0, rules: 1, insert: 2, remove: 3, setDisabled: 4, disabled: 5, replace: 6, create: 7, declaration: 8 };
+  const CSSOM = { generation: 0, rules: 1, insert: 2, remove: 3, setDisabled: 4, disabled: 5, replace: 6, create: 7, declaration: 8, sourceText: 9 };
   // how many times script changed the rules of each <style> or <link>'s sheet, for the bridge tab's
   // copy of the document (mirrorFlush), which takes the rules again when the count moves
   const cssomEdits = new WeakMap();
@@ -11795,22 +11795,49 @@
     const same = [document.baseURI, mirrorBase()].some(base => { try { return new URL(href.trim(), base).href === url; } catch (e) { return false; } });
     return same ? { href, url, version: "", data: null } : null;
   }
-  // `text` (serialized CSS, whose URLs Stylo writes as url("...")) with each relative url() resolved
-  // against `base`; a fragment-only URL (an SVG reference) stays as it is
+  // `text` (a sheet's CSS, as the site wrote it or as Stylo serializes it) with each relative URL
+  // made absolute against `base`: url() in any of its three forms, an @import's string and the
+  // strings of image-set(). Comments and other strings are kept as they are, so a url( inside
+  // `content: "..."` is not touched. A fragment-only URL (an SVG reference) stays relative.
+  const cssURLPattern = new RegExp([
+    String.raw`\/\*[\s\S]*?(?:\*\/|$)`,
+    String.raw`@import\s+("(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*')`,
+    String.raw`((?:-webkit-)?image-set\()([^()"']*(?:(?:\([^()]*\)|"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*')[^()"']*)*)\)`,
+    String.raw`\burl\(\s*(?:"((?:[^"\\\n]|\\[\s\S])*)"|'((?:[^'\\\n]|\\[\s\S])*)'|((?:[^)\s\\"']|\\[\s\S])*))\s*\)`,
+    String.raw`"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'`,
+  ].join("|"), "gi");
   function absoluteCSSURLs(text, base) {
-    return text.replace(/url\("((?:[^"\\\n]|\\[\s\S])*)"\)/g, (whole, raw) => {
-      const value = raw.replace(/\\([0-9a-fA-F]{1,6}) ?|\\([\s\S])/g, (m, hex, ch) => (hex ? String.fromCodePoint(parseInt(hex, 16) || 0xfffd) : ch));
-      if (value.startsWith("#")) return whole;
-      let abs;
-      try { abs = new URL(value, base).href; } catch (e) { return whole; }
-      return 'url("' + abs.replace(/[\\"]/g, "\\$&") + '")';
+    // a URL's text (CSS escapes undone) resolved and quoted again, or null to keep it as written
+    const resolve = raw => {
+      const value = raw.replace(/\\([0-9a-fA-F]{1,6})[ \t\n]?|\\\n|\\([\s\S])/g, (m, hex, ch) => (hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : ch === undefined ? "" : ch));
+      if (value === "" || value.startsWith("#")) return null;
+      try { return '"' + new URL(value, base).href.replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\a ") + '"'; } catch (e) { return null; }
+    };
+    const unquote = q => q.slice(1, -1);
+    return text.replace(cssURLPattern, (whole, imported, setName, setArgs, dq, sq, bare) => {
+      if (imported !== undefined) { const r = resolve(unquote(imported)); return r === null ? whole : "@import " + r; }
+      if (setName !== undefined) {
+        // inside image-set(), a string is a URL as url() is
+        return setName + setArgs.replace(/"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'|\burl\([^)]*\)/gi, m => {
+          if (m[0] === '"' || m[0] === "'") { const r = resolve(unquote(m)); return r === null ? m : r; }
+          return absoluteCSSURLs(m, base);
+        }) + ")";
+      }
+      const raw = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+      if (raw === undefined) return whole;
+      const r = resolve(raw);
+      return r === null ? whole : "url(" + r + ")";
     });
   }
-  // The rules are read from the runtime's linked-sheet cache, kept by node id (ownerSheet), not
-  // through `sheet`: that reads loadedLinks, a WeakSet of reflectors, which forgets a link whose
-  // reflector GC collected (on Discord, 280 of 304 links read null after the page's first idle GC).
-  // They are serialized again when script edits them or the link loads again (the CSSOM generation);
-  // while the runtime has none, the copy keeps the failed href and the next walk looks again.
+  // The copy gets the sheet's text as the site sent it (B412): the rules serialized again would
+  // lose what Stylo here does not parse but the copy's Firefox does (Discord's app shell lays out
+  // its columns with grid-template-columns: subgrid, GAPS C1). Once script changed the rules, the
+  // text is no longer the sheet, and the copy gets the rules from the runtime's linked-sheet cache,
+  // kept by node id (ownerSheet), not through `sheet`: that reads loadedLinks, a WeakSet of
+  // reflectors, which forgets a link whose reflector GC collected (on Discord, 280 of 304 links
+  // read null after the page's first idle GC). Either is taken again when script edits the sheet or
+  // the link loads again (the CSSOM generation); while the runtime has neither, the copy keeps the
+  // failed href and the next walk looks again.
   function styleAttrs(el, a) {
     const r = mirror.styles.get(el);
     if (!r) return a;
@@ -11818,8 +11845,8 @@
     if (!inDocument(el)) return a;
     const version = (cssomEdits.get(el) || 0) + "/" + __mrtCssom(CSSOM.generation, el);
     if (r.version !== version || r.data === null) {
-      let rules = "";
-      try { rules = arrayFrom(ownerSheet(el).cssRules, rule => rule.cssText).join("\n"); } catch (e) {}
+      let rules = __mrtCssom(CSSOM.sourceText, el);
+      if (rules === "") try { rules = arrayFrom(ownerSheet(el).cssRules, rule => rule.cssText).join("\n"); } catch (e) {}
       r.version = version;
       r.data = rules === "" ? null : "data:text/css;charset=utf-8," + encodeURIComponent(absoluteCSSURLs(rules, r.url));
     }
