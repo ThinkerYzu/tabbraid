@@ -543,6 +543,35 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
             "/base-href.html /web/card?i=0 /p.png",
         ])
 
+    def test_relative_network_urls_use_document_base(self):
+        for folder, content in (("app", "first base"), ("changed", "second base")):
+            directory = self.root / folder
+            directory.mkdir(exist_ok=True)
+            (directory / "code.txt").write_text(content)
+        (self.root / "request-base.html").write_text('''<!doctype html>
+<base href="/app/"><script>
+window.__log = [];
+const request = new Request("code.txt");
+const xhr = new XMLHttpRequest();
+xhr.open("GET", "code.txt");
+document.querySelector("base").setAttribute("href", "/changed/");
+xhr.onload = () => __log.push(["xhr", xhr.status, xhr.responseText]);
+xhr.send();
+fetch("code.txt").then(async response => {
+  __log.push(["fetch", response.status, await response.text()]);
+});
+__log.push(["request", new URL(request.url).pathname, new URL(new Request("code.txt").url).pathname]);
+</script>''')
+        result, data = self.run_page("request-base")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "request-base.log").read_text()
+        lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+        self.assertCountEqual(lines, [
+            ["request", "/app/code.txt", "/changed/code.txt"],
+            ["xhr", 200, "first base"],
+            ["fetch", 200, "second base"],
+        ])
+
     def test_explicit_environment_override(self):
         env = self.environment_output("environment", API_ENV=str(self.recording))
         self.assertEqual(env["ua"], "mrt-test")

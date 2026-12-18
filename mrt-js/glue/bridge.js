@@ -1277,6 +1277,9 @@
       return new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
     }
   }
+  function requestBaseURL() {
+    return isWorker ? pageURL.href : documentBase();
+  }
   // The request lives in a private field, as Gecko's Request holds an InternalRequest; the
   // attributes are getters on the prototype over it. Request::Constructor and FetchRequest take
   // an input Request's internal request, never its JS properties: YouTube's ad-blocker check
@@ -1296,7 +1299,7 @@
       const inputReq = input instanceof Request ? input.#request : null;
       const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
       this.#request = {
-        url: inputReq ? inputReq.url : resolve(input, pageURL.href),
+        url: inputReq ? inputReq.url : resolve(input, requestBaseURL()),
         method: (init.method || (inputReq ? inputReq.method : "GET")).toUpperCase(),
         headers: new Headers(init.headers || (inputReq ? inputReq.headers : undefined)),
         body: init.body !== undefined ? bufferChecks(init.body, "Request constructor: 'body' member of RequestInit") : inputReq ? inputReq.body : null,
@@ -1468,7 +1471,7 @@
     open(method, url, async = true) {
       this._fetchGeneration = null;
       this._method = String(method).toUpperCase();
-      this._url = resolve(url, pageURL.href);
+      this._url = resolve(url, requestBaseURL());
       this._blobLive = isBlobURL(this._url) && __mrtBlobURL(3, this._url);
       this._async = async !== false;
       this.readyState = 1;
