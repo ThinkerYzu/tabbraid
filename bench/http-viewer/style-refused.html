@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>Refused stylesheets</title>
+<link id="refused" rel="stylesheet" href="refused-style.css?top">
+<link id="plain" rel="stylesheet" href="refused-style.css?plain">
+<p>B410: a stylesheet whose site refuses a request from another site, as Discord answers 403 to the viewer's</p>
+<input id="email" type="email">
+<div id="box">box</div>
+<pre id="log"></pre>
+<script>
+// (refused-style.css answers 403 to a request from another origin but for ?plain)
+function log(s){document.getElementById('log').textContent+=s+'\n';console.log(s);}
+for(const l of document.querySelectorAll('link'))for(const t of ['load','error'])l.addEventListener(t,()=>log('LINK '+l.id+' '+t));
+document.addEventListener('click',e=>log('CLICK '+e.target.id));
+addEventListener('load',()=>log('PAGE_READY '+getComputedStyle(document.getElementById('email')).width));
+</script>

@@ -1214,7 +1214,7 @@ class BaseService:
     def response_headers(self, path, content_type, length):
         """The headers of every answer but /media's"""
         if path == "/frame":
-            policy = "default-src http: https: data: blob:; script-src 'none'; style-src http: https: 'unsafe-inline'; object-src 'none'; frame-src 'none'; form-action 'none'"
+            policy = "default-src http: https: data: blob:; script-src 'none'; style-src http: https: data: 'unsafe-inline'; object-src 'none'; frame-src 'none'; form-action 'none'"
         else:
             policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'; object-src 'none'"
         policy += "; frame-ancestors 'self'"

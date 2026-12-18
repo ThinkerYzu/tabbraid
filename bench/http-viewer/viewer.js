@@ -25,8 +25,9 @@ function historyControls() {
 // buttons stay disabled until the runtime acknowledges it. Pressed while an input call was in flight,
 // it waits here, and dropping it left the button enabled with nothing done (Yahoo, task 1a148).
 function discardInput() {
-  // (an image's failure is no input captured in the old geometry: it is sent once the copy is ready)
-  for (const e of events) if (e.type === "viewer-image") imageFailures.push({target: e.target, url: e.url});
+  // (an image's or stylesheet's failure is no input captured in the old geometry: it is sent once the
+  // copy is ready)
+  for (const e of events) if (e.type === "viewer-image" || e.type === "viewer-style") imageFailures.push({type: e.type, target: e.target, url: e.url});
   events = events.filter(e => e.type === "viewer-history"); hover = {};
 }
 // Images of the copy that its browser could not load (GAPS B229): it loads them as documents of this
@@ -34,20 +35,27 @@ function discardInput() {
 // lets the page's own origin have them. The runtime is told which URL failed (a "viewer-image"
 // event, not the owner's input) and gives the copy that image as a URL of this service, loaded
 // through the API process as the page's. Once per element and URL; never for this service's URLs.
+// A stylesheet <link> fails the same way when its site refuses a request from another site (B410:
+// Discord answers 403 to Sec-Fetch-Site: cross-site); a "viewer-style" event gives the copy the
+// rules the runtime loaded for it, as a data: URL. Once per element and URL; never for data: URLs.
 let imageFailures = [];
 const imageTried = new WeakMap();
 function imageError(e) {
-  const img = e.target;
-  if (!img || img.localName !== "img" || img.namespaceURI !== XHTML) return;
-  const url = img.currentSrc || img.src, target = ids.get(img);
-  if (!url || target === undefined || url.startsWith(location.origin + "/") || imageTried.get(img) === url) return;
-  imageTried.set(img, url);
-  imageFailures.push({target, url});
+  const el = e.target;
+  if (!el || el.namespaceURI !== XHTML) return;
+  let url, type;
+  if (el.localName === "img") { url = el.currentSrc || el.src; type = "viewer-image"; }
+  else if (el.localName === "link" && el.relList.contains("stylesheet")) { url = el.href; type = "viewer-style"; }
+  else return;
+  const target = ids.get(el);
+  if (!url || target === undefined || url.startsWith(location.origin + "/") || url.startsWith("data:") || imageTried.get(el) === url) return;
+  imageTried.set(el, url);
+  imageFailures.push({type, target, url});
   sendImageFailures();
 }
 function sendImageFailures() {
   if (!session || !ready || navigating || !imageFailures.length) return;
-  for (const f of imageFailures.splice(0)) events.push({type: "viewer-image", target: f.target, url: f.url, task: ++task});
+  for (const f of imageFailures.splice(0)) events.push({type: f.type, target: f.target, url: f.url, task: ++task});
   urgent = true; sendSoon();
 }
 // The hover state the runtime has been told, per kind ("pointer", "mouse"): the nodes entered and

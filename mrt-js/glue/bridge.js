@@ -11624,7 +11624,7 @@
   // Unlike `sent` it outlives a detach, so input queued before one still reaches its frame.)
   const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0,
     full: true, removed: [], controls: new Set(), frames: new Set(), roots: new Set(), resync: new Set(), templates: new WeakMap(),
-    images: new WeakMap(), imagesTouched: new Set() }));
+    images: new WeakMap(), resourcesTouched: new Set(), styles: new WeakMap() }));
   // A frame runtime of the HTTP viewer (B201, task d0ea9; the driver's env `remoteFrame`, its frame
   // id): its document is a frame of the page's copy, which has one id space for every runtime, so its
   // ids start at its own base (http_viewer.py REMOTE_BASE), and its flush sends its document as
@@ -11781,11 +11781,56 @@
     const url = mediaResources.url(el, r.url, true);
     return a.map(([k, v]) => (k === "src" && !r.at ? [k, url] : k === "srcset" && r.at ? [k, v.slice(0, r.at[0]) + url + v.slice(r.at[1])] : [k, v]));
   }
+  // A stylesheet <link> the viewer's copy could not load itself (B410): its browser asks for it as a
+  // document of the viewer service's origin, a cross-site request, which a site can refuse (Discord
+  // answers 403 to Sec-Fetch-Site: cross-site). The viewer says which URL failed ("viewer-style"
+  // input); mirror.styles keeps the element with the href it came from, and the copy's href becomes
+  // a data: URL of the rules this document loaded for it, each url() made absolute against the
+  // sheet's URL, so the link keeps its place in the cascade and its fonts and images still come
+  // from their own site. A changed href loads directly again.
+  // the record of the viewer's failed `url` for `el`, or null when its href is not that URL
+  function styleFailed(el, url) {
+    const href = el.getAttribute("href");
+    if (href === null || !/\S/.test(href)) return null;
+    const same = [document.baseURI, mirrorBase()].some(base => { try { return new URL(href.trim(), base).href === url; } catch (e) { return false; } });
+    return same ? { href, url, version: "", data: null } : null;
+  }
+  // `text` (serialized CSS, whose URLs Stylo writes as url("...")) with each relative url() resolved
+  // against `base`; a fragment-only URL (an SVG reference) stays as it is
+  function absoluteCSSURLs(text, base) {
+    return text.replace(/url\("((?:[^"\\\n]|\\[\s\S])*)"\)/g, (whole, raw) => {
+      const value = raw.replace(/\\([0-9a-fA-F]{1,6}) ?|\\([\s\S])/g, (m, hex, ch) => (hex ? String.fromCodePoint(parseInt(hex, 16) || 0xfffd) : ch));
+      if (value.startsWith("#")) return whole;
+      let abs;
+      try { abs = new URL(value, base).href; } catch (e) { return whole; }
+      return 'url("' + abs.replace(/[\\"]/g, "\\$&") + '")';
+    });
+  }
+  // The rules are read from the runtime's linked-sheet cache, kept by node id (ownerSheet), not
+  // through `sheet`: that reads loadedLinks, a WeakSet of reflectors, which forgets a link whose
+  // reflector GC collected (on Discord, 280 of 304 links read null after the page's first idle GC).
+  // They are serialized again when script edits them or the link loads again (the CSSOM generation);
+  // while the runtime has none, the copy keeps the failed href and the next walk looks again.
+  function styleAttrs(el, a) {
+    const r = mirror.styles.get(el);
+    if (!r) return a;
+    if (r.href !== el.getAttribute("href")) { mirror.styles.delete(el); return a; }
+    if (!inDocument(el)) return a;
+    const version = (cssomEdits.get(el) || 0) + "/" + __mrtCssom(CSSOM.generation, el);
+    if (r.version !== version || r.data === null) {
+      let rules = "";
+      try { rules = arrayFrom(ownerSheet(el).cssRules, rule => rule.cssText).join("\n"); } catch (e) {}
+      r.version = version;
+      r.data = rules === "" ? null : "data:text/css;charset=utf-8," + encodeURIComponent(absoluteCSSURLs(rules, r.url));
+    }
+    return r.data === null ? a : a.map(([k, v]) => (k === "href" ? [k, r.data] : [k, v]));
+  }
   // an element's attributes as the copy has them
   const mirrorAttrs = el => {
     const a = attrList(el);
     if (!env.httpViewer || el.namespaceURI !== XHTML) return a;
     if (el.localName === "img") return imageAttrs(el, a);
+    if (el.localName === "link") return styleAttrs(el, a);
     if (!(isMedia(el) || isMediaSource(el))) return a;
     return a.map(([k, v]) => (k === "src" ? [k, mediaResources.url(el, v)] : [k, v]));
   };
@@ -12102,10 +12147,10 @@
       mirror.resync.delete(host);
       if (host.isConnected && mirror.sent.has(host)) mirrorResync(host, ops);
     }
-    // images the viewer could not load itself, in any document of the copy (GAPS B229), with the
-    // attributes their own window gives them
-    for (const el of mirror.imagesTouched) {
-      mirror.imagesTouched.delete(el);
+    // images and stylesheets the viewer could not load itself, in any document of the copy (GAPS B229,
+    // B410), with the attributes their own window gives them
+    for (const el of mirror.resourcesTouched) {
+      mirror.resourcesTouched.delete(el);
       const rec = mirror.sent.get(el);
       const win = mirror.windows.get(el);
       if (!rec || !win || !mirror.sent.has(mirrorRootOf(el))) continue;
@@ -12183,8 +12228,8 @@
       mirror.resync.delete(host);
       if (host.isConnected && mirror.sent.has(host)) mirrorResync(host, ops);
     }
-    for (const el of mirror.imagesTouched) {
-      mirror.imagesTouched.delete(el);
+    for (const el of mirror.resourcesTouched) {
+      mirror.resourcesTouched.delete(el);
       const rec = mirror.sent.get(el);
       const win = mirror.windows.get(el);
       if (!rec || !win || !mirror.sent.has(mirrorRootOf(el))) continue;
@@ -12739,7 +12784,15 @@
       const el = mirror.byId.get(ev.target), win = el && mirror.windows.get(el);
       if (!win || el.nodeType !== 1 || el.namespaceURI !== XHTML || el.localName !== "img" || typeof ev.url !== "string") return;
       const failed = win === global ? imageFailed(el, ev.url) : win.__mrt.mirrorImageFailed(el, ev.url);
-      if (failed) { mirror.images.set(el, failed); mirror.imagesTouched.add(el); }
+      if (failed) { mirror.images.set(el, failed); mirror.resourcesTouched.add(el); }
+      return;
+    }
+    // (nor is a stylesheet <link> of the copy that its browser could not load, B410)
+    if (env.httpViewer && ev.type === "viewer-style") {
+      const el = mirror.byId.get(ev.target), win = el && mirror.windows.get(el);
+      if (!win || el.nodeType !== 1 || el.namespaceURI !== XHTML || el.localName !== "link" || typeof ev.url !== "string") return;
+      const failed = win === global ? styleFailed(el, ev.url) : win.__mrt.mirrorStyleFailed(el, ev.url);
+      if (failed) { mirror.styles.set(el, failed); mirror.resourcesTouched.add(el); }
       return;
     }
     // a driver control command (bench/runtime_control.py, or the background driver's probes in a
@@ -13494,6 +13547,8 @@
     mirrorBase,
     // (HTTP viewer) an <img> of this window's document that the copy could not load (GAPS B229)
     mirrorImageFailed: imageFailed,
+    // (HTTP viewer) a stylesheet <link> of this window's document that the copy could not load (B410)
+    mirrorStyleFailed: styleFailed,
     mirrorAttrsOf: el => mirrorAttrs(el),
     // (HTTP viewer) an input event on a node of this frame's document, from the page's window's
     // queue (fireInput), run here as the page's window runs its own

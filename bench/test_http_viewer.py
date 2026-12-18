@@ -1560,6 +1560,8 @@ class Runtime(unittest.TestCase):
         # (B229) corp-image.png's requests: who asked ("runtime" for the runtime's and the API
         # process's, "viewer"), the query and the headers that matter
         self.corp_requests = []
+        # (B410) refused-style.css's requests: the query, who asked ("runtime" or "viewer") and its Sec-Fetch-Site
+        self.style_requests = []
         # (B201) the cross-origin frame fixtures' document requests: path, host and the headers that matter
         self.xsite_requests = []
         # (task ded77) frame-ads.html's frame documents, as (host, path) in the order they came
@@ -1818,6 +1820,22 @@ class Runtime(unittest.TestCase):
                     self.send_header("Set-Cookie", "imgauth=page; Path=/; SameSite=Lax")
                     self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
                     return
+                if self.path.startswith("/refused-style.css?"):
+                    # (B410) a stylesheet its server refuses to a request from another origin, as
+                    # Discord does, but for ?plain; its images are relative to it
+                    query = self.path.partition("?")[2]
+                    by = "runtime" if "MiniRuntime/" in self.headers.get("User-Agent", "") else "viewer"
+                    runtime.style_requests.append({"query": query, "by": by, "site": self.headers.get("Sec-Fetch-Site")})
+                    if query != "plain" and by == "viewer" and self.headers.get("Sec-Fetch-Site") != "same-origin":
+                        data = b"<!doctype html><p>Forbidden"
+                        self.send_response(403); self.send_header("Content-Type", "text/html")
+                    else:
+                        data = (b"#email { width: 414px; }\n#box { background: url(corp-image.png?plain) no-repeat; height: 40px; }\n"
+                                if query != "plain" else b"#box { color: rgb(0, 128, 0); }\n")
+                        self.send_response(200); self.send_header("Content-Type", "text/css")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                    return
                 if self.path.startswith("/corp-image.png?"):
                     # (B229) a 60x40 PNG only the page's origin may have (CORP same-origin), but for
                     # ?plain; ?cookie also needs the page's cookie
@@ -2030,6 +2048,8 @@ class Runtime(unittest.TestCase):
             page = "modes-standards.html"
         if self._testMethodName in ("test_image_resources", "test_browser_image_resources"):
             page = "image-corp.html"
+        if self._testMethodName in ("test_style_resources", "test_browser_style_resources"):
+            page = "style-refused.html"
         if self._testMethodName == "test_browser_image_resources_quirks":
             page = "image-corp-quirks.html"
         if self._testMethodName in ("test_fragment_scroll", "test_browser_fragment_scroll"):
@@ -5531,6 +5551,37 @@ class Runtime(unittest.TestCase):
         self.assert_media_route()
         self.call("detach", {"session": a})
 
+    def test_style_resources(self):
+        """B410: a stylesheet <link> the viewer reports it could not load gets, as its href, a data:
+        URL of the rules the runtime loaded for it, its url()s absolute against the sheet's URL; a URL
+        that is not the element's changes nothing, and a changed href loads directly again."""
+        from urllib.parse import unquote
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "PAGE_READY" in log.read_text())
+        self.assertIn("PAGE_READY 414px", log.read_text())  # the runtime loaded it from the page's origin
+        a, batches, elements = self.frame_snapshot(lambda e: "refused" in e)
+        page = f"http://localhost:{self.server.server_port}/"
+        self.assertEqual(dict(elements["refused"]["a"])["href"], "refused-style.css?top")  # directly, until it fails
+        seq = batches[-1]["seq"]
+        events = [{"type": "viewer-style", "target": elements["refused"]["i"], "url": page + "refused-style.css?top", "task": 1},
+                  {"type": "viewer-style", "target": elements["plain"]["i"], "url": page + "refused-style.css?other", "task": 2}]
+        self.call("input", {"session": a, "ack": seq, "events": events})
+        names = {elements[name]["i"]: name for name in ("refused", "plain")}
+        changed, after, end = {}, seq, time.monotonic() + 10
+        while not changed and time.monotonic() < end:
+            for batch in self.call("poll?session=" + a + "&after=" + str(after))["batches"]:
+                after = batch["seq"]
+                for op in batch["ops"]:
+                    if op[0] == "a" and op[1] in names:
+                        changed[names[op[1]]] = dict(op[2])
+        self.assertEqual(sorted(changed), ["refused"])
+        href = changed["refused"]["href"]
+        self.assertTrue(href.startswith("data:text/css;charset=utf-8,"), href)
+        css = unquote(href.partition(",")[2])
+        self.assertIn("width: 414px", css)
+        self.assertIn(f'url("{page}corp-image.png?plain")', css)
+        self.call("detach", {"session": a})
+
     def test_media_resources(self):
         """GAPS B172: media srcs go to the viewer as service URLs, loaded with the page's cookies."""
         log = self.root / "logs" / "demo.log"
@@ -5656,6 +5707,47 @@ class Runtime(unittest.TestCase):
             self.assert_media_route()
         except Exception:
             print("IMAGES", seen, self.corp_requests[-12:], log.read_text()[-3000:]); raise
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_style_resources(self):
+        """B410 in Firefox: a stylesheet its site refuses to the viewer's origin styles the copy with
+        the runtime's rules, its relative image loaded from the page's site; one the viewer loads
+        itself stays a direct load; again after reconnect."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "PAGE_READY" in log.read_text())
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        page = f"http://localhost:{self.server.server_port}/"
+        state = """const box = document.getElementById('box'), cs = box && getComputedStyle(box);
+          return box ? [getComputedStyle(document.getElementById('email')).width, cs.backgroundImage, cs.color,
+            document.getElementById('refused').href.startsWith('data:'), document.getElementById('plain').href.startsWith('data:')] : null;"""
+        want = ["414px", f'url("{page}corp-image.png?plain")', "rgb(0, 128, 0)", True, False]
+        seen = [None]
+        try:
+            for attempt in range(2):
+                if attempt:
+                    spare = browser.open(type="tab", focus=True)["handle"]; browser.close(); browser.switch_to_window(spare)
+                browser.set_context("content"); browser.navigate(self.viewer_url)
+                self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+                browser.switch_to_frame(browser.find_element("id", "page"))
+                def shown():
+                    seen[0] = browser.execute_script(state)
+                    return seen[0] == want
+                self.until(shown, timeout=20)
+                browser.find_element("id", "box").click()
+                self.until(lambda: log.read_text().count("CLICK box") == attempt + 1)
+                browser.switch_to_frame()
+            # the viewer's own load of the refused sheet was refused; the plain one was its own
+            self.assertTrue(any(r["by"] == "viewer" and r["query"] == "top" for r in self.style_requests))
+            self.assertTrue(any(r["by"] == "viewer" and r["query"] == "plain" for r in self.style_requests))
+            self.assertTrue(any(r["query"] == "plain" for r in self.corp_requests if r["by"] == "viewer"))
+        except Exception:
+            print("STYLES", seen, self.style_requests[-12:], log.read_text()[-3000:]); raise
         finally:
             firefox_exit.close(browser)
 
