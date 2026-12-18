@@ -613,6 +613,9 @@ function restoreScroll() {
     send();
   } else nextRestoreStep();
 }
+const attrKey = (ns, name) => (ns || "") + " " + name;
+// (only a prefixed name or xmlns comes from the mirror with a namespace)
+const mayHaveNamespace = name => name === "xmlns" || name.includes(":");
 function attrs(node, list) {
   watchResource(node);
   if (node.localName === "link" && list.some(([name, value]) =>
@@ -621,11 +624,18 @@ function attrs(node, list) {
   const frameEl = ["iframe", "frame"].includes(node.localName);
   const allowed = list.filter(([name]) => !name.toLowerCase().startsWith("on") && !["srcdoc", "sandbox", "http-equiv"].includes(name.toLowerCase()) &&
     !(frameEl && name.toLowerCase() === "src"));
-  const want = new Set(allowed.map(([name]) => name));
+  // An attribute is its namespace and qualified name: the mirror sends the namespace third for one
+  // that has one (bridge.js attrList, B426), as SVG's xlink:href, which loads nothing without it.
+  const want = new Set(allowed.map(([name, , ns]) => attrKey(ns, name)));
   // (a frame's srcdoc is the viewer's, frameDocument)
   // (a canvas's data-mrt-c2d is the viewer's, canvas2d.js show)
-  for (const name of node.getAttributeNames()) if (!want.has(name) && !(frameEl && name === "srcdoc") && name !== "data-mrt-c2d") node.removeAttribute(name);
-  for (const [name, raw] of allowed) {
+  for (const name of node.getAttributeNames()) {
+    if ((frameEl && name === "srcdoc") || name === "data-mrt-c2d") continue;
+    if (!mayHaveNamespace(name)) { if (!want.has(attrKey(null, name))) node.removeAttribute(name); continue; }
+    // (the name can be on attributes of several namespaces: an older copy's no-namespace one too)
+    for (const attr of Array.from(node.attributes)) if (attr.name === name && !want.has(attrKey(attr.namespaceURI, name))) node.removeAttributeNode(attr);
+  }
+  for (const [name, raw, ns] of allowed) {
     let value = raw;
     if (name === "src" && node.namespaceURI === XHTML && node.localName === "img" && raw.trim()) {
       // Firefox can start an adopted image's request before the new frame's
@@ -635,7 +645,10 @@ function attrs(node, list) {
     }
     if (name === "src" && value.startsWith("blob:") && ["video", "audio"].includes(node.localName)) continue;
     if (["href", "src", "action", "formaction", "xlink:href"].includes(name.toLowerCase()) && /^\s*(javascript|vbscript):/i.test(value)) continue;
-    try { if (node.getAttribute(name) !== value) node.setAttribute(name, value); } catch (_) {}
+    try {
+      if (!ns) { if (node.getAttribute(name) !== value) node.setAttribute(name, value); }
+      else if (node.getAttributeNS(ns, name.slice(name.indexOf(":") + 1)) !== value) node.setAttributeNS(ns, name, value);
+    } catch (_) {}
   }
   if (node.localName === "script") node.setAttribute("type", "application/x-mrt-inert");
 }

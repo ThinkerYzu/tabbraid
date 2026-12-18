@@ -11904,7 +11904,8 @@
   //   ["c", parent, [child, ...]]  the parent's children: an id for a node the tab has, a spec for a
   //                                new one ({i, n: name, s: namespace, a: attributes, c: children,
   //                                r: open shadow root} for an element, {i, t} text, {i, m} comment)
-  //   ["a", id, [[name, value], ...]]  an element's attributes
+  //   ["a", id, [[name, value], ...]]  an element's attributes ([name, value, namespace] for one in a
+  //                                namespace, as SVG's xlink:href: B426)
   //   ["d", id, data]               a text or comment node's data
   //   ["s", id, [rule text, ...]]   the rules of a <style> or <link>'s sheet a script changed
   //   ["adopted-root", id, sheets]  shadow adopted sheets ({text, media, disabled}), also in root specs
@@ -11947,6 +11948,8 @@
   // (none in a worker, which has no DOM)
   const DOM_OWN = typeof Element === "undefined" ? {} : {
     attributeNames: domOwn(Element.prototype, "getAttributeNames"), attribute: domOwn(Element.prototype, "getAttribute"),
+    attributeNode: domOwn(Element.prototype, "getAttributeNode"),
+    attrNamespace: typeof Attr === "undefined" ? null : domOwn(Attr.prototype, "namespaceURI"),
     childNodes: domOwn(Node.prototype, "childNodes"), shadowRoot: domOwn(Element.prototype, "shadowRoot"),
     parentNode: domOwn(Node.prototype, "parentNode"),
     inputValue: domOwn(HTMLInputElement.prototype, "value"), inputChecked: domOwn(HTMLInputElement.prototype, "checked"),
@@ -11976,7 +11979,20 @@
     }
   };
   const isNoscript = node => node.nodeType === 1 && node.localName === "noscript" && node.namespaceURI === XHTML;
-  const attrList = el => domCall(DOM_OWN.attributeNames, el).map(a => [a, domCall(DOM_OWN.attribute, el, a) ?? ""]);
+  // An element's attributes as [qualified name, value], and the namespace third for one that has
+  // one (B426): the copy sets that one with setAttributeNS, or Facebook's SVG <image xlink:href>
+  // avatars get a no-namespace "xlink:href" there and load nothing.
+  //
+  // Only a prefixed name or "xmlns" is looked up (its Attr node), so a plain attribute costs nothing
+  // more. One a script put in a namespace without a prefix (setAttributeNS(ns, "href")) goes as a
+  // plain attribute.
+  const attrList = el => domCall(DOM_OWN.attributeNames, el).map(a => {
+    const v = domCall(DOM_OWN.attribute, el, a) ?? "";
+    if (a !== "xmlns" && !a.includes(":")) return [a, v];
+    const node = domCall(DOM_OWN.attributeNode, el, a);
+    const ns = node ? domCall(DOM_OWN.attrNamespace, node) : null;
+    return ns ? [a, v, ns] : [a, v];
+  });
   // A media element's resource through the API process (HTTP viewer, GAPS B172): the src of a
   // <video>, an <audio> or a <source> in one goes to the viewer as a URL of the viewer service
   // (http_viewer.py /media/<handle>), which loads it with this page's origin and cookie jar; a
@@ -12085,7 +12101,7 @@
       return a;
     }
     const url = mediaResources.url(el, r.url, true);
-    return a.map(([k, v]) => (k === "src" && !r.at ? [k, url] : k === "srcset" && r.at ? [k, v.slice(0, r.at[0]) + url + v.slice(r.at[1])] : [k, v]));
+    return a.map(e => (e[0] === "src" && !r.at ? [e[0], url] : e[0] === "srcset" && r.at ? [e[0], e[1].slice(0, r.at[0]) + url + e[1].slice(r.at[1])] : e));
   }
   // A stylesheet <link> the viewer's copy could not load itself (B410): its browser asks for it as a
   // document of the viewer service's origin, a cross-site request, which a site can refuse (Discord
@@ -12156,7 +12172,7 @@
       r.version = version;
       r.data = rules === "" ? null : "data:text/css;charset=utf-8," + encodeURIComponent(absoluteCSSURLs(rules, r.url));
     }
-    return r.data === null ? a : a.map(([k, v]) => (k === "href" ? [k, r.data] : [k, v]));
+    return r.data === null ? a : a.map(e => (e[0] === "href" ? [e[0], r.data] : e));
   }
   // an element's attributes as the copy has them
   const mirrorAttrs = el => {
@@ -12165,7 +12181,7 @@
     if (el.localName === "img") return imageAttrs(el, a);
     if (el.localName === "link") return styleAttrs(el, a);
     if (!(isMedia(el) || isMediaSource(el))) return a;
-    return a.map(([k, v]) => (k === "src" ? [k, mediaResources.url(el, v)] : [k, v]));
+    return a.map(e => (e[0] === "src" ? [e[0], mediaResources.url(el, e[1])] : e));
   };
   const sheetRules = el => { try { return arrayFrom(el.sheet ? el.sheet.cssRules : [], r => r.cssText); } catch (e) { return []; } };
   // a form control's value and checkedness as JSON (null for other elements), read with the DOM's

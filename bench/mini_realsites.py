@@ -657,12 +657,17 @@ const XHTML = "http://www.w3.org/1999/xhtml";
 // (a media element's blob: src names the runtime's MediaSource, nothing in the tab: the tab's
 // element gets its own, MEDIA_SETUP's attach)
 const isMedia = el => el.namespaceURI === XHTML && (el.localName === "video" || el.localName === "audio");
+// (an attribute in a namespace, as SVG's xlink:href, comes with it third: B426)
 const setAttrs = (el, attrs) => {
-  const want = new Set(attrs.map(a => a[0]));
-  for (const name of el.getAttributeNames()) if (!want.has(name)) el.removeAttribute(name);
-  for (const [name, value] of attrs) {
+  const key = (ns, name) => (ns || "") + " " + name;
+  const want = new Set(attrs.map(([name, , ns]) => key(ns, name)));
+  for (const attr of Array.from(el.attributes)) if (!want.has(key(attr.namespaceURI, attr.name))) el.removeAttributeNode(attr);
+  for (const [name, value, ns] of attrs) {
     if (name === "src" && value.startsWith("blob:") && isMedia(el)) continue;
-    try { if (el.getAttribute(name) !== value) el.setAttribute(name, value); } catch (e) {}
+    try {
+      if (!ns) { if (el.getAttribute(name) !== value) el.setAttribute(name, value); }
+      else if (el.getAttributeNS(ns, name.slice(name.indexOf(":") + 1)) !== value) el.setAttributeNS(ns, name, value);
+    } catch (e) {}
   }
 };
 const kidsOf = node => (node.localName === "template" && node.namespaceURI === XHTML ? node.content : node);

@@ -1854,7 +1854,7 @@ class Runtime(unittest.TestCase):
                         return
                     data = (HERE / "http-viewer" / "corp-image.png").read_bytes()
                     self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Cache-Control", "no-store")
-                    if query != "plain":
+                    if not query.startswith("plain"):
                         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                     self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
                     return
@@ -1939,6 +1939,8 @@ class Runtime(unittest.TestCase):
             page = "shadow-adopted.html"
         if self._testMethodName == "test_browser_template_namespaces":
             page = "template-namespaces.html"
+        if self._testMethodName == "test_browser_xlink_image":
+            page = "xlink-image.html"
         if self._testMethodName == "test_browser_slow_fetch":
             page = "slow-fetch.html"
         if self._testMethodName in ("test_browser_slow_image", "test_browser_detached_image"):
@@ -5726,6 +5728,37 @@ class Runtime(unittest.TestCase):
               return [html?.content?.firstElementChild?.textContent,
                       foreign?.namespaceURI, foreign?.firstElementChild?.localName];"""
             self.until(lambda: browser.execute_script(probe) == ["inert", "http://www.w3.org/2000/svg", "rect"])
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_xlink_image(self):
+        """GAPS B426: the copy keeps an attribute's namespace, so an SVG <image xlink:href> (parsed,
+        set by script with setAttributeNS, changed later) has its href and loads; a removed one goes."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            probe = """const XLINK = "http://www.w3.org/1999/xlink";
+              if (document.title !== "changed") return null;
+              return ["parsed", "scripted"].map(id => {
+                const image = document.getElementById(id);
+                return image && [image.href.baseVal, image.getAttributeNS(XLINK, "href") !== null,
+                  Array.from(image.attributes, a => [a.namespaceURI, a.name]).filter(([, n]) => n.startsWith("xlink:"))];
+              });"""
+            xlink = "http://www.w3.org/1999/xlink"
+            expected = [["corp-image.png?plain-xlink-changed", True, [[xlink, "xlink:href"]]],
+                        ["corp-image.png?plain-xlink-scripted", True, [[xlink, "xlink:href"]]]]
+            self.until(lambda: browser.execute_script(probe) == expected)
+            # the copy's Firefox asked for both images itself
+            viewer_asked = lambda: {r["query"] for r in self.corp_requests if r["by"] == "viewer"}
+            self.until(lambda: {"plain-xlink-changed", "plain-xlink-scripted"} <= viewer_asked())
         finally:
             firefox_exit.close(browser)
 

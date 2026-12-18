@@ -1,0 +1,23 @@
+<!doctype html>
+<title>SVG images by XLink href</title>
+<!-- B426: an SVG <image>'s xlink:href, as Facebook draws its avatars, parsed and set by script -->
+<svg id="avatars" width="200" height="50">
+  <image id="parsed" xlink:href="corp-image.png?plain-xlink-parsed" width="60" height="40"/>
+</svg>
+<script>
+const XLINK = "http://www.w3.org/1999/xlink";
+const image = document.createElementNS("http://www.w3.org/2000/svg", "image");
+image.id = "scripted";
+image.setAttribute("x", "70");
+image.setAttribute("width", "60");
+image.setAttribute("height", "40");
+image.setAttributeNS(XLINK, "xlink:href", "corp-image.png?plain-xlink-scripted");
+image.setAttributeNS(XLINK, "xlink:title", "gone later");
+document.getElementById("avatars").appendChild(image);
+// (later changes go to the copy as attribute updates)
+setTimeout(() => {
+  document.getElementById("parsed").setAttributeNS(XLINK, "xlink:href", "corp-image.png?plain-xlink-changed");
+  image.removeAttributeNS(XLINK, "title");
+  document.title = "changed";
+}, 300);
+</script>
