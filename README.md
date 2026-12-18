@@ -158,6 +158,8 @@ New windows, downloads, nested frame rendering, 2D canvas pixels, camera/microph
 
 Google search follows startup redirects, and isolated result-click/Back trials pass. Searches can still reach Google's unusual-traffic check, whose CAPTCHA requires nested-frame display that the viewer does not yet support. See [Google Search](docs/viewer.md#google-search) for the tested behavior and remaining limitations.
 
+Discord channel browsing and plain-text message sending have been verified in the standalone viewer. [Discord setup and tested behavior](docs/viewer.md#discord)
+
 ## Tests and further reading
 
 Recorded-data benchmark checks are disabled by default. To use them, record your own inputs and opt in as described in [measurement tools](docs/measurements.md). The standard Rust tests do not read recorded benchmark data.

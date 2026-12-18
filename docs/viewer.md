@@ -259,6 +259,20 @@ The viewer also honors the document's `<base href>` when resolving links. In a s
 
 If your viewer service started before these fixes were built, stop the launcher and start it again from the rebuilt checkout. [Build instructions](build.md)
 
+### Discord
+
+From a current source build, open Discord in the standalone viewer:
+
+```sh
+python3 tools/view.py https://discord.com/login
+```
+
+In a signed-in test session, the viewer matched Firefox for opening servers and channels, reading and scrolling through message history, switching servers, and returning to Friends. A plain-text message sent with **Enter** in a test channel cleared the composer and appeared exactly once when the channel was reopened in Firefox. The editor uses `InputEvent.getTargetRanges()` to keep its internal text in sync with the displayed composer.
+
+Discord opened without its red message display engine warning in four read-only checks after adding WebAssembly streaming and Cache Storage support. In a separate startup comparison, the median time to a usable signed-in home was 11.1 to 12.1 seconds in the viewer across cold and warm runs, compared with 4.6 to 4.9 seconds in Firefox. The first **Synchronizing** interval took 5.1 to 5.4 seconds in the viewer.
+
+Rebuild and restart an older viewer service to load these changes. [Build instructions](build.md)
+
 ### CSS transition completion
 
 Pages waiting for a CSS transition can proceed when its duration and delay expire. For example, submitting an email on the Gmail sign-in page removes its loading overlay and exposes the password screen. That check ended at the password screen.
