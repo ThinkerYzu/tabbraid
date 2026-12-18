@@ -664,6 +664,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js mediaQueryStates", "objects"),
     ("bridge.js fontSets", "nodes"),
     ("bridge.js fontSetDocuments", "objects"),
+    // (task 4881e) the faces a set holds, by set; a FontFace's state (its status, descriptors, the
+    // reason its `loaded` rejects with, `loaded` and, while that is pending, its resolving functions)
+    ("bridge.js fontSetFaces", "objects"),
+    ("bridge.js fontFaceStates", "objects"),
     // (task cdad1) the 2d canvas (canvas2d.js): a canvas's context (WebGL's are refused with their
     // own objects), a context's state (its canvas, attributes, transform, saved states; the journal
     // and pending commands, empty without an HTTP viewer), ImageData's size and pixels, a Path2D's
@@ -839,6 +843,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // (task cdad1) EventTargets whose state is in bridge.js's mediaQueryStates and fontSets
     ("MediaQueryList", "save"),
     ("FontFaceSet", "save"),
+    // (task 4881e) its state is in bridge.js's fontFaceStates
+    ("FontFace", "save"),
     // (task cdad1) bridge.js's stub, which keeps no state (it gets no entries)
     ("PerformanceObserver", "save"),
     // (task cdad1) media data kept in own properties: a media element's TimeRanges, its text tracks

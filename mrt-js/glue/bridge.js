@@ -4603,16 +4603,188 @@
   if (!isWorker) getter(Document.prototype, "scrollingElement", function () {
     return this.compatMode === "BackCompat" ? this.body : this.documentElement;
   });
-  // document.fonts: a FontFaceSet (Gecko's layout/style/FontFaceSet.cpp), reduced: no faces, every
-  // font loaded. [SameObject]: one per document, in fontSets (task cdad1; it was a new plain object
-  // per read). Each set keeps its document (FontFaceSet::mDocument, fontSetDocuments): a document's
-  // reflector is not kept alive by a WeakMap entry, so a page that holds the set keeps the entry.
+  // document.fonts: a FontFaceSet (Gecko's layout/style/FontFaceSet.cpp), reduced: every font
+  // loaded, no load events. [SameObject]: one per document, in fontSets (task cdad1; it was a new
+  // plain object per read). Each set keeps its document (FontFaceSet::mDocument, fontSetDocuments): a
+  // document's reflector is not kept alive by a WeakMap entry, so a page that holds the set keeps the
+  // entry. The faces the page added are its own, in fontSetFaces (task 4881e: Outlook's boot adds
+  // its icon fonts).
   // (The tables are at this file's top level, where a checkpoint's walk of the runtime's state finds
   // them: nothing it walks closes over the block below.)
   const fontSets = new WeakMap();
   const fontSetDocuments = new WeakMap();
+  const fontSetFaces = new WeakMap();
   let fontSetMaking = false;
+  // A FontFace's state, by face (Gecko's FontFaceImpl): status ("unloaded", "loading", "loaded",
+  // "error"), source ("url" or "buffer"), its descriptors as Stylo serialized them (`desc`, by
+  // descriptor name; none set after a failed construction), the reason `loaded` rejects with (a
+  // DOMException's name and message, or null), `loaded` once the page asked for it and, while it is
+  // pending, its resolving functions (`settle`).
+  const fontFaceStates = new WeakMap();
   if (!isWorker) {
+    // The constructor's descriptors, in the order Gecko's FontFaceImpl::SetDescriptors parses them:
+    // the dictionary member, the @font-face descriptor, the member's default (FontFace.webidl).
+    // (`variant` is read, then ignored, as Gecko does until it supports font-variant: bug 1055385)
+    const FONT_FACE_DESCRIPTORS = [
+      ["style", "font-style", "normal"], ["weight", "font-weight", "normal"], ["stretch", "font-stretch", "normal"],
+      ["unicodeRange", "unicode-range", "U+0-10FFFF"], ["featureSettings", "font-feature-settings", "normal"],
+      ["variationSettings", "font-variation-settings", "normal"], ["display", "font-display", "auto"],
+      ["ascentOverride", "ascent-override", "normal"], ["descentOverride", "descent-override", "normal"],
+      ["lineGapOverride", "line-gap-override", "normal"], ["sizeAdjust", "size-adjust", "100%"],
+    ];
+    // Stylo's parse and serialization of one descriptor (host.rs mrt_style_op 10), or null when it
+    // does not parse. A family that is not a <family-name> is tried again as a quoted string, as
+    // Gecko's FontFaceImpl::SetDescriptor does ("Font Awesome 5" and "a/b" are families).
+    const parseFontDescriptor = (name, value) => {
+      const text = __mrtStyle(10, "", name, value, false);
+      if (text !== null || name !== "font-family") return text;
+      return __mrtStyle(10, "", name, '"' + value.replace(/[\\"]/g, c => "\\" + c).replace(/\n/g, "\\a ") + '"', false);
+    };
+    // Font data as Gecko's font sanitizer (OTS) would take it, reduced to its header: an OpenType or
+    // TrueType font, a collection, WOFF or WOFF2, long enough for that header. Gecko rejects more
+    // (a damaged table), which a face here then reports loaded.
+    const FONT_DATA_TAGS = [[0x00010000, 12], [0x4f54544f, 12], [0x74727565, 12], [0x74746366, 12], [0x774f4646, 44], [0x774f4632, 48]];
+    const isFontData = bytes => {
+      if (bytes.length < 4) return false;
+      const tag = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+      return FONT_DATA_TAGS.some(([t, length]) => t === tag && bytes.length >= length);
+    };
+    const fontDescriptorError = (name, value) => new DOMException(`Invalid font descriptor ${name}: ${value}`, "SyntaxError");
+    // FontFaceImpl::SetStatus: never backwards; a face's `loaded` settles when it ends loaded or in
+    // error (UpdateOwnerPromiseSync)
+    const setFontFaceStatus = (face, st, status) => {
+      if (FONT_STATUS_ORDER[status] <= FONT_STATUS_ORDER[st.status]) return;
+      st.status = status;
+      if (status === "error" && !st.rejection) {
+        st.rejection = st.source === "buffer" ? ["SyntaxError", "Invalid source buffer"] : ["NetworkError", ""];
+      }
+      settleFontFaceLoaded(face, st);
+    };
+    const FONT_STATUS_ORDER = { unloaded: 0, loading: 1, loaded: 2, error: 3 };
+    const settleFontFaceLoaded = (face, st) => {
+      const settle = st.settle;
+      if (!settle) return;
+      if (st.status === "loaded") settle.resolve(face);
+      else if (st.status === "error" && st.rejection) settle.reject(new DOMException(st.rejection[1], st.rejection[0]));
+      else return;
+      st.settle = null;
+    };
+    // FontFaceImpl::DoLoad: loading, then loaded. The runtime has no web fonts (its text uses the
+    // system's), so nothing is fetched and every load succeeds, a step later as a page sees it.
+    const loadFontFace = (face, st) => {
+      setFontFaceStatus(face, st, "loading");
+      promiseResolve().then(() => setFontFaceStatus(face, st, "loaded"));
+    };
+    // FontFace::EnsurePromise: `loaded` is made when the page first asks, settled as the face is
+    // (a rejection kept until then, as mLoadedRejection, so nobody's promise rejects unhandled)
+    const fontFaceLoaded = (face, st) => {
+      if (!st.loaded) {
+        let resolve, reject;
+        st.loaded = new Promise((res, rej) => { resolve = res; reject = rej; });
+        st.settle = { resolve, reject };
+        settleFontFaceLoaded(face, st);
+      }
+      return st.loaded;
+    };
+    const fontFaceState = (face, member) => {
+      const st = fontFaceStates.get(face);
+      if (!st) throw new TypeError(`'${member}' called on an object that does not implement interface FontFace.`);
+      return st;
+    };
+    // The CSS Font Loading module's FontFace (Gecko's layout/style/FontFace.cpp and FontFaceImpl.cpp,
+    // task 4881e, B318's part a page's boot needs): the descriptors parsed and serialized by Stylo as
+    // Gecko's are, a source that is a src descriptor (url() and local()) or font data. One that does
+    // not parse makes the face's status "error" and `loaded` reject with a SyntaxError.
+    class FontFace {
+      constructor(family, source, descriptors = undefined) {
+        if (arguments.length < 2) {
+          throw new TypeError(`FontFace constructor: At least 2 arguments required, but only ${arguments.length} passed`);
+        }
+        family = String(family);
+        const buffer = source instanceof ArrayBuffer || ArrayBuffer.isView(source);
+        if (buffer) source = ArrayBuffer.isView(source) ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength) : new Uint8Array(source);
+        if (!buffer) source = String(source);
+        if (descriptors !== undefined && descriptors !== null && typeof descriptors !== "object" && typeof descriptors !== "function") {
+          throw new TypeError("FontFace constructor: Value can't be converted to a dictionary.");
+        }
+        // (a dictionary's members are read in name order: Web IDL)
+        const given = {};
+        for (const member of ["ascentOverride", "descentOverride", "display", "featureSettings", "lineGapOverride",
+          "sizeAdjust", "stretch", "style", "unicodeRange", "variant", "variationSettings", "weight"]) {
+          const v = descriptors == null ? undefined : descriptors[member];
+          if (v !== undefined) given[member] = String(v);
+        }
+        const st = { status: "unloaded", source: buffer ? "buffer" : "url", desc: {}, rejection: null, loaded: null, settle: null };
+        fontFaceStates.set(this, st);
+        brand(this, FontFace);
+        const desc = {};
+        let failed = null;
+        for (const [name, value] of [["font-family", family],
+          ...FONT_FACE_DESCRIPTORS.map(([member, name, initial]) => [name, member in given ? given[member] : initial])]) {
+          const text = parseFontDescriptor(name, value);
+          if (text === null) { failed = [name, value]; break; }
+          desc[name] = text;
+        }
+        if (failed) {
+          // (none of the descriptors is set: FontFaceImpl::SetDescriptors)
+          st.rejection = ["SyntaxError", fontDescriptorError(...failed).message];
+          setFontFaceStatus(this, st, "error");
+          return;
+        }
+        st.desc = desc;
+        if (buffer) {
+          // (Gecko reads the data at once: FontFaceImpl::InitializeSourceBuffer's DoLoad)
+          setFontFaceStatus(this, st, "loading");
+          setFontFaceStatus(this, st, isFontData(source) ? "loaded" : "error");
+          return;
+        }
+        const src = parseFontDescriptor("src", source);
+        if (src === null) {
+          st.rejection = ["SyntaxError", "Invalid source url " + source];
+          setFontFaceStatus(this, st, "error");
+          return;
+        }
+        desc.src = src;
+      }
+      get status() { return fontFaceState(this, "status").status; }
+      get loaded() { return fontFaceLoaded(this, fontFaceState(this, "loaded")); }
+      load() {
+        const st = fontFaceState(this, "load");
+        // (a face made from data, or one already loading or done, is left as it is: FontFaceImpl::Load)
+        if (st.source !== "buffer" && st.status === "unloaded") loadFontFace(this, st);
+        return fontFaceLoaded(this, st);
+      }
+      get family() { return fontFaceState(this, "family").desc["font-family"] ?? ""; }
+      set family(v) { setFontFaceDescriptor(this, "family", "font-family", v); }
+      // font-variant is not supported (FontFaceImpl::GetVariant, SetVariant)
+      get variant() { fontFaceState(this, "variant"); return "normal"; }
+      set variant(v) { fontFaceState(this, "variant"); String(v); }
+    }
+    const setFontFaceDescriptor = (face, member, name, value) => {
+      const st = fontFaceState(face, member);
+      value = String(value);
+      const text = parseFontDescriptor(name, value);
+      if (text === null) throw new DOMException(`FontFace.${member} setter: ` + fontDescriptorError(name, value).message, "SyntaxError");
+      st.desc[name] = text;
+    };
+    // the other descriptors' attributes, in FontFace.webidl's order after family; a missing one reads
+    // as its default (FontFaceImpl::GetDesc)
+    for (const [member, name] of FONT_FACE_DESCRIPTORS) {
+      const fallback = member === "unicodeRange" ? "U+0-10FFFF" : member === "display" ? "auto" : "normal";
+      objectDefineProperty(FontFace.prototype, member, {
+        get: defineOwn(function () { return fontFaceState(this, member).desc[name] ?? fallback; }, "name", { value: "get " + member }),
+        set: defineOwn(function (v) { setFontFaceDescriptor(this, member, name, v); }, "name", { value: "set " + member }),
+        enumerable: true, configurable: true,
+      });
+    }
+    defineOwn(FontFace.prototype, Symbol.toStringTag, { value: "FontFace", configurable: true });
+    define(global, "FontFace", FontFace);
+    const isFontFace = v => v !== null && typeof v === "object" && fontFaceStates.has(v);
+    const facesOf = set => {
+      let faces = fontSetFaces.get(set);
+      if (faces === undefined) { faces = new Set(); fontSetFaces.set(set, faces); }
+      return faces;
+    };
     // (its members' receiver checks are guardInterface's: GUARDED_INTERFACES)
     class FontFaceSet extends global.EventTarget {
       constructor() {
@@ -4622,15 +4794,34 @@
       }
       get ready() { return promiseResolve(this); }
       get status() { return "loaded"; }
-      get size() { return 0; }
+      get size() { return facesOf(this).size; }
       check() { return true; }
       load() { return promiseResolve([]); }
-      add() { return this; }
-      has() { return false; }
-      delete() { return false; }
-      clear() {}
-      forEach() {}
+      // setlike<FontFace>: the faces the page added, in the order added (FontFaceSet::Add, Delete,
+      // Clear, Has). Gecko's add returns nothing (FontFaceSet.webidl), where the spec's returns the set.
+      add(font) {
+        if (!isFontFace(font)) throw new TypeError("FontFaceSet.add: Argument 1 does not implement interface FontFace.");
+        facesOf(this).add(font);
+      }
+      has(font) {
+        if (!isFontFace(font)) throw new TypeError("FontFaceSet.has: Argument 1 does not implement interface FontFace.");
+        return facesOf(this).has(font);
+      }
+      delete(font) {
+        if (!isFontFace(font)) throw new TypeError("FontFaceSet.delete: Argument 1 does not implement interface FontFace.");
+        return facesOf(this).delete(font);
+      }
+      clear() { facesOf(this).clear(); }
+      forEach(callback, thisArg = undefined) {
+        if (typeof callback !== "function") throw new TypeError("FontFaceSet.forEach: Argument 1 is not callable.");
+        for (const face of [...facesOf(this)]) reflectApply(callback, thisArg, [face, face, this]);
+      }
+      entries() { return facesOf(this).entries(); }
+      values() { return facesOf(this).values(); }
     }
+    // (keys and @@iterator are values, one function: Web IDL's setlike)
+    defineOwn(FontFaceSet.prototype, "keys", { value: FontFaceSet.prototype.values, writable: true, configurable: true });
+    defineOwn(FontFaceSet.prototype, Symbol.iterator, { value: FontFaceSet.prototype.values, writable: true, configurable: true });
     global.__mrt.defineEventHandlers(FontFaceSet.prototype, ["onloading", "onloadingdone", "onloadingerror"]);
     defineOwn(FontFaceSet.prototype, Symbol.toStringTag, { value: "FontFaceSet", configurable: true });
     define(global, "FontFaceSet", FontFaceSet);
@@ -15086,7 +15277,7 @@
     "BroadcastChannel", "Location", "Navigator", "CSSRule", "CSSGroupingRule", "CSSConditionRule", "CSSMediaRule", "CSSSupportsRule",
     "CSSContainerRule", "CSSLayerBlockRule", "CSSStyleRule", "CSSImportRule", "CSSNamespaceRule", "CSSKeyframesRule",
     "CSSKeyframeRule", "CSSPageRule", "CSSScopeRule", "CSSStartingStyleRule", "CSSRuleList", "StyleSheet", "CSSStyleSheet",
-    "Crypto", "DOMStringList", "FileReader", "FontFaceSet", "FormData", "Headers",
+    "Crypto", "DOMStringList", "FileReader", "FontFace", "FontFaceSet", "FormData", "Headers",
     "IDBCursor", "IDBCursorWithValue", "IDBDatabase", "IDBFactory", "IDBIndex", "IDBKeyRange", "IDBObjectStore", "IDBRequest",
     "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaList", "MediaQueryList", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",
     "PerformanceObserver", "PermissionStatus", "Plugin", "PluginArray", "Request", "Response",

@@ -594,6 +594,101 @@ fetch("/fragment-redirect.html").then(response => {
         lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
         self.assertEqual(lines, ["#result=sample", ""])
 
+    def test_font_face(self):
+        # Outlook's boot (task 4881e) makes FontFaces for its icon fonts, adds them to document.fonts
+        # and loads them. Expected: Firefox 153 running the same script (font.ttf a real font).
+        font = next((p for p in (Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                                 Path("/System/Library/Fonts/Supplemental/Arial.ttf")) if p.exists()), None)
+        if font is None:
+            self.skipTest("no system font to load from data")
+        (self.root / "font.ttf").write_bytes(font.read_bytes())
+        (self.root / "font-face.html").write_text("<!doctype html><script>\n" + '''(async () => {
+const log = window.__log = [];
+const desc = f => [f.family, f.style, f.weight, f.stretch, f.unicodeRange, f.variant, f.featureSettings, f.variationSettings, f.display, f.ascentOverride, f.descentOverride, f.lineGapOverride, f.sizeAdjust].join("|");
+const err = e => e && (e.name + ": " + e.message);
+log.push(["typeof", typeof FontFace, FontFace.length, String(Object.prototype.toString.call(FontFace.prototype))]);
+try { FontFace("a", "url(x)"); } catch (e) { log.push(["call", e.constructor.name]); }
+try { new FontFace("a"); } catch (e) { log.push(["one-arg", e.constructor.name]); }
+const a = new FontFace("Outlook Icons", 'local("No Such Font"), url(font.ttf)', { weight: "bold", style: "normal" });
+log.push(["a", a.status, desc(a)]);
+const b = new FontFace("My Font", "url(y.woff2) format('woff2')", { weight: "100 400", style: "oblique 10deg 20deg", stretch: "condensed", unicodeRange: "U+0-7F, U+100", display: "swap", sizeAdjust: "90%", featureSettings: '"liga" 0' });
+log.push(["b", b.status, desc(b)]);
+const c = new FontFace("x", "url(z)", { weight: "heavy" });
+log.push(["c", c.status, desc(c)]);
+await c.loaded.then(() => log.push(["c-loaded", "resolved"]), e => log.push(["c-loaded", err(e)]));
+const d = new FontFace("x", "not a url(");
+log.push(["d", d.status, desc(d)]);
+await d.load().then(() => log.push(["d-load", "resolved"]), e => log.push(["d-load", err(e)]));
+const e1 = new FontFace("a/b", "url(q)");
+log.push(["e1", e1.status, e1.family]);
+try { a.weight = "nope"; } catch (e) { log.push(["set-bad", err(e)]); }
+a.weight = "300"; a.variant = "small-caps";
+log.push(["set-good", a.weight, a.variant]);
+const p = a.load();
+log.push(["load-sync", a.status, p === a.loaded, p === a.load()]);
+const v = await p;
+log.push(["load-done", a.status, v === a]);
+const bytes = await (await fetch("font.ttf")).arrayBuffer();
+const buf = new FontFace("buf", bytes);
+log.push(["buffer", buf.status, buf.load() === buf.loaded]);
+await buf.loaded;
+log.push(["buffer-done", buf.status]);
+const junk = new FontFace("junk", new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+log.push(["junk", junk.status]);
+await junk.loaded.then(() => log.push(["junk-loaded", "resolved"]), e => log.push(["junk-loaded", err(e)]));
+const empty = new FontFace("empty", new ArrayBuffer(0));
+log.push(["empty", empty.status]);
+const fonts = document.fonts;
+log.push(["set0", fonts.size, fonts.has(a)]);
+const added = fonts.add(a);
+log.push(["add-result", Object.prototype.toString.call(added), added === document.fonts, added === fonts]);
+fonts.delete(a);
+log.push(["add", fonts.add(a) === fonts, fonts.add(b) === fonts, fonts.add(a) === fonts, fonts.size, fonts.has(a)]);
+const seen = []; fonts.forEach((x, y, s) => seen.push(x.family + (x === y) + (s === fonts)));
+log.push(["forEach", seen.join(",")]);
+log.push(["iter", [...fonts].map(f => f.family).join(","), FontFaceSet.prototype.keys === FontFaceSet.prototype.values, FontFaceSet.prototype[Symbol.iterator] === FontFaceSet.prototype.values]);
+try { fonts.add({}); } catch (e) { log.push(["add-bad", e.constructor.name]); }
+log.push(["delete", fonts.delete(a), fonts.delete(a), fonts.size]);
+fonts.clear();
+log.push(["clear", fonts.size]);
+await FontFace.prototype.load.call({}).then(() => log.push(["guard", "resolved"]), e => log.push(["guard", e.constructor.name]));
+})();
+''' + "</script>")
+        result, data = self.run_page("font-face")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "font-face.log").read_text()
+        lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+        self.assertEqual(lines, [
+            ["typeof", "function", 2, "[object FontFace]"],
+            ["call", "TypeError"],
+            ["one-arg", "TypeError"],
+            ["a", "unloaded", "Outlook Icons|normal|bold|normal|U+0-10FFFF|normal|normal|normal|auto|normal|normal|normal|100%"],
+            ["b", "unloaded", "My Font|oblique 10deg 20deg|100 400|condensed|U+0-7F, U+100|normal|\"liga\" 0|normal|swap|normal|normal|normal|90%"],
+            ["c", "error", "|normal|normal|normal|U+0-10FFFF|normal|normal|normal|auto|normal|normal|normal|normal"],
+            ["c-loaded", "SyntaxError: Invalid font descriptor font-weight: heavy"],
+            ["d", "error", "x|normal|normal|normal|U+0-10FFFF|normal|normal|normal|auto|normal|normal|normal|100%"],
+            ["d-load", "SyntaxError: Invalid source url not a url("],
+            ["e1", "unloaded", "\"a/b\""],
+            ["set-bad", "SyntaxError: FontFace.weight setter: Invalid font descriptor font-weight: nope"],
+            ["set-good", "300", "normal"],
+            ["load-sync", "loading", True, True],
+            ["load-done", "loaded", True],
+            ["buffer", "loaded", True],
+            ["buffer-done", "loaded"],
+            ["junk", "error"],
+            ["junk-loaded", "SyntaxError: Invalid source buffer"],
+            ["empty", "error"],
+            ["set0", 0, False],
+            ["add-result", "[object Undefined]", False, False],
+            ["add", False, False, False, 2, True],
+            ["forEach", "Outlook Iconstruetrue,My Fonttruetrue"],
+            ["iter", "Outlook Icons,My Font", True, True],
+            ["add-bad", "TypeError"],
+            ["delete", True, False, 1],
+            ["clear", 0],
+            ["guard", "TypeError"],
+        ])
+
     def test_explicit_environment_override(self):
         env = self.environment_output("environment", API_ENV=str(self.recording))
         self.assertEqual(env["ua"], "mrt-test")

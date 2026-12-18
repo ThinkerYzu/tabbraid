@@ -151,6 +151,37 @@ pub fn supports_condition(condition: &str) -> bool {
     cond.eval(&context)
 }
 
+/// A FontFace's descriptor, as Gecko's FontFaceImpl::SetDescriptor and GetDesc go through Stylo
+/// (Servo_FontFaceRule_SetDescriptor, then Servo_FontFaceRule_GetDescriptorCssText): `value`
+/// parsed whole as the `@font-face` descriptor `name` (`font-family`, `src`, `font-style`, ...),
+/// in no-quirks mode as an author rule. Its serialization, or None when it does not parse (the
+/// FontFace's SyntaxError) or `name` is no descriptor.
+pub fn font_face_descriptor(name: &str, value: &str) -> Option<String> {
+    crate::ensure_prefs();
+    use style::font_face::{DescriptorId, Descriptors};
+    use style::parser::ParserContext;
+    let url_data = url_data();
+    let context = ParserContext::new(
+        Origin::Author,
+        &url_data,
+        Some(CssRuleType::FontFace),
+        ParsingMode::DEFAULT,
+        style::context::QuirksMode::NoQuirks,
+        /* namespaces = */ Default::default(),
+        None,
+        None,
+        /* attr_taint */ Default::default(),
+    );
+    // (the descriptor's name, with its aliases: font-stretch is font-width)
+    let id = cssparser::Parser::new(name).parse_entirely(DescriptorId::parse).ok()?;
+    let mut descriptors = Descriptors::default();
+    let mut input = cssparser::Parser::new(value);
+    descriptors.set(id, &context, &mut input).ok()?;
+    let mut text = String::new();
+    descriptors.get(id, &mut text).ok()?;
+    Some(text)
+}
+
 // ---- style sheets and their rules (CSSStyleSheet, CSSRuleList, CSSRule) ----
 
 use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard, ToCssWithGuard};

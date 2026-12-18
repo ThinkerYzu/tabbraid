@@ -3544,9 +3544,10 @@ extern "C" fn mrt_dom_set_ce_state(h: *mut c_void, id: u32, state: i32) {
 /// nsDOMCSSDeclaration): `op` 0 getPropertyValue, 1 getPropertyPriority, 2 setProperty, 3
 /// removeProperty, 4 cssText, 5 length, 6 item (`value` is the index), 7 whether `name` is a CSS
 /// property ("1" or ""), 8 `CSS.supports(name, value)`, 9 `CSS.supports(css)` as a condition (both
-/// "1" or ""). The result string goes to `out`. For 2 and 3 it is the attribute's new
-/// text, and the return is 0 when nothing changed (the caller reads the old value first with 0);
-/// every other op returns 1.
+/// "1" or ""), 10 the `@font-face` descriptor `name` parsed from `value` and serialized (a
+/// FontFace's, cssom::font_face_descriptor). The result string goes to `out`. For 2 and 3 it is the
+/// attribute's new text, and the return is 0 when nothing changed (the caller reads the old value
+/// first with 0); for 10 it is 0 when `value` does not parse; every other op returns 1.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_style_op(
     h: *mut c_void,
@@ -3582,6 +3583,10 @@ extern "C" fn mrt_style_op(
         7 => (if cssom::is_property(name) { "1" } else { "" }.to_string(), 1),
         8 => (if cssom::supports_declaration(name, value) { "1" } else { "" }.to_string(), 1),
         9 => (if cssom::supports_condition(css) { "1" } else { "" }.to_string(), 1),
+        10 => match cssom::font_face_descriptor(name, value) {
+            Some(text) => (text, 1),
+            None => (String::new(), 0),
+        },
         _ => (String::new(), 0),
     };
     h.give(result, out, out_len);

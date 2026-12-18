@@ -65,6 +65,14 @@
   if (m.fonts !== document.fonts) fail("document.fonts identity");
   if (!(m.fonts instanceof FontFaceSet) || m.fonts.status !== "loaded") fail("FontFaceSet");
   if (m.fontsCheck !== document.fonts.check || m.fontsCheck.call(m.fonts, "1em serif") !== true) fail("FontFaceSet check");
+  // (task 4881e)
+  const faces = [...document.fonts];
+  if (faces.length !== 2 || faces[0] !== fx.loadedFace || faces[1] !== fx.idleFace || document.fonts.size !== 2 ||
+      !document.fonts.has(fx.idleFace) || document.fonts.has(fx.badFace)) fail("FontFaceSet faces");
+  if (!(fx.loadedFace instanceof FontFace) || fx.loadedFace.status !== "loaded" || fx.loadedFace.family !== "Kept Face" ||
+      fx.loadedFace.weight !== "bold" || fx.loadedFace.loaded !== fx.loadedFace.load()) fail("FontFace loaded");
+  if (fx.idleFace.status !== "unloaded" || fx.idleFace.family !== "Idle" || fx.badFace.status !== "error" ||
+      fx.badFace.family !== "" || fx.badFace.style !== "normal") fail("FontFace status");
   if (!(fx.mql instanceof MediaQueryList) || fx.mql.media !== "(min-width: 1px)" || fx.mql.matches !== true || matchMedia("print").matches) fail("MediaQueryList");
   if (typeof fx.mql.onchange !== "function" || fx.mqlLog.length) fail("MediaQueryList handler");
   const entries = performance.getEntries().map(e => e.name + ":" + e.entryType + ":" + e.startTime + ":" + e.duration).join();
