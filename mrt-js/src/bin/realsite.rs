@@ -936,6 +936,12 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         Some(flags) => DocumentParser::new_xml(&html, flags | mrt_js::mrt_style::mrt_dom::DOC_XML_INTERFACE, &url),
         None => DocumentParser::new(&html),
     };
+    // the loads an HTML document's source asks for, fetched ahead and together as Firefox's
+    // speculative parser fetches them (bridge.js prefetchParsed, B415)
+    let preloads = match content_type.as_deref().and_then(mrt_js::mrt_style::mrt_dom::xml_document_flags) {
+        Some(_) => Vec::new(),
+        None => mrt_js::preload_scan::scan(&html),
+    };
     drop(html);
     steps.push(step("parser_started"));
     // the document's encoding, and a +xml type that the CT_* bits record as application/xml
@@ -977,6 +983,9 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         }
         if let Some(parser) = parser {
             page.begin_parse(parser);
+        }
+        if !preloads.is_empty() {
+            page.eval(&format!("__mrt.prefetchParsed({})", serde_json::Value::Array(preloads)), "driver");
         }
         // the missing-API log only for a measurement run (bench/mini_realsites.py): its proxies sit in the
         // prototype chains, after EventTarget.prototype and navigator, where a script sees them (GAPS B141)

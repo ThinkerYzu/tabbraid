@@ -4178,6 +4178,9 @@
     // the imports one module asked for, [[url, type], ...], before they are fetched one by one
     // (mrt_js.cpp LoadImportGroup): bridge.js starts their fetches together; nothing here
     prefetchModules() {},
+    // the scripts and stylesheets the document's source asks for, before it is parsed (realsite.rs):
+    // bridge.js starts their fetches together; nothing here
+    prefetchParsed() {},
     readDataURL,
     mimeTypeMatches,
     runModuleScript,

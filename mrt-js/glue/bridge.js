@@ -2285,18 +2285,23 @@
       if (r && r.job) modulePrefetches.set(key, r.job);
     }
   };
-  // The prefetched answer for a module, waited for (each poll blocks up to 20 ms in the API process);
-  // undefined when there is none or its job failed, and the module is fetched as before.
-  const takeModulePrefetch = (url, moduleType) => {
-    const key = moduleType + " " + url, id = modulePrefetches.get(key);
-    if (id === undefined) return undefined;
-    modulePrefetches.delete(key);
+  // The answer of live fetch job `id`, waited for (each poll blocks up to 20 ms in the API process);
+  // undefined when its job failed.
+  const waitForJob = id => {
     try {
       for (;;) {
         const r = bridge("fetch", { call: "poll", id, wait: 20 });
         if (!(r && r.job)) return r;
       }
     } catch (e) { return undefined; }
+  };
+  // The prefetched answer for a module; undefined when there is none or its job failed, and the
+  // module is fetched as before.
+  const takeModulePrefetch = (url, moduleType) => {
+    const key = moduleType + " " + url, id = modulePrefetches.get(key);
+    if (id === undefined) return undefined;
+    modulePrefetches.delete(key);
+    return waitForJob(id);
   };
   global.__mrt.fetchModule = (url, moduleType) => {
     if (url.startsWith("data:")) return fetchDataModule(url, moduleType);
@@ -2329,13 +2334,18 @@
   // (with the element's referrerpolicy: ScriptLoader takes an invalid one as the document's)
   const scriptRequest = (el, name) =>
     ({ url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: el.getAttribute("referrerpolicy") || "" });
-  function fetchScriptSource(el) {
+  // (`parsed`: a script the parser reached, whose fetch the preload scan may have started)
+  function fetchScriptSource(el, parsed = false) {
     const src = el.getAttribute("src");
     if (src === null) return null;
     const name = resolve(src, pageURL.href);
-    let r = null;
-    try { r = bridge("fetch", scriptRequest(el, name)); }
-    catch (e) { report("console", "error", ["script fetch:", name, e]); }
+    const request = scriptRequest(el, name);
+    let r = parsed ? takeParsedPrefetch(request) : undefined;
+    if (r === undefined) {
+      r = null;
+      try { r = bridge("fetch", request); }
+      catch (e) { report("console", "error", ["script fetch:", name, e]); }
+    }
     const f = { name, r };
     prefetched.set(el, f);
     return f;
@@ -2395,7 +2405,7 @@
     const src = el.getAttribute("src");
     let text = null, name = null;
     if (src !== null) {
-      const f = prefetched.get(el) || fetchScriptSource(el);
+      const f = prefetched.get(el) || fetchScriptSource(el, !dynamic);
       prefetched.delete(el);
       name = f.name;
       const r = f.r;
@@ -3807,10 +3817,14 @@
       : { url, script: true, dest: "style", referrerPolicy: el.getAttribute("referrerpolicy") || "" } };
   };
   // The link's sheet: fetched, then kept or removed; the event type its load ends with.
-  const fetchLinkSheet = el => {
+  // (`parsed`: a link the parser inserted, whose fetch the preload scan may have started)
+  const fetchLinkSheet = (el, parsed = false) => {
     const { url, request } = linkSheetRequest(el);
     let r = null;
-    if (request !== null) try { r = bridge("fetch", request); } catch (e) { r = null; }
+    if (request !== null) {
+      r = parsed ? takeParsedPrefetch(request) : undefined;
+      if (r === undefined) try { r = bridge("fetch", request); } catch (e) { r = null; }
+    }
     return { url, r };
   };
   const applyLinkSheet = (el, { url, r }) => {
@@ -3819,7 +3833,7 @@
     else { __mrtLinkSheet(el, r.url || url, r.body || ""); loadedLinks.add(el); }
     return failed ? "error" : "load";
   };
-  const loadLinkSheet = el => applyLinkSheet(el, fetchLinkSheet(el));
+  const loadLinkSheet = el => applyLinkSheet(el, fetchLinkSheet(el, true));
   // A <link rel=preload> fetches its resource and fires load or error at the link when the fetch ends
   // (HTMLLinkElement::BindToTree, PreloadService::PreloadLinkElement, PreloaderBase::NotifyStop).
   // Pages wait for that event: React holds back a commit that needs a new stylesheet until the
@@ -3925,6 +3939,57 @@
   let parserDeferred = [];
   const deferredScript = el => (isModule(el) ? !el.hasAttribute("async")
     : el.hasAttribute("defer") && el.hasAttribute("src") && !el.hasAttribute("async"));
+  // The fetches of the scripts and stylesheets the document's source asks for, started together
+  // before it is parsed, as Firefox's speculative parser starts them (realsite.rs's preload scan,
+  // preload_scan.rs, B415): request JSON -> its job ids, oldest first. The parser takes an element's
+  // answer when it reaches the element (fetchScriptSource, fetchLinkSheet), when the element's request
+  // is the one started; otherwise it fetches as before. Fetched only when the parser got there, one
+  // after another, Discord's 597 took 21 s. Only with live jobs (env.fetchAsync, the HTTP viewer).
+  const parsedPrefetches = new Map();
+  const attributeReader = attrs => ({
+    getAttribute: n => (bridgeOwn(attrs, n) ? attrs[n] : null),
+    hasAttribute: n => bridgeOwn(attrs, n),
+  });
+  global.__mrt.prefetchParsed = list => {
+    if (!env.fetchAsync) return;
+    for (const { tag, attrs } of list) {
+      const el = attributeReader(attrs);
+      let request = null;
+      if (tag === "script") {
+        // a classic script Firefox runs (runScriptElementNow's checks)
+        const type = (el.getAttribute("type") || "").trim().toLowerCase();
+        if (type === "module" || !CLASSIC.has(type) || el.hasAttribute("nomodule")) continue;
+        let name;
+        try { name = resolve(el.getAttribute("src"), pageURL.href); } catch (e) { continue; }
+        request = scriptRequest(el, name);
+      } else {
+        if (!linkLoadsSheet(el)) continue;
+        request = linkSheetRequest(el).request;
+      }
+      if (request === null) continue;
+      let job = null;
+      try { job = bridge("fetch", { ...request, call: "start" }); } catch (e) { job = null; }
+      if (!(job && job.job)) continue;
+      const key = JSON.stringify(request), ids = parsedPrefetches.get(key);
+      if (ids) ids.push(job.job);
+      else parsedPrefetches.set(key, [job.job]);
+    }
+  };
+  // The prefetched answer for `request`; undefined when there is none or its job failed.
+  const takeParsedPrefetch = request => {
+    if (parsedPrefetches.size === 0) return undefined;
+    const key = JSON.stringify(request), ids = parsedPrefetches.get(key);
+    if (!ids) return undefined;
+    const id = ids.shift();
+    if (ids.length === 0) parsedPrefetches.delete(key);
+    return waitForJob(id);
+  };
+  // once the document is parsed and its deferred scripts ran: the loads no element took (a scan's
+  // mistake) are cancelled
+  const cancelParsedPrefetches = () => {
+    for (const ids of parsedPrefetches.values()) for (const id of ids) try { bridge("fetch", { call: "cancel", id }); } catch (e) {}
+    parsedPrefetches.clear();
+  };
   const loadParsedLink = el => {
     if (!linkLoadsSheet(el)) return;
     const media = ownerAttribute(el, "media");
@@ -13736,6 +13801,7 @@
       const list = parserDeferred;
       parserDeferred = [];
       for (const el of list) runScriptElement(el, false);
+      cancelParsedPrefetches();
     },
     // A frame's document's scripts, all after the whole document is parsed (GAPS B8: a frame's
     // document is still parsed in one go), in the order above: the parser-blocking and async ones

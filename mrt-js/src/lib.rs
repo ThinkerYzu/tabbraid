@@ -8,6 +8,7 @@ extern crate libz_rs_sys;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod checkpoint;
 mod direct_fetch;
+pub mod preload_scan;
 pub use direct_fetch::take_held_document;
 mod host;
 pub mod procmem;
