@@ -509,6 +509,8 @@ struct Request {
 struct Navigation {
     initiator_site: String,
     user: bool,
+    /// The document reference carried across redirects, absent from the HTTP request URL.
+    fragment: Option<String>,
     /// The browser itself started it, as a URL typed in the address bar does (a system triggering
     /// principal): Sec-Fetch-Site is "none" on every hop, and the first hop's site stands in for
     /// the initiator's in the SameSite check
@@ -729,6 +731,7 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
     let s = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let url = Url::parse(&s("url")).map_err(|_| NETWORK_ERROR.to_string())?;
     let mut url = url;
+    let fragment = url.fragment().map(str::to_owned);
     url.set_fragment(None);
     let script = req.get("script").and_then(Value::as_bool).unwrap_or(false);
     let method = if script { "GET".to_string() } else { Some(s("method")).filter(|m| !m.is_empty()).unwrap_or_else(|| "GET".into()) };
@@ -829,6 +832,7 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
         navigation: navigate.then(|| Navigation {
             initiator_site: s("initiatorSite"),
             user: req.get("user").and_then(Value::as_bool).unwrap_or(false),
+            fragment,
             browser: req.get("browser").and_then(Value::as_bool).unwrap_or(false),
         }),
     };
@@ -1170,6 +1174,9 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                 }
             }
             let mut next = next;
+            if let (Some(navigation), Some(fragment)) = (r.navigation.as_mut(), next.fragment()) {
+                navigation.fragment = Some(fragment.to_owned());
+            }
             next.set_fragment(None);
             r.url = next;
             continue;
@@ -1207,7 +1214,11 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         } else {
             body_fields(&body, &content_type, r.want_bytes)
         };
-        let mut reply = json!({ "status": answer.status, "statusText": status_text(answer.status), "url": url.as_str(),
+        let mut response_url = url;
+        if let Some(navigation) = &r.navigation {
+            response_url.set_fragment(navigation.fragment.as_deref());
+        }
+        let mut reply = json!({ "status": answer.status, "statusText": status_text(answer.status), "url": response_url.as_str(),
                            "redirected": url_list.len() > 1, "type": if r.script { "basic" } else { tainting },
                            "headers": listed, "body": text, "bodyBase64": text64, "took": total_ms });
         if r.navigation.is_some() {

@@ -79,7 +79,16 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def do_GET(self):
-                if self.path == "/request-info.js":
+                redirect = {
+                    "/fragment-redirect.html": "/fragment-hop#result=sample",
+                    "/fragment-hop": "/fragment-final.html",
+                }.get(self.path)
+                if redirect is not None:
+                    self.send_response(302)
+                    self.send_header("Location", redirect)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/request-info.js":
                     body = ("window.requestIdentity = " + json.dumps({
                         "ua": self.headers.get("User-Agent"), "language": self.headers.get("Accept-Language")}) + ";").encode()
                     self.send_response(200)
@@ -571,6 +580,19 @@ __log.push(["request", new URL(request.url).pathname, new URL(new Request("code.
             ["xhr", 200, "first base"],
             ["fetch", 200, "second base"],
         ])
+
+    def test_navigation_preserves_redirect_fragment(self):
+        (self.root / "fragment-final.html").write_text('''<!doctype html><script>
+window.__log = [location.hash];
+fetch("/fragment-redirect.html").then(response => {
+  __log.push(new URL(response.url).hash);
+});
+</script>''')
+        result, data = self.run_page("fragment-redirect")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "fragment-redirect.log").read_text()
+        lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+        self.assertEqual(lines, ["#result=sample", ""])
 
     def test_explicit_environment_override(self):
         env = self.environment_output("environment", API_ENV=str(self.recording))
