@@ -1860,7 +1860,10 @@
   // socket is open, so nothing polls or is lost with the bridge tab
   lazyGlobals(["WebSocket"], () => {
   // @PIECE websocket
-  const WS_POLL_MS = 250;
+  // How often live connections are polled: an event waits for the next poll, where Firefox's comes
+  // at once (task 69f00: 250 ms put an echo 250 ms late; 50 ms costs about 0.5% more CPU on an
+  // idle page with a socket)
+  const WS_POLL_MS = 50;
   const CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3;
   const wsStates = new WeakMap();
   const liveSockets = new Set();
@@ -1890,12 +1893,20 @@
     if (r && r.throws) throw new DOMException(r.throws.message, r.throws.name);
     return r;
   };
-  // Firefox's events for a connection, each a task at its time (WebSocketImpl's runnables)
+  // A connection's age on the wall clock, for a time on the page clock: the page time since it was
+  // made plus the time the runtime waited for the bridge since then (clockNow leaves that wait out;
+  // the network's clock, which stamps an event's `ms`, does not)
+  const wsWallAge = (st, pageAt) => pageAt - st.madeAt + (global.__mrt.bridgeWaitMs() - st.blockedAt);
+  // Firefox's events for a connection, each a task at its time (WebSocketImpl's runnables): its
+  // arrival (`ms` since the connection was made, wall time) put on the page clock (task 69f00, B414:
+  // read as page time, an event came late by every bridge wait since; Discord's gateway READY 21 s).
+  // A wait after the event arrived only moves its time back, before now, and it runs now.
   function deliverWsEvents(ws, events) {
     const st = wsStates.get(ws);
     for (const e of events) {
       if (e.type === "error" || e.type === "close") st.closedInFirefox = true;
-      const at = mathMax(clockNow(), st.madeAt + e.ms);
+      const now = clockNow();
+      const at = mathMax(now, now + e.ms - wsWallAge(st, now));
       st.lastAt = mathMax(st.lastAt || 0, at);
       global.__mrt.queueAt(() => { if (!st.failed) dispatchWsEvent(ws, e); }, at);
     }
@@ -1958,10 +1969,10 @@
     wsPolling = false;
     if (!liveSockets.size) return;
     let r;
-    // with each connection's age on this clock: the API process waits until the network has had as
-    // long (mrt-api ws.rs; the bridge tab ignores it)
+    // with each connection's age as the page has seen it, on the wall clock (wsWallAge): the API
+    // process waits until the network has had as long (mrt-api ws.rs; the bridge tab ignores it)
     const live = [...liveSockets].map(ws => wsStates.get(ws));
-    try { r = wsBridge("poll", { ids: live.map(st => st.id), ages: live.map(st => clockNow() - st.madeAt) }); }
+    try { r = wsBridge("poll", { ids: live.map(st => st.id), ages: live.map(st => wsWallAge(st, clockNow())) }); }
     catch (e) { report("console", "error", ["WebSocket poll:", e]); return; }
     for (const ws of [...liveSockets]) {
       const events = r[wsStates.get(ws).id];
@@ -1985,7 +1996,7 @@
       const list = protocols === undefined ? undefined : typeof protocols === "string" ? [protocols] : arrayFrom(protocols, String);
       const r = wsBridge("open", list === undefined ? { url } : { url, protocols: list });
       const st = { id: r.id, url: r.url, readyState: CONNECTING, protocol: "", extensions: "", binaryType: "blob",
-                   bufferedAmount: 0, madeAt: clockNow(), closedInFirefox: false, closeDispatched: false, failed: false, origin: "" };
+                   bufferedAmount: 0, madeAt: clockNow(), blockedAt: global.__mrt.bridgeWaitMs(), closedInFirefox: false, closeDispatched: false, failed: false, origin: "" };
       // a message event's origin is the connection URL's (WebSocketImpl::mUTF16Origin)
       try { st.origin = new URL(r.url).origin; } catch (e) {}
       wsStates.set(this, st);
