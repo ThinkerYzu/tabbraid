@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>element-type</title>
+<!-- The `type` IDL attribute (task ff330): enumerated on input (Gecko's kInputTypeTable: the keyword
+     lowercased, "text" when missing or invalid) and button ("submit"), a fixed string on textarea,
+     output and fieldset, a plain string on the others. React handles onChange only for an input
+     whose type is one of its text types; Outlook's search box has no type attribute, so a "" type
+     made its typing invisible to React. Logged: each element's type for missing, valid, uppercase,
+     padded and invalid attributes, the setter's attribute and the getter after it, the
+     descriptors, and React's isTextInputElement test. -->
+<form id="f">
+<input id="i0"><input id="i1" type="SEARCH"><input id="i2" type="bogus"><input id="i3" type=" text"><input id="i4" type="Datetime-Local"><input id="i5" type="">
+<button id="b0"></button><button id="b1" type="RESET"></button><button id="b2" type="x"></button><button id="b3" type="button"></button>
+<textarea id="t" type="x"></textarea><output id="o" type="x"></output><fieldset id="s" type="x"></fieldset><select id="sel"></select><select id="selm" multiple></select>
+<ol id="ol" type="A"></ol><ul id="ul"></ul><li id="li" type="Disc"></li><a id="a" type="Text/HTML"></a><link id="l" type="TEXT/css"><script id="sc" type="Module"></script><object id="ob"></object><embed id="em"><source id="so">
+</form>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const ids = ["i0", "i1", "i2", "i3", "i4", "i5", "b0", "b1", "b2", "b3", "t", "o", "s", "sel", "selm", "ol", "ul", "li", "a", "l", "sc", "ob", "em", "so"];
+for (const id of ids) log(`${id} ${$(id).localName} type=${JSON.stringify($(id).type)}`);
+for (const i of ["HTMLInputElement", "HTMLButtonElement", "HTMLTextAreaElement", "HTMLOutputElement", "HTMLFieldSetElement"]) {
+  const d = Object.getOwnPropertyDescriptor(window[i].prototype, "type");
+  log(`${i} type get=${typeof d.get} set=${typeof d.set} e=${d.enumerable} c=${d.configurable}`);
+}
+const tryv = f => { try { return JSON.stringify(f()); } catch (e) { return e.constructor.name; } };
+log("input set " + tryv(() => { const i = $("i0"); i.type = "CheckBox"; return [i.getAttribute("type"), i.type]; }));
+log("input set bad " + tryv(() => { const i = $("i0"); i.type = "nope"; return [i.getAttribute("type"), i.type]; }));
+log("button set " + tryv(() => { const b = $("b0"); b.type = "Reset"; return [b.getAttribute("type"), b.type]; }));
+log("textarea set " + tryv(() => { const t = $("t"); t.type = "y"; return [t.getAttribute("type"), t.type]; }));
+log("created " + tryv(() => [document.createElement("input").type, document.createElement("button").type, document.createElement("textarea").type]));
+// React's isTextInputElement (ReactDOM's isTextInputElement.js)
+const supported = { color: true, date: true, datetime: true, "datetime-local": true, email: true, month: true, number: true, password: true,
+  range: true, search: true, tel: true, text: true, time: true, url: true, week: true };
+log("react text inputs " + ["i0", "i1", "i2", "i3", "i5"].map(id => id + "=" + !!supported[document.createElement("input").type && $(id).type]).join(" "));
+log("done");
+</script>

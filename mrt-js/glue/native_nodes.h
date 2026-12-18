@@ -1475,6 +1475,15 @@ static void AppendXMLEscaped(std::string& out, const std::string& s, bool attr) 
     else out += c;
   }
 }
+// An element of the HTMLOrForeignElement mixin's interfaces, which has dataset: an HTML, SVG or
+// MathML one (MathML elements are HTMLElements here, GAPS B281)
+static bool IsHTMLOrForeignElementNode(uint32_t n) {
+  const char* s;
+  size_t len;
+  if (!n || mrt_dom_kind(tJs->host, n) != KIND_ELEMENT) return false;
+  const int32_t ns = mrt_dom_name(tJs->host, n, &s, &len);
+  return ns == NS_HTML || ns == NS_SVG || ns == NS_MATHML;
+}
 static bool IsHTMLElementNode(uint32_t n) {
   int32_t ns;
   const char* s;
@@ -2159,6 +2168,7 @@ static const NodeMember kNodeMembers[] = {
     {SLOT_DOCUMENT, "anchors", Document_collection<6>, nullptr, 0, true},
     {SLOT_DOCUMENT, "getElementsByName", Document_getElementsByName, nullptr, 1, false},
     {SLOT_HTML_ELEMENT, "dataset", HTMLElement_dataset, nullptr, 0, true},
+    {SLOT_SVG_ELEMENT, "dataset", HTMLElement_dataset, nullptr, 0, true},
     {SLOT_DOCUMENT, "all", Document_all, nullptr, 0, true},
     {SLOT_ELEMENT, "classList", Element_tokenList<0>, Element_set_tokenList<0>, 0, true},
     {SLOT_ELEMENT, "part", Element_tokenList<1>, Element_set_tokenList<1>, 0, true},

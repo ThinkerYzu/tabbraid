@@ -32,6 +32,13 @@ if (!lists.bridged) for (const name of ["NodeList", "HTMLCollection"]) __mrt.nat
   lists.dataset = get(list, "HTMLElement", "dataset");
   lists.dataset.saved = "yes";
   lists.dataset.note = "dataset expando";
+  // an SVG element's (task ff330: HTMLOrForeignElement's dataset is SVGElement's too)
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.id = "svg-dataset";
+  document.body.appendChild(svg);
+  lists.svgDataset = get(svg, "SVGElement", "dataset");
+  lists.svgDataset.appSection = "mail";
+  lists.svgDataset.note = "svg dataset expando";
   lists.attributes = get(list, "Element", "attributes");
   lists.all = get(document, "Document", "all");
   lists.style = list.style;

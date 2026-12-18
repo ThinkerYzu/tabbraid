@@ -168,6 +168,11 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   focus-method  the page's focus() and blur() (GAPS B153, task 0f376): focus, blur, focusin and focusout
                 with their related targets, the active element, which elements are focusable, focus()
                 scrolling an element out of view to the center unless preventScroll
+  html-or-foreign  HTML's HTMLOrSVGElement mixin (task ff330, Outlook's Keyborg and boot): focus, blur,
+                dataset, tabIndex, autofocus and nonce owned by HTMLElement and SVGElement, not Element;
+                dataset on SVG and MathML elements, focus() of SVG elements, wrong-interface calls
+  element-type  the `type` attribute (task ff330): enumerated on input ("text") and button ("submit"),
+                fixed on textarea, output and fieldset, strings elsewhere; React's text-input test
   text-selection  a text control's selection (GAPS B214, task 36009): selectionStart, selectionEnd and
                 selectionDirection, setSelectionRange, select() and its focus, the caret after a value is
                 set, the types with no text selection, the select and selectionchange events

@@ -1738,6 +1738,11 @@ mod linux {
               if (list.className !== "box items added") fail("classList write");
               lists.classList.remove("added");
               if (get(list, "HTMLElement", "dataset") !== lists.dataset || lists.dataset.saved !== "yes" || lists.dataset.note !== "dataset expando") fail("dataset");
+              {
+                const svg = document.getElementById("svg-dataset");
+                if (get(svg, "SVGElement", "dataset") !== lists.svgDataset || lists.svgDataset.appSection !== "mail" ||
+                    svg.getAttribute("data-app-section") !== "mail" || lists.svgDataset.note !== "svg dataset expando") fail("svg dataset");
+              }
               if (get(list, "Element", "attributes") !== lists.attributes || lists.attributes.getNamedItem("title").value !== "list") fail("attributes");
               if (get(document, "Document", "all") !== lists.all || typeof lists.all !== "undefined" || lists.all.length !== e.all || lists.all.twin.length !== 2) fail("document.all");
               if (lists.named.length !== 2 || lists.named[1].localName !== "img") fail("document.all named list");

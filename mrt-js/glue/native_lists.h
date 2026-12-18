@@ -1355,7 +1355,7 @@ class DOMStringMapHandler : public js::ForwardingProxyHandler {
 const char DOMStringMapHandler::family = 0;
 static const DOMStringMapHandler kDOMStringMapHandler;
 
-// HTMLElement.dataset ([SameObject]): made in the element's window
+// HTMLElement.dataset and SVGElement.dataset ([SameObject]): made in the element's window
 static bool DatasetFor(JSContext* cx, uint32_t self, JS::MutableHandleValue rval) {
   if (JSObject* map = CachedList(self, "dataset")) {
     rval.setObject(*map);

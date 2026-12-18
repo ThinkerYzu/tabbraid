@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>html-or-foreign</title>
+<!-- HTML's HTMLOrSVGElement mixin, Gecko's HTMLOrForeignElement (task ff330, B409): focus(), blur(),
+     dataset, tabIndex, autofocus and nonce are own members of HTMLElement.prototype,
+     SVGElement.prototype and MathMLElement.prototype, and Element.prototype has none. Outlook's
+     Keyborg saves Object.getOwnPropertyDescriptor(HTMLElement.prototype, "focus") and calls it;
+     its PostSharedBoot reads dataset on every element under <body>, SVG included. Logged: which
+     prototypes own each member and its descriptor's shape; dataset reads, writes and deletes through
+     data-* attributes on an HTML, an SVG and a MathML element; tabIndex, autofocus and nonce on
+     each; focus() and blur() on an input, a focusable SVG <a> and a MathML element with tabindex;
+     a Keyborg-style wrapper over the saved HTMLElement focus. Left out: the MathMLElement interface
+     (MathML elements are HTMLElements in the runtime, GAPS B281, so their members are HTMLElement's)
+     the nonce attribute after a nonce set (Gecko hides it, GAPS B150), and the members' key order on
+     the prototypes (binding-shapes: the runtime's order differs on many interfaces). -->
+<input id="i">
+<svg id="s" data-app-section="mail" width="40" height="20"><a id="sa" href="#x"><rect width="10" height="10"/></a><g id="g" data-one="1"></g></svg>
+<math id="m" data-k="v"><mi id="mi" tabindex="0">x</mi></math>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const desc = n => !n ? String(n) : n.id ? "#" + n.id : n.localName;
+const owners = name => ["Element", "HTMLElement", "SVGElement"]
+  .filter(i => typeof window[i] === "function" && Object.prototype.hasOwnProperty.call(window[i].prototype, name))
+  .map(i => {
+    const d = Object.getOwnPropertyDescriptor(window[i].prototype, name);
+    const shape = "value" in d ? `method/${d.value.length}` : `${d.get ? "get" : ""}${d.set ? "+set" : ""}`;
+    return `${i}(${shape} e=${d.enumerable} c=${d.configurable})`;
+  }).join(" ");
+const tryv = f => { try { return JSON.stringify(f()); } catch (e) { return `${e.constructor.name}: ${e.message}`; } };
+const MIXIN = ["focus", "blur", "dataset", "tabIndex", "autofocus", "nonce"];
+for (const name of MIXIN) log(`own ${name}: ${owners(name)}`);
+// dataset on each kind of element
+for (const id of ["i", "s", "g", "m"]) {
+  const el = $(id);
+  log(`${id} dataset ${tryv(() => el.dataset === undefined ? "undefined" : Object.prototype.toString.call(el.dataset))} same=${tryv(() => el.dataset === el.dataset)}`);
+  log(`${id} keys ${tryv(() => Object.keys(el.dataset))}`);
+  log(`${id} write ${tryv(() => { el.dataset.fooBar = 7; return [el.getAttribute("data-foo-bar"), el.dataset.fooBar]; })}`);
+  log(`${id} delete ${tryv(() => { delete el.dataset.fooBar; return [el.hasAttribute("data-foo-bar"), "fooBar" in el.dataset]; })}`);
+  log(`${id} appSection ${tryv(() => el.dataset.appSection)}`);
+}
+// the PostSharedBoot walk
+log("walk " + tryv(() => Array.from(document.body.querySelectorAll("*"), e => e.dataset.appSection ?? "-").join(",")));
+// tabIndex, autofocus, nonce
+for (const id of ["i", "s", "sa", "g", "m", "mi"]) {
+  const el = $(id);
+  log(`${id} tabIndex=${tryv(() => el.tabIndex)} autofocus=${tryv(() => el.autofocus)} nonce=${tryv(() => el.nonce)}`);
+}
+log("set " + tryv(() => { const g = $("g"); g.tabIndex = 3; g.autofocus = true; g.nonce = "n1";
+  return [g.getAttribute("tabindex"), g.hasAttribute("autofocus"), g.tabIndex, g.autofocus, g.nonce]; }));
+// a member on the wrong prototype
+log("Element.prototype.focus " + typeof Element.prototype.focus + " in " + ("focus" in Element.prototype));
+log("svg focus same as html " + (typeof SVGElement === "function" && SVGElement.prototype.focus === HTMLElement.prototype.focus));
+for (const type of ["focus", "blur"]) document.addEventListener(type, e => e.target.nodeType === 1 && log(`  ${type} ${desc(e.target)}`), true);
+const steps = [
+  ["i.focus()", () => $("i").focus()],
+  ["sa.focus()", () => $("sa").focus()],
+  ["sa.blur()", () => $("sa").blur()],
+  ["mi.focus()", () => $("mi").focus()],
+  ["g.focus() (tabindex 3)", () => $("g").focus()],
+  ["call HTMLElement focus on svg a", () => HTMLElement.prototype.focus.call($("sa"))],
+  ["call SVGElement focus on input", () => SVGElement.prototype.focus.call($("i"))],
+  ["call HTMLElement focus on a text node", () => HTMLElement.prototype.focus.call(document.createTextNode("t"))],
+  ["call HTMLElement dataset getter on svg", () => Object.getOwnPropertyDescriptor(HTMLElement.prototype, "dataset").get.call($("s"))],
+  ["Keyborg wrapper", () => {
+    const saved = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "focus");
+    const orig = saved && saved.value;
+    HTMLElement.prototype.focus = function (o) { if (typeof orig !== "function") throw new TypeError("HTMLElement.prototype.focus is not callable"); return orig.call(this, o); };
+    try { $("i").focus(); } finally { if (saved) Object.defineProperty(HTMLElement.prototype, "focus", saved); else delete HTMLElement.prototype.focus; }
+  }],
+];
+addEventListener("load", () => {
+  for (const [name, fn] of steps) {
+    log(name);
+    log(`  -> ${tryv(() => { const r = fn(); return r === undefined ? "undefined" : r && typeof r === "object" ? Object.prototype.toString.call(r) : r; })} active=${desc(document.activeElement)}`);
+  }
+  log("done");
+});
+</script>

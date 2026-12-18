@@ -2320,7 +2320,24 @@
     target: "target", value: "value", placeholder: "placeholder", width: "width", height: "height", as: "as", referrerPolicy: "referrerpolicy",
     loading: "loading", dir: "dir", slot: "slot", srcdoc: "srcdoc" };
   // (crossOrigin: null without the attribute, removed when set to null)
-  if (!isWorker) for (const [prop, attr] of objectEntries(STRING_ATTRS)) reflectAs(prop, [prop === "crossOrigin" ? "nullable" : "string", attr]);
+  // `type` is an enumerated attribute on input and button (Gecko's kInputTypeTable and
+  // kButtonTypeTable: the keyword lowercased, "text" or "submit" when missing or invalid; React
+  // handles onChange only for an input whose type is a text type, task ff330: Outlook's search box
+  // has no type attribute) and a fixed string on textarea, output and fieldset (over the piece
+  // "html-members"); a string on the others
+  const TYPE_ENUMS = {
+    HTMLInputElement: ["enum", "type", "button checkbox color date datetime-local email file hidden image month number password radio range reset search submit tel text time url week", "text"],
+    HTMLButtonElement: ["enum", "type", "submit reset button", "submit"],
+  };
+  const FIXED_TYPES = { HTMLTextAreaElement: "textarea", HTMLOutputElement: "output", HTMLFieldSetElement: "fieldset" };
+  if (!isWorker) for (const [prop, attr] of objectEntries(STRING_ATTRS)) {
+    if (prop !== "type") { reflectAs(prop, [prop === "crossOrigin" ? "nullable" : "string", attr]); continue; }
+    for (const n of HTML_ATTRIBUTE_OWNERS.type) onHTMLInterface(n, ({ prototype: proto }) => {
+      if (Object.prototype.hasOwnProperty.call(proto, "type")) return;
+      if (FIXED_TYPES[n]) lazyMember(proto, "type", "getter", 0, LAZY_HTML_MEMBERS);
+      else nativeReflect(proto, "type", TYPE_ENUMS[n] || ["string", "type"]);
+    });
+  }
   // The frames' legacy attributes (HTMLFrameSetElement.webidl, HTMLFrameElement.webidl,
   // HTMLIFrameElement.webidl; GAPS B387): a frameset's rows and cols (only its own: textarea's are
   // numbers), frameBorder and scrolling, marginHeight and marginWidth ([LegacyNullToEmptyString]),
@@ -2535,6 +2552,12 @@
     // over the piece "html-members", made when a window first calls one of them
     const L = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_HTML_MEMBERS);
     for (const name of ["tabIndex", "draggable", "translate", "spellcheck", "autocorrect"]) L(HE, name, "accessor");
+    // SVGElement's members of the HTMLOrForeignElement mixin (task ff330): tabIndex (Gecko's
+    // SVGElement and SVGAElement TabIndexDefault: 0 for an <a>, -1 otherwise), autofocus and nonce
+    // as HTMLElement's
+    L(SVGElement.prototype, "tabIndex", "accessor");
+    nativeReflect(SVGElement.prototype, "autofocus", ["bool", "autofocus"]);
+    nativeReflect(SVGElement.prototype, "nonce", ["string", "nonce"]);
     nativeReflect(HE, "accessKey", ["string", "accesskey"]);
     L(HE, "accessKeyLabel", "getter");
     nativeReflect(HE, "inputMode", ["enum", "inputmode", "none text decimal numeric tel search email url", ""]);
@@ -2605,12 +2628,18 @@
       const isMainSummary = el => el.localName === "summary" && el.parentElement && el.parentElement.localName === "details" &&
         el.parentElement.querySelector(":scope > summary") === el;
       const TAB_ZERO = new Set(["a", "area", "button", "input", "select", "textarea", "object", "iframe", "frame", "dialog"]);
-      def("HTMLElement", "tabIndex", function () {
-        const v = this.getAttribute("tabindex");
+      const tabIndexAttr = el => {
+        const v = el.getAttribute("tabindex");
         const m = v === null ? null : /^[\t\n\f\r ]*([+-]?[0-9]+)/.exec(v);
         if (m) { const n = Number(m[1]); if (n >= -2147483648 && n <= 2147483647) return n; }
-        return TAB_ZERO.has(this.localName) || isMainSummary(this) ? 0 : -1;
-      }, function (v) { this.setAttribute("tabindex", String(Number(v) | 0)); });
+        return null;
+      };
+      const setTabIndex = function (v) { this.setAttribute("tabindex", String(Number(v) | 0)); };
+      def("HTMLElement", "tabIndex", function () {
+        return tabIndexAttr(this) ?? (TAB_ZERO.has(this.localName) || isMainSummary(this) ? 0 : -1);
+      }, setTabIndex);
+      def("SVGElement", "tabIndex", function () { return tabIndexAttr(this) ?? (this.localName === "a" ? 0 : -1); }, setTabIndex);
+      for (const [iface, type] of objectEntries(FIXED_TYPES)) def(iface, "type", function () { return type; });
       def("HTMLElement", "draggable", function () {
         const v = (this.getAttribute("draggable") || "").toLowerCase();
         if (this.localName === "img" || (this.localName === "a" && this.hasAttribute("href"))) return v !== "false";
@@ -2842,9 +2871,12 @@
   // dataset: Gecko's nsDOMStringMap, the C++ layer's (native_lists.h, task e9dce): a legacy platform
   // object with a named getter, setter and deleter over the element's data-* attributes, one per
   // element. The interface's name goes on the global here, where the global's key order has it.
+  // As focus() and blur() (HTMLOrForeignElement), SVG elements have it too (task ff330: Outlook's
+  // boot reads dataset of every element under <body>).
   if (!isWorker) if (!("dataset" in HTMLElement.prototype)) {
     global.__mrt.nativeInterface("DOMStringMap");
     nativeNodeMember("HTMLElement", "dataset");
+    nativeNodeMember("SVGElement", "dataset");
   }
   // `text` is the content of a, script and title (option's is below; on body it is a legacy color attribute)
   // (native stand-ins over the piece "html-text", below; native_html.h, task bd9f6)
@@ -4546,8 +4578,18 @@
   // element with a frame and visible, with a tabindex, an editing host, a link, an enabled form
   // control, a frame element, a details' summary or a media element with controls. Not done:
   // the frame's -moz-user-focus, an <object>, an image map's areas need no frame (GAPS B153).
+  // An element inside an <svg> has no box here (the runtime lays out only the outer <svg>): it has a
+  // frame when the outer <svg> has one and neither it nor an SVG ancestor is display: none or in a
+  // subtree SVG never renders directly (Gecko makes no frames there)
+  const SVG_UNRENDERED = new Set(["defs", "symbol", "clipPath", "mask", "pattern", "marker", "linearGradient", "radialGradient", "filter"]);
+  const hasFrame = el => {
+    for (let e = el; ; e = e.parentElement) {
+      if (!e.parentElement || e.parentElement.namespaceURI !== "http://www.w3.org/2000/svg") return __mrtBorderBox(e) !== null;
+      if (SVG_UNRENDERED.has(e.localName) || e.ownerDocument.defaultView?.getComputedStyle(e).display === "none") return false;
+    }
+  };
   const isFocusable = el => {
-    if (!el.isConnected || __mrtBorderBox(el) === null) return false;
+    if (!el.isConnected || !hasFrame(el)) return false;
     if (el.ownerDocument.defaultView?.getComputedStyle(el).visibility !== "visible") return false;
     if (/^\s*[+-]?\d/.test(el.getAttribute("tabindex") ?? "")) return true;
     if (el.namespaceURI === "http://www.w3.org/2000/svg") return el.localName === "a" && (el.hasAttribute("href") || el.hasAttribute("xlink:href"));
@@ -4590,10 +4632,13 @@
   // of the focused element gives it back to the body. Not done: the window's own focus event at the
   // first focus(), visibility within element scroll containers; a frame's document keeps its own
   // focus, which the tab does not get (GAPS B153).
+  // As Gecko's HTMLOrForeignElement mixin, they are own members of HTMLElement.prototype and
+  // SVGElement.prototype (MathML elements are HTMLElements here, B281), not of Element.prototype
+  // (task ff330: Outlook's Keyborg saves HTMLElement.prototype's own focus and calls it).
   // (native stand-ins over the piece "html-misc")
-  if (!isWorker) {
-    lazyMember(Element.prototype, "focus", "method", 1, LAZY_MISC);
-    lazyMember(Element.prototype, "blur", "method", 0, LAZY_MISC);
+  if (!isWorker) for (const proto of [HTMLElement.prototype, SVGElement.prototype]) {
+    lazyMember(proto, "focus", "method", 0, LAZY_MISC);
+    lazyMember(proto, "blur", "method", 0, LAZY_MISC);
   }
   // Document::GetDefaultView: the window whose document this is; null for one that has no window
   // (DOMParser's, createHTMLDocument's, XHR's)
@@ -15345,17 +15390,18 @@
     });
     lazyDef("Document", "title", function () { const t = this.querySelector("title"); return t ? t.textContent.trim() : ""; },
       function (v) { let t = this.querySelector("title"); if (!t && this.head) { t = this.createElement("title"); this.head.appendChild(t); } if (t) t.textContent = String(v); });
-    lazyDefM("Element", "focus", function focus_(options) {
+    const focus_ = function focus(options) {
       if (this.ownerDocument !== global.document || !isFocusable(this)) return;
       if (global.document.activeElement !== this) moveFocus(this);
       if (options !== null && typeof options === "object" && options.preventScroll) return;
       const r = this.getBoundingClientRect();
       const block = r.bottom <= 0 || r.top >= global.innerHeight, inline = r.right <= 0 || r.left >= global.innerWidth;
       if (block || inline) ownScrollIntoView.call(this, { block: block ? "center" : "nearest", inline: inline ? "center" : "nearest" });
-    });
-    lazyDefM("Element", "blur", function blur() {
+    };
+    const blur_ = function blur() {
       if (this.ownerDocument === global.document && global.document.activeElement === this) moveFocus(null);
-    });
+    };
+    for (const iface of ["HTMLElement", "SVGElement"]) { lazyDefM(iface, "focus", focus_); lazyDefM(iface, "blur", blur_); }
     for (const iface of HTML_ATTRIBUTE_OWNERS.sheet || ["Element"]) {
       lazyDef(iface, "sheet", function () { return isSheetOwner(this) ? ownerSheet(this) : undefined; });
     }

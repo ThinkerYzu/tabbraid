@@ -1811,7 +1811,7 @@ static bool CheckpointNatives_keyed(JSContext* cx, unsigned argc, JS::Value* vp)
   }
   bool element = mrt_dom_kind(tJs->host, node) == KIND_ELEMENT;
   bool ok;
-  if (key == "dataset" && cls == "DOMStringMap" && element && IsHTMLElementNode(node)) {
+  if (key == "dataset" && cls == "DOMStringMap" && element && IsHTMLOrForeignElementNode(node)) {
     ok = DatasetFor(cx, node, args.rval());
   } else if (key == "all" && cls == "HTMLAllCollection" && mrt_dom_kind(tJs->host, node) == KIND_DOCUMENT) {
     ok = AllCollectionFor(cx, node, args.rval());
