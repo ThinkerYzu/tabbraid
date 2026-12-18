@@ -36,6 +36,7 @@
 #include <js/Proxy.h>
 #include <js/shadow/Function.h>
 #include <js/SourceText.h>
+#include <js/StreamConsumer.h>
 #include <js/StableStringChars.h>
 #include <js/String.h>
 #include <js/TracingAPI.h>
@@ -8550,6 +8551,94 @@ static bool DefineWindowSecurityProperties(JSContext* aCx, JS::HandleObject aGlo
          JS_DefineProperty(aCx, aGlobal, "crossOriginIsolated", isolated, JSPROP_ENUMERATE);
 }
 
+// The Response a WebAssembly.compileStreaming or instantiateStreaming call resolved to, handed to
+// the engine's compiler (FetchUtil::StreamResponseToJS, the JS::InitConsumeStreamCallback hook).
+//
+// bridge.js's __mrt.wasmStreamBody makes Gecko's checks in its order and answers with the failed
+// check's name, or with [bytes, url, SourceMap header or null]; a failed check is the same
+// JSMSG_WASM_* TypeError Gecko reports. The bytes go to the consumer at once, before this returns:
+// the engine registered its compile task before calling here, and with the internal job queue
+// every js::RunJobs blocks the thread (OffThreadPromiseRuntimeState::internalDrain) until a
+// registered task has dispatched, so a body fed from a later promise reaction would never arrive.
+// A fetch Response holds its bytes already; one made from a ReadableStream is refused ("stream").
+static bool ConsumeStream(JSContext* cx, JS::HandleObject aObj, JS::MimeType, JS::StreamConsumer* aConsumer) {
+  JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
+  JS::RootedValue mrt(cx), fn(cx), rval(cx);
+  if (!global || !JS_GetProperty(cx, global, "__mrt", &mrt) || !mrt.isObject()) {
+    JS_ClearPendingException(cx);
+    JS_ReportErrorNumberASCII(cx, js::GetErrorMessage, nullptr, JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+    return false;
+  }
+  JS::RootedObject mrtObj(cx, &mrt.toObject());
+  JS::RootedValueArray<1> args(cx);
+  args[0].setObject(*aObj);
+  if (!JS_WrapValue(cx, args[0]) || !JS_GetProperty(cx, mrtObj, "wasmStreamBody", &fn) ||
+      !JS_CallFunctionValue(cx, mrtObj, fn, args, &rval)) {
+    return false;
+  }
+  if (rval.isString()) {
+    std::string check;
+    if (!ArgUTF8(cx, rval, check)) return false;
+    unsigned number = check == "value"  ? JSMSG_WASM_BAD_RESPONSE_VALUE
+                      : check == "cors" ? JSMSG_WASM_BAD_RESPONSE_CORS_SAME_ORIGIN
+                      : check == "status" ? JSMSG_WASM_BAD_RESPONSE_STATUS
+                      : check == "used"   ? JSMSG_WASM_RESPONSE_ALREADY_CONSUMED
+                                          : JSMSG_WASM_ERROR_CONSUMING_RESPONSE;
+    JS_ReportErrorNumberASCII(cx, js::GetErrorMessage, nullptr, number);
+    return false;
+  }
+  bool isArray = false;
+  if (!rval.isObject() || !JS::IsArrayObject(cx, rval, &isArray) || !isArray) {
+    JS_ReportErrorNumberASCII(cx, js::GetErrorMessage, nullptr, JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+    return false;
+  }
+  JS::RootedObject answer(cx, &rval.toObject());
+  JS::RootedValue first(cx), url(cx), sourceMap(cx);
+  if (!JS_GetElement(cx, answer, 0, &first) || !JS_GetElement(cx, answer, 1, &url) ||
+      !JS_GetElement(cx, answer, 2, &sourceMap)) {
+    return false;
+  }
+  // ["mime", the lowercased Content-Type]
+  if (first.isString()) {
+    std::string mime;
+    if (!ArgUTF8(cx, url, mime)) return false;
+    JS_ReportErrorNumberUTF8(cx, js::GetErrorMessage, nullptr, JSMSG_WASM_BAD_RESPONSE_MIME_TYPE, mime.c_str(),
+                             "application/wasm");
+    return false;
+  }
+  std::string urlText, sourceMapText;
+  if (!ArgUTF8(cx, url, urlText)) return false;
+  if (!sourceMap.isNullOrUndefined() && !ArgUTF8(cx, sourceMap, sourceMapText)) return false;
+  // a copy: no GC may move the array's data while the engine reads it
+  std::vector<uint8_t> bytes;
+  if (!CopyUint8Array(first, bytes)) {
+    JS_ReportErrorNumberASCII(cx, js::GetErrorMessage, nullptr, JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+    return false;
+  }
+  aConsumer->noteResponseURLs(urlText.c_str(), sourceMap.isNullOrUndefined() ? nullptr : sourceMapText.c_str());
+  // a false return: the consumer failed (out of memory) and has rejected and destroyed itself
+  if (!bytes.empty() && !aConsumer->consumeChunk(bytes.data(), bytes.size())) return true;
+  aConsumer->streamEnd();
+  return true;
+}
+
+// A stream error's exception (FetchUtil::ReportJSStreamError): Gecko makes every one an AbortError.
+// ConsumeStream never ends a stream with an error, so only the engine's own codes come here.
+static void ReportStreamError(JSContext* cx, size_t) {
+  JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
+  JS::RootedValue ctor(cx), exn(cx);
+  JS::RootedValueArray<2> args(cx);
+  JSString* message = JS_NewStringCopyZ(cx, "The operation was aborted. ");
+  JSString* name = message ? JS_NewStringCopyZ(cx, "AbortError") : nullptr;
+  if (!global || !name || !JS_GetProperty(cx, global, "DOMException", &ctor)) return;
+  args[0].setString(message);
+  args[1].setString(name);
+  JS::RootedObject obj(cx);
+  if (!JS::Construct(cx, ctor, args, &obj)) return;
+  exn.setObject(*obj);
+  JS_SetPendingException(cx, exn);
+}
+
 // Whether JS_Init ran: a process that made no page (a checkpoint restore that rejected its image
 // before making one) has no engine to shut down, and JS_ShutDown would crash.
 static std::atomic<bool> sEngineStarted{false};
@@ -8574,6 +8663,8 @@ MrtJs* mrt_js_new(void* host, const MrtGlobalOptions* page) {
   JS::SetPromiseRejectionTrackerCallback(cx, RejectionTracker, nullptr);
   JS_InitDestroyPrincipalsCallback(cx, DestroyPrincipals);
   JS_SetSecurityCallbacks(cx, &kSecurityCallbacks);
+  // WebAssembly.compileStreaming and instantiateStreaming (Gecko's InitWasmStreaming callbacks)
+  JS::InitConsumeStreamCallback(cx, ConsumeStream, ReportStreamError);
   JS_SetDestroyCompartmentCallback(cx, DestroyCompartment);
   // ModuleLoaderBase::EnsureModuleHooksInitialized, and the preparer the engine reports through
   JS::SetModuleLoadHook(JS_GetRuntime(cx), HostLoadImportedModule);
@@ -10216,6 +10307,8 @@ MrtJs* mrt_js_new_worker(void* host, const MrtGlobalOptions* worker, int shared)
   JS::SetPromiseRejectionTrackerCallback(cx, RejectionTracker, nullptr);
   JS_InitDestroyPrincipalsCallback(cx, DestroyPrincipals);
   JS_SetSecurityCallbacks(cx, &kSecurityCallbacks);
+  // WebAssembly.compileStreaming and instantiateStreaming (Gecko's InitWasmStreaming callbacks)
+  JS::InitConsumeStreamCallback(cx, ConsumeStream, ReportStreamError);
   // the module loader, for a module worker and import() (WorkerModuleLoader)
   JS::SetModuleLoadHook(JS_GetRuntime(cx), HostLoadImportedModule);
   JS::SetModuleMetadataHook(JS_GetRuntime(cx), HostPopulateImportMeta);

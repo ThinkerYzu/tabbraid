@@ -2213,6 +2213,24 @@
     // (bridge.js's __mrt.bodyAs, by a step: the response for a Blob's type)
     streamHooks.readAll = (stream, method, response) =>
       react(STEPS.bodyRead({ reader: stream.getReader(), chunks: [] }), step("bodyAs", method, response));
+    // (task 33941) for bridge.js's WebAssembly streaming: a stream body's bytes taken at once, or
+    // null. Only when the source has closed the stream and every chunk is queued as a Uint8Array
+    // (a stream still being filled cannot be waited for there: mrt_js.cpp's ConsumeStream); the
+    // stream is then disturbed and closed, as reading it to its end leaves it.
+    streamHooks.takeQueued = stream => {
+      const c = stream._controller;
+      if (stream._reader || !(stream._state === "closed" || (stream._state === "readable" && c._closeRequested))) return null;
+      if (!c._queue.every(q => q.value instanceof Uint8Array)) return null;
+      const out = new Uint8Array(c._queue.reduce((n, q) => n + q.value.length, 0));
+      let at = 0;
+      for (const q of c._queue) { out.set(q.value, at); at += q.value.length; }
+      c._queue = [];
+      c._queueTotalSize = 0;
+      c._clearAlgorithms();
+      stream._disturbed = true;
+      readableStreamClose(stream);
+      return out;
+    };
     // (task 3ccb9) whether a value is a stream object, which the structured clone refuses as the
     // platform object it is in Gecko (its state is data now, which the codec would copy)
     const streamClasses = [ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream,
@@ -4265,6 +4283,7 @@
     isStreamObject(v) { return streamHooks.is ? streamHooks.is(v) : false; },
     bytesStream(bytes) { makeStreams(); return streamHooks.bytes(bytes); },
     readAllBytes(stream, method, response) { makeStreams(); return streamHooks.readAll(stream, method, response); },
+    takeQueuedBytes(stream) { makeStreams(); return streamHooks.takeQueued(stream); },
     // A persistent checkpoint's animations (task 7858b, src/checkpoint/capture.js and restore.js): a
     // running animation's finish task and the task of its finish or cancel event, made again before
     // the animations' states are put back (the tasks read them when they run), and the animations in

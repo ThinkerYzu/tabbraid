@@ -1277,6 +1277,26 @@
       return new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
     }
   }
+  // The checks FetchUtil::StreamResponseToJS makes, in its order, on the value a
+  // WebAssembly.compileStreaming or instantiateStreaming call resolved to (for mrt_js.cpp's
+  // ConsumeStream): the failed check's name ("value", ["mime", type], "cors", "status", "used",
+  // "stream"), or [the body's bytes, the response's URL, its SourceMap header or null], the body
+  // then used. The Content-Type is the raw header value, ASCII-lowercased, so "application/wasm;
+  // charset=..." is refused as Firefox refuses it. A ReadableStream body is taken only when all of
+  // it is queued already: it must be handed over before ConsumeStream returns (see there); else
+  // "stream".
+  global.__mrt.wasmStreamBody = r => {
+    if (!implementsInterface(r, "Response")) return "value";
+    const type = String(r.headers.get("content-type") ?? "").replace(/[A-Z]+/g, c => c.toLowerCase());
+    if (type !== "application/wasm") return ["mime", type];
+    if (r.type !== "basic" && r.type !== "cors" && r.type !== "default") return "cors";
+    if (!(r.status >= 200 && r.status < 300)) return "status";
+    if (r.bodyUsed || (r._stream && r._stream._disturbed)) return "used";
+    const bytes = r._fromStream ? global.__mrt.takeQueuedBytes(r._stream) : bodyAsBytes(r._body);
+    if (bytes === null) return "stream";
+    r.bodyUsed = true;
+    return [bytes, r.url, r.headers.get("sourcemap")];
+  };
   function requestBaseURL() {
     return isWorker ? pageURL.href : documentBase();
   }

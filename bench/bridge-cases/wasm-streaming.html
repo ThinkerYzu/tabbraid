@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- WebAssembly.compileStreaming and instantiateStreaming (GAPS B413, task 33941) against release
+     Firefox: bench/compare_bridge.py wasm-streaming. A module served as application/wasm compiled
+     and instantiated from fetch, and FetchUtil::StreamResponseToJS's checks in their order: not a
+     Response, the MIME type (raw header, case, parameters), the response type, the status, a used
+     body, then bad bytes (CompileError) and imports (TypeError, LinkError). The module
+     (wasm-streaming-child.wasm, also served as .bin) imports env.k and exports addk(a, b) = a + b + k(). -->
+<html><head><meta charset="utf-8"><title>wasm-streaming</title></head><body><p>wasm-streaming test</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const E = e => e ? (e.constructor && e.constructor.name) + " " + e.name + ": " + e.message : "null";
+  const A = async (what, f) => { try { L(what, "ok", JSON.stringify(await f())); } catch (e) { L(what, "rejects", E(e)); } };
+  const C = WebAssembly.compileStreaming, I = WebAssembly.instantiateStreaming;
+  const imports = { env: { k: () => 100 } };
+  const url = "wasm-streaming-child.wasm";
+  const bytes = async () => new Uint8Array(await (await fetch(url)).arrayBuffer());
+  const wasmResponse = async (init = {}) => new Response(await bytes(), { headers: { "content-type": "application/wasm" }, ...init });
+  const moduleDesc = m => [Object.prototype.toString.call(m), WebAssembly.Module.imports(m), WebAssembly.Module.exports(m)];
+
+  L("shape", typeof C, typeof I, C.length, I.length, C.name, I.name);
+  await A("compile", async () => moduleDesc(await C(fetch(url))));
+  await A("compile response", async () => moduleDesc(await C(await fetch(url))));
+  await A("instantiate", async () => {
+    const r = await I(fetch(url), imports);
+    return [Object.keys(r).sort(), r.instance.exports.addk(2, 3), moduleDesc(r.module)];
+  });
+  await A("body used after", async () => { const r = await fetch(url); await C(r); return [r.bodyUsed, r.type, r.status]; });
+  await A("constructed", async () => { const r = await wasmResponse(); const m = await C(r); return [r.type, r.bodyUsed, moduleDesc(m)]; });
+  await A("upper-case type", async () => moduleDesc(await C(wasmResponse({ headers: { "content-type": "Application/WASM" } }))));
+  await A("clone", async () => {
+    const r = await fetch(url), c = r.clone();
+    const m = await C(r);
+    return [moduleDesc(m).length, (await c.arrayBuffer()).byteLength];
+  });
+  await A("returns a promise", () => { const p = C(fetch(url)); return [p instanceof Promise, Object.prototype.toString.call(p)]; });
+
+  // not a Response
+  await A("number", () => C(42));
+  await A("object", () => C({}));
+  await A("string promise", () => C(Promise.resolve("x")));
+  await A("rejected promise", () => C(Promise.reject(new RangeError("mine"))));
+  await A("no argument", () => C());
+  await A("instantiate number", () => I(42, imports));
+  // the MIME type, before the status and the body
+  await A("octet-stream", () => C(fetch("wasm-streaming-child.bin")));
+  await A("404", () => C(fetch("wasm-streaming-missing-child.wasm")));
+  await A("parameters", () => C(wasmResponse({ headers: { "content-type": "application/wasm; charset=utf-8" } })));
+  await A("no type", async () => C(new Response(await bytes())));
+  await A("error response", () => C(Response.error()));
+  await A("bad status", () => C(wasmResponse({ status: 404 })));
+  await A("bad status and type", () => C(wasmResponse({ status: 500, headers: { "content-type": "text/plain" } })));
+  await A("used", async () => { const r = await fetch(url); await r.arrayBuffer(); return C(r); });
+  await A("used instantiate", async () => { const r = await fetch(url); await r.text(); return I(r, imports); });
+  // the bytes
+  await A("bad bytes", () => C(fetch("wasm-streaming-bad-child.wasm")));
+  await A("empty body", () => C(new Response(null, { headers: { "content-type": "application/wasm" } })));
+  await A("stream body", async () => {
+    const b = await bytes();
+    const body = new ReadableStream({ start(c) { c.enqueue(b.subarray(0, 20)); c.enqueue(b.subarray(20)); c.close(); } });
+    return moduleDesc(await C(new Response(body, { headers: { "content-type": "application/wasm" } }))).length;
+  });
+  await A("stream body filled later", async () => {
+    const b = await bytes();
+    const body = new ReadableStream({ start(c) { setTimeout(() => { c.enqueue(b); c.close(); }, 50); } });
+    return moduleDesc(await C(new Response(body, { headers: { "content-type": "application/wasm" } }))).length;
+  });
+  await A("no imports", () => I(fetch(url)));
+  await A("bad import", () => I(fetch(url), { env: { k: 5 } }));
+  await A("worker", () => new Promise((resolve, reject) => {
+    const src = `WebAssembly.instantiateStreaming(fetch(${JSON.stringify(new URL(url, location.href).href)}), { env: { k: () => 7 } })
+      .then(r => postMessage(r.instance.exports.addk(1, 2)), e => postMessage(e.name + ": " + e.message));
+      WebAssembly.compileStreaming(fetch(${JSON.stringify(new URL("wasm-streaming-child.bin", location.href).href)}))
+      .then(() => postMessage("compiled"), e => postMessage(e.name + ": " + e.message));`;
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+    const got = [];
+    w.onmessage = e => { got.push(e.data); if (got.length === 2) { w.terminate(); resolve(got.sort()); } };
+    w.onerror = e => reject(new Error("worker error " + e.message));
+  }));
+  L("done");
+})();
+</script>
+</body></html>
