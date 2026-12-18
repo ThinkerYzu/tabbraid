@@ -509,6 +509,9 @@ function moveFrameDocument(state, doc) {
   // (a document's replaceChildren() refuses a second root element before it removes the first)
   doc.replaceChildren();
   doc.append(...moved);
+  // (shadow roots built in the windowless holder, or in the frame's previous document, get their
+  // adopted sheets here: adopted.js)
+  remirrorAdoptedSheets(doc);
   if (doc.head) resourceBase(doc.head);
   adoptedStyle(doc, state.adopted);
   if (doc.defaultView) listen(doc.defaultView);

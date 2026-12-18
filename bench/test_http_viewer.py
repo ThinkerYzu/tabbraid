@@ -5039,6 +5039,11 @@ class Runtime(unittest.TestCase):
             self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
             browser.switch_to_frame(browser.find_element("id", "page"))
             self.assertEqual(browser.execute_script(state), [rgb((50,60,70)), rgb((20,30,40)), rgb((9,9,9))])
+            # (a frame's shadow root with an adopted sheet: built while the frame document has no window, a303b)
+            framed = """const doc=document.getElementById('framed').contentDocument;
+                const p=doc?.getElementById('fhost')?.shadowRoot?.querySelector('.probe');
+                return p ? getComputedStyle(p).color : null;"""
+            self.until(lambda: browser.execute_script(framed) == rgb((70,80,90)))
             expected = [(50,60,70), (50,60,70), (50,60,70), (80,90,100), (100,110,120), (1,2,3), (100,110,120), (160,170,180)]
             shared = [(100,110,120), (130,140,150), (100,110,120), (100,110,120), (100,110,120), (100,110,120), (100,110,120), (160,170,180)]
             for step, (a,b) in enumerate(zip(expected, shared), 1):
@@ -5052,8 +5057,12 @@ class Runtime(unittest.TestCase):
                     self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
                     browser.switch_to_frame(browser.find_element("id", "page"))
                     self.assertEqual(browser.execute_script(state), [rgb(a), rgb(b), rgb((9,9,9))])
+                    self.until(lambda: browser.execute_script(framed) == rgb((70,80,90)))
             self.assertEqual(browser.execute_script('return document.getElementById("one").shadowRoot.children.length'), 2)
             self.assertEqual(browser.execute_script('return window.__shadowFixtureStarts || 0'), 0, "page scripts ran in viewer")
+            browser.switch_to_frame()
+            self.assertTrue(browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"))
+            browser.switch_to_frame(browser.find_element("id", "page"))
             # Exercise the driver's exact privileged consumer in its persistent Xray sandbox.
             # Extract its constant without importing the driver (which launches a session).
             import ast

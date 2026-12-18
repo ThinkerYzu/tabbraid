@@ -2,6 +2,7 @@
 <style>.probe{color:rgb(9,9,9)}</style>
 <button id="advance">Advance styles</button><output id="stage">0</output>
 <p class="probe" id="outside">Outside</p><div id="one"></div><div id="two"></div>
+<iframe id="framed"></iframe>
 <script>
 window.__shadowFixtureStarts=1;
 const shared = new CSSStyleSheet();
@@ -17,6 +18,15 @@ function children(root) { root.innerHTML='<style>.probe{color:rgb(1,2,3)}</style
 roots.forEach(children);
 roots[0].adoptedStyleSheets=[shared,override,print,disabled];
 roots[1].adoptedStyleSheets=[shared];
+// A shadow root with an adopted sheet inside a frame: the viewer builds a frame's document in a
+// windowless holder before the frame is in its copy (a303b, B408).
+const framed = document.getElementById('framed').contentDocument;
+framed.body.innerHTML = '<div id="fhost"></div>';
+const froot = framed.getElementById('fhost').attachShadow({mode:'open'});
+froot.innerHTML = '<p class="probe">Framed</p>';
+const fsheet = new framed.defaultView.CSSStyleSheet();
+fsheet.replaceSync('.probe{color:rgb(70,80,90)}');
+froot.adoptedStyleSheets=[fsheet];
 let stage=0;
 document.getElementById('advance').onclick=() => {
   stage++;
