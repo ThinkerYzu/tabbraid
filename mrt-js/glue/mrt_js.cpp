@@ -173,7 +173,7 @@ struct LifecycleCallbackArgs {
 
 struct CustomElementDefinition {
   std::string mType;       // the name it was defined with
-  std::string mLocalName;  // the same: customized built-in elements are not supported
+  std::string mLocalName;  // the same, or the tag a customized built-in element extends (B276)
   JS::Heap<JSObject*> mConstructor;
   // LifecycleCallbacks; null when the prototype has none
   JS::Heap<JSObject*> mConnectedCallback, mDisconnectedCallback, mAdoptedCallback, mAttributeChangedCallback,
@@ -222,6 +222,9 @@ struct CustomElements {
   // CustomElementData::mCustomElementDefinition and mReactionQueue
   std::unordered_map<uint32_t, CustomElementDefinition*> mElementDefinition;
   std::unordered_map<uint32_t, std::vector<CustomElementReaction>> mReactionQueue;
+  // CustomElementData::mType of the elements createElement(name, {is}) made, which have no `is`
+  // attribute: their is value (IsValueOf; task 4881e)
+  std::unordered_map<uint32_t, std::string> mIsValue;
   // CustomElementReactionsStack
   std::vector<std::vector<uint32_t>> mReactionsStack;
   std::vector<uint32_t> mBackupQueue;
@@ -1541,18 +1544,46 @@ static CustomElementRegistryData* CurrentRegistry(JSContext* cx) {
   return global ? RegistryForDoc(DocOfWindowGlobal(global)) : nullptr;
 }
 
-// CustomElementRegistry::LookupCustomElementDefinition by local name (HTML namespace, no `is`), in
-// the registry of document `aDoc`'s window.
-static CustomElementDefinition* LookupCustomElementDefinition(uint32_t aDoc, const std::string& aLocalName) {
+// CustomElementRegistry::LookupCustomElementDefinition for an HTML element of local name
+// `aLocalName` and is value `aIs` ("" for none), in the registry of document `aDoc`'s window: the
+// definition of its type (the local name if it is a valid custom element name, else the is value,
+// as NewXULOrHTMLElement picks typeAtom) whose local name is the element's.
+static CustomElementDefinition* LookupCustomElementDefinition(uint32_t aDoc, const std::string& aLocalName,
+                                                              const std::string& aIs = std::string()) {
   CustomElementRegistryData* registry = tJs->ce.mDefinitionCount ? RegistryForDoc(aDoc) : nullptr;
   if (!registry) return nullptr;
-  auto it = registry->mCustomDefinitions.find(aLocalName);
-  return it == registry->mCustomDefinitions.end() ? nullptr : it->second;
+  const std::string& type = mrt_dom_is_custom_element_name(aLocalName.data(), aLocalName.size()) ? aLocalName : aIs;
+  if (type.empty()) return nullptr;
+  auto it = registry->mCustomDefinitions.find(type);
+  return it == registry->mCustomDefinitions.end() || it->second->mLocalName != aLocalName ? nullptr : it->second;
 }
 
-// The definition for element `aElement`'s name in its document's registry.
+// The definition named `aName` in a registry (mCustomDefinitions), whatever its local name: get()
+// and whenDefined()'s.
+static CustomElementDefinition* DefinitionNamed(CustomElementRegistryData* aRegistry, const std::string& aName) {
+  if (!aRegistry) return nullptr;
+  auto it = aRegistry->mCustomDefinitions.find(aName);
+  return it == aRegistry->mCustomDefinitions.end() ? nullptr : it->second;
+}
+
+// An element's is value (CustomElementData's type for a customized built-in element): what
+// createElement's `is` option gave, else the `is` attribute of an element the parser made or of a
+// copy of one, which the arena gave an undefined custom element state (mrt_dom init_ce_state); ""
+// for none. (Gecko keeps the value the element was made with; here a later change of the attribute
+// changes it.)
+static std::string IsValueOf(uint32_t aElement) {
+  auto it = tJs->ce.mIsValue.find(aElement);
+  if (it != tJs->ce.mIsValue.end()) return it->second;
+  if (mrt_dom_ce_state(tJs->host, aElement) == CE_UNCUSTOMIZED) return std::string();
+  const char* s;
+  size_t len;
+  if (!mrt_dom_get_attr_ns(tJs->host, aElement, "", 0, "is", 2, &s, &len)) return std::string();
+  return std::string(s, len);
+}
+
+// The definition for element `aElement`'s name and is value in its document's registry.
 static CustomElementDefinition* LookupCustomElementDefinitionFor(uint32_t aElement) {
-  return LookupCustomElementDefinition(mrt_dom_node_document(tJs->host, aElement), LocalName(aElement));
+  return LookupCustomElementDefinition(mrt_dom_node_document(tJs->host, aElement), LocalName(aElement), IsValueOf(aElement));
 }
 
 // CustomElementRegistry::LookupCustomElementDefinition by constructor. A scan: a page defines a few
@@ -4688,16 +4719,31 @@ static uint32_t OwnedBy(uint32_t doc, uint32_t id) {
   return id;
 }
 
-static bool CreateHTMLElement(JSContext* cx, const std::string& tag, JS::MutableHandleValue rval, uint32_t doc = 1) {
+static bool CreateHTMLElement(JSContext* cx, const std::string& tag, JS::MutableHandleValue rval, uint32_t doc = 1,
+                              const std::string& is = std::string()) {
   // the name defined in the registry of `doc`'s window (none for a document without one)
-  if (CustomElementDefinition* definition = LookupCustomElementDefinition(doc, tag)) {
+  CustomElementDefinition* definition = LookupCustomElementDefinition(doc, tag, is);
+  if (definition && definition->mLocalName == definition->mType) {
     if (DoCustomElementCreate(cx, definition, rval)) return true;
     ReportCustomElementException(cx, "constructor");
     uint32_t id = OwnedBy(doc, mrt_dom_create_element(tJs->host, tag.data(), tag.size()));
     mrt_dom_set_ce_state(tJs->host, id, CE_FAILED);
     return Wrap(cx, id, rval);
   }
-  return Wrap(cx, OwnedBy(doc, mrt_dom_create_element(tJs->host, tag.data(), tag.size())), rval);
+  uint32_t id = OwnedBy(doc, mrt_dom_create_element(tJs->host, tag.data(), tag.size()));
+  // An is value (createElement's `is` option) makes an undefined element of that type
+  // (NewXULOrHTMLElement step 6.3); a customized built-in element of a defined type is upgraded at
+  // once (step 4, synchronous custom elements), its constructor's exception reported.
+  if (!is.empty() && !mrt_dom_is_custom_element_name(tag.data(), tag.size())) {
+    tJs->ce.mIsValue[id] = is;
+    mrt_dom_set_ce_state(tJs->host, id, CE_UNDEFINED);
+    if (definition) {
+      if (!Wrap(cx, id, rval)) return false;
+      if (!Upgrade(cx, id, definition)) ReportCustomElementException(cx, "constructor");
+      return true;
+    }
+  }
+  return Wrap(cx, id, rval);
 }
 // nsContentUtils::IsValidElementLocalName and IsValidNamespacePrefix, over UTF-8 (bytes 0x80 and
 // up stand for the non-ASCII characters both accept)
@@ -4730,6 +4776,16 @@ static bool IsValidNamespacePrefix(const std::string& aPrefix) {
   return true;
 }
 
+// The `is` member of createElement's (DOMString or ElementCreationOptions) options: a string is
+// ignored, as is an object without `is` ("" then).
+static bool ElementCreationIs(JSContext* cx, JS::HandleValue aOptions, std::string& aIs) {
+  if (!aOptions.isObject()) return true;
+  JS::RootedObject options(cx, &aOptions.toObject());
+  JS::RootedValue is(cx);
+  if (!JS_GetProperty(cx, options, "is", &is)) return false;
+  return is.isUndefined() || ArgUTF8(cx, is, aIs);
+}
+
 NATIVE(Document_createElement) {
   THIS_NODE;
   AutoCEReaction ceReaction(cx);
@@ -4744,7 +4800,9 @@ NATIVE(Document_createElement) {
     uint32_t id = mrt_dom_create_element_qualified(tJs->host, "", 0, "", SIZE_MAX, tag.data(), tag.size());
     return Wrap(cx, OwnedBy(self, id), args.rval());
   }
-  return CreateHTMLElement(cx, tag, args.rval(), self);
+  std::string is;
+  if (!ElementCreationIs(cx, args.get(1), is)) return false;
+  return CreateHTMLElement(cx, tag, args.rval(), self, is);
 }
 
 // Document::CreateElementNS: the qualified name checked as nsContentUtils::GetNodeInfoFromQName
@@ -4754,7 +4812,8 @@ NATIVE(Document_createElement) {
 // The internal createElementNS steps (DOM #internal-createelementns-steps) for document `self`, its
 // arguments converted here: Document.createElementNS and DOMImplementation.createDocument
 // (native_nodes.h).
-static bool CreateElementNS(JSContext* cx, uint32_t self, JS::HandleValue nsValue, JS::HandleValue qnameValue, JS::MutableHandleValue rval) {
+static bool CreateElementNS(JSContext* cx, uint32_t self, JS::HandleValue nsValue, JS::HandleValue qnameValue, JS::MutableHandleValue rval,
+                            JS::HandleValue optionsValue = JS::UndefinedHandleValue) {
   AutoCEReaction ceReaction(cx);
   std::string nsURI, qname;
   if (!nsValue.isNullOrUndefined() && !ArgUTF8(cx, nsValue, nsURI)) return false;
@@ -4782,7 +4841,9 @@ static bool CreateElementNS(JSContext* cx, uint32_t self, JS::HandleValue nsValu
     return ThrowNamedDOMException(cx, "NamespaceError", "An attempt was made to create or change an object in a way which is incorrect with regard to namespaces");
   }
   if (nsURI == "http://www.w3.org/1999/xhtml") {
-    if (!CreateHTMLElement(cx, local, rval, self)) return false;
+    std::string is;
+    if (!ElementCreationIs(cx, optionsValue, is)) return false;
+    if (!CreateHTMLElement(cx, local, rval, self, is)) return false;
     if (hasPrefix) mrt_dom_set_element_prefix(tJs->host, NodeOf(rval), prefix.data(), prefix.size());
     return true;
   }
@@ -4792,7 +4853,7 @@ static bool CreateElementNS(JSContext* cx, uint32_t self, JS::HandleValue nsValu
 }
 NATIVE(Document_createElementNS) {
   THIS_NODE;
-  return CreateElementNS(cx, self, args.get(0), args.get(1), args.rval());
+  return CreateElementNS(cx, self, args.get(0), args.get(1), args.rval(), args.get(2));
 }
 NATIVE(Document_createTextNode) {
   THIS_NODE;
@@ -4906,6 +4967,22 @@ static bool DocumentFragment_constructor(JSContext* cx, unsigned argc, JS::Value
   return NodeConstructor(cx, argc, vp, 11, "DocumentFragment");
 }
 static bool Document_constructor(JSContext* cx, unsigned argc, JS::Value* vp) { return NodeConstructor(cx, argc, vp, 9, "Document"); }
+// The is values createElement's option gave (there is no `is` attribute to copy) go to the copies,
+// as Gecko's clone keeps CustomElementData's type: the original and its copy walked together, each
+// copy left undefined for EnqueueUpgradesForNewSubtree (task 4881e). (Shadow trees are not walked.)
+static void CopyIsValues(uint32_t aOriginal, uint32_t aCopy, bool aDeep) {
+  auto& values = tJs->ce.mIsValue;
+  if (values.empty()) return;
+  for (uint32_t o = aOriginal, c = aCopy; o && c;
+       o = aDeep ? NextInTree(o, aOriginal) : 0, c = aDeep ? NextInTree(c, aCopy) : 0) {
+    auto it = values.find(o);
+    if (it == values.end()) continue;
+    std::string is = it->second;
+    values[c] = std::move(is);
+    if (mrt_dom_ce_state(tJs->host, c) == CE_UNCUSTOMIZED) mrt_dom_set_ce_state(tJs->host, c, CE_UNDEFINED);
+  }
+}
+
 NATIVE(Node_cloneNode) {
   THIS_NODE;
   AutoCEReaction ceReaction(cx);
@@ -4914,6 +4991,7 @@ NATIVE(Node_cloneNode) {
     return false;
   }
   uint32_t clone = mrt_dom_clone(tJs->host, self, JS::ToBoolean(args.get(0)));
+  CopyIsValues(self, clone, JS::ToBoolean(args.get(0)));
   EnqueueUpgradesForNewSubtree(clone);
   return Wrap(cx, clone, args.rval());
 }
@@ -4941,6 +5019,7 @@ NATIVE(Document_importNode) {
     return false;
   }
   uint32_t clone = mrt_dom_clone(tJs->host, node, JS::ToBoolean(args.get(1)));
+  CopyIsValues(node, clone, JS::ToBoolean(args.get(1)));
   // the copy belongs to the importing document, its templates' contents to that document's contents
   // owner (Document::ImportNode, nsINode::CloneAndAdopt)
   if (uint32_t doc = NodeOf(args.thisv())) mrt_dom_place_in(tJs->host, clone, doc);
@@ -5253,8 +5332,9 @@ static bool WrapWithProto(JSContext* cx, uint32_t id, JS::HandleObject proto, JS
   return true;
 }
 
-// HTMLConstructor (dom/bindings/BindingUtils.cpp): `HTMLElement` called as `super()` from a custom
-// element's constructor. Autonomous custom elements only (no `extends`).
+// HTMLConstructor (dom/bindings/BindingUtils.cpp): `HTMLElement`, or the interface of the tag a
+// customized built-in element extends (`HTMLButtonElement`), called as `super()` from a custom
+// element's constructor.
 static bool HTMLConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   if (!args.isConstructing()) {
@@ -5274,10 +5354,30 @@ static bool HTMLConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
     ThrowTypeError(cx, "Illegal constructor.");
     return false;
   }
+  JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
+  // 6-7. The active function is HTMLElement for an autonomous custom element, else the interface of
+  // the tag it extends: their prototypes (an interface object's `prototype` is read-only and
+  // permanent) are the same.
+  {
+    // (define() took only a tag of kHTMLTags: one is found)
+    int slot = SLOT_HTML_ELEMENT;
+    if (definition->mLocalName != definition->mType) {
+      for (const auto& t : kHTMLTags) {
+        if (definition->mLocalName == t.tag && t.interface >= 0) slot = SLOT_HTML_INTERFACES + t.interface;
+      }
+      if (slot != SLOT_HTML_ELEMENT && !EnsureHTMLInterface(cx, global, slot - SLOT_HTML_INTERFACES)) return false;
+    }
+    JS::RootedObject callee(cx, &args.callee());
+    JS::RootedValue calleeProto(cx);
+    if (!JS_GetProperty(cx, callee, "prototype", &calleeProto)) return false;
+    if (!calleeProto.isObject() || &calleeProto.toObject() != &JS::GetReservedSlot(global, slot).toObject()) {
+      ThrowTypeError(cx, "Illegal constructor.");
+      return false;
+    }
+  }
   // 10-11. GetDesiredProto: NewTarget.prototype, or HTMLElement.prototype if it is not an object.
   JS::RootedValue protoVal(cx);
   if (!JS_GetProperty(cx, newTarget, "prototype", &protoVal)) return false;
-  JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
   JS::RootedObject desiredProto(cx, protoVal.isObject() ? &protoVal.toObject()
                                                         : &JS::GetReservedSlot(global, SLOT_HTML_ELEMENT).toObject());
   uint32_t element;
@@ -5287,6 +5387,8 @@ static bool HTMLConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
     element = OwnedBy(DocOfWindowGlobal(global), mrt_dom_create_element(tJs->host, definition->mLocalName.data(), definition->mLocalName.size()));
     mrt_dom_set_ce_state(tJs->host, element, CE_CUSTOM);
     ce.mElementDefinition[element] = definition;
+    // a customized built-in element's is value is its type
+    if (definition->mLocalName != definition->mType) ce.mIsValue[element] = definition->mType;
   } else {
     // 12-15. An upgrade: the element being upgraded takes the constructor's prototype.
     element = definition->mConstructionStack.back();
@@ -5420,14 +5522,28 @@ NATIVE(CustomElementRegistry_define) {
     ThrowNamedDOMException(cx, "NotSupportedError", "'%s' and '%s' have the same constructor", name.c_str(), other->mType.c_str());
     return false;
   }
-  // 5-7. `extends` (customized built-in elements) is not supported (GAPS B276).
+  // 5-7. `extends`: a customized built-in element, whose local name is the tag it extends (task
+  // 4881e, B276). The tag must be HTML's, with an interface of its own or HTMLElement (not
+  // HTMLUnknownElement, nor bgsound or multicol, which Gecko's tag list has with that interface).
+  std::string localName = name;
   if (args.get(2).isObject()) {
     JS::RootedObject options(cx, &args.get(2).toObject());
     JS::RootedValue extends(cx);
     if (!JS_GetProperty(cx, options, "extends", &extends)) return false;
     if (!extends.isUndefined()) {
-      ThrowNamedDOMException(cx, "NotSupportedError", "customized built-in elements are not supported (mini runtime)");
-      return false;
+      std::string tag;
+      if (!ArgUTF8(cx, extends, tag)) return false;
+      if (mrt_dom_is_custom_element_name(tag.data(), tag.size())) {
+        ThrowNamedDOMException(cx, "NotSupportedError", "'%s' cannot extend a custom element", name.c_str());
+        return false;
+      }
+      bool known = false;
+      for (const auto& t : kHTMLTags) known = known || (tag == t.tag && tag != "bgsound" && tag != "multicol");
+      if (!known) {
+        ThrowNamedDOMException(cx, "NotSupportedError", "Operation is not supported");
+        return false;
+      }
+      localName = tag;
     }
   }
   // 8.
@@ -5437,7 +5553,7 @@ NATIVE(CustomElementRegistry_define) {
   }
   auto definition = std::make_unique<CustomElementDefinition>();
   definition->mType = name;
-  definition->mLocalName = name;
+  definition->mLocalName = localName;
   {
     // 9-14, with the "running" flag set (AutoRestore).
     struct Restore {
@@ -5486,10 +5602,10 @@ NATIVE(CustomElementRegistry_define) {
   ce.mDefinitions.push_back(std::move(definition));
   ce.mCustomDefinitions[name] = def;
   tJs->ce.mDefinitionCount++;
-  // 18. UpgradeCandidates: the connected undefined elements of that name in its window's document,
+  // 18. UpgradeCandidates: the connected undefined elements of that type in its window's document,
   // in tree order.
   for (uint32_t n = ce.mDoc; n; n = NextInSubtree(n, ce.mDoc)) {
-    if (mrt_dom_ce_state(tJs->host, n) == CE_UNDEFINED && LocalName(n) == name) EnqueueUpgradeReaction(n, def);
+    if (mrt_dom_ce_state(tJs->host, n) == CE_UNDEFINED && LookupCustomElementDefinitionFor(n) == def) EnqueueUpgradeReaction(n, def);
   }
   // 19. whenDefined's promise.
   auto it = ce.mWhenDefinedPromiseMap.find(name);
@@ -5510,7 +5626,7 @@ NATIVE(CustomElementRegistry_get) {
   std::string name;
   if (!ArgUTF8(cx, args.get(0), name)) return false;
   CustomElementRegistryData* registry = RegistryOf(args.thisv());
-  CustomElementDefinition* definition = registry ? LookupCustomElementDefinition(registry->mDoc, name) : nullptr;
+  CustomElementDefinition* definition = DefinitionNamed(registry, name);
   if (definition) {
     // the constructor is of the window that defined it: wrapped for a caller in another compartment
     args.rval().setObject(*definition->mConstructor.get());
@@ -5555,7 +5671,7 @@ NATIVE(CustomElementRegistry_whenDefined) {
     if (!JS_GetPendingException(cx, &exn)) return false;
     JS_ClearPendingException(cx);
     promise = JS::CallOriginalPromiseReject(cx, exn);
-  } else if (CustomElementDefinition* definition = registry ? LookupCustomElementDefinition(registry->mDoc, name) : nullptr) {
+  } else if (CustomElementDefinition* definition = DefinitionNamed(registry, name)) {
     JS::RootedValue ctor(cx, JS::ObjectValue(*definition->mConstructor.get()));
     if (!JS_WrapValue(cx, &ctor)) return false;
     promise = JS::CallOriginalPromiseResolve(cx, ctor);
@@ -7291,8 +7407,10 @@ static bool EnsureHTMLInterface(JSContext* cx, JS::HandleObject global, int i) {
   int outerInterface = sMakingInterface;
   sMakingGlobal = global;
   sMakingInterface = i;
+  // (each has Web IDL's [HTMLConstructor] but HTMLMediaElement, an abstract interface)
   bool made = DefineInterface(cx, global, kHTMLInterfaceNames[i], SLOT_HTML_INTERFACES + i,
-                              parent < 0 ? SLOT_HTML_ELEMENT : SLOT_HTML_INTERFACES + parent, props, fns);
+                              parent < 0 ? SLOT_HTML_ELEMENT : SLOT_HTML_INTERFACES + parent, props, fns, nullptr, nullptr,
+                              strcmp(kHTMLInterfaceNames[i], "HTMLMediaElement") ? HTMLConstructor : Illegal_constructor);
   sMakingGlobal = outerGlobal;
   sMakingInterface = outerInterface;
   if (!made) return false;
@@ -11481,8 +11599,11 @@ int mrt_js_checkpoint_census(MrtJs* js, int timers, const char** out) {
     if (registry->mIsCustomDefinitionRunning || (doc != 1 && !registry->mDefinitions.empty())) return reject("custom-element-reactions");
     for (auto& def : registry->mDefinitions) {
       if (!def->mConstructionStack.empty()) return reject("custom-element-reactions");
+      // a definition's local name and the elements' is values are not in the image (B276)
+      if (def->mLocalName != def->mType) return reject("customized-built-in-elements");
     }
   }
+  if (!js->ce.mIsValue.empty()) return reject("customized-built-in-elements");
 
   uint32_t pending = 0;
   // The test owns the page scripts and invokes this after Page::eval has drained microtasks.

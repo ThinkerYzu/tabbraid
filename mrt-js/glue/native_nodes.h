@@ -1545,6 +1545,18 @@ static void SerializeHTML(uint32_t node, std::string& out, bool skipNoscript) {
         AppendEscaped(out, AttrPart(node, i, 3).value_or(""), true);
         out += '"';
       }
+      // an is value with no `is` attribute (createElement's `is` option, a customized built-in
+      // element's constructor) is written as one (HTML's fragment serializing, task 4881e)
+      if (html && !tJs->ce.mIsValue.empty()) {
+        auto it = tJs->ce.mIsValue.find(node);
+        const char* s;
+        size_t len;
+        if (it != tJs->ce.mIsValue.end() && !mrt_dom_get_attr_ns(tJs->host, node, "", 0, "is", 2, &s, &len)) {
+          out += " is=\"";
+          AppendEscaped(out, it->second, true);
+          out += '"';
+        }
+      }
       out += '>';
       if (html && IsVoidHTML(tag)) return;
       if (html && IsRawTextElement(node)) {

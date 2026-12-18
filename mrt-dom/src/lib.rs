@@ -1115,12 +1115,15 @@ impl Dom {
     }
 
     /// Sets an element's custom element state as it is created: undefined for an HTML element with
-    /// a valid custom element name (`nsContentUtils::NewXULOrHTMLElement`, step 6.3), uncustomized
-    /// for any other. Call once the namespace is set.
+    /// a valid custom element name or an is value (`nsContentUtils::NewXULOrHTMLElement`, step 6.3),
+    /// uncustomized for any other. The is value of an element the parser made, or a copy of one, is
+    /// its `is` attribute (HTML's "create an element for a token"; task 4881e, B276); that of
+    /// `createElement(name, {is})` is the C++ layer's, which sets the state itself. Call once the
+    /// namespace and the attributes are set.
     pub(crate) fn init_ce_state(&mut self, id: NodeId) {
         let n = &self.nodes[id as usize];
-        let state = if n.ns == NS_HTML && is_custom_element_name(self.names.get(n.name)) { CE_UNDEFINED } else { CE_UNCUSTOMIZED };
-        self.set_ce_state(id, state);
+        let undefined = n.ns == NS_HTML && (is_custom_element_name(self.names.get(n.name)) || self.get_attribute_ns(id, "", "is").is_some());
+        self.set_ce_state(id, if undefined { CE_UNDEFINED } else { CE_UNCUSTOMIZED });
     }
 
     /// The custom element state of an element (`CE_*`).
@@ -1862,7 +1865,6 @@ impl Dom {
                 let ns = self.namespace_number(namespace).unwrap_or(0);
                 self.nodes[id as usize].ns = ns;
                 self.set_element_prefix(id, prefix.as_deref());
-                self.init_ce_state(id);
                 if *started {
                     self.set_script_started(id);
                 }
@@ -1890,6 +1892,8 @@ impl Dom {
                 if !list.is_empty() {
                     self.add_attributes(id, &list);
                 }
+                // (after the attributes: an `is` attribute is the copy's is value)
+                self.init_ce_state(id);
                 if let Some((flags, shadow_children)) = shadow {
                     let root = self.new_shadow_root(id, *flags);
                     for c in shadow_children {

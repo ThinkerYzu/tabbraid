@@ -689,6 +689,112 @@ await FontFace.prototype.load.call({}).then(() => log.push(["guard", "resolved"]
             ["guard", "TypeError"],
         ])
 
+    def test_customized_built_in_elements(self):
+        self.maxDiff = None
+        # Outlook's search box (task 4881e) is an <input is=...> and a <button is=...> React makes
+        # with createElement(tag, {is}). Expected: Firefox 153 running the same page script. (In
+        # Firefox a customized built-in element whose upgrade throws stops later upgrades of the
+        # page, so that case is last.)
+        (self.root / "built-ins.html").write_text("<!doctype html><body><script>\n" + '''(async () => {
+const log = window.__log = [];
+const err = e => e && (e.constructor.name + ":" + e.name);
+class Mag extends HTMLButtonElement {
+  constructor() { super(); this.made = (this.made || 0) + 1; }
+  connectedCallback() { log.push(["connected", this.localName, this.getAttribute("is")]); }
+}
+customElements.define("x-mag", Mag, { extends: "button" });
+log.push(["get", customElements.get("x-mag") === Mag, customElements.getName(Mag)]);
+const a = document.createElement("button", { is: "x-mag" });
+log.push(["create", a instanceof Mag, a.localName, a.outerHTML, a.made, a.matches(":defined")]);
+const b = new Mag();
+log.push(["new", b instanceof Mag, b.localName, b.outerHTML, b.made]);
+document.body.append(a);
+const d = document.createElement("div");
+d.innerHTML = '<button is="x-mag">p</button><input is="x-combo">';
+log.push(["parsed", d.firstChild instanceof Mag, d.firstChild.made, d.lastChild.matches(":defined")]);
+class Combo extends HTMLInputElement {}
+customElements.define("x-combo", Combo, { extends: "input" });
+log.push(["late-define-detached", d.lastChild instanceof Combo]);
+document.body.append(d);
+log.push(["late-define-attached", d.lastChild instanceof Combo, d.lastChild.matches(":defined")]);
+const c = d.firstChild.cloneNode(true);
+log.push(["clone", c instanceof Mag, c.getAttribute("is")]);
+const c2 = a.cloneNode();
+log.push(["clone-created", c2 instanceof Mag, c2.outerHTML]);
+for (const [name, ext] of [["x-e1", "x-other"], ["x-e2", "bgsound"], ["x-e3", "foo"], ["x-e4", "BUTTON"]]) {
+  try { customElements.define(name, class extends HTMLElement {}, { extends: ext }); log.push(["def", name, "ok"]); } catch (e) { log.push(["def", name, err(e)]); }
+}
+try { new (class W extends HTMLDivElement {})(); } catch (e) { log.push(["undefined-new", err(e)]); }
+class Auto extends HTMLElement {}
+customElements.define("x-auto", Auto);
+log.push(["auto-is", document.createElement("x-auto", { is: "x-mag" }) instanceof Auto, document.createElement("div", { is: "x-auto" }) instanceof Auto]);
+log.push(["string-opt", document.createElement("button", "x-mag") instanceof Mag]);
+const ns = document.createElementNS("http://www.w3.org/1999/xhtml", "button", { is: "x-mag" });
+log.push(["ns", ns instanceof Mag]);
+try { new HTMLButtonElement(); } catch (e) { log.push(["illegal", err(e)]); }
+log.push(["undef-div", document.createElement("div", { is: "x-none" }).matches(":defined")]);
+const later = document.createElement("button", { is: "x-later" });
+document.body.append(later);
+class Later extends HTMLButtonElement {}
+customElements.define("x-later", Later, { extends: "button" });
+log.push(["later", later instanceof Later]);
+const holder = document.createElement("div");
+holder.innerHTML = '<button is="x-later2">q</button>';
+document.body.append(holder);
+const detached = document.createElement("button", { is: "x-later2" });
+class Later2 extends HTMLButtonElement {}
+customElements.define("x-later2", Later2, { extends: "button" });
+log.push(["later-parsed", holder.firstChild instanceof Later2, detached instanceof Later2]);
+customElements.upgrade(later);
+log.push(["later-upgrade", later instanceof Later]);
+document.body.append(detached);
+log.push(["later-detached-connected", detached instanceof Later2]);
+class Auto2 extends HTMLElement {}
+const autoEl = document.createElement("x-auto2");
+document.body.append(autoEl);
+customElements.define("x-auto2", Auto2);
+log.push(["auto-later", autoEl instanceof Auto2]);
+class Wrong extends HTMLDivElement {}
+customElements.define("x-wrong", Wrong, { extends: "button" });
+try { new Wrong(); } catch (e) { log.push(["wrong-iface", err(e)]); }
+const w = document.createElement("button", { is: "x-wrong" });
+log.push(["wrong-create", Object.prototype.toString.call(w), w instanceof Wrong, w.matches(":defined")]);
+})();
+''' + "</script>")
+        result, data = self.run_page("built-ins")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "built-ins.log").read_text()
+        lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+        self.assertEqual(lines, [
+            ["get", True, "x-mag"],
+            ["create", True, "button", "<button is=\"x-mag\"></button>", 1, True],
+            ["new", True, "button", "<button is=\"x-mag\"></button>", 1],
+            ["connected", "button", None],
+            ["parsed", True, 1, False],
+            ["late-define-detached", False],
+            ["connected", "button", "x-mag"],
+            ["late-define-attached", True, True],
+            ["clone", True, "x-mag"],
+            ["clone-created", True, "<button is=\"x-mag\"></button>"],
+            ["def", "x-e1", "DOMException:NotSupportedError"],
+            ["def", "x-e2", "DOMException:NotSupportedError"],
+            ["def", "x-e3", "DOMException:NotSupportedError"],
+            ["def", "x-e4", "DOMException:NotSupportedError"],
+            ["undefined-new", "TypeError:TypeError"],
+            ["auto-is", True, False],
+            ["string-opt", False],
+            ["ns", True],
+            ["illegal", "TypeError:TypeError"],
+            ["undef-div", False],
+            ["later", True],
+            ["later-parsed", True, False],
+            ["later-upgrade", True],
+            ["later-detached-connected", True],
+            ["auto-later", True],
+            ["wrong-iface", "TypeError:TypeError"],
+            ["wrong-create", "[object HTMLButtonElement]", False, False],
+        ])
+
     def test_explicit_environment_override(self):
         env = self.environment_output("environment", API_ENV=str(self.recording))
         self.assertEqual(env["ua"], "mrt-test")
