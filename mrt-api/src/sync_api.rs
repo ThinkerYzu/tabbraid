@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::{checkpoint_keys, cookie, crypto, idb, permissions, storage, store::Stores};
+use crate::{cache, checkpoint_keys, cookie, crypto, idb, permissions, storage, store::Stores};
 
 /// The ops `call` serves.
-pub const OPS: &[&str] = &["cookie", "crypto", "storage", "idb", "permissions", "checkpointKeys"];
+pub const OPS: &[&str] = &["cookie", "crypto", "storage", "idb", "permissions", "checkpointKeys", "cache"];
 
 /// Whether `op`'s requests keep a lone surrogate: localStorage and IndexedDB store strings as the
 /// page gave them; the others see U+FFFD (surrogates::make_lossy), on both transports.
@@ -66,6 +66,8 @@ pub fn call(req: &Value, stores: &Mutex<Stores>, state: &SyncState) -> Option<Re
     let reply = match op {
         "cookie" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| cookie::handle(req, s)),
         "storage" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| storage::handle(req, s)),
+        // Cache Storage (task 33941), by origin in the partition's file
+        "cache" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| cache::handle(req, s)),
         "permissions" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| permissions::handle(req, s)),
         // the protected key store of persistent page checkpoints (task 7cf87), in the partition's file
         "checkpointKeys" => stores.lock().unwrap().get(field("site"), field("top"), ancestor).and_then(|s| checkpoint_keys::handle(req, s)),

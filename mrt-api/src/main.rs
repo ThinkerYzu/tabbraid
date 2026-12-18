@@ -32,6 +32,7 @@ mod policy;
 mod js;
 mod prims;
 mod prtime;
+mod cache;
 mod storage;
 mod store;
 mod surrogates;

@@ -1376,7 +1376,7 @@ RECORDED_MS = "x-mrt-recorded-ms"
 
 
 # The API process (SPEC decision 27): the op kinds mrt-api implements, and the ones API_PROCESS sends it
-API_KINDS = ("crypto", "storage", "cookie", "fetch", "ws", "env", "image", "permissions", "mediaType", "idb", "webgl", "checkpointKeys")
+API_KINDS = ("crypto", "storage", "cookie", "fetch", "ws", "env", "image", "permissions", "mediaType", "idb", "webgl", "checkpointKeys", "cache")
 API_BIN = os.environ.get("API_BIN", os.path.join(HERE, "..", "mrt-api", "target", "release", "mrt-api"))
 
 

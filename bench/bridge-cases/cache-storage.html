@@ -1,0 +1,113 @@
+<!doctype html>
+<!-- Cache Storage (GAPS B418, task 33941/0ba0f) against release Firefox: bench/compare_bridge.py
+     cache-storage. The interfaces' shape; CacheStorage open/has/delete/keys/match; Cache put, match,
+     matchAll, delete and keys with ignoreSearch, ignoreMethod and ignoreVary; add and addAll from the
+     case's server; the put checks (method, scheme, 206, Vary: *, a used body) and add's bad status;
+     a Cache used after its name is deleted; a worker's caches seen by the page. -->
+<html><head><meta charset="utf-8"><title>cache-storage</title></head><body><p>cache-storage test</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const E = e => e ? (e.constructor && e.constructor.name) + " " + e.name + ": " + e.message : "null";
+  const A = async (what, f) => { try { L(what, "ok", JSON.stringify(await f())); } catch (e) { L(what, "rejects", E(e)); } };
+  const rel = u => String(u).replace(location.origin, "");
+  const resp = async r => r === undefined ? "undefined" :
+    [Object.prototype.toString.call(r), r.status, r.statusText, r.type, rel(r.url), r.redirected, [...r.headers].filter(([k]) => k !== "date").sort(), r.bodyUsed, await r.text(), r.bodyUsed];
+  const req = r => [Object.prototype.toString.call(r), rel(r.url), r.method, [...r.headers].sort()];
+  const text = (s, h = {}) => new Response(s, { headers: { "content-type": "text/plain", ...h } });
+
+  // a clean slate (Firefox's profile may keep an earlier run's caches)
+  for (const n of await caches.keys()) await caches.delete(n);
+  L("shape", typeof caches, caches === self.caches, caches instanceof CacheStorage, Object.prototype.toString.call(caches),
+    Object.getOwnPropertyNames(CacheStorage.prototype).sort().join(","), Object.getOwnPropertyNames(Cache.prototype).sort().join(","),
+    CacheStorage.prototype.open.length, Cache.prototype.put.length, Cache.prototype.match.length, Cache.prototype.matchAll.length);
+  await A("no new", () => new CacheStorage());
+  await A("no new cache", () => new Cache());
+  await A("keys empty", () => caches.keys());
+  await A("has none", () => caches.has("a"));
+  let a, a2;
+  await A("open", async () => { a = await caches.open("a"); return [Object.prototype.toString.call(a), a instanceof Cache]; });
+  await A("open again", async () => { a2 = await caches.open("a"); return [a2 === a, (await caches.keys())]; });
+  await A("open b", async () => { await caches.open("b"); return caches.keys(); });
+  await A("has", async () => [await caches.has("a"), await caches.has("b"), await caches.has("c")]);
+  await A("open coerces", async () => { await caches.open(5); return caches.keys(); });
+  await A("delete 5", async () => [await caches.delete(5), await caches.delete("5"), await caches.keys()]);
+
+  await A("put", () => a.put("x?q=1", text("hello", { "x-h": "1" })));
+  await A("match", async () => resp(await a.match("x?q=1")));
+  await A("match full url", async () => resp(await a.match(new URL("x?q=1", location.href).href)));
+  await A("match fragment", async () => resp(await a.match("x?q=1#frag")));
+  await A("match other query", async () => resp(await a.match("x")));
+  await A("match ignoreSearch", async () => resp(await a.match("x", { ignoreSearch: true })));
+  await A("match request", async () => resp(await a.match(new Request("x?q=1"))));
+  await A("match POST", async () => resp(await a.match(new Request("x?q=1", { method: "POST" }))));
+  await A("match POST ignoreMethod", async () => resp(await a.match(new Request("x?q=1", { method: "POST" }), { ignoreMethod: true })));
+  await A("same object twice", async () => { const r1 = await a.match("x?q=1"), r2 = await a2.match("x?q=1"); return [r1 === r2, await r1.text(), await r2.text()]; });
+  await A("put replaces", async () => { await a.put("x?q=1", text("again")); return [await (await a.match("x?q=1")).text(), (await a.keys()).map(req)]; });
+  await A("put request", async () => { await a.put(new Request("y", { headers: { "x-req": "r" } }), text("why")); return (await a.keys()).map(req); });
+  await A("put status", async () => { await a.put("s", new Response("st", { status: 299, statusText: "Odd" })); return resp(await a.match("s")); });
+  await A("put empty", async () => { await a.put("e", new Response(null)); return resp(await a.match("e")); });
+  await A("put bytes", async () => { await a.put("bin", new Response(new Uint8Array([0, 1, 255, 128]))); return Array.from(new Uint8Array(await (await a.match("bin")).arrayBuffer())); });
+
+  // put's checks
+  await A("put POST", () => a.put(new Request("p", { method: "POST" }), text("p")));
+  await A("put data", () => a.put("data:text/plain,hi", text("d")));
+  await A("put 206", () => a.put("r", new Response("part", { status: 206 })));
+  await A("put vary star", () => a.put("v", text("v", { vary: "*" })));
+  await A("put used", async () => { const r = text("used"); await r.text(); return a.put("u", r); });
+  await A("put not response", () => a.put("n", "text"));
+  await A("put no args", () => a.put());
+  await A("put sets bodyUsed", async () => { const r = text("z"); await a.put("z", r); return r.bodyUsed; });
+
+  // Vary
+  await A("vary put", () => a.put(new Request("v", { headers: { accept: "a" } }), text("va", { vary: "Accept" })));
+  await A("vary same", async () => resp(await a.match(new Request("v", { headers: { accept: "a" } }))));
+  await A("vary other", async () => resp(await a.match(new Request("v", { headers: { accept: "b" } }))));
+  await A("vary none", async () => resp(await a.match("v")));
+  await A("vary ignoreVary", async () => resp(await a.match(new Request("v", { headers: { accept: "b" } }), { ignoreVary: true })));
+  await A("vary two", async () => { await a.put(new Request("v", { headers: { accept: "b" } }), text("vb", { vary: "Accept" }));
+    return [(await a.matchAll("v", { ignoreVary: true })).length, await (await a.match(new Request("v", { headers: { accept: "b" } }))).text()]; });
+
+  await A("matchAll", async () => Promise.all((await a.matchAll()).map(r => r.text())));
+  await A("matchAll url", async () => Promise.all((await a.matchAll("x?q=1")).map(resp)));
+  await A("matchAll none", async () => (await a.matchAll("nothing")).length);
+  await A("keys url", async () => (await a.keys("y")).map(req));
+  await A("keys ignoreSearch", async () => (await a.keys("x", { ignoreSearch: true })).map(req));
+  await A("delete", async () => [await a.delete("x?q=1"), await a.delete("x?q=1"), (await a.keys()).map(r => rel(r.url))]);
+  await A("delete POST", async () => [await a.delete(new Request("y", { method: "POST" })), await a.delete(new Request("y", { method: "POST" }), { ignoreMethod: true })]);
+
+  // add and addAll
+  await A("add", async () => { await a.add("cache-storage-child.txt"); return resp(await a.match("cache-storage-child.txt")); });
+  await A("add 404", () => a.add("cache-storage-missing-child.txt"));
+  await A("add POST", () => a.add(new Request("cache-storage-child.txt", { method: "POST" })));
+  await A("add data", () => a.add("data:text/plain,x"));
+  await A("addAll", async () => { await a.addAll(["cache-storage-child.txt?1", "cache-storage-child.txt?2"]); return (await a.keys()).map(r => rel(r.url)); });
+  await A("addAll one bad", async () => { try { await a.addAll(["cache-storage-child.txt?3", "cache-storage-missing-child.txt"]); } catch (e) { return [E(e), (await a.keys()).map(r => rel(r.url)).includes("/cache-storage-child.txt?3")]; } });
+  await A("addAll empty", () => a.addAll([]));
+
+  // CacheStorage.match
+  await A("caches match", async () => resp(await caches.match("s")));
+  await A("caches match cacheName", async () => [await resp(await caches.match("s", { cacheName: "a" })), await resp(await caches.match("s", { cacheName: "b" })), await resp(await caches.match("s", { cacheName: "zz" }))]);
+  await A("caches match none", async () => resp(await caches.match("nothing")));
+  await A("caches match first", async () => { const b = await caches.open("b"); await b.put("s", text("from b")); return (await caches.match("s")).text(); });
+
+  // a Cache whose name was deleted
+  await A("delete a", async () => [await caches.delete("a"), await caches.delete("a"), await caches.has("a"), await caches.keys()]);
+  await A("deleted cache works", async () => { await a.put("after", text("after")); return [await (await a.match("after")).text(), (await a.keys()).length > 0]; });
+  await A("reopen a", async () => { const n = await caches.open("a"); return (await n.keys()).length; });
+
+  // a worker's caches: the same origin's
+  await A("worker", () => new Promise((resolve, reject) => {
+    const src = `(async () => { const c = await caches.open("w"); await c.put(${JSON.stringify(new URL("wk", location.href).href)}, new Response("from worker"));
+      postMessage([typeof caches, await caches.has("b"), (await caches.keys()).join(",")]); })().catch(e => postMessage(e.name + ": " + e.message));`;
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+    w.onmessage = async e => { w.terminate(); resolve([e.data, await (await caches.match("wk", { cacheName: "w" })).text()]); };
+    w.onerror = e => reject(new Error("worker error " + e.message));
+  }));
+  await A("keys end", () => caches.keys());
+  for (const n of await caches.keys()) await caches.delete(n);
+  L("done");
+})();
+</script>
+</body></html>

@@ -129,6 +129,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS idb_seeded (origin TEXT PRIMARY KEY);",
         )
         .map_err(|e| format!("mrt-api: store schema: {e}"))?;
+        conn.execute_batch(crate::cache::SCHEMA).map_err(|e| format!("mrt-api: store schema: {e}"))?;
         let (_, base) = split_site(site);
         let (top_scheme, top_base) = split_site(top);
         let store = Store { conn, base, top_base, top_scheme, foreign_ancestor: ancestor, profile: profile.map(Path::to_path_buf) };

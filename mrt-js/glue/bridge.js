@@ -1148,9 +1148,15 @@
     : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))
     : blobImplOf(v) ? readBlobImpl(blobImplOf(v)) : null);
   // BodyExtractor's content type for a Blob body: its type, when it has one
-  const setBlobContentType = (headers, body) => {
+  // (task 33941) and a string's or URLSearchParams' type, as Fetch's "extract a body" gives them
+  // (`made`: the page made it; fetch's Responses keep the network's headers)
+  const setBlobContentType = (headers, body, made = true) => {
+    if (headers.has("content-type")) return;
+    if (!made) body = blobImplOf(body) ? body : null;
+    if (typeof body === "string") { headers.set("content-type", "text/plain;charset=UTF-8"); return; }
+    if (body instanceof URLSearchParams) { headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8"); return; }
     const impl = blobImplOf(body);
-    if (impl && impl.contentType && !headers.has("content-type")) headers.set("content-type", impl.contentType);
+    if (impl && impl.contentType) headers.set("content-type", impl.contentType);
   };
   // a body's bytes (a Request's or a Response's), and a Blob of them typed by the content type
   const bodyBlob = (bytes, headers) => createBlob(new MemoryBlobImpl(bytes, makeValidBlobType(headers.get("content-type") || "")));
@@ -1239,20 +1245,23 @@
         body = null;
       }
       this._body = init.bodyBase64 != null ? fromBase64(init.bodyBase64) : body == null ? "" : bytesOf(body, "Response constructor: Argument 1") || bodyText(body);
+      // (task 33941) a null body: reading it leaves bodyUsed false, as Gecko's (no stream to disturb)
+      this._nullBody = body == null && !this._fromStream && init.bodyBase64 == null;
       this.status = init.status === undefined ? 200 : init.status;
       this.statusText = init.statusText || "";
       this.headers = new Headers(init.headers);
-      setBlobContentType(this.headers, body);
+      setBlobContentType(this.headers, body, init.type === undefined);
       this.url = init.url || "";
       this.redirected = !!init.redirected;
-      this.type = init.type || "basic";
+      // (B416) a Response the page makes is of type "default", as Gecko's; fetch passes its own
+      this.type = init.type || "default";
       this.bodyUsed = false;
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     // the body as a stream of one chunk, its bytes; null for a response without a body (a null
     // body status)
     get body() {
-      if (this.type === "opaque" || [101, 103, 204, 205, 304].includes(this.status)) return null;
+      if (this.type === "opaque" || this.type === "error" || [101, 103, 204, 205, 304].includes(this.status)) return null;
       if (!this._stream) {
         const bytes = bodyAsBytes(this._body);
         this._stream = global.__mrt.bytesStream(bytes);
@@ -1263,7 +1272,7 @@
       if (this._stream && (this._stream._disturbed || (this._fromStream && this._stream._reader))) {
         return promiseReject(new TypeError(`Response.${method}: Body has already been consumed.`));
       }
-      this.bodyUsed = true;
+      if (!this._nullBody) this.bodyUsed = true;
       return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, this) : promiseResolve(this._body).then(b => bodyAs(method, b, this));
     }
     text() { return this._consume("text"); }
@@ -1274,8 +1283,10 @@
     clone() {
       let body = this._body;
       if (this._fromStream) [this._stream, body] = this._stream.tee();
-      return new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
+      return new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type, redirected: this.redirected });
     }
+    // (B416) a network error (Fetch #concept-network-error): type "error", status 0, no body
+    static error() { return new Response(null, { status: 0, type: "error" }); }
   }
   // The checks FetchUtil::StreamResponseToJS makes, in its order, on the value a
   // WebAssembly.compileStreaming or instantiateStreaming call resolved to (for mrt_js.cpp's
@@ -1451,10 +1462,209 @@
   }
   // (Fetch #concept-header-list-sort-and-combine: by name)
   pairIterable(Headers, "Headers", o => [...o._map].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)));
+  // (task 33941) their class strings, "[object Response]" as in Firefox
+  for (const C of [Headers, Response, Request]) defineOwn(C.prototype, Symbol.toStringTag, { __proto__: null, value: C.name, configurable: true });
   define(global, "Headers", Headers);
   define(global, "Response", Response);
   define(global, "Request", Request);
   define(global, "fetch", fetch);
+
+  // ---- Cache Storage (GAPS B418, task 33941; Gecko's dom/cache) ----
+  //
+  // caches, CacheStorage and Cache in a secure context's window or worker. The named caches and
+  // their entries are the API process's (mrt-api cache.rs, op "cache"), kept by origin in the
+  // partition's store; the checks, the matching and the objects are here. An answer settles its
+  // promise in a microtask (Gecko's comes back over IPC, a later task). An opaque origin's calls
+  // reject with SecurityError, as Gecko's CacheStorage made with NS_ERROR_DOM_SECURITY_ERR.
+  if (global.isSecureContext) {
+    const CACHE_TOKEN = {};
+    const cacheCall = (call, args) => bridge("cache", { call, origin: global.origin, ...args });
+    // a promise for what `f` returns, or rejected with what it throws (Web IDL's promise operations)
+    const cacheOp = f => { try { return promiseResolve(f()); } catch (e) { return promiseReject(e); } };
+    const insecure = () => { if (global.origin === "null") throw new DOMException("The operation is insecure.", "SecurityError"); };
+    const argCount = (member, n, need) => {
+      if (n < need) throw new TypeError(`${member}: At least ${need} argument${need > 1 ? "s" : ""} required, but only ${n} passed`);
+    };
+    // RequestInfo: a Request as it is, anything else its string's Request (internalRequest's url,
+    // method and headers)
+    const toRequest = r => internalRequest(r instanceof Request ? r : new Request(String(r)));
+    const withoutFragment = u => u.replace(/#[^]*$/, "");
+    const withoutQuery = u => u.replace(/\?[^]*$/, "");
+    const headerPairs = h => [...h].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const headerOf = (pairs, name) => { const p = pairs.find(([k]) => k === name); return p ? p[1] : null; };
+    // Cache's "request matches cached item" (Service Workers #request-matches-cached-item), with Vary
+    const entryMatches = (req, entry, options = {}) => {
+      if (!options.ignoreMethod && req.method !== "GET") return false;
+      let a = withoutFragment(req.url), b = withoutFragment(entry.url);
+      if (options.ignoreSearch) { a = withoutQuery(a); b = withoutQuery(b); }
+      if (a !== b) return false;
+      if (options.ignoreVary) return true;
+      const vary = headerOf(entry.respHeaders, "vary");
+      if (vary === null) return true;
+      for (const name of vary.split(",").map(n => n.trim().toLowerCase()).filter(Boolean)) {
+        if (name === "*") return false;
+        if (headerOf(entry.reqHeaders, name) !== req.headers.get(name)) return false;
+      }
+      return true;
+    };
+    const queryOptions = o => (o == null ? {} : { ignoreSearch: !!o.ignoreSearch, ignoreMethod: !!o.ignoreMethod, ignoreVary: !!o.ignoreVary });
+    // the Response a cached entry gives (each call a new object, as Gecko's)
+    const cachedResponse = (cache, entry) => {
+      const [body] = cacheCall("bodies", { cache, ids: [entry.id] });
+      return new Response(entry.nullBody ? null : fromBase64(body || ""), { status: entry.status, statusText: entry.statusText,
+        headers: entry.respHeaders, url: entry.respUrl, type: entry.type, redirected: entry.redirected });
+    };
+    const cachedRequest = entry => new Request(entry.url, { method: entry.method, headers: entry.reqHeaders });
+    // the entry `put` stores for a request and a response whose bytes are `bytes`
+    const newEntry = (req, response, bytes) => ({ url: withoutFragment(req.url), method: req.method, reqHeaders: headerPairs(req.headers),
+      status: response.status, statusText: response.statusText, type: response.type, respUrl: response.url,
+      redirected: response.redirected, respHeaders: headerPairs(response.headers), nullBody: !!response._nullBody, body: toBase64(bytes) });
+    const badStatus = (prefix, response) =>
+      new TypeError(`${prefix}Cache got ${response.type} response with bad status ${response.status} while trying to add request ${response.url}`);
+    // Cache.put's and addAll's checks of a request (method, then scheme)
+    const checkMethod = (member, req) => { if (req.method !== "GET") throw new TypeError(`${member}: Invalid request method ${req.method}.`); };
+    const checkScheme = (member, req) => {
+      if (!/^https?:/i.test(req.url)) throw new TypeError(`${member}: Request URL ${withoutFragment(req.url)} must be either http:// or https://.`);
+    };
+    const hasVaryStar = response => response.type !== "opaque" &&
+      String(response.headers.get("vary") ?? "").split(",").some(n => n.trim() === "*");
+    // stores [request, response] pairs at once: each replaces the entries it matches (with Vary)
+    const putAll = (cache, pairs) => {
+      const entries = cacheCall("entries", { cache });
+      const remove = [];
+      for (const [req] of pairs) for (const e of entries) if (entryMatches(req, e)) remove.push(e.id);
+      return Promise.all(pairs.map(([req, response]) => response._consume("bytes").then(bytes => [req, response, bytes])))
+        .then(read => { cacheCall("put", { cache, remove, add: read.map(([req, response, bytes]) => newEntry(req, response, bytes)) }); });
+    };
+
+    // Gecko's FetchHandler: every request fetched, each response ok and without Vary: *, then all
+    // stored at once; any failure stores none
+    const fetchAll = (id, list) => Promise.all(list.map(r => fetch(r))).then(responses => {
+      for (const response of responses) {
+        if (!response.ok || response.status === 206) throw badStatus("", response);
+        if (hasVaryStar(response)) throw new TypeError("Invalid Response object with a 'Vary: *' header.");
+      }
+      return putAll(id, list.map((r, i) => [internalRequest(r), responses[i]]));
+    });
+
+    // (the optional arguments' defaults give the members Firefox's lengths)
+    class Cache {
+      constructor(token, id) {
+        if (token !== CACHE_TOKEN) throw new TypeError("Illegal constructor.");
+        brand(this, Cache);
+        // the API process's id of the cache (a field, as Response's own state)
+        defineOwn(this, "_cacheId", { __proto__: null, value: id });
+      }
+      match(request, options = undefined) {
+        return cacheOp(() => {
+          argCount("Cache.match", arguments.length, 1);
+          const req = toRequest(request), o = queryOptions(options);
+          const e = cacheCall("entries", { cache: this._cacheId }).find(e => entryMatches(req, e, o));
+          return e ? cachedResponse(this._cacheId, e) : undefined;
+        });
+      }
+      matchAll(request = undefined, options = undefined) {
+        return cacheOp(() => {
+          const req = request === undefined ? null : toRequest(request), o = queryOptions(options);
+          return cacheCall("entries", { cache: this._cacheId }).filter(e => req === null || entryMatches(req, e, o)).map(e => cachedResponse(this._cacheId, e));
+        });
+      }
+      add(request) {
+        return cacheOp(() => {
+          argCount("Cache.add", arguments.length, 1);
+          if (request instanceof Request) checkMethod("Cache.add", internalRequest(request));
+          const req = toRequest(request);
+          checkScheme("Cache.add", req);
+          return fetchAll(this._cacheId, [request instanceof Request ? request : new Request(String(request))]);
+        });
+      }
+      addAll(requests) {
+        return cacheOp(() => {
+          argCount("Cache.addAll", arguments.length, 1);
+          if (requests === null || typeof requests !== "object" || typeof requests[Symbol.iterator] !== "function")
+            throw new TypeError("Cache.addAll: Argument 1 can't be converted to a sequence.");
+          const list = [];
+          for (const r of requests) {
+            if (r instanceof Request) checkMethod("Cache.addAll", internalRequest(r));
+            const made = r instanceof Request ? r : new Request(String(r));
+            checkScheme("Cache.addAll", internalRequest(made));
+            list.push(made);
+          }
+          return fetchAll(this._cacheId, list);
+        });
+      }
+      put(request, response) {
+        return cacheOp(() => {
+          argCount("Cache.put", arguments.length, 2);
+          if (response === null || (typeof response !== "object" && typeof response !== "function")) throw new TypeError("Cache.put: Argument 2 is not an object.");
+          if (!(response instanceof Response)) throw new TypeError("Cache.put: Argument 2 does not implement interface Response.");
+          if (request instanceof Request) checkMethod("Cache.put", internalRequest(request));
+          if (response.status === 206) throw badStatus("Cache.put: ", response);
+          const req = toRequest(request);
+          checkScheme("Cache.put", req);
+          if (response.bodyUsed || (response._stream && response._stream._disturbed)) throw new TypeError("Cache.put: Body has already been consumed.");
+          if (hasVaryStar(response)) throw new TypeError("Cache.put: Invalid Response object with a 'Vary: *' header.");
+          return putAll(this._cacheId, [[req, response]]);
+        });
+      }
+      delete(request, options = undefined) {
+        return cacheOp(() => {
+          argCount("Cache.delete", arguments.length, 1);
+          const req = toRequest(request), o = queryOptions(options);
+          const ids = cacheCall("entries", { cache: this._cacheId }).filter(e => entryMatches(req, e, o)).map(e => e.id);
+          if (ids.length) cacheCall("remove", { cache: this._cacheId, ids });
+          return ids.length > 0;
+        });
+      }
+      keys(request = undefined, options = undefined) {
+        return cacheOp(() => {
+          const req = request === undefined ? null : toRequest(request), o = queryOptions(options);
+          return cacheCall("entries", { cache: this._cacheId }).filter(e => req === null || entryMatches(req, e, o)).map(cachedRequest);
+        });
+      }
+    }
+    class CacheStorage {
+      constructor(token) {
+        if (token !== CACHE_TOKEN) throw new TypeError("Illegal constructor.");
+        brand(this, CacheStorage);
+      }
+      match(request, options = undefined) {
+        return cacheOp(() => {
+          argCount("CacheStorage.match", arguments.length, 1);
+          insecure();
+          const req = toRequest(request), o = queryOptions(options);
+          const names = options != null && options.cacheName !== undefined ? [String(options.cacheName)] : cacheCall("keys", {});
+          for (const name of names) {
+            if (!cacheCall("has", { name })) continue;
+            const cache = cacheCall("open", { name });
+            const e = cacheCall("entries", { cache }).find(e => entryMatches(req, e, o));
+            if (e) return cachedResponse(cache, e);
+          }
+          return undefined;
+        });
+      }
+      has(cacheName) {
+        return cacheOp(() => { argCount("CacheStorage.has", arguments.length, 1); insecure(); return cacheCall("has", { name: String(cacheName) }); });
+      }
+      open(cacheName) {
+        return cacheOp(() => {
+          argCount("CacheStorage.open", arguments.length, 1);
+          insecure();
+          return new Cache(CACHE_TOKEN, cacheCall("open", { name: String(cacheName) }));
+        });
+      }
+      delete(cacheName) {
+        return cacheOp(() => { argCount("CacheStorage.delete", arguments.length, 1); insecure(); return cacheCall("delete", { name: String(cacheName) }); });
+      }
+      keys() { return cacheOp(() => { insecure(); return cacheCall("keys", {}); }); }
+    }
+    for (const C of [Cache, CacheStorage]) {
+      defineOwn(C.prototype, Symbol.toStringTag, { __proto__: null, value: C.name, configurable: true });
+      define(global, C.name, C);
+    }
+    const cacheStorage = new CacheStorage(CACHE_TOKEN);
+    getter(global, "caches", () => cacheStorage);
+  }
 
   // XMLHttpRequest's interfaces as Gecko's (XMLHttpRequestEventTarget.webidl): XMLHttpRequest and
   // XMLHttpRequestUpload inherit the progress event handlers from XMLHttpRequestEventTarget, an
