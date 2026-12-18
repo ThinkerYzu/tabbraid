@@ -435,6 +435,69 @@ static bool MotionFields(JSContext* cx, JS::HandleObject src, What what, JS::Mut
   return out.append(part);
 }
 
+// Whether `obj` (unwrapped) is a StaticRange (native_ranges.h, included after this file).
+static bool IsStaticRange(JSObject* obj);
+
+// InputEventInit's targetRanges (sequence<StaticRange>, default empty), kept in the record as an
+// array that getTargetRanges copies. The editor gives a beforeinput its ranges this way (bridge.js
+// fireInput, the control service's keys); an event made by createEvent has none.
+static bool InputEventTargetRanges(JSContext* cx, JS::HandleObject init, JS::HandleObject record) {
+  JS::RootedValue ranges(cx);
+  if (!InitMember(cx, init, "targetRanges", &ranges)) return false;
+  JS::RootedValueVector items(cx);
+  if (!ranges.isUndefined()) {
+    JS::ForOfIterator it(cx);
+    bool ok = ranges.isObject();
+    if (ok && !it.init(ranges, JS::ForOfIterator::AllowNonIterable)) return false;
+    if (!ok || !it.valueIsIterable()) {
+      return ThrowTypeError(cx, "InputEvent constructor: 'targetRanges' member of InputEventInit can't be converted to a sequence.");
+    }
+    JS::RootedValue item(cx);
+    for (bool done;;) {
+      if (!it.next(&item, &done)) return false;
+      if (done) break;
+      JSObject* obj = item.isObject() ? js::CheckedUnwrapStatic(&item.toObject()) : nullptr;
+      if (!obj || !IsStaticRange(obj)) {
+        return ThrowTypeError(cx, "InputEvent constructor: Element of 'targetRanges' member of InputEventInit does not implement interface StaticRange.");
+      }
+      if (!items.append(item)) return false;
+    }
+  }
+  JS::RootedObject array(cx, JS::NewArrayObject(cx, items));
+  if (!array) return false;
+  JS::RootedValue v(cx, JS::ObjectValue(*array));
+  return JS_DefineProperty(cx, record, "targetRanges", v, 0);
+}
+
+// InputEvent.getTargetRanges(): a new array of the event's StaticRanges each call (Gecko's
+// InputEvent::GetTargetRanges, mTargetRanges)
+static bool InputEvent_getTargetRanges(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  JS::RootedValue ranges(cx);
+  JS::RootedValueVector items(cx);
+  {
+    JSAutoRealm ar(cx, record);
+    if (!RecordGet(cx, record, "targetRanges", &ranges)) return false;
+    if (ranges.isObject()) {
+      JS::RootedObject array(cx, &ranges.toObject());
+      uint32_t n = 0;
+      if (!JS::GetArrayLength(cx, array, &n)) return false;
+      JS::RootedValue item(cx);
+      for (uint32_t k = 0; k < n; k++) {
+        if (!JS_GetElement(cx, array, k, &item) || !items.append(item)) return false;
+      }
+    }
+  }
+  for (size_t k = 0; k < items.length(); k++) {
+    if (!JS_WrapValue(cx, items[k])) return false;
+  }
+  JS::RootedObject result(cx, JS::NewArrayObject(cx, items));
+  if (!result) return false;
+  args.rval().setObject(*result);
+  return true;
+}
+
 // Sets the record's members of interface `i`'s fields from `init` (each as it is; undefined: the
 // default), as the JS constructors did.
 static bool FillFields(JSContext* cx, int i, JS::HandleObject init, JS::HandleObject record) {
@@ -469,6 +532,7 @@ static bool FillFields(JSContext* cx, int i, JS::HandleObject init, JS::HandleOb
     }
     if (!JS_DefineProperty(cx, record, m->name, v, JSPROP_ENUMERATE)) return false;
   }
+  if (i == IFACE_InputEvent && !InputEventTargetRanges(cx, init, record)) return false;
   return true;
 }
 
@@ -1272,7 +1336,8 @@ static const EventMember kDragEventMembers[] = {EV_FIELD("dataTransfer", D_NULL)
                                                 EV_END};
 static const EventMember kTouchEventMembers[] = {EV_FIELD("touches", D_ZERO), EV_END};
 static const EventMember kInputEventMembers[] = {EV_FIELD("data", D_NULL), EV_FIELD("inputType", D_EMPTY),
-                                                 EV_FIELD("isComposing", D_FALSE), EV_END};
+                                                 EV_FIELD("isComposing", D_FALSE),
+                                                 EV_FN("getTargetRanges", InputEvent_getTargetRanges, 0, 0), EV_END};
 static const EventMember kSubmitEventMembers[] = {EV_FIELD("submitter", D_ZERO), EV_END};
 static const EventMember kPromiseRejectionEventMembers[] = {EV_FIELD("promise", D_ZERO), EV_FIELD("reason", D_EMPTY), EV_END};
 static const EventMember kTrackEventMembers[] = {EV_FIELD("track", D_NULL), EV_END};

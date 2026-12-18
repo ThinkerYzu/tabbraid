@@ -777,18 +777,18 @@
     if (!isText) {
       if (start !== end || edit.inputType !== "insertText" && edit.inputType !== "insertLineBreak")
         throw makeError("unsupported_edit", "the caret is not in a text node");
-      return () => {
+      return withRange(() => {
         const node = edit.inputType === "insertText" ? call(prim.createTextNode, ownDocument, edit.data) : call(prim.createElement, ownDocument, "br");
         call(prim.insertBefore, a, node, call(prim.childNodes, a)[start] || null);
         if (edit.inputType === "insertText") call(prim.selCollapse, sel, node, edit.data.length);
         else call(prim.selCollapse, sel, a, start + 1);
-      };
+      }, a, start, start);
     }
     const data = call(prim.data, a);
     let from = start, to = end;
     if (start === end && edit.inputType === "deleteContentBackward") { if (start === 0) throw makeError("unsupported_edit", "deleting across nodes is not in the basic subset"); from = start - 1; }
     if (start === end && edit.inputType === "deleteContentForward") { if (end >= data.length) throw makeError("unsupported_edit", "deleting across nodes is not in the basic subset"); to = end + 1; }
-    return () => {
+    return withRange(() => {
       const text = edit.inputType === "insertText" ? edit.data : "";
       call(prim.setData, a, sliceOf(data, 0, from) + text + sliceOf(data, to));
       if (edit.inputType === "insertLineBreak") {
@@ -801,8 +801,18 @@
         call(prim.insertBefore, parentOf(a), br, rest);
         call(prim.selCollapse, sel, rest, 0);
       } else call(prim.selCollapse, sel, a, from + text.length);
-    };
+    }, a, from, to);
   }
+  // (the edit's target range in `node`, from..to: its beforeinput's getTargetRanges, B423)
+  function withRange(doEdit, node, from, to) {
+    doEdit.range = { __proto__: null, node, from, to };
+    return doEdit;
+  }
+  let StaticRangeCtor = null;
+  const staticRange = r => {
+    StaticRangeCtor = StaticRangeCtor || (mrt && mrt.nativeInterface ? call(mrt.nativeInterface, mrt, "StaticRange") : W.StaticRange);
+    return new StaticRangeCtor({ startContainer: r.node, startOffset: r.from, endContainer: r.node, endOffset: r.to });
+  };
   function moveCaret(el, move) {
     if (!isTextControl(el)) return false;
     const v = textValue(el), [s, e] = textSelection(el);
@@ -846,7 +856,9 @@
         const doEdit = isTextControl(el) ? controlEdit(el, edit) : hostEdit(editingHost(el), edit);
         if (doEdit) {
           const fields = { inputType: edit.inputType, data: edit.data, isComposing: false };
-          if (!fire(run, el, "InputEvent", "beforeinput", { bubbles: true, cancelable: true, composed: true, view: W }, fields)) {
+          // (an editing host's edit has its target range; a text control's none, as in Firefox)
+          const targetRanges = typeof doEdit === "function" && doEdit.range ? [staticRange(doEdit.range)] : [];
+          if (!fire(run, el, "InputEvent", "beforeinput", { bubbles: true, cancelable: true, composed: true, view: W, targetRanges }, fields)) {
             if (typeof doEdit === "function") doEdit();
             else { setTextValue(el, doEdit.value); setTextSelection(el, doEdit.caret, doEdit.caret); }
             run.edits++;

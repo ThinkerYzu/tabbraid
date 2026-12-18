@@ -690,22 +690,24 @@ function syncChildren(node, wanted) {
 }
 // Mirrored rich-text renders can replace the native editor's text nodes. Preserve
 // logical anchor/focus positions within its editing host, including direction.
+// A point in editing host `host` as the runtime finds it again: the length of the host's text
+// before it, and the child-index path and offset (bridge.js hostPoint)
+function hostOffset(host, node, at) {
+  const range = host.ownerDocument.createRange();
+  range.setStart(host, 0); range.setEnd(node, at);
+  return range.toString().length;
+}
+function hostEndpoint(host, node, at) {
+  const path = [];
+  for (let n = node; n !== host; n = n.parentNode) path.unshift(Array.prototype.indexOf.call(n.parentNode.childNodes, n));
+  return {path, offset: at};
+}
 function editableSelection(doc) {
   const host = doc.activeElement;
   const sel = doc.defaultView.getSelection();
   if (!host?.isContentEditable || !sel?.anchorNode || !host.contains(sel.anchorNode) || !host.contains(sel.focusNode)) return null;
-  const offset = (node, at) => {
-    const range = doc.createRange();
-    range.setStart(host, 0); range.setEnd(node, at);
-    return range.toString().length;
-  };
-  const endpoint = (node, at) => {
-    const path = [];
-    for (let n = node; n !== host; n = n.parentNode) path.unshift(Array.prototype.indexOf.call(n.parentNode.childNodes, n));
-    return {path, offset: at};
-  };
-  return {host, anchor: offset(sel.anchorNode, sel.anchorOffset), focus: offset(sel.focusNode, sel.focusOffset),
-    a: endpoint(sel.anchorNode, sel.anchorOffset), f: endpoint(sel.focusNode, sel.focusOffset)};
+  return {host, anchor: hostOffset(host, sel.anchorNode, sel.anchorOffset), focus: hostOffset(host, sel.focusNode, sel.focusOffset),
+    a: hostEndpoint(host, sel.anchorNode, sel.anchorOffset), f: hostEndpoint(host, sel.focusNode, sel.focusOffset)};
 }
 function restoreEditableSelection(doc, saved) {
   if (!saved || !saved.host.isConnected || doc.activeElement !== saved.host) return;
@@ -888,6 +890,13 @@ function capture(e) {
   const caret = editableSelection(doc);
   if (caret) {
     ev.editSelection = {host: idOf(caret.host), anchor: caret.anchor, focus: caret.focus, a: caret.a, f: caret.f};
+    // (the edit's target ranges, which the runtime's beforeinput gets: InputEvent.getTargetRanges, B423)
+    if (e.type === "beforeinput" && typeof e.getTargetRanges === "function") {
+      const ranges = e.getTargetRanges().filter(r => caret.host.contains(r.startContainer) && caret.host.contains(r.endContainer));
+      if (ranges.length <= 16) ev.targetRanges = ranges.map(r => ({start: hostOffset(caret.host, r.startContainer, r.startOffset),
+        end: hostOffset(caret.host, r.endContainer, r.endOffset), s: hostEndpoint(caret.host, r.startContainer, r.startOffset),
+        e: hostEndpoint(caret.host, r.endContainer, r.endOffset)}));
+    }
     if (e.type === "input") {
       let count = 0, size = 0;
       const snapshot = (node, depth = 0) => {

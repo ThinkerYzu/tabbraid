@@ -374,6 +374,25 @@ for (const n of ['isFinite', 'isNaN', 'isSafeInteger']) no(Number, n);
 for (const n of ['resolve', 'reject']) no(Promise, n);
 no(String, 'fromCharCode');
 </script>""",
+    # a Slate-style editor (task 0e329, B423): it cancels each beforeinput and edits its model at the
+    # event's first target range; `ranges` has each beforeinput's range count and offsets
+    "slate.html": """<!doctype html><title>slate</title>
+<div id=ed contenteditable><span>ab</span></div>
+<script>
+window.model = 'ab'; window.ranges = [];
+const ed = document.getElementById('ed');
+const at = (n, o) => { const r = document.createRange(); r.setStart(ed, 0); r.setEnd(n, o); return r.toString().length; };
+ed.addEventListener('beforeinput', e => {
+  const list = e.getTargetRanges();
+  if (!list.length) { ranges.push('none'); return; }
+  const s = at(list[0].startContainer, list[0].startOffset), t = at(list[0].endContainer, list[0].endOffset);
+  ranges.push(list.length + ':' + s + '-' + t);
+  e.preventDefault();
+  model = model.slice(0, s) + (e.inputType === 'insertText' ? e.data : '') + model.slice(t);
+  const span = document.createElement('span'); span.textContent = model; ed.replaceChildren(span);
+  getSelection().collapse(span.firstChild || span, s + (e.inputType === 'insertText' ? e.data.length : 0));
+});
+</script>""",
     # the basic actions' page: every event the actions fire, in order, in `log`
     "form.html": """<!doctype html><title>form</title>
 <form id=f action="/second.html" method=get>
@@ -1265,6 +1284,21 @@ class Actions(Evaluate):
         self.done(info, "page.click", "c3", target={"selector": "#keep"})
         events = self.log(info, "l9")
         self.assertLess(events.index("timer"), events.index("pointerup:keep"), events)
+
+    def test_target_ranges_in_editing_host(self):
+        """page.type and page.key give an editing host's beforeinput its target range, so an editor that
+        cancels it and edits its own model there keeps the text (task 0e329, B423)"""
+        info = self.open("slate.html")
+        self.done(info, "page.type", "t1", target={"selector": "#ed"}, text="cd")
+        self.done(info, "page.key", "k1", key="Backspace")
+        out = self.value(info, "() => JSON.stringify([model, document.getElementById('ed').textContent, ranges])", "state")
+        self.assertEqual(json.loads(out["value"]), ["abc", "abc", ["1:2-2", "1:3-3", "1:3-4"]])
+        # a text control's beforeinput has none, as in Firefox; a new array each call
+        out = self.value(info, """() => { const e = new InputEvent('beforeinput'); const r = new StaticRange({startContainer: document.body,
+            startOffset: 0, endContainer: document.body, endOffset: 0}); const f = new InputEvent('beforeinput', {targetRanges: [r]});
+            let error = ''; try { new InputEvent('x', {targetRanges: [document.createRange()]}); } catch (x) { error = x.constructor.name; }
+            return JSON.stringify([e.getTargetRanges().length, f.getTargetRanges()[0] === r, f.getTargetRanges() !== f.getTargetRanges(), error]); }""", "init")
+        self.assertEqual(json.loads(out["value"]), [0, True, True, "TypeError"])
 
     def test_checkbox_radio_label_and_submit(self):
         info = self.open("form.html")

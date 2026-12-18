@@ -38,6 +38,7 @@ static bool Range_implements(JSContext* cx, JS::HandleObject obj, bool* yes) {
   *yes = JS::GetClass(obj) == &kRangeClass;
   return true;
 }
+static bool IsStaticRange(JSObject* obj) { return JS::GetClass(obj) == &kStaticRangeClass; }
 static bool StaticRange_implements(JSContext* cx, JS::HandleObject obj, bool* yes) {
   *yes = JS::GetClass(obj) == &kStaticRangeClass;
   return true;

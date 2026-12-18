@@ -13110,6 +13110,70 @@
   // The tab's focused element is the page's once the tab has the page's last focus() or blur()
   // (`focusSeq`, the "focus" op): before, it is the one the page moved the focus from. A frame's
   // window keeps its own focus, which is not sent (focus).
+  // The point in editing host `host` (its text nodes `texts`, in order) for a position the tab gave:
+  // `offset` characters of the host's text, and `endpoint` the node path and offset it had there. A
+  // controlled editor may have replaced the text nodes since the browser captured the event, so the
+  // path is taken only where it is still at that text offset; else the offset is counted through
+  // the text nodes.
+  function hostPoint(host, texts, offset, endpoint) {
+    if (endpoint && arrayIsArray(endpoint.path) && endpoint.path.length <= 64 && numberIsSafeInteger(endpoint.offset) && endpoint.offset >= 0) {
+      let candidate = host;
+      for (const i of endpoint.path) candidate = candidate && numberIsSafeInteger(i) && i >= 0 ? childNodes(candidate)[i] : null;
+      if (candidate && endpoint.offset <= (candidate.nodeType === 3 ? candidate.data.length : childNodes(candidate).length)) {
+        let prefix = 0, found = false;
+        const before = n => {
+          if (found) return;
+          if (n === candidate) {
+            prefix += n.nodeType === 3 ? endpoint.offset : arrayFrom(childNodes(n)).slice(0, endpoint.offset).reduce((sum, c) => sum + c.textContent.length, 0);
+            found = true;
+          } else if (n.nodeType === 3) prefix += n.data.length;
+          else for (const c of childNodes(n)) before(c);
+        };
+        before(host);
+        if (found && prefix === offset) return [candidate, endpoint.offset];
+      }
+    }
+    for (const t of texts) { if (offset <= t.data.length) return [t, offset]; offset -= t.data.length; }
+    const last = texts[texts.length - 1];
+    return last ? [last, last.data.length] : [host, 0];
+  }
+  const hostTexts = host => {
+    const texts = [];
+    const visit = n => { if (n.nodeType === 3) texts.push(n); else for (const c of childNodes(n)) visit(c); };
+    visit(host);
+    return texts;
+  };
+  // The target ranges of the owner's beforeinput in an editing host (InputEvent.getTargetRanges,
+  // B423): StaticRanges in this document for the edit the tab's Firefox is about to make. Slate
+  // (Discord's composer) takes its native beforeinput path only when the event has them, and edits
+  // its model from them. The tab sends its own ranges as host text offsets (`targetRanges`); without
+  // them they are made from the selection just set: the selection itself, or for a delete at a
+  // caret in a text node, the code point before or after it. None for a text control, as in Firefox.
+  let StaticRangeCtor = null;
+  function beforeInputRanges(ev, target, host) {
+    if (!host || !host.isContentEditable || !host.contains(target)) return [];
+    StaticRangeCtor ??= global.__mrt.nativeInterface("StaticRange");
+    const make = (sc, so, ec, eo) => new StaticRangeCtor({ startContainer: sc, startOffset: so, endContainer: ec, endOffset: eo });
+    if (arrayIsArray(ev.targetRanges) && ev.targetRanges.length <= 16) {
+      const texts = hostTexts(host), ranges = [];
+      for (const r of ev.targetRanges) {
+        if (!r || !numberIsSafeInteger(r.start) || !numberIsSafeInteger(r.end) || r.start < 0 || r.end < r.start) return [];
+        const a = hostPoint(host, texts, r.start, r.s), b = hostPoint(host, texts, r.end, r.e);
+        ranges.push(make(a[0], a[1], b[0], b[1]));
+      }
+      return ranges;
+    }
+    if (!selection.rangeCount) return [];
+    const r = selection.getRangeAt(0);
+    if (!host.contains(r.startContainer) || !host.contains(r.endContainer)) return [];
+    const type = ev.fields && ev.fields.inputType, n = r.startContainer, at = r.startOffset;
+    if (r.collapsed && n.nodeType === 3 && (type === "deleteContentBackward" || type === "deleteContentForward")) {
+      const d = n.data, pair = (hi, lo) => /[\ud800-\udbff]/.test(d[hi] || "") && /[\udc00-\udfff]/.test(d[lo] || "");
+      if (type === "deleteContentBackward") return at > 0 ? [make(n, at - (at > 1 && pair(at - 2, at - 1) ? 2 : 1), n, at)] : [];
+      return at < d.length ? [make(n, at, n, at + (pair(at, at + 1) ? 2 : 1))] : [];
+    }
+    return [make(n, at, r.endContainer, r.endOffset)];
+  }
   const tabHasFocus = ev => isFrameWindow || (ev.focusSeq ?? 0) === focus.seq;
   function fireInput(ev) {
     // (not the owner's input: an <img> of the copy that its browser could not load, GAPS B229)
@@ -13239,32 +13303,8 @@
       const {host: hostId, anchor, focus: end, a: anchorPoint, f: focusPoint} = ev.editSelection;
       const host = node(hostId);
       if (host && host.isContentEditable && host.contains(target) && numberIsSafeInteger(anchor) && numberIsSafeInteger(end) && anchor >= 0 && end >= 0) {
-        const texts = [];
-        const visit = n => { if (n.nodeType === 3) texts.push(n); else for (const c of childNodes(n)) visit(c); };
-        visit(host);
-        const point = (offset, endpoint) => {
-          if (endpoint && arrayIsArray(endpoint.path) && endpoint.path.length <= 64 && numberIsSafeInteger(endpoint.offset) && endpoint.offset >= 0) {
-            let candidate = host;
-            for (const i of endpoint.path) candidate = candidate && numberIsSafeInteger(i) && i >= 0 ? childNodes(candidate)[i] : null;
-            if (candidate && endpoint.offset <= (candidate.nodeType === 3 ? candidate.data.length : childNodes(candidate).length)) {
-              let prefix = 0, found = false;
-              const before = n => {
-                if (found) return;
-                if (n === candidate) {
-                  prefix += n.nodeType === 3 ? endpoint.offset : arrayFrom(childNodes(n)).slice(0, endpoint.offset).reduce((sum, c) => sum + c.textContent.length, 0);
-                  found = true;
-                } else if (n.nodeType === 3) prefix += n.data.length;
-                else for (const c of childNodes(n)) before(c);
-              };
-              before(host);
-              if (found && prefix === offset) return [candidate, endpoint.offset];
-            }
-          }
-          for (const t of texts) { if (offset <= t.data.length) return [t, offset]; offset -= t.data.length; }
-          const last = texts[texts.length - 1];
-          return last ? [last, last.data.length] : [host, 0];
-        };
-        const a = point(anchor, anchorPoint), f = point(end, focusPoint);
+        const texts = hostTexts(host);
+        const a = hostPoint(host, texts, anchor, anchorPoint), f = hostPoint(host, texts, end, focusPoint);
         selection._set(anchor === end ? "Caret" : "Range", a[0], a[1], f[0], f[1], host.textContent.slice(mathMin(anchor, end), mathMax(anchor, end)));
       }
     }
@@ -13284,6 +13324,8 @@
     const C = INPUT_INTERFACES.has(ev.iface) && global[ev.iface] ? global[ev.iface] : Event;
     const init = { bubbles: ev.bubbles, cancelable: ev.cancelable, composed: ev.composed };
     if (C !== Event && C !== global.SubmitEvent) init.view = global;
+    if (ev.type === "beforeinput" && ev.iface === "InputEvent" && ev.editSelection)
+      init.targetRanges = beforeInputRanges(ev, target, node(ev.editSelection.host));
     const e = new C(ev.type, init);
     const extra = { isTrusted: true };
     if ("related" in ev) extra.relatedTarget = node(ev.related);

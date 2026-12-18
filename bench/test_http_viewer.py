@@ -1931,6 +1931,8 @@ class Runtime(unittest.TestCase):
             page = "canvas2d-demo.html"
         if self._testMethodName == "test_browser_editable":
             page = "editable.html"
+        if self._testMethodName == "test_browser_target_ranges":
+            page = "target-ranges.html"
         if self._testMethodName == "test_browser_canceled_keys":
             page = "canceled-keys.html"
         if self._testMethodName == "test_browser_shadow_adopted":
@@ -4652,6 +4654,54 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["js_errors"],0,result)
         self.assertFalse(result["unsupported_ops"],result)
         self.assertEqual(result["bridge_tab"],{"made":False})
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_target_ranges(self):
+        """A Slate-style editor that edits its model only at beforeinput's getTargetRanges()[0] keeps the typed
+        text, through the owner's keys and the control service's (task 0e329, B423)"""
+        from marionette_driver.marionette import Marionette
+        from marionette_driver.keys import Keys
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            editor = browser.find_element("id", "editor")
+            editor.click()
+            def state(expected):
+                self.until(lambda: browser.execute_script('return [document.getElementById("model").textContent,document.getElementById("editor").textContent]') == [expected, expected])
+            typed = ""
+            for c in "hi there":
+                editor.send_keys(c)
+                typed += c
+                state(typed)
+            editor.send_keys(Keys.BACK_SPACE)
+            typed = typed[:-1]
+            state(typed)
+            def select(anchor, focus):
+                browser.execute_script('const t=document.getElementById("editor").firstChild.firstChild;getSelection().setBaseAndExtent(t,arguments[0],t,arguments[1]);', script_args=(anchor, focus))
+            select(0, 2)
+            editor.send_keys("H")
+            typed = "H" + typed[2:]
+            state(typed)
+            select(1, 1)
+            editor.send_keys(Keys.DELETE)
+            typed = typed[:1] + typed[2:]
+            state(typed)
+            ranges = browser.execute_script('return document.getElementById("ranges").textContent').split(",")
+            self.assertEqual(set(ranges), {"1s"}, ranges)
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0, result)
+        self.assertFalse(result["unsupported_ops"], result)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_canceled_keys(self):

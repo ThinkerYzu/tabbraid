@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><title>beforeinput target ranges (B423)</title>
+<style>#editor{white-space:pre-wrap;min-height:50px}</style>
+<div id="editor" contenteditable="true" role="textbox"><span></span></div>
+<p>Model: <output id="model"></output></p>
+<p>Ranges: <output id="ranges"></output></p>
+<script>
+// A Slate-style editor (task 0e329, B423): it uses native beforeinput only when InputEvent has
+// getTargetRanges, cancels every beforeinput and edits its model at the event's first target range,
+// never at the selection. Without target ranges it records "none" and leaves the edit alone.
+const editor=document.getElementById('editor');let model='';const counts=[];
+const offset=(node,at)=>{const r=document.createRange();r.setStart(editor,0);r.setEnd(node,at);return r.toString().length;};
+editor.addEventListener('beforeinput',e=>{
+  const native=typeof InputEvent.prototype.getTargetRanges==='function';
+  const ranges=native?e.getTargetRanges():[];
+  counts.push(native?String(ranges.length)+(ranges[0] instanceof StaticRange?'s':''):'none');
+  document.getElementById('ranges').textContent=counts.join(',');
+  if(!ranges.length)return;
+  e.preventDefault();
+  const start=offset(ranges[0].startContainer,ranges[0].startOffset),end=offset(ranges[0].endContainer,ranges[0].endOffset);
+  const text=e.inputType==='insertText'?e.data:e.inputType==='insertParagraph'||e.inputType==='insertLineBreak'?'\n':'';
+  model=model.slice(0,start)+text+model.slice(end);
+  const span=document.createElement('span');span.textContent=model;editor.replaceChildren(span);
+  document.getElementById('model').textContent=model;
+  getSelection().collapse(span.firstChild||span,start+text.length);
+});
+</script>
