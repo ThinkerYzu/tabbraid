@@ -88,7 +88,9 @@
           const entry = __mrtBlobURL(2, url, global.origin, true, clockNow());
           if (entry) return { $img: url, bytes: entry[0].toBase64(), type: entry[1] };
         }
-        return { $img: url, cors: v.getAttribute("crossorigin") };
+        // (task 6ba8a) `via`: the service URL the viewer loads it from with the proxy-resources option
+        const via = viewerImageVia(url, v);
+        return via === undefined ? { $img: url, cors: v.getAttribute("crossorigin") } : { $img: url, cors: v.getAttribute("crossorigin"), via };
       }
       if (typeof HTMLCanvasElement === "function" && v instanceof HTMLCanvasElement) {
         const other = contexts.get(v);

@@ -183,6 +183,20 @@ document.getElementById('state').textContent = JSON.stringify({visits, cookie, s
                           response.headers["Content-Security-Policy"])
         self.stop(child)
 
+    def test_proxy_resources_option(self):
+        """(task 6ba8a) --proxy-resources gives the copy's frame a CSP of the service only; an
+        inherited VIEWER_PROXY_RESOURCES without the option changes nothing"""
+        self.env["VIEWER_PROXY_RESOURCES"] = "1"
+        child = self.start("--port", "0")
+        with urlopen(child["origin"] + "/frame") as response:
+            self.assertIn("default-src http: https: data: blob:", response.headers["Content-Security-Policy"])
+        self.stop(child)
+        del self.env["VIEWER_PROXY_RESOURCES"]
+        child = self.start("--proxy-resources")
+        with urlopen(child["origin"] + "/frame") as response:
+            self.assertIn(f"default-src {child['origin']} data: blob:;", response.headers["Content-Security-Policy"])
+        self.stop(child)
+
     def test_invalid_arguments_do_not_create_profiles(self):
         for args in ([], ['file:///tmp/page'], ['https://'], ['example.com'], ['http://localhost:bad/'],
                      [self.url, '--port', '-1'], [self.url, '--port', '65536']):

@@ -214,7 +214,12 @@
       const entry = __mrtBlobURL(2, url, global.origin, true, clockNow());
       if (!entry) return null;
       def = { url, b64: entry[0].toBase64(), type: entry[1] };
-    } else def = { url, cors: img.getAttribute("crossorigin") };
+    } else {
+      def = { url, cors: img.getAttribute("crossorigin") };
+      // (task 6ba8a) with the proxy-resources option, the viewer loads it from its service
+      const via = viewerImageVia(url, img);
+      if (via !== undefined) def.via = via;
+    }
     key = "i" + c2d.nextImage++;
     c2d.images.set(key, def);
     c2d.imageKeys.set(img, key);

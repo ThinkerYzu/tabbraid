@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>Proxy resources</title>
+<!-- (task 6ba8a) display resources of the page's origin and of another (@PORT2@): with the
+     viewer's proxy-resources option the viewer browser asks neither for any of them -->
+<link rel="stylesheet" href="http://127.0.0.1:@PORT2@/proxy-res/main.css">
+<link rel="preload" as="image" href="proxy-res/img.png?preload">
+<style>@import "proxy-res/imported.css"; #inline { background: url("proxy-res/img.png?inline") no-repeat; width: 60px; height: 40px; }</style>
+<div id="box"></div><div id="inline"></div><div id="imported"></div><div id="imported2"></div>
+<div id="styled" style="background-image: url(http://127.0.0.1:@PORT2@/proxy-res/img.png?style); width: 60px; height: 40px"></div>
+<p id="font" style="font-family: ProxyFont, monospace">Proxy font</p>
+<img id="plain" src="proxy-res/img.png?plain">
+<img id="set" src="proxy-res/img.png?fallback" srcset="http://127.0.0.1:@PORT2@/proxy-res/img.png?1x 1x, http://127.0.0.1:@PORT2@/proxy-res/img.png?2x 2x">
+<picture><source srcset="http://127.0.0.1:@PORT2@/proxy-res/img.png?picture" type="image/png"><img id="pic" src="proxy-res/img.png?picfallback"></picture>
+<svg width="60" height="40"><image id="svgimg" href="http://127.0.0.1:@PORT2@/proxy-res/img.png?svg" width="60" height="40"/></svg>
+<video id="vid" src="proxy-res/v.mp4" poster="http://127.0.0.1:@PORT2@/proxy-res/img.png?poster" width="60" height="40" muted></video>
+<img id="missing" src="http://127.0.0.1:@PORT2@/proxy-res/missing.png">
+<iframe id="child" src="proxy-res/child.html" width="200" height="100"></iframe>
+<div id="host"></div>
+<canvas id="cv" width="60" height="40"></canvas>
+<button id="add">Add</button>
+<script>
+function log(s){console.log(s);}
+document.getElementById('host').attachShadow({mode: 'open'}).innerHTML =
+  '<style>#shadowbg { background: url(http://127.0.0.1:@PORT2@/proxy-res/img.png?shadowcss) no-repeat; width: 60px; height: 40px; }</style>' +
+  '<div id="shadowbg"></div><img id="shadowimg" src="proxy-res/img.png?shadow">';
+// a 2D canvas draws the other origin's image (the viewer loads it as the canvas's image)
+const drawn = new Image(); drawn.src = 'http://127.0.0.1:@PORT2@/proxy-res/img.png?canvas';
+drawn.onload = () => { document.getElementById('cv').getContext('2d').drawImage(drawn, 0, 0); log('DRAWN'); };
+document.getElementById('vid').addEventListener('loadedmetadata', e => log('VIDEO_META ' + e.target.duration));
+document.getElementById('add').addEventListener('click', () => {
+  const img = new Image(); img.id = 'dyn'; img.src = 'http://127.0.0.1:@PORT2@/proxy-res/img.png?dynamic'; document.body.append(img);
+  document.getElementById('box').style.backgroundImage = 'url(proxy-res/img.png?dynbg)';
+  log('ADDED');
+});
+log('PAGE_READY');
+</script>

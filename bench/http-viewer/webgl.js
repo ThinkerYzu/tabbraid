@@ -31,7 +31,8 @@ function loadImage(arg) {
       if (arg.cors !== null && arg.cors !== undefined) img.setAttribute("crossorigin", arg.cors);
       img.addEventListener("load", () => resolve(img));
       img.addEventListener("error", () => resolve(img));
-      img.src = arg.bytes ? "data:" + (arg.type || "").replace(/[,;].*/, "") + ";base64," + arg.bytes : arg.$img;
+      // (arg.via: the service's URL for it with the proxy-resources option, task 6ba8a)
+      img.src = arg.bytes ? "data:" + (arg.type || "").replace(/[,;].*/, "") + ";base64," + arg.bytes : arg.via || arg.$img;
       W.setTimeout(() => resolve(img), 5000);
     });
     S.images.set(key, p);

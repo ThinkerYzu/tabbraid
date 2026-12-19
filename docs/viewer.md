@@ -83,7 +83,7 @@ Standalone and HTTP viewer modes require `API_PROCESS=all`, which is their defau
 |---|---|
 | Network | Fetch, XHR, script loading and WebSockets use the API process with the original page's cookies and policy checks. Fetch/XHR preserve binary response bytes even under text MIME types. In HTTP viewer mode, asynchronous fetch/XHR use completion jobs so input stays responsive during slow responses. Replies arrive as complete bodies; progressive streaming is not implemented. Jobs have a 120-second deadline, a 16 MiB body limit and a 16-job bound. |
 | Storage | Partitioned SQLite stores provide cookies, localStorage and native IndexedDB. Supported profile IndexedDB data is imported once per origin and partition; the store is not shared with the browser afterwards. Quota, durability, locking, worker lifecycle and full API parity remain incomplete. |
-| Images | PNG, JPEG, GIF, WebP, BMP, ICO, AVIF metadata and SVG intrinsic sizes are supported. Raster sizing uses metadata rather than decoding all pixels. Displayed images still load separately in the viewer browser. Some intrinsic-size and painted-image behavior remains incomplete. |
+| Images | PNG, JPEG, GIF, WebP, BMP, ICO, AVIF metadata and SVG intrinsic sizes are supported. Raster sizing uses metadata rather than decoding all pixels. Displayed images still load separately in the viewer browser, unless the launcher has [`--proxy-resources`](#fetch-display-resources-through-tabbraid-opt-in). Some intrinsic-size and painted-image behavior remains incomplete. |
 | Permissions | Saved profile decisions, inherited host decisions and relevant default preferences seed API answers. Queries do not create grants or display original-site prompts in the viewer. Storage estimates cover localStorage payloads, not total browser quota usage. Frame policies, permission-change events and quota accounting remain incomplete; the origin-private file system (OPFS) is unavailable. |
 | WebGL | Real OpenGL ES contexts execute in the API process, including while detached. The viewer replays a bounded command journal to display the result. Native calls do not depend on viewer attachment; detached execution is not a black-pixel dummy in this mode. |
 | Media | Plain standalone mode has no playback decoder and reports negative media capabilities. HTTP viewer mode uses the attached browser's codecs, media elements and MediaSource backend. A document's capability checks made before any viewer has attached to it are answered from the native profile's `store/media-types.json` (the answers its viewers' browser gave before) or, for a type not there, wait for the first viewer, which answers them; after that, capabilities are negative while detached. A wait holds the page's script, so its whole startup waits with it (Instagram's, task 9a0d7). Backend changes invalidate runtime caches. A media element outside the document (an `Audio()` object, or a detached clone a player uses to test the autoplay policy) plays in a detached element of the viewer's copy document, so the browser's autoplay policy settles its `play()`; one with a MediaSource does not play until it is in the document. |
@@ -186,6 +186,29 @@ It is not asked about frames that standard rules or the page already decide: `lo
 **Log.** The `frame-policy` lines of the [ad pilot](#ad-frame-pilot-opt-in) record each decision. A script decision has `reason=script` and the label as `rule=`, for example `frame-policy defer reason=script rule=doubleclick trigger=insert frame=iframe id=ad url=...`. When the built-in policy decided instead, the line carries `script=pass`, `invalid`, `error`, `budget` or `off`. The first exception message and the reason the script is off each appear once per window as `frame-policy script-error message="..."` and `frame-policy script-off message="..."`.
 
 Precedence, highest first: standard lazy loading; `loading="eager"`; the script's `load` or `defer`; the built-in rules (`--frame-ad-rules`, then `--frame-ad-expanded`). Without `--frame-policy-script` nothing changes.
+
+### Fetch display resources through TabBraid (opt-in)
+
+By default the browser that shows the viewer loads the page's images, stylesheets and fonts itself, straight from the page's site and from any other site they come from. Only media, and the images and stylesheets a site refuses to it, come through TabBraid. With `--proxy-resources`, the browser sends no request to the page's site or any other:
+
+```sh
+python3 tools/view.py --proxy-resources https://en.wikipedia.org/wiki/Main_Page
+```
+
+The copy then loads every display resource from the viewer service. TabBraid fetches each one through its API process as the page would: with the page's origin, referrer and referrer policy, cookies, CORS and Cross-Origin-Resource-Policy checks. This covers:
+
+- `<img>` `src` and `srcset`, `<picture>` sources, `<input type="image">`, video posters and `<track>` files
+- SVG `<image>`, `<feImage>` and external `<use>` references
+- stylesheet `<link>`s and their `@import`s, at any depth
+- `url()` and `image-set()` in `<style>`, `style` attributes, edited and adopted sheets, including background images and `@font-face` fonts
+- images that a 2D or WebGL canvas draws
+- all of the above in mirrored frames and shadow trees, as the page has them now and as it changes
+
+Audio and video keep the [media path](#media-and-replay-quota) (Range requests, MediaSource). Other `<link>`s (preload, prefetch, preconnect, icon) lose their `href` in the copy, so they load nothing. The copy's frame gets a Content-Security-Policy that allows only the service's own origin, `data:` and `blob:`. A URL that TabBraid did not rewrite therefore fails to load, as a refused load, rather than going to the site. A resource the page's site refuses, or that fails, shows the browser's normal load failure.
+
+The service accepts these resource URLs only while a viewer is attached, and only for the current document. A reconnect gets new ones with its snapshot. Without the option nothing changes. The `report.json` `viewer` section counts `proxy_contexts`, `proxy_requests`, `proxy_refused` and `style_rewrites`.
+
+Limits: each resource is fetched whole (32 MiB at most) and kept in memory while it fits the service's 64 MiB budget. There is no HTTP cache, so a reconnect fetches the resources again. CSS mask, filter and clip-path references to other files are rewritten as images. A stylesheet's own `@charset` other than UTF-8 is passed through byte for byte, but its URLs are read as Latin-1.
 
 ### Wikipedia interactions
 

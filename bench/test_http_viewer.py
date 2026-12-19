@@ -1599,6 +1599,9 @@ class Runtime(unittest.TestCase):
         self.style_requests = []
         # (B201) the cross-origin frame fixtures' document requests: path, host and the headers that matter
         self.xsite_requests = []
+        # (task 6ba8a) the proxy-resources fixture's resource requests, on either server: path, host,
+        # who asked ("runtime" for the runtime's and the API process's, "viewer") and the headers that matter
+        self.proxy_requests = []
         # (task ded77) frame-ads.html's frame documents, as (host, path) in the order they came
         self.ad_requests = []
         # (task 8b043) direct-ws.html's connections by tag: when the request came, when its 101 went,
@@ -1764,7 +1767,55 @@ class Runtime(unittest.TestCase):
                 except (EOFError, OSError):
                     record.setdefault("end", "eof")
 
+            def proxy_resource(self):
+                """(task 6ba8a) proxy-resources.html and its resources on both servers, each recorded"""
+                path = self.path.split("?")[0]
+                if path == "/proxy-resources.html":
+                    data = (HERE / "http-viewer" / "proxy-resources.html").read_text()
+                    data = data.replace("@PORT2@", str(runtime.server2.server_port if runtime.server2 else 0)).encode()
+                    self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Set-Cookie", "proxyauth=page; Path=/; SameSite=Lax")
+                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                    return
+                runtime.proxy_requests.append(dict({k: self.headers.get(k) for k in ("Cookie", "Referer", "Origin", "Accept", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site")},
+                                                   path=self.path, host=self.headers.get("Host"),
+                                                   by="runtime" if "MiniRuntime/" in self.headers.get("User-Agent", "") else "viewer"))
+                name = path[len("/proxy-res/"):]
+                extra = []
+                if name == "main.css":
+                    data, kind = (b'@import "imported2.css";\n@font-face { font-family: ProxyFont; src: url(font.ttf) format("truetype"); }\n'
+                                  b'#box { background: url(img.png?main) no-repeat; width: 60px; height: 40px; }\n'), "text/css"
+                elif name == "imported.css":
+                    data, kind = b"#imported { width: 123px; height: 4px; background: url(img.png?imported); }\n", "text/css"
+                elif name == "imported2.css":
+                    data, kind = b"#imported2 { width: 77px; height: 4px; }\n", "text/css"
+                elif name == "img.png":
+                    data, kind = (HERE / "http-viewer" / "corp-image.png").read_bytes(), "image/png"
+                elif name == "font.ttf":
+                    # (a font of another origin needs CORS, as in Firefox)
+                    data, kind = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").read_bytes(), "font/ttf"
+                    extra.append(("Access-Control-Allow-Origin", "*"))
+                elif name == "child.html":
+                    # a frame of the page's origin: a relative image and one of the other origin
+                    port2 = runtime.server2.server_port if runtime.server2 else 0
+                    data = (f'<!doctype html><img id="framerel" src="img.png?framerel">'
+                            f'<img id="frameimg" src="http://127.0.0.1:{port2}/proxy-res/img.png?frame">').encode()
+                    kind = "text/html; charset=utf-8"
+                elif name == "v.mp4":
+                    data, kind = (HERE / "bridge-cases" / "media-plain.mp4").read_bytes(), "video/mp4"
+                else:
+                    self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+                    return
+                self.send_response(200); self.send_header("Content-Type", kind); self.send_header("Cache-Control", "no-store")
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data))); self.end_headers()
+                try: self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError): pass
+
             def do_GET(self):
+                if self.path.startswith(("/proxy-res/", "/proxy-resources.html")):
+                    return self.proxy_resource()
                 if self.path.startswith("/nav-") and self.navigation():
                     return
                 if self.path.startswith("/ws/"):
@@ -2078,6 +2129,12 @@ class Runtime(unittest.TestCase):
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName == "test_frame_form_submission":
             page = "frame-form.html"
+        # (task 6ba8a) the proxy-resources fixture: its resources also on a second origin
+        proxy_case = "proxy_resources" in self._testMethodName
+        if proxy_case:
+            page = "proxy-resources.html"
+            self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+            threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName == "test_browser_nested_relative_image":
             page = "xsite-relative-image.html"
         if self._testMethodName == "test_browser_same_site_frame_registry_media":
@@ -2120,7 +2177,7 @@ class Runtime(unittest.TestCase):
         self.thread.start()
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_"))
-               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "VIEWER_FRAME_POLICY_SCRIPT", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
+               and k not in ("VIEWER_HTTP", "VIEWER_MEDIA_REPLAY_UNLIMITED", "VIEWER_PROXY_RESOURCES", "VIEWER_FRAME_AD_RULES", "VIEWER_FRAME_AD_EXPANDED", "VIEWER_FRAME_POLICY_SCRIPT", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
         # Acceptance can select SDK-built/relocated binaries while all page/profile state stays isolated.
         for key in ("REALSITE_BIN", "API_BIN"):
             if os.environ.get(key):
@@ -2129,6 +2186,8 @@ class Runtime(unittest.TestCase):
                    EXTRA_SITES=json.dumps({"demo": f"http://localhost:{self.server.server_port}/{page}"}),
                    REALSITES_PROFILE=str(self.root / "empty-profile"), MINI_OUT=str(self.root / "result.json"),
                    MINI_DIR=str(self.root / "logs"), REALSITE_ARGS="--console")
+        if proxy_case and not self._testMethodName.endswith("_default"):
+            env["VIEWER_PROXY_RESOURCES"] = "1"
         if self._testMethodName == "test_direct_fetch_frame_load":
             env.update(MRT_FETCH_TRACE="1", MRT_LOOP_TRACE="1", TMPDIR=str(self.root / "ipc"))
             if "MRT_DIRECT_FETCH" in os.environ:
@@ -5819,6 +5878,205 @@ class Runtime(unittest.TestCase):
         self.assertIn("/* url(comment.png) */", css)
         self.assertIn('--note: "url(not-a-url)"', css)
         self.call("detach", {"session": a})
+
+    def proxied(self, url):
+        """(task 6ba8a) a proxy-resources URL's payload, with its context handle as "ctx" and its fragment"""
+        self.assertTrue(url.startswith(self.origin + "/media/x/"), url)
+        rest, _, fragment = url.partition("#")
+        ctx, payload = rest[len(self.origin + "/media/x/"):].split("/")
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return dict(data, ctx=ctx, fragment=fragment)
+
+    def test_proxy_resources(self):
+        """Task 6ba8a: with VIEWER_PROXY_RESOURCES=1 every display URL of the copy is a URL of the
+        service (one context handle per document, a payload per resource), the copy's frame CSP allows
+        no other origin, a stylesheet comes with its own URLs rewritten (the sheet as their referrer),
+        and each load goes through the API process as the page's (cookies, CORS, destinations)."""
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "PAGE_READY" in log.read_text())
+        page = f"http://localhost:{self.server.server_port}/"
+        other = f"http://127.0.0.1:{self.server2.server_port}/proxy-res/"
+        a, batches = self.snapshot()
+        specs = self.specs(batches)
+        elements = {dict(s.get("a", [])).get("id"): s for s in specs.values() if "n" in s}
+        attrs = {name: dict(spec["a"]) for name, spec in elements.items() if name}
+        self.assertEqual(self.proxied(attrs["plain"]["src"]), {"u": page + "proxy-res/img.png?plain", "k": "image", "ctx": self.proxied(attrs["plain"]["src"])["ctx"], "fragment": ""})
+        ctx = self.proxied(attrs["plain"]["src"])["ctx"]
+        one, two = [c.strip().split(" ") for c in attrs["set"]["srcset"].split(",")]
+        self.assertEqual([(self.proxied(one[0])["u"], one[1]), (self.proxied(two[0])["u"], two[1])], [(other + "img.png?1x", "1x"), (other + "img.png?2x", "2x")])
+        self.assertEqual(self.proxied(attrs["svgimg"]["href"])["u"], other + "img.png?svg")
+        self.assertEqual(self.proxied(attrs["vid"]["poster"])["u"], other + "img.png?poster")
+        self.assertTrue(attrs["vid"]["src"].startswith(self.origin + "/media/") and "/media/x/" not in attrs["vid"]["src"])  # its own handle (B172)
+        self.assertIn(f'url("{self.origin}/media/x/{ctx}/', attrs["styled"]["style"])
+        links = [dict(spec["a"]) for spec in specs.values() if spec.get("n") == "link"]
+        sheet = next(l for l in links if l.get("rel") == "stylesheet")
+        self.assertEqual({k: v for k, v in self.proxied(sheet["href"]).items() if k in ("u", "k")}, {"u": other + "main.css", "k": "style"})
+        self.assertNotIn("href", next(l for l in links if l.get("rel") == "preload"))
+        style = next(spec for spec in specs.values() if spec.get("n") == "style")["c"][0]["t"]
+        self.assertIn(f'@import "{self.origin}/media/x/{ctx}/', style)
+        self.assertNotIn("proxy-res/", style.replace(self.origin, ""))  # no URL of the page's left
+        # one context for the document
+        self.assertEqual({self.proxied(u)["ctx"] for u in (attrs["plain"]["src"], sheet["href"], attrs["svgimg"]["href"])}, {ctx})
+        # the copy's frame: this service only
+        with urlopen(Request(self.origin + "/frame"), timeout=10) as response:
+            csp = response.headers["Content-Security-Policy"]
+        self.assertIn(f"default-src {self.origin} data: blob:;", csp)
+        self.assertNotIn("http:", csp.replace(self.origin, ""))
+        # the stylesheet, its URLs the service's with the sheet as referrer
+        status, headers, body = self.media_get(sheet["href"], None)
+        self.assertEqual((status, headers.get("Content-Type")), (200, "text/css"), body[:300])
+        css = body.decode()
+        urls = re.findall(r'"(http://[^"]+)"', css)
+        found = {self.proxied(u)["u"]: self.proxied(u) for u in urls}
+        self.assertEqual({u: (p["k"], p.get("r")) for u, p in found.items()},
+                         {other + "imported2.css": ("style", other + "main.css"), other + "font.ttf": ("font", other + "main.css"),
+                          other + "img.png?main": ("image", other + "main.css")})
+        font = next(u for u in urls if self.proxied(u)["k"] == "font")
+        status, headers, body = self.media_get(font, None)
+        self.assertEqual((status, body), (200, Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").read_bytes()))
+        status, _, body = self.media_get(next(u for u in urls if self.proxied(u)["k"] == "style"), None)
+        self.assertEqual((status, body), (200, b"#imported2 { width: 77px; height: 4px; }\n"))
+        status, headers, body = self.media_get(attrs["plain"]["src"], None)
+        self.assertEqual((status, headers["Content-Type"], body), (200, "image/png", (HERE / "http-viewer" / "corp-image.png").read_bytes()))
+        # an unavailable one is the server's failure; neither a context alone nor a refused kind is a resource
+        missing = self.media_get(attrs["missing"]["src"], None)
+        self.assertEqual(missing[0], 404)
+        self.assertEqual(self.media_get(f"{self.origin}/media/x/{ctx}", None)[0], 404)
+        bad = base64.urlsafe_b64encode(json.dumps({"u": other + "img.png?bad", "k": "document"}).encode()).decode().rstrip("=")
+        self.assertEqual(self.media_get(f"{self.origin}/media/x/{ctx}/{bad}", None)[0], 404)
+        self.assertEqual(self.media_get(f"{self.origin}/media/x/nothandle/{bad}", None)[0], 404)
+        # every load was the API process's, as the page's own
+        by = {r["path"]: r for r in self.proxy_requests if r["by"] == "runtime"}
+        self.assertEqual([r for r in self.proxy_requests if r["by"] == "viewer"], [])
+        self.assertEqual((by["/proxy-res/main.css"]["Sec-Fetch-Dest"], by["/proxy-res/main.css"]["Sec-Fetch-Mode"]), ("style", "no-cors"))
+        self.assertEqual((by["/proxy-res/font.ttf"]["Sec-Fetch-Dest"], by["/proxy-res/font.ttf"]["Sec-Fetch-Mode"], by["/proxy-res/font.ttf"]["Origin"]),
+                         ("font", "cors", page.rstrip("/")))
+        self.assertEqual(by["/proxy-res/font.ttf"]["Referer"], other + "main.css")
+        self.assertEqual(by["/proxy-res/img.png?plain"]["Cookie"], "proxyauth=page")
+        self.assertEqual(by["/proxy-res/img.png?plain"]["Referer"], page + "proxy-resources.html")
+        self.call("detach", {"session": a})
+        count = len(self.proxy_requests)
+        self.assertEqual(self.media_get(attrs["plain"]["src"], None)[0], 409)  # no viewer attached
+        self.assertEqual(len(self.proxy_requests), count)
+
+    def test_proxy_resources_default(self):
+        """Task 6ba8a: without the option the copy's URLs and frame CSP are as before"""
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "PAGE_READY" in log.read_text())
+        a, batches = self.snapshot()
+        elements = {dict(s.get("a", [])).get("id"): s for s in self.specs(batches).values() if "n" in s}
+        self.assertEqual(dict(elements["plain"]["a"])["src"], "proxy-res/img.png?plain")
+        with urlopen(Request(self.origin + "/frame"), timeout=10) as response:
+            self.assertIn("default-src http: https: data: blob:", response.headers["Content-Security-Policy"])
+        self.call("detach", {"session": a})
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_proxy_resources(self):
+        """Task 6ba8a, in Firefox: with the option the viewer's browser shows the fixture's images (a
+        srcset candidate and a <picture> source among them), both CSS imports, the font, CSS
+        backgrounds and a playable video, after a dynamic change and a reconnect too, while neither the
+        page's origin nor the other one gets a single request from it; the missing image fails."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "PAGE_READY" in log.read_text())
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        media = self.origin + "/media/"
+        probe = """const d = document, img = id => d.getElementById(id), bg = id => getComputedStyle(img(id)).backgroundImage;
+          const loaded = i => !!i && i.complete && i.naturalWidth === 60 && i.currentSrc.startsWith(arguments[0]);
+          const font = [...d.fonts].find(f => f.family.replace(/"/g, "") === "ProxyFont");
+          const vid = img("vid");
+          return {plain: loaded(img("plain")), set: loaded(img("set")), pic: loaded(img("pic")),
+                  setSrc: img("set")?.currentSrc || "", picSrc: img("pic")?.currentSrc || "",
+                  missing: !!img("missing") && img("missing").complete && img("missing").naturalWidth === 0,
+                  dyn: img("dyn") ? loaded(img("dyn")) : null,
+                  imported: img("imported") ? getComputedStyle(img("imported")).width : null,
+                  imported2: img("imported2") ? getComputedStyle(img("imported2")).width : null,
+                  font: font ? font.status : null,
+                  box: img("box") ? bg("box") : "", inline: img("inline") ? bg("inline") : "", styled: img("styled") ? bg("styled") : "",
+                  video: vid ? [vid.readyState >= 1, vid.duration > 0, vid.currentSrc.startsWith(arguments[0])] : null,
+                  frame: [loaded(img("child")?.contentDocument?.getElementById("framerel")), loaded(img("child")?.contentDocument?.getElementById("frameimg"))],
+                  shadow: [loaded(img("host")?.shadowRoot?.getElementById("shadowimg")),
+                           !!img("host")?.shadowRoot?.getElementById("shadowbg") && getComputedStyle(img("host").shadowRoot.getElementById("shadowbg")).backgroundImage.startsWith('url("' + arguments[0] + "x/")]};"""
+        def state():
+            return browser.execute_script(probe, script_args=[media])
+        def ready(want_dyn):
+            s = state()
+            return (s["plain"] and s["set"] and s["pic"] and s["missing"] and s["imported"] == "123px" and s["imported2"] == "77px"
+                    and s["font"] == "loaded" and all(s[k].startswith('url("' + media + "x/") for k in ("box", "inline", "styled"))
+                    and s["video"] == [True, True, True] and s["frame"] == [True, True] and s["shadow"] == [True, True]
+                    and (s["dyn"] is True) == want_dyn)
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            def canvas_stats():
+                browser.switch_to_frame()
+                try:
+                    return browser.execute_script("return window.wrappedJSObject.mrtCanvas2DStats()")
+                finally:
+                    browser.switch_to_frame(browser.find_element("id", "page"))
+            try:
+                self.until(lambda: ready(False))
+            except AssertionError:
+                self.fail(f"first view: {state()}")
+            # the canvas's image, loaded by the viewer (no request of its own reaches a site: below)
+            self.until(lambda: "DRAWN" in log.read_text())
+            self.until(lambda: (lambda c: c and c["images"] == 1 and c["imageErrors"] == 0 and c["commands"] >= 2)(canvas_stats()))
+            s = state()
+            self.assertEqual(self.proxied(s["setSrc"])["u"], f"http://127.0.0.1:{self.server2.server_port}/proxy-res/img.png?1x")
+            self.assertEqual(self.proxied(s["picSrc"])["u"], f"http://127.0.0.1:{self.server2.server_port}/proxy-res/img.png?picture")
+            # a dynamic change: a new image and a new background
+            browser.find_element("id", "add").click()
+            self.until(lambda: "ADDED" in log.read_text())
+            try:
+                self.until(lambda: ready(True) and self.proxied(state()["box"][5:-2])["u"].endswith("img.png?dynbg"))
+            except AssertionError:
+                self.fail(f"after the change: {state()}")
+            # a reconnect: a new viewer page, a new snapshot
+            browser.switch_to_frame()
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            try:
+                self.until(lambda: ready(True))
+            except AssertionError:
+                self.fail(f"after the reconnect: {state()}")
+            self.until(lambda: "VIDEO_META" in log.read_text())
+        finally:
+            firefox_exit.close(browser)
+        viewer = [r for r in self.proxy_requests if r["by"] == "viewer"]
+        self.assertEqual(viewer, [])
+        fetched = {r["path"] for r in self.proxy_requests if r["by"] == "runtime"}
+        for path in ("img.png?plain", "img.png?1x", "img.png?picture", "img.png?svg", "img.png?poster", "img.png?style", "img.png?inline",
+                     "img.png?main", "img.png?imported", "img.png?dynamic", "img.png?dynbg", "main.css", "imported.css", "imported2.css",
+                     "font.ttf", "missing.png", "v.mp4", "img.png?framerel", "img.png?frame", "img.png?shadow", "img.png?shadowcss", "img.png?canvas"):
+            self.assertIn("/proxy-res/" + path, fetched)
+        self.assertNotIn("/proxy-res/img.png?preload", fetched)  # a preload is no display resource
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_proxy_resources_default(self):
+        """Task 6ba8a: without the option the viewer's browser still loads the page's images itself"""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            page = f"http://localhost:{self.server.server_port}/proxy-res/img.png?plain"
+            self.until(lambda: browser.execute_script('const i = document.getElementById("plain"); return !!i && i.complete && i.naturalWidth === 60 && i.currentSrc') == page)
+        finally:
+            firefox_exit.close(browser)
+        viewer = {r["path"] for r in self.proxy_requests if r["by"] == "viewer"}
+        self.assertIn("/proxy-res/img.png?plain", viewer)
+        self.assertIn("/proxy-res/main.css", viewer)
 
     def test_media_resources(self):
         """GAPS B172: media srcs go to the viewer as service URLs, loaded with the page's cookies."""

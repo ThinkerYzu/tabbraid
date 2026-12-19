@@ -281,6 +281,7 @@ bench/http-viewer/nav-echo.html
 bench/http-viewer/nav-start.html
 bench/http-viewer/nav-win-child.html
 bench/http-viewer/nav-win-start.html
+bench/http-viewer/proxy-resources.html
 bench/http-viewer/scroll-restore.css
 bench/http-viewer/scroll-restore.html
 bench/http-viewer/shadow-adopted.html

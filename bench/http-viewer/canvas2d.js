@@ -43,7 +43,8 @@ function defineImage(key, def) {
     };
     img.addEventListener("load", () => done(true), {once: true});
     img.addEventListener("error", () => done(false), {once: true});
-    img.src = def.b64 !== undefined ? "data:" + (def.type || "").replace(/[,;].*/, "") + ";base64," + def.b64 : def.url;
+    // (def.via: the service's URL for it with the proxy-resources option, task 6ba8a)
+    img.src = def.b64 !== undefined ? "data:" + (def.type || "").replace(/[,;].*/, "") + ";base64," + def.b64 : def.via || def.url;
     W.setTimeout(() => done(img.complete && img.naturalWidth > 0), 10000);
   });
   S.images.set(key, entry);

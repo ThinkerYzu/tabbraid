@@ -684,25 +684,42 @@ pub fn live(req: &Value, net: &mut Net, stores: &mut impl CookieStores, timeout:
 /// as an image load (destination image, the image loader's Accept, its referrerPolicy, no Range),
 /// so CORP, CORS and cookies are the page's and the copy shows what the page's image would.
 ///
+/// With the viewer's proxy-resources option (task 6ba8a) the copy's other display resources come
+/// this way too, each whole (no Range), as the copy's own load would ask for it: kind "style" a
+/// stylesheet or @import (no-cors, css::Loader's Accept), "font" an @font-face source (always CORS
+/// with same-origin credentials, as gfxUserFontSet's loads are) and "track" a <track> (CORS by its
+/// crossorigin, else same-origin, as TextTrack's channel requires).
+///
 /// The viewer runs it as a live job (fetch_jobs, `call` start/poll, B367): served inline, a pixel
 /// that took its server seconds held the API process, and the page's own requests waited.
 pub fn media(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Result<Value, String> {
-    let (mode, credentials) = match req.get("crossOrigin") {
-        None | Some(Value::Null) => ("no-cors", "include"),
-        Some(v) if v.as_str().is_some_and(|c| c.eq_ignore_ascii_case("use-credentials")) => ("cors", "include"),
-        Some(_) => ("cors", "same-origin"),
-    };
     let dest = match req.get("kind").and_then(Value::as_str) {
         Some("audio") => "audio",
         Some("image") => "image",
+        Some("style") => "style",
+        Some("font") => "font",
+        Some("track") => "track",
         _ => "video",
+    };
+    let (mode, credentials) = match req.get("crossOrigin") {
+        _ if dest == "font" => ("cors", "same-origin"),
+        None | Some(Value::Null) if dest == "track" => ("same-origin", "include"),
+        None | Some(Value::Null) => ("no-cors", "include"),
+        Some(v) if v.as_str().is_some_and(|c| c.eq_ignore_ascii_case("use-credentials")) => ("cors", "include"),
+        Some(_) => ("cors", "same-origin"),
     };
     let mut r = req.clone();
     r["method"] = json!("GET");
     r["mode"] = json!(mode);
     r["credentials"] = json!(credentials);
-    r["headers"] = if dest == "image" { json!([["accept", IMAGE_ACCEPT]]) } else { json!([]) };
-    if dest == "image" {
+    r["headers"] = match dest {
+        "image" => json!([["accept", IMAGE_ACCEPT]]),
+        "style" => json!([["accept", "text/css,*/*;q=0.1"]]),
+        "font" => json!([["accept", "application/font-woff2;q=1.0,application/font-woff;q=0.9,*/*;q=0.8"]]),
+        _ => json!([]),
+    };
+    // (the copy's whole-resource loads: no Range, and the media body limit)
+    if !matches!(dest, "video" | "audio") {
         r["_viewerImage"] = json!(true);
         r["range"] = Value::Null;
     }
@@ -1198,7 +1215,8 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             if blocked {
                 return Err(network("blocked by Cross-Origin-Resource-Policy"));
             }
-            if !matches!(r.destination.as_str(), "image" | "video" | "audio") && !r.script {
+            // (a sheet's body is css::Loader's to parse: the viewer's stylesheet loads, task 6ba8a)
+            if !matches!(r.destination.as_str(), "image" | "video" | "audio" | "style") && !r.script {
                 return Ok(opaque(r.no_body, total_ms));
             }
         }

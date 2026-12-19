@@ -5,7 +5,7 @@ new snapshot from the runtime. A bounded journal covers changes while the browse
 applies it. Overrun requests another snapshot rather than retaining history.
 """
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 import hashlib
 from webgl_dummy import DummyWebGL
 import hmac
@@ -47,6 +47,100 @@ MAX_RESOURCES = 4096
 MAX_RESOURCE_BYTES = 64 * 1024 * 1024
 MAX_RESOURCE_ONE = 32 * 1024 * 1024
 MAX_STREAMS = 8
+# The viewer's proxy-resources option (task 6ba8a, VIEWER_PROXY_RESOURCES=1): the copy loads every
+# display resource from this service, which fetches it through the API process. The kinds a
+# context's derived URL may name, and the derived entries kept (their whole answers count against
+# MAX_RESOURCE_BYTES), oldest dropped first.
+PROXY_KINDS = ("image", "style", "font", "track")
+MAX_DERIVED = 4096
+
+
+def proxy_enabled():
+    return os.environ.get("VIEWER_PROXY_RESOURCES") == "1"
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def proxy_url(ctx_url, url, kind, referrer=None, cross_origin=None):
+    """The service URL of `url` (absolute, http or https) loaded as `kind` through a context handle
+    whose URL is `ctx_url`: bridge.js proxyURL's format, a base64url JSON payload, the fragment
+    outside it for the copy"""
+    base, hashmark, fragment = url.partition("#")
+    payload = {"u": base, "k": kind}
+    if cross_origin is not None:
+        payload["c"] = cross_origin
+    if referrer is not None:
+        payload["r"] = referrer
+    return f"{ctx_url}/{b64url(json.dumps(payload, separators=(',', ':')).encode())}{hashmark}{fragment}"
+
+
+# A stylesheet's URLs (bridge.js cssURLPattern): a comment, an @import's string, image-set()'s
+# arguments, url() in its three forms, and any other string (left as it is)
+CSS_URL = re.compile("|".join([
+    r"/\*[\s\S]*?(?:\*/|$)",
+    r"""@import\s+("(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*')""",
+    r"""((?:-webkit-)?image-set\()([^()"']*(?:(?:\([^()]*\)|"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*')[^()"']*)*)\)""",
+    r"""\burl\(\s*(?:"((?:[^"\\\n]|\\[\s\S])*)"|'((?:[^'\\\n]|\\[\s\S])*)'|((?:[^)\s\\"']|\\[\s\S])*))\s*\)""",
+    r""""(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'""",
+]), re.I)
+CSS_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\n]?|\\\n|\\([\s\S])")
+CSS_SET_ITEM = re.compile(r""""(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'|\burl\([^)]*\)""", re.I)
+
+
+def proxy_css(text, base, to_url):
+    """`text` (CSS) with each URL it loads made `to_url(absolute url, kind)`: an @import's (url() or
+    string) kind "style", a url() inside @font-face "font", any other "image". Comments, other
+    strings and fragment-only URLs (SVG references) are kept as written; so is a URL to_url returns
+    None for. bridge.js proxyCSS does the same for the runtime's texts."""
+    from urllib.parse import urljoin
+    fonts = []
+    for m in re.finditer(r"@font-face\s*\{", text, re.I):
+        end = text.find("}", m.start())
+        fonts.append((m.start(), len(text) if end < 0 else end))
+
+    def resolve(raw, kind):
+        def unescape(m):
+            if m.group(1):
+                code = int(m.group(1), 16)
+                return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
+            return "" if m.group(2) is None else m.group(2)
+        value = CSS_ESCAPE.sub(unescape, raw).strip()
+        if value == "" or value.startswith("#"):
+            return None
+        try:
+            absolute = urljoin(base, value)
+        except ValueError:
+            return None
+        if not re.match(r"(?i)https?://", absolute):
+            return None
+        out = to_url(absolute, kind)
+        return None if out is None else '"' + re.sub(r'[\\"]', lambda c: "\\" + c.group(0), out).replace("\n", "\\a ") + '"'
+
+    def item(m):
+        whole = m.group(0)
+        if whole[0] in "\"'":
+            r = resolve(whole[1:-1], "image")
+            return whole if r is None else r
+        return proxy_css(whole, base, to_url)
+
+    def each(m):
+        whole, imported, set_name, set_args, dq, sq, bare = m.group(0, 1, 2, 3, 4, 5, 6)
+        if imported is not None:
+            r = resolve(imported[1:-1], "style")
+            return whole if r is None else "@import " + r
+        if set_name is not None:
+            return set_name + CSS_SET_ITEM.sub(item, set_args) + ")"
+        raw = dq if dq is not None else sq if sq is not None else bare
+        if raw is None:
+            return whole
+        at = m.start()
+        kind = "style" if re.search(r"@import\s*$", text[max(0, at - 32):at], re.I) else \
+            "font" if any(s < at < e for s, e in fonts) else "image"
+        r = resolve(raw, kind)
+        return whole if r is None else "url(" + r + ")"
+    return CSS_URL.sub(each, text)
 # The WebSocket transport (DESIGN "WebSocket transport"): RFC 6455's handshake GUID, and the seconds
 # a socket may send nothing, or an answer may wait to be written, before the socket is closed
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -165,6 +259,10 @@ class Viewer:
         # held (a runtime Blob, or a server's whole answer)
         self.resources = {}
         self.resource_bytes = 0
+        # (task 6ba8a) the proxy-resources option, and the entries derived from a context handle's
+        # URLs ("x/<context>/<payload>" -> entry), most recently used last
+        self.proxy_resources = proxy_enabled()
+        self.derived = OrderedDict()
         # the service origin the handles' URLs are on (Service), and the driver's API-process call
         # for a network resource's byte range: fetch(entry, range) -> the `media` op's reply
         self.resource_base = ""
@@ -200,7 +298,7 @@ class Viewer:
         self.on_windows_changed = None
         self.doc_epoch = 0
         self.dispatch_seq = 0
-        self.stats = {"media_resources": 0, "media_resource_requests": 0, "media_resource_bytes": 0, "media_resource_chunks": 0, "media_resource_cancels": 0, "media_direct_loads": 0, "media_direct_fallbacks": 0, "media_pipe_loads": 0, "image_resource_fetches": 0, "image_resource_errors": 0, "media_ops": 0, "media_replays": 0, "media_bytes": 0, "media_events": 0, "media_queries": 0, "media_attach_waits": 0, "media_cache_answers": 0, "media_resets": 0, "media_stale_events": 0, "webgl_jobs": 0, "webgl_timeouts": 0, "webgl_dummy": 0, "webgl_native": 0, "webgl_direct": 0, "webgl_replays": 0, "webgl_overflows": 0, "attachments": 0, "snapshots": 0, "resyncs": 0, "events": 0,
+        self.stats = {"media_resources": 0, "media_resource_requests": 0, "media_resource_bytes": 0, "media_resource_chunks": 0, "media_resource_cancels": 0, "media_direct_loads": 0, "media_direct_fallbacks": 0, "media_pipe_loads": 0, "image_resource_fetches": 0, "image_resource_errors": 0, "proxy_contexts": 0, "proxy_requests": 0, "proxy_refused": 0, "style_rewrites": 0, "media_ops": 0, "media_replays": 0, "media_bytes": 0, "media_events": 0, "media_queries": 0, "media_attach_waits": 0, "media_cache_answers": 0, "media_resets": 0, "media_stale_events": 0, "webgl_jobs": 0, "webgl_timeouts": 0, "webgl_dummy": 0, "webgl_native": 0, "webgl_direct": 0, "webgl_replays": 0, "webgl_overflows": 0, "attachments": 0, "snapshots": 0, "resyncs": 0, "events": 0,
                       "navigations": 0, "navigation_failures": 0, "navigation_refusals": 0, "navigation_input_dropped": 0,
                       "resync_input": 0, "update_peak_bytes": 0, "journal_peak_bytes": 0, "journal_peak_batches": 0, "last_overflow": None,
                       "http_api_calls": 0, "http_api_bytes_in": 0, "http_api_bytes_out": 0,
@@ -574,6 +672,7 @@ class Viewer:
                     ev["dropped"] = True
             self.events.clear()
             self.resources.clear()
+            self.derived.clear()
             self.resource_bytes = 0
             self.gl_dummy = DummyWebGL()
             self.gl_live.clear()
@@ -763,6 +862,8 @@ class Viewer:
                 entry = self.resources.pop(handle, None)
                 if entry and entry.get("data") is not None:
                     self.resource_bytes -= len(entry["data"])
+            if req.get("kind") == "context":
+                return self._proxy_context(req, context)
             if not req.get("url"):
                 return {"ok": None}
             if len(self.resources) >= MAX_RESOURCES:
@@ -784,6 +885,55 @@ class Viewer:
             self.stats["media_resources"] += 1
             return {"ok": {"url": f"{self.resource_base}/media/{handle}", "handle": handle}}
 
+    def _proxy_context(self, req, context):
+        """(task 6ba8a) A runtime document's context handle for the proxy-resources option: what its
+        loads need of the document (origin, referrer and its policies, the driver's site, top and
+        doc), under one handle whose URL bridge.js and proxy_css extend with a resource's payload.
+        Refused without the option. Called with the lock held."""
+        if not self.proxy_resources:
+            return {"err": "The viewer does not fetch resources through TabBraid"}
+        if len(self.resources) >= MAX_RESOURCES:
+            return {"err": "Too many media resources"}
+        entry = {k: req.get(k) for k in ("origin", "referrer", "metaReferrer", "referrerPolicy")}
+        entry.update(context, kind="context")
+        handle = secrets.token_urlsafe(18)
+        self.resources[handle] = entry
+        self.stats["proxy_contexts"] += 1
+        return {"ok": {"url": f"{self.resource_base}/media/x/{handle}", "handle": handle}}
+
+    def _derive(self, handle):
+        """The entry of a context's derived URL ("x/<context>/<payload>", proxy_url), or None when the
+        context is not one of this document's or the payload is not a resource of PROXY_KINDS at an
+        http(s) URL. Kept, so that an answer held for it serves the copy's next load. Lock held."""
+        entry = self.derived.get(handle)
+        if entry is not None:
+            self.derived.move_to_end(handle)
+            return entry
+        parts = handle.split("/")
+        if len(parts) != 3 or parts[0] != "x":
+            return None
+        ctx = self.resources.get(parts[1])
+        if not ctx or ctx.get("kind") != "context":
+            return None
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4)))
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("k") not in PROXY_KINDS or not isinstance(payload.get("u"), str) \
+                or not re.match(r"(?i)https?://[^\s#]+$", payload["u"]):
+            return None
+        referrer = payload.get("r") if isinstance(payload.get("r"), str) else ctx.get("referrer")
+        policy = payload.get("p") if isinstance(payload.get("p"), str) else ctx.get("referrerPolicy")
+        cross = payload.get("c") if isinstance(payload.get("c"), str) else None
+        entry = dict(ctx, url=payload["u"], kind=payload["k"], crossOrigin=cross, referrer=referrer, referrerPolicy=policy,
+                     context=parts[1])
+        self.derived[handle] = entry
+        while len(self.derived) > MAX_DERIVED:
+            _, old = self.derived.popitem(last=False)
+            if old.get("data") is not None:
+                self.resource_bytes -= len(old["data"])
+        return entry
+
     def resource(self, handle):
         """The resource and the viewer session a /media/ request is served for; only an attached
         viewer loads them."""
@@ -792,11 +942,18 @@ class Viewer:
             if not self.session or self.stop_requested:
                 raise PermissionError("No viewer attached")
             self.stats["media_resource_requests"] += 1
-            return self.resources.get(handle), self.session
+            if handle.startswith("x/"):
+                entry = self._derive(handle)
+                self.stats["proxy_requests" if entry else "proxy_refused"] += 1
+                return entry, self.session
+            entry = self.resources.get(handle)
+            # (a context handle is no resource of its own)
+            return (None if entry and entry.get("kind") == "context" else entry), self.session
 
     def resource_live(self, handle, session, entry):
         with self.lock:
-            return self.session == session and not self.stop_requested and self.resources.get(handle) is entry
+            held = self.derived.get(handle) if handle.startswith("x/") else self.resources.get(handle)
+            return self.session == session and not self.stop_requested and held is entry
 
     def resource_keep(self, entry, data, kind):
         """Keep a server's whole answer (one that ignored Range) to serve its ranges, if it fits."""
@@ -1213,7 +1370,12 @@ class BaseService:
 
     def response_headers(self, path, content_type, length):
         """The headers of every answer but /media's"""
-        if path == "/frame":
+        if path == "/frame" and self.viewer.proxy_resources:
+            # (task 6ba8a) the copy loads only from this service: a URL bridge.js did not make one of
+            # its own fails as a refused load and asks the page's site for nothing
+            policy = (f"default-src {self.origin} data: blob:; script-src 'none'; style-src {self.origin} data: 'unsafe-inline'; "
+                      "object-src 'none'; frame-src 'none'; form-action 'none'")
+        elif path == "/frame":
             policy = "default-src http: https: data: blob:; script-src 'none'; style-src http: https: data: 'unsafe-inline'; object-src 'none'; frame-src 'none'; form-action 'none'"
         else:
             policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'; object-src 'none'"
@@ -1306,15 +1468,18 @@ class BaseService:
         if not entry:
             yield from self._media_reply(404)
             return
-        # (an image does not ask again after a 503, as the media cache does: it waits its turn)
-        image = entry.get("kind") == "image"
+        # (an image does not ask again after a 503, as the media cache does: it waits its turn; nor
+        # does the proxy-resources option's other whole loads, task 6ba8a)
+        image = entry.get("kind") in PROXY_KINDS
         if not (viewer.streams.acquire(timeout=30) if image else viewer.streams.acquire(blocking=False)):
             yield from self._media_reply(503, [("Retry-After", "1")])
             return
         # (the loads of this response: one direct connection, closed with the response, task 2b7f7)
         load = viewer.media_loader(entry) if viewer.media_loader and viewer.media_fetch else viewer.media_fetch
         try:
-            if image:
+            if entry.get("kind") == "style":
+                yield from self._style_stream(viewer, entry, load)
+            elif image:
                 yield from self._image_stream(viewer, entry, media_range(range_header), load)
             else:
                 yield from self._media_stream(viewer, handle, session, entry, media_range(range_header), load)
@@ -1380,6 +1545,43 @@ class BaseService:
                 yield from self._media_held(viewer, data, headers.get("content-type", ""), wanted)
                 return
         yield from self._media_held(viewer, entry["data"], entry.get("type") or "", wanted)
+
+    def _style_stream(self, viewer, entry, load):
+        """(task 6ba8a) A stylesheet or @import for the proxy-resources option: fetched whole through
+        the API process as the page's sheet, its URLs made URLs of the same context (proxy_css), each
+        with the sheet as its referrer, so its imports, fonts and images come this way too. The
+        answer is kept for the copy's next load. A failure is the server's status, or 502."""
+        if entry.get("data") is None:
+            if viewer.media_fetch is None:
+                yield from self._media_reply(502, body=b"No API process")
+                return
+            reply = load(entry, None)
+            viewer.stats["image_resource_fetches"] += 1
+            ok = reply.get("ok")
+            if not isinstance(ok, dict) or ok.get("pending"):
+                viewer.stats["image_resource_errors"] += 1
+                yield from self._media_reply(504 if isinstance(ok, dict) else 502, body=str(reply.get("err", "pending"))[:500].encode())
+                return
+            headers = {k.lower(): v for k, v in ok.get("headers") or []}
+            status = ok.get("status") if isinstance(ok.get("status"), int) and 200 <= ok.get("status") < 600 else 502
+            if status != 200:
+                yield from self._media_reply(status)
+                return
+            data = base64.b64decode(ok.get("bodyBase64") or "")
+            # (the bytes as they are, the URLs ASCII: UTF-8 when it decodes, else Latin-1, both kept)
+            try:
+                text, codec = data.decode("utf-8"), "utf-8"
+            except UnicodeDecodeError:
+                text, codec = data.decode("latin-1"), "latin-1"
+            sheet = ok.get("url") if isinstance(ok.get("url"), str) and ok.get("url") else entry["url"]
+            ctx_url = f"{viewer.resource_base}/media/x/{entry['context']}"
+            data = proxy_css(text, sheet, lambda url, kind: proxy_url(ctx_url, url, kind, referrer=sheet)).encode(codec)
+            viewer.stats["style_rewrites"] += 1
+            kind = headers.get("content-type", "") or "text/css"
+            viewer.resource_keep(entry, data, kind)
+            yield from self._media_reply(200, [("Content-Type", kind)], data)
+            return
+        yield from self._media_reply(200, [("Content-Type", entry.get("type") or "text/css")], entry["data"])
 
     def _media_stream(self, viewer, handle, session, entry, wanted, load):
         if entry.get("data") is not None:

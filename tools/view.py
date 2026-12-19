@@ -75,6 +75,11 @@ def main():
                         help='opt-in scripted frame policy: FILE (JavaScript defining decide(facts), docs/viewer.md) '
                              'says load, defer or pass for each HTTP(S) frame navigation; pass and failures '
                              'fall back to the ad rules above, if any; off by default')
+    parser.add_argument('--proxy-resources', action='store_true',
+                        help='load the page\'s images, stylesheets, fonts, posters and tracks in the viewer through TabBraid '
+                             '(its API process, with the page\'s cookies), so the viewing browser sends no request to the '
+                             'page\'s site or any other; a resource that cannot come this way fails to load (docs/viewer.md); '
+                             'off by default')
     mcp = parser.add_mutually_exclusive_group()
     mcp.add_argument('--mcp', dest='mcp', action='store_const', const='--mcp',
                         help='serve MCP at /mcp on the viewer origin (docs/mcp.md): the service starts first and stays when '
@@ -156,6 +161,8 @@ def main():
                     env['VIEWER_FRAME_AD_EXPANDED'] = '1'
             if policy_script is not None:
                 env['VIEWER_FRAME_POLICY_SCRIPT'] = str(policy_script)
+            if args.proxy_resources:
+                env['VIEWER_PROXY_RESOURCES'] = '1'
             output = sys.stderr if args.mcp == '--mcp-stdio' else sys.stdout
             print(f'Profile: {profile}', file=output, flush=True)
             print(f'Session files: {session}', file=output, flush=True)

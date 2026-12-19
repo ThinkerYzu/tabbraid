@@ -12173,6 +12173,156 @@
   // crossorigin; it is
   // released when they change or the element is collected. A MediaSource's blob: URL, or one this
   // runtime does not hold, goes as it is (the viewer's MediaSource has its own).
+  // The viewer's proxy-resources option (task 6ba8a; env.proxyResources, tools/view.py
+  // --proxy-resources): the copy loads no display resource from the page's site or any other. Each
+  // URL it would load (an <img>'s src and srcset, a <picture>'s sources, a poster, a <track>, an SVG
+  // image, a stylesheet <link>, and every URL of the CSS it gets: <style> text, style attributes,
+  // sheets the CSSOM edited, adopted sheets) becomes a URL of the viewer service, which fetches it
+  // through the API process as this document's load (http_viewer.py: its origin, referrer and
+  // policies, cookie jar and partition). This document has one context handle there (`kind:
+  // "context"`), and a resource's URL is the handle's URL with a base64url JSON payload: {u: the URL
+  // without its fragment, k: its kind (image, style, font, track), c: its crossorigin, r: its
+  // referrer when it is not the document's, p: its referrerpolicy}; the fragment stays outside, for
+  // the copy (an SVG view). The service rewrites a stylesheet's own URLs the same way
+  // (http_viewer.py proxy_css), with the sheet as referrer. The copy's frame CSP allows only the
+  // service, so a URL missed here fails to load rather than going to the site. Other <link>s
+  // (preload, preconnect, icon) lose their href. Media srcs keep their own handles (mediaResources).
+  const proxyMode = () => !!(env.httpViewer && env.proxyResources);
+  const proxied = { ctx: undefined, prefix: "", ref: "", css: new Map(), urls: new Map() };
+  // this document's context URL, made at its first use; null when the service refused it
+  function proxyContext() {
+    if (proxied.ctx === undefined) {
+      let r = null;
+      try { r = bridge("mediaResource", { kind: "context" }); } catch (e) {}
+      proxied.ctx = r && typeof r.url === "string" ? r.url : null;
+      proxied.ref = referrerURL();
+      if (proxied.ctx) proxied.prefix = proxied.ctx.slice(0, proxied.ctx.indexOf("/media/") + 7);
+    }
+    return proxied.ctx;
+  }
+  const base64url = text => btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  // `value` (resolved against `base`) as the service URL that loads it as `kind`; a value that is
+  // no http(s) URL (data:, blob:, a fragment) or is the service's already stays as it is. The last
+  // 4096 answers are kept: each walk of an element asks again.
+  function proxyURL(value, base, kind, cors, policy, referrer) {
+    if (typeof value !== "string" || !/\S/.test(value)) return value;
+    const key = jsonStringify([value, base, kind, cors, policy || "", referrer || referrerURL()]);
+    let known = proxied.urls.get(key);
+    if (known === undefined) {
+      known = proxyURLNow(value, base, kind, cors, policy, referrer);
+      if (proxied.urls.size >= 4096) proxied.urls.delete(proxied.urls.keys().next().value);
+      proxied.urls.set(key, known);
+    }
+    return known;
+  }
+  function proxyURLNow(value, base, kind, cors, policy, referrer) {
+    let url;
+    try { url = new URL(value.trim(), base); } catch (e) { return value; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return value;
+    const ctx = proxyContext();
+    if (!ctx) return "about:invalid";
+    if (url.href.startsWith(proxied.prefix)) return value;
+    const hash = url.hash;
+    url.hash = "";
+    const p = { u: url.href, k: kind };
+    if (cors !== null && cors !== undefined) p.c = cors;
+    const ref = referrer || referrerURL();
+    if (ref !== proxied.ref) p.r = ref;
+    if (policy) p.p = policy;
+    return ctx + "/" + base64url(jsonStringify(p)) + hash;
+  }
+  // `text` (CSS) with each URL it loads a service URL (http_viewer.py proxy_css, which this
+  // follows): an @import's kind style, a url() in @font-face font, any other image; comments,
+  // strings and fragment-only URLs as written. The last 256 answers are kept: adopted sheets'
+  // texts are compared at every flush.
+  function proxyCSS(text, base, referrer) {
+    if (!proxyMode() || typeof text !== "string" || !/url\(|@import|image-set\(/i.test(text)) return text;
+    const key = base + "\n" + (referrer || "") + "\n" + text;
+    const known = proxied.css.get(key);
+    if (known !== undefined) return known;
+    const fonts = [];
+    for (const m of text.matchAll(/@font-face\s*\{/gi)) {
+      const end = text.indexOf("}", m.index);
+      fonts.push([m.index, end < 0 ? text.length : end]);
+    }
+    const resolve = (raw, kind) => {
+      const value = raw.replace(/\\([0-9a-fA-F]{1,6})[ \t\n]?|\\\n|\\([\s\S])/g, (m, hex, ch) => (hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : ch === undefined ? "" : ch)).trim();
+      if (value === "" || value.startsWith("#")) return null;
+      const out = proxyURL(value, base, kind, null, "", referrer);
+      if (out === value) return null;
+      return '"' + out.replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\a ") + '"';
+    };
+    const unquote = q => q.slice(1, -1);
+    const out = text.replace(cssURLPattern, (whole, imported, setName, setArgs, dq, sq, bare, at) => {
+      if (imported !== undefined) { const r = resolve(unquote(imported), "style"); return r === null ? whole : "@import " + r; }
+      if (setName !== undefined) {
+        return setName + setArgs.replace(/"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'|\burl\([^)]*\)/gi, m => {
+          if (m[0] === '"' || m[0] === "'") { const r = resolve(unquote(m), "image"); return r === null ? m : r; }
+          return proxyCSS(m, base, referrer);
+        }) + ")";
+      }
+      const raw = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+      if (raw === undefined) return whole;
+      const kind = /@import\s*$/i.test(text.slice(mathMax(0, at - 32), at)) ? "style" : fonts.some(([s, e]) => at > s && at < e) ? "font" : "image";
+      const r = resolve(raw, kind);
+      return r === null ? whole : "url(" + r + ")";
+    });
+    if (proxied.css.size >= 256) proxied.css.delete(proxied.css.keys().next().value);
+    proxied.css.set(key, out);
+    return out;
+  }
+  // a text node's data for the copy: a <style>'s CSS with its URLs the service's
+  const mirrorData = node => {
+    if (!proxyMode()) return node.data;
+    const p = domCall(DOM_OWN.parentNode, node);
+    return p && p.nodeType === 1 && p.localName === "style" ? proxyCSS(node.data, document.baseURI) : node.data;
+  };
+  const LINK_RESOURCE_ATTRS = ["href", "imagesrcset", "imagesizes"];
+  // an element's attributes (as mirrorAttrs made them) with the URLs the copy would load the
+  // service's
+  function proxyAttrs(el, a) {
+    const base = document.baseURI, html = el.namespaceURI === XHTML, name = el.localName;
+    const cors = el.getAttribute("crossorigin"), policy = el.getAttribute("referrerpolicy") || "";
+    const image = v => proxyURL(v, base, "image", cors, policy);
+    const srcset = v => {
+      let out = v;
+      for (const [u, start, end] of srcsetURLs(v).reverse()) out = out.slice(0, start) + image(u) + out.slice(end);
+      return out;
+    };
+    let rel = "";
+    if (html && name === "link") rel = (el.getAttribute("rel") || "").toLowerCase();
+    const sheet = /(^|\s)stylesheet(\s|$)/.test(rel);
+    const out = [];
+    for (const e of a) {
+      const [n, v] = e, lower = n.toLowerCase();
+      let value = v;
+      if (lower === "style") value = proxyCSS(v, base);
+      else if (html) {
+        if (name === "link" && LINK_RESOURCE_ATTRS.includes(lower)) {
+          if (!sheet) continue;
+          // (a data: href is styleAttrs's, its URLs already the service's)
+          if (lower !== "href") continue;
+          value = proxyURL(v, base, "style", cors, policy);
+        }
+        else if (lower === "src" && (name === "img" || (name === "input" && (el.getAttribute("type") || "").toLowerCase() === "image"))) value = image(v);
+        else if (lower === "srcset" && (name === "img" || name === "source")) value = srcset(v);
+        else if (lower === "poster" && name === "video") value = image(v);
+        else if (lower === "background" && ["body", "table", "td", "th", "tr", "thead", "tbody", "tfoot"].includes(name)) value = image(v);
+        else if (lower === "src" && name === "track") {
+          const media = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode.getAttribute("crossorigin") : null;
+          value = proxyURL(v, base, "track", media);
+        }
+      } else if (el.namespaceURI === "http://www.w3.org/2000/svg" && (lower === "href" || lower === "xlink:href") && ["image", "feimage", "use"].includes(name.toLowerCase())) {
+        if (!/^\s*#/.test(v)) value = image(v);
+      }
+      out.push(value === v ? e : e.length > 2 ? [n, value, e[2]] : [n, value]);
+    }
+    return out;
+  }
+  // (canvas2d.js, webgl.js) the URL the viewer loads an image a canvas draws from: the service's
+  // with the option, else none (it loads `url` itself)
+  const viewerImageVia = (url, img) => (proxyMode() && !/^\s*(data|blob):/i.test(url)
+    ? proxyURL(url, document.baseURI, "image", img.getAttribute("crossorigin"), img.getAttribute("referrerpolicy") || "") : undefined);
   const mediaResources = {
     held: new WeakMap(), released: [],
     finalizer: typeof FinalizationRegistry === "undefined" ? null : new FinalizationRegistry(h => mediaResources.released.push(h)),
@@ -12341,12 +12491,16 @@
       let rules = __mrtCssom(CSSOM.sourceText, el);
       if (rules === "") try { rules = arrayFrom(ownerSheet(el).cssRules, rule => rule.cssText).join("\n"); } catch (e) {}
       r.version = version;
-      r.data = rules === "" ? null : "data:text/css;charset=utf-8," + encodeURIComponent(absoluteCSSURLs(rules, r.url));
+      r.data = rules === "" ? null : "data:text/css;charset=utf-8," + encodeURIComponent(proxyMode() ? proxyCSS(rules, r.url, r.url) : absoluteCSSURLs(rules, r.url));
     }
     return r.data === null ? a : a.map(e => (e[0] === "href" ? [e[0], r.data] : e));
   }
   // an element's attributes as the copy has them
   const mirrorAttrs = el => {
+    const a = mirrorOwnAttrs(el);
+    return env.httpViewer && proxyMode() ? proxyAttrs(el, a) : a;
+  };
+  const mirrorOwnAttrs = el => {
     const a = attrList(el);
     if (!env.httpViewer || el.namespaceURI !== XHTML) return a;
     if (el.localName === "img") return imageAttrs(el, a);
@@ -12354,7 +12508,16 @@
     if (!(isMedia(el) || isMediaSource(el))) return a;
     return a.map(e => (e[0] === "src" ? [e[0], mediaResources.url(el, e[1])] : e));
   };
-  const sheetRules = el => { try { return arrayFrom(el.sheet ? el.sheet.cssRules : [], r => r.cssText); } catch (e) { return []; } };
+  // (task 6ba8a) a sheet's rules as the copy gets them: their URLs relative to the sheet, and the
+  // sheet as their referrer
+  const sheetRules = el => {
+    let rules;
+    try { rules = arrayFrom(el.sheet ? el.sheet.cssRules : [], r => r.cssText); } catch (e) { return []; }
+    if (!proxyMode()) return rules;
+    let href = null;
+    try { href = el.sheet ? el.sheet.href : null; } catch (e) {}
+    return rules.map(r => proxyCSS(r, href || document.baseURI, href || undefined));
+  };
   // a form control's value and checkedness as JSON (null for other elements), read with the DOM's
   // own getters (React puts a value property of its own on each input); and what the tab gives a new
   // one from its attributes and text
@@ -12380,7 +12543,7 @@
     if (sent) { mirrorWalk(node, ops); return sent.i; }
     const i = mirror.ids.get(node) || mirror.next++;
     mirror.ids.set(node, i);
-    if (node.nodeType === 3) { mirror.sent.set(node, { i, d: node.data }); return { i, t: node.data }; }
+    if (node.nodeType === 3) { mirror.sent.set(node, { i, d: node.data }); return { i, t: mirrorData(node) }; }
     if (node.nodeType !== 1 || isNoscript(node)) {
       const data = node.nodeType === 8 ? node.data : "mrt-noscript";
       mirror.sent.set(node, { i, d: data, leaf: true });
@@ -12425,7 +12588,7 @@
       const version = state[i][1];
       let cached = mirrorAdoptedText.get(sheet);
       if (!cached || cached.version !== version) {
-        cached = {version, text: arrayFrom(sheet.cssRules, r => r.cssText).join("\n")};
+        cached = {version, text: proxyCSS(arrayFrom(sheet.cssRules, r => r.cssText).join("\n"), document.baseURI)};
         mirrorAdoptedText.set(sheet, cached);
       }
       return {text: cached.text, media: state[i][2], disabled: state[i][3]};
@@ -12447,7 +12610,7 @@
     const rec = mirror.sent.get(node);
     mirror.byId.set(rec.i, node);
     if (node.nodeType === 3 || rec.leaf) {
-      if (node.nodeType !== 1 && rec.d !== node.data) { rec.d = node.data; ops.push(["d", rec.i, node.data]); }
+      if (node.nodeType !== 1 && rec.d !== node.data) { rec.d = node.data; ops.push(["d", rec.i, node.nodeType === 3 ? mirrorData(node) : node.data]); }
       return;
     }
     if (node.nodeType === 1) {
@@ -12511,7 +12674,7 @@
     const rec = mirror.sent.get(node);
     mirror.byId.set(rec.i, node);
     if (node.nodeType === 3 || rec.leaf) {
-      if (node.nodeType !== 1 && rec.d !== node.data) { rec.d = node.data; ops.push(["d", rec.i, node.data]); }
+      if (node.nodeType !== 1 && rec.d !== node.data) { rec.d = node.data; ops.push(["d", rec.i, node.nodeType === 3 ? mirrorData(node) : node.data]); }
       return;
     }
     if (node.nodeType === 1) {
@@ -12535,7 +12698,7 @@
   function mirrorResync(node, ops) {
     const rec = mirror.sent.get(node);
     mirror.byId.set(rec.i, node);
-    if (node.nodeType === 3) { rec.d = node.data; ops.push(["d", rec.i, node.data]); return; }
+    if (node.nodeType === 3) { rec.d = node.data; ops.push(["d", rec.i, mirrorData(node)]); return; }
     if (node.nodeType !== 1 || rec.leaf) return;
     const kids = arrayFrom(mirrorKids(node));
     if (!kids.every(k => mirror.sent.has(k))) { mirrorChildren(node, rec, ops, true); return; }
@@ -12629,7 +12792,7 @@
   // the document's mode for the copy (task 32304): 2 quirks, else 0; limited quirks is not told
   // apart (compatMode reads CSS1Compat for it, as in Gecko)
   const mirrorMode = () => (document.compatMode === "BackCompat" ? 2 : 0);
-  const adoptedText = () => (document.adoptedStyleSheets || []).map(sh => arrayFrom(sh.cssRules, r => r.cssText).join("\n")).join("\n");
+  const adoptedText = () => proxyCSS((document.adoptedStyleSheets || []).map(sh => arrayFrom(sh.cssRules, r => r.cssText).join("\n")).join("\n"), document.baseURI);
   // what changed since the last flush, sent to the bridge tab; at most every 100 ms unless `force`
   function mirrorFlush(force) {
     if (!mirror.on) return 0;

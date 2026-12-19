@@ -115,6 +115,10 @@ VIEWER_FRAME_POLICY_SCRIPT=FILE  with VIEWER_HTTP: the opt-in scripted frame pol
                     bench/frame_policy_script.py): FILE's decide(facts) says load, defer or pass for
                     a frame's HTTP(S) navigation; pass and failures leave it to the ad rules, if any
                     (tools/view.py --frame-policy-script).
+VIEWER_PROXY_RESOURCES=1  with VIEWER_HTTP: the copy's display resources (images, stylesheets and their
+                    imports, CSS images and fonts, posters, tracks) load from the viewer service through
+                    the API process, and its frame's CSP refuses any other origin (task 6ba8a,
+                    tools/view.py --proxy-resources). Off without it: the copy loads them directly.
 VIEWER_MEDIA_REPLAY_UNLIMITED=1  disable HTTP MSE replay byte/command retention quotas.
                     Retained memory can grow without bound; live transport and decoder limits still apply.
                     Startup option; absent or any value other than 1 keeps the bounded default.
@@ -1493,6 +1497,8 @@ def env_context(rt, viewer):
         # (B218) images load in live jobs of the API process, as the page's fetches do
         ctx["imageAsync"] = "image" in API_ROUTED and "fetch" in API_ROUTED
         ctx["mediaReplayUnlimited"] = os.environ.get("VIEWER_MEDIA_REPLAY_UNLIMITED") == "1"
+        # (task 6ba8a) the copy's display resources through the viewer service (bridge.js proxyURL)
+        ctx["proxyResources"] = os.environ.get("VIEWER_PROXY_RESOURCES") == "1"
         # (task ded77) the ad frame pilot's rules, for every runtime (a frame runtime's frames too)
         if FRAME_AD_RULES:
             ctx["frameAdRules"] = FRAME_AD_RULES
