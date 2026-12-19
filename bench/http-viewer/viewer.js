@@ -975,11 +975,9 @@ async function attach() {
   historyState = null; historyPending = null; historyControls();
   let current = null;
   try {
-    if (transport === "parent") {
-      connect.disabled = true;
-      status.textContent = "Connecting through parent…";
-      await loadRuntimes();
-    }
+    connect.disabled = true;
+    if (transport === "parent") status.textContent = "Connecting through parent…";
+    await waitForRuntime();
     const result = await api("attach", {runtime: select.value, viewport: viewport()});
     newGPU(); newMedia(result.mediaEpoch);
     session = result.session; pageURL = result.url;
@@ -1063,6 +1061,22 @@ window.addEventListener("resize", () => { ready = false; discardInput(); history
 setInterval(() => { if (events.length) send(); }, 30);
 setInterval(sendMedia, 100);
 setInterval(send, 1000); // Keep the lease alive during asynchronous texture loads.
+// Wait until the service has a runtime to attach to (B431).
+//
+// The launcher prints the viewer URL as soon as its listener is up, before the first page's runtime
+// is registered (that waits until realsite has taken the held document). A tab opened in that window
+// read an empty list, attached to runtime "" and was refused "Unknown runtime"; the page then stopped
+// at its first media type query, which waits for an attached viewer. A known runtime is not asked
+// for again, except through a parent relay, which always reads the list.
+async function waitForRuntime() {
+  if (transport !== "parent" && select.options.length) return;
+  for (;;) {
+    await loadRuntimes();
+    if (select.options.length) return;
+    status.textContent = "Waiting for the page to start…";
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+}
 async function loadRuntimes() {
   const runtimes = await api("runtimes");
   const chosen = runtimes.some(rt => rt.id === select.value)
@@ -1074,7 +1088,6 @@ async function loadRuntimes() {
   if (!frame.contentDocument?.body) await new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
   listen(frame.contentWindow);
   try {
-    if (transport !== "parent") await loadRuntimes();
     await attach();
   } catch (e) { disconnected(e.message); }
 })();

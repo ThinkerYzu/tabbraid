@@ -395,6 +395,41 @@ class Protocol(unittest.TestCase):
             service.close()
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_waits_for_first_runtime(self):
+        """A viewer tab opened while the service has no runtime yet (the launcher prints its URL before
+        the first page is registered) waits and attaches once one comes, without a reload (B431)."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        service = Service("127.0.0.1:0", Viewer.idle()).start()
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        def status():
+            return browser.execute_script('return document.getElementById("status").textContent')
+        def until(check, what):
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                if check(): return
+                time.sleep(0.05)
+            self.fail(f"{what}; status {status()!r}")
+        try:
+            browser.start_session()
+            browser.set_context("content")
+            browser.navigate(page_url(service.url))
+            until(lambda: status() == "Waiting for the page to start…", "the viewer did not wait for a runtime")
+            time.sleep(0.6)  # a few rounds of asking, none of them an attach
+            v = Viewer("demo", "https://example.test/", [800, 600])
+            service.set_viewer(v)
+            until(lambda: v.session is not None, "the viewer did not attach to the runtime that came")
+            self.assertEqual(v.stats["attachments"], 1)
+            v.wait({"now": 0, "busy": True})
+            html = {"i": 1, "n": "html", "a": [], "c": [{"i": 2, "n": "head", "a": [], "c": []}, {"i": 3, "n": "body", "a": [], "c": []}]}
+            v.publish([["c", 0, [html]]], v.session)
+            until(lambda: status().startswith("Connected"), "the viewer did not connect")
+        finally:
+            firefox_exit.close(browser)
+            service.close()
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
     def test_browser_keydown_sent_at_once(self):
         """A keydown on an idle page reaches the service as soon as its task ends, not at the 30 ms
         input timer (task 61692): the median wait, over 20 keys, is well under the timer's 15"""
