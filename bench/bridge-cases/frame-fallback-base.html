@@ -1,0 +1,57 @@
+<!doctype html>
+<!-- A frame's about:blank or about:srcdoc document's base URL, against release Firefox:
+     bench/compare_bridge.py frame-fallback-base (GAPS B383, B439). Such a document has no URL to
+     resolve against and takes its parent's base URL (HTML's fallback base URL): Node.baseURI, link
+     and URL attributes, with and without its own <base>, written with document.write, nested, and
+     in a frame of another site (a runtime of its own in the mini runtime) that writes its own frames. -->
+<html><head><meta charset="utf-8"><title>frame-fallback-base</title></head><body><p>frame fallback base</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const here = new URL(".", location.href).href;
+  // URLs as `here`-relative text, so the two sides' ports do not differ
+  const rel = v => String(v).split(here).join("~/").split(location.origin).join("~");
+  const body = '<a id="r" href="sub/x.html">r</a><a id="s" href="//b383.test/y">s</a><a id="h" href="#top">h</a>' +
+    '<img id="i" src="img.png"><link id="l" rel="stylesheet" href="style.css?b383">';
+  const report = (name, d) => {
+    const q = id => d.getElementById(id);
+    L(name, "baseURI", rel(d.baseURI));
+    L(name, "a", rel(q("r").href), rel(q("s").href), rel(q("h").href));
+    L(name, "img", rel(q("i").src), "link", rel(q("l").href));
+  };
+  const frame = () => { const f = document.createElement("iframe"); document.body.appendChild(f); return f; };
+  const loaded = f => new Promise(r => f.addEventListener("load", () => r(f), { once: true }));
+
+  // the initial about:blank, before anything is written into it
+  const a = frame();
+  L("blank initial baseURI", rel(a.contentDocument.baseURI));
+  a.contentDocument.body.innerHTML = body;
+  report("blank", a.contentDocument);
+  // document.open and write
+  const w = frame();
+  w.contentDocument.open(); w.contentDocument.write("<!doctype html>" + body); w.contentDocument.close();
+  report("written", w.contentDocument);
+  // with a <base> of its own, relative: against the fallback
+  const b = frame();
+  b.contentDocument.open(); b.contentDocument.write('<!doctype html><base href="deeper/">' + body); b.contentDocument.close();
+  report("written base", b.contentDocument);
+  // srcdoc
+  const s = frame(); s.srcdoc = "<!doctype html>" + body; await loaded(s);
+  report("srcdoc", s.contentDocument);
+  const sb = frame(); sb.srcdoc = '<!doctype html><base href="deeper/">' + body; await loaded(sb);
+  report("srcdoc base", sb.contentDocument);
+  // an about:blank frame inside the srcdoc one that has a <base>: its parent's base
+  const n = sb.contentDocument.createElement("iframe"); sb.contentDocument.body.appendChild(n);
+  n.contentDocument.open(); n.contentDocument.write("<!doctype html>" + body); n.contentDocument.close();
+  report("nested", n.contentDocument);
+  // a frame of another site that writes its own frames and posts what they resolve to
+  const other = document.createElement("iframe");
+  const got = new Promise(r => addEventListener("message", e => { if (e.data && e.data.b383) r(e.data.b383); }));
+  other.src = `http://127.0.0.1:${location.port}/frame-fallback-base-child.html`;
+  document.body.appendChild(other);
+  const lines = await Promise.race([got, new Promise(r => setTimeout(() => r(["timeout"]), 5000))]);
+  for (const line of lines) L("other", line.split("127.0.0.1:" + location.port).join("OTHER"));
+  L("done");
+})();
+</script></body></html>

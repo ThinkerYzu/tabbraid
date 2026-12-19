@@ -1803,6 +1803,23 @@ class Runtime(unittest.TestCase):
                             f'<img id="frameimg" src="http://127.0.0.1:{port2}/proxy-res/img.png?frame">'
                             f'<a id="framelnk" href="http://b437-frame.test:{runtime.link_port}/frame">Frame link</a>').encode()
                     kind = "text/html; charset=utf-8"
+                elif name == "xframe.html":
+                    # (GAPS B439) a frame of another site that writes two child frames: one with
+                    # document.write into about:blank, one with srcdoc; each with a link to a host by
+                    # a scheme-relative URL, a "#" link, a relative stylesheet and a relative image
+                    def inner(n):
+                        return (f'<!doctype html><link rel="stylesheet" href="xstyle.css?{n}"><div id="{n}box"></div>'
+                                f'<a id="{n}lnk" href="//b439-{n}.test:{runtime.link_port}/x">Written link</a> <a id="{n}hash" href="#">Top</a>'
+                                f'<img id="{n}img" src="img.png?{n}">')
+                    data = ('<!doctype html><p id="xf">Other site</p><script>'
+                            'const w = document.createElement("iframe"); w.id = "written"; w.width = 280; w.height = 80; document.body.append(w);'
+                            f'w.contentDocument.open(); w.contentDocument.write({json.dumps(inner("write"))}); w.contentDocument.close();'
+                            'const s = document.createElement("iframe"); s.id = "sdoc"; s.width = 280; s.height = 80;'
+                            f's.srcdoc = {json.dumps(inner("srcdoc"))}; document.body.append(s);'
+                            'console.log("XFRAME_READY " + w.contentDocument.baseURI + " " + w.contentDocument.getElementById("writeimg").src);</script>').encode()
+                    kind = "text/html; charset=utf-8"
+                elif name == "xstyle.css":
+                    data, kind = b"div[id$=box] { width: 91px; height: 40px; background: url(img.png?xcss) no-repeat; }\n", "text/css"
                 elif name == "v.mp4":
                     data, kind = (HERE / "bridge-cases" / "media-plain.mp4").read_bytes(), "video/mp4"
                 else:
@@ -5948,6 +5965,23 @@ class Runtime(unittest.TestCase):
                           "area": f"about:blank#http://b437-area.test:{self.link_port}/area"})
         self.assertEqual(attrs["svglnk"]["href"], f"about:blank#http://b437-svg.test:{self.link_port}/svg")
         self.assertEqual(response.headers["X-DNS-Prefetch-Control"], "off")
+        # (GAPS B439) the documents a frame runtime's script writes into its own frames (about:blank
+        # with document.write, srcdoc), at depth 2: links with no host, the sheet and image the service's
+        written = lambda e: all(f"{n}{k}" in e for n in ("write", "srcdoc") for k in ("lnk", "hash", "img"))
+        batches, elements = self.collect(a, written, batches)
+        self.assertTrue(written(elements), sorted(k for k in elements if k))
+        xframe = f"http://127.0.0.1:{self.server2.server_port}/proxy-res/"
+        for n in ("write", "srcdoc"):
+            got = {k: dict(elements[n + k]["a"]) for k in ("lnk", "hash", "img")}
+            self.assertEqual(got["lnk"]["href"], f"about:blank#//b439-{n}.test:{self.link_port}/x")
+            self.assertEqual(got["hash"]["href"], "about:blank##")
+            self.assertEqual(self.proxied(got["img"]["src"])["u"], xframe + "img.png?" + n)
+            frame_links = [dict(s["a"]) for s in self.specs(batches).values() if s.get("n") == "link"
+                           and any(v.startswith(self.origin + "/media/x/") and self.proxied(v)["u"].endswith("xstyle.css?" + n) for k, v in s["a"] if k == "href")]
+            self.assertEqual(len(frame_links), 1, [dict(s["a"]) for s in self.specs(batches).values() if s.get("n") == "link"])
+        # (GAPS B383) in the runtime too, the written document's base URL is its parent's
+        logs = "".join(f.read_text(errors="replace") for f in (self.root / "logs").glob("*.log"))
+        self.assertIn(f"XFRAME_READY {xframe}xframe.html {xframe}img.png?write", logs)
         # the stylesheet, its URLs the service's with the sheet as referrer
         status, headers, body = self.media_get(sheet["href"], None)
         self.assertEqual((status, headers.get("Content-Type")), (200, "text/css"), body[:300])
@@ -6095,7 +6129,7 @@ class Runtime(unittest.TestCase):
         import firefox_exit
         log = self.root / "logs" / "demo.log"
         self.until(lambda: log.exists() and "PAGE_READY" in log.read_text())
-        names = [f"b437-{n}.test" for n in ("link", "area", "svg", "shadow", "frame")]
+        names = [f"b437-{n}.test" for n in ("link", "area", "svg", "shadow", "frame")] + ["b439-write.test", "b439-srcdoc.test"]
         # (the b437-*.test names reach the counting listener; every lookup is observed below;
         # speculative connects and anchor DNS prefetch at Firefox's defaults)
         browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
@@ -6142,6 +6176,25 @@ class Runtime(unittest.TestCase):
             touch(browser.execute_script(shadow_link))
             browser.switch_to_frame(browser.find_element("id", "child"))
             touch(browser.find_element("id", "framelnk"))
+            # (GAPS B439) the frame runtime's script-written frames: links without a host, and their
+            # stylesheet (91 px, its background) and image loaded through the service
+            for frame, n in (("written", "write"), ("sdoc", "srcdoc")):
+                browser.switch_to_frame()
+                browser.switch_to_frame(browser.find_element("id", "page"))
+                browser.switch_to_frame(browser.find_element("id", "xchild"))
+                self.until(lambda: browser.execute_script(f'return !!document.getElementById("{frame}")?.contentDocument?.getElementById("{n}lnk")'))
+                browser.switch_to_frame(browser.find_element("id", frame))
+                probe = f"""const d = document, img = d.getElementById("{n}img"), box = d.getElementById("{n}box");
+                  return [d.getElementById("{n}lnk").getAttribute("href"), d.getElementById("{n}hash").getAttribute("href"),
+                          img.complete && img.naturalWidth === 60 && img.currentSrc.startsWith(arguments[0]),
+                          getComputedStyle(box).width, getComputedStyle(box).backgroundImage.startsWith('url("' + arguments[0])]"""
+                want = [f"about:blank#//b439-{n}.test:{self.link_port}/x", "about:blank##", True, "91px", True]
+                try:
+                    self.until(lambda: browser.execute_script(probe, script_args=[self.origin + "/media/x/"]) == want)
+                except AssertionError:
+                    self.fail(f"{frame}: {browser.execute_script(probe, script_args=[self.origin + '/media/x/'])}")
+                touch(browser.find_element("id", n + "lnk"))
+                touch(browser.find_element("id", n + "hash"))
             browser.switch_to_frame()
             time.sleep(2)
             self.assertEqual(len(browser.window_handles), handles)
@@ -6157,8 +6210,13 @@ class Runtime(unittest.TestCase):
             self.until(lambda: any(r["path"] == "/proxy-res/linked" and r["by"] == "runtime" for r in self.proxy_requests))
         finally:
             firefox_exit.close(browser)
-        self.assertEqual([h for h in hosts if h.startswith("b437-")], [])
+        self.assertEqual([h for h in hosts if h.startswith(("b437-", "b439-"))], [])
         self.assertEqual(self.link_accepts, [])
+        # (B439) nothing of the frame runtime's written frames came from the viewer's browser
+        self.assertEqual([r for r in self.proxy_requests if r["by"] == "viewer"], [])
+        fetched = {r["path"] for r in self.proxy_requests if r["by"] == "runtime"}
+        for path in ("xstyle.css?write", "xstyle.css?srcdoc", "img.png?write", "img.png?srcdoc", "img.png?xcss"):
+            self.assertIn("/proxy-res/" + path, fetched)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_proxy_resources_default(self):

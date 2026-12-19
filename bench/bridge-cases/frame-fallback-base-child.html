@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- frame-fallback-base.html's frame of another site: its written and srcdoc frames' URLs, posted up -->
+<html><head><meta charset="utf-8"></head><body>
+<script>
+(async function () {
+  const out = [];
+  const body = '<a id="s" href="//b439.test/y">s</a><a id="h" href="#">h</a><img id="i" src="img.png"><link id="l" rel="stylesheet" href="style.css">';
+  const report = (name, d) => {
+    const q = id => d.getElementById(id);
+    out.push([name, d.baseURI, q("s").href, q("h").href, q("i").src, q("l").href].join(" "));
+  };
+  const w = document.createElement("iframe"); document.body.appendChild(w);
+  w.contentDocument.open(); w.contentDocument.write("<!doctype html>" + body); w.contentDocument.close();
+  report("written", w.contentDocument);
+  const s = document.createElement("iframe"); s.srcdoc = "<!doctype html>" + body;
+  const ready = new Promise(r => s.addEventListener("load", r, { once: true }));
+  document.body.appendChild(s); await ready;
+  report("srcdoc", s.contentDocument);
+  parent.postMessage({ b383: out }, "*");
+})();
+</script></body></html>

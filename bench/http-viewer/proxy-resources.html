@@ -14,6 +14,9 @@
 <video id="vid" src="proxy-res/v.mp4" poster="http://127.0.0.1:@PORT2@/proxy-res/img.png?poster" width="60" height="40" muted></video>
 <img id="missing" src="http://127.0.0.1:@PORT2@/proxy-res/missing.png">
 <iframe id="child" src="proxy-res/child.html" width="200" height="100"></iframe>
+<!-- (GAPS B439) a frame of another site (a frame runtime, as SafeFrame's container) whose script
+     writes its own child frames: their links, stylesheet and image go through proxyAttrs too -->
+<iframe id="xchild" src="http://127.0.0.1:@PORT2@/proxy-res/xframe.html" width="300" height="200"></iframe>
 <div id="host"></div>
 <canvas id="cv" width="60" height="40"></canvas>
 <button id="add">Add</button>
