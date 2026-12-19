@@ -5,10 +5,14 @@
  #box{overflow:auto;height:300px;width:300px}
  #box>div{height:100px;border-bottom:1px solid #c99;box-sizing:border-box}
  #trim,#trimbox,#trimlate,#trimboxlate{position:fixed;right:10px;width:120px;height:40px}
+ #trimflush,#report,#trimboxflush,#boxreport{position:fixed;right:10px;width:120px;height:40px}
+ #trimflush{top:210px} #report{top:260px} #trimboxflush{top:310px} #boxreport{top:360px}
  #trim{top:10px} #trimbox{top:60px} #trimlate{top:110px} #trimboxlate{top:160px}
 </style>
 <button id="trim">trim feed</button><button id="trimbox">trim box</button>
 <button id="trimlate">trim feed late</button><button id="trimboxlate">trim box late</button>
+<button id="trimflush">trim feed, flush</button><button id="report">report</button>
+<button id="trimboxflush">trim box, flush</button><button id="boxreport">box report</button>
 <div id="feed"></div>
 <div id="box"></div>
 <script>
@@ -54,5 +58,19 @@ $('trimboxlate').addEventListener('click',()=>{
  const y=$('box').scrollTop;$('a0').remove();$('a1').remove();
  log('BOXLATE_TRIM '+y+' -> '+$('box').scrollTop);
 });
+// (task 3d11f) the trim, then a layout flush that does not read the offset (a box read): the
+// adjustment is made in the layout but not yet taken by the page. An owner event the tab sent before
+// the trim, at the page's scroll number, must still be read in the layout from before it.
+$('trimflush').addEventListener('click',()=>{
+ $('p0').remove();$('p1').remove();
+ log('FLUSH_TRIM '+top6());
+});
+$('report').addEventListener('click',()=>log('NOW '+Math.round(scrollY)+' '+top6()));
+// (task 85044, B434) the same for an element scroll container
+$('trimboxflush').addEventListener('click',()=>{
+ $('a0').remove();$('a1').remove();
+ log('BOXFLUSH_TRIM '+inBox('a5'));
+});
+$('boxreport').addEventListener('click',()=>log('BOXNOW '+Math.round($('box').scrollTop)+' '+inBox('a5')));
 log('ANCHOR_READY');
 </script>

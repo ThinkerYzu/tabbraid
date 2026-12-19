@@ -2026,7 +2026,8 @@ class Runtime(unittest.TestCase):
             page = "page-focus.html"
         if self._testMethodName == "test_browser_canceled_scroll":
             page = "canceled-scroll.html"
-        if self._testMethodName in ("test_browser_scroll_anchoring", "test_browser_scroll_anchoring_in_flight"):
+        if self._testMethodName in ("test_browser_scroll_anchoring", "test_browser_scroll_anchoring_in_flight", "test_scroll_anchoring_event_before_trim",
+                                    "test_scroll_anchoring_element_event_before_trim"):
             page = "scroll-anchoring.html"
         if self._testMethodName == "test_browser_canceled_scroll_own":
             page = "canceled-scroll.html?own=1"
@@ -3965,6 +3966,74 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["js_errors"], 0, result)
         self.assertFalse(result["unsupported_ops"], result)
         self.assertEqual(result["bridge_tab"], {"made": False})
+
+    def test_scroll_anchoring_event_before_trim(self):
+        # Task 3d11f (Facebook's feed, view-burst-1 of 3d2cf): the page removes two 500 px posts
+        # above the visible part and its layout is flushed (a box read), and then an owner event
+        # reaches the runtime that the tab sent before the trim, at the page's scroll number, with the
+        # owner's offset in the layout before it (3100). Firefox has the trim's adjustment: 2100, p6
+        # at -100. The runtime must not take 3100 in the new layout (p6 at -1100, 1000 px away from
+        # what the owner sees).
+        log = self.root / "logs" / "demo.log"
+        lines = lambda prefix: [l.split(prefix, 1)[1] for l in log.read_text().splitlines() if prefix in l]
+        self.until(lambda: log.exists() and "ANCHOR_READY" in log.read_text())
+        session, batches = self.snapshot()
+        elements = {dict(s.get("a", [])).get("id"): s for s in self.specs(batches).values() if "n" in s}
+        seq = batches[-1]["seq"]
+        scroll_seq = [op[1] for b in batches for op in b["ops"] if op[0] == "scroll"][-1]
+        self.call("input", {"session": session, "ack": seq, "events": []})
+        def click(name, task, scroll=None):
+            ev = {"type": "click", "iface": "MouseEvent", "target": elements[name]["i"], "active": None,
+                  "task": task, "bubbles": True, "cancelable": True, "composed": True, "fields": {"button": 0}}
+            if scroll is not None: ev.update({"scroll": scroll, "scrollSeq": scroll_seq})
+            return ev
+        def wheel(task, scroll):
+            return {"type": "wheel", "iface": "WheelEvent", "target": elements["p6"]["i"], "active": None, "task": task,
+                    "bubbles": True, "cancelable": True, "composed": True, "fields": {"deltaY": 120, "deltaMode": 0},
+                    "scroll": scroll, "scrollSeq": scroll_seq}
+        # the owner scrolls the copy to 3100
+        self.call("input", {"session": session, "ack": seq, "events": [{"type": "scroll", "iface": "UIEvent", "target": 0,
+            "active": None, "task": 1, "bubbles": True, "cancelable": False, "composed": False, "fields": {},
+            "scroll": [0, 3100], "scrollSeq": scroll_seq}]})
+        self.until(lambda: lines("console: SCROLL ")[-1:] == ["3100"])
+        # the trim and its flush, then the owner's wheel from before it
+        self.call("input", {"session": session, "ack": seq, "events": [click("trimflush", 2, [0, 3100]), wheel(3, [0, 3100])]})
+        self.until(lambda: lines("console: FLUSH_TRIM "))
+        time.sleep(0.5)
+        self.call("input", {"session": session, "ack": seq, "events": [click("report", 4)]})
+        self.until(lambda: lines("console: NOW "))
+        self.assertEqual(lines("console: FLUSH_TRIM "), ["-100"])
+        self.assertEqual(lines("console: NOW "), ["2100 -100"])
+
+    def test_scroll_anchoring_element_event_before_trim(self):
+        # B434 (task 85044), the element scroll container variant of the test above: the owner scrolls
+        # #box to 450, the page removes a0 and a1 (200 px) and reads a5's box, and then a scroll of the
+        # box arrives that the tab sent before the trim, at the box's old number, at 450. Firefox: 250,
+        # a5 at 50. The runtime must not go back to 450 in the new layout (a5 at -150).
+        log = self.root / "logs" / "demo.log"
+        lines = lambda prefix: [l.split(prefix, 1)[1] for l in log.read_text().splitlines() if prefix in l]
+        self.until(lambda: log.exists() and "ANCHOR_READY" in log.read_text())
+        session, batches = self.snapshot()
+        elements = {dict(s.get("a", [])).get("id"): s for s in self.specs(batches).values() if "n" in s}
+        seq = batches[-1]["seq"]
+        self.call("input", {"session": session, "ack": seq, "events": []})
+        def click(name, task):
+            return {"type": "click", "iface": "MouseEvent", "target": elements[name]["i"], "active": None,
+                    "task": task, "bubbles": True, "cancelable": True, "composed": True, "fields": {"button": 0}}
+        def box_scroll(task, y):
+            return {"type": "scroll", "iface": "UIEvent", "target": elements["box"]["i"], "active": None, "task": task,
+                    "bubbles": False, "cancelable": False, "composed": False, "fields": {}, "elementScroll": [0, y, 0]}
+        # the owner scrolls the box to 450
+        self.call("input", {"session": session, "ack": seq, "events": [box_scroll(1, 450)]})
+        self.until(lambda: lines("console: BOXSCROLL ")[-1:] == ["450"])
+        # the trim and its flush, then the owner's scroll of the box from before it
+        self.call("input", {"session": session, "ack": seq, "events": [click("trimboxflush", 2), box_scroll(3, 450)]})
+        self.until(lambda: lines("console: BOXFLUSH_TRIM "))
+        time.sleep(0.5)
+        self.call("input", {"session": session, "ack": seq, "events": [click("boxreport", 4)]})
+        self.until(lambda: lines("console: BOXNOW "))
+        self.assertEqual(lines("console: BOXFLUSH_TRIM "), ["50"])
+        self.assertEqual(lines("console: BOXNOW "), ["250 50"])
 
     def test_input_before_reconnect_snapshot(self):
         log = self.root / "logs" / "demo.log"

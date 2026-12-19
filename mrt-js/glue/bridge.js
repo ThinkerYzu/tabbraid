@@ -13377,10 +13377,13 @@
   // `scrollSeq`), as the runtime takes it: the tab's when it had the page's last scroll; with the
   // adjustments scroll anchoring made since added when only they came after (B433); else null.
   // (`moved`: it is not where the runtime has the document.)
+  // Adjustments a flush already made but the page has not read (a box read after a trim) are taken
+  // first, so that the event's number is compared with the page's number after them (B434).
   function tabRootOffset(ev) {
     if (!arrayIsArray(ev.scroll)) return null;
     let [x, y] = ev.scroll;
     if (!numberIsFinite(x) || !numberIsFinite(y)) return null;
+    syncScrollAdjustments(false);
     if (ev.scrollSeq !== rootScroll.seq) {
       const delta = anchorDelta(rootScroll.anchors, ev.scrollSeq);
       if (!delta) return null;
@@ -13469,9 +13472,10 @@
     // The owner scrolled an element scroll container in the tab (task 0bec4): it is at the tab's
     // offset before its event, unless the page scrolled it since the tab last had its offset (`seq`).
     // An offset from before only scroll anchoring's adjustments of it since is taken with them added
-    // (anchorDelta, B433).
+    // (anchorDelta, B433). The adjustments a flush already made are taken first (B434).
     if (elementScrolled) {
       let [x, y, seq] = ev.elementScroll;
+      syncScrollAdjustments(false);
       const current = elementScroll.byElement.get(target)?.seq ?? 0;
       const delta = seq === current ? [0, 0] : anchorDelta(elementScroll.anchors.get(target), seq);
       if (!delta || !isScrollContainer(target)) return;
