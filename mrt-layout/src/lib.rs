@@ -161,6 +161,9 @@ pub use nsInlineFrame_rs::*;
 #[path = "layout/generic/nsPlaceholderFrame.rs"]
 mod nsPlaceholderFrame_rs;
 pub use nsPlaceholderFrame_rs::*;
+#[path = "layout/generic/ScrollAnchorContainer.rs"]
+mod ScrollAnchorContainer_rs;
+pub use ScrollAnchorContainer_rs::*;
 #[path = "gfx/2d/NumericTools.rs"]
 mod NumericTools_rs;
 pub use NumericTools_rs::*;

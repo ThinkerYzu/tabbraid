@@ -4391,6 +4391,36 @@ NATIVE(Global_mrtElementScroll) {
   args.rval().setUndefined();
   return true;
 }
+// __mrtScrollAdjustments(flush): what scroll anchoring moved since the last call (GAPS B429), as a
+// flat array [element or null for the root, x, y, ...] in CSS px, or null when nothing moved; with
+// flush the page's layout is flushed first (Host::take_scroll_adjustments).
+NATIVE(Global_mrtScrollAdjustments) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  int32_t flush = JS::ToBoolean(args.get(0)) ? 1 : 0;
+  uint32_t ids[16];
+  double xy[32];
+  JS::RootedValueVector values(cx);
+  for (;;) {
+    size_t n = mrt_dom_scroll_adjustments(tJs->host, flush, ids, xy, 16);
+    flush = 0;
+    if (!n) break;
+    for (size_t i = 0; i < n; i++) {
+      JS::RootedValue v(cx);
+      if (ids[i] == 0) v.setNull();
+      else if (!Wrap(cx, ids[i], &v)) return false;
+      if (!values.append(v) || !values.append(JS::DoubleValue(xy[2 * i])) || !values.append(JS::DoubleValue(xy[2 * i + 1])))
+        return false;
+    }
+  }
+  if (values.empty()) {
+    args.rval().setNull();
+    return true;
+  }
+  JSObject* array = JS::NewArrayObject(cx, values);
+  if (!array) return false;
+  args.rval().setObject(*array);
+  return true;
+}
 // __mrtViewport(document): [width, height] of the document's viewport in CSS px, or null when it has
 // none (a frame element without a frame): nsGlobalWindowOuter::GetInnerSize's visible area. A frame's
 // is its frame element's content box: its parent's layout is flushed first.
@@ -8115,6 +8145,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtViewport", Global_mrtViewport, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRootScroll", Global_mrtRootScroll, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtElementScroll", Global_mrtElementScroll, 3, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtScrollAdjustments", Global_mrtScrollAdjustments, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRefresh", Global_mrtRefresh, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEachWindow", Global_mrtEachWindow, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtResizeBoxes", Global_mrtResizeBoxes, 2, 0) ||

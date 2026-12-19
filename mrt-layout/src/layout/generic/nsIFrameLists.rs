@@ -73,6 +73,10 @@ impl nsIFrame {
             }
         }
 
+        // Gecko: ScrollAnchorContainer* anchor = nullptr;
+        //   if (IsScrollAnchor(&anchor)) { anchor->InvalidateAnchor(); }
+        ScrollAnchorContainer::NoteFrameDestroyed(*self);
+
         // Gecko (near the end): RemoveAllProperties(), which runs the destructors of deletable values
         self.RemoveAllProperties();
         // Gecko (earlier in the function): if (mContent && mContent->GetPrimaryFrame() == this) {

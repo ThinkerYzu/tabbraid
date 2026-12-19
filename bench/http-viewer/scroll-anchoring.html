@@ -1,0 +1,40 @@
+<!doctype html><meta charset="utf-8"><title>Scroll anchoring in the copy</title>
+<style>
+ body{margin:0;font:16px sans-serif}
+ .p{height:500px;border-bottom:1px solid #99c;box-sizing:border-box}
+ #box{overflow:auto;height:300px;width:300px}
+ #box>div{height:100px;border-bottom:1px solid #c99;box-sizing:border-box}
+ #trim,#trimbox{position:fixed;right:10px;width:120px;height:40px}
+ #trim{top:10px} #trimbox{top:60px}
+</style>
+<button id="trim">trim feed</button><button id="trimbox">trim box</button>
+<div id="feed"></div>
+<div id="box"></div>
+<script>
+// GAPS B429 (task f8bfa, Facebook's feed, task 247ec): the page removes content above the visible
+// part of the document, and of an element scroll container, while the owner has scrolled the copy.
+// The runtime's scroll anchoring moves its offset; the copy's Firefox does the same in the copy:
+// both must land on the same offset, once (not moved twice), and the visible post keeps its top.
+const log=s=>console.log(s);
+const $=id=>document.getElementById(id);
+for(let i=0;i<20;i++){const d=document.createElement('div');d.className='p';d.id='p'+i;d.textContent='post '+i;$('feed').append(d);}
+for(let i=0;i<12;i++){const d=document.createElement('div');d.id='a'+i;d.textContent='a'+i;$('box').append(d);}
+const top6=()=>Math.round($('p6').getBoundingClientRect().top);
+const inBox=id=>Math.round($(id).getBoundingClientRect().top-$('box').getBoundingClientRect().top);
+addEventListener('scroll',()=>log('SCROLL '+Math.round(scrollY)));
+$('box').addEventListener('scroll',()=>log('BOXSCROLL '+Math.round($('box').scrollTop)));
+const frames=f=>requestAnimationFrame(()=>requestAnimationFrame(f));
+$('trim').addEventListener('click',()=>{
+ const y=scrollY,t=top6();
+ $('p0').remove();$('p1').remove();
+ log('TRIM '+y+' '+t+' -> '+scrollY+' '+top6());
+ frames(()=>log('TRIMMED '+scrollY+' '+top6()));
+});
+$('trimbox').addEventListener('click',()=>{
+ const y=$('box').scrollTop,t=inBox('a5');
+ $('a0').remove();$('a1').remove();
+ log('BOXTRIM '+y+' '+t+' -> '+$('box').scrollTop+' '+inBox('a5'));
+ frames(()=>log('BOXTRIMMED '+$('box').scrollTop+' '+inBox('a5')));
+});
+log('ANCHOR_READY');
+</script>

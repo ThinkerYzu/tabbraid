@@ -1179,6 +1179,9 @@
     if (isWorker || refresh.at >= 0) return false;
     if (visibility.background) return refresh.opens.length > 0;
     if (refresh.opens.length > 0 || refresh.paints.size > 0 || refresh.scrolls.length > 0 || __mrtRefresh(0)) return true;
+    // a scrolled page whose DOM changed: the paint's layout flush may move it (bridge.js's scroll
+    // anchoring)
+    if (refresh.scrollSync && refresh.scrollSync.wanted()) return true;
     if (animationEvents.enabled && __mrtRefresh(1) !== animationEvents.generation) return true;
     if (animationsRunning()) return true;
     if (resizeObservers.scheduled) return true;
@@ -1225,6 +1228,10 @@
       if (d.observers.length > 0) d.update();
     }
     intersectionObservers.generation = __mrtRefresh(1);
+    // the paint's layout flush: in a scrolled page, what scroll anchoring moved after the changes
+    // since the last tick (bridge.js's takeScrollAdjustments); its scroll events go to the next tick,
+    // as Gecko's do after its paint
+    if (refresh.scrollSync) refresh.scrollSync.run();
     // the paint, after the layout phase (WebGL's queued commands sent)
     const paints = [...refresh.paints];
     refresh.paints.clear();

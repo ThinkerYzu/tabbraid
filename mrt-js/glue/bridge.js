@@ -897,10 +897,16 @@
   // IntersectionObserver entries), and numbers itself
   // (`seq`) for the tab (mirrorFlush's "scroll" op): an offset from the tab counts only once the tab
   // has applied the page's last change. Instant only: `behavior: "smooth"` jumps (GAPS B155).
-  const rootScroll = { x: 0, y: 0, seq: 0, sent: 0, posted: false };
+  // Reading x or y first takes what scroll anchoring moved (takeScrollAdjustments, below).
+  const rootScroll = {
+    _x: 0, _y: 0, seq: 0, sent: 0, posted: false,
+    get x() { syncScrollAdjustments(false); return this._x; },
+    get y() { syncScrollAdjustments(false); return this._y; },
+  };
   const setRootScroll = (x, y) => {
-    rootScroll.x = x;
-    rootScroll.y = y;
+    syncScrollAdjustments(false);
+    rootScroll._x = x;
+    rootScroll._y = y;
     __mrtRootScroll(x, y);
     // the next refresh tick updates the intersection observations (the scroll moved the targets)
     if (shared.intersectionObservers) shared.intersectionObservers.scheduled = true;
@@ -922,6 +928,10 @@
     if (x === rootScroll.x && y === rootScroll.y) return;
     setRootScroll(x, y);
     rootScroll.seq++;
+    postRootScrollEvents();
+  }
+  // one scroll and scrollend at the document for the next refresh tick, for a change of the root offset
+  function postRootScrollEvents() {
     if (rootScroll.posted) return;
     rootScroll.posted = true;
     global.__mrt.requestScroll(() => {
@@ -963,8 +973,9 @@
     const scrolls = v => v !== "visible" && v !== "clip";
     return !!style && (scrolls(style.overflowX) || scrolls(style.overflowY));
   };
-  const elementOffset = el => elementScroll.byElement.get(el) || { x: 0, y: 0 };
+  const elementOffset = el => (syncScrollAdjustments(false), elementScroll.byElement.get(el) || { x: 0, y: 0 });
   const setElementScroll = (el, x, y) => {
+    syncScrollAdjustments(false);
     let state = elementScroll.byElement.get(el);
     if (!state) elementScroll.byElement.set(el, state = { x: 0, y: 0, seq: 0, sent: 0, posted: false });
     state.x = x;
@@ -993,7 +1004,10 @@
     const old = elementOffset(el);
     if (old.smooth) old.smooth = null;
     if (x === old.x && y === old.y) return;
-    const state = moveElementScroll(el, x, y);
+    postElementScrollEvents(el, moveElementScroll(el, x, y));
+  }
+  // one scroll and scrollend at element `el` (scroll state `state`) for the next refresh tick
+  function postElementScrollEvents(el, state) {
     if (state.posted) return;
     state.posted = true;
     global.__mrt.requestScroll(() => {
@@ -1004,6 +1018,60 @@
         el.dispatchEvent(e);
       }
     });
+  }
+  // CSS scroll anchoring (GAPS B429, task f8bfa): the layout keeps each scroll container's anchor node
+  // where it was in the scroll port, after a flush whose changes moved it (mrt-layout
+  // ScrollAnchorContainer.rs), and moves the runtime's offset itself. What it moved is taken here
+  // before the scroll state is read or changed (rootScroll's x and y, elementOffset, setRootScroll,
+  // setElementScroll), and becomes a scroll of the page's: numbered for the tab (its "scroll" and
+  // "escroll" ops, so that the tab's older offsets do not undo it), with a scroll and scrollend for
+  // the next refresh tick (Gecko's ScrollToInternal, ScrollOrigin::Relative, instant). With `flush`
+  // the page's layout is flushed first, as reading an offset does in Gecko. The page window takes
+  // them for every window of the page (anchorSync): the root's offset is its own.
+  const anchorSync = share("anchorSync", () => ({ take: null, taking: false }));
+  function takeScrollAdjustments(flush) {
+    if (anchorSync.taking) return;
+    anchorSync.taking = true;
+    let moved;
+    try { moved = __mrtScrollAdjustments(flush); } finally { anchorSync.taking = false; }
+    if (moved === null) return;
+    for (let i = 0; i < moved.length; i += 3) {
+      const el = moved[i], x = moved[i + 1], y = moved[i + 2];
+      if (el === null) {
+        if (x === rootScroll._x && y === rootScroll._y) continue;
+        rootScroll._x = x;
+        rootScroll._y = y;
+        rootScroll.seq++;
+        postRootScrollEvents();
+      } else {
+        let state = elementScroll.byElement.get(el);
+        if (!state) elementScroll.byElement.set(el, state = { x: 0, y: 0, seq: 0, sent: 0, posted: false });
+        if (x === state.x && y === state.y) continue;
+        state.x = x;
+        state.y = y;
+        state.seq = ++elementScroll.seq;
+        elementScroll.changed = true;
+        postElementScrollEvents(el, state);
+      }
+      if (shared.intersectionObservers) shared.intersectionObservers.scheduled = true;
+    }
+  }
+  if (!isWorker && !isFrameWindow) {
+    anchorSync.take = takeScrollAdjustments;
+    // the refresh tick's paint flushes a scrolled page whose DOM changed since (prelude.js)
+    let syncedGeneration = -1;
+    const scrolled = () => rootScroll._x !== 0 || rootScroll._y !== 0 || elementScroll.byElement.size > 0;
+    shared.refresh.scrollSync = {
+      wanted: () => scrolled() && __mrtRefresh(1) !== syncedGeneration,
+      run() {
+        if (!scrolled()) return;
+        syncedGeneration = __mrtRefresh(1);
+        takeScrollAdjustments(true);
+      },
+    };
+  }
+  function syncScrollAdjustments(flush) {
+    if (!isWorker && anchorSync.take) anchorSync.take(flush);
   }
   // Smooth scrolling of an element (task 2b594): Gecko's ScrollAnimationMSDPhysics, which
   // scrollIntoView, scroll, scrollTo, scrollBy and the scrollTop/scrollLeft setters use for
@@ -1059,10 +1127,16 @@
   {
     // [Replaceable] attributes: a page's assignment makes an own value
     const replaceable = (name, get) => getter(global, name, get, v => define(global, name, v));
-    replaceable("scrollX", () => rootScroll.x);
-    replaceable("scrollY", () => rootScroll.y);
-    replaceable("pageXOffset", () => rootScroll.x);
-    replaceable("pageYOffset", () => rootScroll.y);
+    // nsGlobalWindowOuter::GetScrollXY: a scrolled window flushes layout first (content that got
+    // shorter, or scroll anchoring, may move the offset)
+    const scrollXY = () => {
+      if (rootScroll.x || rootScroll.y) syncScrollAdjustments(true);
+      return rootScroll;
+    };
+    replaceable("scrollX", () => scrollXY().x);
+    replaceable("scrollY", () => scrollXY().y);
+    replaceable("pageXOffset", () => scrollXY().x);
+    replaceable("pageYOffset", () => scrollXY().y);
   }
   // a frame's about:blank or about:srcdoc has its parent's origin (the principal it inherits)
   getter(global, "origin", () => (isFrameWindow && pageURL.protocol === "about:" ? global.parent.origin : pageURL.origin));
@@ -4116,12 +4190,22 @@
   // task 0bec4); other elements read 0 and do not move.
   if (!isWorker) {
     const toNumber = v => { const n = Number(v); return numberIsFinite(n) ? n : 0; };
-    getter(Element.prototype, "scrollTop", function () { return isScrollingElement(this) ? rootScroll.y : elementOffset(this).y; },
+    // (Element::ScrollTop flushes layout: here when the offset is not 0, which only then can move)
+    const flushedOffset = (el, axis) => {
+      if (isScrollingElement(el)) {
+        if (rootScroll.x || rootScroll.y) syncScrollAdjustments(true);
+        return rootScroll[axis];
+      }
+      const o = elementOffset(el);
+      if (o.x || o.y) syncScrollAdjustments(true);
+      return elementOffset(el)[axis];
+    };
+    getter(Element.prototype, "scrollTop", function () { return flushedOffset(this, "y"); },
       function (v) {
         if (isScrollingElement(this)) pageScrollTo(rootScroll.x, toNumber(v));
         else if (isScrollContainer(this)) scrollElement(this, elementOffset(this).x, toNumber(v));
       });
-    getter(Element.prototype, "scrollLeft", function () { return isScrollingElement(this) ? rootScroll.x : elementOffset(this).x; },
+    getter(Element.prototype, "scrollLeft", function () { return flushedOffset(this, "x"); },
       function (v) {
         if (isScrollingElement(this)) pageScrollTo(toNumber(v), rootScroll.y);
         else if (isScrollContainer(this)) scrollElement(this, toNumber(v), elementOffset(this).y);
@@ -12579,7 +12663,10 @@
     }
     const adopted = adoptedText();
     if (adopted !== mirror.adopted) { mirror.adopted = adopted; ops.push(["adopted", adopted]); }
-    // the page scrolled since: the tab moves there, after the nodes it scrolls to
+    // the page scrolled since: the tab moves there, after the nodes it scrolls to. The layout is
+    // flushed first when something is scrolled, so that what scroll anchoring does after these
+    // changes goes with them (the tab's own anchoring then lands on the same offset).
+    if (rootScroll._x || rootScroll._y || elementScroll.byElement.size) syncScrollAdjustments(true);
     if (rootScroll.sent !== rootScroll.seq) { rootScroll.sent = rootScroll.seq; ops.push(["scroll", rootScroll.seq, rootScroll.x, rootScroll.y]); }
     // and each element scroll container the page scrolled since, once the tab has the element
     if (elementScroll.changed) {

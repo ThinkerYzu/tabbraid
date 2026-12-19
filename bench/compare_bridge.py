@@ -165,6 +165,10 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 and the page's scrollTo, scrollBy, scrollTop, scrollIntoView: the scroll and scrollend
                 events, the offsets, client rectangles of a static and a fixed box, elementFromPoint,
                 IntersectionObserver entries
+  scroll-anchoring  CSS scroll anchoring (GAPS B429, task f8bfa; Facebook's feed trims, task 247ec): removals,
+                growth and insertions above the viewport of the document and of an element scroll
+                container, overflow-anchor: none, an absolutely positioned anchor, a suppression
+                trigger, a sticky box, scrollY and scrollTop right after a change, the scroll events
   select-options  <select> and <option> (Gecko's HTMLSelectElement and HTMLOptionsCollection, GAPS B211): the
                 options list, each option's text, value, label and selectedness, selectedIndex and value set
                 by script, add, remove, length, the Option factory, valueMissing, React-DOM's updateOptions

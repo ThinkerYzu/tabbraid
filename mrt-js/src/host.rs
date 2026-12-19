@@ -84,6 +84,10 @@ pub struct Host {
     /// number that changes with any of them, for the boxes read at them.
     element_scroll: std::collections::BTreeMap<NodeId, (i32, i32)>,
     element_scroll_generation: u64,
+    /// The offsets scroll anchoring moved since bridge.js last took them (GAPS B429): the document
+    /// for the root, or the element, and the new offset in app units (already in root_scroll and
+    /// element_scroll).
+    scroll_adjustments: Vec<(NodeId, (i32, i32))>,
     /// The frame documents whose size changed since the last resize steps (Gecko's
     /// PresShell::mResizeEventPending), in the order the changes were found.
     resizes: Vec<NodeId>,
@@ -328,6 +332,7 @@ impl Host {
             root_scroll: (0, 0),
             element_scroll: Default::default(),
             element_scroll_generation: 0,
+            scroll_adjustments: Vec::new(),
             resizes: Vec::new(),
             bridge: false,
             checkpoint_services: false,
@@ -441,6 +446,16 @@ impl Host {
         // CSSPixel::ToAppUnits: NSToCoordRoundWithClamp
         let au = |v: f64| (v * 60.0 + 0.5).floor().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
         self.root_scroll = (au(x), au(y));
+    }
+
+    /// The offsets scroll anchoring moved (see `scroll_adjustments`), taken: the root's with the
+    /// document's id. With `flush`, the page document's layout is flushed first, as a read of a
+    /// scroll offset does in Gecko (nsGlobalWindowOuter::GetScrollXY, Element::ScrollTop).
+    pub fn take_scroll_adjustments(&mut self, flush: bool) -> Vec<(NodeId, (i32, i32))> {
+        if flush && self.shells.contains_key(&mrt_style::mrt_dom::DOCUMENT) {
+            self.flush_document(mrt_style::mrt_dom::DOCUMENT);
+        }
+        std::mem::take(&mut self.scroll_adjustments)
     }
 
     /// An element scroll container's scroll offset, in CSS px (bridge.js's element scroll state): the
@@ -840,6 +855,22 @@ impl Host {
             let thread = shell.layout_thread.get_or_insert_with(|| LayoutThread::start(shell.kept_sheets.take()));
             let reply = thread.flush(request);
             self.dom = reply.dom;
+            // scroll anchoring moved these: the runtime's offsets follow, so the next flush neither
+            // reads the boxes as stale nor takes the move for a scroll, and bridge.js takes them
+            let mut scroll = scroll;
+            for &(node, offset) in &reply.scroll_adjustments {
+                if node == doc {
+                    if doc == mrt_style::mrt_dom::DOCUMENT {
+                        self.root_scroll = offset;
+                        scroll = offset;
+                    }
+                } else {
+                    if offset == (0, 0) { self.element_scroll.remove(&node); } else { self.element_scroll.insert(node, offset); }
+                    self.element_scroll_generation += 1;
+                }
+                self.scroll_adjustments.retain(|a| a.0 != node);
+                self.scroll_adjustments.push((node, offset));
+            }
             if !reply.computed.is_empty() { self.animation_events.push(reply.computed); }
             shell.animation_time = self.animation_time;
             shell.animating = reply.animating;
@@ -1328,6 +1359,10 @@ struct LayoutRequest {
 /// recorder reads (the selector flags, the styled elements).
 struct LayoutReply {
     dom: Dom,
+    /// On a Flush: the scroll containers that scroll anchoring moved (PresShellFrames'
+    /// mScrollAdjustments, GAPS B429): the document for the root, or the element, and its new offset
+    /// in app units.
+    scroll_adjustments: Vec<(NodeId, (i32, i32))>,
     /// The answer to a Boxes query; for a flush, Some (empty) when its layout did not panic.
     boxes: Option<HashMap<NodeId, [f64; 8]>>,
     restyle_state: (HashMap<NodeId, u32>, std::collections::HashSet<NodeId>),
@@ -1422,39 +1457,39 @@ impl LayoutThread {
                     match message {
                         LayoutMessage::DropStyle(dom) => {
                             let dom = state.clear(dom);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::ComputedValue { dom, node, pseudo, name } => {
                             let (dom, computed) = computed_value(&mut state, dom, node, pseudo, &name);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::OffsetRect { dom, node } => {
                             let (dom, offsets) = offset_rect(&mut state, dom, node);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::ResizeObserverBoxes { dom, nodes } => {
                             let (dom, resize_boxes) = resize_observer_boxes(&mut state, dom, &nodes);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes, intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes, intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::Intersections { dom, asks, scroll_margin } => {
                             let (dom, intersections) = intersection_answers(&mut state, dom, &asks, &scroll_margin);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections, hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections, hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::NodesFromPoint { dom, point, port } => {
                             let (dom, hits) = nodes_from_point(&mut state, dom, point, port);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits, inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits, inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::InnerText { dom, node } => {
                             let (dom, inner_text) = inner_text(&mut state, dom, node);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text, animating: false, throttled_until: None });
                         }
                         LayoutMessage::Boxes { dom, node } => {
                             let (dom, boxes) = boxes_of(&mut state, dom, node);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: Some(boxes), restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: Some(boxes), restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::Animations { dom, cancel } => {
                             let (dom, computed) = animation_list(&mut state, dom, cancel);
-                            let _ = reply_tx.send(LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::Flush(request) => {
                             if let Some(recorder) = recorder.as_mut().filter(|_| request.doc == mrt_style::mrt_dom::DOCUMENT) {
@@ -1885,15 +1920,26 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
             }
             *frames = Some(PresShellFrames::new(sd, width, height));
         } else {
-            apply_frame_changes(frames.as_mut().unwrap(), &sd.tree.dom, doc, &request.frame_ops, &damaged);
+            // the scroll anchoring suppression triggers, with each restyled element's old style still
+            // on its frame (GAPS B429: nsIFrame::DidSetComputedStyle, RestyleManager's
+            // AddPendingScrollAnchorSuppression)
+            let f = frames.as_mut().unwrap();
+            let suppress_after = f.NoteStyleChanges(damaged.iter().map(|&(node, _)| (node, sd.computed(node))));
+            apply_frame_changes(f, &sd.tree.dom, doc, &request.frame_ops, &damaged);
+            f.AfterFrameChanges(&suppress_after);
         }
         let f = frames.as_mut().unwrap();
+        f.mScrollPortSize = mrt_layout::nsSize::new(width * 60, height * 60);
         // (applied by ReflowDirty, after the reflow)
         f.mLayout.mRootScrollPosition = nsPoint::new(request.scroll.0, request.scroll.1);
         f.mElementScrollPositions = request.element_scroll.iter().map(|&(n, (x, y))| (n, nsPoint::new(x, y))).collect();
         let counts = f.TakeDynamicChangeCounts();
         let t5 = std::time::Instant::now();
         f.ReflowDirty(full_reflow && !rebuilt);
+        let scroll_adjustments: Vec<(NodeId, (i32, i32))> = std::mem::take(&mut f.mScrollAdjustments)
+            .into_iter()
+            .map(|(s, p)| (match s { mrt_layout::ScrollAnchorScroller::Root => doc, mrt_layout::ScrollAnchorScroller::Element(n) => n }, (p.x, p.y)))
+            .collect();
         let t6 = std::time::Instant::now();
         // (the boxes are read as they are asked for, Boxes; all of them only to check the flush)
         let boxes = if verify { read_boxes(f) } else { HashMap::new() };
@@ -1925,10 +1971,10 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
                 counts.mContainerReframes,
             );
         }
-        (boxes, subdocuments, transition_data)
+        (boxes, subdocuments, transition_data, scroll_adjustments)
     }));
     match result {
-        Ok((boxes, subdocuments, transition_data)) => {
+        Ok((boxes, subdocuments, transition_data, scroll_adjustments)) => {
             if let Some((dom, link_sheets)) = copy {
                 let depth: usize = std::env::var("MRT_VERIFY_DUMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let frames = state.frames.as_ref();
@@ -1944,13 +1990,13 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
             let restyle_state = sd.restyle_state();
             let dom = sd.detach_dom();
             add_task_times(|tt| tt.state_ms += t8.elapsed().as_secs_f64() * 1000.0);
-            (LayoutReply { dom, boxes: Some(boxes), restyle_state, computed: transition_data, subdocuments, offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating, throttled_until }, false)
+            (LayoutReply { scroll_adjustments, dom, boxes: Some(boxes), restyle_state, computed: transition_data, subdocuments, offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating, throttled_until }, false)
         }
         Err(_) => {
             // (the frames are left to the thread's end: their stores may be half built)
             std::mem::forget(state.frames.take());
             let dom = state.style.take().unwrap().detach_dom();
-            (LayoutReply { dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None }, true)
+            (LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None }, true)
         }
     }
 }
@@ -4031,6 +4077,25 @@ extern "C" fn mrt_dom_set_element_scroll(h: *mut c_void, id: u32, x: f64, y: f64
     if valid(h, id) {
         h.set_element_scroll(id, x, y);
     }
+}
+
+/// The offsets scroll anchoring moved (Host::take_scroll_adjustments, flushing the page's layout first
+/// with `flush`): up to `max` of them into `ids` (0 for the root) and `xy` (CSS px, two each); returns
+/// how many. Those past `max` stay for the next call.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_scroll_adjustments(h: *mut c_void, flush: i32, ids: *mut u32, xy: *mut f64, max: usize) -> usize {
+    let h = unsafe { host(h) };
+    let mut all = h.take_scroll_adjustments(flush != 0);
+    let rest = if all.len() > max { all.split_off(max) } else { Vec::new() };
+    h.scroll_adjustments.splice(0..0, rest);
+    for (i, &(node, (x, y))) in all.iter().enumerate() {
+        unsafe {
+            *ids.add(i) = if node == mrt_style::mrt_dom::DOCUMENT { 0 } else { node };
+            *xy.add(2 * i) = x as f64 / 60.0;
+            *xy.add(2 * i + 1) = y as f64 / 60.0;
+        }
+    }
+    all.len()
 }
 
 /// The page's root scroll offset in CSS px (Host::set_root_scroll).

@@ -1,0 +1,96 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>scroll-anchoring</title>
+<!-- CSS scroll anchoring (GAPS B429, task f8bfa; found in task 247ec): Facebook's feed removes posts
+     above the viewport and relies on the browser to keep the visible post in place. Firefox adjusts
+     the offset by the removed height; with overflow-anchor: none, or with no anchoring, the content
+     moves under a fixed offset. Also: an element scroll container, an absolutely positioned anchor
+     (its placeholder comes first, so it is the anchor and in-flow removals move nothing), a
+     suppression trigger (the anchor's `top` changes in the same flush), a sticky box that is not an
+     anchor, and the scroll events the adjustments fire. -->
+<style>
+body{margin:0} .p{height:500px;border-bottom:1px solid #000;box-sizing:border-box}
+.box{position:relative;overflow:auto;height:300px;width:300px} .i{height:100px;box-sizing:border-box;border-bottom:1px solid #000}
+#abs{position:absolute;top:520px;left:0;width:100px;height:40px}
+#sticky{position:sticky;top:0;height:20px}
+</style>
+<div id="feed"><div id="sticky">sticky</div></div>
+<div id="box1" class="box"></div>
+<div id="box2" class="box"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const feed = $("feed");
+for (let i = 0; i < 20; i++) { const d = document.createElement("div"); d.className = "p"; d.id = "p" + i; d.textContent = "post " + i; feed.append(d); }
+for (const [box, prefix] of [["box1", "a"], ["box2", "b"]]) {
+  for (let i = 0; i < 12; i++) { const d = document.createElement("div"); d.className = "i"; d.id = prefix + i; d.textContent = prefix + i; $(box).append(d); }
+}
+// box2: an absolutely positioned box before b0 in the DOM, in view at the offset used below
+const abs = document.createElement("div"); abs.id = "abs"; abs.textContent = "abs"; $("box2").prepend(abs);
+const counts = { window: 0, box1: 0, box2: 0 };
+addEventListener("scroll", () => counts.window++);
+$("box1").addEventListener("scroll", () => counts.box1++);
+$("box2").addEventListener("scroll", () => counts.box2++);
+const takeCount = k => { const n = counts[k]; counts[k] = 0; return n; };
+const topOf = id => Math.round($(id).getBoundingClientRect().top);
+const inBox = (box, id) => Math.round($(id).getBoundingClientRect().top - $(box).getBoundingClientRect().top);
+const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+(async () => {
+  log(`supports overflow-anchor: ${CSS.supports("overflow-anchor", "auto")} computed=${getComputedStyle(document.body).overflowAnchor}`);
+  await frame();
+  scrollTo(0, 3100); await frame(); takeCount("window");
+  log(`start y=${scrollY} p6.top=${topOf("p6")}`);
+  // remove two posts above the viewport
+  $("p0").remove(); $("p1").remove();
+  log(`removed 2 above, at once y=${scrollY} p6.top=${topOf("p6")}`);
+  await frame(); log(`removed 2 above, next frame y=${scrollY} p6.top=${topOf("p6")} scroll events ${takeCount("window")}`);
+  // grow a post above the viewport
+  $("p3").style.height = "800px";
+  await frame(); log(`grew p3 by 300, next frame y=${scrollY} p6.top=${topOf("p6")} scroll events ${takeCount("window")}`);
+  // insert a post at the top
+  const n = document.createElement("div"); n.className = "p"; n.id = "pn"; feed.prepend(n);
+  await frame(); log(`inserted at top, next frame y=${scrollY} p6.top=${topOf("p6")} scroll events ${takeCount("window")}`);
+  // a removal below the viewport moves nothing
+  $("p15").remove();
+  await frame(); log(`removed 1 below, y=${scrollY} p6.top=${topOf("p6")} scroll events ${takeCount("window")}`);
+  // opted out: no adjustment
+  document.documentElement.style.overflowAnchor = "none";
+  $("p2").remove();
+  await frame(); log(`overflow-anchor none, removed 1 above, y=${scrollY} p6.top=${topOf("p6")} scroll events ${takeCount("window")}`);
+  document.documentElement.style.overflowAnchor = "";
+  await frame();
+
+  // an element scroll container
+  scrollTo(0, 0); await frame();
+  $("box1").scrollTop = 450; await frame(); takeCount("box1"); takeCount("window");
+  log(`box1 start top=${$("box1").scrollTop} a5=${inBox("box1", "a5")}`);
+  $("a0").remove(); $("a1").remove();
+  log(`box1 removed 2 above, at once top=${$("box1").scrollTop} a5=${inBox("box1", "a5")}`);
+  await frame(); log(`box1 next frame top=${$("box1").scrollTop} a5=${inBox("box1", "a5")} scroll events ${takeCount("box1")} window ${takeCount("window")}`);
+  // a suppression trigger: the anchor (a4, the first box in view) gets a new `top` in the flush that
+  // also removes content above: no adjustment, and the next removal adjusts again
+  $("a4").style.position = "relative"; $("a4").style.top = "0px"; await frame(); takeCount("box1");
+  const before = $("box1").scrollTop;
+  $("a2").remove(); $("a4").style.top = "10px";
+  await frame(); log(`box1 suppressed: top ${before} -> ${$("box1").scrollTop} a5=${inBox("box1", "a5")} scroll events ${takeCount("box1")}`);
+  $("a3").remove();
+  await frame(); log(`box1 after suppression: top=${$("box1").scrollTop} a5=${inBox("box1", "a5")} scroll events ${takeCount("box1")}`);
+  // a change of something that is not in the anchor's chain does not suppress
+  $("a7").style.position = "relative"; $("a7").style.top = "5px"; $("a4").remove();
+  await frame(); log(`box1 other box moved: top=${$("box1").scrollTop} a5=${inBox("box1", "a5")} scroll events ${takeCount("box1")}`);
+  // overflow-anchor: none on the container
+  $("box1").style.overflowAnchor = "none"; await frame();
+  const t = $("box1").scrollTop;
+  $("a5").remove();
+  await frame(); log(`box1 overflow-anchor none: top ${t} -> ${$("box1").scrollTop} a6=${inBox("box1", "a6")}`);
+
+  // an absolutely positioned anchor: its placeholder comes before b0, so it is selected and an in-flow
+  // removal above does not move it
+  $("box2").scrollTop = 450; await frame(); takeCount("box2");
+  log(`box2 start top=${$("box2").scrollTop} abs=${inBox("box2", "abs")} b5=${inBox("box2", "b5")}`);
+  $("b0").remove(); $("b1").remove();
+  await frame(); log(`box2 removed 2 above: top=${$("box2").scrollTop} abs=${inBox("box2", "abs")} b5=${inBox("box2", "b5")} scroll events ${takeCount("box2")}`);
+  log("done");
+})();
+</script>

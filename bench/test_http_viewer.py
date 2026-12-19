@@ -1991,6 +1991,8 @@ class Runtime(unittest.TestCase):
             page = "page-focus.html"
         if self._testMethodName == "test_browser_canceled_scroll":
             page = "canceled-scroll.html"
+        if self._testMethodName == "test_browser_scroll_anchoring":
+            page = "scroll-anchoring.html"
         if self._testMethodName == "test_browser_canceled_scroll_own":
             page = "canceled-scroll.html?own=1"
         if self._testMethodName.startswith(("test_navigation", "test_browser_navigation")):
@@ -6579,6 +6581,63 @@ class Runtime(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_canceled_scroll_own(self):
         self.canceled_scroll(own=True)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_scroll_anchoring(self):
+        # GAPS B429 (task f8bfa; Facebook's feed trims, task 247ec): the owner scrolled the copy, then
+        # the page removes two 500 px posts above the visible part. The runtime's scroll anchoring
+        # moves its offset by 1000 at once (scrollY right after the removal, as Firefox), and the
+        # copy's Firefox anchors the copy too: both end at 2100, once (1100 would be the adjustment
+        # applied twice), p6 keeps its top, and the page sees no other offset. The same for an
+        # element scroll container (two 100 px items above, 450 -> 250).
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        copy = 'return [Math.round(scrollY), Math.round(document.getElementById("p6").getBoundingClientRect().top)]'
+        box = 'const b = document.getElementById("box"); return [Math.round(b.scrollTop), Math.round(document.getElementById("a5").getBoundingClientRect().top - b.getBoundingClientRect().top)]'
+        lines = lambda prefix: [l.split(prefix, 1)[1] for l in log.read_text().splitlines() if prefix in l]
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(status).startswith("Connected"))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            self.until(lambda: "ANCHOR_READY" in log.read_text())
+            # the owner scrolls the copy; the page follows
+            browser.execute_script('scrollTo(0, 3100)')
+            self.until(lambda: lines("console: SCROLL ")[-1:] == ["3100"])
+            browser.find_element("id", "trim").click()
+            self.until(lambda: lines("console: TRIMMED "))
+            self.assertEqual(lines("console: TRIM "), ["3100 -100 -> 2100 -100"])
+            self.assertEqual(lines("console: TRIMMED "), ["2100 -100"])
+            self.until(lambda: browser.execute_script(copy) == [2100, -100])
+            # no second adjustment, in either, after the offsets went both ways
+            time.sleep(1)
+            self.assertEqual(browser.execute_script(copy), [2100, -100])
+            self.assertEqual(lines("console: SCROLL "), ["3100", "2100"])
+            # an element scroll container
+            browser.execute_script('document.getElementById("box").scrollTop = 450')
+            self.until(lambda: lines("console: BOXSCROLL ")[-1:] == ["450"])
+            browser.find_element("id", "trimbox").click()
+            self.until(lambda: lines("console: BOXTRIMMED "))
+            self.assertEqual(lines("console: BOXTRIM "), ["450 50 -> 250 50"])
+            self.assertEqual(lines("console: BOXTRIMMED "), ["250 50"])
+            self.until(lambda: browser.execute_script(box) == [250, 50])
+            time.sleep(1)
+            self.assertEqual(browser.execute_script(box), [250, 50])
+            self.assertEqual(lines("console: BOXSCROLL "), ["450", "250"])
+            self.assertEqual(lines("console: SCROLL "), ["3100", "2100"])
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
 
     # ---- navigation (DESIGN "Top-level navigation in the HTTP viewer") ----
 

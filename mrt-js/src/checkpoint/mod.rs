@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 35;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 42;
+pub const REGISTRY_VERSION: u64 = 43;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -538,9 +538,11 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js pastNames", "nodes"),
     // Scrolling (task 0f662): the root offset (also in the Host image), each element scroll
     // container's offset; the numbers for the viewer's copy start again with a new copy.
-    ("bridge.js rootScroll.x", "save"),
-    ("bridge.js rootScroll.y", "save"),
+    ("bridge.js rootScroll._x", "save"),
+    ("bridge.js rootScroll._y", "save"),
     ("bridge.js rootScroll.seq", "rebuild"),
+    // (task f8bfa, B429) the DOM generation the refresh tick last took scroll anchoring's moves at
+    ("bridge.js syncedGeneration", "rebuild"),
     ("bridge.js rootScroll.sent", "rebuild"),
     ("bridge.js elementScroll.byElement", "nodes"),
     ("bridge.js shared.elementScroll.byElement", "nodes"),

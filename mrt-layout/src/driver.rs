@@ -160,6 +160,14 @@ pub struct PresShellFrames {
     mAppliedElementScroll: Vec<(NodeId, nsIFrame, nsPoint)>,
     /// Each scrolled container's ClientAreaAndScrollSize, read before its children were moved.
     pub mElementScrollSizes: BTreeMap<NodeId, (f64, f64, f64, f64)>,
+    /// The scroll anchor containers (CSS scroll anchoring, GAPS B429; ScrollAnchorContainer.rs).
+    pub mScrollAnchors: ScrollAnchors,
+    /// The containers ReflowDirty's scroll anchoring moved since the last take, with their new offsets
+    /// (app units), already in mRootScrollPosition and mElementScrollPositions.
+    pub mScrollAdjustments: Vec<(ScrollAnchorScroller, nsPoint)>,
+    /// The root scroll port's size in app units: the viewport's (the viewport frame is reflowed with
+    /// an unconstrained block-size, so its own height is the document's).
+    pub mScrollPortSize: nsSize,
 }
 
 impl PresShellFrames {
@@ -173,7 +181,44 @@ impl PresShellFrames {
             mElementScrollPositions: Vec::new(),
             mAppliedElementScroll: Vec::new(),
             mElementScrollSizes: BTreeMap::new(),
+            mScrollAnchors: ScrollAnchors::default(),
+            mScrollAdjustments: Vec::new(),
+            mScrollPortSize: nsSize::new(aWidthPx * AppUnitsPerCSSPixel(), aHeightPx * AppUnitsPerCSSPixel()),
         }
+    }
+
+    /// What the scroll anchor containers read of the scroll state (ScrollAnchorContext): the offsets
+    /// the next ApplyElementScroll and SetRootScrollPosition apply.
+    fn ScrollAnchorContext(&self) -> ScrollAnchorContext {
+        let mut positions = std::collections::HashMap::new();
+        if self.mLayout.mRootScrollPosition != nsPoint::default() {
+            positions.insert(ScrollAnchorScroller::Root, self.mLayout.mRootScrollPosition);
+        }
+        for &(node, offset) in &self.mElementScrollPositions {
+            if offset != nsPoint::default() {
+                positions.insert(ScrollAnchorScroller::Element(node), offset);
+            }
+        }
+        ScrollAnchorContext {
+            mCanvas: self.mLayout.mCanvas,
+            mRootElementFrame: self.mLayout.mRootElementFrame,
+            mViewportSize: self.mScrollPortSize,
+            mPositions: positions,
+        }
+    }
+
+    /// The restyled elements' new styles, before the frames change (their frames still have the old
+    /// ones): the scroll anchoring suppression triggers (ScrollAnchors::NoteStyleChange). Returns the
+    /// elements whose after-change container is to be suppressed too (AfterFrameChanges).
+    pub fn NoteStyleChanges(&mut self, aChanges: impl Iterator<Item = (NodeId, Option<mrt_style::style::servo_arc::Arc<mrt_style::style::properties::ComputedValues>>)>) -> Vec<NodeId> {
+        let context = self.ScrollAnchorContext();
+        aChanges.filter(|(node, style)| self.mScrollAnchors.NoteStyleChange(&context, *node, style.as_deref())).map(|c| c.0).collect()
+    }
+
+    /// After the frames changed: the after-change suppressions NoteStyleChange asked for.
+    pub fn AfterFrameChanges(&mut self, aElements: &[NodeId]) {
+        let context = self.ScrollAnchorContext();
+        self.mScrollAnchors.AfterFrameChanges(&context, aElements);
     }
 
     /// Scrolls the element scroll containers to mElementScrollPositions, after a reflow: the children
@@ -303,11 +348,31 @@ impl PresShellFrames {
             viewport.MarkSubtreeDirty();
             PresShell_FrameNeedsReflow(viewport, IntrinsicDirty::FrameAncestorsAndDescendants, NS_FRAME_IS_DIRTY);
         }
+        // Scroll anchoring (GAPS B429): an offset other than the one the frames were last laid out at
+        // is a scroll; the anchors are selected before the reflow, with the frames where they were,
+        // and adjusted after it (PresShell::DoReflow's FlushPendingScrollAnchorSelections, and
+        // ProcessReflowCommands' FlushPendingScrollAnchorAdjustments). The element containers'
+        // children are not moved meanwhile (see ScrollAnchorContainer.rs).
+        let mut anchorContext = self.ScrollAnchorContext();
+        self.mScrollAnchors.NoteScrollPositions(&anchorContext);
         if viewport.HasAnyStateBits(NS_FRAME_IS_DIRTY | NS_FRAME_HAS_DIRTY_CHILDREN) {
+            self.mScrollAnchors.FlushPendingScrollAnchorSelections(&anchorContext);
             // (reflowed where the viewport puts it, then scrolled again)
             self.mLayout.mCanvas.SetPosition__nsPoint(nsPoint::new(0, 0));
             let desired = PresShell::DoReflow(viewport);
             self.mLayout.mViewportSize = desired.PhysicalSize();
+            for scroller in self.mScrollAnchors.FlushPendingScrollAnchorAdjustments(&mut anchorContext) {
+                let position = anchorContext.mPositions.get(&scroller).copied().unwrap_or_default();
+                match scroller {
+                    ScrollAnchorScroller::Root => self.mLayout.mRootScrollPosition = position,
+                    ScrollAnchorScroller::Element(node) => match self.mElementScrollPositions.iter_mut().find(|e| e.0 == node) {
+                        Some(entry) => entry.1 = position,
+                        None => self.mElementScrollPositions.push((node, position)),
+                    },
+                }
+                self.mScrollAdjustments.retain(|a| a.0 != scroller);
+                self.mScrollAdjustments.push((scroller, position));
+            }
         }
         self.SetRootScrollPosition(self.mLayout.mRootScrollPosition);
         self.ApplyElementScroll();
@@ -637,7 +702,8 @@ impl PresShellFrames {
     }
 
     /// Destroys the frames (DestroyFrameTree).
-    pub fn Destroy(self) {
+    pub fn Destroy(mut self) {
+        self.mScrollAnchors.Destroy();
         DestroyFrameTree(self.mLayout);
     }
 }
