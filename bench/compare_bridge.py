@@ -202,6 +202,10 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   frame-loading  when frames load (task 9bf5c, the lazy-loading baseline): parser-created frames of this origin,
                 the site and another site, srcdoc, about:blank, a hidden frame the page calls, loading=lazy near
                 and far; script-inserted frames; src and srcdoc changes; WindowProxy identity; frame and page load order
+  frame-form    a frame's window navigating itself to another document (GAPS B427): a form submitted in it
+                (submit(), a submit button, requestSubmit, Facebook's 1 x 1 inner frame whose onload submits
+                to another site), a link clicked in it, its own location to this origin, another site and
+                about:blank: the frame element's load and the frame's new document
   frame-identity  a frame's WindowProxy across navigations (GAPS B260): a contentWindow saved before a frame
                 moves between a same-origin document and a cross-origin one (its own runtime) is still its
                 contentWindow and frames[i], reaches its current document and has that origin's access rules
@@ -314,7 +318,7 @@ def seed_profile(case, path):
 # how long a case with input runs in the runtime (INTERACTIVE_S), when 8 s is not enough
 INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
 # when Firefox's tab is read (firefox_probe.py's EVERY, twice), for a case that runs longer than 12 s
-PROBE_EVERY = {"media": "16", "websocket-policy": "14"}
+PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20"}
 
 
 def run(case, tmp):

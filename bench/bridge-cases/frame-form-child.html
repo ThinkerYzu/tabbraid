@@ -1,0 +1,6 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>frame-form child</title></head><body><p>child</p>
+<script>
+  // tells the parent which document loaded, from any origin (bench/compare_bridge.py frame-form)
+  parent.postMessage("loaded " + location.origin + location.pathname + location.search, "*");
+</script></body></html>

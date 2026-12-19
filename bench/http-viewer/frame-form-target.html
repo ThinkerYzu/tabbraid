@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8"><title>frame-form target</title>
+<p id="target-q">target</p>
+<script>
+// (B427) the document a frame's form submission loaded: its query, here and at the parent
+document.getElementById("target-q").textContent = location.origin.replace(/:\d+$/, "") + " " + location.search;
+parent.postMessage("target " + location.search, "*");
+</script>

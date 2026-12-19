@@ -1,0 +1,121 @@
+<!doctype html>
+<!-- A frame's window navigating itself to another document, against release Firefox:
+     bench/compare_bridge.py frame-form (GAPS B427). A form submitted in a frame (form.submit(), a
+     submit button, requestSubmit), a link clicked in it and its own location navigate the frame, not
+     the page: the frame element fires load again and its window has the new document, of this origin
+     or of another site. (b) is Facebook's Arkose check: the frame's body is rewritten as a GET form
+     and a 1 x 1 inner frame's onload submits it. -->
+<html><head><meta charset="utf-8"><title>frame-form</title></head><body><p>frame form</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const other = `http://127.0.0.1:${location.port}`;
+  // the children's "loaded" messages, in order
+  const messages = [];
+  let wake = null;
+  window.addEventListener("message", e => { messages.push(String(e.data).replace(location.port, "PORT")); if (wake) wake(); });
+  const message = async (timeout = 3000) => {
+    const end = Date.now() + timeout;
+    while (!messages.length && Date.now() < end) await new Promise(r => { wake = r; setTimeout(r, 100); });
+    return messages.shift() || "no message";
+  };
+  // the element's load events within `timeout`
+  const loads = (f, timeout = 1500) => new Promise(resolve => {
+    let n = 0;
+    f.addEventListener("load", () => n++);
+    sleep(timeout).then(() => resolve(n));
+  });
+  const doc = f => {
+    let d;
+    try { d = f.contentDocument; } catch (e) { return "throws " + e.name; }
+    if (!d) return "null";
+    return `${d.URL.replace(location.port, "PORT")} ${d.readyState} ${d.title}`;
+  };
+  const insert = async src => {
+    const f = document.createElement("iframe");
+    const loaded = new Promise(r => f.addEventListener("load", r, { once: true }));
+    f.src = src;
+    document.body.appendChild(f);
+    await loaded;
+    L("start", await message(), doc(f));
+    return f;
+  };
+  const form = (f, action, method = "GET") => {
+    const d = f.contentDocument;
+    d.body.innerHTML = '\n<form method="' + method + '" id="theform"></form>\n';
+    const form = d.getElementById("theform");
+    form.action = action;
+    const i = d.createElement("input");
+    i.type = "hidden"; i.name = "ctx"; i.setAttribute("value", "a b&c");
+    form.appendChild(i);
+    return form;
+  };
+
+  // (a) form.submit() to a document of this origin
+  const a = await insert("frame-form-child.html?start=a");
+  const fa = form(a, "frame-form-child.html?dropped=1");
+  const aLoads = loads(a);
+  fa.submit();
+  L("a sync", doc(a));
+  L("a", await message(), await aLoads, doc(a));
+
+  // (b) Facebook's: a 1 x 1 frame's onload submits to another site's document
+  const b = await insert("frame-form-child.html?start=b");
+  const bd = b.contentDocument;
+  form(b, other + "/frame-form-child.html");
+  const inner = bd.createElement("iframe");
+  inner.width = inner.height = "1";
+  inner.onload = function () { bd.getElementById("theform").submit(); L("b submitted"); };
+  const bLoads = loads(b, 2500);
+  bd.body.appendChild(inner);
+  L("b", await message(), await bLoads, doc(b));
+
+  // (c) a submit button's click, with the submit event and its submitter
+  const c = await insert("frame-form-child.html?start=c");
+  const fc = form(c, "frame-form-child.html");
+  const button = c.contentDocument.createElement("button");
+  button.name = "go"; button.value = "1";
+  fc.appendChild(button);
+  fc.addEventListener("submit", e => L("c submit", e.isTrusted, e.submitter === button));
+  const cLoads = loads(c);
+  button.click();
+  L("c", await message(), await cLoads, doc(c));
+
+  // (d) requestSubmit: canceled, then not
+  const d = await insert("frame-form-child.html?start=d");
+  const fd = form(d, "frame-form-child.html");
+  let cancel = true;
+  fd.addEventListener("submit", e => { if (cancel) e.preventDefault(); });
+  const dCanceled = loads(d, 800);
+  fd.requestSubmit();
+  L("d canceled", await dCanceled, doc(d));
+  cancel = false;
+  const dLoads = loads(d);
+  fd.requestSubmit();
+  L("d", await message(), await dLoads, doc(d));
+
+  // (e) the frame's own location: assign here, then href to another site
+  const e = await insert("frame-form-child.html?start=e");
+  let eLoads = loads(e);
+  e.contentWindow.eval('location.assign("frame-form-child.html?assigned=1")');
+  L("e assign", await message(), await eLoads, doc(e));
+  eLoads = loads(e, 2500);
+  e.contentWindow.location.href = other + "/frame-form-child.html?href=1";
+  L("e href", await message(), await eLoads, doc(e));
+
+  // (f) a link clicked in the frame, then its location to about:blank
+  const f = await insert("frame-form-child.html?start=f");
+  const link = f.contentDocument.createElement("a");
+  link.href = "frame-form-child.html?link=1";
+  f.contentDocument.body.appendChild(link);
+  let fLoads = loads(f);
+  link.click();
+  L("f link", await message(), await fLoads, doc(f));
+  fLoads = loads(f);
+  f.contentWindow.location.replace("about:blank");
+  L("f blank", await fLoads, doc(f));
+  L("done");
+})();
+</script></body></html>

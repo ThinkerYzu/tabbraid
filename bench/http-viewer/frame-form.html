@@ -1,0 +1,60 @@
+<!doctype html>
+<!-- (B427, test_http_viewer.py Runtime.test_frame_form_submission) A frame's window submitting a form:
+     Facebook's Arkose check. The frame loads a same-origin page, whose body the parent rewrites as a
+     GET form to another site's document plus a 1 x 1 frame whose onload submits it; the frame then
+     holds that site's document (its own runtime). A second frame submits by a button's click to this
+     origin. -->
+<meta charset="utf-8"><title>frame-form</title>
+<p id="state">waiting</p>
+<p id="same-state">waiting</p>
+<iframe id="cap" width="600" height="200"></iframe>
+<iframe id="same" width="600" height="100"></iframe>
+<script>
+const other = "http://127.0.0.1:" + location.port;
+const loads = { cap: 0, same: 0 };
+const state = document.getElementById("state");
+// (the target's message comes before its frame element's load: both write the line)
+let got = "waiting";
+const show = () => { state.textContent = got + " loads " + loads.cap; };
+window.addEventListener("message", e => { if (e.source !== cap.contentWindow) return; got = e.data; show(); });
+const rewrite = (f, action) => {
+  const d = f.contentDocument;
+  d.body.innerHTML = '\n<form method="GET" id="theform"></form>\n';
+  const form = d.getElementById("theform");
+  form.action = action;
+  const i = d.createElement("input");
+  i.type = "hidden"; i.name = "ctx"; i.setAttribute("value", "abc");
+  form.appendChild(i);
+  return form;
+};
+const cap = document.getElementById("cap");
+cap.onload = () => {
+  loads.cap++;
+  show();
+  let path = "";
+  try { path = cap.contentWindow.location.pathname; } catch (e) { return; }
+  if (path !== "/frame-form-ref.html") return;
+  rewrite(cap, other + "/frame-form-target.html");
+  const d = cap.contentDocument;
+  const inner = d.createElement("iframe");
+  inner.width = inner.height = "1";
+  inner.onload = () => d.getElementById("theform").submit();
+  d.body.appendChild(inner);
+};
+cap.src = "/frame-form-ref.html?cb=1";
+const same = document.getElementById("same");
+same.onload = () => {
+  loads.same++;
+  const doc = same.contentDocument;
+  if (same.contentWindow.location.pathname !== "/frame-form-ref.html") {
+    document.getElementById("same-state").textContent = "same " + same.contentWindow.location.search + " loads " + loads.same;
+    return;
+  }
+  const form = rewrite(same, "/frame-form-target.html");
+  const button = doc.createElement("button");
+  button.name = "go"; button.value = "1";
+  form.appendChild(button);
+  button.click();
+};
+same.src = "/frame-form-ref.html?cb=2";
+</script>

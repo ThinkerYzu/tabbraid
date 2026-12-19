@@ -8260,7 +8260,8 @@
   // navigate(): `opts` {replace, reload, traverse, method, body, contentType, target, noReferrer,
   // referrerPolicy, user, link} (link: from a hyperlink, whose bad URL is ignored, not thrown)
   function navigateTo(u, opts) {
-    // (a frame's window makes only a navigation within its document: GAPS B52)
+    // (a frame's window makes a navigation within its document, and a GET of another document that
+    // its frame element loads (B427); no reload, traversal or POST: GAPS B52)
     const refuse = () => { report("console", "warn", ["navigation is not supported:", u]); };
     if (!navigable && (isWorker || (opts.target && opts.target !== "_self"))) return refuse();
     let url;
@@ -8269,8 +8270,7 @@
       if (opts.link) return;
       throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError");
     }
-    if (!navigable && url.protocol !== "javascript:" && (opts.reload || opts.traverse !== undefined || (opts.method || "GET") !== "GET" || !url.href.includes("#") ||
-        url.href.replace(/#.*$/s, "") !== pageURL.href.replace(/#.*$/s, ""))) return refuse();
+    if (!navigable && url.protocol !== "javascript:" && (opts.reload || opts.traverse !== undefined || (opts.method || "GET") !== "GET")) return refuse();
     const rawTarget = opts.target || "";
     const target = rawTarget.toLowerCase();
     const newWindow = target && target !== "_self" && target !== "_top" && target !== "_parent" && rawTarget !== contextNames.byWindow.get(global);
@@ -8306,6 +8306,13 @@
         noFragment(url.href) === noFragment(pageURL.href)) {
       navigation.pending = null;
       return navigateFragment(url, !!opts.replace || url.href === pageURL.href);
+    }
+    // another document in a frame's window: its frame element loads it, as a change of its src
+    // would (B427: a form submitted in the frame, the frame's location set), in a task
+    if (isFrameWindow) {
+      navigation.pending = { frame: url.href };
+      if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
+      return;
     }
     // another document: only the HTTP viewer's driver loads one; elsewhere (the bridge tab, a
     // measurement) the document stays, with no beforeunload, as before (GAPS B151)
@@ -8405,7 +8412,22 @@
     const before = trustEvent(events.create("BeforeUnloadEvent", "beforeunload", { cancelable: true }));
     global.dispatchEvent(before);
     if (before.defaultPrevented || (typeof before.returnValue === "string" && before.returnValue !== "")) {
-      return refuseNavigation(nav.url, "beforeunload canceled");
+      return refuseNavigation(nav.url ?? nav.frame, "beforeunload canceled");
+    }
+    // a frame's window: the frame element in its parent's window loads the URL, which blocks the
+    // parent's load event until the frame's (nsFrameLoader's load of the frame's docshell). A parent
+    // of another origin hides the element (frameElement is null): not loaded (GAPS B52).
+    if (nav.frame !== undefined) {
+      let el = null;
+      try { el = __mrtWindows(3); } catch (e) {}
+      const parentMrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
+      // (about:blank is a new empty document of the parent's origin, as its src would make it;
+      // HTTP(S) and data: URLs are fetched or opened as a src's; other schemes are not loaded)
+      const blank = /^about:blank([?#]|$)/i.test(nav.frame);
+      if (!parentMrt || !parentMrt.loadFrame || !(blank || /^(https?|data):/i.test(nav.frame)))
+        return report("console", "warn", ["navigation is not supported:", nav.frame]);
+      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame));
+      return;
     }
     // the copy gets the document as it is now, before this runtime waits for the new one: the
     // page's last changes, and the undoing of the key that submitted (task 464ad)
@@ -8477,7 +8499,7 @@
   // canceled); any other click (the owner's input the tab replays, which made its own label clicks
   // and toggles) has it worked out here from the tree as it is now. `buttons`: submit and reset
   // buttons too (the HTTP viewer's frame has no forms; the bridge tab fires submit itself). A link
-  // and a submission need a window that can navigate; a reset does not.
+  // or a submission in a frame's window navigates that frame (B427).
   // (the clicks activate has run for: a page's dispatched click is activated by dispatchEvent, and
   // its caller's own activate, el.click()'s or the driver's, is then not a second one)
   const activatedClicks = new WeakSet();
@@ -8487,14 +8509,14 @@
     const el = clickOutcome.has(e) ? clickOutcome.get(e) : firefoxClickOutcome(clickPath(target, e), e);
     if (!el) return;
     if (isLink(el)) {
-      if (navigable) followHyperlink(el, user, e.ctrlKey || e.shiftKey || e.metaKey);
+      followHyperlink(el, user, e.ctrlKey || e.shiftKey || e.metaKey);
       return;
     }
     if (!buttons || isDisabledControl(el)) return;
     const form = isSubmitButton(el) || isResetButton(el) ? formOwner(el) : null;
     if (!form) return;
     if (isResetButton(el)) resetForm(form);
-    else if (navigable) submitForm(form, el, { request: true, user });
+    else submitForm(form, el, { request: true, user });
   }
   // Implicit submission (HTMLInputElement's Enter keypress, nsIFormControl::MaybeSubmitForm): the
   // form's default button is clicked, or with none and at most one field that blocks it, submitted.
@@ -8504,7 +8526,7 @@
   const IMPLICIT_TYPES = new Set(["", "text", "search", "url", "tel", "email", "password", "date", "month", "week", "time", "datetime-local", "number"]);
   const isImplicitField = el => isHTMLElement(el) && el.localName === "input" && IMPLICIT_TYPES.has(typeOf(el));
   function implicitSubmit(el, e, user = true, tabClicks = false) {
-    if (!navigable || e.defaultPrevented || e.key !== "Enter" || !isImplicitField(el)) return;
+    if (isWorker || e.defaultPrevented || e.key !== "Enter" || !isImplicitField(el)) return;
     const form = formOwner(el);
     if (!form) return;
     const controls = arrayFrom(global.document.querySelectorAll("input, button")).filter(c => formOwner(c) === form);
@@ -8777,7 +8799,8 @@
       if (!novalidate && invalidControls(form).length) return;
       if (!form.dispatchEvent(trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter })))) return;
     }
-    if (!navigable) return;
+    // (a frame's window submits too: navigateTo has its frame element load the result, B427)
+    if (isWorker) return;
     const action = attr("action", "formaction") || pageURL.href;
     const method = (attr("method", "formmethod") || "get").toLowerCase();
     let enctype = (attr("enctype", "formenctype") || "").toLowerCase();

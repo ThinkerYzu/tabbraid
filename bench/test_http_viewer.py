@@ -2036,6 +2036,8 @@ class Runtime(unittest.TestCase):
             page = "xsite.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+        if self._testMethodName == "test_frame_form_submission":
+            page = "frame-form.html"
         if self._testMethodName == "test_browser_nested_relative_image":
             page = "xsite-relative-image.html"
         if self._testMethodName == "test_browser_same_site_frame_registry_media":
@@ -3841,6 +3843,29 @@ class Runtime(unittest.TestCase):
         self.assertFalse(result.get("ipc_denied"), result.get("ipc_denied"))
         self.assertEqual(result["js_errors"], 0)
         self.assertGreaterEqual(result["viewer"].get("frame_events", 0), 1)
+
+    def test_frame_form_submission(self):
+        """B427 (task 91ad6): a form submitted in a frame's window navigates the frame, as Facebook's
+        Arkose check needs: a 1 x 1 inner frame's onload submits a GET form to another site, whose
+        document then runs in a runtime of its own and is the frame's document in the copy; a submit
+        button's click in another frame loads this origin's document there."""
+        port = self.server.server_port
+        done = lambda e: e.get("state", {}).get("text", "") == "target ?ctx=abc loads 2" and \
+            e.get("same-state", {}).get("text", "").startswith("same ?") and "target-q" in e
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, done)
+        self.assertTrue(done(elements), {k: v.get("text") for k, v in elements.items() if k})
+        # each frame's element fired load twice: the referer page, then the submission's document
+        self.assertEqual(elements["state"]["text"], "target ?ctx=abc loads 2")
+        self.assertEqual(elements["same-state"]["text"], "same ?ctx=abc&go=1 loads 2")
+        # the other site's document: a remote frame of the page's element, with the submitted query
+        self.assertTrue(elements["cap"].get("rf"), elements["cap"])
+        self.assertEqual(elements["target-q"]["text"], "http://127.0.0.1 ?ctx=abc")
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0)
 
     def test_frames(self):
         text = lambda elements, name: "".join(c.get("t", "") for c in elements[name]["c"] if isinstance(c, dict))
