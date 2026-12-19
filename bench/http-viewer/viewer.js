@@ -574,14 +574,21 @@ function nextRestoreStep() {
   requestAnimationFrame(step);
   setTimeout(step, 100);
 }
+// Where a "scroll" or "escroll" op that carries scroll anchoring's adjustment (`delta`, GAPS B433,
+// task bc1ac) puts the copy: the copy's offset before the batch with the adjustment added. The owner
+// may have scrolled the copy after the runtime's last offset, and that scroll may still be on its
+// way: the adjustment is relative, as in Firefox, and the runtime adds it to that scroll too.
+const scrollAdjusted = (before, delta) => [before[0] + delta[0], before[1] + delta[1]];
 // Hold input until the copy is at the page's offset (x, y). `snapshot`: a new copy is being restored;
 // its snapshot is acknowledged (and the service ready) only when the hold ends. A live scroll of the
 // page's acknowledges the batches applied meanwhile: holding them back while the copy waited for its
 // images let the frames' updates fill the service's journal, a resynchronization of the whole copy
-// (Yahoo, B368, task d8d08).
-function holdScroll(x, y, snapshot = false) {
+// (Yahoo, B368, task d8d08). `page`: the runtime's own offset, when (x, y) is not it (an adjustment
+// added to the copy's offset, scrollAdjusted): the runtime is told where the copy ended.
+function holdScroll(x, y, snapshot = false, page = null) {
   const before = restoring ? restoring.before : after;
-  restoring = {x, y, before, snapshot: snapshot || !!restoring?.snapshot, stable: 0, last: null};
+  const report = !!page && (page[0] !== x || page[1] !== y);
+  restoring = {x, y, before, snapshot: snapshot || !!restoring?.snapshot, stable: 0, last: null, report};
   ready = false; discardInput(); historyControls(); frame.style.pointerEvents = "none";
   status.textContent = "Synchronizing…";
   if (!restoreFrame) nextRestoreStep();
@@ -610,6 +617,9 @@ function restoreScroll() {
   state.last = current;
   if (state.stable >= 2) {
     restoring = null;
+    // (the owner's offset with the page's adjustment: the runtime may not have had the owner's, whose
+    // scroll event the hold discarded, GAPS B433)
+    if (state.report) events.push({type: "viewer-scroll", target: 0, task: ++task, scroll: current, scrollSeq, focusSeq, at: Date.now()});
     send();
   } else nextRestoreStep();
 }
@@ -771,7 +781,10 @@ function apply(batch) {
     remoteEls = new Map(); remoteDocs = new Map();
     newCanvas2D();
   }
-  for (const [kind, id, arg, fourth, fifth] of batch.ops) {
+  // (the copy's document offset before this batch's changes, for an adjustment: scrollAdjusted)
+  const rootBefore = batch.ops.some(op => op[0] === "scroll" && op[4]) ?
+    (restoring ? [restoring.x, restoring.y] : [win.scrollX, win.scrollY]) : null;
+  for (const [kind, id, arg, fourth, fifth, sixth] of batch.ops) {
     if (kind === "u") { pageURL = id; continue; }
     if (kind === "history") {
       historyState = {index: id, count: arg};
@@ -780,7 +793,12 @@ function apply(batch) {
       continue;
     }
     if (kind === "adopted") { adoptedStyle(doc, id); continue; }
-    if (kind === "scroll") { scrollSeq = id; holdScroll(arg, fourth); continue; }
+    if (kind === "scroll") {
+      scrollSeq = id;
+      if (fifth) holdScroll(...scrollAdjusted(rootBefore, fifth), false, [arg, fourth]);
+      else holdScroll(arg, fourth);
+      continue;
+    }
     if (kind === "m") { media?.apply(id); continue; }
     if (kind === "img") { preload(doc, id, arg, fourth); continue; }
     if (kind === "c2di") { c2d?.image(id, arg); continue; }
@@ -827,7 +845,11 @@ function apply(batch) {
       lastValues.set(node, node.value);
     }
     else if (kind === "s") { rules.set(id, arg); setRules(node, arg); }
-    else if (kind === "escroll") { elementSeqs.set(node, fifth); scrollElement(node, arg, fourth); }
+    else if (kind === "escroll") {
+      elementSeqs.set(node, fifth);
+      if (sixth) scrollElement(node, ...scrollAdjusted(elementOffsets.get(node) ?? [arg - sixth[0], fourth - sixth[1]], sixth));
+      else scrollElement(node, arg, fourth);
+    }
   }
   for (const [node, [x, y]] of elementWanted) {
     if (node.isConnected) scrollElement(node, x, y); else elementWanted.delete(node);

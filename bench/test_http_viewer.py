@@ -2026,7 +2026,7 @@ class Runtime(unittest.TestCase):
             page = "page-focus.html"
         if self._testMethodName == "test_browser_canceled_scroll":
             page = "canceled-scroll.html"
-        if self._testMethodName == "test_browser_scroll_anchoring":
+        if self._testMethodName in ("test_browser_scroll_anchoring", "test_browser_scroll_anchoring_in_flight"):
             page = "scroll-anchoring.html"
         if self._testMethodName == "test_browser_canceled_scroll_own":
             page = "canceled-scroll.html?own=1"
@@ -6665,6 +6665,66 @@ class Runtime(unittest.TestCase):
             self.assertEqual(browser.execute_script(box), [250, 50])
             self.assertEqual(lines("console: BOXSCROLL "), ["450", "250"])
             self.assertEqual(lines("console: SCROLL "), ["3100", "2100"])
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_scroll_anchoring_in_flight(self):
+        # GAPS B433 (task bc1ac; Facebook's feed, task f3d22): the page is busy when the owner scrolls
+        # the copy 400 px, then removes two 500 px posts above the visible part before that scroll
+        # reaches the runtime. Firefox keeps both: 3100 + 400 - 1000 = 2500, p6's top after the step
+        # (-500) kept. Before the fix the runtime's adjustment from 3100 (2100) overrode the copy, and
+        # the owner's step was lost (p6 at -100). The same for an element scroll container
+        # (450 + 100 - 200 = 350, a5 at -50).
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        copy = 'return [Math.round(scrollY), Math.round(document.getElementById("p6").getBoundingClientRect().top)]'
+        box = 'const b = document.getElementById("box"); return [Math.round(b.scrollTop), Math.round(document.getElementById("a5").getBoundingClientRect().top - b.getBoundingClientRect().top)]'
+        lines = lambda prefix: [l.split(prefix, 1)[1] for l in log.read_text().splitlines() if prefix in l]
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(status).startswith("Connected"))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            self.until(lambda: "ANCHOR_READY" in log.read_text())
+            browser.execute_script('scrollTo(0, 3100)')
+            self.until(lambda: lines("console: SCROLL ")[-1:] == ["3100"])
+            browser.find_element("id", "trimlate").click()
+            self.until(lambda: lines("console: LATE_START"))
+            # the owner's step while the page is busy
+            browser.execute_script('scrollTo(0, 3500)')
+            self.assertEqual(browser.execute_script(copy), [3500, -500])
+            self.until(lambda: lines("console: LATE_TRIM "))
+            self.assertEqual(lines("console: LATE_TRIM "), ["3100 -> 2100"])
+            self.until(lambda: lines("console: TOP ")[-1:] == ["2500 -500"] and browser.execute_script(copy) == [2500, -500])
+            time.sleep(1)
+            self.assertEqual(browser.execute_script(copy), [2500, -500])
+            self.assertEqual(lines("console: TOP ")[-1:], ["2500 -500"])
+            # an element scroll container
+            browser.execute_script('document.getElementById("box").scrollTop = 450')
+            self.until(lambda: lines("console: BOXSCROLL ")[-1:] == ["450"])
+            browser.find_element("id", "trimboxlate").click()
+            self.until(lambda: lines("console: BOXLATE_START"))
+            browser.execute_script('document.getElementById("box").scrollTop = 550')
+            self.assertEqual(browser.execute_script(box), [550, -50])
+            self.until(lambda: lines("console: BOXLATE_TRIM "))
+            self.assertEqual(lines("console: BOXLATE_TRIM "), ["450 -> 250"])
+            self.until(lambda: lines("console: BOXTOP ")[-1:] == ["350 -50"] and browser.execute_script(box) == [350, -50])
+            time.sleep(1)
+            self.assertEqual(browser.execute_script(box), [350, -50])
+            self.assertEqual(lines("console: BOXTOP ")[-1:], ["350 -50"])
+            self.assertEqual(browser.execute_script(copy), [2500, -500])
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:

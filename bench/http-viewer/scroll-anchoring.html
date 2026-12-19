@@ -4,10 +4,11 @@
  .p{height:500px;border-bottom:1px solid #99c;box-sizing:border-box}
  #box{overflow:auto;height:300px;width:300px}
  #box>div{height:100px;border-bottom:1px solid #c99;box-sizing:border-box}
- #trim,#trimbox{position:fixed;right:10px;width:120px;height:40px}
- #trim{top:10px} #trimbox{top:60px}
+ #trim,#trimbox,#trimlate,#trimboxlate{position:fixed;right:10px;width:120px;height:40px}
+ #trim{top:10px} #trimbox{top:60px} #trimlate{top:110px} #trimboxlate{top:160px}
 </style>
 <button id="trim">trim feed</button><button id="trimbox">trim box</button>
+<button id="trimlate">trim feed late</button><button id="trimboxlate">trim box late</button>
 <div id="feed"></div>
 <div id="box"></div>
 <script>
@@ -35,6 +36,23 @@ $('trimbox').addEventListener('click',()=>{
  $('a0').remove();$('a1').remove();
  log('BOXTRIM '+y+' '+t+' -> '+$('box').scrollTop+' '+inBox('a5'));
  frames(()=>log('BOXTRIMMED '+$('box').scrollTop+' '+inBox('a5')));
+});
+// GAPS B433 (task bc1ac): the same trims, after the page is busy for a second, so that the owner's
+// scroll of the copy meanwhile is still on its way when the runtime adjusts. Firefox keeps both: the
+// offset ends at the scrolled one less the removed height, and the post keeps its top after the step.
+const spin=ms=>{const end=Date.now()+ms;while(Date.now()<end){}};
+let late=false;
+addEventListener('scroll',()=>{if(late)log('TOP '+Math.round(scrollY)+' '+top6());});
+$('box').addEventListener('scroll',()=>{if(late)log('BOXTOP '+Math.round($('box').scrollTop)+' '+inBox('a5'));});
+$('trimlate').addEventListener('click',()=>{
+ log('LATE_START');spin(1500);late=true;
+ const y=scrollY;$('p0').remove();$('p1').remove();
+ log('LATE_TRIM '+y+' -> '+scrollY);
+});
+$('trimboxlate').addEventListener('click',()=>{
+ log('BOXLATE_START');spin(1500);late=true;
+ const y=$('box').scrollTop;$('a0').remove();$('a1').remove();
+ log('BOXLATE_TRIM '+y+' -> '+$('box').scrollTop);
 });
 log('ANCHOR_READY');
 </script>

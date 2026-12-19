@@ -898,8 +898,9 @@
   // (`seq`) for the tab (mirrorFlush's "scroll" op): an offset from the tab counts only once the tab
   // has applied the page's last change. Instant only: `behavior: "smooth"` jumps (GAPS B155).
   // Reading x or y first takes what scroll anchoring moved (takeScrollAdjustments, below).
+  // `anchors`: the numbers scroll anchoring took since the page's last own scroll (anchorDelta).
   const rootScroll = {
-    _x: 0, _y: 0, seq: 0, sent: 0, posted: false,
+    _x: 0, _y: 0, seq: 0, sent: 0, posted: false, anchors: [],
     get x() { syncScrollAdjustments(false); return this._x; },
     get y() { syncScrollAdjustments(false); return this._y; },
   };
@@ -928,6 +929,7 @@
     if (x === rootScroll.x && y === rootScroll.y) return;
     setRootScroll(x, y);
     rootScroll.seq++;
+    rootScroll.anchors.length = 0;
     postRootScrollEvents();
   }
   // one scroll and scrollend at the document for the next refresh tick, for a change of the root offset
@@ -966,7 +968,7 @@
   // (mirrorFlush's "escroll" op); the tab's own scrolling of the element comes back as its scroll
   // event with the offset (fireViewerInput). Smooth scrolling below (elementSmoothScrollTo); no
   // snapping (GAPS B155).
-  const elementScroll = share("elementScroll", () => ({ byElement: new Map(), seq: 0, changed: false }));
+  const elementScroll = share("elementScroll", () => ({ byElement: new Map(), seq: 0, changed: false, anchors: new Map() }));
   const isScrollContainer = el => {
     if (isWorker || !el.isConnected || isScrollingElement(el) || __mrtBorderBox(el) === null) return false;
     const style = el.ownerDocument.defaultView?.getComputedStyle(el);
@@ -995,6 +997,7 @@
     const state = setElementScroll(el, x, y);
     state.seq = ++elementScroll.seq;
     elementScroll.changed = true;
+    elementScroll.anchors.delete(el);
     return state;
   };
   // ScrollContainerFrame::ScrollToCSSPixels on an element's, instant: clamped to its scroll range.
@@ -1028,7 +1031,28 @@
   // the next refresh tick (Gecko's ScrollToInternal, ScrollOrigin::Relative, instant). With `flush`
   // the page's layout is flushed first, as reading an offset does in Gecko. The page window takes
   // them for every window of the page (anchorSync): the root's offset is its own.
+  //
+  // An adjustment is relative, as in Gecko (GAPS B433, task bc1ac): an offset the tab had before it
+  // is still the owner's, in the layout from before the change (the owner scrolled the copy while the
+  // change was on its way). Each adjustment since the page's own last scroll of the container is kept
+  // as {from, dx, dy} (`from`: the container's number before it): the tab's offset at number `from`
+  // or later is taken with the adjustments after it added (anchorDelta), and the tab is sent what
+  // they moved with the offset, which it adds to its own (the "scroll" and "escroll" ops' delta).
   const anchorSync = share("anchorSync", () => ({ take: null, taking: false }));
+  const ANCHORS_KEPT = 64;
+  const keepAnchor = (list, from, dx, dy) => {
+    list.push({ from, dx, dy });
+    if (list.length > ANCHORS_KEPT) list.shift();
+  };
+  // What the adjustments in `list` moved after number `seq`: [dx, dy], or null when something other
+  // than scroll anchoring changed the offset since (the page's own scroll), or nothing did
+  function anchorDelta(list, seq) {
+    const at = list ? list.findIndex(a => a.from === seq) : -1;
+    if (at < 0) return null;
+    let dx = 0, dy = 0;
+    for (let i = at; i < list.length; i++) { dx += list[i].dx; dy += list[i].dy; }
+    return [dx, dy];
+  }
   function takeScrollAdjustments(flush) {
     if (anchorSync.taking) return;
     anchorSync.taking = true;
@@ -1039,6 +1063,7 @@
       const el = moved[i], x = moved[i + 1], y = moved[i + 2];
       if (el === null) {
         if (x === rootScroll._x && y === rootScroll._y) continue;
+        keepAnchor(rootScroll.anchors, rootScroll.seq, x - rootScroll._x, y - rootScroll._y);
         rootScroll._x = x;
         rootScroll._y = y;
         rootScroll.seq++;
@@ -1047,6 +1072,9 @@
         let state = elementScroll.byElement.get(el);
         if (!state) elementScroll.byElement.set(el, state = { x: 0, y: 0, seq: 0, sent: 0, posted: false });
         if (x === state.x && y === state.y) continue;
+        let anchors = elementScroll.anchors.get(el);
+        if (!anchors) elementScroll.anchors.set(el, anchors = []);
+        keepAnchor(anchors, state.seq, x - state.x, y - state.y);
         state.x = x;
         state.y = y;
         state.seq = ++elementScroll.seq;
@@ -12667,16 +12695,23 @@
     // flushed first when something is scrolled, so that what scroll anchoring does after these
     // changes goes with them (the tab's own anchoring then lands on the same offset).
     if (rootScroll._x || rootScroll._y || elementScroll.byElement.size) syncScrollAdjustments(true);
-    if (rootScroll.sent !== rootScroll.seq) { rootScroll.sent = rootScroll.seq; ops.push(["scroll", rootScroll.seq, rootScroll.x, rootScroll.y]); }
+    // (with what scroll anchoring alone moved since the tab's last offset, which the tab adds to its
+    // own: the owner may have scrolled it since, B433)
+    if (rootScroll.sent !== rootScroll.seq) {
+      const delta = anchorDelta(rootScroll.anchors, rootScroll.sent);
+      rootScroll.sent = rootScroll.seq;
+      ops.push(delta ? ["scroll", rootScroll.seq, rootScroll.x, rootScroll.y, delta] : ["scroll", rootScroll.seq, rootScroll.x, rootScroll.y]);
+    }
     // and each element scroll container the page scrolled since, once the tab has the element
     if (elementScroll.changed) {
       elementScroll.changed = false;
       for (const [el, state] of elementScroll.byElement) {
-        if (!el.isConnected) { elementScroll.byElement.delete(el); continue; }
+        if (!el.isConnected) { elementScroll.byElement.delete(el); elementScroll.anchors.delete(el); continue; }
         const id = mirror.ids.get(el);
         if (state.sent === state.seq || !id || !mirror.sent.has(el)) continue;
+        const delta = anchorDelta(elementScroll.anchors.get(el), state.sent);
         state.sent = state.seq;
-        ops.push(["escroll", id, state.x, state.y, state.seq]);
+        ops.push(delta ? ["escroll", id, state.x, state.y, state.seq, delta] : ["escroll", id, state.x, state.y, state.seq]);
       }
     }
     // the element the page focused since (or the body, after a blur()), once the tab has it; a new
@@ -12734,11 +12769,12 @@
     if (elementScroll.changed) {
       elementScroll.changed = false;
       for (const [el, state] of elementScroll.byElement) {
-        if (!el.isConnected) { elementScroll.byElement.delete(el); continue; }
+        if (!el.isConnected) { elementScroll.byElement.delete(el); elementScroll.anchors.delete(el); continue; }
         const id = mirror.ids.get(el);
         if (state.sent === state.seq || !id || !mirror.sent.has(el)) continue;
+        const delta = anchorDelta(elementScroll.anchors.get(el), state.sent);
         state.sent = state.seq;
-        ops.push(["escroll", id, state.x, state.y, state.seq]);
+        ops.push(delta ? ["escroll", id, state.x, state.y, state.seq, delta] : ["escroll", id, state.x, state.y, state.seq]);
       }
     }
     for (const [url, crossOrigin, referrerPolicy] of viewerPreloads.splice(0)) ops.push(["img", url, crossOrigin, referrerPolicy]);
@@ -13337,6 +13373,25 @@
     return [make(n, at, r.endContainer, r.endOffset)];
   }
   const tabHasFocus = ev => isFrameWindow || (ev.focusSeq ?? 0) === focus.seq;
+  // The tab's document offset an input event carries (`scroll`, at the page's scroll number
+  // `scrollSeq`), as the runtime takes it: the tab's when it had the page's last scroll; with the
+  // adjustments scroll anchoring made since added when only they came after (B433); else null.
+  // (`moved`: it is not where the runtime has the document.)
+  function tabRootOffset(ev) {
+    if (!arrayIsArray(ev.scroll)) return null;
+    let [x, y] = ev.scroll;
+    if (!numberIsFinite(x) || !numberIsFinite(y)) return null;
+    if (ev.scrollSeq !== rootScroll.seq) {
+      const delta = anchorDelta(rootScroll.anchors, ev.scrollSeq);
+      if (!delta) return null;
+      const [mx, my] = scrollRange();
+      x = mathRound(mathMin(mathMax(0, x + delta[0]), mx));
+      y = mathRound(mathMin(mathMax(0, y + delta[1]), my));
+    }
+    const offset = [x, y];
+    offset.moved = x !== rootScroll.x || y !== rootScroll.y;
+    return offset;
+  }
   function fireInput(ev) {
     // (not the owner's input: an <img> of the copy that its browser could not load, GAPS B229)
     if (env.httpViewer && ev.type === "viewer-image") {
@@ -13381,14 +13436,20 @@
     // The tab's scroll offset, once the tab has the page's last scroll (`scrollSeq`): the document
     // scrolled there before the event, as the owner saw it. A scroll or scrollend event of the tab's
     // is the document's, but for the tab's echo of the page's own scroll, whose events the runtime
-    // fired itself (`echo`), and one from before the page's last scroll reached the tab.
-    if (ev.scroll && ev.scrollSeq === rootScroll.seq) {
-      const [x, y] = ev.scroll;
-      if (x !== rootScroll.x || y !== rootScroll.y) setRootScroll(x, y);
+    // fired itself (`echo`), and one from before the page's last scroll reached the tab. An offset
+    // from before only scroll anchoring's adjustments since is the owner's in the layout before
+    // them: it is taken with them added (anchorDelta, B433).
+    const rootOffset = tabRootOffset(ev);
+    if (rootOffset && (rootOffset[0] !== rootScroll.x || rootOffset[1] !== rootScroll.y)) setRootScroll(rootOffset[0], rootOffset[1]);
+    // (the tab says where the copy ended after an adjustment it added to the owner's offset: the
+    // owner's scroll, which the tab may not have sent, so the page gets a scroll as for one)
+    if (env.httpViewer && ev.type === "viewer-scroll") {
+      if (rootOffset?.moved) postRootScrollEvents();
+      return;
     }
     // (an element's scroll, with its offset in the tab: `elementScroll`, below)
     const elementScrolled = (ev.type === "scroll" || ev.type === "scrollend") && arrayIsArray(ev.elementScroll);
-    if (!elementScrolled && (ev.type === "scroll" || ev.type === "scrollend") && (ev.echo || ev.scrollSeq !== rootScroll.seq)) return;
+    if (!elementScrolled && (ev.type === "scroll" || ev.type === "scrollend") && (ev.echo || !rootOffset)) return;
     const target = node(ev.target);
     if (!target) { input.missed++; return; }
     input.events++;
@@ -13407,11 +13468,17 @@
     if (droppedEdit(ev, target)) return;
     // The owner scrolled an element scroll container in the tab (task 0bec4): it is at the tab's
     // offset before its event, unless the page scrolled it since the tab last had its offset (`seq`).
+    // An offset from before only scroll anchoring's adjustments of it since is taken with them added
+    // (anchorDelta, B433).
     if (elementScrolled) {
-      const [x, y, seq] = ev.elementScroll;
-      if ((elementScroll.byElement.get(target)?.seq ?? 0) !== seq || !isScrollContainer(target)) return;
+      let [x, y, seq] = ev.elementScroll;
+      const current = elementScroll.byElement.get(target)?.seq ?? 0;
+      const delta = seq === current ? [0, 0] : anchorDelta(elementScroll.anchors.get(target), seq);
+      if (!delta || !isScrollContainer(target)) return;
+      if (!numberIsFinite(x) || !numberIsFinite(y)) return;
+      [x, y] = clampElementScroll(target, x + delta[0], y + delta[1], mathRound);
       const o = elementOffset(target);
-      if (numberIsFinite(x) && numberIsFinite(y) && (x !== o.x || y !== o.y)) setElementScroll(target, mathMax(0, x), mathMax(0, y));
+      if (x !== o.x || y !== o.y) setElementScroll(target, x, y);
     }
     if (env.httpViewer && ev.type === "input" && arrayIsArray(ev.editable) && ev.editSelection) {
       const host = node(ev.editSelection.host);

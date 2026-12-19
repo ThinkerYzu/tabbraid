@@ -544,6 +544,11 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task f8bfa, B429) the DOM generation the refresh tick last took scroll anchoring's moves at
     ("bridge.js syncedGeneration", "rebuild"),
     ("bridge.js rootScroll.sent", "rebuild"),
+    // (task bc1ac, B433) scroll anchoring's adjustments since the page's own last scroll, for the
+    // copy's offsets from before them: numbers of the copy, which a restore starts again
+    ("bridge.js rootScroll.anchors", "rebuild"),
+    ("bridge.js elementScroll.anchors", "rebuild"),
+    ("bridge.js shared.elementScroll.anchors", "rebuild"),
     ("bridge.js elementScroll.byElement", "nodes"),
     ("bridge.js shared.elementScroll.byElement", "nodes"),
     ("bridge.js elementScroll.seq", "rebuild"),
