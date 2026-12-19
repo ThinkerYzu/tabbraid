@@ -1971,6 +1971,8 @@ class Runtime(unittest.TestCase):
             page = "media-demo.html"
         if self._testMethodName == "test_browser_media_two_buffers":
             page = "media-two-buffers.html"
+        if self._testMethodName in ("test_browser_media_src_attribute", "test_media_src_attribute"):
+            page = "media-src-attribute.html"
         if self._testMethodName == "test_browser_media_large_replay":
             page = "media-large-replay.html"
         if self._testMethodName == "test_browser_media_audible_resume":
@@ -4199,6 +4201,47 @@ class Runtime(unittest.TestCase):
         self.assertLessEqual(peak, 8 << 20)
         self.call("stop", {})
 
+    def test_media_src_attribute(self):
+        # B428 (task 44b3a, Facebook's Reels): a MediaSource URL set with setAttribute('src') sends
+        # the viewer its attach op, the source opens when the viewer's does, and the appends follow
+        # (before, the source stayed closed and nothing was sent)
+        log = self.root / "logs" / "demo.log"
+        session = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        attaches, appended, unanswered, after = [], 0, [], 0
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            reply = self.call("poll?session=" + session + "&after=" + str(after))
+            if reply.get("mediaType"):
+                self.call("media-type", {"session": session, "id": reply["mediaType"]["id"], "reply": [True, "probably"]})
+            events = [{"k": "sb", "sb": m["sb"], "n": m["n"], "buffered": [[0, 1]], "dur": 1} for m in unanswered]
+            unanswered = []
+            for batch in reply["batches"]:
+                after = batch["seq"]
+                for op in batch["ops"]:
+                    if op[0] != "m":
+                        continue
+                    m = op[1]
+                    if m["o"] == "attach":
+                        attaches.append(m)
+                        events.append({"k": "ms", "ms": m["ms"], "ev": "sourceopen"})
+                    elif m["o"] == "append" and not m.get("more"):
+                        appended += 1
+                        unanswered.append(m)
+            if events:
+                self.call("media-events", {"session": session, "epoch": reply["mediaEpoch"], "events": events})
+            if after:
+                self.call("input", {"session": session, "ack": after, "events": []})
+            text = log.read_text() if log.exists() else ""
+            self.assertNotIn("ATTR_ERROR", text)
+            if "ATTR_APPENDED" in text:
+                break
+        else:
+            self.fail("fixture did not finish: " + (log.read_text() if log.exists() else ""))
+        self.assertIn("ATTR_OPEN open", text)
+        self.assertEqual(len(attaches), 1, attaches)
+        self.assertEqual(appended, 2)
+        self.call("stop", {})
+
     def test_media_events_before_load_dropped(self):
         # The tab's pause and ended for a source the page has replaced arrive after the page's load():
         # they are dropped, as Gecko's load drops them, or YouTube takes an ad's end for the video's
@@ -5929,6 +5972,32 @@ class Runtime(unittest.TestCase):
             browser.switch_to_frame(browser.find_element("id", "page"))
             self.until(lambda: browser.execute_script('return document.getElementById("log").textContent.includes("TWO_PLAYING")'), timeout=20)
             self.assertNotIn("TWO_ERROR", browser.execute_script('return document.getElementById("log").textContent'))
+            self.until(lambda: browser.execute_script('const v=document.getElementById("mse");'
+                'return v.videoWidth>0&&v.getVideoPlaybackQuality().totalVideoFrames>0&&v.currentTime>0.5'), timeout=20)
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=10)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0, result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_media_src_attribute(self):
+        # B428 (task 44b3a, Facebook's Reels): a MediaSource URL set with setAttribute('src') opens
+        # the source, its appends reach the copy and the copy's video plays (decoded frames, time
+        # moving on); before, the source stayed closed and the reel kept its poster and spinner
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: browser.execute_script('return document.getElementById("log").textContent.includes("ATTR_PLAYING")'), timeout=20)
+            self.assertNotIn("ATTR_ERROR", browser.execute_script('return document.getElementById("log").textContent'))
             self.until(lambda: browser.execute_script('const v=document.getElementById("mse");'
                 'return v.videoWidth>0&&v.getVideoPlaybackQuality().totalVideoFrames>0&&v.currentTime>0.5'), timeout=20)
         finally:

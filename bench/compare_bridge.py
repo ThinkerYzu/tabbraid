@@ -158,6 +158,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 two SourceBuffers, their metadata, appends, ranges, durations; after a click, play,
                 pause, a seek, muting, a remove, endOfStream, playing to the end, replay, loop, a move
                 into a new container while playing, and taking it out of the document
+  mse-src-attribute  a MediaSource URL given by the src property, setAttribute and a <source> child with
+                load(), then the attribute removed and load() (GAPS B428, task 44b3a: Facebook's Reels):
+                sourceopen, the source's readyState and networkState, sourceclose
   scroll        scrolling (Phase 5.4, task 846d): the owner's wheel turns in the tab (scroll.actions.json)
                 and the page's scrollTo, scrollBy, scrollTop, scrollIntoView: the scroll and scrollend
                 events, the offsets, client rectangles of a static and a fixed box, elementFromPoint,

@@ -288,7 +288,14 @@ const apply = op => {
                              e => queue.push({ type: "media", k: "play", p: op.p, ok: false, name: e.name, message: e.message }));
       return;
     case "pause": if (el) el.pause(); return;
-    case "load": if (el) el.load(); return;
+    case "load": {
+      // (the page's load() detached its source: `detach` names it, its owned URL goes first)
+      const rec = op.detach ? sources.get(op.detach) : null;
+      if (op.detach && el && el.getAttribute("src") === ownURL.get(el)) el.removeAttribute("src");
+      if (rec) release(rec);
+      if (el) el.load();
+      return;
+    }
     case "set":
       if (!["currentTime", "volume", "muted", "playbackRate", "defaultPlaybackRate"].includes(op.name)) throw new TypeError("Unknown media attribute");
       // a held element stays muted until the gesture; the page gets the volumechange Firefox would fire

@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mse-src-attribute</title>
+<!-- A MediaSource URL given to a media element other ways than the src property (task a053f):
+     Facebook's Reels player sets it with setAttribute("src", url). In Firefox any change of the
+     src attribute runs the load algorithm, so the source opens; a <source> child does the same on
+     load(). Logged: each way's sourceopen within 2 s, the source's readyState, and the element's
+     networkState; then removing the attribute (the source closes in Firefox). -->
+<video id="prop"></video><video id="attr"></video><video id="child"></video>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const opened = ms => new Promise(r => { ms.addEventListener("sourceopen", () => r("sourceopen"), { once: true }); setTimeout(() => r("no sourceopen"), 2000); });
+const closed = ms => new Promise(r => { ms.addEventListener("sourceclose", () => r("sourceclose"), { once: true }); setTimeout(() => r("no sourceclose"), 2000); });
+(async () => {
+  const ways = {
+    prop: (v, u) => { v.src = u; },
+    attr: (v, u) => { v.setAttribute("src", u); },
+    child: (v, u) => { const s = document.createElement("source"); s.src = u; v.append(s); v.load(); },
+  };
+  const sources = {};
+  for (const [id, set] of Object.entries(ways)) {
+    const v = document.getElementById(id), ms = new MediaSource(); sources[id] = ms;
+    set(v, URL.createObjectURL(ms));
+    log(`${id}: ${await opened(ms)} readyState=${ms.readyState} networkState=${v.networkState}`);
+  }
+  const v = document.getElementById("attr");
+  const c = closed(sources.attr); v.removeAttribute("src"); v.load();
+  log(`attr removed: ${await c} readyState=${sources.attr.readyState}`);
+  log("done");
+})();
+</script>

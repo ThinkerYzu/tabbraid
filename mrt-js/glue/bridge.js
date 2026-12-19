@@ -7299,8 +7299,9 @@
   // not ended, HAVE_NOTHING, as the tab's element is then (task 0bec4: YouTube's next short, a new
   // MediaSource in the same <video>, read the last short's position and played from there). A load
   // of an element with no source (YouTube's load() before it attaches one) leaves it as it is.
-  function abortExistingLoad(el) {
-    if (!el._mediaSource && !el._mediaBlob && !el.getAttribute("src")) return;
+  // `hadSource`: the element had a source before this load (its networkState was not EMPTY).
+  function abortExistingLoad(el, hadSource) {
+    if (!el._mediaSource && !el._mediaBlob && !hadSource) return;
     mediaLink.abortWaiting(el);
     el._currentTime = 0; el._mediaAt = clockNow();
     el._paused = true; el._seeking = false; el._ended = false; el._readyState = 0;
@@ -7567,9 +7568,10 @@
       else this._setReadyState("open");
       return true;
     }
-    _detach() {
+    // `quiet`: the element's load() detaches it, and its `load` op tells the tab (mediaLoad)
+    _detach(quiet) {
       if (!this._element) return;
-      if (mediaLink.on()) mediaLink.send(this._element, { o: "detach", ms:mediaLink.id(this) });
+      if (mediaLink.on() && !quiet) mediaLink.send(this._element, { o: "detach", ms:mediaLink.id(this) });
       this._element = null;
       this._duration = NaN;
       for (const sb of [...this._sourceBuffers._list]) { this._activeSourceBuffers._remove(sb); this._sourceBuffers._remove(sb); sb._ms = null; }
@@ -7734,13 +7736,68 @@
     url = String(url);
     if (!objectURLs.delete(url)) __mrtBlobURL(1, url, global.origin, clockNow());
   });
-  // the src accessor a media element inherits (the reflected one), which its own wraps
-  const mediaSrcDesc = isWorker ? undefined : (() => {
-    let proto = HTMLMediaElement.prototype, desc;
-    while (proto && !(desc = objectGetOwnPropertyDescriptor(proto, "src"))) proto = objectGetPrototypeOf(proto);
-    return desc;
-  })();
-  if (!isWorker && mediaSrcDesc) lazyMember(HTMLMediaElement.prototype, "src", "accessor", 0, LAZY_MEDIA);
+  // HTMLMediaElement::DoLoad, the runtime's side of a media element's load (a src attribute set by
+  // any route, load(), a source inserted into an element without one): AbortExistingLoads (the
+  // attached MediaSource detached, with its sourceclose; without the viewer's link, networkState
+  // EMPTY again with emptied), then resource selection: the src attribute, else the first <source>
+  // child with a src (Gecko goes on to the next one when a source fails; the tab's element does
+  // that for its copy). A MediaSource URL attaches it: loadstart and sourceopen, NETWORK_LOADING as
+  // in Firefox, or with the link the viewer's `attach` op, whose element opens it. A runtime Blob's
+  // bytes are taken as the load starts, on the element whose attribute names it (Gecko's media
+  // channel holds the BlobImpl from then: a revoke after does not stop it), for the HTTP viewer
+  // (GAPS B172). Any other URL loads in the tab's copy of the element, from its copied attributes.
+  // Facebook's Reels player sets its MediaSource with setAttribute("src") (B428, task 44b3a).
+  //
+  // `hadSource`: the element had a source before (abortExistingLoad). `loadOp`: load() called. Its `load` op goes to the tab's element before a new attach and names
+  // the source it detaches (`detach`), so the tab's abort and emptied of that load carry the load's
+  // sequence number and reach the page (a separate detach op before it made them stale).
+  function mediaLoad(el, hadSource, loadOp) {
+    const link = mediaLink.on();
+    if (link) abortExistingLoad(el, hadSource);
+    el._error = null;
+    let detached = 0;
+    if (el._mediaSource) {
+      if (loadOp && link) detached = mediaLink.id(el._mediaSource);
+      el._mediaSource._detach(loadOp && link);
+      el._mediaSource = null; el._readyState = 0; el._duration = NaN;
+    }
+    if (loadOp && link) mediaLink.send(el, detached ? { o: "load", detach: detached } : { o: "load" });
+    if (!link && el._networkState) { el._networkState = 0; queueEvent(el, "emptied"); }
+    el._mediaBlob = null;
+    let holder = el, url = el.getAttribute("src");
+    if (url === null) {
+      for (const child of arrayFrom(el.children)) {
+        if (child.localName === "source" && child.hasAttribute("src")) { holder = child; url = child.getAttribute("src"); break; }
+      }
+    }
+    el._mediaSelected = url !== null;
+    if (url === null) return;
+    const ms = objectURLs.get(url);
+    if (holder !== el) holder._mediaBlob = null;
+    if (env.httpViewer && !ms && isBlobURL(url)) {
+      const entry = __mrtBlobURL(2, url, global.origin, true, clockNow());
+      if (entry) holder._mediaBlob = { url, entry };
+    }
+    if (ms) {
+      // (in the tab, the element's own loadstart comes back)
+      if (!link) queueEvent(el, "loadstart");
+      if (ms._attach(el)) {
+        el._mediaSource = ms;
+        if (!link) el._networkState = 2;
+      }
+    }
+  }
+  if (!isWorker) {
+    // (AfterSetAttr runs DoLoad only when a value is set: a removed src waits for load())
+    global.__mrt.mediaSrcChanged = el => { if (el.getAttribute("src") !== null) mediaLoad(el, !!el._mediaSelected); };
+    // a media element the parser or innerHTML made with its source, or a <source> inserted into a
+    // media element without one: the load, unless the element already has a source
+    global.__mrt.mediaInserted = node => {
+      const el = node.localName === "source" ? node.parentNode : node;
+      if (!el || !isMedia(el) || el._mediaSelected || el._mediaSource) return;
+      if (node === el ? el.hasAttribute("src") || arrayFrom(el.children).some(c => c.localName === "source") : !el.hasAttribute("src")) mediaLoad(el, false);
+    };
+  }
   // (with the bridge tab as the screen, the state is the tab's element's as of its last media event,
   // and what the page set since: mediaEvents; currentTime moves on from it while playing)
   const mediaState = { paused: true, ended: false, seeking: false, readyState: 0, networkState: 0, duration: NaN,
@@ -7775,35 +7832,14 @@
           return promiseReject(new DOMException("The play method is not allowed by the user agent.", "NotAllowedError"));
         },
         pause() { if (isMedia(this) && mediaLink.on()) mediaLink.pause(this); },
-        load() { if (isMedia(this) && mediaLink.on()) { abortExistingLoad(this); mediaLink.send(this, { o: "load" }); } },
+        // (the tab's element runs its own load: the `load` op)
+        load() {
+          if (!isMedia(this)) return;
+          mediaLoad(this, this._mediaSelected || !!this.getAttribute("src"), true);
+        },
         canPlayType(type) { return mediaTypeAnswer(type)[1]; },
       };
       for (const [name, fn] of objectEntries(mediaMethods)) lazyDefM("HTMLMediaElement", name, fn);
-      if (mediaSrcDesc) {
-        const src = {
-          get: function () { return mediaSrcDesc.get.call(this); },
-          set: function (v) {
-            if (mediaLink.on()) abortExistingLoad(this);
-            mediaSrcDesc.set.call(this, v);
-            this._error = null;
-            if (this._mediaSource) { this._mediaSource._detach(); this._mediaSource = null; this._readyState = 0; this._duration = NaN; }
-            const ms = objectURLs.get(String(v));
-            // a runtime Blob's bytes, taken as the load starts (Gecko's media channel holds the
-            // BlobImpl from then: a revoke after does not stop it), for the HTTP viewer (GAPS B172)
-            this._mediaBlob = null;
-            if (env.httpViewer && !ms && isBlobURL(String(v))) {
-              const entry = __mrtBlobURL(2, String(v), global.origin, true, clockNow());
-              if (entry) this._mediaBlob = { url: String(v), entry };
-            }
-            if (ms) {
-              // (in the tab, the element's own loadstart comes back)
-              if (!mediaLink.on()) queueEvent(this, "loadstart");
-              if (ms._attach(this)) this._mediaSource = ms;
-            }
-          },
-        };
-        lazyDef("HTMLMediaElement", "src", src.get, src.set);
-      }
       for (const [name, value] of objectEntries(mediaState)) {
         const state = {
           get: function () {
@@ -12773,7 +12809,7 @@
     },
     send(el, op) {
       if (env.httpViewer) {
-        if (op.o === "detach") {
+        if (op.o === "detach" || op.detach) {
           for (const [ms, rec] of this.history) if (rec.el === el) this.forget(ms);
         } else if (op.o === "attach" || op.ms) {
           if (op.o === "attach") {
@@ -12804,7 +12840,7 @@
         if (!this.available && op.o !== "attach") return;
       }
       if (op.o === "abort") this.answered(key => key.startsWith(op.sb + ":"));
-      else if (op.o === "detach" || op.o === "attach") this.answered((_, entry) => entry.ms === op.ms || this.objs.get(entry.ms)?._element === el);
+      else if (op.o === "detach" || op.o === "attach" || op.detach) this.answered((_, entry) => entry.ms === (op.ms || op.detach) || this.objs.get(entry.ms)?._element === el);
       op.seq = el._mediaSeq = ++this.seq;
       // a new load (AbortExistingLoads): the tab's events for the element from before it are dropped
       if (op.o === "load" || op.o === "attach" || op.o === "detach") el._mediaLoadSeq = op.seq;

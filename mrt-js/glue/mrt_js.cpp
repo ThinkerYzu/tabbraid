@@ -3928,6 +3928,7 @@ static void WatchAttrSlots(SlotChangeWatch& aWatch, uint32_t self, const std::st
 
 static void FrameAttributeChanged(uint32_t aElement, const std::string& aName);
 static void ImageSrcChanged(uint32_t aElement);
+static void MediaSrcChanged(uint32_t aElement);
 
 // The namespace ("" for none) and local name of the element's first attribute whose qualified name
 // is `name`; for none, no namespace and `name` (the attribute setAttribute would add).
@@ -3961,10 +3962,11 @@ static void EventAttrChanged(JSContext* cx, uint32_t self, const std::string& ns
   if (!CallMrtHook(cx, "eventAttrChanged", args, &rval)) JS_ClearPendingException(cx);
 }
 
-// The hooks of a change of an attribute in no namespace: the frame's and image's loads.
+// The hooks of a change of an attribute in no namespace: the frame's, image's and media element's loads.
 static void AttrChangedHooks(uint32_t self, const std::string& name) {
   if ((name == "src" || name == "srcdoc" || name == "name" || name == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, name);
   if (name == "src") ImageSrcChanged(self);
+  if (name == "src") MediaSrcChanged(self);
 }
 
 // DOM #concept-element-attributes-change and -append for setAttribute: the attribute is found by
@@ -10517,28 +10519,57 @@ static void ImageSrcChanged(uint32_t aElement) {
   CallWindowHook(cx, global, "imageSrcChanged", JS::HandleValueArray(el));
 }
 
+// Whether `aNode` is an HTML <video> or <audio> (HTMLMediaElement); with `aSource`, a <source> too.
+static bool IsMediaElement(uint32_t aNode, bool aSource = false) {
+  if (mrt_dom_kind(tJs->host, aNode) != KIND_ELEMENT) return false;
+  const char* s;
+  size_t len;
+  if (mrt_dom_name(tJs->host, aNode, &s, &len) != NS_HTML) return false;
+  std::string_view name(s, len);
+  return name == "video" || name == "audio" || (aSource && name == "source");
+}
+
+// A media element's src attribute was set or removed by script (HTMLMediaElement::AfterSetAttr
+// calls DoLoad when a value is set, in or out of the document): the window of its document gets
+// __mrt.mediaSrcChanged (bridge.js), which runs the load. None for a document without a window.
+static void MediaSrcChanged(uint32_t aElement) {
+  if (!IsMediaElement(aElement)) return;
+  JSContext* cx = tJs->cx;
+  JS::RootedObject global(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aElement)));
+  JS::RootedValue el(cx);
+  if (!global || !Wrap(cx, aElement, &el)) return;
+  CallWindowHook(cx, global, "mediaSrcChanged", JS::HandleValueArray(el));
+}
+
 // After `aRoot` was inserted: every frame element in its subtree (shadow trees included) that is in a
 // document with a window gets one, then its parent window's __mrt.frameInserted (the load event of
 // the initial about:blank, or the frame's src or srcdoc load). Each <img> in it goes to the window's
 // __mrt.imageInserted: the parser's and innerHTML's images load from here, as their src was set
-// without script (Gecko queues their image task when the parser sets src).
+// without script (Gecko queues their image task when the parser sets src). Each <video>, <audio> and
+// <source> goes to __mrt.mediaInserted, for the same reason (the parser's SetAttr runs DoLoad), and
+// as a <source> inserted into a media element with no source starts its resource selection.
 static void FramesInserted(JSContext* cx, uint32_t aRoot) {
   if (!WindowDocumentOfTree(aRoot)) return;
   bool defer = tJs->deferringFrames;
   if (defer) tJs->deferredFrameRoots.push_back(aRoot);
-  std::vector<uint32_t> inserted, images;
+  std::vector<uint32_t> inserted, images, media;
   for (uint32_t n = aRoot; n; n = NextInSubtree(n, aRoot)) {
     if (IsFrameElement(n)) {
       if (!defer && !OpenWindowOfFrame(n) && CreateFrameWindow(cx, n)) inserted.push_back(n);
     } else if (IsImageElement(n)) {
       images.push_back(n);
+    } else if (IsMediaElement(n, true)) {
+      media.push_back(n);
     }
   }
-  if (!images.empty()) {
+  if (!images.empty() || !media.empty()) {
     JS::RootedObject global(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aRoot)));
     JS::RootedValue el(cx);
     for (uint32_t image : images) {
       if (global && Wrap(cx, image, &el)) CallWindowHook(cx, global, "imageInserted", JS::HandleValueArray(el));
+    }
+    for (uint32_t m : media) {
+      if (global && Wrap(cx, m, &el)) CallWindowHook(cx, global, "mediaInserted", JS::HandleValueArray(el));
     }
   }
   for (uint32_t frame : inserted) {
