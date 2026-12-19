@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 
 import ws_echo
 
@@ -551,6 +552,81 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
             "https://example.org/b/web/card?i=0 https://example.org/b/p.png",
             "/base-href.html /web/card?i=0 /p.png",
         ])
+
+    def test_site_navigator_intervention(self):
+        """Task c2f24 (B442): Firefox's webcompat intervention for bugs 1280834/1899933 gives page
+        scripts of a top document on *.bankofamerica.com (and *.ml.com), on Linux and Mac, a Chrome
+        navigator.userAgent and vendor "Google Inc." (use_chrome_useragent.js, use_chrome_vendor.js,
+        Firefox 154's Chrome/148). The request header keeps the runtime's UA, a same-origin frame keeps
+        the profile's navigator (the scripts are not registered for all frames), and another host's
+        page reads the defaults. The hosts are served by a local HTTP proxy (API_PROXY)."""
+        page = b'''<!doctype html><script src="/request-info.js"></script><script>
+window.__log = [];
+const nav = n => [n.userAgent, n.vendor, n.appVersion, n.platform];
+const d = Object.getOwnPropertyDescriptor(Navigator.prototype, "userAgent");
+__log.push(JSON.stringify({top: nav(navigator), header: window.requestIdentity.ua, own: Object.getOwnPropertyNames(navigator),
+  getter: [typeof d.get, d.enumerable, d.configurable, "set" in d && d.set === undefined]}));
+</script><iframe src="/frame.html" onload="__log.push(JSON.stringify({frame: nav(this.contentWindow.navigator)}))"></iframe>'''
+        frame = b"<!doctype html><p>frame</p>"
+
+        # (ureq sends plain http through a CONNECT tunnel too: the tunnel's requests are answered here,
+        # for the host it was opened to)
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            tunnel = None
+
+            def do_CONNECT(self):
+                self.tunnel = self.path.rsplit(":", 1)[0]
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                url = urllib.parse.urlsplit(self.path if self.tunnel is None else f"http://{self.tunnel}{self.path}")
+                if url.hostname not in ("www.bankofamerica.com", "www.example.com"):
+                    self.send_error(404)
+                    return
+                if url.path == "/request-info.js":
+                    body = ("window.requestIdentity = " + json.dumps({"ua": self.headers.get("User-Agent")}) + ";").encode()
+                    kind = "text/javascript"
+                else:
+                    body, kind = {"/ua.html": (page, "text/html"), "/frame.html": (frame, "text/html")}.get(url.path, (b"", "text/plain"))
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            results = {}
+            for case, host in (("site-intervention", "www.bankofamerica.com"), ("site-intervention-other", "www.example.com")):
+                result, data = self.run_page(case, EXTRA_SITES=json.dumps({case: f"http://{host}/ua.html"}),
+                                             API_PROXY=f"http://127.0.0.1:{proxy.server_port}")
+                self.assert_standalone(result, data)
+                log = (self.root / "logs" / (case + ".log")).read_text()
+                lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+                results[host] = [json.loads(line) for line in lines]
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join()
+        chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+        bofa, other = results["www.bankofamerica.com"], results["www.example.com"]
+        default = other[0]["top"]
+        self.assertIn("MiniRuntime/", default[0])
+        self.assertEqual(default[1], "")
+        self.assertEqual(bofa[0]["top"], [chrome, "Google Inc.", default[2], default[3]])
+        self.assertEqual(bofa[0]["header"], default[0])
+        self.assertEqual(other[0]["header"], default[0])
+        for r in (bofa, other):
+            self.assertEqual(r[0]["own"], [])
+            self.assertEqual(r[0]["getter"], ["function", True, True, True])
+            self.assertEqual(r[1], {"frame": default})
 
     def test_relative_network_urls_use_document_base(self):
         for folder, content in (("app", "first base"), ("changed", "second base")):

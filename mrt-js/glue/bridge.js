@@ -16463,6 +16463,86 @@
       }
     }
   }
+  // Firefox's webcompat interventions that change what a site's page scripts read from navigator
+  // (task c2f24, GAPS B442; DESIGN "Site interventions"): browser/extensions/webcompat's
+  // data/interventions/*.json and the content scripts they name, kept as a table rather than a port
+  // of the extension. Firefox injects them at document_start in the page's own world, into the top
+  // document only (all_frames is false by default, lib/intervention_helpers.js), and only on the
+  // listed platforms; the HTTP User-Agent header is not changed.
+  //   hosts       a match pattern's "*://*.<host>/*": the host itself or any name under it
+  //   platforms   Firefox's platform names; the runtime's is read from appVersion, as
+  //               use_chrome_useragent.js reads Firefox's
+  //   navigator   the values its scripts give page scripts
+  const SITE_INTERVENTIONS = [
+    // bugs 1280834 (bankofamerica.com) and 1899933 (ml.com), "unsupported-warning": the site's
+    // browser-support rule shows a banner to Firefox on Linux and Mac (task f61d2).
+    // use_chrome_useragent.js and use_chrome_vendor.js.
+    { bugs: [1280834, 1899933], hosts: ["bankofamerica.com", "ml.com"], platforms: ["mac", "linux"],
+      navigator: { userAgent: "chrome", vendor: "Google Inc." } },
+  ];
+  // Wraps Navigator.prototype's getters that a site intervention changes. Call after
+  // navigatorMembers and before the interface is guarded.
+  //
+  // A wrapped getter gives the intervention's value while this window is the runtime's top
+  // document on an http(s) URL of a listed host, and the profile's otherwise: a frame (same-origin,
+  // a frame runtime's, or a root window opened for another runtime's frame) keeps the profile's, as
+  // Firefox's top-document-only scripts leave a frame's navigator alone. The check is made at each
+  // read, because whether this runtime serves a frame is set by the driver after this file runs.
+  function siteInterventions() {
+    // what use_chrome_useragent.js makes of the profile's userAgent and appVersion (its Chrome
+    // version is the pinned Firefox 154 source's, matching the runtime's Firefox/154); undefined
+    // when the userAgent already names Chrome, as that script then changes nothing
+    const chromeUserAgent = () => {
+      const { userAgent, appVersion } = env.navigator;
+      if (String(userAgent).includes("Chrome/")) return undefined;
+      const platform = profilePlatform();
+      const mobile = platform === "android" && String(userAgent).includes("Mobile") ? "Mobile " : "";
+      const os = platform === "android" ? "Linux; Android 10; K" : platform === "mac" ? "Macintosh; Intel Mac OS X 10_15_7" :
+        platform === "linux" ? "X11; Linux x86_64" : "Windows NT 10; Win64; x64";
+      return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 ${mobile}Safari/537.36`;
+    };
+    const profilePlatform = () => {
+      const appVersion = String(env.navigator.appVersion);
+      return appVersion.includes("Android") ? "android" : appVersion.includes("Macintosh") ? "mac" :
+        appVersion.includes("Windows") ? "windows" : "linux";
+    };
+    // each applicable entry with its values worked out once: what this platform gets of it
+    const entries = [];
+    for (const entry of SITE_INTERVENTIONS) {
+      if (!entry.platforms.includes(profilePlatform())) continue;
+      const values = {};
+      for (const [key, value] of objectEntries(entry.navigator)) {
+        const v = key === "userAgent" && value === "chrome" ? chromeUserAgent() : value;
+        if (v !== undefined && v !== env.navigator[key]) values[key] = v;
+      }
+      if (objectKeys(values).length) entries.push({ hosts: entry.hosts, values });
+    }
+    const valueFor = key => {
+      if (isFrameRuntime || rootFrameId !== null) return undefined;
+      if (pageURL.protocol !== "http:" && pageURL.protocol !== "https:") return undefined;
+      // (plain loops and comparisons: page scripts may have replaced Array and String methods)
+      const host = pageURL.hostname;
+      for (let i = 0; i < entries.length; i++) {
+        const { hosts, values } = entries[i];
+        if (!(key in values)) continue;
+        for (let j = 0; j < hosts.length; j++) {
+          const h = hosts[j], at = host.length - h.length;
+          if (host === h || (at > 0 && host[at - 1] === "." && host.slice(at) === h)) return values[key];
+        }
+      }
+      return undefined;
+    };
+    const proto = Navigator.prototype;
+    for (const key of new Set(entries.flatMap(e => objectKeys(e.values)))) {
+      const d = objectGetOwnPropertyDescriptor(proto, key);
+      if (d === undefined || d.get === undefined) continue;
+      const original = d.get, label = `get ${key}`;
+      defineOwn(proto, key, { ...d, get: { [label]() {
+        const v = valueFor(key);
+        return v !== undefined ? v : reflectApply(original, this, []);
+      } }[label] });
+    }
+  }
   {
     // an interface object this window has made (not a lazy global's accessor, nor a missing one)
     const made = name => {
@@ -16478,6 +16558,7 @@
       }
     }
     if (!isWorker) navigatorMembers();
+    if (!isWorker && !isFrameWindow) siteInterventions();
     for (const name of GUARDED_INTERFACES) { const C = made(name); if (C !== null) guarded.push([name, C]); }
     for (const [name, C] of guarded) guardInterface(C.prototype, name);
     // the operations that make objects, in their receiver's window (prelude.js, "realms", GAPS B286)
