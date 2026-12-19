@@ -877,6 +877,9 @@ function capture(e) {
   if (["keydown", "wheel", "pointerdown", "mousedown"].includes(e.type)) keyScroll = null;
   // Keep the viewer on the service URL. Page scripts make navigation decisions in the runtime.
   if (e.type === "submit" || (e.type === "click" && path.some(n => ["a", "area"].includes(n.localName) || (n.localName === "button" && n.form)))) e.preventDefault();
+  // (GAPS B437) with --proxy-resources a link's href is "about:blank#" and its target (bridge.js
+  // proxyAttrs): a middle click must not open about:blank in a new tab of this browser
+  if (e.type === "auxclick" && path.some(n => n.nodeType === 1 && (n.getAttribute("href") ?? n.getAttribute("xlink:href"))?.startsWith("about:blank#"))) e.preventDefault();
   if (inputPending && ["keydown", "keypress", "beforeinput"].includes(e.type)) e.preventDefault();
   if (!ready || !session) return;
   // (an element's scroll goes with its offset, unless it is the echo of the page's: elementScroll)

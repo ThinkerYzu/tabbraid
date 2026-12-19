@@ -189,7 +189,7 @@ Precedence, highest first: standard lazy loading; `loading="eager"`; the script'
 
 ### Fetch display resources through TabBraid (opt-in)
 
-By default the browser that shows the viewer loads the page's images, stylesheets and fonts itself, straight from the page's site and from any other site they come from. Only media, and the images and stylesheets a site refuses to it, come through TabBraid. With `--proxy-resources`, the browser sends no request to the page's site or any other:
+By default the browser that shows the viewer loads the page's images, stylesheets and fonts itself, straight from the page's site and from any other site they come from. Only media, and the images and stylesheets a site refuses to it, come through TabBraid. With `--proxy-resources`, the browser sends no request to the page's site or any other, and does not look up or connect to their hosts:
 
 ```sh
 python3 tools/view.py --proxy-resources https://en.wikipedia.org/wiki/Main_Page
@@ -204,7 +204,9 @@ The copy then loads every display resource from the viewer service. TabBraid fet
 - images that a 2D or WebGL canvas draws
 - all of the above in mirrored frames and shadow trees, as the page has them now and as it changes
 
-Audio and video keep the [media path](#media-and-replay-quota) (Range requests, MediaSource). Other `<link>`s (preload, prefetch, preconnect, icon) lose their `href` in the copy, so they load nothing. The copy's frame gets a Content-Security-Policy that allows only the service's own origin, `data:` and `blob:`. A URL that TabBraid did not rewrite therefore fails to load, as a refused load, rather than going to the site. A resource the page's site refuses, or that fails, shows the browser's normal load failure.
+Audio and video keep the [media path](#media-and-replay-quota) (Range requests, MediaSource). Other `<link>`s (preload, prefetch, preconnect, icon) lose their `href` in the copy, so they load nothing.
+
+Links (`<a>`, `<area>` and SVG `<a>`, in frames and shadow trees too) keep their targets, but without a host the browser could contact: a link to `https://example.com/page` has the `href` `about:blank#https://example.com/page` in the copy. Otherwise Firefox would look up every link's host as the copy loads and open a connection to it when a link is hovered, focused or pressed. Clicks, Enter and middle clicks still go to the page in TabBraid, which follows the link as before. The status bar shows the target after `about:blank#`. A middle click opens no tab in the browser, and the browser's own "Open Link in New Tab" opens `about:blank`. Page styles that select links by the start of their `href` (`a[href^="https:"]`) no longer match in the copy; those that match a part or the end (`*=`, `$=`) still do. The copy's frame also turns DNS prefetch off (`X-DNS-Prefetch-Control: off`). The copy's frame gets a Content-Security-Policy that allows only the service's own origin, `data:` and `blob:`. A URL that TabBraid did not rewrite therefore fails to load, as a refused load, rather than going to the site. A resource the page's site refuses, or that fails, shows the browser's normal load failure.
 
 The service accepts these resource URLs only while a viewer is attached, and only for the current document. A reconnect gets new ones with its snapshot. Without the option nothing changes. The `report.json` `viewer` section counts `proxy_contexts`, `proxy_requests`, `proxy_refused` and `style_rewrites`.
 

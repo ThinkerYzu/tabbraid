@@ -1772,7 +1772,8 @@ class Runtime(unittest.TestCase):
                 path = self.path.split("?")[0]
                 if path == "/proxy-resources.html":
                     data = (HERE / "http-viewer" / "proxy-resources.html").read_text()
-                    data = data.replace("@PORT2@", str(runtime.server2.server_port if runtime.server2 else 0)).encode()
+                    data = data.replace("@PORT2@", str(runtime.server2.server_port if runtime.server2 else 0))
+                    data = data.replace("@LINKPORT@", str(runtime.link_port)).encode()
                     self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Set-Cookie", "proxyauth=page; Path=/; SameSite=Lax")
                     self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
@@ -1799,7 +1800,8 @@ class Runtime(unittest.TestCase):
                     # a frame of the page's origin: a relative image and one of the other origin
                     port2 = runtime.server2.server_port if runtime.server2 else 0
                     data = (f'<!doctype html><img id="framerel" src="img.png?framerel">'
-                            f'<img id="frameimg" src="http://127.0.0.1:{port2}/proxy-res/img.png?frame">').encode()
+                            f'<img id="frameimg" src="http://127.0.0.1:{port2}/proxy-res/img.png?frame">'
+                            f'<a id="framelnk" href="http://b437-frame.test:{runtime.link_port}/frame">Frame link</a>').encode()
                     kind = "text/html; charset=utf-8"
                 elif name == "v.mp4":
                     data, kind = (HERE / "bridge-cases" / "media-plain.mp4").read_bytes(), "video/mp4"
@@ -2121,6 +2123,7 @@ class Runtime(unittest.TestCase):
             page = "frame-flood.html"
         # (B201) a second server: another origin of the page's site (localhost on its own port)
         self.server2 = None
+        self.link_listener, self.link_port, self.link_accepts = None, 0, []
         if self._testMethodName == "test_browser_cross_origin_media":
             page = "xsite-media.html"
         if self._testMethodName in ("test_cross_origin_frames", "test_browser_cross_origin_frames"):
@@ -2135,6 +2138,17 @@ class Runtime(unittest.TestCase):
             page = "proxy-resources.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+            # (GAPS B437) the fixture's link targets: a listener that counts each connection, the
+            # viewer browser's speculative ones included (they send no request)
+            self.link_listener = socket.socket()
+            self.link_listener.bind(("127.0.0.1", 0)); self.link_listener.listen(16)
+            self.link_port, self.link_accepts = self.link_listener.getsockname()[1], []
+            def count_links(listener=self.link_listener, accepts=self.link_accepts):
+                while True:
+                    try: conn, peer = listener.accept()
+                    except OSError: return
+                    accepts.append(peer); conn.close()
+            threading.Thread(target=count_links, daemon=True).start()
         if self._testMethodName == "test_browser_nested_relative_image":
             page = "xsite-relative-image.html"
         if self._testMethodName == "test_browser_same_site_frame_registry_media":
@@ -2382,6 +2396,10 @@ class Runtime(unittest.TestCase):
         if self.server2:
             self.server2.shutdown()
             self.server2.server_close()
+        if self.link_listener:
+            with contextlib.suppress(OSError):
+                self.link_listener.shutdown(socket.SHUT_RDWR)
+            self.link_listener.close()
         self.thread.join()
         self.tmp.cleanup()
 
@@ -5922,6 +5940,14 @@ class Runtime(unittest.TestCase):
             csp = response.headers["Content-Security-Policy"]
         self.assertIn(f"default-src {self.origin} data: blob:;", csp)
         self.assertNotIn("http:", csp.replace(self.origin, ""))
+        # (GAPS B437) links keep their targets with no host, and the frame turns DNS prefetch off
+        named = f"http://b437-link.test:{self.link_port}/named"
+        self.assertEqual({k: attrs[k]["href"] for k in ("lnk", "lnkip", "lnkrel", "lnkmail", "area")},
+                         {"lnk": "about:blank#" + named, "lnkip": f"about:blank#http://127.0.0.1:{self.link_port}/ip",
+                          "lnkrel": "about:blank#proxy-res/linked", "lnkmail": "mailto:b437@example.com",
+                          "area": f"about:blank#http://b437-area.test:{self.link_port}/area"})
+        self.assertEqual(attrs["svglnk"]["href"], f"about:blank#http://b437-svg.test:{self.link_port}/svg")
+        self.assertEqual(response.headers["X-DNS-Prefetch-Control"], "off")
         # the stylesheet, its URLs the service's with the sheet as referrer
         status, headers, body = self.media_get(sheet["href"], None)
         self.assertEqual((status, headers.get("Content-Type")), (200, "text/css"), body[:300])
@@ -5966,8 +5992,10 @@ class Runtime(unittest.TestCase):
         a, batches = self.snapshot()
         elements = {dict(s.get("a", [])).get("id"): s for s in self.specs(batches).values() if "n" in s}
         self.assertEqual(dict(elements["plain"]["a"])["src"], "proxy-res/img.png?plain")
+        self.assertEqual(dict(elements["lnk"]["a"])["href"], f"http://b437-link.test:{self.link_port}/named")
         with urlopen(Request(self.origin + "/frame"), timeout=10) as response:
             self.assertIn("default-src http: https: data: blob:", response.headers["Content-Security-Policy"])
+            self.assertIsNone(response.headers["X-DNS-Prefetch-Control"])
         self.call("detach", {"session": a})
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
@@ -6056,6 +6084,81 @@ class Runtime(unittest.TestCase):
                      "font.ttf", "missing.png", "v.mp4", "img.png?framerel", "img.png?frame", "img.png?shadow", "img.png?shadowcss", "img.png?canvas"):
             self.assertIn("/proxy-res/" + path, fetched)
         self.assertNotIn("/proxy-res/img.png?preload", fetched)  # a preload is no display resource
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_proxy_resources_links(self):
+        """GAPS B437, in Firefox: with the option the viewer's browser neither looks up nor connects
+        to a host the page links to, while the copy shows the links and they are hovered, focused,
+        pressed and middle-clicked (<a>, <area>, SVG <a>, in a frame and a shadow tree); a middle
+        click opens no tab of its own."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and "PAGE_READY" in log.read_text())
+        names = [f"b437-{n}.test" for n in ("link", "area", "svg", "shadow", "frame")]
+        # (the b437-*.test names reach the counting listener; every lookup is observed below;
+        # speculative connects and anchor DNS prefetch at Firefox's defaults)
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False,
+            "network.dns.localDomains": ",".join(names), "network.dns.notifyResolution": True,
+            "network.http.speculative-parallel-limit": 6, "dom.prefetch_dns_for_anchor_http_document": True})
+        browser.start_session()
+        looked_up = """return (window.__b437Hosts || []).slice()"""
+        try:
+            browser.set_context("chrome")
+            browser.execute_script("""window.__b437Hosts = [];
+              Services.obs.addObserver((s, t, host) => window.__b437Hosts.push(host), "dns-resolution-request");""")
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            handles = len(browser.window_handles)
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            shadow_link = 'return document.getElementById("host")?.shadowRoot?.getElementById("shadowlnk")'
+            self.until(lambda: browser.execute_script(shadow_link) and browser.execute_script(
+                'return !!document.getElementById("child")?.contentDocument?.getElementById("framelnk")'))
+            hrefs = browser.execute_script("""const d = document;
+              return [d.getElementById("lnk").getAttribute("href"), d.getElementById("svglnk").getAttribute("href"),
+                      d.getElementById("host").shadowRoot.getElementById("shadowlnk").getAttribute("href"),
+                      d.getElementById("child").contentDocument.getElementById("framelnk").getAttribute("href")]""")
+            self.assertEqual(hrefs, [f"about:blank#http://b437-{n}.test:{self.link_port}/{p}"
+                                     for n, p in (("link", "named"), ("svg", "svg"), ("shadow", "shadow"), ("frame", "frame"))])
+            def mouse():
+                return browser.actions.sequence("pointer", "mouse", {"pointerType": "mouse"})
+            def touch(el, at=None, middle=False):
+                # hover, focus, then a press released elsewhere (no click: the runtime follows none);
+                # the pointer goes to `at` when the link has no box of its own (an <area>: its image)
+                at = at or el
+                browser.execute_script("arguments[0].scrollIntoView({block: 'center'})", script_args=[at])
+                browser.actions.perform([mouse().pointer_move(0, 0, origin=at).pause(400).dict])
+                browser.execute_script("arguments[0].focus()", script_args=[el])
+                if middle:
+                    browser.actions.perform([mouse().pointer_move(0, 0, origin=at).pointer_down(1).pointer_up(1).pause(200).dict])
+                browser.actions.perform([mouse().pointer_move(0, 0, origin=at).pointer_down(0).pause(200)
+                                         .pointer_move(0, 0, origin="viewport").pointer_up(0).pause(400).dict])
+            touch(browser.find_element("id", "lnk"), middle=True)
+            touch(browser.find_element("id", "lnkip"))
+            touch(browser.find_element("id", "area"), at=browser.find_element("id", "mapimg"))
+            touch(browser.find_element("id", "svglnk"))
+            touch(browser.execute_script(shadow_link))
+            browser.switch_to_frame(browser.find_element("id", "child"))
+            touch(browser.find_element("id", "framelnk"))
+            browser.switch_to_frame()
+            time.sleep(2)
+            self.assertEqual(len(browser.window_handles), handles)
+            browser.set_context("chrome")
+            hosts = browser.execute_script(looked_up)
+            # the observer sees lookups: one of this browser's own, after the checks above
+            browser.execute_script('Services.dns.asyncResolve("b437-control.test", Ci.nsIDNSService.RESOLVE_TYPE_DEFAULT, 0, null, {onLookupComplete() {}}, null, {})')
+            self.until(lambda: "b437-control.test" in browser.execute_script(looked_up))
+            # a click on a link of the copy still reaches the runtime, which follows it
+            browser.set_context("content")
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            browser.find_element("id", "lnkrel").click()
+            self.until(lambda: any(r["path"] == "/proxy-res/linked" and r["by"] == "runtime" for r in self.proxy_requests))
+        finally:
+            firefox_exit.close(browser)
+        self.assertEqual([h for h in hosts if h.startswith("b437-")], [])
+        self.assertEqual(self.link_accepts, [])
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_proxy_resources_default(self):

@@ -1382,8 +1382,13 @@ class BaseService:
         policy += "; frame-ancestors 'self'"
         if self.parent_origin and path in ("/", "/frame"):
             policy += " " + self.parent_origin
-        return [("Content-Type", content_type), ("Content-Length", str(length)), ("Cache-Control", "no-store"),
-                ("Referrer-Policy", "no-referrer"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", policy)]
+        headers = [("Content-Type", content_type), ("Content-Length", str(length)), ("Cache-Control", "no-store"),
+                   ("Referrer-Policy", "no-referrer"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", policy)]
+        if path == "/frame" and self.viewer.proxy_resources:
+            # (GAPS B437) nor does it look up a host name it shows: bridge.js leaves links no host,
+            # and this keeps any other name out of the copy's DNS prefetch
+            headers.append(("X-DNS-Prefetch-Control", "off"))
+        return headers
 
     def host_ok(self, headers):
         return headers.get("Host") == urlsplit(self.origin).netloc

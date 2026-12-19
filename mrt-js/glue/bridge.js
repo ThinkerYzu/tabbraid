@@ -12186,7 +12186,8 @@
   // the copy (an SVG view). The service rewrites a stylesheet's own URLs the same way
   // (http_viewer.py proxy_css), with the sheet as referrer. The copy's frame CSP allows only the
   // service, so a URL missed here fails to load rather than going to the site. Other <link>s
-  // (preload, preconnect, icon) lose their href. Media srcs keep their own handles (mediaResources).
+  // (preload, preconnect, icon) lose their href, and links their host (`link` in proxyAttrs, B437).
+  // Media srcs keep their own handles (mediaResources).
   const proxyMode = () => !!(env.httpViewer && env.proxyResources);
   const proxied = { ctx: undefined, prefix: "", ref: "", css: new Map(), urls: new Map() };
   // this document's context URL, made at its first use; null when the service refused it
@@ -12289,6 +12290,16 @@
       for (const [u, start, end] of srcsetURLs(v).reverse()) out = out.slice(0, start) + image(u) + out.slice(end);
       return out;
     };
+    // A link's target without its host (GAPS B437): Firefox looks up the host of every link in an
+    // http: document (DNS prefetch) and opens a connection to it when the link is hovered, focused
+    // or pressed, before any listener of the copy could stop it. An http(s) target goes to the copy
+    // as "about:blank#" and the value as written: still a link (focusable, :any-link, Enter and
+    // clicks fire and are forwarded to this runtime, which follows it), its target readable in the
+    // status bar and to [href*=] and [href$=] selectors, but with no host to contact. Other schemes
+    // (mailto:, blob:) contact none and stay.
+    const link = v => {
+      try { return /^https?:$/.test(new URL(v.trim(), base).protocol) ? "about:blank#" + v.trim() : v; } catch (e) { return v; }
+    };
     let rel = "";
     if (html && name === "link") rel = (el.getAttribute("rel") || "").toLowerCase();
     const sheet = /(^|\s)stylesheet(\s|$)/.test(rel);
@@ -12308,12 +12319,15 @@
         else if (lower === "srcset" && (name === "img" || name === "source")) value = srcset(v);
         else if (lower === "poster" && name === "video") value = image(v);
         else if (lower === "background" && ["body", "table", "td", "th", "tr", "thead", "tbody", "tfoot"].includes(name)) value = image(v);
+        else if (lower === "href" && (name === "a" || name === "area")) value = link(v);
         else if (lower === "src" && name === "track") {
           const media = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode.getAttribute("crossorigin") : null;
           value = proxyURL(v, base, "track", media);
         }
       } else if (el.namespaceURI === "http://www.w3.org/2000/svg" && (lower === "href" || lower === "xlink:href") && ["image", "feimage", "use"].includes(name.toLowerCase())) {
         if (!/^\s*#/.test(v)) value = image(v);
+      } else if (el.namespaceURI === "http://www.w3.org/2000/svg" && (lower === "href" || lower === "xlink:href") && name === "a") {
+        value = link(v);
       }
       out.push(value === v ? e : e.length > 2 ? [n, value, e[2]] : [n, value]);
     }

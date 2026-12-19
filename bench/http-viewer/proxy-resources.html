@@ -17,11 +17,18 @@
 <div id="host"></div>
 <canvas id="cv" width="60" height="40"></canvas>
 <button id="add">Add</button>
+<!-- (GAPS B437) links to hosts the viewer browser must never look up or connect to, @LINKPORT@ a
+     listener that counts every connection; b437-*.test map to 127.0.0.1 in the test's Firefox -->
+<p><a id="lnk" href="http://b437-link.test:@LINKPORT@/named">Named link</a> <a id="lnkip" href="http://127.0.0.1:@LINKPORT@/ip">Address link</a>
+<a id="lnkrel" href="proxy-res/linked">Relative link</a> <a id="lnkmail" href="mailto:b437@example.com">Mail</a></p>
+<img id="mapimg" src="proxy-res/img.png?map" usemap="#b437map"><map name="b437map"><area id="area" shape="rect" coords="0,0,60,40" href="http://b437-area.test:@LINKPORT@/area"></map>
+<svg width="60" height="20"><a id="svglnk" href="http://b437-svg.test:@LINKPORT@/svg"><rect width="60" height="20" fill="teal"/></a></svg>
 <script>
 function log(s){console.log(s);}
 document.getElementById('host').attachShadow({mode: 'open'}).innerHTML =
   '<style>#shadowbg { background: url(http://127.0.0.1:@PORT2@/proxy-res/img.png?shadowcss) no-repeat; width: 60px; height: 40px; }</style>' +
-  '<div id="shadowbg"></div><img id="shadowimg" src="proxy-res/img.png?shadow">';
+  '<div id="shadowbg"></div><img id="shadowimg" src="proxy-res/img.png?shadow">' +
+  '<a id="shadowlnk" href="http://b437-shadow.test:@LINKPORT@/shadow">Shadow link</a>';
 // a 2D canvas draws the other origin's image (the viewer loads it as the canvas's image)
 const drawn = new Image(); drawn.src = 'http://127.0.0.1:@PORT2@/proxy-res/img.png?canvas';
 drawn.onload = () => { document.getElementById('cv').getContext('2d').drawImage(drawn, 0, 0); log('DRAWN'); };
