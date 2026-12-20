@@ -58,6 +58,17 @@ def mcp_missing(option):
 
 
 def main():
+    if "--application-runtime" in sys.argv or "--host-rpc-fd" in sys.argv:
+        if (sys.platform != "linux" or len(sys.argv) != 4 or
+                sys.argv[1:3] != ["--application-runtime", "--host-rpc-fd"] or
+                not sys.argv[3].isdecimal() or int(sys.argv[3]) <= 2):
+            raise SystemExit(2)
+        fd = int(sys.argv[3])
+        try:
+            os.set_inheritable(fd, True)
+            os.execv(sys.executable, [sys.executable, "-IS", str(ROOT / "tools/application.py"), str(fd)])
+        finally:
+            os.close(fd)
     data = xdg_home('XDG_DATA_HOME', Path.home() / '.local/share')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('url', type=site_url, nargs='?', help='site to visit, for example https://en.wikipedia.org/wiki/Main_Page')

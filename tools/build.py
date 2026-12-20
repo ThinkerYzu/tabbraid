@@ -126,6 +126,22 @@ def build_engine(source, cache, jobs):
     return engine_outputs(obj)
 
 
+def build_application(obj, sdk, env):
+    if sdk:
+        include, lib, defines, name = subprocess.check_output([
+            sys.executable, ROOT / 'tools/sdk/sdk.py', 'validate', sdk,
+            '--target', 'x86_64-unknown-linux-gnu', '--build-fields'
+        ], text=True).splitlines()
+        engine = Path(lib) / f'lib{name}.so'
+    else:
+        include, defines = obj / 'dist/include', obj / 'js/src/js-confdefs.h'
+        engine = obj / 'dist/bin' / engine_library()
+    run([env['CXX'], '-std=c++20', '-O2', '-fno-rtti', '-isystem', include,
+         '-include', defines, ROOT / 'mrt-js/glue/application.cpp', engine,
+         f'-Wl,-rpath,{engine.parent}', '-o', ROOT / 'mrt-js/target/release/application'],
+        cwd=ROOT, env=env)
+
+
 def build_runtime(obj=None, sdk=None):
     env = dict(os.environ)
     for name in ('MRT_SDK_DIR', 'MRT_ENGINE_SOURCE', 'MRT_JS_OBJDIR', 'JS'):
@@ -142,6 +158,8 @@ def build_runtime(obj=None, sdk=None):
         ).strip()
     run(['cargo', 'build', '--release', '--locked', '--bin', 'realsite'], cwd=ROOT / 'mrt-js', env=env)
     run(['cargo', 'build', '--release', '--locked'], cwd=ROOT / 'mrt-api', env=env)
+    if sys.platform == 'linux':
+        build_application(obj, sdk, env)
     print('Built mrt-js/target/release/realsite and mrt-api/target/release/mrt-api.')
 
 

@@ -1,0 +1,8 @@
+<!doctype html><script>
+console.log("page:" + typeof host);
+const url = body => URL.createObjectURL(new Blob([body], {type:"text/javascript"}));
+const dedicated = new Worker(url("postMessage(typeof host)"));
+dedicated.onmessage = e => console.log("dedicated:" + e.data);
+const shared = new SharedWorker(url("onconnect=e=>e.ports[0].postMessage(typeof host)"));
+shared.port.onmessage = e => console.log("shared:" + e.data);
+</script>

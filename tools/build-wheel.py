@@ -18,11 +18,13 @@ from build import engine_library, validate_source
 
 ROOT = Path(__file__).resolve().parents[1]
 REALSITE = Path("mrt-js/target/release/realsite")
+APPLICATION = REALSITE.with_name("application")
 API = Path("mrt-api/target/release/mrt-api")
 MACOS_TARGET = "15.0"
 SOURCE_URL = "https://github.com/ThinkerYzu/tabbraid"
 FILES = (
     "tools/view.py",
+    "tools/application.py",
     "tools/requirements-mcp.txt",
     "bench/browser_env.js",
     "bench/crypto_bridge.js",
@@ -72,7 +74,7 @@ def copy_file(source, target):
 
 
 def stage_binaries(package, engine, soname):
-    for relative in (REALSITE, API):
+    for relative in (REALSITE, API, APPLICATION):
         if not os.access(ROOT / relative, os.X_OK):
             raise ValueError(f"missing executable {relative}; run python3 tools/build.py first")
         copy_file(ROOT / relative, package / relative)
@@ -83,6 +85,11 @@ def stage_binaries(package, engine, soname):
     selected = linked_libraries(package / REALSITE).get(soname)
     if selected is None or selected.resolve() != bundled_engine.resolve():
         raise ValueError("staged realsite did not resolve the bundled SpiderMonkey")
+    worker = package / APPLICATION
+    subprocess.run(["strip", "--strip-debug", worker], check=True)
+    subprocess.run(["patchelf", "--set-rpath", "$ORIGIN/lib", worker], check=True)
+    if linked_libraries(worker).get(soname) != bundled_engine:
+        raise ValueError("application did not resolve bundled SpiderMonkey")
     linked_libraries(package / API)
 
 
