@@ -276,6 +276,10 @@
     }
     return undefined;
   };
+  // Clone containers may pass through page-defined setters. Only the private
+  // bridge serializer may replace a key placeholder with its storage record.
+  const storageKeys = new WeakMap();
+  const storageKeyGet = storageKeys.get.bind(storageKeys), storageKeySet = storageKeys.set.bind(storageKeys);
   function bridgeEncode(value) {
     // the objects being written, by depth (no array: the page may have put an indexed setter on
     // Array.prototype)
@@ -283,6 +287,7 @@
     let depth = 0;
     // the text of `v` (the member `key` of its holder), or undefined where JSON leaves it out
     const walk = (key, v) => {
+      if (v !== null && typeof v === "object") v = storageKeyGet(v) || v;
       if (v !== null && (typeof v === "object" || typeof v === "bigint")) {
         const toJSON = bridgeToJSON(v);
         if (typeof toJSON === "function") v = bridgeCall(toJSON, v, key);
@@ -9051,9 +9056,11 @@
   // export the bridge tab made of it, made extractable there for this. Exporting or wrapping a key the
   // page made non-extractable is refused here, with Gecko's checks in Gecko's order. A request names
   // the keys it uses by id; one the bridge tab does not have is imported again from its material.
-  // Not built: a CryptoKey through the structured clone (postMessage, IndexedDB: DataCloneError, GAPS
+  // Not built: CryptoKey cloning through postMessage or Firefox-backed IndexedDB (GAPS
   // B68), and the private copies of non-extractable keys read from IndexedDB, written at hibernate.
-  const keyStates = new WeakMap();
+  const statesOfKeys = new WeakMap();
+  const keyStates = { get: statesOfKeys.get.bind(statesOfKeys), set: statesOfKeys.set.bind(statesOfKeys),
+                      has: statesOfKeys.has.bind(statesOfKeys) };
   const Crypto = { Crypto: function () { throw new TypeError("Illegal constructor."); } }.Crypto;
   for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors({
     getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = mathFloor(mathRandom() * 2 ** (a.BYTES_PER_ELEMENT * 8)); return a; },
@@ -9142,10 +9149,13 @@
       const k = objectCreate(CryptoKey.prototype);
       const own = extractable && extractable(d.type);
       keyStates.set(k, { id: d.id, type: d.type, extractable: own === undefined ? d.extractable : own,
-                         algorithm: decodeCryptoValue(d.algorithm), usages: objectFreeze(d.usages.slice()), material: d.material });
+                         encodedAlgorithm: d.algorithm, algorithm: decodeCryptoValue(d.algorithm), usages: objectFreeze(d.usages.slice()), material: d.material });
       brand(k, CryptoKey);
       return k;
     }
+
+    cryptoBox.encodeAlgorithm = alg => encodeCryptoValue(alg, []);
+    cryptoBox.restoreIDB = d => makeCryptoKey({ ...d, id: newKeyId() });
 
     global.__mrt.checkpointKeyState = key => {
       requireCheckpointServices();
@@ -11165,10 +11175,33 @@
   // @PIECE indexeddb
   let idbNative = false, idbPollQueued = false;
   const idbDatabases = new Map(); // Firefox's id -> IDBDatabase, while open
+  // The record owns the material, never a runtime id or checkpoint handle.
+  // Keep the page policy even for keys generated internally as extractable.
+  const idbOptions = { ...cloneOptions, readKey(v) {
+    const st = keyStates.get(v);
+    if (!st) return null;
+    if (!st.material || !st.material.data) throw CLONE_FAIL;
+    const placeholder = objectCreate(null);
+    storageKeySet(placeholder, { type: st.type, usages: st.usages, extractable: st.extractable,
+      algorithm: st.encodedAlgorithm || cryptoBox.encodeAlgorithm(st.algorithm),
+      material: { ...st.material, extractable: st.extractable } });
+    return placeholder;
+  }};
+  // Remove private descriptors before exposing a reply to transaction hooks.
+  function restoreKeys(v) {
+    if (!v || typeof v !== "object") return;
+    if (arrayIsArray(v) && v[0] === "ck" && numberIsSafeInteger(v[1]) && v[2]?.material) {
+      makeSubtle();
+      v[2] = cryptoBox.restoreIDB(v[2]);
+      return;
+    }
+    const names = objectKeys(v);
+    for (let i = 0; i < names.length; i++) restoreKeys(v[names[i]]);
+  }
   const encodeArg = a => {
     if (a instanceof IDBKeyRange) return { range: [encodeKey(a._lower), encodeKey(a._upper), a._lowerOpen, a._upperOpen] };
     try {
-      return { v: CODEC.encode(a, cloneOptions) };
+      return { v: CODEC.encode(a, idbNative ? idbOptions : cloneOptions) };
     } catch (e) {
       if (e === CLONE_FAIL) return { fail: true };
       throw e;
@@ -11310,6 +11343,7 @@
       }
     }
     const v = reply.value;
+    if (idbNative) restoreKeys(v);
     if (call === "result" && !(v && v.pending !== undefined)) idbAwaited.delete(args.id);
     else if (v && v.pending !== undefined) idbAwaited.add(v.pending);
     if (call === "openWait" && !(v && v.state && v.state.kind === "pending")) idbAwaited.delete(args.req);
@@ -11317,7 +11351,8 @@
     idbLastMs = idbPending(reply.value) ? 0 : reply.ms || 0;
     idbLastWait = idbPending(reply.value) ? reply.ms || 0 : 0;
     // `__mrt.idbTrace = true` (from MRT_EVAL_BEFORE) logs every call and Firefox's reply
-    if (global.__mrt.idbTrace) console.log("idb", jsonStringify(objectAssign({ call }, args)).slice(0, 300), "->", jsonStringify(reply).slice(0, 300));
+    if (global.__mrt.idbTrace && idbNative) console.log("idb", call);
+    else if (global.__mrt.idbTrace) console.log("idb", jsonStringify(objectAssign({ call }, args)).slice(0, 300), "->", jsonStringify(reply).slice(0, 300));
     if (reply.events && reply.events.length) firefoxEvents(reply.events);
     const t = reply.throw || (reply.value && reply.value.throw);
     if (t) throw idbException(t);

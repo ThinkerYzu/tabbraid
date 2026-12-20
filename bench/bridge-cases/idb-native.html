@@ -71,6 +71,27 @@ const throws = (label, fn) => {try{fn();L(label,"no error")}catch(e){L(label,e.n
    const d=await open(name,2,d=>d.createObjectStore("worker-upgrade"));
    L("worker versionchange",await closed,d.version);d.close();worker.terminate();
  }
+ {
+   const subtle=crypto.subtle, alg={name:"ECDSA",hash:"SHA-256"}, msg=new Uint8Array([1,2]);
+   const pair=await subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},false,["sign","verify"]);
+   const first=await open(name,2), tx=first.transaction("b","readwrite"), done=end(tx), store=tx.objectStore("b");
+   try { store.put({pair,fn(){}}, "bad"); throw Error("function accepted"); }
+   catch(e) { if(e.name!=="DataCloneError") throw e; }
+   await P(store.put({nested:[pair],alias:pair.privateKey},"keys"));
+   if(await done!=="complete") throw Error("commit");
+   first.close();
+   const second=await open(name,2);
+   const record=await P(second.transaction("b").objectStore("b").get("keys"));
+   second.close();
+   const {privateKey:priv,publicKey:pub}=record.nested[0];
+   if(!(priv instanceof CryptoKey) || priv===pair.privateKey || priv!==record.alias ||
+      priv.extractable || !pub.extractable || priv.usages.join()!=="sign" || pub.usages.join()!=="verify" ||
+      priv.algorithm.namedCurve!=="P-256" || JSON.stringify(priv)!=="{}") throw Error("key clone");
+   try { await subtle.exportKey("pkcs8",priv); throw Error("private export"); }
+   catch(e) { if(e.name!=="InvalidAccessError") throw e; }
+   const sig=await subtle.sign(alg,priv,msg);
+   if(!await subtle.verify(alg,pub,sig,msg) || !await subtle.verify(alg,pair.publicKey,sig,msg)) throw Error("verify");
+ }
  await P(indexedDB.deleteDatabase(name));L("done");
 })().catch(e=>L("uncaught",e.name,e.message));
 </script>

@@ -72,7 +72,7 @@ pub fn resolve<'a>(v: &'a Value, root: &'a Value) -> Option<&'a Value> {
             if a.get(1).and_then(Value::as_u64) == Some(id)
                 && matches!(
                     a.first().and_then(Value::as_str),
-                    Some("a" | "o" | "d" | "x" | "ab" | "m" | "s" | "w" | "e" | "ta" | "bl")
+                    Some("a" | "o" | "d" | "x" | "ab" | "m" | "s" | "w" | "e" | "ta" | "bl" | "ck")
                 )
             {
                 return Some(v);

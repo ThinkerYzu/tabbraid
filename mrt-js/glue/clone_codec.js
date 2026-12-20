@@ -5,7 +5,7 @@
 // Strings, booleans, finite numbers and null are themselves; everything else is an array whose first
 // item is a tag. Objects get an id in the order they are first met, so shared and cyclic references
 // come back as they were (["r", id]), as JS_WriteStructuredClone keeps them. The types are those the
-// structured clone algorithm carries in Firefox. Of the platform objects only a Blob or File is
+// structured clone algorithm carries in Firefox. Standalone IndexedDB also carries CryptoKeys (ck). A Blob or File is
 // carried, with its bytes; a DOM node or a function fails with DataCloneError (`fail`), and the
 // caller lets Firefox raise its own error. The objects in a message's transfer list that are not
 // buffers (MessagePorts) are ["tp", index] into that list: `transferIndex(v)` gives the index (-1 when
@@ -34,7 +34,7 @@
   // DOMException or QuotaExceededError, "DOMException" for a plain one, or null when `v` is not an
   // exception at all (the default trusts the class string). Throws `fail` for what cannot be cloned, after calling `onFail` with it.
   function encode(value, { unwrap = v => v, bytes = (b, o, l) => new Uint8Array(b, o, l), isPlatform = () => false,
-                           readBlob = () => false, fail, onFail = () => {}, transferIndex = () => -1,
+                           readBlob = () => false, readKey = null, fail, onFail = () => {}, transferIndex = () => -1,
                            exceptionKind = (v, cls) => cls }) {
     const seen = new Map();
     const enc = v => {
@@ -50,6 +50,14 @@
       const transferred = transferIndex(v);
       if (transferred >= 0) return ["tp", transferred];
       if (seen.has(v)) return ["r", seen.get(v)];
+      if (readKey) {
+        const key = readKey(v);
+        if (key) {
+          const id = seen.size;
+          seen.set(v, id);
+          return ["ck", id, key];
+        }
+      }
       const cls = classOf(v);
       if (cls === "Blob" || cls === "File") {
         // ["bl", id, bytes, type, a File's name and lastModified or null]
@@ -109,6 +117,7 @@
         case "n": return x[1] === "-0" ? -0 : Number(x[1]);
         case "b": return g.BigInt(x[1]);
         case "r": return refs[x[1]];
+        case "ck": return (refs[x[1]] = x[2]); // already restored by standalone IDB
         case "tp": return transferred[x[1]];
         case "a": {
           const a = new g.Array(x[2].length);
