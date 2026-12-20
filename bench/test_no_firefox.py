@@ -79,7 +79,24 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         cls.root.joinpath("permissions-storage-worker.js").write_bytes((HERE / "bridge-cases/permissions-storage-worker.js").read_bytes())
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
+            def do_POST(self):
+                if self.path != "/session/start":
+                    return self.send_error(404)
+                if "sid=old" not in self.headers.get("Cookie", "").split("; "):
+                    return self.send_error(401)
+                self.send_response(302)
+                self.send_header("Location", "/session/landing")
+                self.send_header("Set-Cookie", "sid=fresh; Path=/session; HttpOnly; SameSite=Lax")
+                self.end_headers()
+
             def do_GET(self):
+                if self.path in ("/session/landing", "/session/accounts"):
+                    cookies = self.headers.get("Cookie", "").split("; ")
+                    if "sid=fresh" not in cookies or "sid=old" in cookies:
+                        return self.send_error(401)
+                    self.send_response(200)
+                    self.end_headers()
+                    return
                 redirect = {
                     "/fragment-redirect.html": "/fragment-hop#result=sample",
                     "/fragment-hop": "/fragment-final.html",
@@ -656,6 +673,21 @@ __log.push(["request", new URL(request.url).pathname, new URL(new Request("code.
             ["xhr", 200, "first base"],
             ["fetch", 200, "second base"],
         ])
+
+    def test_session_cookie_on_post_redirect_and_followup(self):
+        (self.root / "session-check.html").write_text('''<!doctype html><script>
+window.__log = [];
+document.cookie = "sid=old; Path=/session";
+fetch("/session/start", {method: "POST"}).then(async response => {
+  __log.push(response.redirected, new URL(response.url).pathname, response.status);
+  __log.push((await fetch("/session/accounts")).status);
+});
+</script>''')
+        result, data = self.run_page("session-check")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "session-check.log").read_text()
+        lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+        self.assertEqual(lines, [True, "/session/landing", 200, 200])
 
     def test_navigation_preserves_redirect_fragment(self):
         (self.root / "fragment-final.html").write_text('''<!doctype html><script>
