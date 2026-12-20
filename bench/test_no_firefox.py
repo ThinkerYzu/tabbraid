@@ -80,6 +80,14 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def do_POST(self):
+                if self.path == "/post-origin":
+                    body = json.dumps([self.headers.get("Origin"), self.headers.get("Referer")]).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path != "/session/start":
                     return self.send_error(404)
                 if "sid=old" not in self.headers.get("Cookie", "").split("; "):
@@ -673,6 +681,23 @@ __log.push(["request", new URL(request.url).pathname, new URL(new Request("code.
             ["xhr", 200, "first base"],
             ["fetch", 200, "second base"],
         ])
+
+    def test_same_origin_post_without_referrer(self):
+        # Firefox 162 sends Origin for a CORS-mode POST even on the same origin.
+        (self.root / "post-origin.html").write_text('''<!doctype html><script>
+window.__log = [];
+(async () => {
+  for (const mode of ["cors", "same-origin", "no-cors"]) {
+    const response = await fetch("/post-origin", {method: "POST", mode, referrerPolicy: "no-referrer"});
+    __log.push(await response.json());
+  }
+})();
+</script>''')
+        result, data = self.run_page("post-origin")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "post-origin.log").read_text()
+        lines = next(json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG " in line)
+        self.assertEqual(lines, [[f"http://localhost:{self.server.server_port}", None], ["null", None], ["null", None]])
 
     def test_session_cookie_on_post_redirect_and_followup(self):
         (self.root / "session-check.html").write_text('''<!doctype html><script>

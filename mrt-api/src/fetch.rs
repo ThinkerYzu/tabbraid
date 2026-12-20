@@ -992,9 +992,12 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         {
             // HttpBaseChannel::SetOriginHeader and the CORS listener: a CORS request, and any request
             // whose method is not GET or HEAD, says where it is from
-            if tainting == "cors" {
+            let needs_origin = !matches!(r.method.as_str(), "GET" | "HEAD");
+            // Same-origin fetches have basic response tainting even in CORS mode.
+            // In that mode referrer policy suppresses Referer independently of Origin.
+            if tainting == "cors" || (needs_origin && r.mode == "cors") {
                 h.push(("origin".into(), serialized_origin.as_bytes().to_vec()));
-            } else if !matches!(r.method.as_str(), "GET" | "HEAD") {
+            } else if needs_origin {
                 let null = match r.referrer_policy.as_str() {
                     "no-referrer" => true,
                     "same-origin" => !same_origin,
