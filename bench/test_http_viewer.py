@@ -1630,6 +1630,27 @@ class Runtime(unittest.TestCase):
                 if url.path == "/nav-start":
                     send(200, (HERE / "http-viewer" / "nav-start.html").read_bytes(),
                          extra=[("Set-Cookie", "strict=1; SameSite=Strict; Path=/"), ("Set-Cookie", "lax=1; SameSite=Lax; Path=/")])
+                elif url.path == "/nav-post-start":
+                    send(200, b"""<!doctype html><button id="go">Continue</button><script>
+                    document.querySelector("#go").onclick = () => {
+                      const form = document.createElement("form");
+                      form.method = "post";
+                      form.action = "/nav-post-first";
+                      const input = document.createElement("input");
+                      input.type = "hidden";
+                      input.name = "sample";
+                      input.value = "a+b/c=";
+                      form.append(input);
+                      document.body.append(form);
+                      form.submit();
+                    };
+                    </script>""")
+                elif url.path == "/nav-post-first":
+                    send(307, extra=[("Location", "/nav-post-second"),
+                                     ("Set-Cookie", "stage=first; HttpOnly; Path=/")])
+                elif url.path == "/nav-post-second":
+                    send(301, extra=[("Location", "/nav-echo?step=done"),
+                                     ("Set-Cookie", "stage=second; HttpOnly; Path=/")])
                 elif url.path == "/nav-session-start":
                     other = f"http://localhost:{runtime.server2.server_port}"
                     send(200, ("""<!doctype html><button id="go">Continue</button><script>
@@ -2126,6 +2147,8 @@ class Runtime(unittest.TestCase):
             page = "canceled-scroll.html?own=1"
         if self._testMethodName.startswith(("test_navigation", "test_browser_navigation")):
             page = "nav-start"
+        if self._testMethodName == "test_navigation_post_redirect_chain":
+            page = "nav-post-start"
         if self._testMethodName in ("test_windows", "test_browser_windows"):
             page = "nav-win-start"
         if self._testMethodName == "test_first_document_failures":
@@ -7686,6 +7709,22 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["exit"],0,result)
         self.assertEqual(result["js_errors"],0,result)
         self.assertFalse(result["unsupported_ops"],result)
+
+    def test_navigation_post_redirect_chain(self):
+        # A 307 preserves a form POST. The following 301 changes it to a GET.
+        session, seq, elements = self.document()
+        self.send_input(session, seq, elements["go"])
+        _, _, final = self.navigated(session)
+        self.assertTrue(self.info(final)["href"].endswith("/nav-echo?step=done"))
+        hops = [r for r in self.nav_requests if r["path"] in
+                ("/nav-post-first", "/nav-post-second", "/nav-echo?step=done")]
+        body = "sample=a%2Bb%2Fc%3D"
+        self.assertEqual([(r["path"], r["method"], r["body"]) for r in hops], [
+            ("/nav-post-first", "POST", body), ("/nav-post-second", "POST", body),
+            ("/nav-echo?step=done", "GET", "")])
+        self.assertEqual(hops[1]["Content-Type"], "application/x-www-form-urlencoded")
+        self.assertIsNone(hops[2]["Content-Type"])
+        self.assertEqual([r["Cookie"] for r in hops[1:]], ["stage=first", "stage=second"])
 
     def test_navigation_session_handoff(self):
         # Same site, different origins. The destination runtime must retain the
