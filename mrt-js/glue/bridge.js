@@ -2589,15 +2589,21 @@
   };
   global.__mrt.insertedScript = node => {
     if (ran.has(node)) return;
+    const ordered = !node.hasAttribute("async") && nonAsync.has(node);
     if (isModule(node)) {
-      global.__mrt.queueTask(insertedModuleTask(node, blockOnload("script module")));
+      const run = insertedModuleTask(node, blockOnload("script module"));
+      // The module loader fetches during execution. Reserve its position before
+      // yielding so neither it nor a later classic script can overtake a dependency.
+      if (ordered && node.hasAttribute("src")) {
+        orderedScripts.push({ node, ready: clockNow(), run });
+        if (orderedScripts.length === 1) global.__mrt.queueTask(runOrderedScripts);
+      } else global.__mrt.queueTask(run);
     } else if (node.hasAttribute("src")) {
       // fetched now, run when its answer arrives (SPEC decision 20); a script whose async was set to
       // false by script keeps its place among the others like it (Gecko's ordered async list:
       // ScriptLoader::mNonAsyncExternalScriptInsertedRequests)
       const unblock = blockOnload("script " + node.getAttribute("src"));
       const run = () => { try { runScriptElement(node, true); } finally { unblock(); } };
-      const ordered = !node.hasAttribute("async") && nonAsync.has(node);
       // with live jobs: run in the task that sees the answer, an ordered one once those before it ran
       const entry = ordered ? { node, ready: Infinity, run } : null;
       if (startScriptJob(node, () => {
