@@ -824,6 +824,35 @@ mod tests {
     }
 
     #[test]
+    fn secure_sibling_navigation_shares_only_matching_cookies() {
+        let dir = std::env::temp_dir().join(format!("mrt-cookie-{:032x}", rand::random::<u128>()));
+        let home = "https://www.example.com/";
+        let secure = "https://secure.example.com/auth/";
+        let api = "https://secure.example.com/api/init";
+        let site = crate::store::site_of(&url::Url::parse(home).unwrap());
+        let dest = crate::store::site_of(&url::Url::parse(secure).unwrap());
+        assert_eq!(site, dest);
+        let source = Store::open(&dir, &site, &site, false, None).unwrap();
+        from_response(&source, home, &[
+            "local=home; Secure; Path=/".into(),
+            "shared=yes; Domain=.example.com; Secure; Path=/; SameSite=Strict".into(),
+        ], false);
+        from_response(&source, api, &[
+            "sid=first; Secure; HttpOnly; Path=/api; SameSite=Strict".into(),
+        ], false);
+        // A viewer navigation opens a second connection before the first one closes.
+        let landing = Store::open(&dir, &dest, &dest, false, None).unwrap();
+        assert_eq!(for_navigation(&landing, secure, true, true), "shared=yes");
+        assert_eq!(for_request(&landing, api, false), "sid=first; shared=yes");
+        from_response(&landing, secure, &[
+            "sid=next; Secure; HttpOnly; Path=/api; SameSite=Strict".into(),
+        ], false);
+        assert_eq!(for_request(&source, api, false), "sid=next; shared=yes");
+        drop((source, landing));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn require_host_match_by_public_suffix() {
         assert_eq!(domain("https://www.example.co.uk/"), ("example.co.uk".into(), false));
         assert_eq!(domain("https://a.github.io/"), ("a.github.io".into(), false));
