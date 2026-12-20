@@ -9982,6 +9982,16 @@
     // @END locks
   }, ["LockManager"]);
   if (global.isSecureContext && !isWorker) getter(navigator, "locks", () => { makeLocks(); return lockLink.manager; });
+  // Secure windows can query passkey support even without an authenticator.
+  if (global.isSecureContext && !isWorker) {
+    class PublicKeyCredential {
+      constructor() { throw new TypeError("Illegal constructor"); }
+      static async getClientCapabilities() { return {}; }
+      static async isUserVerifyingPlatformAuthenticatorAvailable() { return false; }
+      static async isConditionalMediationAvailable() { return false; }
+    }
+    define(global, "PublicKeyCredential", PublicKeyCredential);
+  }
   if (!isWorker) global.__mrt.madeOnce["navigator.locks"] = [() => lockLink.manager, () => { makeLocks(); }];
   // ---- navigator.permissions (Gecko's dom/permission) and navigator.storage (dom/quota's StorageManager) ----
   //
