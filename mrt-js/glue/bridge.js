@@ -587,6 +587,7 @@
   // loaded at, not where pushState moved it; an about:blank or about:srcdoc frame's is its parent's
   let principalURL = null;
   const inheritedPrincipal = () => {
+    if (global.parent === global) return pageURL.href;
     try { return global.parent.__mrt.principalURL(); } catch (e) { return global.parent.location.href; }
   };
   // Document::GetDocumentURIAsReferrer: the document's URL, as pushState moved it; an about:srcdoc
@@ -1173,7 +1174,7 @@
     replaceable("pageYOffset", () => scrollXY().y);
   }
   // a frame's about:blank or about:srcdoc has its parent's origin (the principal it inherits)
-  getter(global, "origin", () => (isFrameWindow && pageURL.protocol === "about:" ? global.parent.origin : pageURL.origin));
+  getter(global, "origin", () => (isFrameWindow && pageURL.protocol === "about:" ? new URL(cookiePrincipal()).origin : pageURL.origin));
   // isSecureContext and crossOriginIsolated are defined by the C++ layer from the realm's options
   // (Firefox's answers for the page, mrt_js_new)
   // top, parent, frames, opener and closed are prelude.js's (the windows' relations)

@@ -2182,6 +2182,37 @@ class Runtime(unittest.TestCase):
             page = "webgl-anim.html"
         if self._testMethodName.startswith("test_direct_env"):
             page = "nav-env"
+        if self._testMethodName == "test_frame_login_initialization":
+            source = self.root
+            page = "login.html"
+            (source / page).write_text("""<!doctype html><p id=state>waiting</p>
+<script>onmessage = e => document.getElementById("state").textContent = e.data;</script>
+<iframe src="/login-widget.html"></iframe>""")
+            (source / "login-widget.html").write_text("""<!doctype html><body><script>
+onerror = message => parent.postMessage("error " + message, "*");
+customElements.define("login-widget", class extends HTMLElement {
+  connectedCallback() { this.appendChild(document.createElement("input")); }
+  disconnectedCallback() { parent.postMessage("removed:" + this.children.length, "*"); }
+});
+const blank = document.body.appendChild(document.createElement("iframe"));
+if (blank.contentWindow.origin !== origin) throw Error("wrong inherited origin");
+blank.remove();
+const script = document.createElementNS("http://www.w3.org/2000/svg", "script");
+if (!(script instanceof SVGScriptElement) || document.currentScript instanceof SVGScriptElement)
+  throw Error("wrong script interface");
+const request = indexedDB.open("widget");
+request.onupgradeneeded = () => request.result.createObjectStore("keys");
+request.onsuccess = async () => {
+  const pair = await crypto.subtle.generateKey({name:"ECDSA", namedCurve:"P-256"}, false, ["sign","verify"]);
+  const tx = request.result.transaction("keys", "readwrite");
+  tx.objectStore("keys").put(pair, "pair");
+  tx.oncomplete = () => {
+    const widget = document.createElement("login-widget");
+    document.body.appendChild(widget);
+    widget.remove();
+  };
+};
+</script>""")
         if self._testMethodName == "test_frame_document_referrer":
             source = self.root
             page = "refs.html?source#fragment"
@@ -3210,6 +3241,11 @@ onmessage = e => {{
             times.sort()
             print("WEBGL_COMPARE " + json.dumps({"route": route, "values": values, "batches": viewer["webgl_native"],
                                                  "rtt_p50_ms": statistics.median(times) if times else None}, sort_keys=True))
+
+    def test_frame_login_initialization(self):
+        session, batches = self.snapshot()
+        _, elements = self.collect(session, lambda e: "state" in e and self.text(e["state"]) == "removed:1", batches, limit=3)
+        self.assertEqual(self.text(elements["state"]), "removed:1")
 
     def test_frame_document_referrer(self):
         session, batches = self.snapshot()

@@ -100,6 +100,7 @@ enum ProtoSlot {
   SLOT_SVG_GRAPHICS_ELEMENT,
   SLOT_SVG_A_ELEMENT,
   SLOT_SVG_SVG_ELEMENT,
+  SLOT_SVG_SCRIPT_ELEMENT,
   SLOT_CHARACTER_DATA,
   SLOT_TEXT,
   SLOT_COMMENT,
@@ -1045,6 +1046,7 @@ static int ElementProtoSlot(uint32_t id) {
   if (ns == NS_SVG) {
     if (len == 1 && s[0] == 'a') return SLOT_SVG_A_ELEMENT;
     if (len == 3 && !memcmp(s, "svg", 3)) return SLOT_SVG_SVG_ELEMENT;
+    if (len == 6 && !memcmp(s, "script", 6)) return SLOT_SVG_SCRIPT_ELEMENT;
     return SLOT_SVG_ELEMENT;
   }
   if (ns == NS_MATHML) return SLOT_HTML_ELEMENT;
@@ -1463,11 +1465,11 @@ static bool ArgNode(JSContext* cx, const JS::CallArgs& args, unsigned i, uint32_
 // Translated from Gecko, with its names. The DOM side is the node's custom element state
 // (mrt_dom_ce_state); everything else is here. See DESIGN "Custom elements, as built".
 
-// Connected: the shadow-including root is the page's document (a shadow tree is connected when its
+// Connected: the shadow-including root is a window document (a shadow tree is connected when its
 // host is).
 static bool IsConnected(uint32_t aNode) {
   while (uint32_t parent = mrt_dom_link(tJs->host, aNode, LINK_SHADOW_INCLUDING_PARENT)) aNode = parent;
-  return aNode == 1;
+  return mrt_dom_kind(tJs->host, aNode) == KIND_DOCUMENT && WindowGlobalForDoc(aNode);
 }
 
 static std::string LocalName(uint32_t aElement) {
@@ -2258,7 +2260,7 @@ NATIVE(Node_ownerDocument) {
   return Wrap(cx, mrt_dom_node_document(tJs->host, self), args.rval());
 }
 // isConnected: the node's shadow-including root is a document, any document (nsINode::IsInComposedDoc).
-// IsConnected above is the page's document only: a document made by createHTMLDocument or DOMParser
+// IsConnected above requires a window: a document made by createHTMLDocument or DOMParser
 // has no browsing context, so no custom element registry and no reactions, as in Gecko.
 NATIVE(Node_isConnected) {
   THIS_NODE;
@@ -8088,6 +8090,8 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
                        nullptr, SVGElement_constructor) ||
       !DefineInterface(cx, global, "SVGAElement", SLOT_SVG_A_ELEMENT, SLOT_SVG_GRAPHICS_ELEMENT, nullptr, nullptr, nullptr, nullptr,
                        SVGElement_constructor) ||
+      !DefineInterface(cx, global, "SVGScriptElement", SLOT_SVG_SCRIPT_ELEMENT, SLOT_SVG_ELEMENT, nullptr, nullptr, nullptr,
+                       nullptr, SVGElement_constructor) ||
       !DefineInterface(cx, global, "SVGSVGElement", SLOT_SVG_SVG_ELEMENT, SLOT_SVG_GRAPHICS_ELEMENT, nullptr, nullptr, nullptr,
                        nullptr, SVGElement_constructor) ||
       !DefineInterface(cx, global, "CharacterData", SLOT_CHARACTER_DATA, SLOT_NODE, kCharacterDataProps, nullptr) ||
@@ -10129,6 +10133,7 @@ static const char* SlotInterface(int slot, int* aParent) {
     case SLOT_SVG_GRAPHICS_ELEMENT: *aParent = SLOT_SVG_ELEMENT; return "SVGGraphicsElement";
     case SLOT_SVG_A_ELEMENT: *aParent = SLOT_SVG_GRAPHICS_ELEMENT; return "SVGAElement";
     case SLOT_SVG_SVG_ELEMENT: *aParent = SLOT_SVG_GRAPHICS_ELEMENT; return "SVGSVGElement";
+    case SLOT_SVG_SCRIPT_ELEMENT: *aParent = SLOT_SVG_ELEMENT; return "SVGScriptElement";
     case SLOT_CHARACTER_DATA: *aParent = SLOT_NODE; return "CharacterData";
     case SLOT_TEXT: *aParent = SLOT_CHARACTER_DATA; return "Text";
     case SLOT_COMMENT: *aParent = SLOT_CHARACTER_DATA; return "Comment";
