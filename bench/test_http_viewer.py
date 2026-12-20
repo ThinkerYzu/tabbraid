@@ -1630,6 +1630,29 @@ class Runtime(unittest.TestCase):
                 if url.path == "/nav-start":
                     send(200, (HERE / "http-viewer" / "nav-start.html").read_bytes(),
                          extra=[("Set-Cookie", "strict=1; SameSite=Strict; Path=/"), ("Set-Cookie", "lax=1; SameSite=Lax; Path=/")])
+                elif url.path == "/nav-session-start":
+                    other = f"http://localhost:{runtime.server2.server_port}"
+                    send(200, ("""<!doctype html><button id="go">Continue</button><script>
+                    document.querySelector("#go").onclick = async () => {
+                      const target = "%s";
+                      const response = await fetch(target + "/nav-session-create",
+                        {method: "POST", credentials: "include"});
+                      if (response.ok) location.href = target + "/nav-session-next#/?" +
+                        new URLSearchParams({state: "a+b/c="});
+                    };
+                    </script>""" % other).encode())
+                elif url.path == "/nav-session-create":
+                    send(200, extra=[("Access-Control-Allow-Origin", f"http://localhost:{runtime.server.server_port}"),
+                                     ("Access-Control-Allow-Credentials", "true"),
+                                     ("Set-Cookie", "sid=fresh; Path=/; HttpOnly; SameSite=Strict")])
+                elif url.path == "/nav-session-next":
+                    send(200, b"""<!doctype html><p id="state">waiting</p><script>
+                    fetch("/nav-session-check", {method: "POST", body: location.hash}).then(() => {
+                      document.querySelector("#state").textContent = "done";
+                    });
+                    </script>""")
+                elif url.path == "/nav-session-check":
+                    send(200)
                 elif url.path == "/nav-echo":
                     page = (HERE / "http-viewer" / "nav-echo.html").read_text().replace("@PORT@", str(runtime.server.server_port))
                     page = page.replace("@ENCTYPE@", query.get("enctype", ["application/x-www-form-urlencoded"])[0])
@@ -2143,8 +2166,8 @@ class Runtime(unittest.TestCase):
         self.link_listener, self.link_port, self.link_accepts = None, 0, []
         if self._testMethodName == "test_browser_cross_origin_media":
             page = "xsite-media.html"
-        if self._testMethodName in ("test_cross_origin_frames", "test_browser_cross_origin_frames"):
-            page = "xsite.html"
+        if self._testMethodName in ("test_cross_origin_frames", "test_browser_cross_origin_frames", "test_navigation_session_handoff"):
+            page = "nav-session-start" if self._testMethodName == "test_navigation_session_handoff" else "xsite.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName == "test_frame_form_submission":
@@ -7663,6 +7686,20 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["exit"],0,result)
         self.assertEqual(result["js_errors"],0,result)
         self.assertFalse(result["unsupported_ops"],result)
+
+    def test_navigation_session_handoff(self):
+        # Same site, different origins. The destination runtime must retain the
+        # credentialed response cookie and see the fragment only in script.
+        session, seq, elements = self.document()
+        self.send_input(session, seq, elements["go"])
+        self.navigated(session)
+        self.until(lambda: self.text(self.document()[2]["state"]) == "done")
+        requests = [r for r in self.nav_requests if r["path"].startswith("/nav-session-")]
+        self.assertEqual([r["path"] for r in requests], [
+            "/nav-session-start", "/nav-session-create", "/nav-session-next", "/nav-session-check"])
+        for request in requests[2:]:
+            self.assertIn("sid=fresh", (request["Cookie"] or "").split("; "))
+        self.assertEqual(requests[-1]["body"], "#/?state=a%2Bb%2Fc%3D")
 
     def test_navigation_first_document_request(self):
         # (task 59fba) the viewer's first document goes out as a load the browser starts, as a typed
