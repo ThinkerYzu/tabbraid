@@ -70,7 +70,15 @@ fn trim(stores: &store::Stores, net: &mut fetch::Net, jobs: &mut fetch_jobs::Job
     Value::Null
 }
 
+mod origins;
+
 fn main() {
+    origins::install();
+    if std::env::args().nth(1).as_deref() == Some("--check-browser-origins") {
+        if !origins::restricted() { std::process::exit(2); }
+        println!("https-origins-v1");
+        return;
+    }
     webgl::prefer_software();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--site") {

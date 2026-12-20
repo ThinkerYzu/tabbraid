@@ -400,3 +400,41 @@ frame.src = new URL("/?transport=parent", viewer);
 #### Connect the app backend
 
 For each viewer relay, the app backend opens an upstream connection to `ws://127.0.0.1:8765/api/ws?token=…` and supplies `Origin: http://127.0.0.1:8765`. Open it from a backend that can reach the loopback service, such as a process on the same machine. Authenticate the app's own connection and associate its relay with that viewer. Carry requests and replies independently so input can reach the service while a poll is waiting. Close the upstream when the app removes the viewer or ends its relay. Use a separate upstream per active relay so request IDs and outstanding polls stay scoped to that viewer. TabBraid continues to serve one active viewer per service.
+
+## Restricted browser sessions
+
+TobbyInbox should build a JSON array from the execution's authorized origins and
+use the same trusted executable and array for both commands.
+
+```sh
+origins='["https://example.com","https://assets.example.com:8443"]'
+tabbraid --check-browser-origins --browser-origins "$origins"
+tabbraid --browser-origins "$origins" --profile "$(mktemp -d)" https://example.com/
+```
+
+Require exit zero and exactly `https-origins-v1` on stdout from the probe.
+The launcher repeats the check against its bundled API binary before startup.
+On missing support, timeout, invalid configuration or launch failure, refuse
+browser calls and keep non-browser operations available. Never retry without
+the flag. An empty array denies all network destinations. Omitting the flag
+starts an ordinary browser.
+
+Use a new private directory per execution, terminate the viewer and discard the
+profile afterwards. A populated profile is rejected. Existing tabs, sessions,
+workers and credentials cannot be adopted. Keep the viewer token private and
+bind calls to this session and its pinned actions. The host must still validate
+the selected tab, frame, document and origin before evaluation.
+
+Supply exact HTTPS origins without credentials, paths, trailing slash, query,
+fragment or wildcards. URL parsing normalizes host names and default port 443.
+Every API process inherits the fixed list before serving requests. The fetch
+loop checks each destination before cache lookup, preflight or network access,
+including redirects, top-level and popup navigations, frames, workers, scripts,
+XHR, images and media. Display resources always use the viewer proxy and its
+restrictive frame CSP. Both WS and WSS are disabled, even on approved hosts.
+This mode grants no non-HTTPS fetches. Local synthetic documents do not grant
+network access. The policy covers TabBraid, not external browsers or programs.
+Do not forward links to an external opener.
+
+After building the release binaries, run `python3 tools/test_browser_origins.py`
+with OpenSSL installed to check the launcher and loopback TLS boundary.

@@ -895,6 +895,9 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
     // (and the Referer its last hop sent: the new document's document.referrer)
     let mut sent_referrer: Option<String>;
     loop {
+        if !crate::origins::permits(&r.url) {
+            return Err(network("blocked by session origin policy"));
+        }
         // the document's policies over this URL, before anything goes out (each redirect's too):
         // CSP's connect-src for fetch and XHR (nsCSPService, its upgrade allowance), then
         // upgrade-insecure-requests (nsHttpChannel), then mixed content (nsMixedContentBlocker)

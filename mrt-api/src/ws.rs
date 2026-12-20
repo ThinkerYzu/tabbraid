@@ -231,6 +231,9 @@ impl Sockets {
     /// `open`: the constructor's checks, then the connection's thread started and its first event
     /// awaited, holding neither lock while it waits
     fn open(req: &Value, net: &Network, sockets: &Mutex<Sockets>, stores: &Mutex<Stores>, client: (String, String), owner: Option<&str>) -> Result<Value, String> {
+        if crate::origins::restricted() {
+            return Ok(throws("SecurityError", SECURITY_ERR));
+        }
         let s = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("");
         // WebSocket::ConstructorCommon: the protocol list first
         let protocols: Vec<String> = req.get("protocols").and_then(Value::as_array).into_iter().flatten().map(|p| p.as_str().unwrap_or("").to_string()).collect();

@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
@@ -99,7 +100,24 @@ def main():
     mcp.add_argument('--mcp-stdio', dest='mcp', action='store_const', const='--mcp-stdio',
                      help='serve MCP on stdin/stdout until the client disconnects; the URL is optional. '
                           'Needs Python 3.11+ and the packages in tools/requirements-mcp.txt')
+    parser.add_argument('--browser-origins', metavar='JSON', help='restrict a fresh profile to an array of exact HTTPS origins')
+    parser.add_argument('--check-browser-origins', action='store_true', help='validate the policy and print the supported version without launching')
     args = parser.parse_args()
+    if args.check_browser_origins and args.browser_origins is None:
+        parser.error('--check-browser-origins requires --browser-origins')
+    if args.browser_origins is not None:
+        api = ROOT / 'mrt-api/target/release/mrt-api'
+        try:
+            probe = subprocess.run([api, '--check-browser-origins'], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, timeout=5,
+                                   env=dict(os.environ, API_HTTPS_ORIGINS=args.browser_origins))
+        except (OSError, subprocess.TimeoutExpired):
+            parser.error('browser origin enforcement unavailable')
+        if probe.returncode or probe.stdout != b'https-origins-v1\n':
+            parser.error('invalid browser origins or enforcement unavailable')
+        if args.check_browser_origins:
+            print('https-origins-v1')
+            return
     if args.frame_ad_expanded and args.frame_ad_rules is None:
         parser.error('--frame-ad-expanded needs --frame-ad-rules')
     if args.url is None and not args.mcp:
@@ -139,6 +157,8 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 parser.exit(1, f'Profile already in use: {profile}\nChoose another with --profile DIRECTORY.\n')
+            if args.browser_origins is not None and any(p.name != '.viewer.lock' for p in profile.iterdir()):
+                parser.error('restricted browser requires an empty profile')
             seed = profile / 'seed'
             seed.mkdir(mode=0o700, exist_ok=True)
             cache = xdg_home('XDG_CACHE_HOME', Path.home() / '.cache')
@@ -172,7 +192,9 @@ def main():
                     env['VIEWER_FRAME_AD_EXPANDED'] = '1'
             if policy_script is not None:
                 env['VIEWER_FRAME_POLICY_SCRIPT'] = str(policy_script)
-            if args.proxy_resources:
+            if args.browser_origins is not None:
+                env['API_HTTPS_ORIGINS'] = args.browser_origins
+            if args.proxy_resources or args.browser_origins is not None:
                 env['VIEWER_PROXY_RESOURCES'] = '1'
             output = sys.stderr if args.mcp == '--mcp-stdio' else sys.stdout
             print(f'Profile: {profile}', file=output, flush=True)
