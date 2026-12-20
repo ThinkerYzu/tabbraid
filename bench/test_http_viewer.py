@@ -2182,6 +2182,9 @@ class Runtime(unittest.TestCase):
             page = "webgl-anim.html"
         if self._testMethodName.startswith("test_direct_env"):
             page = "nav-env"
+        if self._testMethodName == "test_frame_document_referrer":
+            source = self.root
+            page = "refs.html?source#fragment"
         if self._testMethodName.startswith("test_frame_flood_"):
             page = "frame-flood.html"
         # (B201) a second server: another origin of the page's site (localhost on its own port)
@@ -2250,6 +2253,21 @@ class Runtime(unittest.TestCase):
         if self._testMethodName == "test_direct_media_long":
             page = "media-long.html"
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+        if self._testMethodName == "test_frame_document_referrer":
+            cross = f"http://127.0.0.1:{self.server.server_port}"
+            (source / "refs.html").write_text(f"""<!doctype html><p id=state>waiting</p>
+<script>
+const refs = {{}};
+onmessage = e => {{
+  refs[e.data[0]] = e.data[1];
+  if (Object.keys(refs).length === 3) document.getElementById("state").textContent = JSON.stringify(refs);
+}};
+</script>
+<iframe src="/child.html?same"></iframe>
+<iframe src="{cross}/child.html?cross"></iframe>
+<iframe referrerpolicy="no-referrer" src="{cross}/child.html?hidden"></iframe>""")
+            (source / "child.html").write_text(
+                '<script>parent.postMessage([location.search.slice(1), document.referrer], "*")</script>')
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         env = {k: v for k, v in os.environ.items()
@@ -2453,7 +2471,6 @@ class Runtime(unittest.TestCase):
                         self.proc.kill()
                         self.proc.wait()
             self.proc.stdout.close()
-        self.stderr.close()
         self.server.shutdown()
         self.server.server_close()
         if self.server2:
@@ -3193,6 +3210,13 @@ class Runtime(unittest.TestCase):
             times.sort()
             print("WEBGL_COMPARE " + json.dumps({"route": route, "values": values, "batches": viewer["webgl_native"],
                                                  "rtt_p50_ms": statistics.median(times) if times else None}, sort_keys=True))
+
+    def test_frame_document_referrer(self):
+        session, batches = self.snapshot()
+        _, elements = self.collect(session, lambda e: self.text(e.get("state", {"c": []})).startswith("{"), batches, limit=30)
+        origin = f"http://localhost:{self.server.server_port}/"
+        self.assertEqual(json.loads(self.text(elements["state"])),
+                         {"same": origin + "refs.html?source", "cross": origin, "hidden": ""})
 
     def direct_env_run(self):
         """Task 3ff29: load nav-env (page, worker, frame runtime), attach a second viewer session,

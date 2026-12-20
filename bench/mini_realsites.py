@@ -2492,7 +2492,7 @@ class Frames:
         rt.secure, rt.isolated = bool(secure), bool(isolated)
         rt.ckpt_partition = f"{site or origin}^{self.page.site or site or origin}"
         # its browsing context's name, from its embedder (B390)
-        rt.navigation = {"name": str(req.get("name") or "")}
+        rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
         self.runtimes.append(rt)
@@ -2561,7 +2561,7 @@ class Frames:
         origin, secure, isolated = document_global(url, doc["ok"].get("headers"))
         self.context_loaded.add(cid)
         self.context_owner[cid] = (rt, origin)
-        return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
+        return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "referrer": doc["ok"].get("referrer") or "", "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
     def open_standalone(self, parent, req):
@@ -2654,7 +2654,7 @@ class Frames:
         rt.ancestor = bool(ancestor) and frame_site == site
         rt.frames.append((fid, url))
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
-        rt.navigation = {"name": str(req.get("name") or "")}
+        rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
         # (task f07c5) the frame is an ad's, by its embedder's rule: its own frames are held too
         # (task 85de4: and the scripted policy's facts say so)
         if (FRAME_AD_EXPANDED or FRAME_POLICY_SCRIPT) and isinstance(req.get("adFrame"), str) and req["adFrame"]:
@@ -4342,7 +4342,8 @@ def run(name, url, app=None):
             under the page's top-level site; `frame_site` None for a window of `rt`'s own site."""
             fetch_req = {"op": "fetch", "navigate": True, "frame": True, "url": req["url"], "method": "GET", "headers": [], "body": None, "bytes": True,
                          "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or rt.url or "",
-                         "referrerPolicy": req.get("referrerPolicy") or "", "initiatorSite": api_site(rt), "cache": "default",
+                         "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
+                         "initiatorSite": api_site(rt), "cache": "default",
                          **({"ancestor": True} if ancestor else {})}
             if rt.doc:
                 fetch_req["doc"] = rt.doc

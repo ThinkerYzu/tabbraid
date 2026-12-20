@@ -703,7 +703,8 @@
     __mrtWindows(17, host);
   });
   // (a navigated document's: the referrer its request sent, mini_realsites.py's env `navigation`)
-  if (!isWorker) getter(Document.prototype, "referrer", () => (!isFrameWindow && env.navigation && env.navigation.referrer) || "");
+  let documentReferrer = (!isFrameWindow && env.navigation && env.navigation.referrer) || "";
+  if (!isWorker) getter(Document.prototype, "referrer", () => documentReferrer);
   let readyState = "loading";
   if (!isWorker) getter(Document.prototype, "readyState", () => readyState);
 
@@ -14210,7 +14211,8 @@
     },
     // a frame's window after its document changed (prelude.js's loadFrame): the document's URL
     // (about:srcdoc, or the src resolved against the parent's), and readyState back to loading
-    frameNavigated(url) {
+    frameNavigated(url, referrer = "") {
+      documentReferrer = referrer;
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
       pageURL = new URL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
@@ -14570,6 +14572,7 @@
     const win = el.ownerDocument && el.ownerDocument.defaultView;
     if (win && win.__mrt && win.__mrt.frameLoadRequest) win.__mrt.frameLoadRequest(el);
   }
+  const framePolicy = el => ({ referrerPolicy: (el.getAttribute("referrerpolicy") || "").toLowerCase(), metaReferrer: docMetaReferrer() });
   const loadFrameDocument = global.__mrt.loadFrame;
   global.__mrt.loadFrame = (el, html, url, unblock = () => {}) => {
     // a new document for the element: its document in another runtime, and any not yet opened, are
@@ -14607,7 +14610,7 @@
       let r;
       try {
         // as bytes: the runtime decodes them as the document's type and encoding say (B282)
-        r = bridge("fetch", { url: abs, method: "GET", bytes: true, headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]] });
+        r = bridge("fetch", { url: abs, method: "GET", navigate: true, frame: true, ...framePolicy(el), bytes: true, headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]] });
       } catch (e) { unblock(); return; }
       // the document keeps the fragment it was asked for, which Response.url never has (Gecko's
       // HttpBaseChannel::PropagateReferenceIfNeeded, across redirects too; GAPS D71)
@@ -14620,7 +14623,7 @@
       // the parent's encoding is the fallback of a same-origin response's (TryParentCharset)
       let sameOrigin = false;
       try { sameOrigin = new URL(docURL).origin === global.origin; } catch (e) {}
-      afterNetwork(r, () => loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin));
+      afterNetwork(r, () => loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer));
       return;
     }
     loadFrameDocument(el, html, url, unblock);
@@ -14900,7 +14903,7 @@
     // (the size of its context's <iframe> in the bridge tab; the window's own comes from the layout)
     const width = parseInt(el.getAttribute("width"), 10) || 300, height = parseInt(el.getAttribute("height"), 10) || 150;
     let r;
-    try { r = bridge("frameContext", { url, width, height, origin: global.origin, referrer: document.URL }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameContext", { url, width, height, ...framePolicy(el), origin: global.origin, referrer: document.URL }); } catch (e) { unblock(); return; }
     if (!r || r.loaded === false) { unblock(); return; }
     const before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
@@ -14910,7 +14913,7 @@
     // the browsing context keeps its name
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
-    win.__mrt.frameNavigated(r.url);
+    win.__mrt.frameNavigated(r.url, r.referrer);
     win.__mrt.runDocument(() => {
       el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
@@ -15312,7 +15315,7 @@
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
-    try { r = bridge("frameOpen", { url, width, height, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
     if (r.loaded === false) { unblock(); return; }
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);

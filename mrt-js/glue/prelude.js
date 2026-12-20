@@ -3790,12 +3790,12 @@
   // runtime decodes and makes into the document its type makes (B282).
   // `type`: the response's Content-Type (an XML MIME type makes an XML document); none for srcdoc.
   // `sameOrigin`: the response is same-origin with the frame's parent document.
-  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false) {
+  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false, referrer = "") {
     if (html === null) { unblock(); return; }
     const doc = __mrtWindows(WINDOWS.navigate, el, html, type, url, sameOrigin);
     const win = el.contentWindow;
     if (!doc || !win) { unblock(); return; }
-    win.__mrt.frameNavigated(url);
+    win.__mrt.frameNavigated(url, referrer);
     win.__mrt.runDocument(() => {
       imageDocumentSized(doc);
       el.dispatchEvent(trustEvent(new Event("load")));
