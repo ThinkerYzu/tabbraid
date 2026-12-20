@@ -1913,7 +1913,12 @@
     }
   }
   global.__mrt.defineEventHandlers(XMLHttpRequest.prototype, ["onreadystatechange"]);
-  objectAssign(XMLHttpRequest, { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 });
+  const xhrStates = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
+  for (const [name, value] of objectEntries(xhrStates)) {
+    for (const target of [XMLHttpRequest, XMLHttpRequest.prototype]) {
+      defineOwn(target, name, { __proto__: null, value, enumerable: true });
+    }
+  }
   for (const C of [XMLHttpRequestEventTarget, XMLHttpRequestUpload, XMLHttpRequest]) {
     defineOwn(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
     define(global, C.name, C);

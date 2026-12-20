@@ -48,10 +48,18 @@ console.log("ENVIRONMENT " + JSON.stringify({ua: navigator.userAgent, language: 
   document.cookie = "test=api; Path=/";
   const body = await (await fetch("source.js")).text();
   const xhr = new XMLHttpRequest();
+  const states = ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"];
+  const constants = states.every((name, value) =>
+    xhr[name] === value && !Object.hasOwn(xhr, name) &&
+    [XMLHttpRequest, XMLHttpRequest.prototype].every(target => {
+      const d = Object.getOwnPropertyDescriptor(target, name);
+      return d && d.value === value && d.enumerable && !d.writable && !d.configurable;
+    }));
   xhr.open("GET", "source.js");
   xhr.onload = () => console.log("NETWORK " + JSON.stringify([
     window.externalScript, body.includes("externalScript"), xhr.status,
-    document.cookie.includes("test=api")]));
+    document.cookie.includes("test=api"), constants,
+    xhr.readyState === xhr.DONE && xhr.status >= 200 && xhr.status < 300]));
   xhr.send();
 })();
 </script>''')
@@ -271,7 +279,7 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         result, data = self.run_page("network")
         self.assert_standalone(result, data)
         log = (self.root / "logs" / "network.log").read_text()
-        self.assertIn('NETWORK ["loaded",true,200,true]', log)
+        self.assertIn('NETWORK ["loaded",true,200,true,true,true]', log)
         self.assertGreaterEqual(data["api_process"]["calls"]["fetch"], 4)
 
     def test_fetch_preserves_response_bytes(self):
