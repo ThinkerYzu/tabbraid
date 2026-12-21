@@ -1586,7 +1586,9 @@ static void SerializeHTML(uint32_t node, std::string& out, bool skipNoscript) {
       return;
     }
     case 8: out += "<!--" + TextData(node) + "-->"; return;
-    case 7: out += "<?" + NameOf(node) + " " + TextData(node) + ">"; return;
+    // (a PI ends with "?>", as Firefox 162's nsContentUtils::SerializeNodeToMarkup writes it;
+    // the space is written even when the data is empty)
+    case 7: out += "<?" + NameOf(node) + " " + TextData(node) + "?>"; return;
     case 10: out += "<!DOCTYPE " + NameOf(node) + ">"; return;
     default:
       for (uint32_t c = FirstChild(node); c; c = NextSibling(c)) SerializeHTML(c, out, skipNoscript);
