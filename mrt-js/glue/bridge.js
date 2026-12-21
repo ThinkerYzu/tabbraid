@@ -8969,7 +8969,9 @@
   // when it has none or the click was canceled
   const clickOutcome = new WeakMap();
   const ownDispatch = isWorker ? null : EventTarget.prototype.dispatchEvent;
-  const ownFocus = isWorker ? null : Element.prototype.focus;
+  // (a label's control is a labelable HTML element; focus() is HTMLElement's own member, not
+  // Element's, since task ff330: GAPS B454)
+  const ownFocus = isWorker ? null : HTMLElement.prototype.focus;
   function clickDispatch(event) {
     const target = this == null ? global : this;
     if (!(event instanceof Event) || !clickActivates(target, event)) return ownDispatch.call(target, event);
