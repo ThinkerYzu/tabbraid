@@ -608,6 +608,27 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertTrue(lines, log[-2000:])
         self.assertEqual(lines[-1], BASE_HREF_LOADS)
 
+    def test_image_layout(self):
+        """Task af346 (B459), Fidelity's misplaced cards: layout gives a loaded, loading or broken image the
+        size Firefox 162 gives it (image-layout.firefox.json, the log of compare_bridge.py image-layout).
+        The heights of boxes with a line of text around the image depend on the machine's font: compared
+        there only."""
+        for name in ("image-layout.html", "images-size.png", "images-bad.png", "images-b.png"):
+            self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("image-layout")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "image-layout.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        steady = lambda log: [re.sub(r" (box|seen|host) \S+", "", line) for line in log]
+        want = json.loads((HERE / "bridge-cases/image-layout.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(steady(lines[-1]), steady(want))
+        # (these boxes hold no text)
+        boxes = lambda log: [line for line in log if re.match(r"(block|flex\w*|grow|grid\w*|float|abs) load ", line)]
+        self.assertGreater(len(boxes(want)), 7)
+        self.assertEqual(boxes(lines[-1]), boxes(want))
+
     def test_svg_geometry(self):
         """Task 12c1f (B456), Fidelity's empty Balance chart: getBBox, the SVG text lengths, SVG's font
         attributes and font-size rounding, as Firefox 162 gives them (svg-geometry.firefox.json, the log of

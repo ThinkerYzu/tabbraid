@@ -4184,6 +4184,17 @@ NATIVE(Global_mrtSetFormState) {
   return true;
 }
 
+// __mrtSetImageState(img, status, width, height): bridge.js tells layout what became of the element's
+// current image request (mrt_dom_set_image_state).
+NATIVE(Global_mrtSetImageState) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t status = 0, width = 0, height = 0;
+  if (!JS::ToUint32(cx, args.get(1), &status) || !JS::ToUint32(cx, args.get(2), &width) || !JS::ToUint32(cx, args.get(3), &height)) return false;
+  if (uint32_t id = NodeOf(args.get(0))) mrt_dom_set_image_state(tJs->host, id, status, width, height);
+  args.rval().setUndefined();
+  return true;
+}
+
 // Element::HasAttributes: whether the element has any attribute.
 NATIVE(Element_hasAttributes) {
   THIS_NODE;
@@ -8147,6 +8158,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtSetTarget", Global_mrtSetTarget, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFormState", Global_mrtFormState, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetFormState", Global_mrtSetFormState, 3, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtSetImageState", Global_mrtSetImageState, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtParseFragment", Global_mrtParseFragment, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCEReactions", Global_mrtCEReactions, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtLink", Global_mrtLink, 2, 0) ||

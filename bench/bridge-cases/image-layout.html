@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>The size of images in layout (GAPS B459)</title>
+<!-- images-size.png is 130x108. Each case has its own query, as a loaded URL is in the image cache. -->
+<style>body { margin: 0; width: 417px; font: 16px/22px monospace } .f { display: flex } .g { display: grid } #late { display: none }</style>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root");
+// (half pixels: 166.15 is a tie at one decimal)
+const r = v => Math.round(v * 2) / 2, size = e => { const b = e.getBoundingClientRect(); return r(b.width) + "x" + r(b.height); };
+const IMG = "images-size.png", BAD = "images-bad.png";
+let n = 0;
+const src = (file = IMG) => `src="${file}?${++n}"`;
+const cases = {
+  inline: `<div>x<img ${src()}>y</div>`, alt: `<div><img alt="Two coins" ${src()}></div>`, block: `<div><img style="display:block" ${src()}></div>`,
+  flex: `<div class=f><img alt="Two coins" ${src()}></div>`, flexcol: `<div class=f style="flex-direction:column"><img ${src()}></div>`,
+  flexcenter: `<div class=f style="flex-direction:column;align-items:center"><img ${src()}></div>`, shrink: `<div class=f style="width:100px"><img ${src()}><span>abcdefghij</span></div>`,
+  shrink0: `<div class=f style="width:100px"><img style="min-width:0" ${src()}></div>`, grow: `<div class=f><img style="flex:1" ${src()}></div>`,
+  grid: `<div class=g style="grid-template-columns:200px"><img ${src()}></div>`, gridstretch: `<div class=g style="grid-template-columns:200px"><img style="justify-self:stretch" ${src()}></div>`,
+  widthattr: `<div><img width=65 ${src()}></div>`, heightattr: `<div><img height=54 ${src()}></div>`, bothattr: `<div><img width=30 height=20 ${src()}></div>`,
+  maxw: `<div style="width:65px"><img style="max-width:100%;height:auto" ${src()}></div>`, maxwattr: `<div style="width:65px"><img width=130 height=108 style="max-width:100%;height:auto" ${src()}></div>`,
+  pct: `<div><img style="width:50%" ${src()}></div>`, minh: `<div><img style="min-height:216px" ${src()}></div>`, maxh: `<div><img style="max-height:54px" ${src()}></div>`,
+  border: `<div><img style="border:2px solid;padding:3px" ${src()}></div>`, borderbox: `<div><img style="box-sizing:border-box;width:60px;padding:5px" ${src()}></div>`,
+  ratio: `<div><img style="aspect-ratio:2;width:100px" ${src()}></div>`, ratioauto: `<div><img style="aspect-ratio:auto 2;width:65px" ${src()}></div>`,
+  float: `<div style="display:flow-root"><img style="float:left" ${src()}></div>`, abs: `<div style="position:relative;height:120px"><img style="position:absolute;left:0;right:0" ${src()}></div>`,
+  fit: `<div style="width:fit-content"><img ${src()}></div>`, inlineblock: `<div style="display:inline-block"><img ${src()}></div>`,
+  table: `<table cellpadding=0 cellspacing=0><tr><td><img ${src()}></table>`, contain: `<div><img style="contain:size" ${src()}></div>`,
+  baseline: `<div style="font-size:40px;line-height:50px">x<img style="vertical-align:middle" ${src()}></div>`,
+  none: `<div><img style="display:none" ${src()}></div>`, nosrc: `<div><img></div>`, nosrcattr: `<div><img width=50 height=20 style="height:auto"></div>`, emptysrc: `<div><img src=""></div>`,
+  bad: `<div><img ${src(BAD)}></div>`, badempty: `<div><img alt="" ${src(BAD)}></div>`, badattr: `<div><img width=60 ${src(BAD)}></div>`, badratio: `<div><img width=60 height=30 style="height:auto" ${src(BAD)}></div>`,
+  badalt: `<div><img alt="Two coins" ${src(BAD)}></div>`,
+};
+const done = [], seen = {};
+for (const k in cases) {
+  const d = document.createElement("div"); d.id = k; d.innerHTML = cases[k]; root.append(d);
+  const img = d.querySelector("img"), wrap = d.firstElementChild;
+  // (before the load; an alt text's size is the machine's font's, so only whether there is one)
+  L.push(`${k} loading ${size(img)} box ${size(wrap)} idl ${img.width}x${img.height}`);
+  const heights = [];
+  new ResizeObserver(es => heights.push(r(es[0].contentRect.height))).observe(wrap);
+  if (!img.getAttribute("src")) continue;
+  done.push(new Promise(ok => {
+    const at = e => { const now = size(img); setTimeout(() => { seen[k] = `${k} ${e.type} ${k === "badalt" ? "text " + (img.offsetWidth > 60) : now + " later " + size(img) + " box " + size(wrap) + " idl " + img.width + "x" + img.height + " seen " + heights.at(-1)}`; ok(); }, 100); };
+    img.onload = img.onerror = at;
+  }));
+}
+const wait = img => new Promise(ok => { img.onload = img.onerror = () => ok(); });
+const frame = () => new Promise(ok => requestAnimationFrame(() => setTimeout(ok)));
+(async () => {
+  await Promise.all(done);
+  for (const k in cases) if (seen[k]) L.push(seen[k]);
+  // changes of a loaded image
+  const box = document.createElement("div"); root.append(box);
+  const img = document.createElement("img"); box.append(img);
+  L.push("made " + size(img));
+  img.src = IMG + "?1"; L.push("cached at once " + size(img)); await wait(img);
+  img.src = "images-b.png?new"; L.push("next loading " + size(img)); await wait(img); L.push("next loaded " + size(img) + " box " + size(box));
+  img.src = BAD + "?new"; L.push("bad loading " + size(img)); await wait(img); L.push("bad failed " + size(img));
+  img.src = IMG + "?2"; await wait(img); L.push("good again " + size(img));
+  img.alt = "Two coins"; L.push("alt set " + size(img));
+  img.width = 65; L.push("width set " + size(img) + " " + img.width + "x" + img.height); img.removeAttribute("width");
+  img.removeAttribute("alt"); img.removeAttribute("src"); await frame(); L.push("src removed " + size(img));
+  // loaded outside the document or hidden, then shown
+  const out = new Image(); out.src = IMG + "?out"; L.push("detached loading " + out.width + "x" + out.height); await wait(out); L.push("detached " + out.width + "x" + out.height);
+  box.append(out); L.push("inserted " + size(out)); out.style.display = "none"; L.push("hidden " + size(out) + " " + out.width + "x" + out.height); out.style.display = ""; L.push("shown " + size(out));
+  const moved = document.createElement("div"); moved.className = "f"; moved.append(out); root.append(moved); L.push("moved " + size(out));
+  const shadow = document.createElement("div"); root.append(shadow); shadow.attachShadow({ mode: "open" }).innerHTML = `<img src="${IMG}?shadow">`;
+  const inner = shadow.shadowRoot.firstChild; await wait(inner); L.push("shadow " + size(inner) + " host " + size(shadow));
+  const frameEl = document.createElement("iframe"); frameEl.srcdoc = `<!DOCTYPE html><body style="margin:0"><img src="${IMG}?frame">`; root.append(frameEl);
+  await new Promise(ok => frameEl.onload = ok); L.push("frame " + size(frameEl.contentDocument.images[0]) + " page " + frameEl.contentDocument.documentElement.scrollHeight);
+  L.push("end");
+})();
+</script>

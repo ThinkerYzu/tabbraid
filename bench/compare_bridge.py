@@ -221,6 +221,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   base-href-loads  where a document with a <base href> to another directory fetches from (GAPS B440, task
                 c6e96, Fidelity's empty portfolio page): scripts before and after the <base>, modules,
                 import(), stylesheets, a preload, images, script-inserted ones, fetch() and a changed <base>
+  image-layout  the size of images in layout (GAPS B459, task af346, Fidelity's misplaced cards): while loading, loaded
+                and broken, in blocks, flex, grid, tables, floats, with ratios and limits; img.width and height;
+                ResizeObserver; src, alt and attribute changes; shadow trees and frames
   svg-geometry  SVG geometry for script (GAPS B456, task 12c1f, Fidelity's empty Balance chart): getBBox of every
                 shape, of text, groups, transforms, <use> and nested <svg>; the text lengths; font sizes and heights
   frame-loading  when frames load (task 9bf5c, the lazy-loading baseline): parser-created frames of this origin,

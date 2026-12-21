@@ -3,10 +3,12 @@
 
 pub mod encoding;
 mod forms;
+mod images;
 pub mod loaded;
 mod sink;
 mod xml;
 pub use forms::*;
+pub use images::ImageState;
 pub use sink::{DocumentParser, ParserObserver};
 pub use xml::XmlParser;
 
@@ -368,6 +370,9 @@ pub struct Dom {
     /// dirty value's emptiness, checkedness, a custom error, option selectedness). Only elements with
     /// a bit set have an entry. Page state, kept through hibernation.
     pub form_state: HashMap<NodeId, u16>,
+    /// The `<img>` elements that have an image request, with what layout needs of it (images.rs). Page
+    /// state, kept through hibernation.
+    pub image_states: HashMap<NodeId, ImageState>,
     /// Each document's character encoding other than UTF-8 (`Document::mCharacterSet`): a document
     /// decoded from a response in another (loaded.rs, B282). Page state, kept through hibernation.
     pub document_encodings: HashMap<NodeId, &'static encoding_rs::Encoding>,
@@ -545,6 +550,7 @@ impl Dom {
             manual_slot_nodes: HashMap::new(),
             manual_slot_of: HashMap::new(),
             form_state: HashMap::new(),
+            image_states: HashMap::new(),
             document_encodings: HashMap::new(),
             document_content_types: HashMap::new(),
             template_owners: HashMap::new(),
@@ -2410,6 +2416,16 @@ impl Dom {
             u32s(&mut out, doc);
             u32s(&mut out, owner);
         }
+        // images' states (format 14): count, then element, status, width and height
+        let mut images: Vec<_> = self.image_states.iter().collect();
+        images.sort_by_key(|&(&e, _)| e);
+        u32s(&mut out, images.len() as u32);
+        for (&e, &state) in images {
+            let (status, width, height) = state.parts();
+            for v in [e, status, width, height] {
+                u32s(&mut out, v);
+            }
+        }
         out
     }
 
@@ -2576,6 +2592,15 @@ impl Dom {
                 return None;
             }
         }
+        let nimages = r.u32()? as usize;
+        let mut image_states = HashMap::with_capacity(nimages.min(1 << 16));
+        for _ in 0..nimages {
+            let (e, status, width, height) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+            let state = ImageState::from_parts(status, width, height)?;
+            if e as usize >= nn || nodes[e as usize].kind != Kind::Element || image_states.insert(e, state).is_some() {
+                return None;
+            }
+        }
         // an owner is its own owner
         if template_owners.values().any(|o| template_owners.get(o) != Some(o)) {
             return None;
@@ -2646,7 +2671,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, document_encodings, document_content_types, template_owners })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, image_states, document_encodings, document_content_types, template_owners })
     }
 
     // ---- inspection ----
@@ -2748,7 +2773,8 @@ impl Dom {
                 + self.doctype_ids.values().map(|(p, s)| p.len() + s.len() + 48).sum::<usize>()
                 + self.manual_slot_nodes.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
                 + self.manual_slot_of.capacity() * 9
-                + self.form_state.capacity() * 7,
+                + self.form_state.capacity() * 7
+                + self.image_states.capacity() * 17,
         }
     }
 }
@@ -2763,7 +2789,7 @@ fn ops_bytes(ops: &Vec<RuleOp>) -> usize {
 }
 
 /// The first bytes of a saved DOM (`Dom::to_bytes`): a name and a format version.
-const SAVE_MAGIC: &[u8; 8] = b"MRTDOM13";
+const SAVE_MAGIC: &[u8; 8] = b"MRTDOM14";
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -3432,6 +3458,23 @@ mod tests {
         let mut bytes = d.to_bytes();
         let n = bytes.len();
         bytes[n - 4..].copy_from_slice(&(1u32 << 12).to_le_bytes());
+        assert!(Dom::from_bytes(&bytes).is_none());
+    }
+
+    // task af346 (B459): the images' states are saved with the page; an unknown status is refused
+    #[test]
+    fn image_states_are_saved() {
+        let mut d = Dom::parse("<img><img><img><img>");
+        let imgs: Vec<NodeId> = (0..d.nodes.len() as NodeId).filter(|&n| d.node(n).kind == Kind::Element && d.tag(n) == "img").collect();
+        for (&e, s) in imgs.iter().zip([ImageState::Loading, ImageState::Broken, ImageState::Loading, ImageState::Loaded { width: 130, height: 108 }]) {
+            assert!(d.set_image_state(e, Some(s)) && !d.set_image_state(e, Some(s)));
+        }
+        assert!(d.set_image_state(imgs[0], None) && !d.set_image_state(imgs[0], None));
+        let mut bytes = d.to_bytes();
+        let back = Dom::from_bytes(&bytes).expect("restores");
+        assert_eq!((back.image_states.len(), &back.image_states), (3, &d.image_states));
+        let status = bytes.len() - 12;
+        bytes[status..status + 4].copy_from_slice(&9u32.to_le_bytes());
         assert!(Dom::from_bytes(&bytes).is_none());
     }
 

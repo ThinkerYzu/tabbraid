@@ -2021,6 +2021,10 @@ impl nsIFrame {
             // Button always behaves as a replaced element.
             return true;
         }
+        // ADAPTER: the leaf block that stands for an nsImageFrame (nsImageFrame.rs)
+        if self.Type() == LayoutFrameType::Block && self.GetProperty(nsImageFrameDataProperty()).is_some() {
+            return true;
+        }
         false
     }
 
@@ -2348,6 +2352,10 @@ impl nsIFrame {
         if let Some(svgData) = self.GetProperty(SVGOuterSVGDataProperty()) {
             return SVGOuterSVGFrame_GetIntrinsicRatio(&svgData);
         }
+        // Gecko: layout/generic/nsImageFrame.h nsImageFrame::GetIntrinsicRatio (see nsImageFrame.rs)
+        if let Some(imageData) = self.GetProperty(nsImageFrameDataProperty()) {
+            return nsImageFrame::GetIntrinsicRatio(*self, &imageData);
+        }
         match self.Type() {
             LayoutFrameType::HTMLVideo => nsVideoFrame::from_frame(*self).GetIntrinsicRatio(),
             LayoutFrameType::SubDocument => nsSubDocumentFrame::from_frame(*self).GetIntrinsicRatio(),
@@ -2427,6 +2435,10 @@ impl nsIFrame {
         // ADAPTER: the leaf block of an <svg> element (no frame class, see SVGOuterSVGFrame.rs).
         if let Some(svgData) = self.GetProperty(SVGOuterSVGDataProperty()) {
             return SVGOuterSVGFrame_IntrinsicISize(*self, &svgData, aInput, aType);
+        }
+        // Gecko: layout/generic/nsImageFrame.cpp nsImageFrame::IntrinsicISize (see nsImageFrame.rs)
+        if let Some(imageData) = self.GetProperty(nsImageFrameDataProperty()) {
+            return nsImageFrame::IntrinsicISize(*self, &imageData);
         }
         match self.Type() {
             // The base nsIFrame::IntrinsicISize: nsInlineFrame (and the other inline containers),
@@ -2723,6 +2735,10 @@ impl nsIFrame {
         // ADAPTER: the leaf block of an <svg> element (no frame class, see SVGOuterSVGFrame.rs).
         if let Some(svgData) = self.GetProperty(SVGOuterSVGDataProperty()) {
             return SVGOuterSVGFrame_ComputeSize(*self, &svgData, aSizingInput, aWM, aCBSize, aAvailableISize, aMargin, aBorderPadding, aSizeOverrides, aFlags);
+        }
+        // Gecko: layout/generic/nsImageFrame.cpp nsImageFrame::ComputeSize (see nsImageFrame.rs)
+        if let Some(imageData) = self.GetProperty(nsImageFrameDataProperty()) {
+            return nsImageFrame::ComputeSize(*self, &imageData, aSizingInput, aWM, aCBSize, aMargin, aBorderPadding, aSizeOverrides, aFlags);
         }
         match self.Type() {
             // Gecko: layout/generic/nsInlineFrame.cpp nsInlineFrame::ComputeSize

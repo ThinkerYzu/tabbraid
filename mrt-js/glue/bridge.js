@@ -11051,6 +11051,15 @@
       settleDecodes(st, "Invalid image request.");
     }
   };
+  // Layout sizes the image by its current request (mrt-layout's nsImageFrame.rs, GAPS B459): told after
+  // each change of it, before the load event. A queued task without a request counts as loading
+  // (mPendingImageLoadTask); a request for an empty URL is none (LoadImage's empty URI).
+  const setImageState = global.__mrtSetImageState;
+  const tellImageLayout = el => {
+    const st = imageStates.get(el), c = st && st.current;
+    if (c && c.url) setImageState(el, c.status === "loaded" ? 2 : c.status === "broken" ? 3 : 1, c.width, c.height);
+    else setImageState(el, st && st.task && !c ? 1 : 0, 0, 0);
+  };
   const imageSource = el => {
     if (el.hasAttribute("srcset") || (el.parentNode && el.parentNode.localName === "picture")) return undefined;
     if ((el.getAttribute("loading") || "").toLowerCase() === "lazy") return undefined;
@@ -11066,6 +11075,9 @@
   // ([url, crossorigin, referrerpolicy], taken by the next mirror flush; the top window's only)
   const viewerPreloads = [];
   function runImageTask(el, force) {
+    try { loadImageTask(el, force); } finally { tellImageLayout(el); }
+  }
+  function loadImageTask(el, force) {
     const st = imageState(el);
     st.task = false;
     st.force = false;
@@ -11141,6 +11153,7 @@
       st.pending = null;
       makeCurrent(st, request);
     }
+    tellImageLayout(el);
     el.dispatchEvent(trustEvent(new Event(request.status === "loaded" ? "load" : "error")));
     if (st.current === request) settleDecodes(st, request.status === "loaded" ? null : "Invalid encoded image data.");
   }
@@ -11156,6 +11169,7 @@
     st.force = st.force || force;
     if (st.task) return;
     st.task = true;
+    tellImageLayout(el);
     // the queued task delays the document's load until it runs (ImageLoadTask's BlockOnload), so a
     // frame's load cannot fire before its images start loading
     const unblock = blockOnload("image task");
@@ -11177,8 +11191,9 @@
     // current one ended; without a current one, true unless the image is lazy
     LZ(HTMLImageElement.prototype, "complete", "getter");
     LZ(HTMLImageElement.prototype, "currentSrc", "getter");
-    // HTMLImageElement::Width and Height when the image is not rendered (GetWidthHeightForImage):
-    // the attribute, else the image's size; the setters set the attribute
+    // HTMLImageElement::Width and Height (nsImageLoadingContent::GetWidthHeightForImage): the content
+    // box of a rendered image, rounded; else the attribute, else the image's size. The setters set the
+    // attribute.
     for (const name of ["width", "height"]) LZ(HTMLImageElement.prototype, name, "accessor");
     // nsImageLoadingContent::QueueDecodeAsync and DecodeAsync: in a microtask, the current request's
     // (a pending one does not count); rejected when the current request changes URL before it ends
@@ -11198,6 +11213,9 @@
       def("HTMLImageElement", "currentSrc", function () { const c = current(this); return c && c.url || ""; });
       for (const [name, natural] of [["width", "naturalWidth"], ["height", "naturalHeight"]]) {
             def("HTMLImageElement", name, function () {
+              const box = this.isConnected ? __mrtResizeBoxes([this], true) : [0];
+              // (an image that shows its alt text is an inline box, which has no content box there)
+              if (box[0]) return box[1] === 0 && box[2] === 0 ? this[name === "width" ? "offsetWidth" : "offsetHeight"] : mathRound(box[name === "width" ? 9 : 10]);
               const v = /^\s*\+?(\d+)/.exec(this.getAttribute(name) || "");
               return v ? mathMin(+v[1], 0x7fffffff) : this[natural];
             }, function (v) { writeAttribute(this, name, String(Number(v) >>> 0)); });

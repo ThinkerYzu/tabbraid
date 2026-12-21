@@ -2643,6 +2643,22 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     h.changed();
 }
 
+/// An `<img>`'s image state for layout (mrt-dom's images.rs): `status` 0 no request, 1 loading, 2 loaded
+/// with its natural size, 3 broken. bridge.js calls it whenever the element's current request changes;
+/// the element is reframed, as its frame's class and size follow (nsImageFrame's NotifyNewCurrentRequest
+/// and OnSizeAvailable, and the BROKEN state's reframe).
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_set_image_state(h: *mut c_void, id: u32, status: u32, width: u32, height: u32) {
+    let h = unsafe { host(h) };
+    if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
+        return;
+    }
+    if h.dom.set_image_state(id, mrt_style::mrt_dom::ImageState::from_parts(status, width, height)) {
+        h.frame_op(id, FrameOp::Reframe(id));
+        h.changed();
+    }
+}
+
 /// Element `id`'s form state (`FORM_*`), its constraint validation as bits for bridge.js: the
 /// `FORM_*` bits, then 1 << 16 when it is a candidate for constraint validation (`willValidate`)
 /// and 1 << 17 when its value is missing (`validity.valueMissing`). -1 for a node that is not an

@@ -2301,7 +2301,8 @@ impl nsCSSFrameConstructor {
         }
 
         // sImgData(NS_NewImageFrame)
-        Some(&sReplacedStubData)
+        static sImgData: FrameConstructionData = FrameConstructionData::new__FrameFullConstructor(nsCSSFrameConstructor::ConstructImage, FCDATA_ADAPTER_LEAF);
+        Some(&sImgData)
     }
 
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::FindDetailsData
@@ -6638,6 +6639,24 @@ impl nsCSSFrameConstructor {
         newFrame
     }
 
+    // Gecko: layout/generic/nsImageFrame.cpp NS_NewImageFrame, as FindImgData uses it
+    // ADAPTER: the leaf block of ConstructReplacedFrameStub, which also gets what
+    // sizes it (nsImageFrameData, nsImageFrame.rs).
+    fn ConstructImage(&mut self, aState: &mut nsFrameConstructorState, aItem: &mut FrameConstructionItem, aParentFrame: Option<nsIFrame>, aDisplay: &nsStyleDisplay, aFrameList: &mut nsFrameList) -> nsIFrame {
+        let data = nsImageFrameData::ForElement(self, aItem.mContent, &aItem.mComputedStyle);
+        let newFrame = self.ConstructReplacedFrameStub(aState, aItem, aParentFrame, aDisplay, aFrameList);
+        newFrame.SetProperty(nsImageFrameDataProperty(), data);
+        newFrame
+    }
+
+    // Gecko: dom/base/nsImageLoadingContent.h, the element's current request (mrt-dom's images.rs)
+    pub fn GetImageState(&self, aContent: ContentId) -> Option<mrt_style::mrt_dom::ImageState> {
+        if aContent >= kGeneratedContentBase {
+            return None;
+        }
+        self.sd().tree.dom.image_state(aContent)
+    }
+
     // Gecko: layout/svg/SVGOuterSVGFrame.cpp NS_NewSVGOuterSVGFrame, as FindSVGData uses it
     // ADAPTER: the leaf block of ConstructReplacedFrameStub, which also gets the `width`, `height` and
     // `viewBox` of the element as SVGOuterSVGData (SVGOuterSVGFrame.rs sizes the frame from it). The
@@ -6993,13 +7012,17 @@ pub fn nsCSSFrameConstructor_CreateContinuingFrame(aFrame: nsIFrame, aParentFram
 mod tests {
     use super::*;
     use crate::driver::*;
-    use mrt_style::mrt_dom::Dom;
+    use mrt_style::mrt_dom::{Dom, ImageState, Kind, NodeId};
 
     const PX: i32 = 60;
 
     // Parses, styles and lays `html` out at 1000 x 800 CSS px. The frame tree is this test thread's.
     fn layout(html: &str) -> (PageLayout, std::collections::BTreeMap<String, usize>) {
-        let mut sd = StyleDom::new(Dom::parse(html), (1000.0, 800.0));
+        layout_dom(Dom::parse(html))
+    }
+
+    fn layout_dom(dom: Dom) -> (PageLayout, std::collections::BTreeMap<String, usize>) {
+        let mut sd = StyleDom::new(dom, (1000.0, 800.0));
         sd.resolve();
         // the frames read their content from the DOM (see nsIContent)
         let sd = KeepDocumentAlive(sd);
@@ -7580,7 +7603,7 @@ mod tests {
 
     #[test]
     fn a_replaced_element_is_a_leaf_block_of_the_size_of_its_attributes() {
-        // NOT PORTED: images. The width and height attributes reach the frame as CSS.
+        // An image without a request. The width and height attributes reach the frame as CSS.
         let html = format!("{BODY}<img style='display:block' width=30 height=20 src=x.png><p style='margin:0;line-height:10px'>x</p></body></html>");
         let (result, counts) = layout(&html);
         assert_eq!(result.RootElementHeightInCSSPixels(), Some(30.0));
@@ -7592,8 +7615,8 @@ mod tests {
 
     #[test]
     fn a_broken_image_with_alt_text_is_an_inline_with_the_text() {
-        // HTML rendering, nsImageFrame::ImageFrameTypeFor: the mini runtime loads no images, so every
-        // <img> is broken, and a broken <img> with non-empty alt text gets no image frame: it is an
+        // HTML rendering, nsImageFrame::ImageFrameTypeFor: an <img> without a request (nothing loads
+        // here) is broken, and a broken <img> with non-empty alt text gets no image frame: it is an
         // inline whose ::before holds the alt text (html.css: `img::before { content: -moz-alt-content }`).
         let html = format!("{BODY}<p style='margin:0;font:16px sans-serif;line-height:20px'>x<img alt='hello' width=300 height=200 src=x.png>y</p></body></html>");
         let (result, counts) = layout(&html);
@@ -7614,6 +7637,29 @@ mod tests {
             let img = find_first(result.mRootElementFrame.unwrap(), "img").unwrap();
             assert!(img.IsLeaf(), "alt {alt:?}");
             assert_eq!(result.RootElementHeightInCSSPixels(), Some(20.0));
+        }
+    }
+
+    #[test]
+    fn a_loaded_image_has_its_natural_size() {
+        // nsImageFrame: the natural size and ratio of the current request's image, alt text or not; a
+        // failed one without alt text the size of its icon; one still loading none.
+        let size = |style: &str, state: Option<ImageState>| {
+            let html = format!("{BODY}<img id=i style='display:block;{style}' alt='' src=x.png></body></html>");
+            let mut dom = Dom::parse(&html);
+            let img = (0..dom.nodes.len() as NodeId).find(|&n| dom.node(n).kind == Kind::Element && dom.tag(n) == "img").unwrap();
+            dom.set_image_state(img, state);
+            let (result, _) = layout_dom(dom);
+            let size = find_first(result.mRootElementFrame.unwrap(), "img").unwrap().GetSize();
+            (size.width / PX, size.height / PX)
+        };
+        let loaded = Some(ImageState::Loaded { width: 130, height: 108 });
+        assert_eq!(size("", loaded), (130, 108));
+        assert_eq!(size("width:65px", loaded), (65, 54));
+        assert_eq!(size("max-height:54px", loaded), (65, 54));
+        assert_eq!(size("contain:size", loaded), (0, 0));
+        for state in [None, Some(ImageState::Loading), Some(ImageState::Broken)] {
+            assert_eq!(size("", state), (0, 0), "{state:?}");
         }
     }
 

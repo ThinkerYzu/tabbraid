@@ -466,6 +466,10 @@ impl nsIFrame {
         if let Some(svgData) = self.GetProperty(SVGOuterSVGDataProperty()) {
             return SVGOuterSVGFrame_GetIntrinsicSize(&svgData);
         }
+        // Gecko: layout/generic/nsImageFrame.h nsImageFrame::GetIntrinsicSize (see nsImageFrame.rs)
+        if let Some(imageData) = self.GetProperty(nsImageFrameDataProperty()) {
+            return nsImageFrame::GetIntrinsicSize(*self, &imageData);
+        }
         match self.Type() {
             LayoutFrameType::HTMLVideo => nsVideoFrame::from_frame(*self).GetIntrinsicSize(),
             LayoutFrameType::SubDocument => nsSubDocumentFrame::from_frame(*self).GetIntrinsicSize(),
