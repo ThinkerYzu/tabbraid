@@ -1692,6 +1692,18 @@ class Runtime(unittest.TestCase):
                         "location.replace(" + json.dumps(target) + ");" +
                         "let count=0;document.getElementById('increment').onclick=()=>{document.getElementById('count').textContent=String(++count)};" +
                         "</script>").encode())
+                elif url.path == "/nav-early":
+                    # (GAPS B444) location.href set with no user activation by an inline script
+                    # while the document parses, by its load handler, or in a task after its load;
+                    # a GET form submitted by an inline script while the document parses (the
+                    # scripts of the Firefox side, tools/location-before-load-e08bf.py)
+                    at = query.get("at", ["parse"])[0]
+                    go = "location.href = '/nav-echo?step=early-" + at + "';"
+                    run = {"parse": go, "load": "onload = () => { " + go + " };",
+                           "late": "onload = () => setTimeout(() => { " + go + " }, 0);",
+                           "form": "document.getElementById('f').submit();"}[at]
+                    form = "<form id=f action=/nav-echo><input type=hidden name=step value=early-form></form>" if at == "form" else ""
+                    send(200, ("<!doctype html><p id=state>early</p>" + form + "<script>" + run + "</script>").encode())
                 elif url.path == "/nav-empty":
                     # Opened from the load event, once the parser is done: a document.open() from
                     # the inline script itself is a no-op (an active parser running a script,
@@ -2234,8 +2246,8 @@ request.onsuccess = async () => {
             # activation, which Firefox 164 allows only when the top, the frame and the destination
             # are of one site (framebusting intervention, bug 2095354); its button's click navigates.
             # The unactivated try runs 500 ms after the frame's load, once the top has loaded (as
-            # Schwab's redirect, after a login request): Firefox makes a navigation of a document
-            # that has not completely loaded a replace, which the runtime does not (GAPS B444).
+            # Schwab's redirect, after a login request); `atload` (tests *_at_load, GAPS B444) runs
+            # it in the frame's load handler, while the top has not completely loaded: a replace.
             # `back` is the destination's origin (the top's by default; `xsite`: 127.0.0.1 on the
             # top's port); `report`, a URL the frame beacons its state to
             # (tools/frame-top-navigation-058f4.py). `late` (tests *_late, task b9351): no unactivated
@@ -2247,18 +2259,19 @@ const q = new URLSearchParams(location.search);
 const child = q.get("p2") ? `http://localhost:${q.get("p2")}` : `http://127.0.0.1:${location.port}`;
 const report = q.get("report") ? `&report=${encodeURIComponent(q.get("report"))}` : "";
 const back = q.get("back") === "xsite" ? `http://127.0.0.1:${location.port}` : location.origin;
-const late = q.get("late") ? "&late=1" : "";
-f.src = `${child}/frame-top-child.html?mode=${q.get("mode")}&back=${encodeURIComponent(back)}${report}${late}`;
+const late = q.get("late") ? "&late=1" : "", atload = q.get("atload") ? "&atload=1" : "";
+f.src = `${child}/frame-top-child.html?mode=${q.get("mode")}&back=${encodeURIComponent(back)}${report}${late}${atload}`;
 </script>""")
             (source / "frame-top-child.html").write_text("""<!doctype html><p id=s>idle</p><button id=go>Log in</button><script>
 const q = new URLSearchParams(location.search), mode = q.get("mode"), s = document.getElementById("s");
 const to = q.get("back") + "/nav-echo?step=frametop-" + mode;
 const navigate = () => { if (mode === "replace") window.top.location.replace(to); else window.top.location.href = to; };
-if (!q.get("late")) onload = () => setTimeout(() => {
+const unactivated = () => {
   window.top.location.href = "javascript:'<pre id=info>{\\"href\\":\\"javascript ran\\"}</pre>'";
   try { navigate(); s.textContent = "unactivated navigated"; } catch (e) { s.textContent = "unactivated " + e.name; }
   if (q.get("report")) navigator.sendBeacon(q.get("report"), s.textContent);
-}, 500);
+};
+if (!q.get("late")) onload = q.get("atload") ? unactivated : () => setTimeout(unactivated, 500);
 document.getElementById("go").onclick = q.get("late") ? async () => {
   s.textContent = "spinning";
   await fetch("/nav-slow-login", {method: "POST", body: "id"});
@@ -2273,6 +2286,8 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
                     page += "&back=xsite"
                 if self._testMethodName.endswith("_late"):
                     page += "&late=1"
+                if self._testMethodName.endswith("_at_load"):
+                    page += "&atload=1"
             else:
                 page = "frame-top.html?mode=replace"
         if self._testMethodName == "test_browser_cross_origin_media":
@@ -3359,6 +3374,28 @@ onmessage = e => {{
         self.assertEqual(info["href"], f"http://localhost:{port}/nav-echo?step=frametop-href")
         self.assertEqual((info["referrer"], info["length"]), (f"http://localhost:{port2}/", 2))
         self.assertEqual(request["Referer"], f"http://localhost:{port2}/")
+
+    def test_frame_top_navigation_same_site_at_load(self):
+        """GAPS B444 (task e08bf): as _same_site, from the frame's load handler, when the top has
+        not completely loaded (its load waits for the frame's): the navigation replaces the top's
+        history entry, history.length 1, as Firefox 164 (test-data/results/058f4/
+        firefox164-at-load.txt)"""
+        port, port2 = self.server.server_port, self.server2.server_port
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            try:
+                el = self.document()[2]
+            except HTTPError as e:
+                e.close()
+                el = {}
+            if "info" in el:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail("the top did not navigate; driver log: " + (self.root / "driver.log").read_text()[-3000:])
+        info = self.info(el)
+        self.assertEqual(info["href"], f"http://localhost:{port}/nav-echo?step=frametop-href")
+        self.assertEqual((info["referrer"], info["length"]), (f"http://localhost:{port2}/", 1))
 
     def test_frame_top_navigation_same_site_to_cross_site(self):
         """GAPS B443 (tasks ae8ce, 058f4): the same-site frame sets top.location.href to a URL of
@@ -7983,6 +8020,38 @@ onmessage = e => {{
                           r["Upgrade-Insecure-Requests"], r["Referer"], r["Origin"]),
                          ("document", "navigate", "none", "?1", "1", None, None))
         self.assertTrue(r["Accept"].startswith("text/html"))
+
+    def location_early(self, at):
+        """GAPS B444 (task e08bf): from nav-start, follow the link to /nav-early?at=`at`, whose
+        script sets location.href with no user activation; return the destination's info"""
+        local = f"http://localhost:{self.server.server_port}"
+        session, seq, elements = self.document()
+        self.send_input(session, seq, elements["early" if at == "parse" else "early-" + at])
+        final = local + "/nav-echo?step=early-" + at
+        self.until(lambda: self.call("runtimes")[0]["url"] == final)
+        info = self.info(self.document()[2])
+        self.assertEqual((info["href"], info["referrer"]), (final, local + "/nav-early?at=" + at))
+        return info
+
+    def test_navigation_location_while_parsing_replaces(self):
+        """GAPS B444: an inline script sets location.href while its document parses, before it
+        has completely loaded: a replace, as Firefox's MaybeConvertToReplaceLoad makes it
+        (nav-start, then the destination: history.length 2)"""
+        self.assertEqual(self.location_early("parse")["length"], 2)
+
+    def test_navigation_location_at_load_replaces(self):
+        """GAPS B444: the load handler sets location.href; the document completes its load only
+        after the load event (Document::mIsCompletelyLoaded): a replace, history.length 2"""
+        self.assertEqual(self.location_early("load")["length"], 2)
+
+    def test_navigation_form_while_parsing_replaces(self):
+        """GAPS B444: an inline script submits a GET form into its own window while the document
+        parses: a replace (nsDocShell::GetLoadTypeForFormSubmission), history.length 2"""
+        self.assertEqual(self.location_early("form")["length"], 2)
+
+    def test_navigation_location_after_load_pushes(self):
+        """GAPS B444: set in a task after the load event, the navigation is a push: length 3"""
+        self.assertEqual(self.location_early("late")["length"], 3)
 
     def test_navigation_startup_redirects(self):
         local = f"http://localhost:{self.server.server_port}"

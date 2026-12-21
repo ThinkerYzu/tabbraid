@@ -3606,7 +3606,8 @@ class Frames:
         if req["op"] == "frameNavigate":
             # a frame's script set its embedder's location (its top as the frame runtime has it,
             # GAPS B443): the window that opened the frame navigates, as a task. The URL is resolved
-            # and the referrer is the frame's document. A location change of a frame of this runtime
+            # and the referrer is the frame's document; `activated`, whether the frame's script had
+            # user activation (unactivated, it is a replace while the top loads, GAPS B444). A location change of a frame of this runtime
             # is not made yet (GAPS B52).
             if req.get("to") == "parent":
                 sender = req.get("frame") if req.get("frame") is not None else rt.id
@@ -3614,7 +3615,8 @@ class Frames:
                 if target and not target.done and isinstance(req.get("url"), str):
                     target.queue.append({"kind": "navigate", "from": sender, "url": req["url"],
                                          "referrer": req.get("referrer") if isinstance(req.get("referrer"), str) else "",
-                                         "replace": bool(req.get("replace")), "time": rt.time})
+                                         "replace": bool(req.get("replace")), "activated": bool(req.get("activated")),
+                                         "time": rt.time})
             return {"ok": None}
         if req["op"] == "frameLoaded":
             fid = req.get("frame") if req.get("frame") is not None else rt.id

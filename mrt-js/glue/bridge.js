@@ -639,24 +639,24 @@
   if (!isWorker) define(global, "Location", Location);
   const location = brand(objectSetPrototypeOf({
     get href() { return pageURL.href; },
-    set href(v) { navigateTo(String(v), {}); },
+    set href(v) { navigateTo(String(v), { location: true }); },
     get origin() { return pageURL.origin; },
     get protocol() { return pageURL.protocol; },
-    set protocol(v) { navigateTo(withPart("protocol", v), {}); },
+    set protocol(v) { navigateTo(withPart("protocol", v), { location: true }); },
     get host() { return pageURL.host; },
-    set host(v) { navigateTo(withPart("host", v), {}); },
+    set host(v) { navigateTo(withPart("host", v), { location: true }); },
     get hostname() { return pageURL.hostname; },
-    set hostname(v) { navigateTo(withPart("hostname", v), {}); },
+    set hostname(v) { navigateTo(withPart("hostname", v), { location: true }); },
     get port() { return pageURL.port; },
-    set port(v) { navigateTo(withPart("port", v), {}); },
+    set port(v) { navigateTo(withPart("port", v), { location: true }); },
     get pathname() { return pageURL.pathname; },
-    set pathname(v) { navigateTo(withPart("pathname", v), {}); },
+    set pathname(v) { navigateTo(withPart("pathname", v), { location: true }); },
     get search() { return pageURL.search; },
-    set search(v) { navigateTo(withPart("search", v), {}); },
+    set search(v) { navigateTo(withPart("search", v), { location: true }); },
     get hash() { return pageURL.hash; },
     // (Location::SetHash: a fragment navigation, also to the same fragment)
-    set hash(h) { h = String(h); navigateTo(pageURL.href.replace(/#.*$/s, "") + "#" + (h.startsWith("#") ? h.slice(1) : h), {}); },
-    assign(u) { navigateTo(String(u), {}); },
+    set hash(h) { h = String(h); navigateTo(pageURL.href.replace(/#.*$/s, "") + "#" + (h.startsWith("#") ? h.slice(1) : h), { location: true }); },
+    assign(u) { navigateTo(String(u), { location: true }); },
     replace(u) { navigateTo(String(u), { replace: true }); },
     reload() { navigateTo(pageURL.href, { replace: true, reload: true }); },
     toString() { return pageURL.href; },
@@ -726,6 +726,13 @@
   // last unblocking (Document::UnblockOnload posts DoUnblockOnload). A new document in the window
   // (a frame navigated) starts again; the old one's unblockings then do nothing.
   let onloadBlockCount = 0, loadArmed = false, loadFired = false, onLoaded = null, loadGeneration = 0;
+  // (true while fireLoad runs the readystatechange to complete and the load event: the document is
+  // not yet completely loaded then, Document::mIsCompletelyLoaded, set after LoadComplete's events)
+  let loadDispatching = false;
+  // whether the document has completely loaded (HTML's "completely loaded"; GAPS B444): a script's
+  // Location navigation without user activation, or a form submitted in this window, before then
+  // is a replace (nsDocShell.cpp MaybeConvertToReplaceLoad and GetLoadTypeForFormSubmission)
+  const completelyLoaded = () => readyState === "complete" && !loadDispatching;
   // what blocks it now, by what it is (__mrt.onloadBlockers, for looking into a site)
   const onloadBlockers = new Set();
   // the unblocking of what started after the load event: nothing (task 9f3f1: capture.js knows it by
@@ -750,8 +757,11 @@
     if (loadFired || !loadArmed || onloadBlockCount !== 0) return;
     scrollInitialFragment();
     loadFired = true;
-    global.__mrt.setReadyState("complete");
-    global.__mrt.fireWindowLoad();
+    loadDispatching = true;
+    try {
+      global.__mrt.setReadyState("complete");
+      global.__mrt.fireWindowLoad();
+    } finally { loadDispatching = false; }
     const then = onLoaded;
     onLoaded = null;
     if (then) then();
@@ -8438,7 +8448,9 @@
     try { bridge("navigate", { url, refused: why }); } catch (e) {}
   }
   // navigate(): `opts` {replace, reload, traverse, method, body, contentType, target, noReferrer,
-  // referrerPolicy, user, link} (link: from a hyperlink, whose bad URL is ignored, not thrown)
+  // referrerPolicy, user, link, location, activated, form} (link: from a hyperlink, whose bad URL is
+  // ignored, not thrown; location: a Location member's, whose caller had user activation if
+  // `activated`, this window's own when it is not given; form: a form's submission)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, and a GET of another document that
     // its frame element loads (B427); no reload, traversal or POST: GAPS B52)
@@ -8481,6 +8493,15 @@
       openAuxiliary(url.href, rawTarget, opts);
       return;
     }
+    // a push made a replace while the document has not completely loaded (GAPS B444): a Location
+    // navigation whose caller has no transient user activation (LocationBase::Navigate's
+    // NeedsCompletelyLoadedDocument, MaybeConvertToReplaceLoad), a form submitted into this window
+    // (GetLoadTypeForFormSubmission); not a hyperlink
+    if (!opts.replace && !opts.reload && opts.traverse === undefined && !completelyLoaded()) {
+      const activated = opts.activated ?? (navigation.input > 0 || clockNow() - navigation.activatedAt < 5000);
+      const ownWindow = !rawTarget || target === "_self" || (!isFrameWindow && (target === "_top" || target === "_parent"));
+      if ((opts.location && !activated) || (opts.form && ownWindow)) opts = objectAssign({}, opts, { replace: true });
+    }
     const noFragment = h => h.replace(/#.*$/s, "");
     if (!opts.reload && opts.traverse === undefined && (opts.method || "GET") === "GET" && url.href.includes("#") &&
         noFragment(url.href) === noFragment(pageURL.href)) {
@@ -8513,10 +8534,10 @@
   // (HTML's navigate, step "javascript: URL and initiator origin not same origin-domain").
   // navigationSource is the other window's side: its base and referrer.
   if (!isWorker) {
-    global.__mrt.navigateFromElsewhere = (url, referrer, replace) => {
+    global.__mrt.navigateFromElsewhere = (url, referrer, replace, activated) => {
       url = String(url);
       if (/^\s*javascript:/i.test(url)) return;
-      navigateTo(url, { referrer: String(referrer ?? ""), replace: !!replace });
+      navigateTo(url, { referrer: String(referrer ?? ""), replace: !!replace, location: true, activated: !!activated });
     };
     global.__mrt.navigationSource = () => ({ base: documentBase(), referrer: referrerURL(), origin: global.origin,
       activated: navigation.input > 0 || clockNow() - navigation.activatedAt < 5000 });
@@ -9012,7 +9033,7 @@
     try { url = new URL(resolve(action, documentBase())); } catch (e) { return; }
     if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
     const rel = (form.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
-    const common = { target, user, noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
+    const common = { target, user, form: true, noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
     // (a javascript: action runs its script, with no entries: HTML's "navigate to the action URL")
     if (url.protocol === "javascript:") return navigateTo(url.href, common);
     if (url.protocol !== "http:" && url.protocol !== "https:") return refuseNavigation(url.href, "form action scheme " + url.protocol);
@@ -14764,7 +14785,7 @@
       mrt.reportFramebusting();
       throw new DOMException("The operation is insecure.", "SecurityError");
     }
-    return { url, referrer: source.referrer };
+    return { url, referrer: source.referrer, activated: !!source.activated };
   }
   // Firefox 164's same-site exemption: the top's origin and the caller's are each of `url`'s site
   // (BasePrincipal::IsSameSite on both documents' principals; an opaque origin has no site)
@@ -14803,7 +14824,7 @@
     // another runtime, so of another site: no same-site exemption)
     const navigate = (u, caller, replace) => {
       const nav = navigationFrom(caller, u, remoteTarget === "parent" ? null : false);
-      if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace });
+      if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace, activated: nav.activated });
     };
     const location = crossOriginLocation(navigate);
     const remoteProxy = new Proxy(objectCreate(null), {
@@ -15106,7 +15127,7 @@
     const navigate = (u, caller, replace) => {
       const top = viewedWindow.__mrt.isTopWindow();
       const nav = navigationFrom(caller, u, top ? viewedWindow.__mrt.navigationSource().origin : false);
-      if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace);
+      if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated);
     };
     const location = crossOriginLocation(navigate);
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
@@ -15455,7 +15476,7 @@
   // sender's WindowProxy; a frame runtime's load fires its frame element's load event
   function deliverFrameMessage(m) {
     // (a frame of another runtime set this window's location: its frame's top, GAPS B443)
-    if (m.kind === "navigate") { global.__mrt.navigateFromElsewhere(m.url, m.referrer, m.replace); return; }
+    if (m.kind === "navigate") { global.__mrt.navigateFromElsewhere(m.url, m.referrer, m.replace, m.activated); return; }
     if (m.kind === "load" || m.kind === "gone") {
       const el = crossFrames.get(m.from);
       if (el && m.kind === "load") el.dispatchEvent(trustEvent(new Event("load")));

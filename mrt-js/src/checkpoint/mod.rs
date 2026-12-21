@@ -503,6 +503,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js readyState", "save"),
     ("bridge.js loadArmed", "save"),
     ("bridge.js loadFired", "save"),
+    // (true only inside fireLoad's dispatch, never between tasks; GAPS B444)
+    ("bridge.js loadDispatching", "save"),
     // (prelude.js's tables shared by all windows, reached first from bridge.js's `shared`)
     ("bridge.js shared.brands", "brands"),
     ("bridge.js shared.interfaceOfPrototype", "rebuild"),
