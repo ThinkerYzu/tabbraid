@@ -2539,6 +2539,9 @@
     ran.add(el);
     const type = (el.getAttribute("type") || "").trim().toLowerCase();
     if (!CLASSIC.has(type)) { scripts.not_js++; return; }
+    // a window whose script was stopped runs no other, and fetches none (ScriptLoader's
+    // ProcessScriptElement asks IsScriptEnabled first; GAPS B460)
+    if (__mrtScriptsBlocked()) return;
     if (type === "module") {
       const r = global.__mrt.runModuleScript(el);
       if (r === 1) scripts.module_fetch_failed++;
@@ -7208,8 +7211,7 @@
         st.active = [];
         st.skipped = false;
         global.__mrt.enterCallback();
-        try { st.callback.call(observer, entries, observer); }
-        catch (e) { __mrtReportException(st.callback, e, "uncaught exception in a ResizeObserver:"); }
+        global.__mrt.invokeReporting(st.callback, st.callback, observer, [entries, observer], "uncaught exception in a ResizeObserver:");
         global.__mrt.leaveCallback();
       }
       return shallowest;
@@ -7473,8 +7475,7 @@
         const entries = st.queued;
         st.queued = [];
         global.__mrt.enterCallback();
-        try { st.callback.call(observer, entries, observer); }
-        catch (e) { __mrtReportException(st.callback, e, "uncaught exception in an IntersectionObserver:"); }
+        global.__mrt.invokeReporting(st.callback, st.callback, observer, [entries, observer], "uncaught exception in an IntersectionObserver:");
         global.__mrt.leaveCallback();
       }
     }
@@ -9710,7 +9711,7 @@
         let value, threw = false;
         global.__mrt.enterCallback();
         try {
-          value = webTaskCallback.call(undefined);
+          value = global.__mrt.invokeRethrowing(webTaskCallback, undefined, []);
         } catch (e) {
           threw = true;
           value = e;
@@ -16418,6 +16419,8 @@
         return true;
       },
       workerClosed: () => closing,
+      // the C++ layer's CloseStoppedWorker: a script of this worker was stopped (GAPS B460)
+      closeWorker: closeScope,
       // worker.rs's Memory command: the missing-API log, most read first
       workerMissingAPIs: () => jsonStringify([...missing].sort((a, b) => b[1] - a[1])),
       // an uncaught exception of a module (the C++ layer's ReportModuleException in a worker)

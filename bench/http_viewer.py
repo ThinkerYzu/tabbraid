@@ -646,16 +646,21 @@ class Viewer:
         with self.lock:
             return [dict(window) for window in self.windows.values() if window["state"] in ("opening", "ready")]
 
-    def slow_script(self, fid, ms):
+    def slow_script(self, fid, ms, worker=False):
         """Runtime `fid`'s page script has run for `ms` (its SlowScriptInterrupt asks each second from
         the limit on): whether to end it. A stopping session ends it; an attached viewer's user is
-        asked, and it goes on until they say so; with no viewer it ends after UNATTENDED_SCRIPT_S."""
+        asked, and it goes on until they say so; with no viewer it ends after UNATTENDED_SCRIPT_S. The
+        document's other scripts are blocked with it, or the `worker` it ran in is closed, which a
+        notice says: a user who attaches later sees a page that no longer answers to its scripts."""
         with self.lock:
             self._expire()
             slow = self.slow_scripts.get(fid)
             if self.stop_requested or (slow and slow["stop"]) or (not self.session and ms >= UNATTENDED_SCRIPT_S * 1000):
                 self._script_ended(fid)
                 self.stats["scripts_stopped"] += 1
+                if not self.stop_requested:
+                    self._notice("A worker of this page was stopped" if worker else
+                                 "The scripts of " + ("this page" if fid is None else "a frame of this page") + " were stopped; they run again when it is loaded again")
                 return True
             if slow is None:
                 self.stats["slow_scripts"] += 1

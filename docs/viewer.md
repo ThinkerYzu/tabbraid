@@ -66,7 +66,11 @@ A page script that has run for 10 seconds (Firefox's `dom.max_script_run_time`; 
 - With a viewer attached, the status line says how long the script has been running and a **Stop script** button appears, before the first copy too. The script goes on until you press it. Firefox shows its notice only after you click or type; the viewer shows it at once.
 - With no viewer attached there is nobody to ask, so the script is ended after 30 seconds.
 
-Stopping ends that one script. The page's console gets Firefox's line, `Script terminated by timeout at:` with the stack, and the page's timers, listeners and promises go on. Firefox differs here: after its Stop button, no script of the page runs again.
+Stopping ends that script and, as in Firefox, every other script of the same document: its timers, listeners, promises and scripts still to load do not run again. The page stays on screen, its links, forms and scrolling work, and the status line says that its scripts were stopped. Load the page again, or go to another one, to run scripts again. The console gets Firefox's line, `Script terminated by timeout at:` with the stack.
+
+- Frames are separate: stopping a frame's script leaves the page around it running, and the other way round.
+- A stopped worker is closed, and its page goes on. Firefox has no such limit for workers.
+- `page.evaluate` still works on a stopped page.
 
 Ctrl+C, SIGTERM or closing the session ends a runtime whose script does not let it answer within 5 seconds; the report then says so instead of holding measurements. If the service itself is killed, its runtimes exit about 2 seconds later.
 

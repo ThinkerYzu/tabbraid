@@ -3425,7 +3425,7 @@ class Frames:
         if req.get("op") == "slowScript":
             # (GAPS B448) a page script past the limit asks each second whether to end; without the
             # HTTP viewer it goes on, as it always did
-            return {"ok": {"stop": bool(self.viewer) and not rt.told_stop and self.viewer.slow_script(rt.id, req["ms"])}}
+            return {"ok": {"stop": bool(self.viewer) and not rt.told_stop and self.viewer.slow_script(rt.id, req["ms"], bool(req.get("worker")))}}
         try:
             return self._handle(rt, req)
         except OSError as e:

@@ -17,6 +17,7 @@
 #include <js/ErrorReport.h>
 #include <js/Exception.h>
 #include <js/friend/ErrorMessages.h>
+#include <js/friend/MicroTask.h>
 #include <js/friend/WindowProxy.h>
 #include <js/GCAPI.h>
 #include <js/GCVector.h>
@@ -511,6 +512,12 @@ struct MrtJs {
   // watchdog thread reads it), and whether a script was just ended by it and is still unwinding.
   std::atomic<int64_t> taskStart{0};
   bool scriptStopped = false;
+  // The windows whose page code no longer runs, because a script of theirs was stopped (BlockScripts);
+  // `jobsPaused`: that happened since RunMicrotasks last looked, and the engine's job loop is paused.
+  std::vector<std::unique_ptr<JS::PersistentRootedObject>> blockedGlobals;
+  bool jobsPaused = false;
+  // a worker whose script was stopped: it runs nothing more and ends with its task (CloseStoppedWorker)
+  bool workerStopped = false;
   CustomElements ce;
   // Slots whose assigned nodes changed, waiting for their slotchange event (SlotChangeMicroTask).
   std::vector<uint32_t> signalSlots;
@@ -1746,11 +1753,134 @@ struct MOZ_RAII OutsideScript {
   int64_t mBegan;
 };
 
+// Whether the page code of window `aGlobal` is blocked (BlockScripts).
+static bool ScriptsBlocked(JSObject* aGlobal) {
+  return std::any_of(tJs->blockedGlobals.begin(), tJs->blockedGlobals.end(), [aGlobal](auto& g) { return g->get() == aGlobal; });
+}
+
+// Blocks the page code of the window whose script was just stopped, as Firefox does
+// (dom.global_stop_script, xpc::Scriptability::Block; GAPS B460).
+//
+// Without it a page that starts its endless loop from an interval hung again after each stop. The
+// block lasts until the window gets another document. What calls page code asks IsBlockedCallback
+// or ScriptsBlocked first, and the runtime's own functions go on, so links, forms, scrolling and
+// image loads still work. The page's other windows are not blocked. A worker, which Firefox's limit
+// does not cover, is closed instead when its task ends (CloseStoppedWorker).
+static void BlockScripts(JSContext* cx) {
+  MrtJs* js = tJs;
+  // (the engine's job loop asks nobody before a job: it stops after this one, and RunMicrotasks
+  // goes on with the rest)
+  js::StopDrainingJobQueue(cx);
+  js->jobsPaused = true;
+  if (js->worker) {
+    js->workerStopped = true;
+    return;
+  }
+  JSObject* global = JS::CurrentGlobalOrNull(cx);
+  if (!global || ScriptsBlocked(global)) return;
+  js->blockedGlobals.push_back(std::make_unique<JS::PersistentRootedObject>(cx, global));
+}
+
+// Whether `aCallback` (a function, or an object with a method to call) is page code of a blocked
+// window, so that it must not be called. The runtime's own functions and natives never are.
+static bool IsBlockedCallback(JSContext* cx, JSObject* aCallback) {
+  if (tJs->blockedGlobals.empty() || !aCallback) return false;
+  JS::RootedObject callback(cx, js::UncheckedUnwrap(aCallback));
+  while (JS_ObjectIsBoundFunction(callback)) callback = js::UncheckedUnwrap(JS_GetBoundFunctionTarget(callback));
+  if (JS_IsDeadWrapper(callback) || !ScriptsBlocked(JS::GetNonCCWObjectGlobal(callback))) return false;
+  if (!JS_ObjectIsFunction(callback)) return true;
+  JSAutoRealm ar(cx, callback);
+  JS::RootedFunction fun(cx, JS_GetObjectFunction(callback));
+  JSScript* script = JS_GetFunctionScript(cx, fun);
+  const char* filename = script ? JS_GetScriptFilename(script) : nullptr;
+  if (!filename || !strcmp(filename, "prelude.js") || !strcmp(filename, "bridge.js")) return false;
+  // (the driver's scripts and what they compile, "eval-before line 292 > Function": page.evaluate
+  // works on a stopped page, as Firefox's tools do)
+  for (const char* own : {"driver", "eval-before", "eval-after"}) {
+    size_t len = strlen(own);
+    if (!strncmp(filename, own, len) && (!filename[len] || filename[len] == ' ')) return false;
+  }
+  return true;
+}
+
+// Whether microtask `aJob` would run page code of a blocked window: a promise reaction's handler, the
+// async function it resumes, or a thenable's `then`.
+//
+// The engine has no API for a job's function, so this reads the reserved slots of its records:
+// PromiseReactionRecord and ThenableJob (js/src/builtin/Promise.cpp) and AbstractGeneratorObject's
+// callee (js/src/vm/GeneratorObject.h) at the pinned revision. A record of another shape runs.
+static bool IsBlockedJob(JSContext* cx, JSObject* aJob) {
+  JSObject* job = js::UncheckedUnwrap(aJob);
+  if (JS_IsDeadWrapper(job)) return false;
+  const JSClass* clasp = JS::GetClass(job);
+  JS::Value callback;
+  if (!strcmp(clasp->name, "ThenableJob") && JSCLASS_RESERVED_SLOTS(clasp) == 7) {
+    callback = JS::GetReservedSlot(job, 5);  // Then
+  } else if (!strcmp(clasp->name, "PromiseReactionRecord") && JSCLASS_RESERVED_SLOTS(clasp) == 11) {
+    const JS::Value flagsValue = JS::GetReservedSlot(job, 9);  // Flags
+    const int32_t flags = flagsValue.isInt32() ? flagsValue.toInt32() : 0;
+    if (flags & (0x8 | 0x10)) {  // REACTION_FLAG_ASYNC_FUNCTION, REACTION_FLAG_ASYNC_GENERATOR
+      const JS::Value generator = JS::GetReservedSlot(job, 10);
+      if (generator.isObject()) callback = JS::GetReservedSlot(js::UncheckedUnwrap(&generator.toObject()), 0);  // CALLEE_SLOT
+    } else if (!(flags & 0x4)) {  // (REACTION_FLAG_DEFAULT_RESOLVING_HANDLER calls nothing)
+      callback = JS::GetReservedSlot(job, flags & 0x2 ? 5 : 6);  // REACTION_FLAG_FULFILLED: OnFulfilled, else OnRejected
+    }
+  }
+  return callback.isObject() && IsBlockedCallback(cx, &callback.toObject());
+}
+
+static void ReportPending(MrtJs* js);
+
+// The microtask that pauses the engine's job loop (RunMicrotasks).
+static bool PauseJobs(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgsFromVp(argc, vp).rval().setUndefined();
+  js::StopDrainingJobQueue(cx);
+  return true;
+}
+
+// Runs the microtasks. While a window is blocked, its page's jobs are dropped, as Gecko drops them
+// (a promise job's CallbackObject::CallSetup finds the script forbidden).
+//
+// The engine's own loop, js::RunJobs, asks nobody, so the jobs are run here one by one. It is still
+// needed for what off-thread tasks (WebAssembly's compiles) settle: it takes those first, and then a
+// PauseJobs that was queued before them stops it, so that their jobs are run here too.
+static void RunMicrotasks(JSContext* cx) {
+  MrtJs* js = tJs;
+  if (js->blockedGlobals.empty() && !js->workerStopped) js::RunJobs(cx);
+  if (js->workerStopped || (js->blockedGlobals.empty() && !js->jobsPaused)) return;
+  JS::RootedValue entry(cx);
+  JS::RootedObject job(cx);
+  do {
+    js->jobsPaused = false;
+    while (JS::HasAnyMicroTasks(cx)) {
+      entry = JS::DequeueNextMicroTask(cx);
+      job = JS::ToMaybeWrappedJSMicroTask(entry);
+      JSObject* global = job ? JS::GetExecutionGlobalFromJSMicroTask(job) : nullptr;
+      if (!global || IsBlockedJob(cx, job)) continue;
+      JSAutoRealm ar(cx, global);
+      if (!JS::RunJSMicroTask(cx, job) && JS_IsExceptionPending(cx)) {
+        js->errors++;
+        ReportPending(js);
+      }
+    }
+    js::RestartDrainingJobQueue(cx);
+    JS::RootedObject settled(cx, JS::CallOriginalPromiseResolve(cx, JS::UndefinedHandleValue));
+    JSFunction* fun = JS_NewFunction(cx, PauseJobs, 1, 0, "PauseJobs");
+    JS::RootedObject pause(cx, fun ? JS_GetFunctionObject(fun) : nullptr);
+    if (!settled || !pause || !JS::AddPromiseReactions(cx, settled, pause, pause)) {
+      JS_ClearPendingException(cx);  // (out of memory)
+      return;
+    }
+    js::RunJobs(cx);
+    js::RestartDrainingJobQueue(cx);
+  } while (JS::HasAnyMicroTasks(cx));
+}
+
 // The interrupt callback: false ends the running script, uncatchably.
 //
 // The driver is asked at each interrupt from the limit on, so a "stop" takes effect within a second
 // of the user's click. A script that is ended leaves Firefox's console line; the clock starts again
-// for what the task still runs after it (its other callbacks, its microtasks).
+// for what the task still runs after it (the runtime's own part, other windows' callbacks).
 static bool SlowScriptInterrupt(JSContext* cx) {
   MrtJs* js = tJs;
   if (!js || js->cx != cx || !js->taskStart.load() || SlowScriptLimitMs() <= 0) return true;
@@ -1778,6 +1908,7 @@ static bool SlowScriptInterrupt(JSContext* cx) {
   js->errors++;
   js->taskStart.store(SteadyNs());
   js->scriptStopped = true;
+  BlockScripts(cx);
   return false;
 }
 
@@ -2038,7 +2169,7 @@ static void EnqueueUpgradesForNewSubtree(uint32_t aRoot) {
 // The element's lifecycle callback, called with the element as `this` (CustomElementCallback::Call).
 static bool CallCustomElementCallback(JSContext* cx, uint32_t aElement, const CustomElementReaction& aReaction) {
   JS::RootedObject func(cx, CallbackOf(aReaction.mDefinition, aReaction.mType));
-  if (!func) return true;
+  if (!func || IsBlockedCallback(cx, func)) return true;
   JS::RootedValue thisv(cx), rval(cx);
   if (!Wrap(cx, aElement, &thisv)) return false;
   JS::RootedValueArray<4> argv(cx);
@@ -2084,6 +2215,8 @@ static bool Upgrade(JSContext* cx, uint32_t aElement, CustomElementDefinition* a
   CustomElements& ce = tJs->ce;
   // 1. Only an undefined element.
   if (mrt_dom_ce_state(tJs->host, aElement) != CE_UNDEFINED) return true;
+  // (a blocked window's constructor does not run: the element stays undefined)
+  if (IsBlockedCallback(cx, aDefinition->mConstructor)) return true;
   // 2-3. The definition, and "failed" until the constructor succeeds.
   ce.mElementDefinition[aElement] = aDefinition;
   mrt_dom_set_ce_state(tJs->host, aElement, CE_FAILED);
@@ -3197,6 +3330,7 @@ static void HandleMutation(JSContext* cx, nsDOMMutationObserver* o) {
   if (o->mPendingMutations.empty()) return;
   std::vector<std::shared_ptr<nsDOMMutationRecord>> pending = std::move(o->mPendingMutations);
   o->mPendingMutations.clear();
+  if (IsBlockedCallback(cx, o->mCallback)) return;
   JS::RootedObject records(cx, JS::NewArrayObject(cx, 0));
   if (!records) {
     JS_ClearPendingException(cx);
@@ -3599,6 +3733,7 @@ static bool CallListenerReporting(JSContext* cx, JS::HandleValue listenerValue, 
   *reported = false;
   if (!listenerValue.isObject()) return ThrowTypeError(cx, "EventListener: not an object");
   JS::RootedObject listener(cx, &listenerValue.toObject());
+  if (IsBlockedCallback(cx, listener)) return true;
   JSObject* target = js::IsCrossCompartmentWrapper(listener) ? js::UncheckedUnwrap(listener) : listener.get();
   JS::RootedObject global(cx, JS::GetNonCCWObjectGlobal(target));
   JS::RootedValue rval(cx);
@@ -3641,11 +3776,16 @@ static bool Global_mrtCallListener(JSContext* cx, unsigned argc, JS::Value* vp) 
 // the exception reported at the window of `where`'s realm (the callback; the window of a string
 // timer) led by `what` on the console, with the place of a thrown value that is not an Error
 // (ReportPendingException). A true seventh argument is Web IDL's "rethrow" instead: the exception
-// goes to the caller (callPage).
+// goes to the caller (callPage). In a blocked window (BlockScripts) `f` is not called, and the
+// result is undefined; so it is when `where` is a blocked callback that `f`, the runtime's, calls.
 static bool Global_mrtInvoke(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   if (!args.get(1).isObject() || !args.get(3).isObject()) return ThrowTypeError(cx, "__mrtInvoke: (where, f, this, args)");
   JS::RootedObject where(cx, args.get(0).isObject() ? &args[0].toObject() : nullptr);
+  if (IsBlockedCallback(cx, &args[1].toObject()) || (where && JS::IsCallable(where) && IsBlockedCallback(cx, where))) {
+    args.rval().setUndefined();
+    return true;
+  }
   std::string what;
   if (!ArgUTF8(cx, args.get(4), what)) return false;
   JS::RootedObject array(cx, &args[3].toObject());
@@ -7159,6 +7299,11 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
 // rejected (OnFetchFailed, OnLoadRequestedModulesRejected).
 static bool DynamicImportTask(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  // (a blocked window's import is neither fetched nor run: BlockScripts)
+  if (ScriptsBlocked(JS::CurrentGlobalOrNull(cx))) {
+    args.rval().setUndefined();
+    return true;
+  }
   args.rval().setUndefined();
   if (!args.get(0).isObject()) return true;
   JS::RootedObject closure(cx, &args[0].toObject());
@@ -7349,8 +7494,14 @@ NATIVE(Global_mrtModuleScript) {
 // (ReportPendingException, with the place it was thrown, as ScriptLoader's AutoEntryScript reports
 // it), and the result is whether it threw. With `value` (an eighth argument, true) the result is
 // the script's completion value instead, undefined when it threw (a javascript: URL's, nsJSThunk).
+// In a blocked window (BlockScripts) nothing runs, and the result is as for a script that returned.
 NATIVE(Global_mrtClassicScript) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  if (ScriptsBlocked(JS::CurrentGlobalOrNull(cx))) {
+    if (args.get(6).isString() && !JS::ToBoolean(args.get(7))) args.rval().setBoolean(false);
+    else args.rval().setUndefined();
+    return true;
+  }
   std::string url, callerURL;
   JS::RootedString text(cx, JS::ToString(cx, args.get(0)));
   if (!text || !ArgUTF8(cx, args.get(1), url)) return false;
@@ -7392,6 +7543,13 @@ NATIVE(Global_mrtClassicScript) {
   }
   if (wantValue) args.rval().set(ok ? rval.get() : JS::UndefinedValue());
   else args.rval().setBoolean(!ok);
+  return true;
+}
+
+// __mrtScriptsBlocked(): whether this window's page code is blocked (BlockScripts).
+NATIVE(Global_mrtScriptsBlocked) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setBoolean(ScriptsBlocked(JS::CurrentGlobalOrNull(cx)));
   return true;
 }
 
@@ -8351,6 +8509,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtModuleScript", Global_mrtModuleScript, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtClassicScript", Global_mrtClassicScript, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtScriptPosition", Global_mrtScriptPosition, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtScriptsBlocked", Global_mrtScriptsBlocked, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtModuleStats", Global_mrtModuleStats, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtReplaceChildren", Global_mrtReplaceChildren, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSessionStorage", Global_mrtSessionStorage, 4, 0) ||
@@ -11028,6 +11187,12 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       // (window.document reads w->doc: Window_getDocument)
       w->doc = doc;
       JS::RootedObject global(cx, *w->global);
+      // (Gecko's new document has a new inner window, whose scripts nobody stopped. Here the window is
+      // kept: the old document's timers go first, or its endless loop would start again)
+      if (ScriptsBlocked(global)) {
+        CallWindowHook(cx, global, "dropPageTimers", JS::HandleValueArray::empty());
+        std::erase_if(js->blockedGlobals, [&global](auto& g) { return g->get() == global; });
+      }
       JS::RootedValue docValue(cx);
       {
         JSAutoRealm ar(cx, global);
@@ -11538,7 +11703,7 @@ static void AfterProcessMicrotasks(MrtJs* js) {
     if (w == global) continue;
     AfterProcessMicrotasksIn(js, w);
   }
-  js::RunJobs(cx);
+  RunMicrotasks(cx);
 }
 
 // A microtask checkpoint (CycleCollectedJSContext::PerformMicroTaskCheckPoint): the promise jobs,
@@ -11552,13 +11717,21 @@ static void MicrotaskCheckpoint(MrtJs* js) {
   // calls this from that window's compartment
   JSAutoRealm ar(cx, *js->global);
   js->performingCheckpoint = true;
-  js::RunJobs(cx);
+  RunMicrotasks(cx);
   if (JS_IsExceptionPending(cx)) {
     js->errors++;
     ReportPending(js);
   }
   AfterProcessMicrotasks(js);
   js->performingCheckpoint = false;
+}
+
+// Ends the worker whose script was stopped in the task that ran, as if it had called close(): its
+// thread ends with this task (worker.rs), and the page goes on without it.
+static void CloseStoppedWorker(MrtJs* js) {
+  if (!js->workerStopped) return;
+  JS::RootedObject global(js->cx, *js->global);
+  CallWindowHook(js->cx, global, "closeWorker", JS::HandleValueArray::empty());
 }
 
 // A source Rust evaluates is page code (a script, a test's) unless it is the runtime's own call
@@ -11690,6 +11863,7 @@ int mrt_js_eval(MrtJs* js, const char* src, size_t len, const char* filename) {
   }
   MicrotaskCheckpoint(js);
   FlushRejections(js);
+  CloseStoppedWorker(js);
   return ok;
 }
 
@@ -11713,6 +11887,7 @@ int mrt_js_eval_number(MrtJs* js, const char* src, size_t len, const char* filen
   }
   MicrotaskCheckpoint(js);
   FlushRejections(js);
+  CloseStoppedWorker(js);
   return ok;
 }
 

@@ -1,4 +1,5 @@
-"""A page script that never returns, and a runtime whose viewer or driver ends (GAPS B448). Build
+"""A page script that never returns, what a stopped page still runs, and a runtime whose viewer or
+driver ends (GAPS B448, B460). Build
 realsite and mrt-api first, then:
 
     python3 bench/test_slow_script.py
@@ -24,6 +25,10 @@ from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
 LIMIT_S, UNATTENDED_S = 2, 4
+# what slow-script.html's LATER logs, and a new document's custom element
+LATER = {"timeout", "interval", "string", "frame", "idle", "job", "rejected", "async", "generator", "thenable", "microtask", "fetch",
+         "text", "message", "postMessage", "object", "bound", "mutation", "resize", "intersection", "task", "image", "worker",
+         "external", "module", "import", "wasm", "element"}
 
 
 def running(pid):
@@ -51,8 +56,12 @@ class Session:
                         session.arrived.notify_all()
                 elif url.path == "/page":
                     body = (HERE / "http-viewer/slow-script.html").read_bytes()
-                self.send_response(200 if url.path in ("/log", "/page") else 404)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                elif url.path == "/plain":
+                    body = b"<p>another document</p><script>setTimeout(() => fetch('/log?plain timer'), 1000); fetch('/log?plain script')</script>"
+                elif url.path == "/later.js":
+                    body = b"log('later import')" if url.query else b"log('later external')"
+                self.send_response(200 if url.path in ("/log", "/page", "/plain", "/later.js") else 404)
+                self.send_header("Content-Type", "text/javascript" if url.path == "/later.js" else "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -84,7 +93,7 @@ class Session:
         self.origin, self.token = f"{parsed.scheme}://{parsed.netloc}", parse_qs(parsed.query)["token"][0]
         threading.Thread(target=self.proc.stdout.read, daemon=True).start()
         self.pid = self.call("runtimes")[0]["pid"]
-        self.after, self.slow = 0, None
+        self.after, self.slow, self.notice, self.batches = 0, None, None, []
 
     def call(self, path, body=None):
         req = Request(f"{self.origin}/api/{path}", data=None if body is None else json.dumps(body).encode(),
@@ -100,8 +109,43 @@ class Session:
         reply = self.call(f"poll?session={self.session}&after={self.after}")
         for batch in reply["batches"]:
             self.after = batch["seq"]
+            self.batches.append(batch)
+        if reply["batches"]:
+            self.call("input", {"session": self.session, "ack": self.after, "events": []})
+        self.notice = reply.get("notice", {}).get("text")
         self.slow = reply.get("slowScript")
         return self.slow
+
+    def poll_for(self, seconds):
+        """Polls for `seconds`: whether a script was past the limit meanwhile."""
+        end, asked = time.monotonic() + seconds, False
+        while time.monotonic() < end:
+            asked = bool(self.poll()) or asked
+        return asked
+
+    def node(self, name):
+        """The copy's id of the element with id `name`, in the batches so far; None if it has none."""
+        found = []
+        def walk(v):
+            if isinstance(v, dict):
+                if ["id", name] in v.get("a", []):
+                    found.append(v["i"])
+                v = list(v.values())
+            if isinstance(v, list):
+                for x in v:
+                    walk(x)
+        walk([b["ops"] for b in self.batches])
+        return found[-1] if found else None
+
+    def click(self, name):
+        self.call("input", {"session": self.session, "ack": self.after, "events": [{
+            "type": "click", "iface": "MouseEvent", "target": self.node(name), "active": None, "task": 1, "bubbles": True,
+            "cancelable": True, "composed": True, "fields": {"button": 0}}]})
+
+    def later(self, who, since=0):
+        """The kinds of script that logged "later", in the document `who`, after `since`."""
+        with self.arrived:
+            return {line[len(who + "later "):] for at, line in self.log if at > since and line.startswith(who + "later ")}
 
     def logged(self, start, timeout, poll=False, nth=0):
         """When the page logged its line `nth` that starts with `start`, and the line; None after `timeout` s."""
@@ -149,6 +193,7 @@ class Session:
 
 @unittest.skipUnless(sys.platform == "linux", "reads /proc")
 class SlowScript(unittest.TestCase):
+    maxDiff = None
     def each(self, cases, check):
         """check(case) for each case, four at a time: each is its own driver, mostly waiting."""
         def one(case):
@@ -159,59 +204,96 @@ class SlowScript(unittest.TestCase):
         with ThreadPoolExecutor(4) as pool:
             self.assertEqual([e for e in pool.map(one, cases) if e], [])
 
+    def stop(self, s):
+        """Waits until the viewer of `s` is asked about a script, and stops it. When that was."""
+        end = time.monotonic() + 15
+        while not s.poll():
+            assert time.monotonic() < end, f"not asked: {s.log}"
+        assert s.slow["seconds"] >= LIMIT_S, s.slow
+        # (longer than a script with no viewer gets: an attached one is only ever asked)
+        waited = time.monotonic() + UNATTENDED_S
+        while time.monotonic() < waited:
+            assert s.poll(), "ended by itself"
+        t = time.monotonic()
+        s.call("stop-script", {"session": s.session, "id": s.slow["id"]})
+        while s.poll():
+            assert time.monotonic() < t + 5, "still asked"
+        return t
+
     def test_viewer_stops_script(self):
-        """With a viewer attached the script goes on past the limit until its user says stop; then
-        only that script ends and the page works on, wherever the script ran."""
+        """With a viewer attached the script goes on past the limit until its user says stop. Then no
+        other script of that page runs, wherever the stopped one ran, and nothing is asked again; the
+        page's document is there and its link works, and the next document's scripts run."""
         def check(at):
-            s = Session(self, f"at={at}&child=@CHILD@")
+            s = Session(self, f"at={at}")
             s.attach()
-            end = time.monotonic() + 15
-            while not s.poll():
-                assert time.monotonic() < end, f"not asked: {s.log}"
-            assert s.slow["seconds"] >= LIMIT_S, s.slow
-            # (longer than a script with no viewer gets: an attached one is only ever asked)
-            waited = time.monotonic() + UNATTENDED_S
-            while time.monotonic() < waited:
-                assert s.poll(), "ended by itself"
-            # (a frame of another site has a runtime of its own: the page beside it works on)
-            nth = 1 if at == "crossframe" else 0
-            assert not s.logged("after", 0, nth=nth), f"the page went on: {s.log}"
-            t = time.monotonic()
-            s.call("stop-script", {"session": s.session, "id": s.slow["id"]})
-            got = s.logged("after parse" if at == "parse" else "after", 5, poll=True, nth=nth)
-            assert got, f"the page did not go on: {s.log}"
-            assert got[0] - t < 3, f"{got[0] - t:.1f} s"
-            assert got[1] == ("after parse true" if at == "parse" else "after event script job none finished=no"), got
-            end = time.monotonic() + 5
-            while s.poll():
-                assert time.monotonic() < end, "still asked"
-            t = time.monotonic()
+            t = self.stop(s)
+            assert not s.poll_for(LIMIT_S + 2), f"asked again: {s.log}"
+            assert not s.later("", t), f"ran after the stop: {s.later('', t)}"
+            assert not s.logged("after", 0), s.log
+            assert s.notice and "scripts of this page were stopped" in s.notice, s.notice
+            assert s.node("rest"), "the document is not whole"
+            s.click("link")
+            # (the session ends with the document: the viewer attaches again)
+            assert s.logged("next looping", 10), s.log
+            assert s.logged("next after event script job none finished=no", 10), s.log
+            time.sleep(1)
+            assert s.later("next ") == LATER, LATER ^ s.later("next ")
+            assert not s.later("", t), f"ran after the stop: {s.later('', t)}"
             s.call("stop", {})
             assert s.proc.wait(timeout=10) == 0, (s.root / "driver.log").read_text()
             assert "error" not in s.report(), s.report()
-            if at not in ("crossframe", "worker"):
-                assert "Script terminated by timeout at:" in s.console(), s.console()
-        self.each(["timer", "listener", "dispatch", "finally", "promise", "frame", "observer", "script", "module", "parse",
-                   "worker", "crossframe"], check)
+        self.each(["timer", "interval", "listener", "dispatch", "finally", "promise", "frame", "observer", "script", "module",
+                   "parse"], check)
+
+    def test_stop_is_one_windows(self):
+        """A stop blocks the scripts of the script's own window: with a frame, of either site, or a
+        worker in the loop, the page beside it goes on. The frame's next document runs its scripts."""
+        def check(at):
+            s = Session(self, f"at={at}&child=@CHILD@%26who=child")
+            s.attach()
+            t = self.stop(s)
+            assert s.logged("after event script job none finished=no", 5, poll=True), s.log
+            assert not s.poll_for(LIMIT_S + 2), f"asked again: {s.log}"
+            assert LATER - s.later("") <= {"element"}, LATER - s.later("")
+            assert not s.later("child ", t) and not s.logged("child after", 0), s.log
+            assert not s.later("in worker") and "in worker" not in s.later(""), s.log
+            says = {"worker": "A worker of this page was stopped"}.get(at, "scripts of ")
+            assert s.notice and says in s.notice, s.notice
+            if at == "sameframe":
+                assert s.logged("plain script", 15, poll=True) and s.logged("plain timer", 5, poll=True), s.log
+                # (the frame's window is kept for its next document, B379: the stopped one's observers
+                # and listeners could run again, but its timers are gone, and the loop with them)
+                assert not s.logged("child after", 0) and not s.logged("child looping", 0, nth=1), s.log
+            s.call("stop", {})
+            assert s.proc.wait(timeout=10) == 0, (s.root / "driver.log").read_text()
+            assert "error" not in s.report(), s.report()
+        self.each(["sameframe", "crossframe", "worker"], check)
 
     def test_unattended(self):
-        """With no viewer the script is ended after UNATTENDED_S; one that returns by itself before
-        that is left alone, and with a viewer however long it runs."""
+        """With no viewer the script is ended after UNATTENDED_S, once, and a viewer that attaches later
+        is told; one that returns by itself before that is left alone, and with a viewer however long
+        it runs."""
         def check(case):
             at, attached = case
             s = Session(self, f"at={at}&ms={(LIMIT_S + (UNATTENDED_S if attached else 1)) * 1000}")
             if attached:
                 s.attach()
             began = s.logged("looping", 10)
-            got = s.logged("after", UNATTENDED_S + 6, poll=attached)
-            assert began and got, s.log
-            assert got[1].endswith("finished=" + ("no" if at == "timer" else "yes")), got
-            if at == "timer":
-                assert UNATTENDED_S - 1 <= got[0] - began[0] <= UNATTENDED_S + 3, got[0] - began[0]
+            assert began, s.log
+            if at == "interval":
+                time.sleep(UNATTENDED_S + 2)
+                s.attach()
+                assert not s.poll_for(LIMIT_S + 2), "still runs, or again"
+                assert s.notice and "scripts of this page were stopped" in s.notice, s.notice
+                assert s.node("rest") and not s.logged("after", 0), s.log
+            else:
+                got = s.logged("after", UNATTENDED_S + 6, poll=attached)
+                assert got and got[1].endswith("finished=yes"), s.log
             s.call("stop", {})
             assert s.proc.wait(timeout=10) == 0
-            assert ("Script terminated" in s.console()) == (at == "timer")
-        self.each([("timer", False), ("long", False), ("long", True)], check)
+            assert s.console().count("Script terminated by timeout at:") == (at == "interval"), s.console()
+        self.each([("interval", False), ("long", False), ("long", True)], check)
 
     def test_processes_end(self):
         """The driver told to stop (the viewer's stop, SIGTERM) or killed while a page script loops:
@@ -219,9 +301,9 @@ class SlowScript(unittest.TestCase):
         script still under the limit asks nothing, so its runtime is killed after the stop's grace."""
         def check(case):
             at, how, limit = case
-            s = Session(self, f"at={at}&child=@CHILD@", unattended=600, limit=limit)
-            assert s.logged("looping", 10), "no loop"
-            time.sleep(1.5 if at == "crossframe" else 0.5)
+            s = Session(self, f"at={at}&child=@CHILD@%26who=child", unattended=600, limit=limit)
+            assert s.logged("child looping" if at == "crossframe" else "looping", 10), "no loop"
+            time.sleep(0.5)
             pids = s.descendants()
             assert s.pid in pids, pids
             t = time.monotonic()

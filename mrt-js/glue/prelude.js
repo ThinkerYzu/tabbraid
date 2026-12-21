@@ -1003,10 +1003,11 @@
   // A page callback whose exception goes to the caller, after the checkpoint (CallSetup's
   // eRethrowExceptions). Called by the C++ layer, where a script the slow-script limit ended stops:
   // it skips every JS catch and finally on its way.
+  const invokeRethrowing = (f, thisArg, args) => nativeInvoke(undefined, f, thisArg, args, "", undefined, true);
   function callPage(f, thisArg, args) {
     enterCallback();
     try {
-      return nativeInvoke(undefined, f, thisArg, args, "", undefined, true);
+      return invokeRethrowing(f, thisArg, args);
     } finally {
       leaveCallback();
     }
@@ -1035,7 +1036,8 @@
     const result = invokeReporting(handler, f, target, onError ? parts : [event], "uncaught exception in a listener:");
     if (result === REPORTED) s._exceptionWasRaised = true;
     else if (beforeUnload) {
-      if (result !== null && s._beforeUnload) {
+      // (undefined: the handler was not called, or was stopped)
+      if (result !== null && result !== undefined && s._beforeUnload) {
         event.preventDefault();
         if (event.returnValue === "") event.returnValue = result;
       }
@@ -4198,6 +4200,9 @@
     enterCallback,
     leaveCallback,
     callPage,
+    // the same with no checkpoint of its own: the caller counts the callback
+    invokeRethrowing,
+    invokeReporting,
     // (on a page without the bridge, whose bridge.js replaces it: an inserted module script runs in a
     // task, made by moduleRunTask, whose scope capture.js savedTask knows, kind "moduleRun": task 30f05)
     insertedScript(el) {
@@ -4207,6 +4212,8 @@
     moduleRunTask: el => moduleRunTask(el),
     writtenLoadTask: doc => writtenLoadTask(doc),
     insertedLink(el) {},
+    // (the C++ layer, when a window whose script was stopped gets another document)
+    dropPageTimers() { for (const [id, t] of timers) if ((t.page || t.idle || t.idleTimeout) && t.win === global) timers.delete(id); },
     runTimers,
     // for the driver's loops (and one that merges runtimes' event loops, DESIGN "Cross-origin frames
     // in runtimes of their own"): the time of the next task, -1 when none is left; the clock set to

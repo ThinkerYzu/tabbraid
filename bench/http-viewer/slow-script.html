@@ -1,17 +1,55 @@
-<!doctype html><meta charset="utf-8"><title>Endless page scripts (GAPS B448)</title>
-<!-- ?at=WHERE: where a script that never returns runs (bench/test_slow_script.py). /log?... tells the
-     test's server what ran: "looping" just before the loop, "after" by a timer once the page is free. -->
+<!doctype html><meta charset="utf-8"><title>Endless page scripts (GAPS B448, B460)</title>
+<!-- ?at=WHERE: where a script that never returns runs (bench/test_slow_script.py); ?who=NAME: said
+     before each line. /log?... tells the test's server what ran: "looping" just before the loop,
+     "after" by a timer once the page is free, and "later KIND" by each kind of script that waits for
+     the loop's end (LATER). -->
 <button id="go">Go</button><div id="box"></div>
 <script>
-const params = new URLSearchParams(location.search), at = params.get("at");
-const log = what => fetch("/log?" + what, {keepalive: true});
+const params = new URLSearchParams(location.search), at = params.get("at"), who = params.get("who") ? params.get("who") + " " : "";
+const log = what => fetch("/log?" + who + what, {keepalive: true});
 const endless = () => { for (;;) ; };
 const box = document.getElementById("box");
 let finished = "no";
+customElements.define("x-late", class extends HTMLElement { connectedCallback() { log("later element"); } });
+// Each kind of script a page can have waiting. All are set up in the looping script's own task.
+const LATER = {
+  timeout: say => setTimeout(say, 0),
+  interval: say => { const id = setInterval(() => { clearInterval(id); say(); }, 50); },
+  string: () => setTimeout("log('later string')", 0),
+  frame: say => requestAnimationFrame(say),
+  idle: say => requestIdleCallback(say),
+  job: say => Promise.resolve().then(say),
+  rejected: say => Promise.reject(1).catch(say),
+  async: async say => { await null; say(); },
+  generator: async say => { for await (const x of (async function* () { await null; yield 1; })()) say(); },
+  thenable: say => Promise.resolve({then(done) { say(); done(); }}),
+  microtask: say => queueMicrotask(say),
+  fetch: say => fetch("/page").then(say),
+  text: say => fetch("/page").then(r => r.text()).then(say),
+  message: say => { const c = new MessageChannel(); c.port1.onmessage = say; c.port2.postMessage(1); },
+  postMessage: say => { addEventListener("message", say, {once: true}); postMessage(1, "*"); },
+  object: say => { addEventListener("message", {handleEvent: () => say()}, {once: true}); postMessage(1, "*"); },
+  bound: say => { addEventListener("message", (function () { say(); }).bind(null), {once: true}); postMessage(1, "*"); },
+  mutation: say => { new MutationObserver(say).observe(box, {attributes: true}); box.setAttribute("b", "1"); },
+  resize: say => new ResizeObserver(say).observe(box),
+  intersection: say => new IntersectionObserver(say).observe(box),
+  task: say => scheduler.postTask(say),
+  image: say => { const i = new Image(); i.onerror = say; i.src = "/none.png"; },
+  worker: say => { new Worker(URL.createObjectURL(new Blob(["postMessage(1)"]))).onmessage = say; },
+  external: () => { const s = document.createElement("script"); s.src = "/later.js"; document.body.append(s); },
+  module: () => { const s = document.createElement("script"); s.type = "module"; s.textContent = "log('later module')"; document.body.append(s); },
+  import: () => import("/later.js?import"),
+  wasm: say => WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(say),
+};
 function begin() {
   log("looping");
   // (the log's request goes out before the loop: it is sent when this task ends)
-  setTimeout(runs[at], 200);
+  setTimeout(() => {
+    const first = at === "promise" || at === "observer";  // (loops in a job: theirs goes before the others)
+    if (first) runs[at]();
+    for (const kind in LATER) LATER[kind](() => log("later " + kind));
+    if (!first) runs[at]();
+  }, 200);
   // (due while the loop runs, so it waits for the loop's end)
   setTimeout(async () => {
     // the page after its script ended: tasks, microtasks and events work, and no event is current
@@ -26,6 +64,7 @@ function begin() {
 }
 const runs = {
   timer: endless,
+  interval() { setInterval(endless, 100); },
   listener() { box.addEventListener("x", endless); box.dispatchEvent(new Event("x")); finished = "wrong"; },
   // the time goes to a listener that returns; the loop is the script that dispatches to it
   dispatch() { box.addEventListener("x", () => { for (let i = 0; i < 1e5; i++) ; }); for (;;) box.dispatchEvent(new Event("x")); },
@@ -35,14 +74,24 @@ const runs = {
   observer() { new MutationObserver(endless).observe(box, {attributes: true}); box.setAttribute("a", "1"); },
   script() { const s = document.createElement("script"); s.textContent = "for (;;) ;"; document.body.append(s); },
   module() { const s = document.createElement("script"); s.type = "module"; s.textContent = "for (;;) ;"; document.body.append(s); },
-  worker() { new Worker(URL.createObjectURL(new Blob(["for (;;) ;"]))); },
+  worker() { new Worker(URL.createObjectURL(new Blob(["setTimeout(() => fetch('" + location.origin + "/log?later in worker'), 0); for (;;) ;"]))); },
   crossframe() { const f = document.createElement("iframe"); f.src = params.get("child"); document.body.append(f); },
+  // a frame in this page's runtime, and 16 s on (after the test's stop) another document in it
+  sameframe() {
+    const f = document.createElement("iframe");
+    f.src = "/page?at=timer&who=child";
+    document.body.append(f);
+    setTimeout(() => { f.src = "/plain"; }, 16000);
+  },
   long() { const end = performance.now() + Number(params.get("ms")); while (performance.now() < end) ; finished = "yes"; },
   none() {},
 };
 </script>
+<a id="link" href="/page?at=none&amp;who=next" onclick="log('later click')">next</a>
 <script>
 if (at !== "parse") { begin(); }
 </script>
-<script>if (at === "parse") { setTimeout(() => log("after parse " + !!document.getElementById("rest")), 0); for (;;) ; }</script>
+<script>if (at === "parse") { log("looping"); for (const kind in LATER) LATER[kind](() => log("later " + kind)); setTimeout(() => log("after parse " + !!document.getElementById("rest")), 0); for (;;) ; }</script>
+<script>if (at === "parse") log("later inline");</script>
+<x-late></x-late>
 <p id="rest">the rest of the document</p>
