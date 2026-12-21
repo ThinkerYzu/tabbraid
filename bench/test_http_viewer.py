@@ -7216,6 +7216,17 @@ onmessage = e => {{
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
 
+    @staticmethod
+    def allow_hidden_when_behind(browser):
+        """Let the selected tab's document become hidden once another tab is in front.
+
+        Playwright's Firefox (ms-playwright/firefox-*) sets docShell.forceActiveState on every
+        page, so a tab behind another never gets document.hidden or a visibilitychange (task
+        2f289). This clears it on the selected tab; a plain Firefox has it false already."""
+        with browser.using_context("chrome"):
+            browser.execute_script("window.gBrowser.selectedBrowser.messageManager.loadFrameScript("
+                "'data:,docShell.forceActiveState = false', false)")
+
     def audible_page_play(self):
         """A tab replacement over a page that pauses while hidden and plays when visible"""
         from marionette_driver.marionette import Marionette
@@ -7240,6 +7251,7 @@ onmessage = e => {{
             pid = self.call("runtimes")[0]["pid"]
             # the new tab in front hides the old viewer, so the page pauses; then the old one closes
             # without coming to the front again (switch_to_window would show it, and the page plays)
+            self.allow_hidden_when_behind(browser)
             spare = browser.open(type="tab", focus=True)["handle"]
             self.until(lambda: "PAGE_VISIBLE false" in log.read_text())
             self.until(lambda: "PAGE_PAUSE" in log.read_text())
