@@ -8507,6 +8507,24 @@
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}) };
     if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
   }
+  // A navigation of this window that a script of another origin asked for, through its cross-origin
+  // Location (a frame setting top.location, GAPS B443): `url` resolved by that script's window, whose
+  // document's URL is the referrer. A javascript: URL is not run: its origin is not this document's
+  // (HTML's navigate, step "javascript: URL and initiator origin not same origin-domain").
+  // navigationSource is the other window's side: its base and referrer.
+  if (!isWorker) {
+    global.__mrt.navigateFromElsewhere = (url, referrer, replace) => {
+      url = String(url);
+      if (/^\s*javascript:/i.test(url)) return;
+      navigateTo(url, { referrer: String(referrer ?? ""), replace: !!replace });
+    };
+    global.__mrt.navigationSource = () => ({ base: documentBase(), referrer: referrerURL(),
+      activated: navigation.input > 0 || clockNow() - navigation.activatedAt < 5000 });
+    // (whether this window is its tab's top: not a frame's, here or as the root of a frame runtime)
+    global.__mrt.isTopWindow = () => !isFrameWindow && !isFrameRuntime && rootFrameId === null;
+    // Firefox 162's console error for a refused top navigation, at this window
+    global.__mrt.reportFramebusting = () => report("console", "error", [`Attempting to navigate the top-level browsing context from frame with url "${pageURL.href}" which is neither same-origin nor has the required user interaction.`]);
+  }
   // nsDocShell::ScrollToAnchor and nsContentUtils::GetTargetElement: try the literal fragment,
   // then UTF-8 percent-decoding, with an ID taking precedence over a legacy HTML named anchor.
   // Use the root-scroll transport shared with scrollIntoView, including reconnect snapshots.
@@ -14702,22 +14720,49 @@
     return face === undefined ? win : face;
   };
   // A cross-origin window's location: Gecko's cross-origin Location, which allows setting href and
-  // calling replace() only (CrossOriginProperties in the HTML spec); `navigate` gets the URL. The
-  // frames do not navigate yet (GAPS B52), so both do nothing.
+  // calling replace() only (CrossOriginProperties in the HTML spec); `navigate` gets the URL, the
+  // window whose script set it (the incumbent, undefined when unknown) and whether it was replace().
+  // The URL is the caller's to resolve, as Location::SetHref resolves it against the entry
+  // document's base (GAPS B443).
   function crossOriginLocation(navigate) {
     const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
+    const replace = __mrtWithIncumbent((caller, url) => navigate(String(url), caller, true), "replace", 1);
     return new Proxy(objectCreate(null), {
       get(_, name) {
-        if (name === "replace") return url => navigate(String(url));
+        if (name === "replace") return replace;
         if (name === "then" || typeof name === "symbol") return undefined;
         throw deny(name);
       },
-      set(_, name, value) {
-        if (name === "href") { navigate(String(value)); return true; }
+      set: __mrtWithIncumbent((caller, _, name, value) => {
+        if (name === "href") { navigate(String(value), caller, false); return true; }
         throw deny(name);
-      },
+      }, "set", 4),
       has(_, name) { return name === "href" || name === "replace" || name === "then"; },
     });
+  }
+  // A cross-origin navigation's URL and referrer as the window whose script asked for it has them
+  // (`caller`, a window of this runtime; this one when it is not known): the URL resolved against
+  // its document's base, a bad one a SyntaxError (Location::SetHref), and its document's URL as the
+  // referrer, as when a frame navigates its top in Gecko (GAPS B443). null for a javascript: URL,
+  // which is not run in a document of another origin (silently, as in Firefox).
+  //
+  // A navigation of the top (`toTop`) is Gecko's framebusting intervention
+  // (BrowsingContext::CheckFramebusting, Firefox 162 and the pinned tree): allowed only while the
+  // calling window has transient user activation (the incumbent's, LocationBase.cpp), else the
+  // console error below and a SecurityError. No sandbox flags and no pop-up permission here. Newer
+  // Gecko (164, bug 2095354) also lets a same-site frame navigate the top to a same-site URL.
+  function navigationFrom(caller, u, toTop) {
+    const mrt = caller && caller !== global && caller.__mrt && typeof caller.__mrt.navigationSource === "function" ? caller.__mrt : global.__mrt;
+    const source = mrt.navigationSource();
+    let url;
+    try { url = new URL(resolve(u, source.base)).href; }
+    catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
+    if (/^javascript:/i.test(url)) return null;
+    if (toTop && !source.activated) {
+      mrt.reportFramebusting();
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    }
+    return { url, referrer: source.referrer };
   }
   // this runtime is a cross-origin frame's: its load is passed to its embedder by the driver
   let isFrameRuntime = false;
@@ -14744,7 +14789,13 @@
       },
       close() {}, focus() {}, blur() {},
     };
-    const location = crossOriginLocation(url => bridge("frameNavigate", { to: remoteTarget, url }));
+    // (the embedder, "parent", navigates its document: it stands for the frame's top, as `top`
+    // below does; a frame of this window does not navigate yet, GAPS B52)
+    const navigate = (u, caller, replace) => {
+      const nav = navigationFrom(caller, u, remoteTarget === "parent");
+      if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace });
+    };
+    const location = crossOriginLocation(navigate);
     const remoteProxy = new Proxy(objectCreate(null), {
       get(_, name) {
         if (name in methods) return methods[name];
@@ -14759,7 +14810,7 @@
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       set(_, name, value) {
-        if (name === "location") { bridge("frameNavigate", { to: remoteTarget, url: String(value) }); return true; }
+        if (name === "location") { navigate(String(value), undefined, false); return true; }
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       has(_, name) { return CROSS_ORIGIN_ALLOWED.has(name); },
@@ -15040,7 +15091,13 @@
       }, "postMessage", 1),
       close() {}, focus() {}, blur() {},
     };
-    const location = crossOriginLocation(() => {});
+    // (the viewed window navigates, as a same-origin script's setting of its location would make
+    // it, with the caller's URL and referrer: a frame's top.location, GAPS B443)
+    const navigate = (u, caller, replace) => {
+      const nav = navigationFrom(caller, u, viewedWindow.__mrt.isTopWindow());
+      if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace);
+    };
+    const location = crossOriginLocation(navigate);
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
     // then): a view taken before forwards to it
     const reachable = () => __mrtWindows(12, viewedWindow) !== crossView;
@@ -15068,7 +15125,7 @@
       },
       set(_, name, value) {
         if (reachable()) return Reflect.set(viewedWindow, name, value);
-        if (name === "location") return true;
+        if (name === "location") { navigate(String(value), undefined, false); return true; }
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       has(_, name) {
@@ -15386,6 +15443,8 @@
   // A message the driver hands over: dispatched at the window as a MessageEvent, its source the
   // sender's WindowProxy; a frame runtime's load fires its frame element's load event
   function deliverFrameMessage(m) {
+    // (a frame of another runtime set this window's location: its frame's top, GAPS B443)
+    if (m.kind === "navigate") { global.__mrt.navigateFromElsewhere(m.url, m.referrer, m.replace); return; }
     if (m.kind === "load" || m.kind === "gone") {
       const el = crossFrames.get(m.from);
       if (el && m.kind === "load") el.dispatchEvent(trustEvent(new Event("load")));

@@ -2221,6 +2221,35 @@ request.onsuccess = async () => {
         # (B201) a second server: another origin of the page's site (localhost on its own port)
         self.server2 = None
         self.link_listener, self.link_port, self.link_accepts = None, 0, []
+        if self._testMethodName.startswith("test_frame_top_navigation"):
+            # (GAPS B443, task ae8ce) a frame of another origin sets its top's location: a same-site
+            # one (localhost on a second port, a window of the page's runtime) with href, a
+            # cross-site one (127.0.0.1, a runtime of its own) with replace(). At its load it tries
+            # a javascript: URL, which must not run in the top, and a navigation without user
+            # activation, which Firefox 162 refuses (framebusting intervention); its button's click
+            # navigates.
+            source = self.root
+            (source / "frame-top.html").write_text("""<!doctype html><p id=state>top</p><iframe id=f></iframe><script>
+const q = new URLSearchParams(location.search);
+const child = q.get("p2") ? `http://localhost:${q.get("p2")}` : `http://127.0.0.1:${location.port}`;
+f.src = `${child}/frame-top-child.html?mode=${q.get("mode")}&back=${encodeURIComponent(location.origin)}`;
+</script>""")
+            (source / "frame-top-child.html").write_text("""<!doctype html><p id=s>idle</p><button id=go>Log in</button><script>
+const q = new URLSearchParams(location.search), mode = q.get("mode"), s = document.getElementById("s");
+const to = q.get("back") + "/nav-echo?step=frametop-" + mode;
+const navigate = () => { if (mode === "replace") window.top.location.replace(to); else window.top.location.href = to; };
+onload = () => {
+  window.top.location.href = "javascript:'<pre id=info>{\\"href\\":\\"javascript ran\\"}</pre>'";
+  try { navigate(); s.textContent = "unactivated navigated"; } catch (e) { s.textContent = "unactivated " + e.name; }
+};
+document.getElementById("go").onclick = () => { s.textContent = "spinning"; navigate(); };
+</script>""")
+            if "same_site" in self._testMethodName:
+                self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+                threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+                page = f"frame-top.html?mode=href&p2={self.server2.server_port}"
+            else:
+                page = "frame-top.html?mode=replace"
         if self._testMethodName == "test_browser_cross_origin_media":
             page = "xsite-media.html"
         if self._testMethodName in ("test_cross_origin_frames", "test_browser_cross_origin_frames", "test_navigation_session_handoff"):
@@ -3253,6 +3282,57 @@ onmessage = e => {{
         origin = f"http://localhost:{self.server.server_port}/"
         self.assertEqual(json.loads(self.text(elements["state"])),
                          {"same": origin + "refs.html?source", "cross": origin, "hidden": ""})
+
+    def frame_top_navigation(self, outer="f"):
+        """GAPS B443: wait until the frame's unactivated top navigation was refused, click its
+        Log in button, and return the destination's info, once the first document was replaced,
+        and the request the driver made for it"""
+        def attached():
+            # (the first document's session is refused, 409, while a navigation replaces it)
+            try:
+                return self.document()
+            except HTTPError as e:
+                e.close()
+                return None, None, {}
+        # (a cross-site frame's nodes come in its remote frame's batches: collect has them)
+        session, batches = self.snapshot()
+        batches, el = self.collect(session, lambda e: self.text(e.get("s", {"c": []})).startswith("unactivated"), batches, limit=30)
+        seq = batches[-1]["seq"]
+        self.assertEqual(self.text(el["s"]), "unactivated SecurityError")
+        go = el["go"]["i"]
+        self.call("input", {"session": session, "ack": seq, "events": [{
+            "type": "click", "iface": "MouseEvent", "target": go, "active": go, "outerActive": el[outer]["i"], "task": 1,
+            "bubbles": True, "cancelable": True, "composed": True, "fields": {"button": 0}, "scroll": [0, 0]}]})
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            _, _, el = attached()
+            if "info" in el:
+                return self.info(el), self.nav_requests[-1]
+            time.sleep(0.2)
+        self.fail("the top did not navigate; driver log: " + (self.root / "driver.log").read_text()[-3000:])
+
+    def test_frame_top_navigation_same_site(self):
+        """GAPS B443 (task ae8ce): a same-site frame of another origin (a window of the page's
+        runtime, as Schwab's login frame) sets top.location.href: refused without user activation,
+        then, from its button's click, the top navigates, with the frame's origin as referrer
+        (strict-origin-when-cross-origin) and a new history entry, as in Firefox 162; the
+        javascript: URL it tried did not run in the top."""
+        port, port2 = self.server.server_port, self.server2.server_port
+        info, request = self.frame_top_navigation()
+        self.assertEqual(info["href"], f"http://localhost:{port}/nav-echo?step=frametop-href")
+        self.assertEqual((info["referrer"], info["length"]), (f"http://localhost:{port2}/", 2))
+        self.assertEqual(request["Referer"], f"http://localhost:{port2}/")
+
+    def test_frame_top_navigation_cross_site(self):
+        """GAPS B443 (task ae8ce): a cross-site frame (a runtime of its own) calls
+        top.location.replace(): refused without user activation, then, from its button's click,
+        the top navigates through the driver, replacing its history entry, with the frame's origin
+        as referrer, as in Firefox 162"""
+        port = self.server.server_port
+        info, request = self.frame_top_navigation()
+        self.assertEqual(info["href"], f"http://localhost:{port}/nav-echo?step=frametop-replace")
+        self.assertEqual((info["referrer"], info["length"]), (f"http://127.0.0.1:{port}/", 1))
+        self.assertEqual(request["Referer"], f"http://127.0.0.1:{port}/")
 
     def direct_env_run(self):
         """Task 3ff29: load nav-env (page, worker, frame runtime), attach a second viewer session,

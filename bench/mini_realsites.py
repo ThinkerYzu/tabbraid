@@ -3425,9 +3425,10 @@ class Frames:
           - the context must be one of `rt`'s windows (window_origin); the origin of that window is
             the request's, and a claimed origin must be it or the opaque "null", which holds less;
             the request is rewritten to carry the window's origin;
-          - a frame a request speaks for (frameMessage, frameLoaded) must run in `rt`;
-          - a message to a frame, a resize of one, must come from the runtime that embeds it; a
-            message to "parent" goes to the embedder the driver recorded, if any;
+          - a frame a request speaks for (frameMessage, frameLoaded, frameNavigate) must run in `rt`;
+          - a message to a frame, a resize or location change of one, must come from the runtime
+            that embeds it; a message or location change for "parent" goes to the embedder the
+            driver recorded, if any;
           - frameContext opens a window of the requesting window's own site only.
         frameClose and framePort check their frame and port ownership themselves."""
         ctx = req.get("ctx")
@@ -3440,11 +3441,11 @@ class Frames:
         if "origin" in req or req["op"] in ("frameMessage", "frameOpen", "frameContext", "windowMessage"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
-        if op_ in ("frameMessage", "frameLoaded"):
+        if op_ in ("frameMessage", "frameLoaded", "frameNavigate"):
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
                 return f"frame {sender!r} does not run in this runtime"
-        if op_ == "frameMessage" and req.get("to") != "parent" and self.frame_parent.get(req.get("to")) is not rt:
+        if op_ in ("frameMessage", "frameNavigate") and req.get("to") != "parent" and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
         if op_ == "frameResize" and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
@@ -3515,7 +3516,7 @@ class Frames:
                     # (its runtime starts once its document loaded, at this size)
                     self.frame_sizes[req.get("to")] = [max(1, int(req["width"])), max(1, int(req["height"]))]
             return {"ok": None}
-        if req["op"] in ("frameMessage", "framePort", "frameLoaded"):
+        if req["op"] in ("frameMessage", "framePort", "frameLoaded", "frameNavigate"):
             # (a frame runtime's thread and the page's loop share the frame state; a message for a
             # runtime on the real clock wakes its wait)
             with self.serving:
@@ -3602,6 +3603,19 @@ class Frames:
                         self.forget_frame_port(ident)
                         self.forget_frame_port(peer)
             return {"ok": None}
+        if req["op"] == "frameNavigate":
+            # a frame's script set its embedder's location (its top as the frame runtime has it,
+            # GAPS B443): the window that opened the frame navigates, as a task. The URL is resolved
+            # and the referrer is the frame's document. A location change of a frame of this runtime
+            # is not made yet (GAPS B52).
+            if req.get("to") == "parent":
+                sender = req.get("frame") if req.get("frame") is not None else rt.id
+                target = self.frame_parent.get(sender)
+                if target and not target.done and isinstance(req.get("url"), str):
+                    target.queue.append({"kind": "navigate", "from": sender, "url": req["url"],
+                                         "referrer": req.get("referrer") if isinstance(req.get("referrer"), str) else "",
+                                         "replace": bool(req.get("replace")), "time": rt.time})
+            return {"ok": None}
         if req["op"] == "frameLoaded":
             fid = req.get("frame") if req.get("frame") is not None else rt.id
             self.frame_loaded.add(fid)
@@ -3613,8 +3627,6 @@ class Frames:
             return {"ok": None}
 
     def handle_rest(self, rt, req):
-        if req["op"] == "frameNavigate":
-            return {"ok": None}
         if req["op"] == "navigate":
             # a refusal is only recorded; without the HTTP viewer the bridge tab keeps the document
             if self.navigate is None:
