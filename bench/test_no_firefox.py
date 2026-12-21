@@ -11,6 +11,7 @@ import json
 import re
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,12 @@ import urllib.parse
 import ws_echo
 
 HERE = Path(__file__).resolve().parent
+
+# bridge-cases/base-href-loads.html's log in Firefox 162 (bench/compare_bridge.py base-href-loads)
+BASE_HREF_LOADS = [
+    "ran before 1", "ran classic 1", "ran deferred 1", "ran dep 1", "ran module 1", "ran inline-dep 1", "ran inline-module 1",
+    "ran dynamic 1", "ran inserted 1", "event sheet load", "event preload load", "event image load", "event inserted script load",
+    "event inserted sheet load", "event inserted image load", "image true style 414px 37px", "fetch 200", "changed base load true"]
 
 
 class NoFirefox(unittest.TestCase):
@@ -585,6 +592,21 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
             "https://example.org/b/web/card?i=0 https://example.org/b/p.png",
             "/base-href.html /web/card?i=0 /p.png",
         ])
+
+    def test_base_href_is_where_loads_go(self):
+        """Task c6e96 (B440): scripts, module scripts, import(), stylesheets, preloads and images are
+        fetched against the document's <base href>, not its URL. Fidelity's portfolio page, whose <base>
+        is another directory than the page's, fetched every script of its application from the wrong
+        directory (401) and stayed empty after sign-in. test_base_href_is_the_base_url checks what the
+        page reads; this one, what is requested."""
+        self.root.joinpath("base-href-loads.html").write_bytes((HERE / "bridge-cases/base-href-loads.html").read_bytes())
+        shutil.copytree(HERE / "bridge-cases/base-href-loads", self.root / "base-href-loads", dirs_exist_ok=True)
+        result, data = self.run_page("base-href-loads")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "base-href-loads.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        self.assertEqual(lines[-1], BASE_HREF_LOADS)
 
     def test_site_navigator_intervention(self):
         """Task c2f24 (B442): Firefox's webcompat intervention for bugs 1280834/1899933 gives page

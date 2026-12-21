@@ -1597,6 +1597,8 @@ class Runtime(unittest.TestCase):
         self.corp_requests = []
         # (B410) refused-style.css's requests: the query, who asked ("runtime" or "viewer") and its Sec-Fetch-Site
         self.style_requests = []
+        # (task c6e96) the <base href> fixture's requests: (who asked, "runtime" or "viewer", path)
+        self.base_requests = []
         # (B201) the cross-origin frame fixtures' document requests: path, host and the headers that matter
         self.xsite_requests = []
         # (task 6ba8a) the proxy-resources fixture's resource requests, on either server: path, host,
@@ -1894,6 +1896,10 @@ class Runtime(unittest.TestCase):
                 except (BrokenPipeError, ConnectionResetError): pass
 
             def do_GET(self):
+                if "base_href" in runtime._testMethodName:
+                    # (task c6e96) every request, with who asked
+                    viewer = self.headers.get("Referer", "").startswith("http://127.0.0.1:")
+                    runtime.base_requests.append(("viewer" if viewer else "runtime", self.path))
                 if self.path.startswith(("/proxy-res/", "/proxy-resources.html")):
                     return self.proxy_resource()
                 if self.path.startswith("/nav-") and self.navigation():
@@ -2091,8 +2097,11 @@ class Runtime(unittest.TestCase):
                 pass
 
         media_case = self._testMethodName == "test_media_types_before_attachment"
-        source = HERE / ("bridge-cases" if media_case else "http-viewer")
+        base_case = self._testMethodName in ("test_base_href_loads", "test_browser_base_href")
+        source = HERE / ("bridge-cases" if media_case or base_case else "http-viewer")
         page = "media-types.html" if media_case else ("webgl-demo.html" if self._testMethodName == "test_browser_webgl" else "demo.html")
+        if base_case:
+            page = "base-href-loads.html"
         if self._testMethodName == "test_browser_canvas2d":
             page = "canvas2d-demo.html"
         if self._testMethodName == "test_browser_editable":
@@ -4294,6 +4303,28 @@ onmessage = e => {{
         self.assertFalse(result.get("ipc_denied"), result.get("ipc_denied"))
         self.assertEqual(result["js_errors"], 0)
         self.assertGreaterEqual(result["viewer"].get("frame_events", 0), 1)
+
+    def test_base_href_loads(self):
+        """Task c6e96 (B440), Fidelity's empty portfolio page: with live fetch jobs (the viewer's), what a
+        page with a <base href> loads, and what the preload scan starts for it (B415), comes from the
+        <base>'s directory. No request goes to the page's own directory instead, none is made twice, and
+        the copy is given the page's base URL, against which its images and stylesheets resolve."""
+        from test_no_firefox import BASE_HREF_LOADS
+        done = lambda e: "changed base" in e.get("state", {}).get("text", "")
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, done)
+        self.assertEqual(elements.get("state", {}).get("text", "").split("; "), BASE_HREF_LOADS)
+        root = f"http://localhost:{self.server.server_port}/"
+        bases = [op[1] for batch in batches for op in batch["ops"] if op[0] == "base"]
+        self.assertTrue(bases)
+        self.assertEqual(bases[-1], root + "base-href-loads/app/")
+        app = ["style.css", "preload.js", "classic.js", "deferred.js", "module.js", "dep.js", "inline-dep.js", "dynamic.js", "image.png",
+               "inserted.js", "inserted.css", "inserted.png", "data.txt"]
+        want = ["/base-href-loads.html", "/base-href-loads/before.js", "/base-href-loads/next/next.js"] + ["/base-href-loads/app/" + n for n in app]
+        self.assertEqual(sorted(path for _, path in self.base_requests if path != "/favicon.ico"), sorted(want))
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)
 
     def test_frame_form_submission(self):
         """B427 (task 91ad6): a form submitted in a frame's window navigates the frame, as Facebook's
@@ -6756,6 +6787,43 @@ onmessage = e => {{
             self.assertTrue(any(r["query"] == "plain" for r in self.corp_requests if r["by"] == "viewer"))
         except Exception:
             print("STYLES", seen, self.style_requests[-12:], log.read_text()[-3000:]); raise
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_base_href(self):
+        """Task c6e96 (B440) in Firefox: the copy of a page with a <base href> shows its images and
+        applies its stylesheets, loaded by the viewer from the <base>'s directory; again after reconnect."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        app = f"http://localhost:{self.server.server_port}/base-href-loads/app/"
+        state = """const p = document.getElementById('styled'), img = document.getElementById('image');
+          if (!p || !img) return null;
+          const cs = getComputedStyle(p), sheet = document.querySelector('link[rel=stylesheet]');
+          return [document.getElementById('state').textContent.endsWith('changed base load true'), document.baseURI,
+            img.currentSrc, img.naturalWidth > 0, sheet.href, cs.width, cs.height];"""
+        want = [True, app, app + "image.png", True, app + "style.css", "414px", "37px"]
+        seen = [None]
+        try:
+            for attempt in range(2):
+                if attempt:
+                    spare = browser.open(type="tab", focus=True)["handle"]; browser.close(); browser.switch_to_window(spare)
+                browser.set_context("content"); browser.navigate(self.viewer_url)
+                self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+                browser.switch_to_frame(browser.find_element("id", "page"))
+                def shown():
+                    seen[0] = browser.execute_script(state)
+                    return seen[0] == want
+                self.until(shown, timeout=20)
+                browser.switch_to_frame()
+            missed = [path for _, path in self.base_requests if path.startswith("/") and path.rsplit("/", 1)[0] == "" and
+                      path not in ("/base-href-loads.html", "/favicon.ico")]
+            self.assertEqual(missed, [])
+        except Exception:
+            print("BASE", seen, self.base_requests[-40:]); raise
         finally:
             firefox_exit.close(browser)
 

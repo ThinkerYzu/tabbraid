@@ -2464,8 +2464,9 @@
     if (!global.__mrt.mimeTypeMatches(type, moduleType)) return null;
     return { url: r.url || url, text: r.body };
   };
-  // (a module script resolves against the fallback base: an srcdoc frame's is its parent's, B383)
-  global.__mrt.baseURL = () => fallbackBase();
+  // (a module script, and an import() of a classic one, resolve against the document's base URL: its
+  // <base href>, B440; an srcdoc frame's is its parent's, B383)
+  global.__mrt.baseURL = () => documentBase();
   // whether a blob: module's URL was live when parsed: a module worker's own script's, from its
   // constructor; an import's is parsed as it is fetched
   let blobModuleParsedLive = () => false;
@@ -2483,7 +2484,7 @@
   function fetchScriptSource(el, parsed = false) {
     const src = el.getAttribute("src");
     if (src === null) return null;
-    const name = resolve(src, fallbackBase());
+    const name = resolve(src, documentBase());
     const request = scriptRequest(el, name);
     let r = parsed ? takeParsedPrefetch(request) : undefined;
     if (r === undefined) {
@@ -2504,7 +2505,7 @@
     if (!env.fetchAsync) return false;
     const src = el.getAttribute("src");
     if (src === null) return false;
-    const name = resolve(src, fallbackBase());
+    const name = resolve(src, documentBase());
     let job = null;
     try { job = bridge("fetch", { ...scriptRequest(el, name), call: "start" }); } catch (e) { job = null; }
     if (!(job && job.job)) return false;
@@ -3956,12 +3957,13 @@
     return !(sameOrigin && document.compatMode === "BackCompat");
   };
   // The request for the link's sheet: {url, request}, request null when the URL does not parse.
-  const linkSheetRequest = el => {
+  // (`base`: the preload scan's, whose document is not parsed yet)
+  const linkSheetRequest = (el, base = documentBase()) => {
     let url;
     // (a PI's sheet loads without CORS and with the document's referrer policy: CORS_NONE)
     const pi = nodeTypeOf(el) === 7;
     if (pi) url = piSheetURL(el);
-    else try { url = new URL(el.getAttribute("href"), fallbackBase()).href; } catch (e) { url = null; }
+    else try { url = new URL(el.getAttribute("href"), base).href; } catch (e) { url = null; }
     if (url === null) return { url, request: null };
     if (pi) return { url, request: { url, script: true, dest: "style", referrerPolicy: "" } };
     // without CORS, as browsers load stylesheets (Loader::LoadSheet: no-cors unless the link has a
@@ -4049,7 +4051,7 @@
     const as = preloadDestination(el);
     if (as === null) return;
     let url;
-    try { url = new URL(el.getAttribute("href"), fallbackBase()).href; } catch (e) { return; }
+    try { url = new URL(el.getAttribute("href"), documentBase()).href; } catch (e) { return; }
     const unblock = blockOnload("preload " + url);
     const { r, failed } = fetchPreload(el, as, url);
     if (r && r.pending) { unblock(); return; }
@@ -4109,19 +4111,27 @@
   });
   global.__mrt.prefetchParsed = list => {
     if (!env.fetchAsync) return;
+    // the document's base URL at each load: the first <base href>'s once the scan has passed it
+    // (nsHtml5SpeculativeLoad's SetSpeculationBase; B440)
+    const fallback = fallbackBase();
+    let base = null;
     for (const { tag, attrs } of list) {
       const el = attributeReader(attrs);
       let request = null;
+      if (tag === "base") {
+        if (base === null) try { base = new URL(resolve(el.getAttribute("href"), fallback)).href; } catch (e) { base = fallback; }
+        continue;
+      }
       if (tag === "script") {
         // a classic script Firefox runs (runScriptElementNow's checks)
         const type = (el.getAttribute("type") || "").trim().toLowerCase();
         if (type === "module" || !CLASSIC.has(type) || el.hasAttribute("nomodule")) continue;
         let name;
-        try { name = resolve(el.getAttribute("src"), fallbackBase()); } catch (e) { continue; }
+        try { name = resolve(el.getAttribute("src"), base ?? fallback); } catch (e) { continue; }
         request = scriptRequest(el, name);
       } else {
         if (!linkLoadsSheet(el)) continue;
-        request = linkSheetRequest(el).request;
+        request = linkSheetRequest(el, base ?? fallback).request;
       }
       if (request === null) continue;
       let job = null;
@@ -11001,7 +11011,7 @@
     if ((el.getAttribute("loading") || "").toLowerCase() === "lazy") return undefined;
     const src = el.getAttribute("src");
     if (src === null || src === "") return src;
-    try { return resolve(src, fallbackBase()); } catch (e) { return ""; }
+    try { return resolve(src, documentBase()); } catch (e) { return ""; }
   };
   // The image task (ImageLoadTask::Run, LoadSelectedImage). `force`: a src set by script, which loads
   // again even the URL it has (AfterMaybeChangeAttr); without it a src already loading or loaded stays
@@ -12228,6 +12238,7 @@
   //   ["adopted-root", id, sheets]  shadow adopted sheets ({text, media, disabled}), also in root specs
   //   ["r", host, spec]             an open shadow root attached since
   //   ["u", href]                   the document's URL, after pushState or replaceState
+  //   ["base", href]                (HTTP viewer) the document's base URL, with each snapshot and changed since
   //   ["history", index, count, ack] HTTP toolbar history availability and completed command task
   //   ["adopted", text]             the document's adopted sheets, as one <style> in the tab
   //   ["escroll", id, x, y, seq]    an element scroll container the page scrolled (elementScroll)
@@ -12943,12 +12954,9 @@
     if (!win || crossOriginWindowsHeld.has(win) || __mrtWindows(5, win)) return null;
     return win.__mrt.mirrorDocument(ops);
   }
-  // a document's base URL as the copy's <base> gives it: an about:blank or about:srcdoc frame's is its
-  // parent's (it has no URL of its own to resolve against)
-  const mirrorBase = () => {
-    if (!isFrameWindow || pageURL.protocol !== "about:") return pageURL.href;
-    try { return global.parent.__mrt.mirrorBase(); } catch (e) { return pageURL.href; }
-  };
+  // a document's base URL as the copy's <base> gives it (the copy leaves the page's own <base> out):
+  // its <base href>'s (B440), else its URL, or its parent's base for an about:blank or about:srcdoc frame
+  const mirrorBase = () => documentBase();
   // the document's mode for the copy (task 32304): 2 quirks, else 0; limited quirks is not told
   // apart (compatMode reads CSS1Compat for it, as in Gecko)
   const mirrorMode = () => (document.compatMode === "BackCompat" ? 2 : 0);
@@ -13002,6 +13010,9 @@
     }
     if (pageURL.href !== mirror.href) { mirror.href = pageURL.href; ops.push(["u", pageURL.href]); }
     if (env.httpViewer) {
+      // the document's base URL, which a <base> makes other than its URL (B440)
+      const base = mirrorBase();
+      if (mirror.snapshot || base !== mirror.base) { mirror.base = base; ops.push(["base", base]); }
       // the page's mode, with each snapshot: the viewer serves its copy in the same one
       const mode = mirrorMode();
       if (mirror.snapshot || mode !== mirror.mode) { mirror.mode = mode; ops.push(["mode", mode]); }

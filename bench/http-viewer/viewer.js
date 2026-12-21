@@ -89,7 +89,7 @@ let session = null, after = 0, ready = false, events = [], posting = false, task
 const INPUT_BATCH = 256;
 let syncedViewport = null, inputPending = false;
 let nodes = new Map(), ids = new WeakMap(), rules = new Map(), watched = new WeakSet();
-let scrollSeq = 0, scrollEcho = null, pageURL = "", failures = 0;
+let scrollSeq = 0, scrollEcho = null, pageURL = "", pageBase = "", failures = 0;
 let restoring = null, restoreFrame = false;
 // Element scroll containers the page scrolled (task 0bec4, the "escroll" op): per element of the copy,
 // the page's last scroll number (sent back with the owner's scroll of it), the offset applied whose
@@ -435,12 +435,13 @@ async function send() {
 }
 const XHTML = "http://www.w3.org/1999/xhtml";
 const childrenOf = n => n.namespaceURI === XHTML && n.localName === "template" ? n.content : n;
-// (a frame document's own base URL, from its spec; the page's is pageURL)
+// (a frame document's own base URL, from its spec; the page's is the "base" op's)
 const docBases = new WeakMap();
+const documentBase = doc => docBases.get(doc) ?? (pageBase || pageURL);
 function resourceBase(head) {
   let base = Array.from(head.children).find(n => n.localName === "base" && n.id === "__mrt_base");
   if (!base) { base = head.ownerDocument.createElement("base"); base.id = "__mrt_base"; head.prepend(base); }
-  base.href = docBases.get(head.ownerDocument) ?? pageURL;
+  base.href = documentBase(head.ownerDocument);
   return base;
 }
 function adoptedStyle(doc, text) {
@@ -650,7 +651,7 @@ function attrs(node, list) {
     if (name === "src" && node.namespaceURI === XHTML && node.localName === "img" && raw.trim()) {
       // Firefox can start an adopted image's request before the new frame's
       // base element is active. Use the mirrored document's base at assignment.
-      const base = docBases.get(node.ownerDocument) ?? pageURL;
+      const base = documentBase(node.ownerDocument);
       try { value = new URL(raw, base).href; } catch (_) {}
     }
     if (name === "src" && value.startsWith("blob:") && ["video", "audio"].includes(node.localName)) continue;
@@ -770,7 +771,7 @@ function preload(doc, url, crossOrigin, referrerPolicy) {
 function apply(batch) {
   const doc = frame.contentDocument, win = frame.contentWindow;
   const caret = batch.snapshot ? null : editableSelection(doc);
-  for (const op of batch.ops) if (op[0] === "u") pageURL = op[1];
+  for (const op of batch.ops) if (op[0] === "u") pageURL = op[1]; else if (op[0] === "base") pageBase = op[1];
   if (doc.head) resourceBase(doc.head);
   if (batch.snapshot) {
     historyState = null;
@@ -786,6 +787,7 @@ function apply(batch) {
     (restoring ? [restoring.x, restoring.y] : [win.scrollX, win.scrollY]) : null;
   for (const [kind, id, arg, fourth, fifth, sixth] of batch.ops) {
     if (kind === "u") { pageURL = id; continue; }
+    if (kind === "base") continue;
     if (kind === "history") {
       historyState = {index: id, count: arg};
       if (fourth === historyPending) historyPending = null;
@@ -1005,7 +1007,7 @@ async function attach() {
     await waitForRuntime();
     const result = await api("attach", {runtime: select.value, viewport: viewport()});
     newGPU(); newMedia(result.mediaEpoch);
-    session = result.session; pageURL = result.url;
+    session = result.session; pageURL = result.url; pageBase = "";
     // (one tab per window: the tab says whose page it shows)
     try { document.title = new URL(pageURL).host + " · Runtime viewer"; } catch (e) {}
     connect.disabled = true; disconnect.disabled = false; frame.style.pointerEvents = "none";

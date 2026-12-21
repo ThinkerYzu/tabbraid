@@ -1,6 +1,7 @@
 //! The loads an HTML document's source asks for, found before the document is parsed, as Firefox's
 //! speculative parser finds them (nsHtml5TreeBuilder in speculative mode, nsHtml5SpeculativeLoad):
-//! each `<script>` with a `src` and each `<link>` with an `href`, with its attributes. bridge.js starts
+//! each `<script>` with a `src` and each `<link>` with an `href`, with its attributes, and each `<base>`
+//! with an `href`, which the URLs after it resolve against. bridge.js starts
 //! their fetches together (`__mrt.prefetchParsed`), and the parser takes each answer when it reaches
 //! the element. Without it, the parser fetched each one when it got there, one round trip after
 //! another: Discord's login page waited about 21 s for its 597 scripts and stylesheets (B415).
@@ -16,8 +17,8 @@ use serde_json::{Map, Value};
 /// and `<noscript>`, which is raw text with scripting enabled).
 const TEXT_ELEMENTS: &[&str] = &["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript"];
 
-/// The `<script src>` and `<link href>` start tags of `html` outside templates, in document order, as
-/// `{"tag": "script"|"link", "attrs": {name: value}}` (names lowercase, the first of a repeated name).
+/// The `<script src>`, `<link href>` and `<base href>` start tags of `html` outside templates, in document order, as
+/// `{"tag": "script"|"link"|"base", "attrs": {name: value}}` (names lowercase, the first of a repeated name).
 /// It stops at a `<meta http-equiv=content-security-policy>`: the loads after it are subject to that
 /// policy, which only the parser's path applies.
 pub fn scan(html: &str) -> Vec<Value> {
@@ -59,7 +60,7 @@ pub fn scan(html: &str) -> Vec<Value> {
             "meta" if attrs.get("http-equiv").and_then(Value::as_str)
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")) => break,
             "script" if template == 0 && attrs.contains_key("src") => out.push(load("script", attrs)),
-            "link" if template == 0 && attrs.contains_key("href") => out.push(load("link", attrs)),
+            "link" | "base" if template == 0 && attrs.contains_key("href") => out.push(load(&name, attrs)),
             _ => {}
         }
         if TEXT_ELEMENTS.contains(&name.as_str()) {
@@ -187,6 +188,12 @@ mod tests {
             <noscript><link rel=stylesheet href=e.css></noscript><template><script src=f.js></script></template>
             <style>/* </styles> <link href=g.css> */</style><script src=h.js></script>"#;
         assert_eq!(tags(html), ["script b.js", "script h.js"]);
+    }
+
+    #[test]
+    fn finds_bases_where_they_are() {
+        assert_eq!(tags(r#"<script src=a.js></script><template><base href=/t/></template><base target=_top><base href="/app/"><link href=b.css>"#),
+            ["script a.js", "base /app/", "link b.css"]);
     }
 
     #[test]

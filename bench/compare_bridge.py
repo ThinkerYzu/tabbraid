@@ -218,6 +218,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 about:blank one get a new about:blank document of the page's origin and a load event
   frame-fallback-base  an about:blank or srcdoc frame's base URL (GAPS B383, B439): its parent's, for
                 baseURI, links and URL attributes, written, with its own <base>, nested, and in another site's frame
+  base-href-loads  where a document with a <base href> to another directory fetches from (GAPS B440, task
+                c6e96, Fidelity's empty portfolio page): scripts before and after the <base>, modules,
+                import(), stylesheets, a preload, images, script-inserted ones, fetch() and a changed <base>
   frame-loading  when frames load (task 9bf5c, the lazy-loading baseline): parser-created frames of this origin,
                 the site and another site, srcdoc, about:blank, a hidden frame the page calls, loading=lazy near
                 and far; script-inserted frames; src and srcdoc changes; WindowProxy identity; frame and page load order

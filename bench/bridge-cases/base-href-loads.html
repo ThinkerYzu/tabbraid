@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- What a document with a <base href> fetches, against release Firefox: bench/compare_bridge.py
+     base-href-loads (GAPS B440, task c6e96). Fidelity's portfolio page has a <base> to another directory
+     and names its scripts and stylesheets relative to it: fetched against the page's URL they all failed
+     and the page stayed empty after sign-in. base-href (test_no_firefox) covers what baseURI and the URL
+     attributes read; this one, where each load goes: scripts (before the <base>, classic, deferred,
+     module, inline module, import()), stylesheets, a preload and images, from the parser and inserted
+     by script, fetch(), a second <base> (ignored) and a changed one. No such file exists beside the page. -->
+<html><head><meta charset="utf-8"><title>base-href-loads</title>
+<script>window.__ran = []; window.ran = name => __ran.push(name); window.__events = {};
+const track = (name, el) => { for (const t of ["load", "error"]) el.addEventListener(t, () => { __events[name] = t; }); };</script>
+<script src="base-href-loads/before.js"></script>
+<base href="base-href-loads/app/"><base href="ignored/">
+<link rel="stylesheet" href="style.css" onload="__events.sheet = 'load'" onerror="__events.sheet = 'error'">
+<script src="classic.js"></script>
+<script defer src="deferred.js"></script>
+<script type="module" src="module.js"></script>
+<script type="module">import "./inline-dep.js"; ran("inline-module");</script>
+</head><body><p id="styled">base href loads</p>
+<img id="image" src="image.png" onload="__events.image = 'load'" onerror="__events.image = 'error'">
+<p id="state"></p>
+<script>
+import("./dynamic.js").catch(() => ran("dynamic failed"));
+addEventListener("load", async () => {
+  const log = [], L = (...a) => log.push(a.join(" "));
+  const until = f => new Promise(r => { const t0 = Date.now(), poll = () => (f() || Date.now() - t0 > 3000 ? r() : setTimeout(poll, 20)); poll(); });
+  const insert = (name, tag, attrs) => {
+    const el = Object.assign(document.createElement(tag), attrs);
+    track(name, el);
+    document.head.append(el);
+    return until(() => __events[name]);
+  };
+  await until(() => __ran.includes("dynamic") && __ran.includes("inline-module") && __ran.includes("module"));
+  // (from script: a parser-inserted preload is not fetched, GAPS B351)
+  await insert("preload", "link", { rel: "preload", as: "script", href: "preload.js" });
+  await insert("inserted script", "script", { src: "inserted.js" });
+  await insert("inserted sheet", "link", { rel: "stylesheet", href: "inserted.css" });
+  await insert("inserted image", "img", { src: "inserted.png" });
+  for (const name of ["before", "classic", "deferred", "dep", "module", "inline-dep", "inline-module", "dynamic", "inserted"]) L("ran", name, __ran.filter(n => n === name).length);
+  for (const name of ["sheet", "preload", "image", "inserted script", "inserted sheet", "inserted image"]) L("event", name, __events[name]);
+  const image = document.getElementById("image"), style = getComputedStyle(document.getElementById("styled"));
+  L("image", image.naturalWidth > 0, "style", style.width, style.height);
+  L("fetch", await fetch("data.txt").then(r => r.status));
+  document.querySelector("base").href = "/base-href-loads/next/";
+  await insert("next script", "script", { src: "next.js" });
+  L("changed base", __events["next script"], __ran.includes("next"));
+  document.querySelector("base").href = "base-href-loads/app/";
+  document.getElementById("state").textContent = log.join("; ");
+  window.__log = log;
+});
+</script></body></html>
