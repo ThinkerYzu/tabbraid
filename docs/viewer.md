@@ -425,8 +425,9 @@ use the same trusted executable and array for both commands.
 
 ```sh
 origins='["https://example.com","https://assets.example.com:8443"]'
+profile=/path/to/native-profile
 tabbraid --check-browser-origins --browser-origins "$origins"
-tabbraid --browser-origins "$origins" --profile "$(mktemp -d)" https://example.com/
+tabbraid --browser-origins "$origins" --profile "$profile" https://example.com/
 ```
 
 Require exit zero and exactly `https-origins-v1` on stdout from the probe.
@@ -436,10 +437,21 @@ browser calls and keep non-browser operations available. Never retry without
 the flag. An empty array denies all network destinations. Omitting the flag
 starts an ordinary browser.
 
-Use a new private directory per execution, terminate the viewer and discard the
-profile afterwards. A populated profile is rejected. Existing tabs, sessions,
-workers and credentials cannot be adopted. Keep the viewer token private and
-bind calls to this session and its pinned actions. The host must still validate
+Name the profile with `--profile`. It may be empty or already hold data. Saved
+sign-ins and site data in it are used, and changes made during the run stay in
+it, including cookies the granted sites set or refresh. For a session without
+saved sign-ins, pass a new private directory and discard it afterwards. Without
+`--profile`, the launcher refuses a default profile that already has data. A
+profile in use by another service is always refused.
+
+The profile does not widen the origin list. It stores cookies, localStorage,
+IndexedDB, Cache Storage, permissions and the viewer browser's media capability
+answers. It stores no open tabs, history or sessionStorage, and TabBraid has no
+service workers, so nothing in it loads a page or sends a request by itself.
+A page that reads stored data still makes its requests under the list.
+
+Keep the viewer token private and bind calls to this session and its pinned
+actions. The host must still validate
 the selected tab, frame, document and origin before evaluation.
 
 Supply exact HTTPS origins without credentials, paths, trailing slash, query,

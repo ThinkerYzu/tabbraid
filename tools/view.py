@@ -73,7 +73,8 @@ def main():
     data = xdg_home('XDG_DATA_HOME', Path.home() / '.local/share')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('url', type=site_url, nargs='?', help='site to visit, for example https://en.wikipedia.org/wiki/Main_Page')
-    parser.add_argument('--profile', type=Path, default=data / 'mini-runtime/profiles/default',
+    default_profile = data / 'mini-runtime/profiles/default'
+    parser.add_argument('--profile', type=Path, default=default_profile,
                         help='native profile directory (default: %(default)s)')
     parser.add_argument('--port', type=port_number, default=0, help='loopback viewer port; 0 chooses a free port (default)')
     parser.add_argument('--environment', type=Path, help='optional comparison environment recording instead of built-in defaults')
@@ -100,7 +101,8 @@ def main():
     mcp.add_argument('--mcp-stdio', dest='mcp', action='store_const', const='--mcp-stdio',
                      help='serve MCP on stdin/stdout until the client disconnects; the URL is optional. '
                           'Needs Python 3.11+ and the packages in tools/requirements-mcp.txt')
-    parser.add_argument('--browser-origins', metavar='JSON', help='restrict a fresh profile to an array of exact HTTPS origins')
+    parser.add_argument('--browser-origins', metavar='JSON', help='restrict the session to an array of exact HTTPS origins; saved sign-ins and site data '
+                             'are used only from a profile named with --profile')
     parser.add_argument('--check-browser-origins', action='store_true', help='validate the policy and print the supported version without launching')
     args = parser.parse_args()
     if args.check_browser_origins and args.browser_origins is None:
@@ -157,8 +159,12 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 parser.exit(1, f'Profile already in use: {profile}\nChoose another with --profile DIRECTORY.\n')
-            if args.browser_origins is not None and any(p.name != '.viewer.lock' for p in profile.iterdir()):
-                parser.error('restricted browser requires an empty profile')
+            # A restricted session uses saved sign-ins only from a profile its caller named. argparse
+            # returns the default object itself, so a --profile naming the same directory is explicit.
+            if (args.browser_origins is not None and args.profile is default_profile
+                    and any(p.name != '.viewer.lock' for p in profile.iterdir())):
+                parser.error('the default profile has saved data; pass --profile DIRECTORY to choose '
+                             'the profile a restricted browser uses')
             seed = profile / 'seed'
             seed.mkdir(mode=0o700, exist_ok=True)
             cache = xdg_home('XDG_CACHE_HOME', Path.home() / '.cache')
