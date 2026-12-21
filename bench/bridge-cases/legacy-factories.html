@@ -1,0 +1,57 @@
+<!doctype html><meta charset="utf-8"><title>legacy-factories</title><body><script>
+// new Image(), new Audio() and new Option() with the page's DOM methods replaced (GAPS B447, task
+// 4ff7c): Firefox makes their elements internally, so none of the replacements is called. Fidelity's
+// Ensighten wraps document.createElement and watched the runtime's beacon images, then looped.
+window.__log = [];
+const log = s => window.__log.push(s);
+let calls = [];
+const wrap = (obj, name, label) => {
+  const orig = obj[name];
+  obj[name] = function () { calls.push(label + " " + String(arguments[0])); return orig.apply(this, arguments); };
+};
+wrap(document, "createElement", "document.createElement");
+wrap(document, "createElementNS", "document.createElementNS");
+wrap(document, "createTextNode", "document.createTextNode");
+wrap(Document.prototype, "createElement", "Document.prototype.createElement");
+wrap(Document.prototype, "createTextNode", "Document.prototype.createTextNode");
+wrap(Element.prototype, "setAttribute", "Element.prototype.setAttribute");
+wrap(Node.prototype, "appendChild", "Node.prototype.appendChild");
+const src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
+Object.defineProperty(HTMLMediaElement.prototype, "src", { configurable: true, enumerable: true, get: src.get,
+  set(v) { calls.push("HTMLMediaElement src " + v); src.set.call(this, v); } });
+const attrs = el => Array.from(el.attributes, a => a.name + "=" + JSON.stringify(a.value)).join(" ");
+const took = (what, f) => {
+  calls = [];
+  let r;
+  try { r = f(); } catch (e) { log(what + " threw " + e.name); return; }
+  log(what + " calls " + JSON.stringify(calls) + " " + r.localName + " [" + attrs(r) + "]");
+  return r;
+};
+const i = took("Image(3, 4)", () => new Image(3, 4));
+log("  " + i.width + "x" + i.height + " own " + Object.getOwnPropertyNames(i).join(",") + " proto " + (Object.getPrototypeOf(i) === HTMLImageElement.prototype));
+took("Image()", () => new Image());
+took("Image(3.7, '12')", () => new Image(3.7, "12"));
+took("Image(-1, 2**31)", () => new Image(-1, 2 ** 31));
+took("Image(NaN)", () => new Image(NaN));
+const a = took("Audio()", () => new Audio());
+log("  src " + JSON.stringify(a.src) + " paused " + a.paused);
+const a2 = took("Audio('a.mp3')", () => new Audio("a.mp3"));
+log("  src " + a2.src.replace(location.origin, "ORIGIN"));
+const o = took("Option('t', 'v')", () => new Option("t", "v"));
+log("  text " + o.text + " value " + o.value + " selected " + o.selected + " default " + o.defaultSelected + " children " + o.childNodes.length);
+const o2 = took("Option('t2', 'v2', true, false)", () => new Option("t2", "v2", true, false));
+log("  selected " + o2.selected + " default " + o2.defaultSelected);
+const o3 = took("Option('', undefined, false, true)", () => new Option("", undefined, false, true));
+log("  selected " + o3.selected + " default " + o3.defaultSelected + " value " + JSON.stringify(o3.value) + " children " + o3.childNodes.length);
+took("Option()", () => new Option());
+// a MutationObserver on the document sees nothing of a detached element
+const records = [];
+const mo = new MutationObserver(rs => { for (const r of rs) records.push(r.type + " " + r.target.nodeName + " " + r.attributeName); });
+mo.observe(document, { subtree: true, attributes: true, childList: true });
+const beacon = new Image();
+beacon.src = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+setTimeout(() => {
+  log("records " + JSON.stringify(records));
+  log("done");
+}, 0);
+</script></body></html>

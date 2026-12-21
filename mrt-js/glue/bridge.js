@@ -210,6 +210,14 @@
   const isFrameWindow = global.__mrt.isFrameWindow;
   // a dedicated worker's global (prelude.js): [Exposed=Window]-only statements are guarded
   const isWorker = typeof __mrtWorkerScope === "object";
+  // The DOM methods the bridge builds elements with, taken before any page script runs: Gecko makes
+  // the legacy factory functions' elements internally, so a page that replaces document.createElement
+  // or setAttribute never sees new Image() call them (GAPS B447: Fidelity's Ensighten wraps
+  // createElement and recorded its own beacon images, and its report splitter then looped forever).
+  const domCreateElement = isWorker ? null : Document.prototype.createElement,
+    domCreateTextNode = isWorker ? null : Document.prototype.createTextNode,
+    domSetAttribute = isWorker ? null : Element.prototype.setAttribute,
+    domAppendChild = isWorker ? null : Node.prototype.appendChild;
 
   // ---- the bridge ----
 
@@ -16352,24 +16360,30 @@
     // the legacy factory functions' make functions (HTMLImageElement::Image, HTMLAudioElement::Audio,
     // HTMLOptionElement::Option: the option's selectedness is the `selected` argument, kept as if
     // script had set it)
+    // (through the DOM methods taken at start, never the page's: GAPS B447)
+    const make = name => reflectApply(domCreateElement, document, [name]);
+    const setAttr = (el, name, v) => reflectApply(domSetAttribute, el, [name, v]);
+    // (an unsigned long argument, written as SetUnsignedIntAttr does: above 2^31 - 1 the default 0)
+    const dimension = v => { const n = v >>> 0; return `${n > 0x7fffffff ? 0 : n}`; };
     lazyImpls["Window.Image"] = (w, h) => {
-      const img = document.createElement("img");
-      if (w !== undefined) img.setAttribute("width", w);
-      if (h !== undefined) img.setAttribute("height", h);
+      const img = make("img");
+      if (w !== undefined) setAttr(img, "width", dimension(w));
+      if (h !== undefined) setAttr(img, "height", dimension(h));
       return img;
     };
     lazyImpls["Window.Audio"] = src => {
-      const audio = document.createElement("audio");
-      audio.setAttribute("preload", "auto");
-      if (src !== undefined) audio.src = String(src);
+      const audio = make("audio");
+      setAttr(audio, "preload", "auto");
+      // (HTMLAudioElement::Audio sets the src attribute, as the src setter does)
+      if (src !== undefined) setAttr(audio, "src", String(src));
       return audio;
     };
     lazyImpls["Window.Option"] = (text = "", value, defaultSelected = false, selected = false) => {
-      const option = document.createElement("option");
+      const option = make("option");
       text = String(text);
-      if (text !== "") option.appendChild(document.createTextNode(text));
-      if (value !== undefined) option.setAttribute("value", String(value));
-      if (defaultSelected) option.setAttribute("selected", "");
+      if (text !== "") reflectApply(domAppendChild, option, [reflectApply(domCreateTextNode, document, [text])]);
+      if (value !== undefined) setAttr(option, "value", String(value));
+      if (defaultSelected) setAttr(option, "selected", "");
       setRawSelected(option, !!selected);
       return option;
     };

@@ -56,6 +56,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 the errors, query(), a worker's lock dropped when it is terminated, a data: worker
   compression   CompressionStream and DecompressionStream (Gecko's dom/compression): each format's bytes
                 and chunks, the errors, a Response over a stream (the sites' log pings), a worker
+  legacy-factories  new Image(), new Audio() and new Option() with the page's createElement, createTextNode,
+                setAttribute, appendChild and media src setter replaced (GAPS B447, task 4ff7c: Fidelity's
+                Ensighten watched the runtime's beacon images): none is called, and the elements' state
   mutation-observer-attr  MutationObserver.observe() with an Attr target (GAPS B378): XPath, owned and detached
                 Attrs, the option errors, no records, and an element observer beside it
   window-event  window.event (Gecko's nsPIDOMWindowInner::SetEvent around each listener, GAPS D108): the
