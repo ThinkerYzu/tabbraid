@@ -1,0 +1,75 @@
+<!doctype html><meta charset="utf-8"><body><script>
+// The runtime's JS helpers that make nodes, with the page's DOM methods replaced (GAPS B449, task
+// c0249): Firefox makes these nodes internally, so none of the replacements is called. The case
+// legacy-factories covers new Image(), new Audio() and new Option() (B447).
+window.__log = [];
+const log = s => window.__log.push(s);
+let calls = [];
+const wrap = (obj, name, label) => {
+  const orig = obj[name];
+  obj[name] = function () { calls.push(label + " " + String(arguments[0] && arguments[0].nodeName || arguments[0])); return orig.apply(this, arguments); };
+};
+wrap(document, "createElement", "document.createElement");
+wrap(document, "createTextNode", "document.createTextNode");
+wrap(document, "createDocumentFragment", "document.createDocumentFragment");
+wrap(document, "querySelector", "document.querySelector");
+wrap(Document.prototype, "createElement", "Document.prototype.createElement");
+wrap(Document.prototype, "createTextNode", "Document.prototype.createTextNode");
+wrap(Document.prototype, "createDocumentFragment", "Document.prototype.createDocumentFragment");
+wrap(Document.prototype, "querySelector", "Document.prototype.querySelector");
+wrap(Element.prototype, "setAttribute", "Element.prototype.setAttribute");
+wrap(Node.prototype, "appendChild", "Node.prototype.appendChild");
+wrap(Node.prototype, "insertBefore", "Node.prototype.insertBefore");
+const inner = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+Object.defineProperty(Element.prototype, "innerHTML", { configurable: true, enumerable: true, get: inner.get,
+  set(v) { calls.push("Element innerHTML"); inner.set.call(this, v); } });
+const text = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+Object.defineProperty(Node.prototype, "textContent", { configurable: true, enumerable: true,
+  get() { calls.push("Node textContent get"); return text.get.call(this); },
+  set(v) { calls.push("Node textContent set"); text.set.call(this, v); } });
+const head = Object.getOwnPropertyDescriptor(Document.prototype, "head");
+Object.defineProperty(Document.prototype, "head", { configurable: true, enumerable: true,
+  get() { calls.push("Document head"); return head.get.call(this); } });
+const markup = n => n.nodeType === 11 ? "#fragment(" + Array.from(n.childNodes, markup).join("") + ")" : n.nodeType === 3 ? JSON.stringify(n.data) : n.outerHTML;
+const took = (what, f, show) => {
+  calls = [];
+  let r;
+  try { r = f(); } catch (e) { log(what + " threw " + e.name); return; }
+  log(what + " calls " + JSON.stringify(calls) + " -> " + show(r));
+};
+const table = document.body.appendChild(document.createElement("table"));
+const html = () => table.outerHTML;
+took("createCaption", () => table.createCaption(), html);
+took("createTHead", () => table.createTHead(), html);
+took("createTFoot", () => table.createTFoot(), html);
+took("insertRow() empty", () => table.insertRow(), html);
+took("createTBody", () => table.createTBody(), html);
+took("insertRow(0)", () => table.insertRow(0), html);
+took("insertRow(-1)", () => table.insertRow(-1), html);
+took("tHead.insertRow()", () => table.tHead.insertRow(), html);
+took("rows[0].insertCell()", () => table.rows[0].insertCell(), html);
+took("rows[0].insertCell(0)", () => table.rows[0].insertCell(0), html);
+took("insertRow(9)", () => table.insertRow(9), html);
+const t2 = document.createElement("table");
+took("bare insertRow()", () => t2.insertRow(), () => t2.outerHTML);
+const select = document.body.appendChild(document.createElement("select"));
+took("select.length = 2", () => { select.length = 2; }, () => select.outerHTML);
+took("options.length = 3", () => { select.options.length = 3; }, () => select.outerHTML);
+const opt = new Option("x", "x");
+took("options[5] = option", () => { select.options[5] = opt; }, () => select.outerHTML);
+took("select[7] = option", () => { select[7] = new Option("y", "y"); }, () => select.outerHTML);
+const cue = new VTTCue(0, 1, "cue <b>text</b>");
+// (the calls only: Firefox parses the cue text into nodes, the runtime makes one text node, B451)
+took("getCueAsHTML", () => cue.getCueAsHTML(), f => f.nodeType);
+// (the setHTML text is the only part compared: Firefox 162 has it behind a pref)
+if (typeof Element.prototype.setHTML === "function") {
+  const d = document.body.appendChild(document.createElement("div"));
+  calls = [];
+  d.setHTML("<b>s</b>");
+  log("setHTML reached " + JSON.stringify(calls.filter(c => !c.startsWith("Node textContent"))));
+} else log("setHTML reached []");
+took("title = 'one' (no title element)", () => { document.title = "one"; }, () => document.head.innerHTML);
+took("title = 'two'", () => { document.title = "two"; }, () => document.head.innerHTML);
+took("title get", () => document.title, JSON.stringify);
+log("done");
+</script></body></html>

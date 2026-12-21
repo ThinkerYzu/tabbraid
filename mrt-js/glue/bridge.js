@@ -214,10 +214,16 @@
   // the legacy factory functions' elements internally, so a page that replaces document.createElement
   // or setAttribute never sees new Image() call them (GAPS B447: Fidelity's Ensighten wraps
   // createElement and recorded its own beacon images, and its report splitter then looped forever).
+  // The table, select, cue, setHTML, title, viewer-sync and render helpers use them too (B449).
   const domCreateElement = isWorker ? null : Document.prototype.createElement,
     domCreateTextNode = isWorker ? null : Document.prototype.createTextNode,
+    domCreateDocumentFragment = isWorker ? null : Document.prototype.createDocumentFragment,
     domSetAttribute = isWorker ? null : Element.prototype.setAttribute,
-    domAppendChild = isWorker ? null : Node.prototype.appendChild;
+    domAppendChild = isWorker ? null : Node.prototype.appendChild,
+    domInsertBefore = isWorker ? null : Node.prototype.insertBefore,
+    domQuerySelector = isWorker ? null : Document.prototype.querySelector,
+    domTextContent = isWorker ? null : reflectGetOwnPropertyDescriptor(Node.prototype, "textContent"),
+    domHead = isWorker ? null : reflectGetOwnPropertyDescriptor(Document.prototype, "head").get;
 
   // ---- the bridge ----
 
@@ -3196,8 +3202,8 @@
       defM("Element", "setHTML", function (html, options) {
         if (arguments.length < 1) throw new TypeError("Element.setHTML: At least 1 argument required, but only 0 passed");
         const doc = document.implementation.createHTMLDocument("");
-        const box = doc.createElement("div");
-        innerHTMLDesc.set.call(box, String(html));
+        const box = reflectApply(domCreateElement, doc, ["div"]);
+        reflectApply(domSetInnerHTML, box, [String(html)]);
         for (const el of [...box.querySelectorAll("*")]) {
           if (["script", "iframe", "object", "embed", "frame", "frameset", "noscript", "template", "style", "link", "meta", "base"].includes(el.localName)) { el.remove(); continue; }
           for (const name of el.getAttributeNames()) {
@@ -3304,6 +3310,8 @@
     nativeNodeMember("Element", "outerHTML");
     for (const name of ["insertAdjacentHTML", "insertAdjacentElement", "insertAdjacentText"]) nativeNodeMember("Element", name);
   }
+  // (the native innerHTML setter, before the page or the Trusted Types sinks can replace it: setHTML, B449)
+  const domSetInnerHTML = isWorker ? null : reflectGetOwnPropertyDescriptor(Element.prototype, "innerHTML").set;
   // Attr and NamedNodeMap are the C++ layer's (native_attrs.h, task e9dce): an Attr wraps its
   // element's attribute (GAPS B65), the same object while the attribute is there, detached with its
   // last value when the attribute is removed by any path; NamedNodeMap is one live object per element.
@@ -4885,9 +4893,12 @@
       const liveOf = (el, key, query) => sameObject(el, key, () => liveList(HTMLCollection, () => query(el)));
       def("HTMLTableElement", "tBodies", function () { return liveOf(this, "tBodies", t => childrenTagged(t, "tbody")); });
       def("HTMLTableElement", "rows", function () { return liveOf(this, "rows", tableRows); });
+      // (the table's own elements, made as Gecko makes them, without the page's DOM methods: B449)
+      const make = (el, tag) => reflectApply(domCreateElement, el.ownerDocument, [tag]);
+      const insert = (parent, node, before) => reflectApply(domInsertBefore, parent, [node, before]);
       const create = (tag, where) => function () {
         let el = firstChildTagged(this, tag);
-        if (!el) { el = this.ownerDocument.createElement(tag); this.insertBefore(el, where(this)); }
+        if (!el) { el = make(this, tag); insert(this, el, where(this)); }
         return el;
       };
       defM("HTMLTableElement", "createCaption", create("caption", t => t.firstChild));
@@ -4898,25 +4909,24 @@
       }
       // CreateTBody: after the last tbody child, or at the end
       defM("HTMLTableElement", "createTBody", function () {
-        const el = this.ownerDocument.createElement("tbody");
+        const el = make(this, "tbody");
         const bodies = childrenTagged(this, "tbody");
-        this.insertBefore(el, bodies.length ? bodies[bodies.length - 1].nextSibling : null);
+        insert(this, el, bodies.length ? bodies[bodies.length - 1].nextSibling : null);
         return el;
       });
       defM("HTMLTableElement", "insertRow", function (index = -1) {
         index = Number(index) | 0;
         const rows = tableRows(this);
         if (index < -1 || index > rows.length) throw indexSizeError();
-        const row = this.ownerDocument.createElement("tr");
+        const row = make(this, "tr");
         if (rows.length) {
           const ref = rows[index === -1 || index === rows.length ? rows.length - 1 : index];
-          if (index === -1 || index === rows.length) ref.parentNode.appendChild(row);
-          else ref.parentNode.insertBefore(row, ref);
+          insert(ref.parentNode, row, index === -1 || index === rows.length ? null : ref);
         } else {
           let group = null;
           for (let c = this.lastChild; c; c = c.previousSibling) if (isHTMLEl(c, "tbody")) { group = c; break; }
-          if (!group) { group = this.ownerDocument.createElement("tbody"); this.appendChild(group); }
-          group.appendChild(row);
+          if (!group) { group = make(this, "tbody"); insert(this, group, null); }
+          insert(group, row, null);
         }
         return row;
       });
@@ -4932,8 +4942,8 @@
         index = Number(index) | 0;
         const rows = childrenTagged(this, "tr");
         if (index < -1 || index > rows.length) throw indexSizeError();
-        const row = this.ownerDocument.createElement("tr");
-        this.insertBefore(row, index === -1 || index === rows.length ? null : rows[index]);
+        const row = make(this, "tr");
+        insert(this, row, index === -1 || index === rows.length ? null : rows[index]);
         return row;
       });
       defM("HTMLTableSectionElement", "deleteRow", function (index) {
@@ -4958,8 +4968,8 @@
         index = Number(index) | 0;
         const cells = childrenTagged(this, "td", "th");
         if (index < -1 || index > cells.length) throw indexSizeError();
-        const cell = this.ownerDocument.createElement("td");
-        this.insertBefore(cell, index === -1 || index === cells.length ? null : cells[index]);
+        const cell = make(this, "td");
+        insert(this, cell, index === -1 || index === cells.length ? null : cells[index]);
         return cell;
       });
       defM("HTMLTableRowElement", "deleteCell", function (index) {
@@ -6287,11 +6297,12 @@
       if (!(option instanceof HTMLOptionElement)) throw new TypeError(`${iface} setter: Value being assigned does not implement interface HTMLOptionElement.`);
       const options = selectOptions(select), n = index - options.length;
       if (n > 0) {
-        const fragment = select.ownerDocument.createDocumentFragment();
-        for (let i = 0; i < n; i++) fragment.appendChild(select.ownerDocument.createElement("option"));
-        select.appendChild(fragment);
+        // (the filler options without the page's DOM methods, as Gecko makes them: B449)
+        const doc = select.ownerDocument, fragment = reflectApply(domCreateDocumentFragment, doc, []);
+        for (let i = 0; i < n; i++) reflectApply(domAppendChild, fragment, [reflectApply(domCreateElement, doc, ["option"])]);
+        reflectApply(domAppendChild, select, [fragment]);
       }
-      if (n >= 0) select.appendChild(option);
+      if (n >= 0) reflectApply(domAppendChild, select, [option]);
       else if (options[index] !== option) options[index].parentNode.replaceChild(option, options[index]);
     });
     // (the piece below reads it through this, not through the let binding)
@@ -6351,7 +6362,7 @@
             const length = Number(v) >>> 0, options = selectOptions(this);
             if (length < options.length) { for (const o of options.slice(length)) o.remove(); return; }
             if (length > 100000) return;
-            for (let i = options.length; i < length; i++) this.appendChild(this.ownerDocument.createElement("option"));
+            for (let i = options.length; i < length; i++) reflectApply(domAppendChild, this, [reflectApply(domCreateElement, this.ownerDocument, ["option"])]);
           }));
       def("HTMLSelectElement", "form", function () { return formOwner(this); });
       def("HTMLSelectElement", "type", function () { return this.hasAttribute("multiple") ? "select-multiple" : "select-one"; });
@@ -6457,7 +6468,11 @@
       objectAssign(this, { region: null, vertical: "", snapToLines: true, line: "auto", lineAlign: "start", position: "auto",
         positionAlign: "auto", size: 100, align: "center", text: String(text) });
     }
-    getCueAsHTML() { const f = document.createDocumentFragment(); f.appendChild(document.createTextNode(this.text)); return f; }
+    getCueAsHTML() {
+      const f = reflectApply(domCreateDocumentFragment, document, []);
+      reflectApply(domAppendChild, f, [reflectApply(domCreateTextNode, document, [this.text])]);
+      return f;
+    }
   }
   // TextTrack, TextTrackList and TextTrackCueList (dom/media/webvtt TextTrack.cpp, TextTrackList.cpp,
   // TextTrackCueList.cpp): a media element's textTracks, the tracks addTextTrack makes and their
@@ -13803,12 +13818,12 @@
             const wanted = specs.map((spec, index) => {
               let n = old[index];
               if (typeof spec.t === "string") {
-                if (!n || n.nodeType !== 3) n = document.createTextNode(spec.t);
+                if (!n || n.nodeType !== 3) n = reflectApply(domCreateTextNode, document, [spec.t]);
                 else if (n.data !== spec.t) n.data = spec.t;
               } else {
                 if (!n || n.nodeType !== 1 || n.localName !== spec.n) {
-                  n = document.createElement(spec.n);
-                  for (const [name, value] of spec.a) if (!/^(src|href|style)$/i.test(name)) n.setAttribute(name, value);
+                  n = reflectApply(domCreateElement, document, [spec.n]);
+                  for (const [name, value] of spec.a) if (!/^(src|href|style)$/i.test(name)) reflectApply(domSetAttribute, n, [name, value]);
                 }
                 sync(n, spec.c);
               }
@@ -13817,7 +13832,7 @@
             let cursor = parent.firstChild;
             for (const n of wanted) {
               if (n === cursor) cursor = cursor.nextSibling;
-              else parent.insertBefore(n, cursor);
+              else reflectApply(domInsertBefore, parent, [n, cursor]);
             }
             const keep = new Set(wanted);
             for (const n of arrayFrom(childNodes(parent))) if (!keep.has(n)) n.remove();
@@ -14540,9 +14555,9 @@
       if (!de) return;
       let base = null;
       if (document.head && !document.head.querySelector("base")) {
-        base = document.createElement("base");
-        base.setAttribute("href", pageURL.href);
-        document.head.insertBefore(base, document.head.firstChild);
+        base = reflectApply(domCreateElement, document, ["base"]);
+        reflectApply(domSetAttribute, base, ["href", pageURL.href]);
+        reflectApply(domInsertBefore, document.head, [base, document.head.firstChild]);
       }
       const html = "<!DOCTYPE html>" + nativeSerialize(de, true);
       if (base) base.remove();
@@ -16412,8 +16427,15 @@
       }
       return false;
     });
-    lazyDef("Document", "title", function () { const t = this.querySelector("title"); return t ? t.textContent.trim() : ""; },
-      function (v) { let t = this.querySelector("title"); if (!t && this.head) { t = this.createElement("title"); this.head.appendChild(t); } if (t) t.textContent = String(v); });
+    // (the title element found, made and filled without the page's DOM methods, as Gecko does: B449)
+    const titleElement = doc => reflectApply(domQuerySelector, doc, ["title"]);
+    lazyDef("Document", "title", function () { const t = titleElement(this); return t ? reflectApply(domTextContent.get, t, []).trim() : ""; },
+      function (v) {
+        let t = titleElement(this);
+        const head = reflectApply(domHead, this, []);
+        if (!t && head) { t = reflectApply(domCreateElement, this, ["title"]); reflectApply(domAppendChild, head, [t]); }
+        if (t) reflectApply(domTextContent.set, t, [String(v)]);
+      });
     const focus_ = function focus(options) {
       if (this.ownerDocument !== global.document || !isFocusable(this)) return;
       if (global.document.activeElement !== this) moveFocus(this);
