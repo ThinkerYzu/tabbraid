@@ -717,6 +717,23 @@ impl<'a> TElement for H<'a> {
                     push_css(&format!("{css_name}:{value}"));
                 }
             }
+            // Gecko: SVGElement's mapped attributes (SVGElement::IsAttributeMapped, SVGMappedAttrParser): a
+            // presentation attribute is its CSS property, a number without a unit being a length in px.
+            // Only the ones that decide the size and place of text, and what is rendered, are mapped: the
+            // rest (fill, stroke, ...) are the viewer's to draw (GAPS B456).
+            if a.ns == 0 && self.node().ns == 6 {
+                match &**name {
+                    "font-size" | "letter-spacing" | "word-spacing" => {
+                        let value = value.trim();
+                        let unit = if value.parse::<f32>().is_ok() { "px" } else { "" };
+                        push_css(&format!("{}:{value}{unit}", &**name));
+                    }
+                    "font-family" | "font-style" | "font-weight" | "font-stretch" | "font-variant" | "text-anchor" | "direction" | "display" | "visibility" => {
+                        push_css(&format!("{}:{value}", &**name));
+                    }
+                    _ => {}
+                }
+            }
             if *name == local_name!("bgcolor") {
                 if let Some((r, g, b)) = color(value) {
                     use style::color::AbsoluteColor;

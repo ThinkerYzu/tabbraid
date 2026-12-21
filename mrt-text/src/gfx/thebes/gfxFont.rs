@@ -374,7 +374,21 @@ impl gfxFont {
         let sTypoDescender = os2i16(70);
         let sTypoLineGap = os2i16(72);
 
-        if os2.is_some() && sTypoAscender != 0 && yScale > 0.0 {
+        // Hack around broken Nimbus font metrics, see bug 2082557
+        let kUseTypoMetricsMask = 1 << 7;
+        let usWinAscent = os2u16(74);
+        if yScale > 0.0
+            && (os2u16(62) & kUseTypoMetricsMask) == 0
+            && sTypoLineGap > 0
+            && usWinAscent != 0
+            && entry.GetFontTable(*b"name").and_then(|t| EnglishFamilyName(&t)).is_some_and(|n| n.starts_with("Nimbus "))
+        {
+            m.maxAscent = NS_round(usWinAscent as f64 * yScale);
+            m.emAscent = m.maxAscent;
+            m.maxDescent = NS_round(os2u16(76) as f64 * yScale);
+            m.emDescent = m.maxDescent;
+            lineHeight = m.maxAscent + m.maxDescent;
+        } else if os2.is_some() && sTypoAscender != 0 && yScale > 0.0 {
             m.emAscent = sTypoAscender as f64 * yScale;
             m.emDescent = -(sTypoDescender as f64) * yScale;
             let typoHeight = sTypoAscender - sTypoDescender + sTypoLineGap;
@@ -382,7 +396,6 @@ impl gfxFont {
 
             // If the OS/2 fsSelection USE_TYPO_METRICS bit is set, set maxAscent/Descent from the sTypo*
             // fields instead of hhea.
-            let kUseTypoMetricsMask = 1 << 7;
             if (os2u16(62) & kUseTypoMetricsMask) != 0 || (m.maxAscent == 0.0 && m.maxDescent == 0.0) {
                 // We use NS_round here to parallel the pixel-rounded values that freetype gives us for
                 // ftMetrics.ascender/descender.
@@ -679,6 +692,30 @@ impl gfxFont {
         run.mGlyphs = glyphs;
         run
     }
+}
+
+/// The English family name in a 'name' table: FT_Face::family_name for a font that has a Windows English
+/// record of name 1, or else a Macintosh Roman one.
+fn EnglishFamilyName(aTable: &[u8]) -> Option<String> {
+    let strings = usize::from(be16(aTable, 4)?);
+    let mut mac = None;
+    for i in 0..usize::from(be16(aTable, 2)?) {
+        let record = |field: usize| be16(aTable, 6 + 12 * i + 2 * field);
+        let (platform, language, name) = (record(0)?, record(2)?, record(3)?);
+        if name != 1 {
+            continue;
+        }
+        let start = strings + usize::from(record(5)?);
+        let Some(bytes) = aTable.get(start..start + usize::from(record(4)?)) else { continue };
+        if platform == 3 && language == 0x409 {
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+        if platform == 1 && language == 0 && mac.is_none() {
+            mac = Some(bytes.iter().map(|&b| b as char).collect());
+        }
+    }
+    mac
 }
 
 // Gecko: gfx/thebes/gfxFT2FontBase.cpp SnapLineToPixels

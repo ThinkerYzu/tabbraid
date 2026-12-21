@@ -679,6 +679,21 @@ impl nsFontMetrics {
         }
         0
     }
+
+    // ADAPTER: the advance of a string and the highest ascent and descent of the fonts it uses, in app
+    // units (gfxTextRun::MeasureText on GetWidth's text run), for SVG text (SVGGeometry.rs).
+    pub fn MeasureString(&self, aString: &[u16]) -> gfxFont_RunMetrics {
+        let provider = StubPropertyProvider;
+        let length = aString.len() as u32;
+        let textRun = self.mFontGroup.MakeTextRun__T_ptr_uint32_t_DrawTarget_ptr_int32_t_ShapedTextFlags_Flags_gfxMissingFontRecorder_ptr(
+            aString, length, None, self.AppUnitsPerDevPixel(), self.AutoTextRun_ComputeFlags(), nsTextFrameUtils_Flags::default(), None,
+        );
+        textRun.map_or_else(gfxFont_RunMetrics::new, |textRun| {
+            textRun.borrow().MeasureText__Range_BoundingBoxType_DrawTarget_ptr_PropertyProvider_ptr(
+                gfxTextRun_Range::new(0, length), gfxFont_BoundingBoxType::LOOSE_INK_EXTENTS, None, Some(&provider),
+            )
+        })
+    }
 }
 
 // Gecko: gfx/src/nsFontMetrics.cpp (anonymous namespace) StubPropertyProvider

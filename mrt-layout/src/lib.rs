@@ -266,6 +266,9 @@ pub use nsCounterManager_rs::*;
 #[path = "layout/svg/SVGOuterSVGFrame.rs"]
 mod SVGOuterSVGFrame_rs;
 pub use SVGOuterSVGFrame_rs::*;
+#[path = "layout/svg/SVGGeometry.rs"]
+mod SVGGeometry_rs;
+pub use SVGGeometry_rs::*;
 #[cfg(test)]
 #[path = "layout/forms/FormControlTests.rs"]
 mod FormControlTests_rs;

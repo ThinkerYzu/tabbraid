@@ -2930,6 +2930,13 @@
   });
   // SVGAElement's target and SVGURIReference's href, over the same piece
   if (!isWorker) for (const name of ["target", "href"]) lazyMember(SVGAElement.prototype, name, "getter", 0, LAZY_HTML_MEMBERS);
+  // SVG geometry (B456: Highcharts lays its axes out by the labels' getBBox), over the same piece
+  if (!isWorker) {
+    lazyMember(SVGGraphicsElement.prototype, "getBBox", "method", 0, LAZY_HTML_MEMBERS);
+    // (what Highcharts tests SVG support by, before it outlines its data labels)
+    lazyMember(SVGSVGElement.prototype, "createSVGRect", "method", 0, LAZY_HTML_MEMBERS);
+    for (const [name, length] of [["getNumberOfChars", 0], ["getComputedTextLength", 0], ["getSubStringLength", 2]]) lazyMember(SVGTextContentElement.prototype, name, "method", length, LAZY_HTML_MEMBERS);
+  }
   // The rest of HTMLElement's and Element's members that release Firefox has (B237: YouTube's
   // BotGuard samples members of an element it makes and folds their typeof into its key; a member
   // missing here made it decode garbage). As Gecko's nsGenericHTMLElement and Element:
@@ -3174,6 +3181,44 @@
         const el = this;
         return animatedOf(svgHrefs, el, () => el.getAttributeNS(hrefAttr(el), "href") ?? "", v => writeAttributeNS(el, hrefAttr(el), "href", v));
       });
+      // SVGGraphicsElement's getBBox and SVGTextContentElement's lengths (B456), computed by the layout
+      // thread from the DOM and the styles (mrt-layout SVGGeometry.rs). A box is a new SVGRect on
+      // every call, whose members the page may write; the interface itself is not a global (GAPS B281).
+      const svgRects = new WeakMap();
+      const rectState = (r, member) => {
+        const s = svgRects.get(r);
+        if (s === undefined) throw new TypeError(`'${member}' called on an object that does not implement interface SVGRect.`);
+        return s;
+      };
+      const SVGRectProto = {};
+      ["x", "y", "width", "height"].forEach((name, i) => defineOwn(SVGRectProto, name, {
+        get() { return rectState(this, "get " + name)[i]; },
+        set(v) {
+          const s = rectState(this, "set " + name), n = mathFround(v);
+          if (!Number.isFinite(n)) throw new TypeError(`SVGRect.${name} setter: Value being assigned is not a finite floating-point value.`);
+          s[i] = n;
+        }, enumerable: true, configurable: true }));
+      defineOwn(SVGRectProto, Symbol.toStringTag, { value: "SVGRect", configurable: true });
+      const svgGeometry = (el, text) => {
+        const answer = __mrtComputed(9, el, "", text);
+        return answer === "" ? [0, 0, 0, 0] : answer.split(" ").map(Number);
+      };
+      const ALL_CHARS = "0,4294967295";
+      const makeSVGRect = values => {
+        const r = { __proto__: SVGRectProto };
+        svgRects.set(r, values);
+        return r;
+      };
+      defM("SVGGraphicsElement", "getBBox", function () { return makeSVGRect(svgGeometry(this, "")); }, 0);
+      defM("SVGSVGElement", "createSVGRect", function () { return makeSVGRect([0, 0, 0, 0]); }, 0);
+      defM("SVGTextContentElement", "getNumberOfChars", function () { return svgGeometry(this, ALL_CHARS)[0]; }, 0);
+      defM("SVGTextContentElement", "getComputedTextLength", function () { return svgGeometry(this, ALL_CHARS)[1]; }, 0);
+      defM("SVGTextContentElement", "getSubStringLength", function (charnum, nchars) {
+        if (arguments.length < 2) throw new TypeError(`SVGTextContentElement.getSubStringLength: At least 2 arguments required, but only ${arguments.length} passed`);
+        const start = charnum >>> 0, [count, length] = svgGeometry(this, `${start},${nchars >>> 0}`);
+        if (start >= count) throw new DOMException("Index or size is negative or greater than the allowed amount", "IndexSizeError");
+        return length;
+      }, 2);
       defM("HTMLElement", "attachInternals", function () {
         throw notSupported("HTMLElement.attachInternals: Cannot attach ElementInternals to a customized built-in or non-custom element.");
       }, 0);

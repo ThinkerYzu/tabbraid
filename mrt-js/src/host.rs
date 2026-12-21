@@ -1047,6 +1047,19 @@ impl Host {
         value
     }
 
+    /// An SVG element's geometry for script (`svg_geometry`), style and layout flushed first; "" when its
+    /// document has no layout.
+    fn svg_geometry(&mut self, node: NodeId, text: Option<(usize, usize)>) -> String {
+        let Some(doc) = self.layout_document(node) else { return String::new() };
+        if !self.flush_document(doc) {
+            return String::new();
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return String::new() };
+        let (dom, value) = thread.svg_geometry(std::mem::take(&mut self.dom), node, text);
+        self.dom = dom;
+        value
+    }
+
     /// What a ResizeObserver reads of each of `nodes` (PresShellFrames::ResizeObserverBoxes), in the
     /// order asked, from each node's document's layout thread: with `flush`, the document flushed
     /// once first; without, its frames as the last flush left them, whatever the DOM did since (the
@@ -1396,6 +1409,8 @@ enum LayoutMessage {
     /// `getComputedStyle(node, pseudo).getPropertyValue(name)` right after a flush: the DOM is the one
     /// the flush gave back, unchanged since, and goes back with the value.
     ComputedValue { dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: String },
+    /// An SVG element's geometry for script (`svg_geometry`), with the DOM as for ComputedValue.
+    SvgGeometry { dom: Dom, node: NodeId, text: Option<(usize, usize)> },
     /// An element's offset parent and offset rectangle right after a flush (PresShellFrames::GetOffsetRect),
     /// with the DOM as for ComputedValue.
     OffsetRect { dom: Dom, node: NodeId },
@@ -1461,6 +1476,10 @@ impl LayoutThread {
                         }
                         LayoutMessage::ComputedValue { dom, node, pseudo, name } => {
                             let (dom, computed) = computed_value(&mut state, dom, node, pseudo, &name);
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::SvgGeometry { dom, node, text } => {
+                            let (dom, computed) = svg_geometry(&mut state, dom, node, text);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::OffsetRect { dom, node } => {
@@ -1537,6 +1556,11 @@ impl LayoutThread {
 
     fn computed_value(&self, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> (Dom, String) {
         let reply = self.ask(LayoutMessage::ComputedValue { dom, node, pseudo, name: name.to_string() });
+        (reply.dom, reply.computed)
+    }
+
+    fn svg_geometry(&self, dom: Dom, node: NodeId, text: Option<(usize, usize)>) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::SvgGeometry { dom, node, text });
         (reply.dom, reply.computed)
     }
 
@@ -2027,6 +2051,26 @@ fn computed_value(state: &mut LayoutState, dom: Dom, node: NodeId, pseudo: Optio
     sd.attach_dom_unchanged(dom);
     let sd = &**sd;
     let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mrt_layout::GetComputedPropertyValue(sd, node, pseudo, name))).unwrap_or_default();
+    (state.style.as_mut().unwrap().detach_dom(), value)
+}
+
+/// An SVG element's geometry on the layout thread, as numbers separated by spaces: its getBBox
+/// (mrt_layout::GetSVGBBox), or with `text` its number of characters and the length of `text.1` of
+/// them from `text.0` (mrt_layout::GetSVGTextLength). A panic answers "".
+fn svg_geometry(state: &mut LayoutState, dom: Dom, node: NodeId, text: Option<(usize, usize)>) -> (Dom, String) {
+    let Some(sd) = state.style.as_mut() else {
+        return (dom, String::new());
+    };
+    sd.attach_dom_unchanged(dom);
+    let sd = &**sd;
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match text {
+        None => mrt_layout::GetSVGBBox(sd, node).map(|v| v.to_string()).join(" "),
+        Some((start, count)) => {
+            let (chars, length) = mrt_layout::GetSVGTextLength(sd, node, start, count);
+            format!("{chars} {length}")
+        }
+    }))
+    .unwrap_or_default();
     (state.style.as_mut().unwrap().detach_dom(), value)
 }
 
@@ -3773,6 +3817,11 @@ extern "C" fn mrt_dom_computed_style(
                 Ok(pseudo) if valid(h, id) => h.computed_value(id, pseudo, name),
                 _ => String::new(),
             }
+        }
+        // an SVG element's geometry: `name` "" for its bounding box, or "start,count" for its text
+        9 if valid(h, id) => {
+            let text = name.split_once(',').and_then(|(s, n)| Some((s.parse().ok()?, n.parse().ok()?)));
+            h.svg_geometry(id, text)
         }
         // the animation events the flushes reported since the last call
         3 => {

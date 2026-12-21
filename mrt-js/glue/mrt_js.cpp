@@ -95,12 +95,14 @@ enum ProtoSlot {
   SLOT_HTML_ELEMENT,
   SLOT_SVG_ELEMENT,
   // SVG's <a> (SVGAElement.webidl), <svg> (SVGSVGElement.webidl, members not built) and their parent
-  // interface; the other per-tag SVG interfaces are not built, and no other element is an
-  // SVGGraphicsElement (GAPS B281)
+  // interface; the other per-tag SVG interfaces are not built (GAPS B281): a <rect>
+  // or a <g> is an SVGGraphicsElement
   SLOT_SVG_GRAPHICS_ELEMENT,
   SLOT_SVG_A_ELEMENT,
   SLOT_SVG_SVG_ELEMENT,
   SLOT_SVG_SCRIPT_ELEMENT,
+  // <text>, <tspan> and <textPath> (SVGTextContentElement.webidl; B456)
+  SLOT_SVG_TEXT_CONTENT_ELEMENT,
   SLOT_CHARACTER_DATA,
   SLOT_TEXT,
   SLOT_COMMENT,
@@ -1047,7 +1049,15 @@ static int ElementProtoSlot(uint32_t id) {
     if (len == 1 && s[0] == 'a') return SLOT_SVG_A_ELEMENT;
     if (len == 3 && !memcmp(s, "svg", 3)) return SLOT_SVG_SVG_ELEMENT;
     if (len == 6 && !memcmp(s, "script", 6)) return SLOT_SVG_SCRIPT_ELEMENT;
-    return SLOT_SVG_ELEMENT;
+    static const std::unordered_map<std::string, int> graphics = {
+        {"text", SLOT_SVG_TEXT_CONTENT_ELEMENT}, {"tspan", SLOT_SVG_TEXT_CONTENT_ELEMENT}, {"textPath", SLOT_SVG_TEXT_CONTENT_ELEMENT},
+        {"g", SLOT_SVG_GRAPHICS_ELEMENT}, {"path", SLOT_SVG_GRAPHICS_ELEMENT}, {"rect", SLOT_SVG_GRAPHICS_ELEMENT},
+        {"circle", SLOT_SVG_GRAPHICS_ELEMENT}, {"ellipse", SLOT_SVG_GRAPHICS_ELEMENT}, {"line", SLOT_SVG_GRAPHICS_ELEMENT},
+        {"polyline", SLOT_SVG_GRAPHICS_ELEMENT}, {"polygon", SLOT_SVG_GRAPHICS_ELEMENT}, {"image", SLOT_SVG_GRAPHICS_ELEMENT},
+        {"use", SLOT_SVG_GRAPHICS_ELEMENT}, {"defs", SLOT_SVG_GRAPHICS_ELEMENT}, {"switch", SLOT_SVG_GRAPHICS_ELEMENT},
+        {"foreignObject", SLOT_SVG_GRAPHICS_ELEMENT}};
+    auto found = graphics.find(std::string(s, len));
+    return found != graphics.end() ? found->second : SLOT_SVG_ELEMENT;
   }
   if (ns == NS_MATHML) return SLOT_HTML_ELEMENT;
   // an element in any other namespace (or none) is an Element (NS_NewElement's generic element)
@@ -6360,13 +6370,14 @@ NATIVE(Global_mrtStyle) {
 
 // __mrtComputed(op, element, pseudo, name): mrt_dom_computed_style for the prelude's getComputedStyle;
 // the element is ignored for ops 1 to 8. Op 3 takes the CSS animation events, op 5 flushes every
-// document, op 6 is a refresh tick's time, op 7 whether an animation runs, op 8 getAnimations().
+// document, op 6 is a refresh tick's time, op 7 whether an animation runs, op 8 getAnimations(), op 9
+// an SVG element's geometry (bridge.js, SVGGraphicsElement).
 NATIVE(Global_mrtComputed) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = 0;
   if (!JS::ToInt32(cx, args.get(0), &op)) return false;
   uint32_t id = 0;
-  if (op == 0 && !ArgNode(cx, args, 1, &id)) return false;
+  if ((op == 0 || op == 9) && !ArgNode(cx, args, 1, &id)) return false;
   std::string pseudo, name;
   if (!ArgUTF8(cx, args.get(2), pseudo) || !ArgUTF8(cx, args.get(3), name)) return false;
   const char* out = nullptr;
@@ -8094,6 +8105,8 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
                        nullptr, SVGElement_constructor) ||
       !DefineInterface(cx, global, "SVGSVGElement", SLOT_SVG_SVG_ELEMENT, SLOT_SVG_GRAPHICS_ELEMENT, nullptr, nullptr, nullptr,
                        nullptr, SVGElement_constructor) ||
+      !DefineInterface(cx, global, "SVGTextContentElement", SLOT_SVG_TEXT_CONTENT_ELEMENT, SLOT_SVG_GRAPHICS_ELEMENT, nullptr, nullptr,
+                       nullptr, nullptr, SVGElement_constructor) ||
       !DefineInterface(cx, global, "CharacterData", SLOT_CHARACTER_DATA, SLOT_NODE, kCharacterDataProps, nullptr) ||
       !DefineInterface(cx, global, "Text", SLOT_TEXT, SLOT_CHARACTER_DATA, kSlottableProps, nullptr, nullptr, nullptr,
                        Text_constructor) ||
@@ -10134,6 +10147,7 @@ static const char* SlotInterface(int slot, int* aParent) {
     case SLOT_SVG_A_ELEMENT: *aParent = SLOT_SVG_GRAPHICS_ELEMENT; return "SVGAElement";
     case SLOT_SVG_SVG_ELEMENT: *aParent = SLOT_SVG_GRAPHICS_ELEMENT; return "SVGSVGElement";
     case SLOT_SVG_SCRIPT_ELEMENT: *aParent = SLOT_SVG_ELEMENT; return "SVGScriptElement";
+    case SLOT_SVG_TEXT_CONTENT_ELEMENT: *aParent = SLOT_SVG_GRAPHICS_ELEMENT; return "SVGTextContentElement";
     case SLOT_CHARACTER_DATA: *aParent = SLOT_NODE; return "CharacterData";
     case SLOT_TEXT: *aParent = SLOT_CHARACTER_DATA; return "Text";
     case SLOT_COMMENT: *aParent = SLOT_CHARACTER_DATA; return "Comment";

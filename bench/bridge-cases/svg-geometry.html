@@ -1,0 +1,66 @@
+<!doctype html><meta charset="utf-8"><title>SVG geometry for script</title>
+<!-- getBBox and the text lengths (GAPS B456): Fidelity's Balance chart (Highcharts) was empty, its plot
+     width NaN, without them. Numbers are rounded to a tenth; the fonts are the machine's. -->
+<style>svg text { font: 16px serif } .big { font-size: 24px } .mid { text-anchor: middle } .pre { white-space: pre } #attrs text { font: unset }</style>
+<svg id="root" width="300" height="200" viewBox="0 0 300 200">
+<defs><rect id="in-defs" width="5" height="6"/><text id="text-in-defs">abc</text><clipPath id="clip"><rect id="in-clip" width="7" height="8"/></clipPath><symbol id="sym" viewBox="0 0 10 10"><rect id="in-sym" x="2" y="2" width="6" height="6"/></symbol><g id="shared"><circle cx="4" cy="4" r="4"/></g></defs>
+<g id="shapes">
+<rect id="rect" x="1" y="2" width="30" height="40"/><rect id="rect-em" x="1em" y="2pt" width="10%" height="5%"/><rect id="rect-round" x="1" y="2" width="30" height="40" rx="5"/><rect id="rect-zero" x="50" y="50" width="0" height="10"/><rect id="rect-none" x="50" y="50"/>
+<circle id="circle" cx="20" cy="30" r="10"/><circle id="circle-pct" cx="50%" cy="50%" r="10%"/><circle id="circle-zero" cx="20" cy="30"/><ellipse id="ellipse" cx="20" cy="30" rx="10" ry="5"/><ellipse id="ellipse-auto" cx="20" cy="30" rx="10"/>
+<line id="line" x1="5" y1="6" x2="1" y2="20" stroke="red" stroke-width="10"/><line id="line-none"/><polyline id="polyline" points="1,2 5,9 -3,4"/><polygon id="polygon" points="1 2 5 9 -3 4 7"/><polyline id="polyline-one" points="4,5"/><image id="image" x="3" y="4" width="20" height="10"/>
+<path id="p-lines" d="M10 10h20v-5l-3,8zm5 5"/><path id="p-cubic" d="M0 0C0 50 100 50 100 0S200-50 200 0"/><path id="p-quad" d="M0 0Q50 100 100 0T200 0"/><path id="p-arc" d="M10 50A40 20 30 1 1 60 70"/><path id="p-arc-small" d="M10 50a10 10 0 0 1 60 0"/><path id="p-arc-flags" d="M10 50a30 20 0 0130 20 30 20 0 10 5 5"/><path id="p-empty" d=""/><path id="p-none"/><path id="p-move" d="M7 8"/><path id="p-moves" d="M7 8M20 30"/><path id="p-move-line" d="M7 8M20 30L25 35"/><path id="p-move-close" d="M7 8Z"/><path id="p-bad" d="M1 1L5 6 L x 9"/><path id="p-implicit" d="m1 1 5 6 7 8"/><path id="p-compact" d="M.5.5-3-4L1e1 2"/><path id="p-hv" d="M5 5H20 30V9 2"/><path id="p-relmove" d="M5 5l5 5zm20 20l5 5"/>
+</g>
+<g id="g-matrix" transform="translate(10 20)"><rect width="10" height="10" transform="rotate(90) scale(2,3)"/><g transform="matrix(1 0 0 1 5 5)"><circle r="3"/></g></g>
+<g id="g-rot"><circle cx="10" cy="10" r="10" transform="rotate(30 5 5)"/></g><g id="g-rot-rect"><rect width="10" height="20" transform="rotate(45)"/></g><g id="g-skew"><rect width="10" height="10" transform="skewX(45),skewY(10)"/></g><g id="g-rot-path"><path d="M0 0C0 50 100 50 100 0" transform="rotate(20)"/></g>
+<g id="g-empty"></g><g id="g-hidden"><rect width="4" height="4" style="display:none"/><rect width="4" height="4" display="none"/><rect x="9" width="4" height="4"/><rect x="20" width="4" height="4" visibility="hidden"/></g><rect id="hidden" width="4" height="4" style="display:none"/><g style="display:none"><rect id="in-hidden" width="4" height="4"/></g>
+<g id="g-zero"><rect x="50" y="50" width="0" height="0"/><rect x="1" y="1" width="2" height="2"/></g><g id="g-line"><line x1="50" y1="50" x2="60" y2="50"/><rect x="1" y="1" width="2" height="2"/></g><g id="g-emptytext"><text x="80" y="90"></text><rect x="1" y="1" width="2" height="2"/></g><g id="g-pathempty"><path d=""/><path d="M90 90"/><rect x="1" y="1" width="2" height="2"/></g>
+<use id="use" href="#shared" x="10" y="20"/><use id="use-xlink" xlink:href="#rect" x="10"/><use id="use-sym" href="#sym" x="5" y="5" width="40" height="20"/><use id="use-none" href="#nothing"/><g id="g-use"><use href="#shared" x="3" transform="scale(2)"/></g>
+<svg id="inner" x="10" y="10" width="50" height="50" viewBox="0 0 100 100"><rect id="in-inner" width="50%" height="20"/></svg><g id="g-inner"><svg x="10" y="10" width="50" height="50" viewBox="0 0 100 100"><rect width="50" height="20"/></svg></g>
+<g id="texts">
+<text id="t-plain" x="5" y="20">$12,345</text><text id="t-mid" x="100" y="40" text-anchor="middle">Hello</text><text id="t-class" class="mid" x="100" y="40">Hello  world</text><text id="t-spaces" x="100" y="40">  a   b  </text><text id="t-pre" class="pre" x="100" y="40">  a   b  </text>
+<text id="t-end" x="100" y="60" style="text-anchor:end;font-size:10px"><tspan id="ts-a">one</tspan><tspan id="ts-b" x="100" dy="15">second</tspan></text><text id="t-nested" x="5" y="50">ab<tspan id="ts-big" class="big">CD</tspan>ef</text><text id="t-dx" x="5" y="50" dx="3" dy="-4">abc</text><text id="t-em" x="5" y="50" dy="0.35em">abc</text><text id="t-list" x="5 25 60" y="50 60">abcd</text><text id="t-anchor-chunks" text-anchor="end"><tspan x="50" y="10">left</tspan><tspan x="90" y="20" text-anchor="start">right</tspan></text>
+<text id="t-empty" x="4" y="5"></text><text id="t-blank" x="4" y="5">   </text><text id="t-nopos">at zero</text><text id="t-hiddenspan">ab<tspan style="display:none">cd</tspan>ef</text><text id="t-unicode" x="1" y="20">é € 中文</text><text id="t-bold" x="1" y="20" style="font:bold 13px sans-serif">Balance</text><text id="t-cjk-only" x="1" y="20">中文</text><text id="t-kern" x="1" y="20" style="font:20px sans-serif">AVAToTe</text><text id="t-link" x="1" y="20">a<a href="#x">bc</a>d</text><text id="t-rtl" x="50" y="20" direction="rtl">abc</text>
+</g><g id="g-text"><text x="10" y="20" transform="rotate(90)">abc</text></g>
+</svg>
+<svg id="attrs" width="300" height="100"><g font-size="20" font-family="monospace"><text id="a-size" y="30">abc</text><text id="a-weight" y="30" font-weight="bold" font-size="1.5em">abc</text><text id="a-anchor" x="50" y="30" text-anchor="end">abc</text></g></svg>
+<svg id="nobox" width="80" height="40"><rect id="pct-frame" width="50%" height="50%"/></svg>
+<div id="html"></div>
+<script>
+window.__log = [];
+const SVG = "http://www.w3.org/2000/svg", byId = id => document.getElementById(id);
+const log = (...a) => __log.push(a.join(" ")), r1 = v => Math.round(v * 10) / 10 + 0;
+const tried = (name, f) => { try { log(name, f()); } catch (e) { log(name, "throws", e.name); } };
+const box = e => { const b = e.getBBox(); return [b.x, b.y, b.width, b.height].map(r1).join(" "); };
+for (const e of document.querySelectorAll("svg [id], svg[id]")) if (!/^(clip|sym|shared|root|attrs|texts|shapes)$/.test(e.id)) tried(e.id, () => box(e));
+for (const id of ["shapes", "root"]) tried(id, () => box(byId(id)));
+for (const e of document.querySelectorAll("text[id], tspan[id]")) tried("len " + e.id, () => [r1(e.getComputedTextLength()), e.getNumberOfChars()].join(" "));
+const plain = byId("t-plain");
+for (const [name, a] of Object.entries({ part: [1, 3], clipped: [4, 99], past: [7, 1], negative: [-1, 1], none: [2, 0], few: [1] })) tried("sub " + name, () => r1(plain.getSubStringLength(...a)));
+tried("sub across", () => r1(byId("t-nested").getSubStringLength(1, 3)));
+const make = (tag, attrs, text) => { const e = document.createElementNS(SVG, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text) e.textContent = text; return e; };
+const rect = make("rect", { width: 3, height: 4 }), text = make("text", {}, "abc");
+// an axis laid out as Highcharts does it: the plot starts after the widest label
+const labels = ["0", "$500", "$1,000"].map((t, i) => make("text", { x: 0, y: 20 * i + 20, "text-anchor": "end" }, t)); byId("root").append(...labels);
+const widest = Math.max(...labels.map(l => l.getBBox().width)); log("axis", widest > 20 && widest < 80, Number.isFinite(300 - widest), r1(widest)); for (const l of labels) l.remove();
+tried("detached rect", () => box(rect)); tried("detached text", () => box(text) + " " + text.getComputedTextLength());
+byId("root").append(rect, text); tried("attached rect", () => box(rect)); tried("attached text", () => box(text));
+rect.setAttribute("width", 9); tried("resized", () => box(rect)); text.textContent = "longer"; tried("retexted", () => box(text));
+text.style.fontSize = "32px"; tried("restyled", () => box(text)); text.setAttribute("text-anchor", "end"); tried("reanchored", () => box(text));
+const b = byId("rect").getBBox(), names = []; for (const k in b) names.push(k);
+log("SVGRect", Object.prototype.toString.call(b), Object.keys(b).length, names, JSON.stringify(b), byId("rect").getBBox() === b);
+b.x = 9.1; log("written", b.x === Math.fround(9.1), byId("rect").getBBox().x); tried("bad write", () => { b.x = NaN; });
+for (const size of ["0.8em", "80%", "9.6pt", "12.34px", "10.01px", "smaller"]) { byId("html").style.fontSize = size; log("size", size, getComputedStyle(byId("html")).fontSize); }
+byId("html").style.fontSize = "";
+const made = byId("root").createSVGRect(); log("made", Object.prototype.toString.call(made), made.x, made.width, "createSVGRect" in SVGGraphicsElement.prototype);
+// the fonts the boxes come from: a font size is a whole number of app units, and the Nimbus fonts (Helvetica,
+// Times and Courier on many Linux systems) take their window metrics (bug 2082557)
+for (const [family, size] of [["Helvetica, Arial, sans-serif", "16px"], ["Times", "16px"], ["Courier", "16px"], ["sans-serif", "12.34px"], ["sans-serif", "0.8em"]]) {
+  const p = byId("html").appendChild(document.createElement("div")), t = make("text", {}, "Series 1");
+  p.style.cssText = t.style.cssText = `font-family:${family};font-size:${size}`; p.textContent = "Series 1"; byId("root").append(t);
+  log("font", family, size, getComputedStyle(p).fontSize, getComputedStyle(t).fontSize, r1(p.getBoundingClientRect().height), box(t)); t.remove();
+}
+for (const id of ["rect", "g-empty", "t-plain", "ts-a", "circle", "p-lines", "inner", "use", "image", "clip"]) { const e = byId(id); log("is", id, e instanceof SVGGraphicsElement, "getBBox" in e, e instanceof SVGTextContentElement, "getComputedTextLength" in e); }
+log("where", "getBBox" in SVGElement.prototype, Object.hasOwn(SVGGraphicsElement.prototype, "getBBox"), Object.getPrototypeOf(SVGTextContentElement.prototype) === SVGGraphicsElement.prototype, SVGGraphicsElement.prototype.getBBox.length, SVGTextContentElement.prototype.getSubStringLength.length);
+tried("wrong this", () => SVGGraphicsElement.prototype.getBBox.call(byId("html"))); tried("wrong text", () => SVGTextContentElement.prototype.getNumberOfChars.call(byId("rect")));
+for (const id of ["a-size", "a-weight", "a-anchor"]) { const c = getComputedStyle(byId(id)); log("style", id, c.fontSize, c.fontWeight, c.fontFamily, c.textAnchor); }
+</script>

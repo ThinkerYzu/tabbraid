@@ -608,6 +608,24 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertTrue(lines, log[-2000:])
         self.assertEqual(lines[-1], BASE_HREF_LOADS)
 
+    def test_svg_geometry(self):
+        """Task 12c1f (B456), Fidelity's empty Balance chart: getBBox, the SVG text lengths, SVG's font
+        attributes and font-size rounding, as Firefox 162 gives them (svg-geometry.firefox.json, the log of
+        compare_bridge.py svg-geometry). Lines that depend on the machine's fonts are compared there only;
+        here their text must measure as a chart's axis needs."""
+        self.root.joinpath("svg-geometry.html").write_bytes((HERE / "bridge-cases/svg-geometry.html").read_bytes())
+        result, data = self.run_page("svg-geometry")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "svg-geometry.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        fonts = re.compile(r"(t-|ts-|len |sub (part|clipped|across)|a-|font |g-text|g-inner|root |attached text|retexted|restyled|reanchored|axis )")
+        want = json.loads((HERE / "bridge-cases/svg-geometry.firefox.json").read_text())
+        steady = lambda log: [line for line in log if not fonts.match(line)]
+        self.assertGreater(len(steady(want)), 80)
+        self.assertEqual(steady(lines[-1]), steady(want))
+        self.assertEqual([line.split()[:3] for line in lines[-1] if line.startswith("axis ")], [["axis", "true", "true"]])
+
     def test_site_navigator_intervention(self):
         """Task c2f24 (B442): Firefox's webcompat intervention for bugs 1280834/1899933 gives page
         scripts of a top document on *.bankofamerica.com (and *.ml.com), on Linux and Mac, a Chrome
