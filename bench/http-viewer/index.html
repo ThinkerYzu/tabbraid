@@ -7,7 +7,7 @@ body{display:flex;flex-direction:column}header{display:flex;align-items:center;g
 button,select{font:inherit;padding:5px 10px}#status{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}iframe{width:100%;flex:1;border:0;min-height:0;background:white}
 </style>
 <header><button id="back" title="Go back" disabled>Back</button><button id="forward" title="Go forward" disabled>Forward</button><label>Runtime <select id="runtime"></select></label><button id="attach">Connect</button>
-<button id="detach" disabled>Disconnect</button><button id="open-window" hidden>Open window</button><span id="status">Connecting…</span></header>
+<button id="detach" disabled>Disconnect</button><button id="open-window" hidden>Open window</button><button id="stop-script" title="Stop the page's script that is running" hidden>Stop script</button><span id="status">Connecting…</span></header>
 <iframe id="page" title="Runtime page" sandbox="allow-same-origin" src="/frame"></iframe>
 <script src="/media.js" defer></script>
 <script src="/webgl.js" defer></script>

@@ -17,8 +17,11 @@ python3 tools/test_view.py
 python3 bench/test_recorded_tests.py
 python3 bench/test_no_firefox.py
 python3 bench/test_http_viewer.py
+python3 bench/test_slow_script.py
 python3 bench/test_runtime_control.py
 ```
+
+`bench/test_slow_script.py` (Linux) covers [page scripts that never return](viewer.md#page-scripts-that-never-return): the viewer's Stop for an endless loop in a timer, listener, promise, module, parser script, worker, cross-site frame and others, the limit with no viewer, and that no process outlives a stopped or killed driver. It takes about a minute. `VIEWER_BROWSER=1 FIREFOX_BIN=...` with the browser Python adds the button itself.
 
 The runtime control suite checks the broker's order, bounds, deduplication, cancellation, deadlines and identities against a viewer channel the test answers, then the real driver on local fixtures: an empty slot, open/close/reopen on one listener, child-frame and navigation identities, control beside an attached renderer's input, an asynchronous operation that waits for a click, a hibernated page woken by a command and a killed runtime; and page diagnostics: the page's and a child frame's console, error and rejection records in time order, failed requests, cursor paging, the page's and the service's bounds, records lost with a replaced document, and the runtime's own reports (observer, custom element, timer, listener and script exceptions) with the page's console silenced, with a same-origin frame's records carrying its URL.
 

@@ -286,6 +286,7 @@ bench/http-viewer/scroll-restore.css
 bench/http-viewer/scroll-restore.html
 bench/http-viewer/shadow-adopted.html
 bench/http-viewer/slow-fetch.html
+bench/http-viewer/slow-script.html
 bench/http-viewer/transition-completion.html
 bench/http-viewer/viewer.js
 bench/http-viewer/webgl-demo.html
@@ -357,6 +358,7 @@ bench/test_mcp_service.py
 bench/test_no_firefox.py
 bench/test_recorded_tests.py
 bench/test_runtime_control.py
+bench/test_slow_script.py
 bench/test_wpt_runner.py
 bench/textrun_profile.py
 bench/trivial.html

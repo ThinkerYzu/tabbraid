@@ -1349,6 +1349,7 @@ fn main() {
     crash_report::install();
     #[cfg(not(target_os = "macos"))]
     set_arena_max();
+    watch_driver();
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: realsite <document.html> <url> [--console] [--timer-limit MS] [--max-flushes N] [--render] [--origin O] [--secure-context 0|1] [--cross-origin-isolated 0|1] [--viewport W H] [--frame START_MS] [--interactive] [--content-type T] [--bytes]";
     let file = args.get(1).expect(usage).clone();
@@ -1456,6 +1457,36 @@ fn main() {
     if RESTORE_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
         std::process::exit(4);
     }
+}
+
+/// End this process when its driver is gone (GAPS B448): a thread that sleeps until the other end of
+/// stdin closes, gives the page's thread 2 s to find that out itself, and then exits.
+///
+/// Without it a page script that never returns outlived its driver: only the page's thread reads
+/// stdin, and it was in the script. The driver keeps stdin open until this process has ended, so a
+/// closed one means the driver died. A stdin that is no pipe (a file, /dev/null) never ends it.
+fn watch_driver() {
+    std::thread::Builder::new()
+        .name("driver-watch".into())
+        .stack_size(64 << 10)
+        .spawn(|| {
+            let mut stdin = libc::pollfd { fd: 0, events: 0, revents: 0 };
+            // SAFETY: one valid pollfd, on this thread's stack
+            while unsafe { libc::poll(&mut stdin, 1, -1) } <= 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+            if stdin.revents & libc::POLLHUP == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            // (not eprintln!, which panics when stderr is gone too)
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), b"realsite: the driver went away; exiting\n");
+            // SAFETY: _exit runs no destructors, which would race the page's thread
+            unsafe { libc::_exit(1) };
+        })
+        .expect("the driver-watch thread");
 }
 
 /// Tell the launcher that the held document was taken (task 4df38), when it passed a pipe for that.

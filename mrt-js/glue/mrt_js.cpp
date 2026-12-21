@@ -506,6 +506,11 @@ struct MrtJs {
   // source Rust evaluates other than the runtime's own `driver` and `worker` calls, and each callback
   // the glue calls between __mrtEnterCallback and __mrtLeaveCallback. Shared by the page's windows.
   uint32_t callbackDepth = 0;
+  // The slow-script limit (SlowScriptInterrupt): when the task now running began, in steady-clock
+  // nanoseconds and moved on by the time the task waited outside script (0: no task runs; the
+  // watchdog thread reads it), and whether a script was just ended by it and is still unwinding.
+  std::atomic<int64_t> taskStart{0};
+  bool scriptStopped = false;
   CustomElements ce;
   // Slots whose assigned nodes changed, waiting for their slotchange event (SlotChangeMicroTask).
   std::vector<uint32_t> signalSlots;
@@ -1652,6 +1657,154 @@ static bool IsErrorValue(JSContext* cx, JS::HandleValue v) {
     return false;
   }
   return cls == js::ESClass::Error;
+}
+
+// ---- the slow-script limit (GAPS B448) ----
+//
+// Firefox asks the user about a script that has run for dom.max_script_run_time (10 s) and ends it
+// when they say so. Here a watchdog thread requests an interrupt of each JS thread whose task has
+// run for a second or more, once a second. From the limit on, the interrupt asks the driver
+// (`slowScript`), which asks its viewer or decides by itself, and "stop" ends the script
+// uncatchably. The thread sleeps without a timeout while no task runs; a page that only waits for
+// its driver costs it about two wakeups a second.
+struct SlowScriptWatchdog {
+  std::mutex lock;
+  std::condition_variable wake;
+  std::vector<MrtJs*> contexts;     // the page's and its workers'
+  std::atomic<bool> parked{false};  // waiting for a task to begin
+};
+// (never destroyed: its thread may still wait on it while the process exits)
+static SlowScriptWatchdog* sSlowScripts = nullptr;
+
+static int64_t SteadyNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The limit in ms: MRT_SLOW_SCRIPT_MS, else Firefox's 10 s; 0 is no limit, as for Firefox's pref.
+static int64_t SlowScriptLimitMs() {
+  static const int64_t sLimit = [] {
+    const char* v = getenv("MRT_SLOW_SCRIPT_MS");
+    return v && *v ? int64_t(atoll(v)) : int64_t(10000);
+  }();
+  return sLimit;
+}
+
+static void SlowScriptWatchdogLoop(SlowScriptWatchdog* w) {
+  const int64_t tick = 1000000000;
+  std::unique_lock<std::mutex> guard(w->lock);
+  for (;;) {
+    bool running = false;
+    const int64_t now = SteadyNs();
+    for (MrtJs* js : w->contexts) {
+      const int64_t start = js->taskStart.load();
+      if (!start) continue;
+      running = true;
+      if (now - start >= tick) JS_RequestInterruptCallback(js->cx);
+    }
+    if (running) {
+      w->wake.wait_for(guard, std::chrono::nanoseconds(tick));
+      continue;
+    }
+    // Parked, then the tasks looked at again: one that began in between either is seen here or sees
+    // `parked` and wakes this thread (SlowScriptTask).
+    w->parked.store(true);
+    bool began = std::any_of(w->contexts.begin(), w->contexts.end(), [](MrtJs* js) { return js->taskStart.load() != 0; });
+    if (!began) w->wake.wait(guard, [w] { return !w->parked.load(); });
+    w->parked.store(false);
+  }
+}
+
+// One task of `js`, for the slow-script limit: the outermost evaluation the driver's loop makes.
+struct MOZ_RAII SlowScriptTask {
+  explicit SlowScriptTask(MrtJs* js) : mJs(js), mDepth(js->callbackDepth), mOutermost(js->taskStart.load() == 0) {
+    if (!mOutermost) return;
+    js->taskStart.store(SteadyNs());
+    if (sSlowScripts && sSlowScripts->parked.load()) {
+      std::lock_guard<std::mutex> guard(sSlowScripts->lock);
+      sSlowScripts->parked.store(false);
+      sSlowScripts->wake.notify_all();
+    }
+  }
+  ~SlowScriptTask() {
+    if (!mOutermost) return;
+    mJs->taskStart.store(0);
+    mJs->scriptStopped = false;
+    // (a script ended uncatchably skipped its __mrtLeaveCallback)
+    mJs->callbackDepth = mDepth;
+  }
+  MrtJs* mJs;
+  uint32_t mDepth;
+  bool mOutermost;
+};
+
+// Time the JS thread waits outside script (a bridge reply, a worker's turn), not counted as the script's.
+struct MOZ_RAII OutsideScript {
+  OutsideScript() : mBegan(SteadyNs()) {}
+  ~OutsideScript() {
+    if (tJs && tJs->taskStart.load()) tJs->taskStart.fetch_add(SteadyNs() - mBegan);
+  }
+  int64_t mBegan;
+};
+
+// The interrupt callback: false ends the running script, uncatchably.
+//
+// The driver is asked at each interrupt from the limit on, so a "stop" takes effect within a second
+// of the user's click. A script that is ended leaves Firefox's console line; the clock starts again
+// for what the task still runs after it (its other callbacks, its microtasks).
+static bool SlowScriptInterrupt(JSContext* cx) {
+  MrtJs* js = tJs;
+  if (!js || js->cx != cx || !js->taskStart.load() || SlowScriptLimitMs() <= 0) return true;
+  const int64_t ms = (SteadyNs() - js->taskStart.load()) / 1000000;
+  if (ms < SlowScriptLimitMs()) return true;
+  std::string request = "{\"op\":\"slowScript\",\"ms\":" + std::to_string(ms) + (js->worker ? ",\"worker\":true}" : "}");
+  const char* out = nullptr;
+  size_t len = 0;
+  {
+    OutsideScript waiting;
+    if (!mrt_bridge(js->host, request.data(), request.size(), false, &out, &len)) return true;
+  }
+  const std::string_view reply(out, len);
+  if (reply.find("\"stop\": true") == std::string_view::npos && reply.find("\"stop\":true") == std::string_view::npos) return true;
+  std::string line = "Script terminated by timeout at:\n";
+  JS::RootedObject stack(cx);
+  JS::RootedString text(cx);
+  if (JS::CaptureCurrentStack(cx, &stack, JS::StackCapture(JS::MaxFrames(64))) && stack && JS::BuildStackString(cx, nullptr, stack, &text) && text) {
+    JS::RootedValue value(cx, JS::StringValue(text));
+    std::string part;
+    if (ArgUTF8(cx, value, part)) line += part;
+  }
+  JS_ClearPendingException(cx);
+  mrt_console(js->host, line.data(), line.size());
+  js->errors++;
+  js->taskStart.store(SteadyNs());
+  js->scriptStopped = true;
+  return false;
+}
+
+// Whether a failed call of page code is a script the slow-script limit ended and this is the
+// outermost page code on the stack: the caller then goes on as if the callback had returned. Further
+// in, the failure goes up, so the whole script ends and not only the callback the interrupt met.
+static bool StoppedScriptEndsHere(JSContext* cx) {
+  if (!tJs->scriptStopped || JS_IsExceptionPending(cx) || tJs->callbackDepth > 1 || tJs->performingCheckpoint) return false;
+  tJs->scriptStopped = false;
+  return true;
+}
+
+static void WatchSlowScripts(MrtJs* js) {
+  JS_AddInterruptCallback(js->cx, SlowScriptInterrupt);
+  static std::once_flag sOnce;
+  std::call_once(sOnce, [] {
+    sSlowScripts = new SlowScriptWatchdog();
+    std::thread(SlowScriptWatchdogLoop, sSlowScripts).detach();
+  });
+  std::lock_guard<std::mutex> guard(sSlowScripts->lock);
+  sSlowScripts->contexts.push_back(js);
+}
+
+static void UnwatchSlowScripts(MrtJs* js) {
+  if (!sSlowScripts) return;
+  std::lock_guard<std::mutex> guard(sSlowScripts->lock);
+  std::erase(sSlowScripts->contexts, js);
 }
 
 // Reports `aExn`, an exception a callback of the page's threw that nobody caught, at the window of
@@ -3467,7 +3620,7 @@ static bool CallListenerReporting(JSContext* cx, JS::HandleValue listenerValue, 
     }
   }
   if (ok) return true;
-  if (!JS_IsExceptionPending(cx)) return false;  // (uncatchable)
+  if (!JS_IsExceptionPending(cx)) return StoppedScriptEndsHere(cx);  // (uncatchable)
   ReportPendingException(cx, what, listener);
   *reported = true;
   return true;
@@ -3487,7 +3640,8 @@ static bool Global_mrtCallListener(JSContext* cx, unsigned argc, JS::Value* vp) 
 // Web IDL invokes a callback function with "report": its result, or, when it throws, `reported`,
 // the exception reported at the window of `where`'s realm (the callback; the window of a string
 // timer) led by `what` on the console, with the place of a thrown value that is not an Error
-// (ReportPendingException).
+// (ReportPendingException). A true seventh argument is Web IDL's "rethrow" instead: the exception
+// goes to the caller (callPage).
 static bool Global_mrtInvoke(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   if (!args.get(1).isObject() || !args.get(3).isObject()) return ThrowTypeError(cx, "__mrtInvoke: (where, f, this, args)");
@@ -3507,7 +3661,11 @@ static bool Global_mrtInvoke(JSContext* cx, unsigned argc, JS::Value* vp) {
     args.rval().set(rval);
     return true;
   }
-  if (!JS_IsExceptionPending(cx)) return false;  // (uncatchable)
+  if (!JS_IsExceptionPending(cx)) {  // (uncatchable)
+    args.rval().setUndefined();
+    return StoppedScriptEndsHere(cx);
+  }
+  if (JS::ToBoolean(args.get(6))) return false;
   ReportPendingException(cx, what, where);
   args.rval().set(args.get(5));
   return true;
@@ -6442,6 +6600,7 @@ static bool BridgeRequest(JSContext* cx, unsigned argc, JS::Value* vp, bool chec
   if (!ArgUTF8(cx, args.get(0), req)) return false;
   const char* out = nullptr;
   size_t len = 0;
+  OutsideScript waiting;
   if (!mrt_bridge(tJs->host, req.data(), req.size(), checkpoint, &out, &len)) {
     JS_ReportErrorUTF8(cx, "no bridge to Firefox");
     return false;
@@ -7221,7 +7380,11 @@ NATIVE(Global_mrtClassicScript) {
     std::string what;
     JS::RootedValue lead(cx, args[6]);
     JS::ExceptionStack exnStack(cx);
-    if (!JS::StealPendingExceptionStack(cx, &exnStack)) return false;  // (uncatchable)
+    if (!JS::StealPendingExceptionStack(cx, &exnStack)) {  // (uncatchable)
+      if (wantValue) args.rval().setUndefined();
+      else args.rval().setBoolean(true);
+      return StoppedScriptEndsHere(cx);
+    }
     if (!ArgUTF8(cx, lead, what)) return false;
     JS::RootedValue exn(cx, exnStack.exception());
     JS::RootedObject stack(cx, exnStack.stack());
@@ -8743,10 +8906,12 @@ MrtJs* mrt_js_new(void* host, const MrtGlobalOptions* page) {
     fprintf(stderr, "mrt-js: setting up the global failed\n");
     return nullptr;
   }
+  WatchSlowScripts(js.get());
   return js.release();
 }
 
 void mrt_js_free(MrtJs* js) {
+  UnwatchSlowScripts(js);
   JSContext* cx = js->cx;
   JS::LeaveRealm(cx, nullptr);
   JS_RemoveExtraGCRootsTracer(cx, TracePreserved, js);
@@ -9229,6 +9394,7 @@ NATIVE(Global_mrtWorker) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = args.get(0).isInt32() ? args.get(0).toInt32() : -1;
   void* host = tJs->host;
+  OutsideScript waiting;  // (the page's thread waits while the worker's runs)
   switch (op) {
     case 0: {
       std::string config, origin;
@@ -10387,6 +10553,7 @@ MrtJs* mrt_js_new_worker(void* host, const MrtGlobalOptions* worker, int shared)
     fprintf(stderr, "mrt-js: setting up the worker's global failed\n");
     return nullptr;
   }
+  WatchSlowScripts(js.get());
   return js.release();
 }
 
@@ -11480,6 +11647,7 @@ static void ParserStopped(MrtJs* js, JS::HandleObject global, bool checkpoint) {
 extern "C" void mrt_js_parser_stopped() {
   MrtJs* js = tJs;
   if (!js) return;
+  SlowScriptTask task(js);
   JS::RootedObject global(js->cx, *js->global);
   ParserStopped(js, global, true);
 }
@@ -11490,6 +11658,7 @@ extern "C" void mrt_js_parser_stopped() {
 extern "C" void mrt_js_parser_script(uint32_t aScript) {
   MrtJs* js = tJs;
   if (!js) return;
+  SlowScriptTask task(js);
   JSContext* cx = js->cx;
   JS::RootedObject global(cx, *js->global);
   JS::RootedValue el(cx);
@@ -11499,6 +11668,8 @@ extern "C" void mrt_js_parser_script(uint32_t aScript) {
 }
 
 int mrt_js_eval(MrtJs* js, const char* src, size_t len, const char* filename) {
+  SlowScriptTask task(js);
+  const uint32_t depth = js->callbackDepth;
   JSContext* cx = js->cx;
   bool page = IsPageSource(filename);
   JS::CompileOptions options(cx);
@@ -11512,7 +11683,7 @@ int mrt_js_eval(MrtJs* js, const char* src, size_t len, const char* filename) {
   JS::RootedValue rval(cx);
   if (page) js->callbackDepth++;
   bool ok = JS::Evaluate(cx, options, text, &rval);
-  if (page) js->callbackDepth--;
+  js->callbackDepth = depth;  // (a script ended uncatchably skipped its __mrtLeaveCallback)
   if (!ok) {
     js->errors++;
     ReportPending(js);
@@ -11523,6 +11694,8 @@ int mrt_js_eval(MrtJs* js, const char* src, size_t len, const char* filename) {
 }
 
 int mrt_js_eval_number(MrtJs* js, const char* src, size_t len, const char* filename, double* out) {
+  SlowScriptTask task(js);
+  const uint32_t depth = js->callbackDepth;
   JSContext* cx = js->cx;
   bool page = IsPageSource(filename);
   *out = JS::GenericNaN();
@@ -11532,7 +11705,7 @@ int mrt_js_eval_number(MrtJs* js, const char* src, size_t len, const char* filen
   JS::RootedValue rval(cx);
   if (page) js->callbackDepth++;
   bool ok = text.init(cx, src, len, JS::SourceOwnership::Borrowed) && JS::Evaluate(cx, options, text, &rval);
-  if (page) js->callbackDepth--;
+  js->callbackDepth = depth;
   if (ok && rval.isNumber()) *out = rval.toNumber();
   if (!ok) {
     js->errors++;
@@ -11546,6 +11719,7 @@ int mrt_js_eval_number(MrtJs* js, const char* src, size_t len, const char* filen
 // Run a driver script and return its value as UTF-8 text (empty if it threw): `*out_len` bytes at
 // the result, which stays valid until the next call on this thread.
 const char* mrt_js_eval_string(MrtJs* js, const char* src, size_t len, const char* filename, size_t* out_len) {
+  SlowScriptTask task(js);
   static thread_local std::string result;
   JSContext* cx = js->cx;
   result.clear();

@@ -59,6 +59,17 @@ Every id is opaque and fresh: a new open gets a new `runtime_id`, a navigation a
 
 **Cancellation and runaway scripts.** Cancelling a started operation, or reaching its deadline, asks the page to stop: cleanup handlers run, the signal aborts, and the operation ends `cancelled` or `deadline_exceeded` with `execution_state: "started"`; the page keeps running. A command the runtime took must also answer within 1 second (one synchronous turn), and a cancellation must be answered within 1 second. A runtime that cannot answer (an endless loop, a flood of microtasks, a trap that never returns) is killed with its child-frame runtimes: the operation ends with `execution_state: "runtime_terminated"`, the page's state is lost, `runtime.list` reports the previous runtime as `terminated`, and nothing is reopened or replayed. The service keeps answering throughout; open the page again to go on.
 
+## Page scripts that never return
+
+A page script that has run for 10 seconds (Firefox's `dom.max_script_run_time`; time spent waiting for the network or a worker is not counted) no longer runs unseen:
+
+- With a viewer attached, the status line says how long the script has been running and a **Stop script** button appears, before the first copy too. The script goes on until you press it. Firefox shows its notice only after you click or type; the viewer shows it at once.
+- With no viewer attached there is nobody to ask, so the script is ended after 30 seconds.
+
+Stopping ends that one script. The page's console gets Firefox's line, `Script terminated by timeout at:` with the stack, and the page's timers, listeners and promises go on. Firefox differs here: after its Stop button, no script of the page runs again.
+
+Ctrl+C, SIGTERM or closing the session ends a runtime whose script does not let it answer within 5 seconds; the report then says so instead of holding measurements. If the service itself is killed, its runtimes exit about 2 seconds later.
+
 ## Environment and stores
 
 For a finite run without a viewer:

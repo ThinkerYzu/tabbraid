@@ -162,8 +162,14 @@ def after_notice(viewer):
     """Whether a poll has news beyond batches: a notice, or a navigation's start or end, it has not
     given yet"""
     return (viewer.polled_notice != viewer.notice_seq or viewer.polled_navigating != viewer.navigating or
-            viewer.polled_windows != viewer.windows_seq)
+            viewer.polled_windows != viewer.windows_seq or viewer.polled_slow != viewer.slow_seq)
 
+
+# (GAPS B448) How long a page script may run with no viewer attached, in seconds of script time: there
+# is nobody to ask, so it is then ended
+# (VIEWER_UNATTENDED_SCRIPT_S for a test). An attached viewer is asked from the runtime's own limit on
+# (MRT_SLOW_SCRIPT_MS, Firefox's 10 s) and its script never ended without its user's word.
+UNATTENDED_SCRIPT_S = float(os.environ.get("VIEWER_UNATTENDED_SCRIPT_S") or 30)
 
 # the capability answers a profile keeps (Viewer media_cache)
 MAX_MEDIA_CACHE = 256
@@ -220,6 +226,12 @@ class Viewer:
         self.journal_updates = 0
         self.events = []
         self.stop_requested = False
+        self.stop_event = threading.Event()  # set with stop_requested, for the driver's stop watch
+        # (GAPS B448) the runtimes whose page script is past the limit, by frame id (None: the page's):
+        # {"id", "ms", "stop": its user said so}, until the script ends or the runtime waits again
+        self.slow_scripts = {}
+        self.slow_seq = 0
+        self.polled_slow = 0
         # the frame runtimes beside the page's (B201): by frame id, what each one's waits get, as the
         # page's fields below give the page's: input and media events for its nodes, and whether it
         # owes the session a snapshot of its document (`needed`: asked at its next wait; `awaiting`:
@@ -300,7 +312,7 @@ class Viewer:
         self.dispatch_seq = 0
         self.stats = {"media_resources": 0, "media_resource_requests": 0, "media_resource_bytes": 0, "media_resource_chunks": 0, "media_resource_cancels": 0, "media_direct_loads": 0, "media_direct_fallbacks": 0, "media_pipe_loads": 0, "image_resource_fetches": 0, "image_resource_errors": 0, "proxy_contexts": 0, "proxy_requests": 0, "proxy_refused": 0, "style_rewrites": 0, "media_ops": 0, "media_replays": 0, "media_bytes": 0, "media_events": 0, "media_queries": 0, "media_attach_waits": 0, "media_cache_answers": 0, "media_resets": 0, "media_stale_events": 0, "webgl_jobs": 0, "webgl_timeouts": 0, "webgl_dummy": 0, "webgl_native": 0, "webgl_direct": 0, "webgl_replays": 0, "webgl_overflows": 0, "attachments": 0, "snapshots": 0, "resyncs": 0, "events": 0,
                       "navigations": 0, "navigation_failures": 0, "navigation_refusals": 0, "navigation_input_dropped": 0,
-                      "resync_input": 0, "update_peak_bytes": 0, "journal_peak_bytes": 0, "journal_peak_batches": 0, "last_overflow": None,
+                      "resync_input": 0, "slow_scripts": 0, "scripts_stopped": 0, "update_peak_bytes": 0, "journal_peak_bytes": 0, "journal_peak_batches": 0, "last_overflow": None,
                       "http_api_calls": 0, "http_api_bytes_in": 0, "http_api_bytes_out": 0,
                       "ws_connections": 0, "ws_calls": 0, "ws_bytes_in": 0, "ws_bytes_out": 0}
 
@@ -380,6 +392,7 @@ class Viewer:
     def remove_frame(self, fid):
         with self.lock:
             ch = self.frames.pop(fid, None)
+            self._script_ended(fid)
             for ev in (ch or {}).get("events", []):
                 if ev.get("type") == "control":
                     ev["dropped"] = True
@@ -598,7 +611,12 @@ class Viewer:
                                 **({"closed": True} if self.closed else {})})
 
     def _state(self, result):
-        """A poll's navigation fields: the load in progress, and the latest notice"""
+        """A poll's navigation fields: the load in progress, and the latest notice; and the script
+        past the limit that its user is asked about"""
+        slow = next((s for s in self.slow_scripts.values() if not s["stop"]), None)
+        if slow:
+            result["slowScript"] = {"id": slow["id"], "seconds": slow["ms"] // 1000}
+        self.polled_slow = self.slow_seq
         if self.navigating:
             result["navigation"] = {"state": "loading", "url": self.navigating}
         if self.notice:
@@ -627,6 +645,43 @@ class Viewer:
         """Snapshot child windows independently of the renderer's poll cursor."""
         with self.lock:
             return [dict(window) for window in self.windows.values() if window["state"] in ("opening", "ready")]
+
+    def slow_script(self, fid, ms):
+        """Runtime `fid`'s page script has run for `ms` (its SlowScriptInterrupt asks each second from
+        the limit on): whether to end it. A stopping session ends it; an attached viewer's user is
+        asked, and it goes on until they say so; with no viewer it ends after UNATTENDED_SCRIPT_S."""
+        with self.lock:
+            self._expire()
+            slow = self.slow_scripts.get(fid)
+            if self.stop_requested or (slow and slow["stop"]) or (not self.session and ms >= UNATTENDED_SCRIPT_S * 1000):
+                self._script_ended(fid)
+                self.stats["scripts_stopped"] += 1
+                return True
+            if slow is None:
+                self.stats["slow_scripts"] += 1
+                slow = self.slow_scripts[fid] = {"id": self.stats["slow_scripts"], "stop": False}
+            slow["ms"] = ms
+            self.slow_seq += 1
+            self._notify_all()
+            return False
+
+    def _script_ended(self, fid):
+        """Runtime `fid` runs no script past the limit any more (held lock)."""
+        if self.slow_scripts.pop(fid, None):
+            self.slow_seq += 1
+            self._notify_all()
+
+    def stop_script(self, session, ident):
+        """The viewer's Stop script button: the script ends at the runtime's next question, within a
+        second. Nothing when it has ended by itself meanwhile."""
+        with self.lock:
+            self._check(session)
+            for slow in self.slow_scripts.values():
+                if slow["id"] == ident:
+                    slow["stop"] = True
+            self.slow_seq += 1
+            self._notify_all()
+            return {}
 
     def close_window(self):
         """This window's page closed it (window.close()), or its opener's driver ended: the runtime
@@ -682,6 +737,7 @@ class Viewer:
             self.document_attached = False
             self.navigating = None
             self.notice = None
+            self.slow_scripts.clear()
             self.committed_at = time.monotonic()
             self.stats["navigations"] += 1
             self.doc_epoch += 1
@@ -1147,6 +1203,7 @@ class Viewer:
     def wait(self, req, pending=None):
         with self.lock:
             self._expire()
+            self._script_ended(None)
             due = 0.1 if req.get("until") is None else max(0, (req["until"] - req["now"]) / 1000)
             if not req.get("busy") and not self.events and not self.snapshot_needed and not self.stop_requested and not (pending and pending()):
                 self.lock.wait(min(due, 0.1))
@@ -1178,6 +1235,7 @@ class Viewer:
         its viewport its own (its frame's size), no WebGL (not built in frames)."""
         with self.lock:
             self._expire()
+            self._script_ended(fid)
             ch = self.frames.get(fid)
             if ch is None:
                 return {"ok": {"stop": True}}
@@ -1214,6 +1272,7 @@ class Viewer:
         with self.lock:
             self.stop_requested = True
             self._notify_all()
+        self.stop_event.set()
 
 
 class NotFound(Exception):
@@ -1361,6 +1420,8 @@ class BaseService:
         if op == "detach":
             viewer.detach(req["session"])
             return {}
+        if op == "stop-script":
+            return viewer.stop_script(req["session"], req["id"])
         if op == "stop":
             viewer.stop()
             return {}

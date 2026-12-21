@@ -2189,6 +2189,11 @@ def run_op(m, req):
         return {"err": str(e).splitlines()[0][:300]}
 
 
+# (GAPS B448) How long a runtime may take to reach its next wait, where it learns of a stop, after the
+# HTTP viewer's session was told to stop; then it is killed, whatever its page's script does.
+STOP_GRACE_S = 5
+
+
 # the driver's ops between the runtimes of a page's frames, answered empty however they end
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate")
 
@@ -2210,6 +2215,8 @@ class Runtime:
         self.report = None
         self.url = None
         self.done = False
+        self.told_stop = False      # its wait was answered with the session's stop
+        self.killed = False         # killed by the stop watch (Frames.watch_stop)
         self.error = None
         self.steps = 0              # step requests it sent
         self.since = 0              # when it began to wait (the driver's count of steps), for ties
@@ -2374,6 +2381,7 @@ class Frames:
         # REAL_FRAMES: the page's thread and the frame runtimes' threads share one Marionette session,
         # used by one at a time (its frame context is the session's)
         self.mlock = TracedLock(self) if os.environ.get("LOCK_TRACE") == "1" else threading.RLock()
+        self.loading = None         # a navigation's destination until it is ready (load_until_ready)
         self.stopping = False       # REAL_FRAMES: the page is to stop; the frame runtimes stop first
         # BACKGROUND (bench/background_driver.py): its control records for the page (bridge.js
         # runControl), their results by id, the cleanup and pageout asked of each runtime at its next
@@ -3206,7 +3214,33 @@ class Frames:
             return self.checkpoint_turn(rt)
         if "ok" in reply and rt.queue:
             reply["ok"]["messages"] = self.take_messages(rt)
+        if "ok" in reply and reply["ok"].get("stop"):
+            rt.told_stop = True
         return reply
+
+    def watch_stop(self):
+        """HTTP viewer: once the session is told to stop, kill each runtime that does not get to its next
+        wait in STOP_GRACE_S (GAPS B448): its thread is in a page script, and the driver would wait for
+        it as long as that runs. One that was told goes on to its report. A destination still loading
+        is killed first, and the page that waits for it gets the same time again. Ends with the run,
+        whose cleanup stops the viewer too."""
+        self.viewer.stop_event.wait()
+        while True:
+            end = time.monotonic() + STOP_GRACE_S
+            while time.monotonic() < end:
+                if self.closing or self.page.done:
+                    return
+                time.sleep(0.05)
+            loading = self.loading
+            late = [loading] if loading is not None else [r for r in list(self.runtimes) if not r.done and not r.told_stop]
+            for rt in late:
+                if rt.proc and rt.proc.poll() is None:
+                    rt.killed = True
+                    rt.error = f"a page script did not end within {STOP_GRACE_S} s of the stop"
+                    print(f"  runtime {rt.id}: {rt.error}; killed", file=sys.stderr, flush=True)
+                    rt.proc.kill()
+            if loading is None:
+                return
 
     def tab_pid(self):
         """The pid of the content process of the bridge tab (the selected one)."""
@@ -3292,6 +3326,7 @@ class Frames:
         late = []
         timer = threading.Timer(limit, lambda: (late.append(True), rt.proc.kill()))
         timer.start()
+        self.loading = rt
         try:
             while True:
                 line = rt.proc.stdout.readline()
@@ -3310,6 +3345,7 @@ class Frames:
                     continue
                 rt.reply(self.handle(rt, req))
         finally:
+            self.loading = None
             timer.cancel()
 
     def switch_page(self):
@@ -3386,6 +3422,10 @@ class Frames:
         return reply
 
     def _handle_or_fail(self, rt, req):
+        if req.get("op") == "slowScript":
+            # (GAPS B448) a page script past the limit asks each second whether to end; without the
+            # HTTP viewer it goes on, as it always did
+            return {"ok": {"stop": bool(self.viewer) and not rt.told_stop and self.viewer.slow_script(rt.id, req["ms"])}}
         try:
             return self._handle(rt, req)
         except OSError as e:
@@ -3706,6 +3746,8 @@ class Frames:
     def drive(self, t0):
         """Serve the page's runtime, and its frames' once it has opened any, until the page exits."""
         active = self.page
+        if self.viewer:
+            threading.Thread(target=self.watch_stop, name="stop-watch", daemon=True).start()
         while True:
             if not INTERACTIVE and not self.viewer and time.time() - t0 > WALL_LIMIT:
                 for r in self.runtimes:
@@ -3763,7 +3805,12 @@ class Frames:
                 continue
             with self.mlock:
                 reply = self.handle(active, req)
-            active.reply(reply)
+            try:
+                active.reply(reply)
+            except BrokenPipeError:
+                if not active.killed:
+                    raise
+                continue  # (the stop watch killed it meanwhile: its output ends next)
             if self.unloaded and self.pending_page is not None and active is self.page:
                 active = self.switch_page()
 
@@ -5099,7 +5146,7 @@ def run(name, url, app=None):
         if report:
             out.update(report)
         else:
-            out["error"] = f"no report (exit {rc}; see {os.path.relpath(OUT_DIR, HERE)}/{name}.log)"
+            out["error"] = page.error if page.killed else f"no report (exit {rc}; see {os.path.relpath(OUT_DIR, HERE)}/{name}.log)"
         if NO_FIREFOX and environment_errors:
             out["environment_errors"] = environment_errors
             out["error"] = environment_errors[0]

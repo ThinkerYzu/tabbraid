@@ -1001,11 +1001,12 @@
   // the stack).
   const enterCallback = __mrtEnterCallback, leaveCallback = __mrtLeaveCallback;
   // A page callback whose exception goes to the caller, after the checkpoint (CallSetup's
-  // eRethrowExceptions)
+  // eRethrowExceptions). Called by the C++ layer, where a script the slow-script limit ended stops:
+  // it skips every JS catch and finally on its way.
   function callPage(f, thisArg, args) {
     enterCallback();
     try {
-      return reflectApply(f, thisArg, args);
+      return nativeInvoke(undefined, f, thisArg, args, "", undefined, true);
     } finally {
       leaveCallback();
     }

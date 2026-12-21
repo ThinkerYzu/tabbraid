@@ -1,0 +1,48 @@
+<!doctype html><meta charset="utf-8"><title>Endless page scripts (GAPS B448)</title>
+<!-- ?at=WHERE: where a script that never returns runs (bench/test_slow_script.py). /log?... tells the
+     test's server what ran: "looping" just before the loop, "after" by a timer once the page is free. -->
+<button id="go">Go</button><div id="box"></div>
+<script>
+const params = new URLSearchParams(location.search), at = params.get("at");
+const log = what => fetch("/log?" + what, {keepalive: true});
+const endless = () => { for (;;) ; };
+const box = document.getElementById("box");
+let finished = "no";
+function begin() {
+  log("looping");
+  // (the log's request goes out before the loop: it is sent when this task ends)
+  setTimeout(runs[at], 200);
+  // (due while the loop runs, so it waits for the loop's end)
+  setTimeout(async () => {
+    // the page after its script ended: tasks, microtasks and events work, and no event is current
+    let order = "";
+    const seen = new Promise(done => box.addEventListener("check", () => { order += "event "; Promise.resolve().then(() => { order += "job "; done(); }); }, {once: true}));
+    box.dispatchEvent(new Event("check"));
+    order += "script ";
+    await seen;
+    const later = window.event === undefined ? "none" : window.event.type;
+    log("after " + order + later + " finished=" + finished);
+  }, 1000);
+}
+const runs = {
+  timer: endless,
+  listener() { box.addEventListener("x", endless); box.dispatchEvent(new Event("x")); finished = "wrong"; },
+  // the time goes to a listener that returns; the loop is the script that dispatches to it
+  dispatch() { box.addEventListener("x", () => { for (let i = 0; i < 1e5; i++) ; }); for (;;) box.dispatchEvent(new Event("x")); },
+  finally() { try { endless(); } catch (e) { finished = "caught"; } finally { finished = "finally"; } },
+  promise() { Promise.resolve().then(endless); },
+  frame() { requestAnimationFrame(endless); },
+  observer() { new MutationObserver(endless).observe(box, {attributes: true}); box.setAttribute("a", "1"); },
+  script() { const s = document.createElement("script"); s.textContent = "for (;;) ;"; document.body.append(s); },
+  module() { const s = document.createElement("script"); s.type = "module"; s.textContent = "for (;;) ;"; document.body.append(s); },
+  worker() { new Worker(URL.createObjectURL(new Blob(["for (;;) ;"]))); },
+  crossframe() { const f = document.createElement("iframe"); f.src = params.get("child"); document.body.append(f); },
+  long() { const end = performance.now() + Number(params.get("ms")); while (performance.now() < end) ; finished = "yes"; },
+  none() {},
+};
+</script>
+<script>
+if (at !== "parse") { begin(); }
+</script>
+<script>if (at === "parse") { setTimeout(() => log("after parse " + !!document.getElementById("rest")), 0); for (;;) ; }</script>
+<p id="rest">the rest of the document</p>

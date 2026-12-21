@@ -6,8 +6,27 @@ const frame = document.getElementById("page"), status = document.getElementById(
 const select = document.getElementById("runtime"), connect = document.getElementById("attach"), disconnect = document.getElementById("detach");
 const back = document.getElementById("back"), forward = document.getElementById("forward");
 const openWindowButton = document.getElementById("open-window");
+const stopScript = document.getElementById("stop-script");
 let historyState = null, historyPending = null;
+// A page script past the runtime's limit (GAPS B448): what the last poll said of it, {id, seconds}.
+// The page answers nothing until it ends, so the user is offered to stop it, as Firefox offers.
+let slowScript = null;
+function showSlowScript(slow) {
+  if (slowScript && !slow) status.title = status.textContent = "Synchronizing…";  // (connectedStatus follows once ready)
+  if (!slow || slow.id !== slowScript?.id) stopScript.disabled = false;
+  slowScript = slow || null;
+  stopScript.hidden = !slow;
+  if (slow) status.title = status.textContent = stopScript.disabled ? "Stopping the script…"
+    : `A script on this page has been running for ${slow.seconds} s`;
+}
+stopScript.onclick = () => {
+  if (!session || !slowScript) return;
+  stopScript.disabled = true;
+  showSlowScript(slowScript);
+  api("stop-script", {session, id: slowScript.id}).catch(() => { stopScript.disabled = false; });
+};
 function connectedStatus() {
+  if (slowScript) return;
   if (session && inputPending && !restoring && !navigating)
     status.title = status.textContent = "Processing input…";
   else if (session && ready && !navigating)
@@ -392,6 +411,7 @@ function disconnected(message) {
   session = null; ready = false; inputPending = false; events = []; hover = {}; restoring = null; scrollEcho = null;
   disconnect.disabled = true; connect.disabled = false; frame.style.pointerEvents = "none";
   historyState = null; historyPending = null; historyControls();
+  showSlowScript(null);
   status.textContent = message;
 }
 // Discrete input (keys, buttons, clicks, focus, form changes) is sent as soon as the task that
@@ -999,6 +1019,7 @@ async function attach() {
   imageFailures = [];
   focusSeq = 0; focusWanted = null; keyScroll = null;
   navigating = null; notice = ""; noticeSeq = 0;
+  showSlowScript(null);
   historyState = null; historyPending = null; historyControls();
   let current = null;
   try {
@@ -1026,6 +1047,7 @@ async function attach() {
       navigating = reply.navigation ? reply.navigation.url : null;
       if (reply.notice && reply.notice.seq !== noticeSeq) { noticeSeq = reply.notice.seq; notice = reply.notice.text; }
       if (reply.windows) handleWindows(reply.windows);
+      if (reply.slowScript || slowScript) showSlowScript(reply.slowScript);
       if (navigating) { ready = false; discardInput(); historyControls(); frame.style.pointerEvents = "none"; status.textContent = "Loading " + navigating + "…"; }
       if (reply.mediaType) await api("media-type", {session: current, id: reply.mediaType.id, reply: media.capabilities(reply.mediaType.type)});
       for (const batch of reply.batches) {
