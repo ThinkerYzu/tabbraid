@@ -1674,6 +1674,11 @@ class Runtime(unittest.TestCase):
                     </script>""")
                 elif url.path == "/nav-session-check":
                     send(200)
+                elif url.path == "/nav-slow-login":
+                    # (task b9351) a login request that answers after the 5 s of transient user
+                    # activation its click gave, as Schwab's login POST did in the viewer
+                    time.sleep(5.5)
+                    send(200, b"ok", "text/plain")
                 elif url.path == "/nav-echo":
                     page = (HERE / "http-viewer" / "nav-echo.html").read_text().replace("@PORT@", str(runtime.server.server_port))
                     page = page.replace("@ENCTYPE@", query.get("enctype", ["application/x-www-form-urlencoded"])[0])
@@ -2233,25 +2238,32 @@ request.onsuccess = async () => {
             # that has not completely loaded a replace, which the runtime does not (GAPS B444).
             # `back` is the destination's origin (the top's by default; `xsite`: 127.0.0.1 on the
             # top's port); `report`, a URL the frame beacons its state to
-            # (tools/frame-top-navigation-058f4.py).
+            # (tools/frame-top-navigation-058f4.py). `late` (tests *_late, task b9351): no unactivated
+            # try; the click POSTs a login request that answers 5.5 s later, then navigates, after
+            # the click's activation has run out (Schwab's sign-in in a slow viewer).
             source = self.root
             (source / "frame-top.html").write_text("""<!doctype html><p id=state>top</p><iframe id=f></iframe><script>
 const q = new URLSearchParams(location.search);
 const child = q.get("p2") ? `http://localhost:${q.get("p2")}` : `http://127.0.0.1:${location.port}`;
 const report = q.get("report") ? `&report=${encodeURIComponent(q.get("report"))}` : "";
 const back = q.get("back") === "xsite" ? `http://127.0.0.1:${location.port}` : location.origin;
-f.src = `${child}/frame-top-child.html?mode=${q.get("mode")}&back=${encodeURIComponent(back)}${report}`;
+const late = q.get("late") ? "&late=1" : "";
+f.src = `${child}/frame-top-child.html?mode=${q.get("mode")}&back=${encodeURIComponent(back)}${report}${late}`;
 </script>""")
             (source / "frame-top-child.html").write_text("""<!doctype html><p id=s>idle</p><button id=go>Log in</button><script>
 const q = new URLSearchParams(location.search), mode = q.get("mode"), s = document.getElementById("s");
 const to = q.get("back") + "/nav-echo?step=frametop-" + mode;
 const navigate = () => { if (mode === "replace") window.top.location.replace(to); else window.top.location.href = to; };
-onload = () => setTimeout(() => {
+if (!q.get("late")) onload = () => setTimeout(() => {
   window.top.location.href = "javascript:'<pre id=info>{\\"href\\":\\"javascript ran\\"}</pre>'";
   try { navigate(); s.textContent = "unactivated navigated"; } catch (e) { s.textContent = "unactivated " + e.name; }
   if (q.get("report")) navigator.sendBeacon(q.get("report"), s.textContent);
 }, 500);
-document.getElementById("go").onclick = () => { s.textContent = "spinning"; navigate(); };
+document.getElementById("go").onclick = q.get("late") ? async () => {
+  s.textContent = "spinning";
+  await fetch("/nav-slow-login", {method: "POST", body: "id"});
+  try { navigate(); s.textContent = "late navigated"; } catch (e) { s.textContent = "late " + e.name; }
+} : () => { s.textContent = "spinning"; navigate(); };
 </script>""")
             if "same_site" in self._testMethodName:
                 self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
@@ -2259,6 +2271,8 @@ document.getElementById("go").onclick = () => { s.textContent = "spinning"; navi
                 page = f"frame-top.html?mode=href&p2={self.server2.server_port}"
                 if "to_cross_site" in self._testMethodName:
                     page += "&back=xsite"
+                if self._testMethodName.endswith("_late"):
+                    page += "&late=1"
             else:
                 page = "frame-top.html?mode=replace"
         if self._testMethodName == "test_browser_cross_origin_media":
@@ -3356,6 +3370,52 @@ onmessage = e => {{
         self.assertEqual(info["href"], f"http://127.0.0.1:{port}/nav-echo?step=frametop-href")
         self.assertEqual((info["referrer"], info["length"]), (f"http://localhost:{port2}/", 2))
         self.assertEqual(request["Referer"], f"http://localhost:{port2}/")
+
+    def frame_top_navigation_late(self):
+        """Task b9351: click the late frame's Log in button and return the time the click was
+        sent, the session and its batches so far"""
+        session, batches = self.snapshot()
+        batches, el = self.collect(session, lambda e: "go" in e and "s" in e, batches, limit=30)
+        go = el["go"]["i"]
+        clicked = time.monotonic()
+        self.call("input", {"session": session, "ack": batches[-1]["seq"], "events": [{
+            "type": "click", "iface": "MouseEvent", "target": go, "active": go, "outerActive": el["f"]["i"], "task": 1,
+            "bubbles": True, "cancelable": True, "composed": True, "fields": {"button": 0}, "scroll": [0, 0]}]})
+        return clicked, session, batches
+
+    def test_frame_top_navigation_same_site_late(self):
+        """Task b9351 (Schwab's sign-in): the same-site frame's click starts a login request that
+        answers 5.5 s later, then it sets top.location.href to a same-site URL. Its activation has
+        run out by then (5 s), but the same-site exemption (Firefox 164, task 058f4) lets the top
+        navigate, as Schwab's iframeBust$ redirect needs in a viewer slower than Firefox."""
+        port, port2 = self.server.server_port, self.server2.server_port
+        clicked, _, _ = self.frame_top_navigation_late()
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            try:
+                el = self.document()[2]
+            except HTTPError as e:
+                e.close()
+                el = {}
+            if "info" in el:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail("the top did not navigate; driver log: " + (self.root / "driver.log").read_text()[-3000:])
+        self.assertGreater(time.monotonic() - clicked, 5.5)
+        info, request = self.info(el), self.nav_requests[-1]
+        self.assertEqual(info["href"], f"http://localhost:{port}/nav-echo?step=frametop-href")
+        self.assertEqual((info["referrer"], info["length"]), (f"http://localhost:{port2}/", 2))
+        self.assertEqual(request["Referer"], f"http://localhost:{port2}/")
+
+    def test_frame_top_navigation_same_site_to_cross_site_late(self):
+        """Task b9351: as _same_site_late, to a URL of another site: refused (SecurityError), as
+        Firefox refuses it once the click's 5 s of activation have passed; the top stays."""
+        clicked, session, batches = self.frame_top_navigation_late()
+        batches, el = self.collect(session, lambda e: self.text(e.get("s", {"c": []})).startswith("late"), batches, limit=60)
+        self.assertEqual(self.text(el["s"]), "late SecurityError")
+        self.assertGreater(time.monotonic() - clicked, 5.5)
+        self.assertFalse(any(r["path"].startswith("/nav-echo") for r in self.nav_requests))
 
     def test_frame_top_navigation_cross_site(self):
         """GAPS B443 (task ae8ce): a cross-site frame (a runtime of its own) calls
