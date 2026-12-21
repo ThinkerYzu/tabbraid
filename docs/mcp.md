@@ -147,7 +147,7 @@ Every page tool takes `runtime_id`, `frame_id` (default `main`) and the frame's 
 | `runtime.list` | The open runtime (none or one): id, state, URL, PID, whether a viewer tab is attached; what became of the previous one |
 | `runtime.open` | Open an http(s) URL into the empty slot (`runtime_exists` otherwise); returns once the document is parsed and DOMContentLoaded ran, with its ids and the `viewer_url` a person can open |
 | `runtime.close` | Close the page and its frames; the endpoint and viewer URL stay |
-| `page.info` | URL, state, viewport, viewer state; each frame's id, document id, and last-read URL, title and Back/Forward availability |
+| `page.info` | URL, state, viewport, viewer state; each frame's id, document id, and last-read URL, title and Back/Forward availability. While a URL given to the launcher is still opening, the state is `starting` and the frame list may be empty: ask again until it is `ready` (`runtime.open` waits for this itself) |
 | `page.evaluate` | Call a JavaScript function expression as `fn(args, context)` in the page and await its Promise ([details](viewer.md#runtime-control)) |
 | `page.click`, `page.type`, `page.key`, `page.scroll`, `page.navigate` | Basic input through the runtime's own event and default-action path, with or without a viewer tab ([details](viewer.md#runtime-control)) |
 | `page.diagnostics` | The page's console errors and warnings, uncaught errors, unhandled rejections and failed requests, of the page and its frames, oldest first, 100 at a time ([below](#page-diagnostics)) |

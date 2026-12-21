@@ -149,6 +149,19 @@ class Driver(unittest.TestCase):
         main = next(f for f in info["frames"] if f["frame_id"] == "main")
         return info, main["document_id"]
 
+    async def started(self, client):
+        """page.info of the runtime start(url) opened, once its page is ready. The service answers
+        before it starts that runtime: until then the state is "starting" and `frames` may be empty."""
+        end = time.monotonic() + 30
+        while True:
+            listed = await self.ok(client, "runtime.list")
+            if listed["runtimes"] and listed["runtimes"][0]["state"] == "ready":
+                break
+            self.assertLess(time.monotonic(), end, f"the page did not become ready: {listed}")
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(listed["runtimes"]), 1)
+        return await self.ok(client, "page.info", runtime_id=listed["runtimes"][0]["runtime_id"])
+
     async def evaluate(self, client, info, doc, script, **kw):
         return await self.call(client, "page.evaluate", runtime_id=info["runtime_id"], document_id=doc,
                                operation_id=kw.pop("operation_id", None) or self.op("eval"), script=script, **kw)
@@ -326,9 +339,7 @@ class Endpoint(Driver):
             async with self.client("legacy") as client:
                 self.assertEqual(client.protocol_version, "2025-11-25")
                 self.assertEqual({t.name for t in (await client.list_tools()).tools}, TOOLS)
-                runtimes = (await self.ok(client, "runtime.list"))["runtimes"]
-                self.assertEqual(len(runtimes), 1)
-                info = await self.ok(client, "page.info", runtime_id=runtimes[0]["runtime_id"])
+                info = await self.started(client)
                 doc = info["frames"][0]["document_id"]
                 out, error = await self.evaluate(client, info, doc, "() => new Promise(r => setTimeout(() => r(location.pathname), 100))")
                 self.assertEqual((error, out["result"]["value"]), (False, "/main.html"))
@@ -357,8 +368,8 @@ class Endpoint(Driver):
 
         async def ids():
             async with self.client() as client:
-                runtime = (await self.ok(client, "runtime.list"))["runtimes"][0]
-                return runtime, (await self.ok(client, "page.info", runtime_id=runtime["runtime_id"]))["frames"][0]["document_id"]
+                runtime = await self.started(client)
+                return runtime, runtime["frames"][0]["document_id"]
         runtime, doc = self.run_async(ids())
         status, headers, body = self.raw(self.rpc("tools/call", {"name": "runtime.list", "arguments": {}}),
                                          headers={"Mcp-Method": "tools/call", "Mcp-Name": "runtime.list"})
@@ -421,8 +432,8 @@ class Endpoint(Driver):
 
         async def ids():
             async with self.client() as client:
-                runtime = (await self.ok(client, "runtime.list"))["runtimes"][0]
-                return runtime, (await self.ok(client, "page.info", runtime_id=runtime["runtime_id"]))["frames"][0]["document_id"]
+                runtime = await self.started(client)
+                return runtime, runtime["frames"][0]["document_id"]
         runtime, doc = self.run_async(ids())
         script = "(_, context) => new Promise(() => { window.cleaned = 0; context.onCleanup(() => window.cleaned++); })"
 
@@ -494,8 +505,8 @@ class Endpoint(Driver):
 
         async def flow():
             async with self.client() as client:
-                runtime = (await self.ok(client, "runtime.list"))["runtimes"][0]
-                doc = (await self.ok(client, "page.info", runtime_id=runtime["runtime_id"]))["frames"][0]["document_id"]
+                runtime = await self.started(client)
+                doc = runtime["frames"][0]["document_id"]
                 started = time.monotonic()
                 listed = []
 
@@ -535,10 +546,9 @@ class Endpoint(Driver):
         async def flow():
             for mode in ("auto", "legacy", "auto"):
                 async with self.client(mode) as client:
-                    runtime = (await self.ok(client, "runtime.list"))["runtimes"][0]
+                    runtime = await self.started(client)
                     self.assertEqual(runtime["renderer"], {"attached": True})
-                    info = await self.ok(client, "page.info", runtime_id=runtime["runtime_id"])
-                    doc = info["frames"][0]["document_id"]
+                    doc = runtime["frames"][0]["document_id"]
                     await self.ok(client, "page.click", runtime_id=runtime["runtime_id"], document_id=doc,
                                   operation_id=self.op(), target={"selector": "#b"})
         self.run_async(flow())
@@ -553,6 +563,11 @@ class Endpoint(Driver):
     def test_older_sdk_client(self):
         """A client of an earlier SDK release (1.x, 2025-11-25) lists and calls tools"""
         self.start(self.base + "second.html")
+
+        async def ready():
+            async with self.client() as client:
+                await self.started(client)
+        self.run_async(ready())
         script = textwrap.dedent("""
             import asyncio, json, sys
             import httpx
