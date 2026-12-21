@@ -214,16 +214,22 @@
   // the legacy factory functions' elements internally, so a page that replaces document.createElement
   // or setAttribute never sees new Image() call them (GAPS B447: Fidelity's Ensighten wraps
   // createElement and recorded its own beacon images, and its report splitter then looped forever).
-  // The table, select, cue, setHTML, title, viewer-sync and render helpers use them too (B449).
+  // The table, select, cue, setHTML, title, viewer-sync and render helpers use them too (B449), and
+  // so do the reflected-attribute setters written here, which in Gecko call SetAttr (B452).
   const domCreateElement = isWorker ? null : Document.prototype.createElement,
     domCreateTextNode = isWorker ? null : Document.prototype.createTextNode,
     domCreateDocumentFragment = isWorker ? null : Document.prototype.createDocumentFragment,
     domSetAttribute = isWorker ? null : Element.prototype.setAttribute,
+    domSetAttributeNS = isWorker ? null : Element.prototype.setAttributeNS,
+    domRemoveAttribute = isWorker ? null : Element.prototype.removeAttribute,
     domAppendChild = isWorker ? null : Node.prototype.appendChild,
     domInsertBefore = isWorker ? null : Node.prototype.insertBefore,
     domQuerySelector = isWorker ? null : Document.prototype.querySelector,
     domTextContent = isWorker ? null : reflectGetOwnPropertyDescriptor(Node.prototype, "textContent"),
     domHead = isWorker ? null : reflectGetOwnPropertyDescriptor(Document.prototype, "head").get;
+  const writeAttribute = (el, name, value) => reflectApply(domSetAttribute, el, [name, value]),
+    writeAttributeNS = (el, ns, name, value) => reflectApply(domSetAttributeNS, el, [ns, name, value]),
+    deleteAttribute = (el, name) => reflectApply(domRemoveAttribute, el, [name]);
 
   // ---- the bridge ----
 
@@ -3034,7 +3040,7 @@
         if (m) { const n = Number(m[1]); if (n >= -2147483648 && n <= 2147483647) return n; }
         return null;
       };
-      const setTabIndex = function (v) { this.setAttribute("tabindex", String(Number(v) | 0)); };
+      const setTabIndex = function (v) { writeAttribute(this, "tabindex", String(Number(v) | 0)); };
       def("HTMLElement", "tabIndex", function () {
         return tabIndexAttr(this) ?? (TAB_ZERO.has(this.localName) || isMainSummary(this) ? 0 : -1);
       }, setTabIndex);
@@ -3044,7 +3050,7 @@
         const v = (this.getAttribute("draggable") || "").toLowerCase();
         if (this.localName === "img" || (this.localName === "a" && this.hasAttribute("href"))) return v !== "false";
         return v === "true";
-      }, function (v) { this.setAttribute("draggable", v ? "true" : "false"); });
+      }, function (v) { writeAttribute(this, "draggable", v ? "true" : "false"); });
       const inherited = (el, attr, on, off) => {
         for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
           const v = e.getAttribute(attr);
@@ -3056,24 +3062,24 @@
         return null;
       };
       def("HTMLElement", "translate", function () { return inherited(this, "translate", ["yes", ""], ["no"]) ?? true; },
-        function (v) { this.setAttribute("translate", v ? "yes" : "no"); });
+        function (v) { writeAttribute(this, "translate", v ? "yes" : "no"); });
       def("HTMLElement", "spellcheck", function () { return inherited(this, "spellcheck", ["true", ""], ["false"]) ?? false; },
-        function (v) { this.setAttribute("spellcheck", v ? "true" : "false"); });
+        function (v) { writeAttribute(this, "spellcheck", v ? "true" : "false"); });
       def("HTMLElement", "autocorrect", function () { return (this.getAttribute("autocorrect") || "").toLowerCase() !== "off"; },
-        function (v) { this.setAttribute("autocorrect", v ? "on" : "off"); });
+        function (v) { writeAttribute(this, "autocorrect", v ? "on" : "off"); });
       def("HTMLElement", "accessKeyLabel", function () { const k = this.getAttribute("accesskey"); return k ? "Alt+Shift+" + k : ""; });
       const enumAttr = (prop, attr, map, missing, nullable) => def("HTMLElement", prop, function () {
         const v = this.getAttribute(attr);
         if (v === null) return nullable ? null : missing;
         const k = map[v.toLowerCase()];
         return k === undefined ? (nullable ? "manual" : missing) : k;
-      }, function (v) { if (v === null && nullable) this.removeAttribute(attr); else this.setAttribute(attr, String(v)); });
+      }, function (v) { if (v === null && nullable) deleteAttribute(this, attr); else writeAttribute(this, attr, String(v)); });
       // (an invalid autocapitalize keyword is "sentences": Gecko's default for a present attribute)
       def("HTMLElement", "autocapitalize", function () {
         const v = this.getAttribute("autocapitalize");
         if (v === null) return "";
         return { off: "none", none: "none", on: "sentences", sentences: "sentences", words: "words", characters: "characters" }[v.toLowerCase()] ?? "sentences";
-      }, function (v) { this.setAttribute("autocapitalize", String(v)); });
+      }, function (v) { writeAttribute(this, "autocapitalize", String(v)); });
       enumAttr("popover", "popover", { "": "auto", auto: "auto", manual: "manual", hint: "hint" }, null, true);
       const openPopovers = new WeakSet();
       // (HTMLElement::CheckPopoverValidity: a popover attribute, then a connected element)
@@ -3105,7 +3111,7 @@
           if (isModal(this)) throw dialogInvalid("show", "Cannot call show() on an open modal dialog.");
           return;
         }
-        this.setAttribute("open", "");
+        writeAttribute(this, "open", "");
       }, 0);
       defM("HTMLDialogElement", "showModal", function () {
         if (this.hasAttribute("open")) {
@@ -3113,13 +3119,13 @@
           throw dialogInvalid("showModal", "Cannot call showModal() on an open non-modal dialog.");
         }
         if (!this.isConnected) throw dialogInvalid("showModal", "Dialog element is not connected");
-        this.setAttribute("open", "");
+        writeAttribute(this, "open", "");
         modalDialogs.push(this);
       }, 0);
       // (close the dialog: the return value when one is given, and `close` queued, not bubbling)
       const dialogClose = (dialog, returnValue) => {
         if (!dialog.hasAttribute("open")) return;
-        dialog.removeAttribute("open");
+        deleteAttribute(dialog, "open");
         const i = modalDialogs.indexOf(dialog);
         if (i >= 0) modalDialogs.splice(i, 1);
         if (returnValue !== undefined) dialogReturn.set(dialog, String(returnValue));
@@ -3161,11 +3167,11 @@
       const svgTargets = new WeakMap(), svgHrefs = new WeakMap();
       def("SVGAElement", "target", function () {
         const el = this;
-        return animatedOf(svgTargets, el, () => el.getAttribute("target") ?? "", v => el.setAttribute("target", v));
+        return animatedOf(svgTargets, el, () => el.getAttribute("target") ?? "", v => writeAttribute(el, "target", v));
       });
       def("SVGAElement", "href", function () {
         const el = this;
-        return animatedOf(svgHrefs, el, () => el.getAttributeNS(hrefAttr(el), "href") ?? "", v => el.setAttributeNS(hrefAttr(el), "href", v));
+        return animatedOf(svgHrefs, el, () => el.getAttributeNS(hrefAttr(el), "href") ?? "", v => writeAttributeNS(el, hrefAttr(el), "href", v));
       });
       defM("HTMLElement", "attachInternals", function () {
         throw notSupported("HTMLElement.attachInternals: Cannot attach ElementInternals to a customized built-in or non-custom element.");
@@ -3207,7 +3213,7 @@
         for (const el of [...box.querySelectorAll("*")]) {
           if (["script", "iframe", "object", "embed", "frame", "frameset", "noscript", "template", "style", "link", "meta", "base"].includes(el.localName)) { el.remove(); continue; }
           for (const name of el.getAttributeNames()) {
-            if (name.startsWith("on") || (/^(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*javascript:/i.test(el.getAttribute(name)))) el.removeAttribute(name);
+            if (name.startsWith("on") || (/^(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*javascript:/i.test(el.getAttribute(name)))) deleteAttribute(el, name);
           }
         }
         this.replaceChildren(...[...box.childNodes].map(n => document.importNode(n, true)));
@@ -3425,7 +3431,7 @@
           if (href === null) return "";
           try { return new URL(href, nodeBase(this))[part]; } catch (e) { return ""; }
         }, function (v) {
-          try { const u = new URL(this.getAttribute("href") || "", nodeBase(this)); u[part] = v; this.setAttribute("href", u.href); } catch (e) {}
+          try { const u = new URL(this.getAttribute("href") || "", nodeBase(this)); u[part] = v; writeAttribute(this, "href", u.href); } catch (e) {}
         });
       }
       // @END html-text
@@ -6144,7 +6150,7 @@
     lazyPieces[LAZY_INPUT] = () => {
       // @PIECE forms-input
       const def = lazyDef, defM = lazyDefM;
-      def("HTMLInputElement", "defaultValue", function () { return this.getAttribute("value") ?? ""; }, function (v) { this.setAttribute("value", String(v)); });
+      def("HTMLInputElement", "defaultValue", function () { return this.getAttribute("value") ?? ""; }, function (v) { writeAttribute(this, "value", String(v)); });
       def("HTMLInputElement", "value", function () {
             const mode = valueMode(this);
             if (mode === "value") return inputValues.has(this) ? inputValues.get(this) : sanitize(this, this.getAttribute("value") ?? "");
@@ -6155,10 +6161,10 @@
             const mode = valueMode(this);
             if (mode === "value") { const old = this.value; inputValues.set(this, sanitize(this, v)); setDirtyValue(this, inputValues.get(this)); textValueSet(this, old); }
             else if (mode === "filename") { if (v !== "") throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError"); }
-            else this.setAttribute("value", v);
+            else writeAttribute(this, "value", v);
           });
       def("HTMLInputElement", "indeterminate", function () { return (formStateOf(this) & FORM_INDETERMINATE) !== 0; }, function (v) { setFormState(this, FORM_INDETERMINATE, v ? FORM_INDETERMINATE : 0); });
-      def("HTMLInputElement", "defaultChecked", function () { return this.hasAttribute("checked"); }, function (v) { if (v) this.setAttribute("checked", ""); else this.removeAttribute("checked"); });
+      def("HTMLInputElement", "defaultChecked", function () { return this.hasAttribute("checked"); }, function (v) { if (v) writeAttribute(this, "checked", ""); else deleteAttribute(this, "checked"); });
       def("HTMLInputElement", "checked", function () {
             return inputChecked.has(this) ? inputChecked.get(this) : this.hasAttribute("checked");
           }, function (v) {
@@ -6331,9 +6337,9 @@
       // @PIECE forms-options
       const def = lazyDef, defM = lazyDefM;
       def("HTMLOptionElement", "text", function () { return optionText(this); }, function (v) { this.textContent = String(v); });
-      def("HTMLOptionElement", "value", function () { return this.getAttribute("value") ?? optionText(this); }, function (v) { this.setAttribute("value", String(v)); });
-      def("HTMLOptionElement", "label", function () { return this.getAttribute("label") ?? optionText(this); }, function (v) { this.setAttribute("label", String(v)); });
-      def("HTMLOptionElement", "defaultSelected", function () { return this.hasAttribute("selected"); }, function (v) { if (v) this.setAttribute("selected", ""); else this.removeAttribute("selected"); });
+      def("HTMLOptionElement", "value", function () { return this.getAttribute("value") ?? optionText(this); }, function (v) { writeAttribute(this, "value", String(v)); });
+      def("HTMLOptionElement", "label", function () { return this.getAttribute("label") ?? optionText(this); }, function (v) { writeAttribute(this, "label", String(v)); });
+      def("HTMLOptionElement", "defaultSelected", function () { return this.hasAttribute("selected"); }, function (v) { if (v) writeAttribute(this, "selected", ""); else deleteAttribute(this, "selected"); });
       def("HTMLOptionElement", "selected", function () {
             const select = nearestSelect(this);
             if (!select) return rawSelected(this);
@@ -6726,7 +6732,7 @@
             return numberIsFinite(v) && v <= 0x7fffffff ? v : fallback;
           }, function (v) {
             const n = Number(v) >>> 0;
-            this.setAttribute(name, String(n > 0x7fffffff ? fallback : n));
+            writeAttribute(this, name, String(n > 0x7fffffff ? fallback : n));
             // (setting either clears a 2d canvas and resets its context, even to the same size)
             global.__mrt.canvas2dResized(this);
           });
@@ -8936,8 +8942,8 @@
     if (arrayFrom(details.children).find(c => isHTMLElement(c) && c.localName === "summary") !== summary) return;
     if (startsInInteractive(path, summary)) return;
     const wasOpen = details.hasAttribute("open");
-    if (wasOpen) details.removeAttribute("open");
-    else details.setAttribute("open", "");
+    if (wasOpen) deleteAttribute(details, "open");
+    else writeAttribute(details, "open", "");
     queueDetailsToggle(details, wasOpen ? "open" : "closed", wasOpen ? "closed" : "open");
   }
   // HTML's "queue a details toggle event task": a ToggleEvent toggle, one per task, a pending one
@@ -11137,7 +11143,7 @@
             def("HTMLImageElement", name, function () {
               const v = /^\s*\+?(\d+)/.exec(this.getAttribute(name) || "");
               return v ? mathMin(+v[1], 0x7fffffff) : this[natural];
-            }, function (v) { this.setAttribute(name, String(Number(v) >>> 0)); });
+            }, function (v) { writeAttribute(this, name, String(Number(v) >>> 0)); });
           }
       defM("HTMLImageElement", "decode", function decode() {
             const el = this;
@@ -16415,8 +16421,8 @@
     });
     lazyDef("HTMLElement", "contentEditable", function () { return editableState(this); }, function (v) {
       const m = String(v).toLowerCase();
-      if (m === "inherit") this.removeAttribute("contenteditable");
-      else if (m === "true" || m === "false" || m === "plaintext-only") this.setAttribute("contenteditable", m);
+      if (m === "inherit") deleteAttribute(this, "contenteditable");
+      else if (m === "true" || m === "false" || m === "plaintext-only") writeAttribute(this, "contenteditable", m);
       else throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
     });
     lazyDef("HTMLElement", "isContentEditable", function () {

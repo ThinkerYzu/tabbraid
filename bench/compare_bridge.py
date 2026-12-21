@@ -62,6 +62,10 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   dom-helpers   the runtime's table, select, cue, setHTML and title helpers with the page's createElement,
                 createTextNode, createDocumentFragment, querySelector, setAttribute, appendChild, insertBefore,
                 innerHTML, textContent and head replaced (GAPS B449, task c0249): none is called
+  reflected-setters  the reflected-attribute setters written in JS (tabIndex, input and option defaults,
+                URL parts, canvas and img sizes, contentEditable, SVG animated strings) and the dialog, details
+                and setHTML attribute changes, with the page's setAttribute, setAttributeNS and removeAttribute
+                replaced (GAPS B452, task d9c55): none is called
   mutation-observer-attr  MutationObserver.observe() with an Attr target (GAPS B378): XPath, owned and detached
                 Attrs, the option errors, no records, and an element observer beside it
   window-event  window.event (Gecko's nsPIDOMWindowInner::SetEvent around each listener, GAPS D108): the

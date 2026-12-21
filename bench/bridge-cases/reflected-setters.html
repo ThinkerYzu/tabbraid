@@ -1,0 +1,76 @@
+<!doctype html><meta charset="utf-8"><body><script>
+// Reflected-attribute setters and element actions with the page's setAttribute, setAttributeNS and
+// removeAttribute replaced (GAPS B452, task d9c55): Firefox sets these attributes internally
+// (SetAttr), so none of the replacements is called. The case dom-helpers covers the helpers that
+// make nodes (B449).
+window.__log = [];
+const log = s => window.__log.push(s);
+let calls = [];
+const wrap = (obj, name) => {
+  const orig = obj[name];
+  obj[name] = function () { calls.push(name + " " + Array.from(arguments).map(String).join(",")); return orig.apply(this, arguments); };
+};
+wrap(Element.prototype, "setAttribute");
+wrap(Element.prototype, "setAttributeNS");
+wrap(Element.prototype, "removeAttribute");
+const took = (what, el, f) => {
+  calls = [];
+  try { f(el); } catch (e) { log(what + " threw " + e.name); return; }
+  log(what + " calls " + JSON.stringify(calls) + " -> " + el.outerHTML);
+};
+const make = (tag, ns) => document.body.appendChild(ns ? document.createElementNS(ns, tag) : document.createElement(tag));
+const div = make("div");
+took("tabIndex", div, e => { e.tabIndex = 3; });
+took("draggable", div, e => { e.draggable = true; });
+took("translate", div, e => { e.translate = false; });
+took("spellcheck", div, e => { e.spellcheck = true; });
+took("autocapitalize", div, e => { e.autocapitalize = "words"; });
+took("popover", div, e => { e.popover = "manual"; });
+took("popover = null", div, e => { e.popover = null; });
+took("contentEditable true", div, e => { e.contentEditable = "true"; });
+took("contentEditable inherit", div, e => { e.contentEditable = "inherit"; });
+const svg = make("svg", "http://www.w3.org/2000/svg");
+took("svg tabIndex", svg, e => { e.tabIndex = 1; });
+const sa = svg.appendChild(document.createElementNS("http://www.w3.org/2000/svg", "a"));
+took("svg a target", sa, e => { e.target.baseVal = "_blank"; });
+took("svg a href", sa, e => { e.href.baseVal = "#x"; });
+const a = make("a");
+a.href = "http://example.com/p";
+took("a.pathname", a, e => { e.pathname = "/q"; });
+took("a.hash", a, e => { e.hash = "h"; });
+const input = make("input");
+took("defaultValue", input, e => { e.defaultValue = "d"; });
+took("defaultChecked true", input, e => { e.defaultChecked = true; });
+took("defaultChecked false", input, e => { e.defaultChecked = false; });
+const hidden = make("input");
+hidden.type = "hidden";
+took("hidden value", hidden, e => { e.value = "v"; });
+const option = make("option");
+took("option value", option, e => { e.value = "ov"; });
+took("option label", option, e => { e.label = "ol"; });
+took("option defaultSelected", option, e => { e.defaultSelected = true; });
+took("option defaultSelected false", option, e => { e.defaultSelected = false; });
+const canvas = make("canvas");
+took("canvas width", canvas, e => { e.width = 20; });
+took("canvas height", canvas, e => { e.height = 10; });
+const img = make("img");
+took("img width", img, e => { e.width = 5; });
+const dialog = make("dialog");
+took("dialog show", dialog, e => { e.show(); });
+took("dialog close", dialog, e => { e.close(); });
+took("dialog showModal", dialog, e => { e.showModal(); });
+took("dialog close again", dialog, e => { e.close(); });
+const details = make("details");
+const summary = details.appendChild(document.createElement("summary"));
+summary.textContent = "s";
+took("summary click", details, () => { summary.click(); });
+took("summary click again", details, () => { summary.click(); });
+// (the setHTML text is the only part compared: Firefox 162 has it behind a pref)
+if (typeof Element.prototype.setHTML === "function") {
+  const d = make("div");
+  calls = [];
+  d.setHTML("<b onclick='x()'>s</b>");
+  log("setHTML reached " + JSON.stringify(calls));
+} else log("setHTML reached []");
+log("done");
+</script></body></html>
