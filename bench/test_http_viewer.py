@@ -2222,32 +2222,43 @@ request.onsuccess = async () => {
         self.server2 = None
         self.link_listener, self.link_port, self.link_accepts = None, 0, []
         if self._testMethodName.startswith("test_frame_top_navigation"):
-            # (GAPS B443, task ae8ce) a frame of another origin sets its top's location: a same-site
-            # one (localhost on a second port, a window of the page's runtime) with href, a
+            # (GAPS B443, tasks ae8ce and 058f4) a frame of another origin sets its top's location: a
+            # same-site one (localhost on a second port, a window of the page's runtime) with href, a
             # cross-site one (127.0.0.1, a runtime of its own) with replace(). At its load it tries
             # a javascript: URL, which must not run in the top, and a navigation without user
-            # activation, which Firefox 162 refuses (framebusting intervention); its button's click
-            # navigates.
+            # activation, which Firefox 164 allows only when the top, the frame and the destination
+            # are of one site (framebusting intervention, bug 2095354); its button's click navigates.
+            # The unactivated try runs 500 ms after the frame's load, once the top has loaded (as
+            # Schwab's redirect, after a login request): Firefox makes a navigation of a document
+            # that has not completely loaded a replace, which the runtime does not (GAPS B444).
+            # `back` is the destination's origin (the top's by default; `xsite`: 127.0.0.1 on the
+            # top's port); `report`, a URL the frame beacons its state to
+            # (tools/frame-top-navigation-058f4.py).
             source = self.root
             (source / "frame-top.html").write_text("""<!doctype html><p id=state>top</p><iframe id=f></iframe><script>
 const q = new URLSearchParams(location.search);
 const child = q.get("p2") ? `http://localhost:${q.get("p2")}` : `http://127.0.0.1:${location.port}`;
-f.src = `${child}/frame-top-child.html?mode=${q.get("mode")}&back=${encodeURIComponent(location.origin)}`;
+const report = q.get("report") ? `&report=${encodeURIComponent(q.get("report"))}` : "";
+const back = q.get("back") === "xsite" ? `http://127.0.0.1:${location.port}` : location.origin;
+f.src = `${child}/frame-top-child.html?mode=${q.get("mode")}&back=${encodeURIComponent(back)}${report}`;
 </script>""")
             (source / "frame-top-child.html").write_text("""<!doctype html><p id=s>idle</p><button id=go>Log in</button><script>
 const q = new URLSearchParams(location.search), mode = q.get("mode"), s = document.getElementById("s");
 const to = q.get("back") + "/nav-echo?step=frametop-" + mode;
 const navigate = () => { if (mode === "replace") window.top.location.replace(to); else window.top.location.href = to; };
-onload = () => {
+onload = () => setTimeout(() => {
   window.top.location.href = "javascript:'<pre id=info>{\\"href\\":\\"javascript ran\\"}</pre>'";
   try { navigate(); s.textContent = "unactivated navigated"; } catch (e) { s.textContent = "unactivated " + e.name; }
-};
+  if (q.get("report")) navigator.sendBeacon(q.get("report"), s.textContent);
+}, 500);
 document.getElementById("go").onclick = () => { s.textContent = "spinning"; navigate(); };
 </script>""")
             if "same_site" in self._testMethodName:
                 self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
                 threading.Thread(target=self.server2.serve_forever, daemon=True).start()
                 page = f"frame-top.html?mode=href&p2={self.server2.server_port}"
+                if "to_cross_site" in self._testMethodName:
+                    page += "&back=xsite"
             else:
                 page = "frame-top.html?mode=replace"
         if self._testMethodName == "test_browser_cross_origin_media":
@@ -3312,14 +3323,37 @@ onmessage = e => {{
         self.fail("the top did not navigate; driver log: " + (self.root / "driver.log").read_text()[-3000:])
 
     def test_frame_top_navigation_same_site(self):
-        """GAPS B443 (task ae8ce): a same-site frame of another origin (a window of the page's
-        runtime, as Schwab's login frame) sets top.location.href: refused without user activation,
-        then, from its button's click, the top navigates, with the frame's origin as referrer
-        (strict-origin-when-cross-origin) and a new history entry, as in Firefox 162; the
-        javascript: URL it tried did not run in the top."""
+        """Task 058f4 (GAPS B443): a same-site frame of another origin (a window of the page's
+        runtime, as Schwab's login frame) sets top.location.href to a URL of the same site after
+        its load, with no user activation: the top navigates, as Firefox 164 allows (bug 2095354),
+        with the frame's origin as referrer (strict-origin-when-cross-origin) and a new history
+        entry; the javascript: URL it tried did not run in the top."""
+        port, port2 = self.server.server_port, self.server2.server_port
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            try:
+                el = self.document()[2]
+            except HTTPError as e:
+                e.close()
+                el = {}
+            if "info" in el:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail("the top did not navigate; driver log: " + (self.root / "driver.log").read_text()[-3000:])
+        info, request = self.info(el), self.nav_requests[-1]
+        self.assertEqual(info["href"], f"http://localhost:{port}/nav-echo?step=frametop-href")
+        self.assertEqual((info["referrer"], info["length"]), (f"http://localhost:{port2}/", 2))
+        self.assertEqual(request["Referer"], f"http://localhost:{port2}/")
+
+    def test_frame_top_navigation_same_site_to_cross_site(self):
+        """GAPS B443 (tasks ae8ce, 058f4): the same-site frame sets top.location.href to a URL of
+        another site: refused without user activation (the same-site exemption needs the
+        destination of the top's site, Firefox 164), then, from its button's click, the top
+        navigates with the frame's origin as referrer and a new history entry, as in Firefox."""
         port, port2 = self.server.server_port, self.server2.server_port
         info, request = self.frame_top_navigation()
-        self.assertEqual(info["href"], f"http://localhost:{port}/nav-echo?step=frametop-href")
+        self.assertEqual(info["href"], f"http://127.0.0.1:{port}/nav-echo?step=frametop-href")
         self.assertEqual((info["referrer"], info["length"]), (f"http://localhost:{port2}/", 2))
         self.assertEqual(request["Referer"], f"http://localhost:{port2}/")
 

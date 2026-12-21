@@ -8518,12 +8518,12 @@
       if (/^\s*javascript:/i.test(url)) return;
       navigateTo(url, { referrer: String(referrer ?? ""), replace: !!replace });
     };
-    global.__mrt.navigationSource = () => ({ base: documentBase(), referrer: referrerURL(),
+    global.__mrt.navigationSource = () => ({ base: documentBase(), referrer: referrerURL(), origin: global.origin,
       activated: navigation.input > 0 || clockNow() - navigation.activatedAt < 5000 });
     // (whether this window is its tab's top: not a frame's, here or as the root of a frame runtime)
     global.__mrt.isTopWindow = () => !isFrameWindow && !isFrameRuntime && rootFrameId === null;
-    // Firefox 162's console error for a refused top navigation, at this window
-    global.__mrt.reportFramebusting = () => report("console", "error", [`Attempting to navigate the top-level browsing context from frame with url "${pageURL.href}" which is neither same-origin nor has the required user interaction.`]);
+    // Firefox 164's console error for a refused top navigation, at this window
+    global.__mrt.reportFramebusting = () => report("console", "error", [`Attempting to navigate the top-level browsing context from frame with url "${pageURL.href}" which is neither same-origin nor has the required user interaction. Same-site frames may only navigate the top-level browsing context to same-site URLs.`]);
   }
   // nsDocShell::ScrollToAnchor and nsContentUtils::GetTargetElement: try the literal fragment,
   // then UTF-8 percent-decoding, with an ID taking precedence over a legacy HTML named anchor.
@@ -14746,11 +14746,13 @@
   // referrer, as when a frame navigates its top in Gecko (GAPS B443). null for a javascript: URL,
   // which is not run in a document of another origin (silently, as in Firefox).
   //
-  // A navigation of the top (`toTop`) is Gecko's framebusting intervention
-  // (BrowsingContext::CheckFramebusting, Firefox 162 and the pinned tree): allowed only while the
-  // calling window has transient user activation (the incumbent's, LocationBase.cpp), else the
-  // console error below and a SecurityError. No sandbox flags and no pop-up permission here. Newer
-  // Gecko (164, bug 2095354) also lets a same-site frame navigate the top to a same-site URL.
+  // A navigation of the top (`toTop`: the top's origin, or null when the top is of another site) is
+  // Gecko's framebusting intervention (BrowsingContext::CheckFramebusting, Firefox 164): allowed
+  // while the calling window has transient user activation (the incumbent's, LocationBase.cpp), or
+  // when the top's origin and the caller's are both of the destination's site (bug 2095354; site
+  // origin: scheme and registrable domain, no port), else the console error below and a
+  // SecurityError. This lets Schwab's login frame redirect its same-site top after a slow login
+  // request (task 058f4). No sandbox flags and no pop-up permission here.
   function navigationFrom(caller, u, toTop) {
     const mrt = caller && caller !== global && caller.__mrt && typeof caller.__mrt.navigationSource === "function" ? caller.__mrt : global.__mrt;
     const source = mrt.navigationSource();
@@ -14758,11 +14760,18 @@
     try { url = new URL(resolve(u, source.base)).href; }
     catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
     if (/^javascript:/i.test(url)) return null;
-    if (toTop && !source.activated) {
+    if (toTop !== false && !source.activated && !sameSiteTopNavigation(toTop, source.origin, url)) {
       mrt.reportFramebusting();
       throw new DOMException("The operation is insecure.", "SecurityError");
     }
     return { url, referrer: source.referrer };
+  }
+  // Firefox 164's same-site exemption: the top's origin and the caller's are each of `url`'s site
+  // (BasePrincipal::IsSameSite on both documents' principals; an opaque origin has no site)
+  function sameSiteTopNavigation(topOrigin, callerOrigin, url) {
+    if (topOrigin === null || topOrigin === "null" || callerOrigin === "null") return false;
+    const site = siteOf(url);
+    return site !== null && siteOf(topOrigin + "/") === site && siteOf(callerOrigin + "/") === site;
   }
   // this runtime is a cross-origin frame's: its load is passed to its embedder by the driver
   let isFrameRuntime = false;
@@ -14790,9 +14799,10 @@
       close() {}, focus() {}, blur() {},
     };
     // (the embedder, "parent", navigates its document: it stands for the frame's top, as `top`
-    // below does; a frame of this window does not navigate yet, GAPS B52)
+    // below does; a frame of this window does not navigate yet, GAPS B52. The embedder is in
+    // another runtime, so of another site: no same-site exemption)
     const navigate = (u, caller, replace) => {
-      const nav = navigationFrom(caller, u, remoteTarget === "parent");
+      const nav = navigationFrom(caller, u, remoteTarget === "parent" ? null : false);
       if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace });
     };
     const location = crossOriginLocation(navigate);
@@ -15094,7 +15104,8 @@
     // (the viewed window navigates, as a same-origin script's setting of its location would make
     // it, with the caller's URL and referrer: a frame's top.location, GAPS B443)
     const navigate = (u, caller, replace) => {
-      const nav = navigationFrom(caller, u, viewedWindow.__mrt.isTopWindow());
+      const top = viewedWindow.__mrt.isTopWindow();
+      const nav = navigationFrom(caller, u, top ? viewedWindow.__mrt.navigationSource().origin : false);
       if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace);
     };
     const location = crossOriginLocation(navigate);
