@@ -2889,6 +2889,10 @@
     for (const [prop, attr] of objectEntries({ longDesc: "longdesc", lowsrc: "lowsrc" })) reflectAs(prop, ["url", attr, "false"]);
     reflectAs("decoding", ["enum", "decoding", "sync async auto", "auto"]);
     reflectAs("fetchPriority", ["enum", "fetchpriority", "high low auto", "auto"]);
+    // A media element's preload (HTMLMediaElement::GetPreload, kPreloadTable): "none" or "metadata"
+    // as written in any case, else "auto", also missing, empty or invalid (GAPS B450). Gecko's
+    // "none" for a MediaStream srcObject is not modelled: the runtime has none.
+    reflectAs("preload", ["enum", "preload", "none metadata auto", "auto"]);
     onHTMLInterface("HTMLImageElement", ({ prototype: proto }) => {
       for (const name of ["hspace", "vspace"]) nativeReflect(proto, name, ["imgdim", name]);
     });

@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><title>media-preload</title><body><script>
+// HTMLMediaElement.preload, an enumerated reflection (GAPS B450, task b706c): "none" or "metadata"
+// in any case, else "auto" (missing, empty, invalid); the setter writes the attribute as given.
+window.__log = [];
+const log = s => window.__log.push(s);
+const d = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "preload");
+log("descriptor " + (d ? typeof d.get + " " + typeof d.set + " " + d.enumerable + " " + d.configurable : "none"));
+log("own on audio/video proto " + Object.prototype.hasOwnProperty.call(HTMLAudioElement.prototype, "preload") + " " + Object.prototype.hasOwnProperty.call(HTMLVideoElement.prototype, "preload"));
+log("prototype read " + (() => { try { return String(d && d.get.call(HTMLMediaElement.prototype)); } catch (e) { return "threw " + e.name; } })());
+const a = new Audio();
+log("Audio() " + a.preload + " attr " + JSON.stringify(a.getAttribute("preload")));
+const v = document.createElement("video");
+log("video " + JSON.stringify(v.preload) + " attr " + JSON.stringify(v.getAttribute("preload")));
+for (const value of ["none", "metadata", "auto", "NONE", "MetaData", "", "bogus", " none", "none "]) {
+  v.setAttribute("preload", value);
+  const viaAttr = v.preload;
+  v.preload = value;
+  log(JSON.stringify(value) + " attr->" + viaAttr + " set->" + v.preload + " attr " + JSON.stringify(v.getAttribute("preload")));
+}
+v.preload = null;
+log("null " + v.preload + " attr " + JSON.stringify(v.getAttribute("preload")));
+v.preload = 3;
+log("3 " + v.preload + " attr " + JSON.stringify(v.getAttribute("preload")));
+v.removeAttribute("preload");
+log("removed " + v.preload);
+const parsed = document.createElement("div");
+parsed.innerHTML = '<audio preload="metadata"></audio><video preload=NONE></video><video preload></video>';
+log("parsed " + Array.from(parsed.children, e => e.localName + ":" + e.preload).join(" "));
+log("done");
+</script></body></html>
