@@ -62,7 +62,7 @@ A runtime's document global and origin are fixed at startup. For another documen
 
 The first document and a new window's first document load the same way. Because no old document exists to keep, the driver waits until the runtime reports the take; if the take fails, the run ends as a failed document fetch does. `MRT_DIRECT_DOCUMENT=0` makes the driver write each document to a file instead. Frame documents always go through a file.
 
-The driver preserves session history and per-origin sessionStorage, while native persisted stores carry cookies and supported storage across document changes. Toolbar Back/Forward commands traverse that runtime history through ordered input. Cross-document traversal reloads the URL as GET; there is no back-forward document cache or form-body resubmission.
+The driver preserves session history and per-origin sessionStorage, while native persisted stores carry cookies and supported storage across document changes. Toolbar Back/Forward commands traverse that runtime history through ordered input. The toolbar's Reload goes the same way and makes the navigation `location.reload()` makes. Cross-document traversal reloads the URL as GET; there is no back-forward document cache or form-body resubmission.
 
 During a load, input and history controls are disabled. Failed or refused destinations retain the old document and show a notice. New windows and non-HTML destinations do not open ordinary-browser fallbacks. See [viewer operation](viewer.md#navigation-and-history) for limits.
 

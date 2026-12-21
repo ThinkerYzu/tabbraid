@@ -779,7 +779,7 @@ class Viewer:
                 self.stats["resync_input"] += len(events)
             if events and self.navigating:
                 # (the old document is frozen and about to go: its input is dropped, not an error
-                # that would disconnect the viewer). A toolbar Back or Forward is kept: if the load
+                # that would disconnect the viewer). A toolbar Back, Forward or Reload is kept: if the load
                 # fails, the document stays and the command runs; a commit drops it with the old
                 # document. Dropping it here left the viewer waiting for its answer (task 1a148).
                 history = [ev for ev in events if ev.get("type") == "viewer-history"]

@@ -66,7 +66,7 @@ A page script that has run for 10 seconds (Firefox's `dom.max_script_run_time`; 
 - With a viewer attached, the status line says how long the script has been running and a **Stop script** button appears, before the first copy too. The script goes on until you press it. Firefox shows its notice only after you click or type; the viewer shows it at once.
 - With no viewer attached there is nobody to ask, so the script is ended after 30 seconds.
 
-Stopping ends that script and, as in Firefox, every other script of the same document: its timers, listeners, promises and scripts still to load do not run again. The page stays on screen, its links, forms and scrolling work, and the status line says that its scripts were stopped. Load the page again, or go to another one, to run scripts again. The console gets Firefox's line, `Script terminated by timeout at:` with the stack.
+Stopping ends that script and, as in Firefox, every other script of the same document: its timers, listeners, promises and scripts still to load do not run again. The page stays on screen, its links, forms and scrolling work, and the status line says that its scripts were stopped. Press **Reload**, or go to another page, to run scripts again. The console gets Firefox's line, `Script terminated by timeout at:` with the stack.
 
 - Frames are separate: stopping a frame's script leaves the page around it running, and the other way round.
 - A stopped worker is closed, and its page goes on. Firefox has no such limit for workers.
@@ -254,6 +254,8 @@ Links, forms, `location` assignments, reloads and history traversal can load ano
 Fragment links such as `#Algorithm` scroll to the matching element ID or legacy named anchor. URLs opened with a fragment start at that target; encoded IDs and repeated clicks on the same fragment work too. An empty `#` or unmatched `#top` returns to the page start. Same-document Back/Forward restores saved scroll positions unless the page requests manual restoration. Nested scroll containers, CSS scroll offsets and text-fragment directives remain unsupported.
 
 Use the toolbar's **Back** and **Forward** buttons to traverse runtime history. They show actual history availability and stay disabled while synchronizing, loading, disconnected or waiting for a command. Reconnect restores their state. The browser's own Back/Forward buttons and Alt+Left do not control runtime history. Older running runtimes leave the toolbar controls disabled until their service/runtime is restarted with the new executable.
+
+The toolbar's **Reload** button loads the current page again, from any place in its history. Use it to run a page's scripts again after [Stop script](#page-scripts-that-never-return). It keeps the history position, cookies and storage. The page is always requested with GET, so a submitted form is not sent again, and the scroll position is not restored. The browser's own reload button only reconnects the viewer to the same running page.
 
 Failures or refused destinations keep the current document and show a reason on the status line. Downloads, non-HTML destinations, nested-frame navigation and a browser-style leave-page prompt remain unsupported. Cross-document history traversal reloads the URL as GET; it does not restore a back-forward cache, history state or a submitted form body. Cookies, localStorage, IndexedDB, permissions and per-origin sessionStorage persist across document navigation within the run.
 

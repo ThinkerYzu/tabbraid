@@ -6,7 +6,7 @@ html,body{height:100%;margin:0;font:14px system-ui;background:#f6f7fa;color:#202
 body{display:flex;flex-direction:column}header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid #ccc}
 button,select{font:inherit;padding:5px 10px}#status{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}iframe{width:100%;flex:1;border:0;min-height:0;background:white}
 </style>
-<header><button id="back" title="Go back" disabled>Back</button><button id="forward" title="Go forward" disabled>Forward</button><label>Runtime <select id="runtime"></select></label><button id="attach">Connect</button>
+<header><button id="back" title="Go back" disabled>Back</button><button id="forward" title="Go forward" disabled>Forward</button><button id="reload" title="Reload the page" disabled>Reload</button><label>Runtime <select id="runtime"></select></label><button id="attach">Connect</button>
 <button id="detach" disabled>Disconnect</button><button id="open-window" hidden>Open window</button><button id="stop-script" title="Stop the page's script that is running" hidden>Stop script</button><span id="status">Connecting…</span></header>
 <iframe id="page" title="Runtime page" sandbox="allow-same-origin" src="/frame"></iframe>
 <script src="/media.js" defer></script>

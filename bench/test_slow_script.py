@@ -6,7 +6,7 @@ realsite and mrt-api first, then:
 
 Each case starts its own driver on http-viewer/slow-script.html; no browser, display or network. The
 runtime's limit is 2 s here (Firefox's 10 s by default). With VIEWER_BROWSER=1, FIREFOX_BIN and the
-Marionette Python, test_browser_button also drives the viewer page in Firefox.
+Marionette Python, test_browser_button and test_browser_reload also drive the viewer page in Firefox.
 """
 from concurrent.futures import ThreadPoolExecutor
 import http.server
@@ -160,6 +160,13 @@ class Session:
             if poll:
                 self.poll()
 
+    def replaced(self):
+        """Waits until another runtime is the page. (Its scripts run, and log, before it is.)"""
+        end = time.monotonic() + 10
+        while self.call("runtimes")[0]["pid"] == self.pid:
+            assert time.monotonic() < end, "the same runtime"
+            time.sleep(0.05)
+
     def descendants(self):
         """The pids below the driver now: its runtimes and API processes."""
         out, todo = [], [self.proc.pid]
@@ -245,6 +252,23 @@ class SlowScript(unittest.TestCase):
             assert "error" not in s.report(), s.report()
         self.each(["timer", "interval", "listener", "dispatch", "finally", "promise", "frame", "observer", "script", "module",
                    "parse"], check)
+
+    def test_reload_runs_scripts_again(self):
+        """The toolbar's Reload on a stopped page, as the viewer sends it: the same URL in a new
+        runtime, whose scripts run."""
+        s = Session(self, "at=timer")
+        s.attach()
+        t = self.stop(s)
+        self.assertFalse(s.poll_for(1))
+        s.call("input", {"session": s.session, "ack": s.after, "events": [{"type": "viewer-history", "delta": 0, "task": 1}]})
+        self.assertTrue(s.logged("looping", 10, nth=1), s.log)
+        self.assertGreater(s.logged("looping", 0, nth=1)[0], t)
+        s.replaced()
+        # (the new document loops too: stopped again, it is as the first one was)
+        s.attach()
+        s.after = 0
+        self.stop(s)
+        self.assertFalse(s.poll_for(LIMIT_S + 1), s.log)
 
     def test_stop_is_one_windows(self):
         """A stop blocks the scripts of the script's own window: with a frame, of either site, or a
@@ -352,6 +376,40 @@ class SlowScript(unittest.TestCase):
             self.assertTrue(browser.execute_script(
                 'return !!document.getElementById("page").contentDocument.getElementById("rest");'))
             print("  " + " -> ".join(map(str, seen)), flush=True)
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_reload(self):
+        """After Stop script the viewer's Reload button loads the page again, and its scripts run."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        s = Session(self, "at=timer", unattended=600)
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], headless=True)
+        browser.start_session()
+        try:
+            browser.navigate(s.viewer_url)
+            shown = lambda: browser.execute_script("""return {status: document.getElementById("status").textContent,
+                stop: !document.getElementById("stop-script").hidden, reload: !document.getElementById("reload").disabled};""")
+            def until(test, timeout=15):
+                end = time.monotonic() + timeout
+                while not test(shown()):
+                    self.assertLess(time.monotonic(), end, (shown(), s.log))
+                    time.sleep(0.1)
+            until(lambda now: now["stop"])
+            browser.find_element("id", "stop-script").click()
+            until(lambda now: not now["stop"] and now["reload"] and "scripts of this page were stopped" in now["status"])
+            stopped = time.monotonic()
+            time.sleep(1)
+            self.assertIsNone(s.logged("looping", 0, nth=1), s.log)
+            self.assertEqual(s.later("", stopped), set())
+            browser.find_element("id", "reload").click()
+            self.assertTrue(s.logged("looping", 10, nth=1), s.log)
+            s.replaced()
+            # (the new document's loop is asked about in its turn, and the old notice is gone)
+            until(lambda now: now["stop"])
+            browser.find_element("id", "stop-script").click()
+            until(lambda now: not now["stop"] and now["reload"] and now["status"].startswith("Connected"))
         finally:
             firefox_exit.close(browser)
 

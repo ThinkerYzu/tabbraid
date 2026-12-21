@@ -83,7 +83,7 @@ TabBraid is listed in the [official MCP Registry](https://registry.modelcontextp
 ## What you can try
 
 - Click, type and scroll, then close and reopen the viewer without restarting the current document.
-- Follow links and forms, jump to page anchors, and use the viewer toolbar's **Back** and **Forward** buttons.
+- Follow links and forms, jump to page anchors, and use the viewer toolbar's **Back**, **Forward** and **Reload** buttons.
 - Play video/audio through the attached browser, including supported MediaSource video streams.
 - Display WebGL drawing, with native graphics execution continuing while the viewer is detached.
 - Disconnect the viewer so the runtime can discard rebuildable style/layout data while retaining the page's DOM and JavaScript state.

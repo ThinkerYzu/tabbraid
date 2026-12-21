@@ -8053,6 +8053,23 @@ onmessage = e => {{
             seq=reply["batches"][-1]["seq"]
             self.call("input",{"session":session,"ack":seq,"events":[]})
             self.assertEqual(self.call("runtimes")[0]["pid"],pid)
+        # Reload (0) loads the same entry into a new runtime, the page's fragment included.
+        self.send_input(session,seq,el["frag"],task=2)
+        ops=[op for b in self.call(f"poll?session={session}&after={seq}")["batches"] for op in b["ops"]]
+        self.assertIn(["history",1,2,1],ops)
+        self.call("input",{"session":session,"ack":seq,"events":[{"type":"viewer-history","delta":0,"task":3}]})
+        session,seq,el=self.navigated(session)
+        runtime=self.call("runtimes")[0]
+        self.assertNotEqual(runtime["pid"],pid)
+        self.assertTrue(runtime["url"].endswith("/nav-start#part"),runtime)
+        self.assertEqual(len([r for r in self.nav_requests if r["path"]=="/nav-start"]),2)
+        # A cancelled beforeunload keeps the document and completes the command.
+        self.send_input(session,seq,el["leave-guard"],task=1)
+        self.call("input",{"session":session,"ack":seq,"events":[{"type":"viewer-history","delta":0,"task":2}]})
+        self.notice(session,seq,"beforeunload canceled")
+        ops=[op for b in self.call(f"poll?session={session}&after={seq}")["batches"] for op in b["ops"]]
+        self.assertIn(["history",1,2,2],ops)
+        self.assertEqual(self.call("runtimes")[0]["pid"],runtime["pid"])
         self.call("stop",{})
         self.proc.wait(timeout=20)
         result=json.loads((self.root/"result.json").read_text())["demo"]
@@ -8060,6 +8077,7 @@ onmessage = e => {{
         self.assertEqual(result["exit"],0,result)
         self.assertEqual(result["js_errors"],0,result)
         self.assertFalse(result["unsupported_ops"],result)
+        self.assertEqual([n.get("how") for n in result["navigations"]],["reload",None],result["navigations"])
 
     def test_navigation_post_redirect_chain(self):
         # A 307 preserves a form POST. The following 301 changes it to a GET.
@@ -8659,6 +8677,10 @@ onmessage = e => {{
             toolbar("attach")
             shown(local+"/nav-start",False,True)
             self.assertEqual(self.call("runtimes")[0]["pid"],pid)
+            # Reload keeps the entry and the ones around it, in a new runtime.
+            toolbar("reload")
+            self.until(lambda: self.call("runtimes")[0]["pid"]!=pid,30)
+            shown(local+"/nav-start",False,True)
             toolbar("forward")
             shown(local+"/nav-echo?step=same",True,False)
             page_click("cross")

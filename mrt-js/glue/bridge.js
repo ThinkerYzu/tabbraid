@@ -13818,10 +13818,14 @@
       return;
     }
     if (env.httpViewer && ev.type === "viewer-history") {
-      if ((ev.delta !== -1 && ev.delta !== 1) || !numberIsSafeInteger(ev.task) || ev.task < 1) return;
+      if ((ev.delta !== -1 && ev.delta !== 0 && ev.delta !== 1) || !numberIsSafeInteger(ev.task) || ev.task < 1) return;
       input.events++;
       navigation.input++;
-      try { reflectApply(traverseHistory, pageHistory, [ev.delta]); }
+      // (0 is the toolbar's Reload; History's go(0) here does nothing)
+      try {
+        if (ev.delta === 0) navigateTo(pageURL.href, { replace: true, reload: true });
+        else reflectApply(traverseHistory, pageHistory, [ev.delta]);
+      }
       finally { navigation.input--; }
       // go() queues an in-document traversal; acknowledge after that task. For
       // document changes the driver freezes this runtime until commit or failure.

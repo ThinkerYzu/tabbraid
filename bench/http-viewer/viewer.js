@@ -4,7 +4,7 @@
 const token = new URL(location.href).searchParams.get("token") || "";
 const frame = document.getElementById("page"), status = document.getElementById("status");
 const select = document.getElementById("runtime"), connect = document.getElementById("attach"), disconnect = document.getElementById("detach");
-const back = document.getElementById("back"), forward = document.getElementById("forward");
+const back = document.getElementById("back"), forward = document.getElementById("forward"), reload = document.getElementById("reload");
 const openWindowButton = document.getElementById("open-window");
 const stopScript = document.getElementById("stop-script");
 let historyState = null, historyPending = null;
@@ -37,10 +37,11 @@ function historyControls() {
   const enabled = !!session && ready && !navigating && historyPending === null && historyState !== null;
   back.disabled = !enabled || historyState.index <= 0;
   forward.disabled = !enabled || historyState.index + 1 >= historyState.count;
+  reload.disabled = !enabled;
 }
 // Drop the input captured in the old geometry (a resize, the page's scroll, a navigation starting).
 //
-// A toolbar Back or Forward is not such input: it stays queued and goes with the next batch, and the
+// A toolbar Back, Forward or Reload is not such input: it stays queued and goes with the next batch, and the
 // buttons stay disabled until the runtime acknowledges it. Pressed while an input call was in flight,
 // it waits here, and dropping it left the button enabled with nothing done (Yahoo, task 1a148).
 function discardInput() {
@@ -95,8 +96,9 @@ function restatesHover(type, node) {
   }
   return false;
 }
+// Send the toolbar's Back (-1), Forward (1) or Reload (0, as in history.go) with the owner's input.
 function historyCommand(delta) {
-  if ((delta === -1 ? back : forward).disabled) return;
+  if ({"-1": back, 0: reload, 1: forward}[delta].disabled) return;
   historyPending = ++task;
   events.push({type: "viewer-history", delta, task: historyPending});
   historyControls();
@@ -104,6 +106,7 @@ function historyCommand(delta) {
 }
 back.onclick = () => historyCommand(-1);
 forward.onclick = () => historyCommand(1);
+reload.onclick = () => historyCommand(0);
 let session = null, after = 0, ready = false, events = [], posting = false, task = 0;
 const INPUT_BATCH = 256;
 let syncedViewport = null, inputPending = false;
