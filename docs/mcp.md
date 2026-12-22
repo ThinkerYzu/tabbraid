@@ -259,7 +259,7 @@ Cookies, localStorage, IndexedDB, Cache Storage and permissions stay.
  "runtime_id": "r-…", "document_id": "d-…", "cleared": ["history", "session_storage", "diagnostics", "operations"], "not_cleared": {"windows": "still open: 1"}}
 ```
 
-Reasons are a window that did not end, a page or frame that did not answer, an operation still unfinished, and a page that navigated meanwhile. With any other error, such as `stale_document`, nothing was cleared. Treat every error, and a lost reply, as not cleared: call again or close the browser. A request that goes away does not stop the command.
+Reasons are a window that did not end, a page or frame that did not answer, an operation still unfinished, and a page that navigated meanwhile. For windows, the numbers in `still open: 2, 3` are their `id`s in the [open-tabs resource](#subscribe-to-new-tabs), not how many there are. With any other error, such as `stale_document`, nothing was cleared. Treat every error, and a lost reply, as not cleared: call again or close the browser. A request that goes away does not stop the command.
 
 Stop other clients' calls first. An operation sent while the command runs, or afterwards, is kept as usual.
 
