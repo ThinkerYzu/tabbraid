@@ -4905,7 +4905,7 @@ static void CallWindowHook(JSContext* cx, JS::HandleObject global, const char* n
 // __mrtRefresh(op): the refresh tick for the frames (bridge.js). 0: whether a resize is pending; 1: the
 // DOM's generation; 2: the documents that have frames flushed (the tick's layout phase); 3: the resize
 // steps, each resized document's window gets its __mrt.fireResize() (PresShell::RunResizeSteps), in
-// the order the sizes changed; returns how many.
+// the order the sizes changed; returns how many; 4: the new frame documents given their first size.
 NATIVE(Global_mrtRefresh) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = args.get(0).isNumber() ? int32_t(args.get(0).toNumber()) : -1;

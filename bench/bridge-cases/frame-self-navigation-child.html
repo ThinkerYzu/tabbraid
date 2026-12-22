@@ -17,7 +17,9 @@
     top.postMessage({ step, when, resizes, state: [innerWidth, innerHeight, "root", document.documentElement.clientWidth,
       "p", r.x, r.y, r.width, r.height, "display", JSON.stringify(getComputedStyle(p).display)].join(" ") }, "*");
   };
-  report("loading");
-  on("load", () => { report("load"); setTimeout(() => report("later"), 150); });
+  // (a "quiet" step reads no layout before its last report)
+  const quiet = step.startsWith("quiet");
+  if (!quiet) report("loading");
+  on("load", () => { if (!quiet) report("load"); setTimeout(() => report("later"), 150); });
 }
 </script></body></html>

@@ -17,19 +17,18 @@
   const other = `http://localhost:${new URLSearchParams(location.search).get("other")}/`;
   const page = (step, base = "") => `${base}frame-self-navigation-child.html?${step}`;
   // the reports of a step's document, up to the one it sends some frames after its load
-  const waiting = new Map(), first = new Set(["nested-1", "nested-3"]);
+  const waiting = new Map();
   window.addEventListener("message", e => {
     const { step, when, state, resizes } = e.data;
-    // (the first document is loaded by the page, not by the frame: its events are another matter)
-    log(step, when, state, ...(first.has(step) ? [] : ["resizes", resizes]));
+    // (Firefox itself gives shown-2 an event in some runs and none in others)
+    log(step, when, state, ...(step === "shown-2" ? [] : ["resizes", resizes]));
     if (when === "later") waiting.get(step)?.();
   });
   const settled = step => new Promise(resolve => waiting.set(step, resolve));
-  async function load(step, style = "") {
+  async function load(step, style = "", base = "") {
     const f = document.createElement("iframe");
     f.style.cssText = style;
-    f.src = page(step);
-    first.add(step);
+    f.src = page(step, base);
     const done = settled(step);
     document.body.append(f);
     await done;
@@ -77,6 +76,32 @@
 
     f = await load("resized-1");
     await go("resized-2", () => { f.style.width = "210px"; f.getBoundingClientRect(); f.contentWindow.location.href = page("resized-2"); });
+
+    // resize events (task 0ed87): a new document's first size is not a change, a later one is
+    f = await load("changed-1");
+    await go("changed-2", () => { f.style.width = "210px"; f.src = page("changed-2"); });
+    await go("changed-3", () => { f.style.width = "260px"; f.contentWindow.location.href = page("changed-3"); });
+    const resized = new Promise(resolve => f.contentWindow.addEventListener("resize", () => resolve(f.contentWindow.innerWidth)));
+    f.style.width = "340px";
+    log("resized by the page", await resized);
+
+    await load("other-origin-1", "", other);
+
+    f = await load("shown-1", "display: none");
+    await go("shown-2", () => { f.style.display = "block"; f.src = page("shown-2"); });
+
+    // documents that read no layout themselves; the page resizes the last two in their load event,
+    // the first time and after a navigation of the frame's own
+    const quiet = name => `<script>{ const own = document; let n = 0; addEventListener("resize", () => n++); addEventListener("load", () => document === own && setTimeout(() => parent.postMessage({ step: "${name}", when: "later", state: innerWidth + " " + innerHeight, resizes: n }, "*"), 150)); }<\/script>`;
+    f = document.createElement("iframe");
+    f.srcdoc = quiet("srcdoc");
+    await go("srcdoc", () => document.body.append(f));
+    f = document.createElement("iframe");
+    f.srcdoc = quiet("load-1");
+    f.onload = () => { f.style.width = "200px"; };
+    await go("load-1", () => document.body.append(f));
+    f.onload = () => { f.style.width = "230px"; };
+    await go("quiet-load-2", () => { f.contentWindow.location.href = page("quiet-load-2"); });
     log("done");
   })();
 </script></body></html>

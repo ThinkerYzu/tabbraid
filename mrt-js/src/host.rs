@@ -226,9 +226,12 @@ struct PresShell {
     /// when Gecko's document has no pres shell: no boxes, and `innerWidth` 0.
     viewport: Option<(i32, i32)>,
     /// The size a frame's document has for its `resize` events: INITIAL_FRAME_SIZE when its window
-    /// opens, None after its frame element had no frame (its next size comes with a new pres shell,
-    /// without an event).
+    /// opens, None while its next size comes with a new pres shell, without an event: after its frame
+    /// element had no frame, and for a new document until its first layout.
     resize_size: Option<(i32, i32)>,
+    /// Whether this is a frame's new document whose first size is not known yet: its parent has not been
+    /// flushed since (Host::settle_first_sizes). Not a hidden frame's, whose size is known to be none.
+    awaits_first_size: bool,
     /// What the DOM's changes since the last flush invalidate in its styles (Gecko's RestyleManager,
     /// mrt_style::restyle); the next flush hands the ops to the layout thread.
     restyle: RestyleRecorder,
@@ -280,11 +283,20 @@ struct LayoutReads {
 }
 
 impl PresShell {
+    /// The document's size is current, its parent's layout flushed: if it is its first one, another
+    /// is a change from now on, with a `resize`. (A parent with nothing to flush gives no size:
+    /// set_frame_size is not called then.)
+    fn settle_size(&mut self) {
+        self.resize_size = self.resize_size.or(self.viewport);
+        self.awaits_first_size = false;
+    }
+
     fn new(frame: NodeId, viewport: Option<(i32, i32)>) -> PresShell {
         PresShell {
             frame,
             viewport,
             resize_size: Some(INITIAL_FRAME_SIZE),
+            awaits_first_size: false,
             restyle: RestyleRecorder::default(),
             frame_ops: Vec::new(),
             layout_thread: None,
@@ -557,10 +569,11 @@ impl Host {
         let viewport = if frame == NONE { Some(size) } else { None };
         let mut shell = PresShell::new(frame, viewport);
         // a frame navigated to another origin gets a new window (its old one closes after): the
-        // docshell, and so the size its document had, are the frame's
+        // docshell, and so the size its document had, are the frame's (window_document_changed)
         if let Some(old) = self.shells.values().find(|s| frame != NONE && s.frame == frame) {
             shell.viewport = old.viewport;
-            shell.resize_size = old.resize_size;
+            shell.resize_size = None;
+            shell.awaits_first_size = true;
         }
         self.shells.insert(doc, shell);
     }
@@ -568,13 +581,15 @@ impl Host {
     /// A frame's window got a new document (a `src` or `srcdoc` loaded into it): the old document's
     /// layout goes, the size its window had stays (Gecko makes the new document's PresShell at the
     /// docshell's size). The frame element's document may have nothing to flush, so nothing else would
-    /// give the new one its size (task ad430); if it has, a layout read flushes it first, as ever.
+    /// give the new one its size (task ad430); if it has, a layout read flushes it first, as ever, and
+    /// the size that gives is the new document's first one, not a change (no `resize`, task 0ed87).
     pub fn window_document_changed(&mut self, old: NodeId, doc: NodeId) {
         let Some(shell) = self.shells.get(&old) else { return };
-        let (frame, resize_size, viewport) = (shell.frame, shell.resize_size, shell.viewport);
+        let (frame, viewport) = (shell.frame, shell.viewport);
         self.window_closed(old);
         let mut shell = PresShell::new(frame, viewport);
-        shell.resize_size = resize_size;
+        shell.resize_size = None;
+        shell.awaits_first_size = true;
         self.shells.insert(doc, shell);
     }
 
@@ -803,10 +818,11 @@ impl Host {
                 self.set_frame_size(doc, None);
             }
         }
-        let shell = self.shells.get(&doc).unwrap();
+        let shell = self.shells.get_mut(&doc).unwrap();
         let Some(viewport) = shell.viewport else {
             return false;
         };
+        shell.settle_size();
         let scroll = if doc == mrt_style::mrt_dom::DOCUMENT { self.root_scroll } else { (0, 0) };
         // (a refresh tick that left the animations unstyled, `throttled_tick`, moved the timeline
         // without a change of generation: the next read styles them at the tick's time, as Gecko's
@@ -926,6 +942,7 @@ impl Host {
     fn set_frame_size(&mut self, doc: NodeId, size: Option<(i32, i32)>) {
         let shell = self.shells.get_mut(&doc).unwrap();
         shell.viewport = size;
+        shell.awaits_first_size = false;
         match (shell.resize_size, size) {
             (_, None) => shell.resize_size = None,
             (None, Some(s)) => shell.resize_size = Some(s),
@@ -996,7 +1013,9 @@ impl Host {
                 self.set_frame_size(doc, None);
             }
         }
-        self.shells[&doc].viewport
+        let shell = self.shells.get_mut(&doc).unwrap();
+        shell.settle_size();
+        shell.viewport
     }
 
     /// The frame documents whose size changed since the last call (the resize steps of a refresh tick).
@@ -1027,6 +1046,20 @@ impl Host {
             .collect();
         for parent in parents {
             self.flush_document(parent);
+        }
+        for shell in self.shells.values_mut() {
+            shell.settle_size();
+        }
+    }
+
+    /// Before a frame's load event: the frame documents that still wait for their first size get it
+    /// (Gecko has laid a new document out by then), so that a size set in a load handler is a change.
+    /// With none waiting nothing is flushed: a flush here can join two changes of another frame's size,
+    /// each with its `resize`, into one.
+    pub fn settle_first_sizes(&mut self) {
+        let waiting: Vec<NodeId> = self.shells.iter().filter(|(_, s)| s.awaits_first_size).map(|(&d, _)| d).collect();
+        for doc in waiting {
+            self.viewport_of(doc);
         }
     }
 
@@ -4229,7 +4262,8 @@ extern "C" fn mrt_dom_viewport(h: *mut c_void, doc: u32, out: *mut i32) -> i32 {
 
 /// The refresh tick's state for the frames: `op` 0 whether a resize is pending, 1 the DOM's generation,
 /// 2 flush the documents that have frames (Host::flush_frame_parents), 3 take the documents whose size
-/// changed into `out` (at most `max`; returns how many).
+/// changed into `out` (at most `max`; returns how many), 4 give the new frame documents their first
+/// size (Host::settle_first_sizes).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize) -> f64 {
     let h = unsafe { host(h) };
@@ -4245,6 +4279,10 @@ extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize
             let n = docs.len().min(max);
             unsafe { std::ptr::copy_nonoverlapping(docs.as_ptr(), out, n) };
             n as f64
+        }
+        4 => {
+            h.settle_first_sizes();
+            0.0
         }
         _ => 0.0,
     }

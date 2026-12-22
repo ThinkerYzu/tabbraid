@@ -1054,6 +1054,11 @@
   // The window's load event: dispatched at the window, its target the document (the legacy target
   // override; nsDocumentViewer::LoadComplete sets the event's mTarget to the document)
   function fireWindowLoad() {
+    // A frame's first size is settled before its load event if a frame window listens for `resize`.
+    //
+    // Gecko has laid the new document out by then, so a size that the frame gets in a load handler is
+    // a change, with an event. The refresh tick after the load would take it for the first size.
+    if (isFrameWindow && refresh.watchers > 0 && !visibility.background) __mrtRefresh(4);
     const event = new Event("load");
     recordOf(event)._legacyTarget = global.document;
     global.dispatchEvent(trustEvent(event));
