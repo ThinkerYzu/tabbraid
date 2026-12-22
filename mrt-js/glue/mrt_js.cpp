@@ -4482,6 +4482,32 @@ NATIVE(Global_mrtSetFormState) {
   return true;
 }
 
+// __mrtSelectOptions(select, index = -1): a select's options as an array; with index -2 their number,
+// with an index from 0 the option there or null (mrt_dom_select_options).
+NATIVE(Global_mrtSelectOptions) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t id = NodeOf(args.get(0));
+  if (!id) return ThrowTypeError(cx, "a select's member was used on an object that is not an element.");
+  int32_t index = args.get(1).isInt32() ? args[1].toInt32() : -1;
+  uint32_t n = mrt_dom_select_options(tJs->host, id, index);
+  if (index >= 0) return Wrap(cx, n, args.rval());
+  if (index == -2) {
+    args.rval().setNumber(n);
+    return true;
+  }
+  // (the ids first, as in Query)
+  std::vector<uint32_t> ids(n);
+  for (uint32_t i = 0; i < n; i++) ids[i] = mrt_dom_result(tJs->host, i);
+  JS::RootedObject arr(cx, JS::NewArrayObject(cx, n));
+  if (!arr) return false;
+  JS::RootedValue v(cx);
+  for (uint32_t i = 0; i < n; i++) {
+    if (!Wrap(cx, ids[i], &v) || !JS_SetElement(cx, arr, i, v)) return false;
+  }
+  args.rval().setObject(*arr);
+  return true;
+}
+
 // __mrtSetImageState(img, status, width, height): bridge.js tells layout what became of the element's
 // current image request (mrt_dom_set_image_state).
 NATIVE(Global_mrtSetImageState) {
@@ -8484,6 +8510,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtCompileEventHandler", Global_mrtCompileEventHandler, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetTarget", Global_mrtSetTarget, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFormState", Global_mrtFormState, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtSelectOptions", Global_mrtSelectOptions, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetFormState", Global_mrtSetFormState, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetImageState", Global_mrtSetImageState, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtParseFragment", Global_mrtParseFragment, 2, 0) ||

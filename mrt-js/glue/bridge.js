@@ -4695,8 +4695,8 @@
     __mrtSetLegacyHook((op, el, key, value) => {
       const select = reflectApply(localNameOf, el, []) === "select";
       switch (op) {
-        case 0: return select ? selectOptions(el).length : reflectApply(formElements, el, []).length;
-        case 1: return select ? selectOptions(el)[key] : reflectApply(formElements, el, [])[key];
+        case 0: return select ? optionCount(el) : reflectApply(formElements, el, []).length;
+        case 1: return select ? optionAtIndex(el, key) ?? undefined : reflectApply(formElements, el, [])[key];
         case 2: setOptionAt(el, key, value, "HTMLSelectElement"); return undefined;
         // (a form lists no names among its own keys, as Gecko's HTMLFormElement::GetSupportedNames,
         // whatwg/html#1731)
@@ -6269,8 +6269,12 @@
     return null;
   };
   let setOptionAt = null;  // (the indexed setter, below)
-  const selectOptions = select => arrayFrom(Element.prototype.querySelectorAll.call(select, "option"))
-    .filter(o => isHTMLTag(o, "option") && nearestSelect(o) === select);
+  // (from the arena, mrt-dom forms.rs, by the rule of nearestSelect: a page that adds options with
+  // add() or options[i] asks for them at each one)
+  const optionsNative = global.__mrtSelectOptions;
+  const selectOptions = select => optionsNative(select, -1), optionCount = select => optionsNative(select, -2);
+  // the option at `index` (an unsigned long), or null
+  const optionAtIndex = (select, index) => (index <= 0x7fffffff ? optionsNative(select, index) : null);
   // IsOptionDisabled: its own disabled attribute, or that of the optgroup it is in
   const optionDisabled = option => {
     if (option.hasAttribute("disabled")) return true;
@@ -6319,6 +6323,14 @@
       if (pick >= 0) { out[pick] = true; setDefaultPick(select, options[pick]); }
     }
     return out;
+  };
+  // Before an option is put in: the option picked by default now is remembered, as reading the
+  // selectedness does, and all that a page adding options one by one needs of it. A pick that still
+  // stands is found without looking at the other options.
+  const keepDefaultPick = select => {
+    const pick = defaultPicks.get(select);
+    if (pick && nearestSelect(pick) === select && !optionDisabled(pick)) return;
+    selectedness(select);
   };
   // SetSelectedIndexInternal: every option unselected, then the one at index selected; an index
   // out of range leaves none
@@ -6369,7 +6381,7 @@
         return;
       }
       if (!(option instanceof HTMLOptionElement)) throw new TypeError(`${iface} setter: Value being assigned does not implement interface HTMLOptionElement.`);
-      const options = selectOptions(select), n = index - options.length;
+      const n = index - optionCount(select);
       if (n > 0) {
         // (the filler options without the page's DOM methods, as Gecko makes them: B449)
         const doc = select.ownerDocument, fragment = reflectApply(domCreateDocumentFragment, doc, []);
@@ -6377,7 +6389,10 @@
         reflectApply(domAppendChild, select, [fragment]);
       }
       if (n >= 0) reflectApply(domAppendChild, select, [option]);
-      else if (options[index] !== option) options[index].parentNode.replaceChild(option, options[index]);
+      else {
+        const old = optionAtIndex(select, index);
+        if (old !== option) old.parentNode.replaceChild(option, old);
+      }
     });
     // (the piece below reads it through this, not through the let binding)
     const optionAt = setOptionAt;
@@ -6432,7 +6447,7 @@
             return liveList(HTMLOptionsCollection, () => selectOptions(select),
               { indexedSetter: (i, v) => optionAt(select, i, v, "HTMLOptionsCollection"), same: [select, "options"] });
           });
-      def("HTMLSelectElement", "length", function () { return selectOptions(this).length; }, ceReactions(function (v) {
+      def("HTMLSelectElement", "length", function () { return optionCount(this); }, ceReactions(function (v) {
             const length = Number(v) >>> 0, options = selectOptions(this);
             if (length < options.length) { for (const o of options.slice(length)) o.remove(); return; }
             if (length > 100000) return;
@@ -6456,7 +6471,7 @@
               return options.filter((_, i) => selected[i]);
             }, { cached: false }));
           });
-      defM("HTMLSelectElement", "item", function (index) { return selectOptions(this)[Number(index) >>> 0] ?? null; });
+      defM("HTMLSelectElement", "item", function (index) { return optionAtIndex(this, Number(index) >>> 0); });
       defM("HTMLSelectElement", "namedItem", function (name) {
             name = String(name);
             return selectOptions(this).find(o => o.id === name || o.getAttribute("name") === name) || null;
@@ -6466,7 +6481,7 @@
               throw new TypeError("HTMLSelectElement.add: Argument 1 could not be converted to any of: HTMLOptionElement, HTMLOptGroupElement.");
             }
             if (typeof before === "number" || (before !== null && !(before instanceof HTMLElement))) before = this.item(Number(before) | 0);
-            selectedness(this);
+            keepDefaultPick(this);
             if (!before) { this.appendChild(element); return; }
             const parent = before.parentNode;
             if (!parent || !(parent === this || this.contains(parent))) throw new DOMException("Node was not found", "NotFoundError");

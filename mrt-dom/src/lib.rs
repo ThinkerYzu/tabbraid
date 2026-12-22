@@ -3396,6 +3396,76 @@ mod tests {
 
     // B279 (task 82071): form controls' selector states from the attributes, the tree and the
     // FORM_* bits; the elements a change can alter; the save format
+    // One option's selectedness is worked out without its select's whole list (task 3f2d6): it must
+    // be what the list says, for selects of every kind and options in every state.
+    #[test]
+    fn option_selectedness_agrees_with_the_list() {
+        let mut seed = 12345u32;
+        let mut rand = move |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        let (mut picked, mut none) = (0, 0);
+        for _ in 0..4000 {
+            let mut html = String::from("<!doctype html><body><select id=s");
+            html.push_str(["", "", "", " multiple", " size=3", " size=1", " multiple size=1"][rand(7) as usize]);
+            html.push('>');
+            let mut in_group = false;
+            for _ in 0..rand(7) {
+                match rand(6) {
+                    0 => {
+                        html.push_str(if in_group { "</optgroup>" } else { "" });
+                        html.push_str(["<optgroup>", "<optgroup disabled>"][rand(2) as usize]);
+                        in_group = true;
+                    }
+                    _ => {
+                        html.push_str("<option");
+                        html.push_str(["", "", "", " selected"][rand(4) as usize]);
+                        html.push_str(["", "", " disabled"][rand(3) as usize]);
+                        html.push_str(">x</option>");
+                    }
+                }
+            }
+            html.push_str("</select><option id=out selected></option></body>");
+            let mut d = Dom::parse(&html);
+            let s = by_id(&d, "s");
+            let options = d.select_options(s);
+            if rand(4) == 0 {
+                d.set_form_state(s, FORM_SELECT_NONE, FORM_SELECT_NONE);
+            }
+            for &o in &options {
+                match rand(8) {
+                    0 => d.set_form_state(o, FORM_SELECTED_SET | FORM_SELECTED, FORM_SELECTED_SET | FORM_SELECTED),
+                    1 => d.set_form_state(o, FORM_SELECTED_SET | FORM_SELECTED, FORM_SELECTED_SET),
+                    2 => d.set_form_state(o, FORM_DEFAULT_PICK, FORM_DEFAULT_PICK),
+                    _ => {}
+                }
+            }
+            let list = d.select_selectedness(s, &options);
+            let each: Vec<bool> = options.iter().map(|&o| d.option_selectedness(o)).collect();
+            assert_eq!(each, list, "{html}");
+            if list.contains(&true) { picked += 1 } else { none += 1 }
+            assert!(d.option_selectedness(by_id(&d, "out")));
+        }
+        assert!(picked > 1000 && none > 300, "{picked} {none}");
+    }
+
+    // A caller that has a select's options already is given the select and what is around it only.
+    #[test]
+    fn form_state_dependents_without_options() {
+        let mut d = Dom::parse("<!doctype html><body><form id=f><select id=s><option id=a>a<option id=b>b</select></form></body>");
+        let (f, s, a, b) = (by_id(&d, "f"), by_id(&d, "s"), by_id(&d, "a"), by_id(&d, "b"));
+        let fresh = d.create_element("option");
+        let sorted = |mut v: Vec<NodeId>| {
+            v.sort();
+            v
+        };
+        assert_eq!(sorted(d.form_state_dependents(fresh, s, None, |_| true)), sorted(vec![fresh, s, a, b, f]));
+        assert_eq!(sorted(d.form_state_dependents(fresh, s, None, |_| false)), sorted(vec![fresh, s, f]));
+        // the option that leaves is always given: it may be put into another select
+        assert_eq!(sorted(d.form_state_dependents(a, s, None, |_| false)), sorted(vec![a, s, f]));
+    }
+
     #[test]
     fn form_selector_states() {
         let mut d = Dom::parse(concat!(
@@ -3443,14 +3513,14 @@ mod tests {
         assert_eq!((st(&d, t).valid, st(&d, fs).valid), (None, Some(true)));
         // the elements a change can alter: an attribute of a radio reaches its group and form; an
         // insertion under the fieldset its fieldset and form; a text change in the page nothing
-        let deps = d.form_state_dependents(r1, f, Some(("checked", Some(""))));
+        let deps = d.form_state_dependents(r1, f, Some(("checked", Some(""))), |_| true);
         assert!([r1, r2, f].iter().all(|e| deps.contains(e)));
         let fresh = d.create_element("input");
-        let deps = d.form_state_dependents(fresh, fs, None);
+        let deps = d.form_state_dependents(fresh, fs, None, |_| true);
         assert!(deps.contains(&fs) && deps.contains(&f) && deps.contains(&fresh));
         let text = d.create_text("x");
-        assert!(d.form_state_dependents(text, body(&d), None).is_empty());
-        assert!(d.form_state_dependents(text, ta, None).contains(&ta));
+        assert!(d.form_state_dependents(text, body(&d), None, |_| true).is_empty());
+        assert!(d.form_state_dependents(text, ta, None, |_| true).contains(&ta));
         // saved with the page; a bit outside FORM_STATE_ALL is refused
         let back = Dom::from_bytes(&d.to_bytes()).expect("restores");
         assert_eq!(back.form_state, d.form_state);

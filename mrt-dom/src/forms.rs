@@ -13,6 +13,7 @@
 //! and `required` with no value; the type, pattern, length, range and step checks are not made
 //! (GAPS B27).
 use crate::{Dom, Kind, NodeId, NONE, NS_HTML};
+use std::collections::HashSet;
 
 /// `Dom::form_state` bits, written by bridge.js.
 /// An input in the value mode or a textarea has a dirty value (set by script or typed): its value is
@@ -203,7 +204,24 @@ impl Dom {
 
     /// A select's options, in tree order.
     pub fn select_options(&self, select: NodeId) -> Vec<NodeId> {
-        self.descendants(select).filter(|&o| self.html_tag(o) == Some("option") && self.option_select(o) == select).collect()
+        self.options_from(select, select).collect()
+    }
+
+    /// A select's options after `start` in tree order; all of them when `start` is the select.
+    pub fn options_from(&self, select: NodeId, start: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let mut cur = start;
+        std::iter::from_fn(move || {
+            cur = self.next_in_subtree(cur, select);
+            (cur != NONE).then_some(cur)
+        })
+        .filter(move |&o| self.html_tag(o) == Some("option") && self.option_select(o) == select)
+    }
+
+    /// An option's own selectedness, whatever its select makes of it: as script set it, else its
+    /// `selected` attribute.
+    fn option_own_selectedness(&self, option: NodeId) -> bool {
+        let s = self.form_state(option);
+        if s & FORM_SELECTED_SET != 0 { s & FORM_SELECTED != 0 } else { self.attr_in(option, 0, "selected").is_some() }
     }
 
     /// IsOptionDisabled: its own `disabled` attribute, or that of the optgroup it is in.
@@ -245,13 +263,7 @@ impl Dom {
     /// last selected one, and at display size 1 with none selected and none chosen by script it
     /// selects its default pick if still enabled, else its first enabled option.
     pub fn select_selectedness(&self, select: NodeId, options: &[NodeId]) -> Vec<bool> {
-        let raw: Vec<bool> = options
-            .iter()
-            .map(|&o| {
-                let s = self.form_state(o);
-                if s & FORM_SELECTED_SET != 0 { s & FORM_SELECTED != 0 } else { self.attr_in(o, 0, "selected").is_some() }
-            })
-            .collect();
+        let raw: Vec<bool> = options.iter().map(|&o| self.option_own_selectedness(o)).collect();
         if self.attr_in(select, 0, "multiple").is_some() {
             return raw;
         }
@@ -267,15 +279,34 @@ impl Dom {
     }
 
     /// An option's selectedness: as its select has it, or its own outside a select.
+    ///
+    /// The same answer as `select_selectedness` gives for it. A restyle asks this for each option of
+    /// a select, so it looks at the other options only as far as the answer needs: usually all of
+    /// them for the one option that is selected, and one of them for every other.
     pub fn option_selectedness(&self, option: NodeId) -> bool {
         let select = self.option_select(option);
-        if select == NONE {
-            let s = self.form_state(option);
-            return if s & FORM_SELECTED_SET != 0 { s & FORM_SELECTED != 0 } else { self.attr_in(option, 0, "selected").is_some() };
+        let own = self.option_own_selectedness(option);
+        if select == NONE || self.attr_in(select, 0, "multiple").is_some() {
+            return own;
         }
-        let options = self.select_options(select);
-        let i = options.iter().position(|&o| o == option);
-        i.is_some_and(|i| self.select_selectedness(select, &options)[i])
+        if own {
+            // the last selected one stays selected
+            return !self.options_from(select, option).any(|o| self.option_own_selectedness(o));
+        }
+
+        // not selected itself: only the default pick can be
+        if self.select_display_size(select) != 1 || self.form_state(select) & FORM_SELECT_NONE != 0 || self.option_disabled(option) {
+            return false;
+        }
+        let is_kept = |o: NodeId| self.form_state(o) & FORM_DEFAULT_PICK != 0;
+        let is_first_enabled = || self.options_from(select, select).find(|&o| !self.option_disabled(o)) == Some(option);
+        if !is_kept(option) && !is_first_enabled() {
+            return false;
+        }
+        // (an option moved here from another select may be marked as that one's pick: the first counts)
+        let kept = self.options_from(select, select).find(|&o| is_kept(o)).filter(|&o| !self.option_disabled(o));
+        kept.map_or_else(is_first_enabled, |k| k == option)
+            && !self.options_from(select, select).any(|o| self.option_own_selectedness(o))
     }
 
     /// An option's value: its `value` attribute, else its text (GetText: the text of its text
@@ -487,11 +518,20 @@ impl Dom {
     /// subtree about to be removed from `parent`, a text whose data changes, or an element whose
     /// attribute `attr` changes (`parent` its parent; `new_value` the attribute's new value, if
     /// any). Empty when nothing form-related is involved. A superset: the restyle compares the
-    /// states before and after.
-    pub fn form_state_dependents(&self, node: NodeId, parent: NodeId, attr: Option<(&str, Option<&str>)>) -> Vec<NodeId> {
+    /// states before and after. `wants_options` says of a select whether its options are to be
+    /// given too: a caller that has them already leaves them out, so that adding options one by one
+    /// does not list them all each time.
+    pub fn form_state_dependents(
+        &self,
+        node: NodeId,
+        parent: NodeId,
+        attr: Option<(&str, Option<&str>)>,
+        wants_options: impl Fn(NodeId) -> bool,
+    ) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = Vec::new();
-        let add = |out: &mut Vec<NodeId>, e: NodeId| {
-            if e != NONE && !out.contains(&e) {
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        let mut add = |out: &mut Vec<NodeId>, e: NodeId| {
+            if e != NONE && seen.insert(e) {
                 out.push(e);
             }
         };
@@ -569,7 +609,7 @@ impl Dom {
             if self.html_tag(e) == Some("option") {
                 add(&mut out, self.option_select(e));
             }
-            if self.html_tag(e) == Some("select") {
+            if self.html_tag(e) == Some("select") && wants_options(e) {
                 for o in self.select_options(e) {
                     add(&mut out, o);
                 }
@@ -597,7 +637,7 @@ impl Dom {
         }
         // (a select added above by an ancestor walk brings its options)
         for e in out.clone() {
-            if self.html_tag(e) == Some("select") {
+            if self.html_tag(e) == Some("select") && wants_options(e) {
                 for o in self.select_options(e) {
                     add(&mut out, o);
                 }

@@ -60,6 +60,9 @@ pub struct RestyleRecorder {
     ops: Vec<RestyleOp>,
     /// The elements snapshotted since the last style build, and where their snapshot is in `ops`.
     snapshots: HashMap<NodeId, usize>,
+    /// The selects whose options' old states were all recorded since the last style build
+    /// (`select_options_recorded`).
+    recorded_selects: HashSet<NodeId>,
     /// RestyleManager::mRestyledAsWholeContainer.
     restyled_as_whole_container: HashSet<NodeId>,
 }
@@ -74,6 +77,7 @@ impl RestyleRecorder {
         self.styled = styled;
         self.ops.clear();
         self.snapshots.clear();
+        self.recorded_selects.clear();
         self.restyled_as_whole_container.clear();
     }
 
@@ -85,6 +89,7 @@ impl RestyleRecorder {
     /// The ops since the last style build; the recorder starts a new log.
     pub fn take_ops(&mut self) -> Vec<RestyleOp> {
         self.snapshots.clear();
+        self.recorded_selects.clear();
         self.restyled_as_whole_container.clear();
         std::mem::take(&mut self.ops)
     }
@@ -96,6 +101,7 @@ impl RestyleRecorder {
         if self.ops.len() >= MAX_OPS || matches!(op, RestyleOp::Everything) {
             self.ops.clear();
             self.snapshots.clear();
+            self.recorded_selects.clear();
             self.ops.push(RestyleOp::Everything);
             return;
         }
@@ -465,6 +471,30 @@ impl RestyleRecorder {
         if snapshot.state.is_none() {
             snapshot.state = Some(old_state);
         }
+    }
+
+    /// Whether `state_will_change` would keep an old state of `element`: it has style data, and no
+    /// state of it was recorded since the last style build. Working out the state can cost a walk of
+    /// a whole form, so callers ask first.
+    pub fn wants_state(&self, element: NodeId) -> bool {
+        !self.is_everything()
+            && self.styled.contains(&element)
+            && self.snapshots.get(&element).is_none_or(|&i| !matches!(&self.ops[i], RestyleOp::Snapshot(_, data) if data.state.is_some()))
+    }
+
+    /// Whether a change of `select` needs its options' old states recorded.
+    ///
+    /// Once they were all recorded (`select_options_recorded`), no later change before the next
+    /// style build needs them again: an option that comes into the select since then either has no
+    /// style data, or was recorded itself when it left its old place. Otherwise each of n options
+    /// added would walk those before it. The options of a select with no style data have none.
+    pub fn wants_select_options(&self, select: NodeId) -> bool {
+        !self.is_everything() && self.styled.contains(&select) && !self.recorded_selects.contains(&select)
+    }
+
+    /// Call once the old states of all of `select`'s options were given to `state_will_change`.
+    pub fn select_options_recorded(&mut self, select: NodeId) {
+        self.recorded_selects.insert(select);
     }
 
     /// Call after a shadow root was attached to `host`: its children leave the flattened tree unless

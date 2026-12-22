@@ -729,6 +729,11 @@ impl Host {
         }
     }
 
+    /// The restyle log of `node`'s document, if it has one.
+    fn restyle_log(&self, node: NodeId) -> Option<&RestyleRecorder> {
+        self.shell_document(node).map(|doc| &self.shells[&doc].restyle)
+    }
+
     /// Every change of the DOM goes through here: the boxes are out of date. (The restyle recorder
     /// was told what changed, as Gecko's PresShell gets its notifications.)
     fn changed(&mut self) {
@@ -2602,12 +2607,28 @@ fn disabled_will_change(h: &mut Host, id: NodeId, local: &str) {
 /// the old state bits of the elements whose states may follow it, so the restyle compares states as
 /// Gecko's ElementStateChanged does.
 fn form_state_will_change(h: &mut Host, node: NodeId, parent: NodeId, attr: Option<(&str, Option<&str>)>) {
-    if !valid(h, node) {
-        return;
+    if valid(h, node) {
+        record_form_states(h, node, parent, attr, NONE, 0);
     }
-    for e in h.dom.form_state_dependents(node, parent, attr) {
-        let bits = element_state_bits(&h.dom, e);
-        h.restyle(e, |r, _| r.state_will_change(e, bits));
+}
+
+/// Gives the restyle log the state bits, with those of `flip` flipped, of the elements but `except`
+/// whose form states follow a change (`Dom::form_state_dependents`).
+///
+/// Only the first state since the last flush counts, so the others are not worked out: that walks a
+/// select's options, or all of a form, and a script that fills a select changes it once per option.
+fn record_form_states(h: &mut Host, node: NodeId, parent: NodeId, attr: Option<(&str, Option<&str>)>, except: NodeId, flip: u64) {
+    let wants_options = |select: NodeId| h.restyle_log(select).is_some_and(|r| r.wants_select_options(select));
+    let dependents = h.dom.form_state_dependents(node, parent, attr, wants_options);
+    let selects: Vec<NodeId> = dependents.iter().copied().filter(|&e| wants_options(e) && h.dom.tag(e) == "select").collect();
+    for e in dependents {
+        if e != except && h.restyle_log(e).is_some_and(|r| r.wants_state(e)) {
+            let bits = element_state_bits(&h.dom, e) ^ flip;
+            h.restyle(e, |r, _| r.state_will_change(e, bits));
+        }
+    }
+    for select in selects {
+        h.restyle(select, |r, _| r.select_options_recorded(select));
     }
 }
 
@@ -2615,13 +2636,7 @@ fn form_state_will_change(h: &mut Host, node: NodeId, parent: NodeId, attr: Opti
 /// states are not known, so each dependent's snapshot has every form state bit flipped, and the
 /// restyle invalidates for all of them (more than Gecko, never less).
 fn form_state_changed(h: &mut Host, node: NodeId, parent: NodeId) {
-    for e in h.dom.form_state_dependents(node, parent, None) {
-        if e == node {
-            continue;
-        }
-        let bits = element_state_bits(&h.dom, e) ^ mrt_style::FORM_ELEMENT_STATE_BITS;
-        h.restyle(e, |r, _| r.state_will_change(e, bits));
-    }
+    record_form_states(h, node, parent, None, node, mrt_style::FORM_ELEMENT_STATE_BITS);
 }
 
 /// Sets the bits of `mask` in element `id`'s form state (`FORM_*` in mrt-dom's forms.rs) to those
@@ -2855,6 +2870,25 @@ extern "C" fn mrt_dom_query(h: *mut c_void, root: u32, sel: *const c_char, len: 
             h.results.len() as i32
         }
         None => -1,
+    }
+}
+
+/// The options of select `id`: with `index` -1 all of them into the result list, read with
+/// `mrt_dom_result`, and their number; with -2 only their number; else the id of the option at
+/// `index`, 0 for none. (An element that is not a select has none.)
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_select_options(h: *mut c_void, id: u32, index: i32) -> u32 {
+    let h = unsafe { host(h) };
+    if !valid(h, id) {
+        return 0;
+    }
+    match index {
+        -1 => {
+            h.results = h.dom.select_options(id);
+            h.results.len() as u32
+        }
+        -2 => h.dom.options_from(id, id).count() as u32,
+        _ => usize::try_from(index).ok().and_then(|i| h.dom.options_from(id, id).nth(i)).unwrap_or(NONE),
     }
 }
 

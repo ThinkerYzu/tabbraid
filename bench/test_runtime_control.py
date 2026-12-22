@@ -1112,6 +1112,80 @@ class Evaluate(Service):
             time.sleep(0.05)
         return status
 
+    def test_filling_a_select(self):
+        """2400 options added to a select on the page, each way well inside one turn (1 s): the time
+        grew with the cube of their number (task 3f2d6). Then empty it and set its value."""
+        info = self.open()
+        ways = {
+            "innerHTML": "s.innerHTML = html",
+            "append": "for (let i = 0; i < n; i++) s.append(new Option('o' + i, 'v' + i))",
+            "add": "for (let i = 0; i < n; i++) s.add(new Option('o' + i, 'v' + i))",
+            "options.add": "for (let i = 0; i < n; i++) s.options.add(new Option('o' + i, 'v' + i))",
+            "options[length]": "for (let i = 0; i < n; i++) s.options[s.options.length] = new Option('o' + i, 'v' + i)",
+        }
+        for i, (way, fill) in enumerate(ways.items()):
+            with self.subTest(way):
+                out = self.value(info, """() => {
+                  const n = 2400, form = document.createElement('form'), s = document.createElement('select');
+                  s.required = true; form.append(s); document.body.append(form); form.offsetWidth;
+                  const html = Array.from({length: n}, (_, i) => `<option value=v${i}>o${i}</option>`).join('');
+                  %s;
+                  form.offsetWidth;
+                  const out = [s.length, s.selectedIndex, s.options[n - 1].value, s.item(n), s[n] === undefined];
+                  s.value = 'v7'; form.offsetWidth; out.push(s.selectedIndex);
+                  s.innerHTML = ''; form.offsetWidth; out.push(s.length, s.selectedIndex);
+                  form.remove();
+                  return out;
+                }""" % fill, f"fill{i}")
+                self.assertEqual(out["value"], [2400, 0, "v2399", None, True, 7, 0, -1])
+
+    def test_select_states_restyle(self):
+        """After any run of changes to selects and their options, the styles of :checked, :invalid and
+        :valid are those of what matches now: old states are recorded once per restyle (task 3f2d6)."""
+        info = self.open()
+        out = self.value(info, """() => {
+          let seed = 7;
+          const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n);
+          const style = document.createElement('style');
+          style.textContent = '*{color:rgb(0,0,1)} option:checked{color:rgb(9,0,0)} select:invalid,form:invalid{color:rgb(0,9,0)}';
+          document.head.append(style);
+          const form = document.createElement('form');
+          form.innerHTML = '<select id=a></select><select id=b required></select><select id=c multiple required></select>';
+          document.body.append(form);
+          const selects = [...form.children], all = () => [...form.querySelectorAll('option')];
+          const make = () => { const o = new Option('x', rand(3) ? 'v' + rand(5) : '', false, !rand(4)); if (!rand(5)) o.disabled = true; return o; };
+          const pick = l => l[rand(l.length)];
+          const ops = [
+            () => pick(selects).append(make()), () => pick(selects).prepend(make()), () => pick(selects).add(make()),
+            () => { const o = pick(all()); if (o) o.before(make()); }, () => { const o = pick(all()); if (o) o.remove(); },
+            () => { const o = pick(all()); if (o) pick(selects).append(o); },
+            () => { const g = document.createElement('optgroup'); g.disabled = !rand(2); g.append(make(), make()); pick(selects).append(g); },
+            () => { const g = form.querySelector('optgroup'); if (g) rand(2) ? g.remove() : g.toggleAttribute('disabled'); },
+            () => { const o = pick(all()); if (o) o.toggleAttribute(pick(['disabled', 'selected'])); },
+            () => { const o = pick(all()); if (o) o.selected = !rand(2); }, () => { const o = pick(all()); if (o) o.value = rand(2) ? '' : 'v'; },
+            () => { pick(selects).value = 'v' + rand(5); }, () => { pick(selects).selectedIndex = rand(5) - 1; },
+            () => { pick(selects).innerHTML = '<option value="">none<option>one<option selected>two'.slice(0, pick([0, 22, 33, 52])); },
+            () => { const s = pick(selects); s.toggleAttribute(pick(['multiple', 'required', 'disabled'])); },
+            () => { pick(selects).length = rand(6); }, () => { const s = pick(selects), p = s.parentNode; s.remove(); s.append(make()); p.append(s); },
+            () => form.reset(),
+          ];
+          let checked = 0, invalid = 0, run = 0;
+          for (; run < 400; run++) {
+            const names = [];
+            for (let k = 1 + rand(6); k > 0; k--) { const op = pick(ops); names.push(String(op)); op(); }
+            for (const e of [form, ...selects, ...all()]) {
+              const on = e.matches('option:checked, select:invalid, form:invalid');
+              const want = !on ? 'rgb(0, 0, 1)' : e.localName === 'option' ? 'rgb(9, 0, 0)' : 'rgb(0, 9, 0)';
+              const got = getComputedStyle(e).color;
+              if (got !== want) return [run, e.outerHTML, got, want, names];
+              if (on) e.localName === 'option' ? checked++ : invalid++;
+            }
+            if (all().length > 25) selects.forEach(s => { s.length = 2; });
+          }
+          return [run, checked > 300, invalid > 100];
+        }""", "restyle", timeout_ms=30000)
+        self.assertEqual(out["value"], [400, True, True])
+
     def test_values(self):
         info = self.open()
         cases = [
