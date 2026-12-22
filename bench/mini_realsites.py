@@ -2227,6 +2227,16 @@ def may_navigate_opener(sender, opener, above, site_of):
     return site is not None and opener not in (None, "null") and site_of(opener + "/") == site
 
 
+def hears_closed_window(sender, opener, site_of):
+    """Whether an opener whose document is of origin `opener` gets a message that a window of origin
+    `sender` posts after its own close(). In Firefox a message to another process goes through the
+    parent process, which has discarded the window by then and drops it
+    (ContentParent::RecvWindowPostMessage); an opener of the window's site is in its process. An
+    origin with no known site (an opaque one) counts as the same: a lost message does more harm."""
+    sites = [site_of(o + "/") if o not in (None, "null") else None for o in (sender, opener)]
+    return None in sites or sites[0] == sites[1]
+
+
 class Runtime:
     """A mini runtime the driver serves: the page's, or a cross-origin frame's (SPEC decision 15)."""
 
@@ -5036,6 +5046,7 @@ def run(name, url, app=None):
         # the document other windows reach. A navigation's destination is it from the start of its
         # scripts, as in Firefox, where it is committed by then; here it is the page only later
         window_page = page
+        closed_itself = False       # this window's page called close(); its script may still run
 
         def reach(rt):
             """Make `rt` the document other windows reach: a navigation's destination that is about to
@@ -5071,7 +5082,7 @@ def run(name, url, app=None):
             """openWindow and the ops on a window: `to` a number this page got, or (in a window another
             page opened) "opener" or "self". A location change the opener refuses answers
             {"refused": True}, a SecurityError in the page."""
-            nonlocal windows
+            nonlocal windows, closed_itself
             kind, to = req["op"], req.get("to")
             if kind == "openWindow":
                 if windows is None:
@@ -5081,11 +5092,15 @@ def run(name, url, app=None):
                 return windows.open(rt, req, api_site(rt))
             if to == "self":
                 if kind == "windowClose" and OPENER_LINK is not None:
+                    closed_itself = True
                     frames.viewer.close_window()
                 return {"ok": None}
             if to == "opener":
                 if OPENER_LINK is not None and WINDOW.get("opener"):
                     if kind == "windowMessage":
+                        # (Firefox still makes a location change set after close(), whatever the site)
+                        if closed_itself and not hears_closed_window(rt.origin, opener_origins[0], frames.site):
+                            return {"ok": None}
                         OPENER_LINK.send({"kind": "message", "origin": req.get("origin") or rt.origin, "data": req.get("data"),
                                           "targetOrigin": req.get("targetOrigin")})
                     elif kind == "windowNavigate":

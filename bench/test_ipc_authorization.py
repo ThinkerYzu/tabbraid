@@ -38,7 +38,7 @@ def load(names, **settings):
     return namespace
 
 
-NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener"))
+NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window"))
 
 
 def site(url):
@@ -202,6 +202,16 @@ class Authorization(unittest.TestCase):
         self.assertEqual(self.frames.handle(new, dict(msg)), {"ok": "http://d.test"})
         self.assertEqual(self.frames.handle(self.page, dict(msg)), {"ok": "http://a.test"})
         self.assertIn("err", self.frames.handle(self.b, dict(msg)))
+
+    def test_opener_that_hears_a_closed_window(self):
+        hears = NS["hears_closed_window"]
+        self.assertTrue(hears("http://a.test", "http://a.test", site))
+        self.assertTrue(hears("http://a.test:1", "http://x.a.test:2", site))
+        self.assertFalse(hears("http://a.test", "http://b.test", site))
+        self.assertFalse(hears("http://a.test", "https://a.test", site))
+        # (no known site)
+        self.assertTrue(hears("null", "http://b.test", site))
+        self.assertTrue(hears("http://a.test", None, site))
 
     def test_javascript_url_needs_one_origin(self):
         may, a = NS["may_navigate"], "http://a.test"

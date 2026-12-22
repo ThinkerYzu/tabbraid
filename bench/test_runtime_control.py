@@ -588,6 +588,7 @@ tell('early ' + how);
 if (how === 'ask') { const end = Date.now() + 1500; while (Date.now() < end); }
 if (how === 'go') { try { opener.location = url; tell('set'); } catch (e) { tell(e.name); } }
 if (how === 'close') { close(); tell('after close'); }
+if (how === 'close-go') { close(); opener.location = url; }
 while (how === 'loop');
 </script>""",
     "second.html": "<!doctype html><title>second</title><p>second</p>",
@@ -2276,10 +2277,30 @@ class Injected(Actions):
     def test_later_document_closes_itself_while_it_loads(self):
         info = self.early("close")
         self.hear(info, "after close")
+        self.wait_closed(info)
+
+    def wait_closed(self, info):
         end = time.monotonic() + 15
         while not self.value(info, "() => w.closed", f"closed-{time.monotonic()}")["value"]:
             self.assertLess(time.monotonic(), end)
             time.sleep(0.1)
+
+    def test_later_document_of_another_site_closes_itself_while_it_loads(self):
+        info = self.early("close", "127.0.0.1")
+        self.wait_closed(info)      # (told after every message of the window)
+        self.assertEqual(self.value(info, "() => window.heard", "all")["value"], ["loaded /up.html", "early close"])
+
+    def test_window_of_another_site_closes_itself_while_it_loads(self):
+        info = self.open("form.html")
+        self.value(info, "() => { window.heard = []; addEventListener('message', e => heard.push(e.data)); }", "listen")
+        self.click_keep()
+        self.value(info, "url => { window.w = open(url); }", "open", self.base.replace("localhost", "127.0.0.1") + "early.html?close")
+        self.wait_closed(info)
+        self.assertEqual(self.value(info, "() => window.heard", "all")["value"], ["early close"])
+
+    def test_later_document_navigates_its_opener_after_it_closes(self):
+        info = self.early("close-go=" + quote(self.base + "second.html?landed", safe=""))
+        self.wait_info(info, lambda i: i["url"].endswith("?landed"))
 
     def test_window_whose_later_document_does_not_load(self):
         info = self.early("loop", "127.0.0.1")
