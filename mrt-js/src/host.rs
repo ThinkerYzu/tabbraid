@@ -44,6 +44,9 @@ pub struct Host {
     pub echo_console: bool,
     /// Bumped by every change of the DOM; a document's boxes are for one generation.
     generation: u64,
+    /// How many of those changes were only of a control's form state (`mrt_dom_set_form_state`), which
+    /// no live list's members depend on (`members_generation`).
+    form_state_changes: u64,
     pub flushes: usize,
     /// Layout reads answered with the boxes of an older DOM because `max_flushes` was used up.
     pub stale_reads: usize,
@@ -331,6 +334,7 @@ impl Host {
             moving: false,
             echo_console: false,
             generation: 0,
+            form_state_changes: 0,
             flushes: 0,
             stale_reads: 0,
             max_flushes: usize::MAX,
@@ -1031,6 +1035,12 @@ impl Host {
     /// The DOM's generation (see `generation`).
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The generation of the tree and its attributes: it stays the same when only a control's form
+    /// state changes, so a script that selects each of a select's options keeps its list of them.
+    pub fn members_generation(&self) -> u64 {
+        self.generation - self.form_state_changes
     }
 
     /// The layout phase of a refresh tick for the frames: every document that has a frame document of
@@ -2691,6 +2701,7 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     form_state_will_change(h, id, h.dom.node(id).parent, Some(("", None)));
     h.dom.set_form_state(id, mask, bits);
     h.changed();
+    h.form_state_changes += 1;
 }
 
 /// An `<img>`'s image state for layout (mrt-dom's images.rs): `status` 0 no request, 1 loading, 2 loaded
@@ -4263,7 +4274,8 @@ extern "C" fn mrt_dom_viewport(h: *mut c_void, doc: u32, out: *mut i32) -> i32 {
 /// The refresh tick's state for the frames: `op` 0 whether a resize is pending, 1 the DOM's generation,
 /// 2 flush the documents that have frames (Host::flush_frame_parents), 3 take the documents whose size
 /// changed into `out` (at most `max`; returns how many), 4 give the new frame documents their first
-/// size (Host::settle_first_sizes).
+/// size (Host::settle_first_sizes), 5 the generation of the live lists' members
+/// (Host::members_generation).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize) -> f64 {
     let h = unsafe { host(h) };
@@ -4284,6 +4296,7 @@ extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize
             h.settle_first_sizes();
             0.0
         }
+        5 => h.members_generation() as f64,
         _ => 0.0,
     }
 }

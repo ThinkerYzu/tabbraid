@@ -9,7 +9,7 @@
 //
 // - the arena, walked in C++ (childNodes, children, getElementsByTagName/NS/ClassName/Name, the
 //   document's forms, images, links, scripts, embeds, plugins and anchors); the member ids are kept
-//   with the DOM generation they were read at (__mrtRefresh(1)), and read again only when it moved;
+//   with the generation they were read at (__mrtRefresh(5)), and read again only when it moved;
 // - a static array (querySelectorAll, MutationRecord's addedNodes and removedNodes, an Attr's
 //   childNodes);
 // - a JS query (bridge.js's liveList, the adapter for the lists whose code other stages own: a
@@ -36,7 +36,7 @@ struct NativeList {
   bool html = true;         // (LK_TAG: whether root's document was an HTML document when the list was made)
   std::optional<std::string> ns;  // (LK_TAG_NS: the namespace, nullopt for null)
   std::string a;            // the name, local name, selector or name attribute value
-  double generation = -1;   // the DOM generation `ids` (or LS_ITEMS) was read at; -1: never
+  double generation = -1;   // the MembersGeneration `ids` (or LS_ITEMS) was read at; -1: never
   std::vector<uint32_t> ids;
   std::string cacheKey;     // its MrtJs::lists key, "" when it has none
   std::optional<std::vector<std::string>> supported;  // (LK_TOKENS: the attribute's supported tokens, lowercase)
@@ -98,7 +98,8 @@ static JSObject* ListObject(JS::HandleValue v) {
   return obj && IsNativeListClass(JS::GetClass(obj)) ? obj : nullptr;
 }
 
-static double DomGeneration() { return mrt_dom_refresh(tJs->host, 1, nullptr, 0); }
+// (the lists' own generation: a control's form state, which no list's members depend on, does not move it)
+static double MembersGeneration() { return mrt_dom_refresh(tJs->host, 5, nullptr, 0); }
 
 // ---- the members ----
 
@@ -294,7 +295,7 @@ static bool ListItemsArray(JSContext* cx, JS::HandleValue v, JS::MutableHandleOb
 static bool ListRefresh(JSContext* cx, JS::HandleObject list) {
   NativeList* st = ListState(list);
   if (st->kind == LK_STATIC) return true;
-  double g = DomGeneration();
+  double g = MembersGeneration();
   if (st->kind == LK_TOKENS) {
     if (st->generation == g) return true;
     // DOMTokenList's token set: the attribute's value split on ASCII whitespace, each token once
@@ -1117,7 +1118,7 @@ static bool Options_get(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (!kIndex) {
     JS::RootedObject list(cx, ThisList(args));
     NativeList* st = ListState(list);
-    if (st->cached && st->generation == DomGeneration()) {
+    if (st->cached && st->generation == MembersGeneration()) {
       uint32_t n;
       if (!ListLength(cx, list, &n)) return false;
       args.rval().setNumber(n);

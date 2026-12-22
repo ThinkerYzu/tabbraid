@@ -1246,6 +1246,75 @@ class Evaluate(Service):
         self.assertEqual([out[0], *out[3:]], [1500, True, 0, False, 0], out)
         self.assertGreater(out[1], 2000)
 
+    def test_setting_selected_of_each_option(self):
+        """selected set on each of 2400 options, well inside one turn (1 s): the time grew with the
+        square of their number (task 0d42d)."""
+        info = self.open()
+        each = "for (let i = 0; i < n; i++) s.options[i].selected = true"
+        for i, (kind, setup, loop, chosen) in enumerate([
+            ("single", "", each, [2399]), ("multiple", "s.multiple = true", each, 2400),
+            ("read and set", "", "for (const o of s.options) if (!o.selected) o.selected = true", [2399]),
+            ("selectedIndex", "", "for (let i = 0; i < n; i++) s.selectedIndex = i", [2399]),
+            ("read, all disabled", "for (const o of [...s.options]) o.disabled = true", "for (const o of s.options) o.selected", []),
+        ]):
+            with self.subTest(kind):
+                out = self.value(info, """() => {
+                  const n = 2400, s = document.createElement('select');
+                  s.innerHTML = Array.from({length: n}, (_, i) => `<option value=v${i}>o${i}</option>`).join('');
+                  document.body.append(s); %s; s.offsetWidth;
+                  const t = performance.now();
+                  %s;
+                  const ms = performance.now() - t, on = [...s.options].flatMap((o, i) => (o.selected ? [i] : []));
+                  s.remove();
+                  return [on.length > 1 ? on.length : on, ms];
+                }""" % (setup, loop), f"set{i}")
+                self.assertEqual(out["value"][0], chosen)
+                self.assertLess(out["value"][1], 500)
+
+    def test_selected_writes_agree(self):
+        """After any run of writes to selected, selectedIndex and value among other changes, the options
+        selected are those of a model that goes through every option at each write, and a held options
+        list has the select's options (task 0d42d). At size 3 no option is picked by default."""
+        out = self.value(self.open(), """() => {
+          let seed = 5, seen = 0, run = 0;
+          const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n);
+          const form = document.createElement('form');
+          form.innerHTML = '<select size=3></select><select size=3 multiple></select>';
+          document.body.append(form);
+          const selects = [...form.children], lists = selects.map(s => s.options), set = new Map();
+          const of = s => [...s.querySelectorAll('option')], pick = l => l[rand(l.length)];
+          const raw = o => (set.has(o) ? set.get(o) : o.hasAttribute('selected'));
+          const only = (s, o) => { for (const e of of(s)) set.set(e, false); if (o) set.set(o, true); };
+          const some = f => { const s = pick(selects), o = pick(of(s)); if (o) f(o, s); };
+          const make = () => { const o = document.createElement('option'); o.value = 'v' + rand(5); if (!rand(4)) o.defaultSelected = true; return o; };
+          const on = (o, s) => { o.selected = true; s.multiple ? set.set(o, true) : only(s, o); };
+          const index = () => { const s = pick(selects), i = rand(of(s).length + 2) - 1; s.selectedIndex = i; only(s, of(s)[i]); };
+          const writes = [
+            () => some(on), () => some(on), () => some(on), () => some(o => { o.selected = false; set.set(o, false); }), index, index,
+            () => { const s = pick(selects), v = 'v' + rand(6); s.value = v; only(s, of(s).find(o => o.value === v)); },
+          ];
+          const changes = [
+            () => pick(selects).append(make()), () => pick(selects).prepend(make()), () => some(o => o.remove()),
+            () => some(o => pick(selects).append(o)), () => some(o => o.toggleAttribute('selected')),
+            () => pick(selects).toggleAttribute('multiple'), () => { form.reset(); for (const s of selects) for (const o of of(s)) set.delete(o); },
+            () => { const s = pick(selects); s.innerHTML = '<option value=v1>a<option value=v2 selected>b<option value=v3>c'; },
+          ];
+          for (; run < 3000; run++) {
+            for (let k = 1 + rand(6); k > 0; k--) pick(rand(5) ? writes : changes)();
+            for (const [i, s] of selects.entries()) {
+              const options = of(s), last = options.map(raw).lastIndexOf(true);
+              const want = options.map((o, i) => (s.multiple ? raw(o) : i === last)), got = options.map(o => o.selected);
+              if (String(got) !== String(want)) return [run, 'selected', String(got), String(want)];
+              if (options.length !== lists[i].length || options.some((o, k) => o !== lists[i][k])) return [run, 'options'];
+              if (options.some((o, k) => o.matches(':checked') !== want[k])) return [run, ':checked'];
+              seen += want.filter(v => v).length;
+              if (options.length > 12) s.length = 3;
+            }
+          }
+          return [run, seen > 3000];
+        }""", "writes", timeout_ms=30000)
+        self.assertEqual(out["value"], [3000, True])
+
     def test_select_states_restyle(self):
         """After any run of changes to selects and their options, the styles of :checked, :invalid and
         :valid are those of what matches now: old states are recorded once per restyle (task 3f2d6)."""

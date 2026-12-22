@@ -6292,6 +6292,12 @@
   const defaultPicks = share("selectDefaultPicks", () => new WeakMap());
   // the option last found selected in a single select: while it is, the select has no default pick
   const lastSelected = new WeakMap();
+  // the DOM generation at which a select was found to have no default pick (all options disabled)
+  const noDefaultPick = new WeakMap();
+  // { option, generation } for a select: script has set the selectedness of all its options, to false
+  // of all but `option` (null: of all). It holds while the tree and the attributes are those of
+  // `generation` (__mrtRefresh(5)). Shared, as another window's setter may be called on the select.
+  const onlySelected = share("selectOnlySelected", () => new WeakMap());
   const rawSelected = o => (optionSelectedSet.has(o) ? optionSelectedSet.get(o) : o.hasAttribute("selected"));
   // (each also written to the arena's form state)
   const setRawSelected = (o, v) => { optionSelectedSet.set(o, v); setFormState(o, FORM_SELECTED_SET | FORM_SELECTED, FORM_SELECTED_SET | (v ? FORM_SELECTED : 0)); };
@@ -6302,6 +6308,7 @@
   controlResets.select = select => {
     for (const o of selectOptions(select)) { optionSelectedSet.delete(o); setFormState(o, FORM_SELECTED_SET | FORM_SELECTED, 0); }
     setSelectNone(select, false);
+    onlySelected.delete(select);
     const pick = defaultPicks.get(select);
     if (pick) { setFormState(pick, FORM_DEFAULT_PICK, 0); defaultPicks.delete(select); }
   };
@@ -6340,7 +6347,8 @@
     const last = lastSelected.get(select);
     if (last && rawSelected(last) && nearestSelect(last) === select) return;
     if (select.hasAttribute("multiple") || selectNone.has(select) || displaySize(select) !== 1) return;
-    selectedness(select);
+    if (noDefaultPick.get(select) === domGeneration(1)) return;
+    if (!selectedness(select).includes(true)) noDefaultPick.set(select, domGeneration(1));
   };
   // One option's selectedness, with the default pick remembered: what selectedness(select) has for
   // it. A page reads this for each option in turn (React's select updates), so the other options are
@@ -6354,13 +6362,22 @@
     const options = selectOptions(select);
     return selectedness(select, options)[options.indexOf(option)];
   };
-  // SetSelectedIndexInternal: every option unselected, then the one at index selected; an index
-  // out of range leaves none
+  // Every option of the select unselected, then `option` selected (null for none).
+  //
+  // A page may select one option after another, so the options are gone through only when onlySelected
+  // does not say which one can be selected now.
+  const selectOnly = (select, option) => {
+    const generation = domGeneration(5), only = onlySelected.get(select);
+    if (!only || only.generation !== generation) for (const o of selectOptions(select)) setRawSelected(o, false);
+    else if (only.option && only.option !== option) setRawSelected(only.option, false);
+    if (option) { setRawSelected(option, true); lastSelected.set(select, option); }
+    onlySelected.set(select, { option, generation });
+  };
+  // SetSelectedIndexInternal: only the option at index selected; an index out of range leaves none
   const setSelectedIndex = (select, index) => {
-    const options = selectOptions(select);
-    for (const o of options) setRawSelected(o, false);
-    if (index >= 0 && index < options.length) { setRawSelected(options[index], true); setSelectNone(select, false); }
-    else setSelectNone(select, true);
+    const option = index >= 0 ? optionAtIndex(select, index) : null;
+    selectOnly(select, option);
+    setSelectNone(select, !option);
   };
   if (!isWorker) {
     // (native stand-ins over the piece "forms-options": native_html.h, task bd9f6)
@@ -6448,8 +6465,12 @@
       def("HTMLOptionElement", "selected", function () { return optionSelected(this); }, function (v) {
             v = !!v;
             const select = nearestSelect(this);
-            if (select && v && !select.hasAttribute("multiple")) for (const o of selectOptions(select)) setRawSelected(o, false);
-            setRawSelected(this, v);
+            if (select && v && !select.hasAttribute("multiple")) selectOnly(select, this);
+            else {
+              setRawSelected(this, v);
+              // (another option of a multiple select, which selectedIndex may have left with one)
+              if (select && v) onlySelected.delete(select);
+            }
             if (select) setSelectNone(select, false);
           });
       def("HTMLOptionElement", "index", function () { return optionIndex(this); });
