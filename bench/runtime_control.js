@@ -1769,6 +1769,8 @@
     saved.offset = offset;
     saved.doc = run.doc;
     saved.frame = run.frame;
+    saved.tail = run.tail;
+    saved.heading = run.textHeading;
     const id = "c-" + toStr(++cursorNext);
     cursors[id] = saved;
     push(cursorOrder, id);
@@ -1791,20 +1793,26 @@
     run.size += json.length + 1;
     run.count++;
   }
-  // the text gathered so far as an item, at a block's edge or before another item
-  function flushText(run) {
-    const text = run.text;
+  // the text gathered so far as an item, at a block's edge or before another item. `cut`: the call
+  // is full, so the text keeps its end as it is and run.tail holds its last character; a later call
+  // that goes on in the same text marks its item "continued", to be appended to that one as it is.
+  function flushText(run, cut) {
+    const text = run.text, tail = run.tail;
     run.text = "";
+    // (a cut before this call gathered anything leaves the earlier cut's tail)
+    if (cut) { if (text) run.tail = call(charCodeAt, text, text.length - 1); }
+    else run.tail = 0;
     if (!text) return;
     let end = text.length;
-    while (end > 0 && isSpace(call(charCodeAt, text, end - 1))) end--;
+    if (!cut) while (end > 0 && isSpace(call(charCodeAt, text, end - 1))) end--;
     if (end === 0) return;
-    emit(run, '{"type":"text"' + (run.textHeading ? member("heading", run.textHeading) : "") + member("text", sliceOf(text, 0, end)) + "}");
+    emit(run, '{"type":"text"' + (run.textHeading ? member("heading", run.textHeading) : "") + member("text", sliceOf(text, 0, end)) +
+      flag("continued", tail !== 0) + "}");
   }
   // Characters of a text node from `offset`, as rendered: white space collapsed unless `pre`. Returns
   // the offset it stopped at: the node's end, or where `room` characters were taken.
   function takeText(run, data, offset, pre, room) {
-    let i = offset, from = -1, out = "", last = run.text ? call(charCodeAt, run.text, run.text.length - 1) : 32;
+    let i = offset, from = -1, out = "", last = run.text ? call(charCodeAt, run.text, run.text.length - 1) : run.tail || 32;
     while (i < data.length && i - offset < room) {
       const c = call(charCodeAt, data, i);
       if (pre || !isSpace(c)) { if (from < 0) from = i; last = c; i++; continue; }
@@ -1828,7 +1836,7 @@
     if (type !== 1) return null;
     const name = tag(n);
     if (hiddenByDetails(at.parent, n)) return null;
-    if (name === "br") { if (!at.ctx.quiet && run.text) run.text += "\n"; return null; }
+    if (name === "br") { if (!at.ctx.quiet && (run.text || run.tail)) run.text += "\n"; return null; }
     const display = css(n, "display");
     if (display === "none") return null;
     const shown = css(n, "visibility") === "visible", inline = isInline(display);
@@ -1865,10 +1873,10 @@
       const at = stack[stack.length - 1], n = at.kid;
       if (n === null) { if (at.block) flushText(run); stack.length--; continue; }
       const full = run.size + run.text.length >= run.maxChars || run.refs >= READ_REFS || (steps % 16 === 0 && wallNow() > end);
-      if (full && (run.count || run.text || steps > 1)) { flushText(run); return saveCursor(run, offset); }
+      if (full && (run.count || run.text || steps > 1)) { flushText(run, true); return saveCursor(run, offset); }
       if (call(prim.nodeType, n) === 3 || call(prim.nodeType, n) === 4) {
         if (at.shown && !at.ctx.quiet && !hiddenByDetails(at.parent, n)) {
-          if (run.text && run.textHeading !== at.ctx.heading) flushText(run);
+          if ((run.text || run.tail) && run.textHeading !== at.ctx.heading) flushText(run);
           run.textHeading = at.ctx.heading;
           if (at.pre === undefined) at.pre = at.element !== null && isPre(at.element);
           const data = call(prim.data, n), room = run.maxChars - run.size - run.text.length;
@@ -1891,7 +1899,7 @@
   function read(request) {
     const end = wallNow() + READ_MS;
     const run = create(null);
-    run.items = ""; run.size = 0; run.count = 0; run.refs = 0; run.text = ""; run.textHeading = 0;
+    run.items = ""; run.size = 0; run.count = 0; run.refs = 0; run.text = ""; run.textHeading = 0; run.tail = 0;
     run.labelRoots = newList();
     run.maxChars = request.maxChars;
     try {
@@ -1909,6 +1917,9 @@
         run.doc = saved.doc;
         run.frame = saved.frame;
         offset = saved.offset;
+        run.tail = saved.tail;
+        // (the heading the cut text had: the walk compares the next text node's against it)
+        run.textHeading = saved.heading;
       } else {
         run.frame = null;
         run.doc = ownDocument;

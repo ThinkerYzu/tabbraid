@@ -183,7 +183,7 @@ Every page tool takes `runtime_id`, `frame_id` (default `main`) and the frame's 
 
 | `type` | Members |
 |---|---|
-| `text` | `text`, and `heading` (its level) in a heading. White space is collapsed except in preformatted text; a `<br>` is a line break |
+| `text` | `text`, and `heading` (its level) in a heading. White space is collapsed except in preformatted text; a `<br>` is a line break. `continued` marks the rest of a text the previous part cut ([long pages](#long-pages)) |
 | `link` | `text`, `href` (absolute, but as written in an `about:srcdoc` frame without a `<base>`), `heading` when the link is in a heading or holds one |
 | `button` | `text`, `heading`, `disabled`. Includes `<summary>` and elements with a button, tab, menu item or option role |
 | `field` | `field` (the input's type, or `select`, `textarea`, `contenteditable`, or a role: `checkbox`, `radio`, `switch`), `label`, `name`, `placeholder`, `autocomplete`, `required`, `disabled`, `readonly`, then its value: `value`; `checked` for a checkbox, radio or switch; `options` (and `multiple`) for a select; nothing for a file input |
@@ -199,6 +199,8 @@ Members that do not apply are left out; `required` is always there for a field, 
 #### Long pages
 
 A call stops at `max_chars`, at 500 references, or after about 0.3 s, and then has `has_more: true` and a `next_cursor`. Repeat the call with that `cursor` until `has_more` is false. An answer can have few or no items and still have more to come. The page may change between calls. A cursor fails with `stale_cursor` when its place has left the document, when the document was replaced, or once eight newer cursors exist: start again without one.
+
+A part can end in the middle of a text, even in the middle of a word. The next part's text item then has `"continued": true`: append its `text` to the previous part's last `text` item as it is, adding no space.
 
 #### Child frames
 

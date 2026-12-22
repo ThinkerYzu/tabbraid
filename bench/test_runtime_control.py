@@ -1740,6 +1740,19 @@ class Read(Service):
         return items, calls
 
     @staticmethod
+    def joined(items):
+        """Text items' texts, each "continued" one appended to the text before it"""
+        texts = []
+        for item in items:
+            if item["type"] != "text":
+                continue
+            if item.get("continued"):
+                texts[-1] += item["text"]
+            else:
+                texts.append(item["text"])
+        return texts
+
+    @staticmethod
     def plain(items):
         """The items without their references"""
         return [{k: v for k, v in item.items() if k not in ("node_ref", "frame_ref")} for item in items]
@@ -1850,6 +1863,22 @@ class Read(Service):
             self.done(info, "page.click", f"c{n}", target={"node_ref": next(i for i in items if i.get("text") == text)["node_ref"]})
         self.assertEqual(self.value(info, "() => log", "r")["value"], ["Go now", "the\n   docs"])
 
+    def test_text_cut_between_parts(self):
+        """Where a part ends inside a text, between words or in one, the next part's "continued"
+        item appends to it exactly: spaces, line breaks, headings and preformatted text"""
+        info = self.open("long.html")
+        self.value(info, "() => { const words = n => Array.from({length: n}, (_, i) => 'w'.repeat(1 + i % 7)).join(' '); "
+                         "document.body.innerHTML = '<h2>' + words(300) + '</h2><p>' + words(200) + ' <b>bold</b> <i> </i>' + words(100) "
+                         "+ '<br>' + words(100) + '</p><p>next</p><pre>' + ('a  b\\n\\n').repeat(400) + 'end</pre><div>' + 'x '.repeat(900) "
+                         "+ '</div>'; }", "cut")
+        whole = self.joined(self.read_all(info, max_chars=200000)[0])
+        self.assertEqual([len(t) > 3 for t in whole], [True, True, True, True, True])
+        for max_chars in range(500, 532):
+            items, calls = self.read_all(info, max_chars=max_chars)
+            self.assertGreater(calls, 5)
+            self.assertTrue(any(i.get("continued") for i in items))
+            self.assertEqual(self.joined(items), whole, max_chars)
+
     def test_long_page_and_cursors(self):
         info = self.open("long.html")
         whole, calls = self.read_all(info, max_chars=200000)
@@ -1867,7 +1896,7 @@ class Read(Service):
         self.assertEqual([i["href"] for i in links], [i["href"] for i in whole if i["type"] == "link"])
         after = parts[parts.index(links[-1]) + 1:]
         self.assertEqual(after[0]["text"], "tail 699")
-        self.assertEqual("".join(i["text"] for i in after[1:]).replace(" ", ""), big.replace(" ", ""))
+        self.assertEqual(self.joined(after)[1], big.rstrip())
         # (a call gives at most 500 references of the 1024 kept: those of the latest are good)
         last = self.read(info, cursor=self.read(info, max_chars=200000)["next_cursor"], max_chars=200000)["items"]
         for n, item in enumerate(i for i in (last[0], last[-3]) if i["type"] == "link"):
