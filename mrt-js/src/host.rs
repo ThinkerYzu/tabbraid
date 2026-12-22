@@ -45,8 +45,11 @@ pub struct Host {
     /// Bumped by every change of the DOM; a document's boxes are for one generation.
     generation: u64,
     /// How many of those changes were only of a control's form state (`mrt_dom_set_form_state`), which
-    /// no live list's members depend on (`members_generation`).
+    /// only selectedOptions' members depend on (`members_generation`).
     form_state_changes: u64,
+    /// How many were only of an element's attribute, which a list of the tree's nodes does not depend
+    /// on (`tree_generation`).
+    attribute_changes: u64,
     pub flushes: usize,
     /// Layout reads answered with the boxes of an older DOM because `max_flushes` was used up.
     pub stale_reads: usize,
@@ -335,6 +338,7 @@ impl Host {
             echo_console: false,
             generation: 0,
             form_state_changes: 0,
+            attribute_changes: 0,
             flushes: 0,
             stale_reads: 0,
             max_flushes: usize::MAX,
@@ -768,6 +772,12 @@ impl Host {
         self.generation += 1;
     }
 
+    /// A change of one attribute of an element, and of nothing else in the tree.
+    fn attribute_written(&mut self) {
+        self.changed();
+        self.attribute_changes += 1;
+    }
+
     /// A connected node is about to leave its parent: what the frames need to know of the DOM then
     /// (mrt_layout::RemovedContent).
     fn frame_will_be_removed(&mut self, child: NodeId) {
@@ -1041,6 +1051,12 @@ impl Host {
     /// state changes, so a script that selects each of a select's options keeps its list of them.
     pub fn members_generation(&self) -> u64 {
         self.generation - self.form_state_changes
+    }
+
+    /// The generation of the tree alone: it also stays the same when an attribute is written, so a
+    /// script that disables each of a select's options keeps its list of them.
+    pub fn tree_generation(&self) -> u64 {
+        self.members_generation() - self.attribute_changes
     }
 
     /// The layout phase of a refresh tick for the frames: every document that has a frame document of
@@ -2607,7 +2623,7 @@ extern "C" fn mrt_dom_set_attr(h: *mut c_void, id: u32, name: *const c_char, nam
         h.restyle(id, |r, _| r.attribute_changed(id, name));
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
-        h.changed();
+        h.attribute_written();
     }
 }
 
@@ -2624,7 +2640,7 @@ extern "C" fn mrt_dom_remove_attr(h: *mut c_void, id: u32, name: *const c_char, 
         h.restyle(id, |r, _| r.attribute_changed(id, name));
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
-        h.changed();
+        h.attribute_written();
     }
 }
 
@@ -2642,6 +2658,10 @@ fn disabled_will_change(h: &mut Host, id: NodeId, local: &str) {
         affected.extend(h.dom.shadow_including_descendants(id).into_iter().skip(1).filter(|&d| h.dom.disabled_state(d).is_some()));
     }
     for e in affected {
+        // (an option's state can cost a walk of its select, and is often recorded already)
+        if !h.restyle_log(e).is_some_and(|r| r.wants_state(e)) {
+            continue;
+        }
         let bits = element_state_bits(&h.dom, e);
         h.restyle(e, |r, _| r.state_will_change(e, bits));
     }
@@ -2794,7 +2814,7 @@ extern "C" fn mrt_dom_set_attr_ns(
     }
     h.restyle(id, |r, _| r.attribute_changed(id, local));
     h.mirror_touch(id);
-    h.changed();
+    h.attribute_written();
     1
 }
 
@@ -2821,7 +2841,7 @@ extern "C" fn mrt_dom_remove_attr_ns(h: *mut c_void, id: u32, ns: *const c_char,
     }
     h.restyle(id, |r, _| r.attribute_changed(id, local));
     h.mirror_touch(id);
-    h.changed();
+    h.attribute_written();
     1
 }
 
@@ -4274,8 +4294,8 @@ extern "C" fn mrt_dom_viewport(h: *mut c_void, doc: u32, out: *mut i32) -> i32 {
 /// The refresh tick's state for the frames: `op` 0 whether a resize is pending, 1 the DOM's generation,
 /// 2 flush the documents that have frames (Host::flush_frame_parents), 3 take the documents whose size
 /// changed into `out` (at most `max`; returns how many), 4 give the new frame documents their first
-/// size (Host::settle_first_sizes), 5 the generation of the live lists' members
-/// (Host::members_generation).
+/// size (Host::settle_first_sizes), 5 the generation of the tree and its attributes
+/// (Host::members_generation), 6 that of the tree alone (Host::tree_generation).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize) -> f64 {
     let h = unsafe { host(h) };
@@ -4297,6 +4317,7 @@ extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize
             0.0
         }
         5 => h.members_generation() as f64,
+        6 => h.tree_generation() as f64,
         _ => 0.0,
     }
 }

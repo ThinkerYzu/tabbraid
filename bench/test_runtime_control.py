@@ -1325,6 +1325,96 @@ class Evaluate(Service):
         }""", "writes", timeout_ms=30000)
         self.assertEqual(out["value"], [3000, True])
 
+    def test_writing_an_attribute_of_each_member(self):
+        """An attribute written on each of 2400 members of a live list of the tree, and selectedOptions
+        read to its end, well inside one turn (1 s): the time grew with the square of their number, as
+        each write had the list read again (task 19c07)."""
+        info = self.open()
+        options = "<select multiple>${list('option')}</select>"
+        for i, (kind, html, members, step) in enumerate([
+            ("options, disabled", options, "root.options", "e.disabled = true"),
+            ("options, defaultSelected", options, "root.options", "e.defaultSelected = true"),
+            ("selectedOptions", "<select multiple>${list('option selected')}</select>", "root.selectedOptions", "e.value"),
+            ("datalist", "<datalist>${list('option')}</datalist>", "root.options", "e.disabled = true"),
+            ("childNodes", "<div>${list('i')}</div>", "root.childNodes", "e.title = 'a'"),
+            ("children", "<div>${list('i')}</div>", "root.children", "e.className = 'a'"),
+            ("getElementsByTagName", "<div>${list('i')}</div>", "root.getElementsByTagName('i')", "e.id = 'a'"),
+            ("rows", "<table><tbody>${list('tr')}</tbody></table>", "root.rows", "e.hidden = true"),
+        ]):
+            with self.subTest(kind):
+                out = self.value(info, """() => {
+                  const n = 2400, list = tag => `<${tag}></${tag.split(' ')[0]}>`.repeat(n), box = document.createElement('div');
+                  box.innerHTML = `%s`; document.body.append(box); box.offsetWidth;
+                  const root = box.firstChild, t = performance.now();
+                  let steps = 0;
+                  for (const e of %s) { %s; steps++; }
+                  const ms = performance.now() - t;
+                  box.remove();
+                  return [steps, ms];
+                }""" % (html, members, step), f"each{i}")
+                self.assertEqual(out["value"][0], 2400)
+                self.assertLess(out["value"][1], 500)
+
+    def test_held_lists_agree(self):
+        """After any run of changes to the tree, attributes and selectedness, live lists held from the
+        start have what a new walk of the tree finds, whatever each list's members depend on; and a
+        default pick is remembered by a read of selectedOptions (task 19c07)."""
+        out = self.value(self.open(), """() => {
+          let seed = 11, run = 0, seen = 0;
+          const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n), pick = l => l[rand(l.length)];
+          const box = document.createElement('div');
+          box.innerHTML = '<form id=f><select></select><select multiple></select><div></div></form><datalist></datalist><table></table>';
+          document.body.append(box);
+          const form = box.firstChild, [one, many, div] = form.children, data = box.children[1], table = box.children[2];
+          const walk = (root, test) => { const out = [], go = n => { for (let c = n.firstChild; c; c = c.nextSibling) { if (test(c)) out.push(c); go(c); } }; go(root); return out; };
+          const tag = (...t) => n => n.nodeType === 1 && t.includes(n.localName);
+          const kids = (root, test) => walk(root, n => n.parentNode === root && test(n));
+          const lists = {
+            childNodes: [div.childNodes, () => kids(div, () => true)], children: [div.children, () => kids(div, n => n.nodeType === 1)],
+            tag: [box.getElementsByTagName('input'), () => walk(box, tag('input'))], ns: [box.getElementsByTagNameNS('*', 'option'), () => walk(box, tag('option'))],
+            class: [box.getElementsByClassName('a'), () => walk(box, n => n.nodeType === 1 && n.classList.contains('a'))],
+            name: [document.getElementsByName('a'), () => walk(document, n => n.nodeType === 1 && n.getAttribute('name') === 'a')],
+            links: [document.links, () => walk(document, n => tag('a')(n) && n.hasAttribute('href'))],
+            elements: [form.elements, () => walk(box, n => tag('input', 'select')(n) && n.type !== 'image' && (n.hasAttribute('form') ? n.getAttribute('form') === 'f' : form.contains(n)))],
+            labels: [one.labels, () => walk(box, n => tag('label')(n) && n.htmlFor === 'one' && one.id === 'one')],
+            options: [one.options, () => walk(one, tag('option'))], many: [many.options, () => walk(many, tag('option'))],
+            selected: [one.selectedOptions, () => walk(one, tag('option')).filter(o => o.selected)],
+            selectedMany: [many.selectedOptions, () => walk(many, tag('option')).filter(o => o.selected)],
+            datalist: [data.options, () => walk(data, tag('option'))], tBodies: [table.tBodies, () => kids(table, tag('tbody'))],
+            rows: [table.rows, () => ['thead', 'tbody', 'tfoot'].flatMap(t => kids(table, tag(t)).flatMap(b => kids(b, tag('tr'))))],
+          };
+          const make = t => document.createElement(t), any = () => pick(walk(box, n => n.nodeType === 1 && n !== form && n.parentNode !== form && n.parentNode !== box) ) || div;
+          const flip = (e, name, value) => (e.hasAttribute(name) ? e.removeAttribute(name) : e.setAttribute(name, value));
+          const opt = () => pick(walk(box, tag('option')));
+          const changes = [
+            () => pick([one, many, data]).append(make('option')), () => pick([one, many]).prepend(make('option')), () => { const o = opt(); if (o) o.remove(); },
+            () => { const o = opt(); if (o) pick([one, many, data]).append(o); }, () => div.append(pick([make('input'), 'text', make('a'), make('label')])),
+            () => { if (div.firstChild) div.firstChild.remove(); }, () => table.append(make(pick(['tbody', 'thead', 'tfoot']))),
+            () => { if (table.firstChild) table.firstChild.append(make('tr')); }, () => { if (table.rows[0]) table.rows[0].remove(); },
+            () => { if (table.children.length > 4) table.firstChild.remove(); }, () => { if (rand(4) === 0) one.innerHTML = '<option>a<option selected>b<option>c'; },
+          ], writes = [
+            () => flip(any(), 'class', 'a'), () => flip(any(), 'name', 'a'), () => flip(any(), 'href', '#'), () => flip(any(), 'form', pick(['f', 'g'])),
+            () => flip(any(), 'for', 'one'), () => flip(one, 'id', 'one'), () => flip(any(), 'type', 'image'), () => flip(any(), 'disabled', ''),
+            () => { const o = opt(); if (o) flip(o, 'selected', ''); }, () => { const o = opt(); if (o) o.selected = !rand(3); },
+            () => { const o = opt(); if (o) o.disabled = !o.disabled; }, () => { one.selectedIndex = rand(5) - 1; }, () => flip(one, 'multiple', ''),
+            () => { const o = opt(); if (o) o.setAttributeNS(null, 'selected', ''); }, () => { const o = opt(); if (o) o.removeAttributeNS(null, 'selected'); }, () => form.reset(),
+          ];
+          for (; run < 1500; run++) {
+            for (let k = 1 + rand(4); k > 0; k--) pick(rand(3) ? writes : changes)();
+            for (const [name, [list, fresh]] of Object.entries(lists)) {
+              const got = [...list], want = fresh();
+              if (got.length !== want.length || got.some((n, i) => n !== want[i])) return [run, name, got.length, want.length];
+              if (list.length !== want.length || list[want.length - 1] !== want[want.length - 1]) return [run, name, 'length'];
+              seen += got.length > 0;
+            }
+          }
+          box.innerHTML = '<select><option>a<option>b</select>';
+          const s = box.firstChild, chosen = s.selectedOptions, first = chosen[0];
+          s.prepend(make('option'));
+          return [run, seen > 10000, chosen.length === 1 && chosen[0] === first && first.text === 'a'];
+        }""", "held", timeout_ms=60000)
+        self.assertEqual(out["value"], [1500, True, True])
+
     def test_select_states_restyle(self):
         """After any run of changes to selects and their options, the styles of :checked, :invalid and
         :valid are those of what matches now: old states are recorded once per restyle (task 3f2d6)."""

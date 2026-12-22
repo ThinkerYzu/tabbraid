@@ -9,7 +9,7 @@
 //
 // - the arena, walked in C++ (childNodes, children, getElementsByTagName/NS/ClassName/Name, the
 //   document's forms, images, links, scripts, embeds, plugins and anchors); the member ids are kept
-//   with the generation they were read at (__mrtRefresh(5)), and read again only when it moved;
+//   with the generation they were read at (ListDepends), and read again only when it moved;
 // - a static array (querySelectorAll, MutationRecord's addedNodes and removedNodes, an Attr's
 //   childNodes);
 // - a JS query (bridge.js's liveList, the adapter for the lists whose code other stages own: a
@@ -28,15 +28,20 @@ static bool IsValueKind(ListKind k) { return k == LK_STATIC || k == LK_QUERY || 
 // lists: an array); the query and its named getter, supported names and indexed setter (functions).
 enum ListSlot { LS_STATE, LS_ROOT, LS_ITEMS, LS_QUERY, LS_NAMED, LS_NAMES, LS_SETTER, LS_COUNT };
 
+// What a list's members depend on, as the __mrtRefresh op that gives its generation: any change of the
+// DOM, a control's form state included (selectedOptions); the tree and its attributes; the tree alone.
+// The last keeps its members through a loop that writes an attribute of each (task 19c07).
+enum ListDepends : uint8_t { LD_NOT_KEPT = 0, LD_FORM_STATE = 1, LD_ATTRIBUTES = 5, LD_TREE = 6 };
+
 struct NativeList {
   ListKind kind;
   int iface = -1;           // the registry interface its members check (NodeList, HTMLCollection), -1 for another
   bool named = false;       // HTMLCollection's named getter (or the query's own)
-  bool cached = true;       // (a query list: whether its members may be kept until the DOM changes)
+  ListDepends depends = LD_ATTRIBUTES;  // (a query list as its maker says; else DependsOf its kind)
   bool html = true;         // (LK_TAG: whether root's document was an HTML document when the list was made)
   std::optional<std::string> ns;  // (LK_TAG_NS: the namespace, nullopt for null)
   std::string a;            // the name, local name, selector or name attribute value
-  double generation = -1;   // the MembersGeneration `ids` (or LS_ITEMS) was read at; -1: never
+  double generation = -1;   // the ListGeneration `ids` (or LS_ITEMS) was read at; -1: never
   std::vector<uint32_t> ids;
   std::string cacheKey;     // its MrtJs::lists key, "" when it has none
   std::optional<std::vector<std::string>> supported;  // (LK_TOKENS: the attribute's supported tokens, lowercase)
@@ -98,8 +103,21 @@ static JSObject* ListObject(JS::HandleValue v) {
   return obj && IsNativeListClass(JS::GetClass(obj)) ? obj : nullptr;
 }
 
-// (the lists' own generation: a control's form state, which no list's members depend on, does not move it)
-static double MembersGeneration() { return mrt_dom_refresh(tJs->host, 5, nullptr, 0); }
+static ListDepends DependsOf(const NativeList* st) {
+  switch (st->kind) {
+    case LK_CHILD_NODES:
+    case LK_CHILDREN:
+    case LK_TAG:
+    case LK_TAG_NS: return LD_TREE;
+    default: return st->depends;
+  }
+}
+// The generation of what the list's members depend on: they are current while it stays the same. A
+// list that is not kept (its members depend on state outside the DOM) has NaN, equal to none.
+static double ListGeneration(const NativeList* st) {
+  ListDepends d = DependsOf(st);
+  return d == LD_NOT_KEPT ? std::nan("") : mrt_dom_refresh(tJs->host, d, nullptr, 0);
+}
 
 // ---- the members ----
 
@@ -295,7 +313,7 @@ static bool ListItemsArray(JSContext* cx, JS::HandleValue v, JS::MutableHandleOb
 static bool ListRefresh(JSContext* cx, JS::HandleObject list) {
   NativeList* st = ListState(list);
   if (st->kind == LK_STATIC) return true;
-  double g = MembersGeneration();
+  double g = ListGeneration(st);
   if (st->kind == LK_TOKENS) {
     if (st->generation == g) return true;
     // DOMTokenList's token set: the attribute's value split on ASCII whitespace, each token once
@@ -324,7 +342,7 @@ static bool ListRefresh(JSContext* cx, JS::HandleObject list) {
     }
     return true;
   }
-  if (st->cached && st->generation == g) return true;
+  if (st->generation == g) return true;
   JSAutoRealm ar(cx, list);
   JS::RootedValue fn(cx, js::GetProxyReservedSlot(list, LS_QUERY)), result(cx);
   if (!JS_CallFunctionValue(cx, nullptr, fn, JS::HandleValueArray::empty(), &result)) return false;
@@ -332,7 +350,7 @@ static bool ListRefresh(JSContext* cx, JS::HandleObject list) {
   if (!ListItemsArray(cx, result, &items)) return false;
   js::SetProxyReservedSlot(list, LS_ITEMS, JS::ObjectValue(*items));
   // (a query that changed the DOM is read again next time, as the JS did: the generation before it)
-  ListState(list)->generation = st->cached ? g : -1;
+  ListState(list)->generation = g;
   return true;
 }
 
@@ -890,10 +908,11 @@ NATIVE(Document_getElementsByName) {
 
 // ---- bridge.js's adapters (__mrtList, deleted from the window once taken) ----
 //
-// __mrtList(op, ...): 0 (iface, proto, query, named, names, setter, cached, node, key): a query list,
+// __mrtList(op, ...): 0 (iface, proto, query, named, names, setter, depends, node, key): a query list,
 //   (named, names, setter: functions or null; named(items, name) undefined when none, names(items) an array)
 //   the one node `node` has for `key` when it is alive (node null: none kept); iface 0 NodeList,
-//   1 HTMLCollection, -1 neither (StyleSheetList); proto null for the interface's own;
+//   1 HTMLCollection, -1 neither (StyleSheetList); proto null for the interface's own; depends a
+//   ListDepends;
 // 1 (iface, proto, items): a static list of a copy of `items`;
 // 2 (value): the members of a list as a new array, undefined when `value` is not one;
 // 3 (node, key): node's list `key` when it is alive, else undefined.
@@ -929,7 +948,11 @@ NATIVE(Global_mrtList) {
       st->kind = LK_QUERY;
       st->iface = ifaceOf(args.get(1));
       st->named = ListIfaceIs(st->iface, IFACE_HTML_COLLECTION);
-      st->cached = JS::ToBoolean(args.get(7));
+      int depends = args.get(7).isInt32() ? args[7].toInt32() : -1;
+      if (depends != LD_NOT_KEPT && depends != LD_FORM_STATE && depends != LD_ATTRIBUTES && depends != LD_TREE) {
+        return ThrowTypeError(cx, "__mrtList: depends");
+      }
+      st->depends = ListDepends(depends);
       JS::RootedObject proto(cx, args.get(2).isObject() ? &args[2].toObject() : nullptr);
       JS::RootedObject list(cx, NewNativeList(cx, global, std::move(st), proto, JS::UndefinedHandleValue));
       if (!list) return false;
@@ -1118,7 +1141,7 @@ static bool Options_get(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (!kIndex) {
     JS::RootedObject list(cx, ThisList(args));
     NativeList* st = ListState(list);
-    if (st->cached && st->generation == MembersGeneration()) {
+    if (st->generation == ListGeneration(st)) {
       uint32_t n;
       if (!ListLength(cx, list, &n)) return false;
       args.rval().setNumber(n);

@@ -4513,17 +4513,19 @@
     return out;
   };
   // A live list of interface C (NodeList, HTMLCollection or a JS subclass of one, StyleSheetList)
-  // whose members `query` gives (an array or a list). `cached: false` for a list whose membership
-  // depends on state outside the DOM (selectedOptions: script-set selectedness; styleSheets);
+  // whose members `query` gives (an array or a list), kept until what they depend on changes:
+  // the tree and its attributes, or as `depends` says (native_lists.h's ListDepends: LIST_NOT_KEPT for
+  // state outside the DOM, LIST_FORM_STATE for selectedness too, LIST_TREE for the tree alone);
   // `named(items, key)` the named getter (undefined for none) and `names(items)` its names, an
   // HTMLCollection's by default; `indexedSetter(i, v)` HTMLOptionsCollection's; `same: [node, key]`
   // the node's one list for `key` ([SameObject]: the C++ layer keeps it while the page holds it or put
   // state on it, GAPS A24), found again when it is alive.
-  const liveList = (C, query, { named = null, names = null, cached = true, indexedSetter = null, same = null } = {}) => {
+  const liveList = (C, query, { named = null, names = null, depends = LIST_ATTRIBUTES, indexedSetter = null, same = null } = {}) => {
     // (the C++ layer's list interfaces by name, with their own prototypes; StyleSheetList with its)
     const native = C === NodeList || C === HTMLCollection || LIST_INTERFACES.includes(C.name) && global[C.name] === C;
-    return listNative(0, native ? C.name : -1, native ? null : C.prototype, query, named, names, indexedSetter, cached, same ? same[0] : null, same ? same[1] : "");
+    return listNative(0, native ? C.name : -1, native ? null : C.prototype, query, named, names, indexedSetter, depends, same ? same[0] : null, same ? same[1] : "");
   };
+  const LIST_NOT_KEPT = 0, LIST_FORM_STATE = 1, LIST_ATTRIBUTES = 5, LIST_TREE = 6;
   const LIST_INTERFACES = ["HTMLFormControlsCollection", "RadioNodeList", "HTMLOptionsCollection"];
   // node's list `key` when it has one alive ([SameObject])
   const sameList = (node, key) => listNative(3, node, key);
@@ -4954,7 +4956,7 @@
       def("HTMLTableElement", "tHead", function () { return firstChildTagged(this, "thead"); }, function (v) { setSection(this, "thead", v, firstNotCaptionOrColgroup); });
       def("HTMLTableElement", "tFoot", function () { return firstChildTagged(this, "tfoot"); }, function (v) { setSection(this, "tfoot", v, () => null); });
       // [SameObject] live collections (B11)
-      const liveOf = (el, key, query) => sameObject(el, key, () => liveList(HTMLCollection, () => query(el)));
+      const liveOf = (el, key, query) => sameObject(el, key, () => liveList(HTMLCollection, () => query(el), { depends: LIST_TREE }));
       def("HTMLTableElement", "tBodies", function () { return liveOf(this, "tBodies", t => childrenTagged(t, "tbody")); });
       def("HTMLTableElement", "rows", function () { return liveOf(this, "rows", tableRows); });
       // (the table's own elements, made as Gecko makes them, without the page's DOM methods: B449)
@@ -6480,7 +6482,7 @@
             if (!(select instanceof HTMLSelectElement)) throw new TypeError("'get options' called on an object that does not implement interface HTMLSelectElement.");
             // (kept for the select, whose members its own forward to: native_lists.h)
             return liveList(HTMLOptionsCollection, () => selectOptions(select),
-              { indexedSetter: (i, v) => optionAt(select, i, v, "HTMLOptionsCollection"), same: [select, "options"] });
+              { depends: LIST_TREE, indexedSetter: (i, v) => optionAt(select, i, v, "HTMLOptionsCollection"), same: [select, "options"] });
           });
       def("HTMLSelectElement", "length", function () { return optionCount(this); }, ceReactions(function (v) {
             const length = Number(v) >>> 0, options = selectOptions(this);
@@ -6504,7 +6506,7 @@
             return sameObject(select, "selectedOptions", () => liveList(HTMLCollection, () => {
               const options = selectOptions(select), selected = selectedness(select, options);
               return options.filter((_, i) => selected[i]);
-            }, { cached: false }));
+            }, { depends: LIST_FORM_STATE }));
           });
       defM("HTMLSelectElement", "item", function (index) { return optionAtIndex(this, Number(index) >>> 0); });
       defM("HTMLSelectElement", "namedItem", function (name) {
@@ -6531,7 +6533,7 @@
       def("HTMLDataListElement", "options", function () {
             const list = this;
             if (!(list instanceof HTMLDataListElement)) throw new TypeError("'get options' called on an object that does not implement interface HTMLDataListElement.");
-            return sameObject(list, "options", () => liveList(HTMLCollection, () => reflectApply(qsaElement, list, ["option"])));
+            return sameObject(list, "options", () => liveList(HTMLCollection, () => reflectApply(qsaElement, list, ["option"]), { depends: LIST_TREE }));
           });
       // @END forms-options
     };
@@ -15446,7 +15448,7 @@
       if (els.length === 0) return undefined;
       if (els.length === 1) return els[0];
       const doc = global.document;
-      return sameObject(doc, `windowNamed\0${name}`, () => liveList(HTMLCollection, () => namedElementsNow(name), { cached: false }));
+      return sameObject(doc, `windowNamed\0${name}`, () => liveList(HTMLCollection, () => namedElementsNow(name), { depends: LIST_NOT_KEPT }));
     };
     // The named property visibility algorithm (Web IDL #dfn-named-property-visibility) with the
     // value: undefined when the name is hidden or not supported.
