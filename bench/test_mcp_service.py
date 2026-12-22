@@ -306,6 +306,13 @@ class Endpoint(Driver):
                 self.assertEqual((out["items"][2]["value"], out["items"][4]["filled"]), ("me@example.com", True))
                 self.assertNotIn("SECRET", json.dumps(out))
                 await self.ok(client, "page.click", **where, operation_id=self.op(), target={"node_ref": items[5]["node_ref"]})
+                # a field in a frame that shares the page's runtime, by the page's own ids
+                await self.evaluate(client, info, doc, "() => new Promise(done => { const f = document.createElement('iframe'); f.onload = () => done(true); "
+                                                       "f.srcdoc = '<!DOCTYPE html><input aria-label=\"Code\">'; document.body.append(f); })")
+                frame = next(i for i in (await self.ok(client, "page.read", **where))["items"] if i["type"] == "frame")
+                code = (await self.ok(client, "page.read", **where, frame_ref=frame["frame_ref"]))["items"][0]
+                await self.ok(client, "page.type", **where, operation_id=self.op(), target={"node_ref": code["node_ref"]}, text="123")
+                self.assertEqual((await self.ok(client, "page.read", **where, frame_ref=frame["frame_ref"]))["items"][0]["value"], "123")
                 # a long page in parts
                 await self.evaluate(client, info, doc, "() => { for (let i = 0; i < 200; i++) { const p = document.createElement('p'); "
                                                        "p.textContent = 'line ' + i; document.body.append(p); } }")

@@ -2131,6 +2131,30 @@ for (const b of r.querySelectorAll('button')) b.addEventListener('click', () => 
 <iframe name="far" src="http://127.0.0.1:@PORT@/childform.html"></iframe><p>end</p></body></html>""",
     "local.html": """<!DOCTYPE html><html><head><title>local</title></head><body><p>in local</p><input id="li" aria-label="Local field" value="x">
 <input type="password" id="lp" aria-label="Local secret"><a href="next">next</a><iframe srcdoc="<p>innermost</p>"></iframe></body></html>""",
+    # frames that share the page's runtime, two deep; every document logs its events in the page's
+    "act-frames.html": """<!DOCTYPE html><html><head><title>act</title><style>body{margin:0}</style><script>
+window.log = [];
+window.watch = (win, name) => {
+  for (const type of ['pointerdown', 'mousedown', 'click', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'focus', 'blur', 'keydown', 'input', 'submit'])
+    win.addEventListener(type, e => {
+      if (e.target.nodeType !== 1 || !e.target.id) return;
+      log.push(name + ' ' + type + ' ' + e.target.id);
+      if (type === 'click') window.at = {x: e.clientX, y: e.clientY, sx: e.screenX, sy: e.screenY, view: e.view === win, own: e instanceof win.MouseEvent, trusted: e.isTrusted};
+    }, true);
+};
+watch(window, 'top');</script></head><body>
+<input id="q" value="ab" style="display:block"><div style="height:1500px"></div>
+<iframe id="outer" src="act-outer.html" style="width:400px;height:300px;margin-left:30px;border:7px solid;padding:5px 11px"></iframe>
+<div style="height:1500px"></div></body></html>""",
+    "act-outer.html": """<!DOCTYPE html><html><head><title>outer</title><style>body{margin:0}</style><script>top.watch(window, 'outer');</script></head><body>
+<button id="ob">Outer button</button><input id="oi" aria-label="Outer field">
+<iframe id="inner" src="act-inner.html" style="width:360px;height:220px;border:3px solid;display:block"></iframe></body></html>""",
+    "act-inner.html": """<!DOCTYPE html><html><head><title>inner</title><style>body{margin:0}</style><script>top.watch(window, 'inner');</script></head><body>
+<form id="f" action="act-done.html"><input id="ii" name="v" aria-label="Inner field" value="x"><input type="email" id="em" aria-label="Mail">
+<label><input type="checkbox" id="cb"> Check</label><button id="ib">Inner button</button></form>
+<div contenteditable id="ed" aria-label="Editor">rich</div><textarea id="ta" aria-label="Area"></textarea><a href="act-done.html" id="il">Inner link</a>
+<div style="height:400px"></div><button id="far">Far button</button></body></html>""",
+    "act-done.html": """<!DOCTYPE html><html><head><title>done</title></head><body><button id="db">Done button</button></body></html>""",
 }
 FIXTURES.update(READ_FIXTURES)
 
@@ -2388,7 +2412,7 @@ class Read(Service):
         child = self.read(info, frame=far["frame_id"], document_id=far["document_id"])
         self.assertEqual((child["frame_id"], child["url"]), (far["frame_id"], far["url"]))
         self.assertEqual(self.field(child["items"], "value", "in")["field"], "text")
-        # one without is read by its frame_ref: no references to act on, passwords kept back the same
+        # one without is read by its frame_ref: passwords kept back the same
         self.value(info, "() => { const d = frames[0].document; d.getElementById('li').value = 'set'; d.getElementById('lp').value = 'SECRET'; }", "s")
         inside = self.read(info, frame_ref=local["frame_ref"])
         self.assertEqual((inside["frame_id"], inside["url"], inside["title"]), ("main", self.base + "local.html", "local"))
@@ -2397,13 +2421,206 @@ class Read(Service):
             {"type": "field", "field": "text", "label": "Local field", "required": False, "value": "set"},
             {"type": "field", "field": "password", "label": "Local secret", "required": False, "filled": True},
             {"type": "link", "text": "next", "href": self.base + "next"}, {"type": "frame", "url": "about:srcdoc"}])
-        self.assertFalse(any("node_ref" in i for i in inside["items"]))
+        self.assertEqual([i["type"] for i in inside["items"] if "node_ref" in i], ["field", "field", "link"])
         nested = self.read(info, frame_ref=inside["items"][-1]["frame_ref"])
         self.assertEqual(self.plain(nested["items"]), [{"type": "text", "text": "innermost"}])
         self.assertEqual(self.read_error(info, frame_ref="n-999")["code"], "stale_node")
         # a reference to something that is no frame
         ref = self.value(info, "(a, context) => context.ref(document.body)", "ref")["value"]
         self.assertEqual(self.read_error(info, frame_ref=ref)["code"], "frame_not_found")
+
+    # ---- acting inside frames without a frame_id ----
+
+    def open_frames(self):
+        """act-frames.html, and its items, the outer frame's and the inner one's"""
+        self.start()
+        info = self.ok("runtime.open", {"url": self.base + "act-frames.html"})
+        self.wait_value(info, "() => !!frames[0]?.frames[0]?.document.getElementById('il')")
+        self.assertEqual(len(info["frames"]), 1)
+        return (info, *self.read_frames(info))
+
+    def wait_value(self, info, script, timeout=15):
+        end = time.monotonic() + timeout
+        self.waits = getattr(self, "waits", 0)
+        while time.monotonic() < end:
+            self.waits += 1
+            if self.value(info, script, f"wait{self.waits}")["value"]:
+                return
+            time.sleep(0.05)
+        self.fail("never true: " + script)
+
+    def read_frames(self, info):
+        out = [self.read(info)["items"]]
+        for _ in range(2):
+            out.append(self.read(info, frame_ref=next(i for i in out[-1] if i["type"] == "frame")["frame_ref"])["items"])
+        return out
+
+    @staticmethod
+    def ref(items, name):
+        return {"node_ref": next(i for i in items if name in (i.get("label"), i.get("text")))["node_ref"]}
+
+    def js(self, info, script):
+        self.scripts = getattr(self, "scripts", 0) + 1
+        out = self.value(info, script, f"js{self.scripts}")
+        return out.get("value")
+
+    def test_click_in_frames(self):
+        info, top, outer, inner = self.open_frames()
+        # two frames deep, in a frame below the page's viewport: the page scrolls
+        out = self.done(info, "page.click", "ib", target=self.ref(inner, "Check"))
+        self.assertEqual((out["target"]["element"], out["target"]["checked"]), ("input#cb", True))
+        at, want = self.js(info, """() => {
+            const o = document.getElementById('outer').getBoundingClientRect(), i = frames[0].document.getElementById('inner').getBoundingClientRect();
+            const r = frames[0][0].document.getElementById('cb').getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+            const sx = o.x + 7 + 11 + i.x + 3 + x, sy = o.y + 7 + 5 + i.y + 3 + y;
+            return [at, {x, y, sx, sy, view: true, own: true, trusted: true, scrolled: scrollY > 0,
+                         hit: document.elementFromPoint(sx, sy).id, inside: sy > 0 && sy < innerHeight}]; }""")
+        self.assertEqual((want.pop("scrolled"), want.pop("hit"), want.pop("inside")), (True, "outer", True))
+        for key in ("x", "y", "sx", "sy"):
+            self.assertAlmostEqual(at.pop(key), want.pop(key), delta=0.6)
+        self.assertEqual(at, want)
+        # each document sees the pointer arrive at its frame element, then the target's
+        log = self.js(info, "() => log.splice(0)")
+        self.assertEqual([e for e in log if "mouseover" in e], ["top mouseover outer", "outer mouseover inner", "inner mouseover cb"])
+        self.assertEqual([e for e in log if "click" in e or "down" in e], ["inner pointerdown cb", "inner mousedown cb", "inner click cb"])
+        # out of the inner frame, into the outer one's own content
+        out = self.done(info, "page.click", "ob", target=self.ref(outer, "Outer button"))
+        self.assertEqual(out["target"]["element"], "button#ob")
+        log = self.js(info, "() => log.splice(0)")
+        self.assertEqual([e for e in log if "mouseout" in e or "mouseover" in e], ["inner mouseout cb", "outer mouseout inner", "outer mouseover ob"])
+        self.assertEqual(log[-1], "outer click ob")
+        # and back to the page
+        self.done(info, "page.click", "q", target={"selector": "#q"})
+        log = self.js(info, "() => log.splice(0)")
+        self.assertEqual([e for e in log if "mouseout" in e or "mouseover" in e], ["outer mouseout ob", "top mouseout outer", "top mouseover q"])
+        self.assertEqual(log[-1], "top click q")
+
+    def test_type_and_focus_in_frames(self):
+        info, top, outer, inner = self.open_frames()
+        active = "() => [document, frames[0].document, frames[0][0].document].map(d => d.activeElement.id || d.activeElement.localName)"
+        self.done(info, "page.click", "q", target={"selector": "#q"})
+        self.js(info, "() => { log.length = 0; }")
+        out = self.done(info, "page.type", "ii", target=self.ref(inner, "Inner field"), text="yz")
+        self.assertEqual((out["typed"], out["focused"]["element"], out["focused"]["value"]), (2, "input#ii", "xyz"))
+        self.assertEqual(self.js(info, active), ["outer", "inner", "ii"])
+        self.assertEqual(self.js(info, "() => log.splice(0)"), ["top blur q", "inner focus ii"] + ["inner keydown ii", "inner input ii"] * 2)
+        # a key without a target goes where the focus is
+        out = self.done(info, "page.key", "k", key="Backspace")
+        self.assertEqual((out["target"]["element"], out["target"]["value"]), ("input#ii", "xy"))
+        for name, element, text in (("Mail", "input#em", "a@b.example"), ("Editor", "div#ed", "!"), ("Area", "textarea#ta", "one\ntwo")):
+            out = self.done(info, "page.type", "t" + name, target=self.ref(inner, name), text=text)
+            self.assertEqual(out["target"]["element"], element)
+        self.assertEqual(self.js(info, "() => ['em', 'ta'].map(i => frames[0][0].document.getElementById(i).value).concat(frames[0][0].document.getElementById('ed').textContent)"),
+                         ["a@b.example", "one\ntwo", "rich!"])
+        # out one level, then to the page: the field left gets its blur, once
+        self.js(info, "() => { log.length = 0; }")
+        self.done(info, "page.type", "oi", target=self.ref(outer, "Outer field"), text="o")
+        self.assertEqual(self.js(info, active), ["outer", "oi", "body"])
+        self.done(info, "page.type", "q2", target={"selector": "#q"}, text="c")
+        self.assertEqual(self.js(info, active)[0], "q")
+        self.assertEqual([e for e in self.js(info, "() => log.splice(0)") if "focus" in e or "blur" in e],
+                         ["inner blur ta", "outer focus oi", "outer blur oi", "top focus q"])
+        self.assertEqual(self.js(info, "() => document.getElementById('q').value"), "abc")
+        # the focus taken away by the page between two keys, to another document
+        self.js(info, "() => { frames[0][0].document.getElementById('ii').addEventListener('input', () => document.getElementById('q').focus(), {once: true}); }")
+        error = self.fails(info, "page.type", "lost", target=self.ref(inner, "Inner field"), text="12")
+        self.assertEqual((error["code"], error["execution_state"]), ("focus_lost", "started"))
+
+    def test_covered_and_hidden_frames(self):
+        info, top, outer, inner = self.open_frames()
+        target = self.ref(inner, "Inner button")
+        # something of the page's over the frame, only where the target is
+        self.done(info, "page.click", "ok", target=self.ref(inner, "Check"))
+        self.js(info, """() => { const c = document.createElement('div'); c.id = 'cover'; c.style.cssText = 'position:fixed;inset:0;z-index:9'; document.body.append(c); log.length = 0; }""")
+        error = self.fails(info, "page.click", "cov", target=target)
+        self.assertEqual((error["code"], error["execution_state"]), ("target_obscured", "not_started"))
+        self.assertIn("div#cover", error["message"])
+        self.js(info, "() => { document.getElementById('cover').style.pointerEvents = 'none'; frames[0].document.getElementById('inner').style.visibility = 'hidden'; }")
+        self.assertEqual(self.fails(info, "page.click", "hid", target=target)["code"], "target_not_visible")
+        self.js(info, "() => { frames[0].document.getElementById('inner').style.visibility = ''; document.getElementById('outer').style.display = 'none'; }")
+        self.assertEqual(self.fails(info, "page.click", "none", target=target)["code"], "target_not_visible")
+        self.assertEqual(self.js(info, "() => log"), [])
+
+    def test_target_below_its_frames_edge(self):
+        """The runtime does not scroll a frame's document (GAPS B236): refused before any event"""
+        info, top, outer, inner = self.open_frames()
+        self.js(info, "() => { log.length = 0; }")
+        error = self.fails(info, "page.click", "far", target=self.ref(inner, "Far button"))
+        self.assertEqual((error["code"], error["execution_state"]), ("target_not_visible", "not_started"))
+        self.assertEqual(self.js(info, "() => log"), [])
+
+    def test_large_and_scaled_frames(self):
+        info, top, outer, inner = self.open_frames()
+        # a frame taller than the page's viewport: its middle in view is not enough
+        self.js(info, "() => { const s = document.getElementById('outer').style; s.height = '4000px'; s.transformOrigin = '0 0'; }")
+        self.assertEqual(self.done(info, "page.click", "ob", target=self.ref(outer, "Outer button"))["target"]["element"], "button#ob")
+        self.assertEqual(self.done(info, "page.click", "cb", target=self.ref(inner, "Check"))["target"]["checked"], True)
+        self.js(info, "() => { const s = document.getElementById('outer').style; s.height = '300px'; s.transform = 'scale(0.5)'; }")
+        self.done(info, "page.click", "half", target=self.ref(outer, "Outer button"))
+        got = self.js(info, """() => { const o = document.getElementById('outer').getBoundingClientRect(), b = frames[0].document.getElementById('ob').getBoundingClientRect();
+            return [at.sx - (o.x + (7 + 11 + b.x + b.width / 2) / 2), at.sy - (o.y + (7 + 5 + b.y + b.height / 2) / 2), o.width]; }""")
+        self.assertAlmostEqual(got[0], 0, delta=0.6)
+        self.assertAlmostEqual(got[1], 0, delta=0.6)
+        self.assertAlmostEqual(got[2], (400 + 14 + 22) / 2, delta=1)
+
+    def test_replaced_frame_documents(self):
+        info, top, outer, inner = self.open_frames()
+        frame_ref = next(i for i in outer if i["type"] == "frame")["frame_ref"]
+        cursor = self.read(info, frame_ref=frame_ref, max_chars=500)["next_cursor"]
+        self.assertIsNotNone(cursor)
+        # the inner frame follows its own link: the page stays, the old document's references end
+        self.done(info, "page.click", "link", target=self.ref(inner, "Inner link"))
+        self.wait_value(info, "() => frames[0][0].document.title === 'done'")
+        # (a frame's new document has no layout until the document around it is laid out again)
+        self.js(info, "() => { frames[0].document.body.append('x'); }")
+        for tool, params in (("page.click", {}), ("page.type", {"text": "a"}), ("page.key", {"key": "a"})):
+            error = self.fails(info, tool, "old" + tool, target=self.ref(inner, "Inner field"), **params)
+            self.assertEqual((error["code"], error["execution_state"]), ("stale_node", "not_started"))
+        self.assertEqual(self.read_error(info, cursor=cursor)["code"], "stale_cursor")
+        done = self.read(info, frame_ref=frame_ref)
+        self.assertEqual(done["title"], "done")
+        self.assertEqual(self.done(info, "page.click", "db", target=self.ref(done["items"], "Done button"))["target"]["element"], "button#db")
+        # the outer one replaced: what was in the frame inside it is gone too
+        self.js(info, "() => { frames[0].location.href = 'act-inner.html'; }")
+        self.wait_value(info, "() => frames[0].document.title === 'inner'")
+        self.js(info, "() => { document.body.append('x'); }")
+        for n, target in enumerate((self.ref(outer, "Outer button"), self.ref(done["items"], "Done button"))):
+            self.assertEqual(self.fails(info, "page.click", f"gone{n}", target=target)["code"], "stale_node")
+        self.assertEqual(self.read_error(info, frame_ref=frame_ref)["code"], "stale_node")
+        # the frame removed
+        items = self.read(info, frame_ref=next(i for i in top if i["type"] == "frame")["frame_ref"])["items"]
+        self.js(info, "() => { document.getElementById('outer').remove(); }")
+        self.assertEqual(self.fails(info, "page.click", "removed", target=self.ref(items, "Inner button"))["code"], "stale_node")
+        self.assertEqual(self.done(info, "page.click", "still", target={"selector": "#q"})["target"]["element"], "input#q")
+
+    def test_frame_gone_during_an_action(self):
+        info, top, outer, inner = self.open_frames()
+        self.js(info, "() => { frames[0][0].document.getElementById('ii').addEventListener('input', () => frames[0].document.getElementById('inner').remove(), {once: true}); }")
+        error = self.fails(info, "page.type", "gone", target=self.ref(inner, "Inner field"), text="123")
+        self.assertEqual((error["code"], error["execution_state"]), ("stale_node", "started"))
+        self.js(info, "() => { frames[0].document.getElementById('ob').addEventListener('pointerup', () => document.getElementById('outer').remove()); }")
+        out = self.act(info, "page.click", "up", target=self.ref(outer, "Outer button"))
+        self.assertTrue("result" in out or out["error"]["code"] == "stale_node", out)
+        self.assertEqual(self.done(info, "page.click", "still", target={"selector": "#q"})["target"]["element"], "input#q")
+
+    def test_submit_in_a_frame(self):
+        info, top, outer, inner = self.open_frames()
+        self.done(info, "page.type", "enter", target=self.ref(inner, "Inner field"), text="1\n")
+        self.wait_value(info, "() => frames[0][0].document.title === 'done'")
+        self.assertEqual(self.js(info, "() => [frames[0][0].location.search, document.title]"), ["?v=x1", "act"])
+
+    def test_frame_tampering(self):
+        """A frame whose scripts replaced what an action uses (the runtime's own focus code still asks some of it)"""
+        info, top, outer, inner = self.open_frames()
+        self.js(info, """() => { const w = frames[0][0];
+            const lie = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k), f = function () { return null; };
+                Object.defineProperty(o, k, 'value' in d ? {value: f, configurable: true, writable: true} : {get: f, set: f, configurable: true}); };
+            lie(w.HTMLElement.prototype, 'focus'); lie(w.Document.prototype, 'activeElement'); lie(w.Document.prototype, 'elementFromPoint');
+            lie(w.Element.prototype, 'getBoundingClientRect'); lie(w.EventTarget.prototype, 'dispatchEvent');
+            w.focus = () => {}; }""")
+        out = self.done(info, "page.type", "t", target=self.ref(inner, "Inner field"), text="y")
+        self.assertEqual(out["focused"]["value"], "xy")
+        self.assertEqual(self.done(info, "page.click", "c", target=self.ref(inner, "Check"))["target"]["checked"], True)
 
     def test_identity_and_retention(self):
         info = self.open("read.html")

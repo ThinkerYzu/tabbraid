@@ -57,7 +57,6 @@
   // (one document per runtime process: a navigation starts a new process, and a new copy of this)
   const ownDocument = global.document;
   const mrt = global.__mrt;
-  const trustEvent = mrt && mrt.events && mrt.events.trust ? mrt.events.trust : e => e;
   const exemptNextEval = mrt && mrt.trustedTypes && mrt.trustedTypes.exemptNextEval;
   const exempt = () => { if (exemptNextEval) apply(exemptNextEval, mrt.trustedTypes, []); };
 
@@ -70,7 +69,7 @@
   // ---- tables (null prototype: the page's Object.prototype cannot reach them) ----
   const pending = create(null);   // operation id -> {settled, envelope, cleanups, controller, cancelled}
   let pendingCount = 0;
-  const refs = create(null);      // reference -> {ref, node, newer, older}; strong (see refFor)
+  const refs = create(null);      // reference -> {ref, node, place, newer, older}; strong (see refFor)
   const refOf = new WeakMap(), weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;   // node -> its entry
   let refOldest = null, refNewest = null, refCount = 0, refNext = 0;
   const counts = { started: 0, settled: 0, cancelled: 0, cleanups: 0, cleanupErrors: 0, refsEvicted: 0 };
@@ -203,10 +202,10 @@
   function refFor(node) {
     if (!NodeCtor || !(node instanceof NodeCtor) || apply(nodeDocument, node, []) !== ownDocument)
       throw new TypeError("context.ref: not a node of this document");
-    return addRef(node);
+    return addRef(node, home);
   }
-  // (also page.read's, which gives it nodes only)
-  function addRef(node) {
+  // (also page.read's, which gives it nodes only, with the place they are in)
+  function addRef(node, place) {
     let entry = apply(weakGet, refOf, [node]);
     if (entry !== undefined && refs[entry.ref] === entry) unlinkRef(entry);
     else {
@@ -217,6 +216,7 @@
       apply(weakSet, refOf, [node, entry]);
       refCount++;
     }
+    entry.place = place;
     // (the newest, also when it is given again: it is the last to be dropped)
     entry.older = refNewest;
     entry.newer = null;
@@ -236,12 +236,16 @@
     if (entry.newer !== null) entry.newer.older = entry.older; else refNewest = entry.older;
   }
 
-  // The node of `ref`; a dropped, unknown or disconnected one throws a stale_node error.
-  function nodeFor(ref) {
-    const node = typeof ref === "string" && ref in refs ? refs[ref].node : undefined;
-    if (node === undefined) throw makeError("stale_node", "no such node reference (unknown, dropped or of another document)");
-    if (!apply(nodeConnected, node, [])) throw makeError("stale_node", "the referenced node is not in the document");
-    return node;
+  // whether `entry`'s node is still in the document it was found in, and that one in the page
+  const refHolds = entry =>
+    apply(nodeConnected, entry.node, []) && apply(nodeDocument, entry.node, []) === entry.place.doc && isCurrent(entry.place);
+  // The entry of `ref`; a dropped or unknown one, or one whose node or document is gone, throws a
+  // stale_node error.
+  function entryFor(ref) {
+    const entry = typeof ref === "string" && ref in refs ? refs[ref] : undefined;
+    if (entry === undefined) throw makeError("stale_node", "no such node reference (unknown, dropped or of another document)");
+    if (!refHolds(entry)) throw makeError("stale_node", "the referenced node is not in the document");
+    return entry;
   }
 
   function makeError(code, message) {
@@ -276,7 +280,7 @@
     const context = create(null);
     defineProperty(context, "operation_id", { __proto__: null, value: operation, enumerable: true });
     defineProperty(context, "ref", { __proto__: null, value: node => refFor(node), enumerable: true });
-    defineProperty(context, "node", { __proto__: null, value: ref => nodeFor(ref), enumerable: true });
+    defineProperty(context, "node", { __proto__: null, value: ref => entryFor(ref).node, enumerable: true });
     defineProperty(context, "onCleanup", { __proto__: null,
       enumerable: true,
       value: fn => {
@@ -406,6 +410,9 @@
   // The first step runs in the start record, each next one in a poll record, so other tasks (a 0 ms
   // timer set in pointerdown, the owner's input) run between them. A step that starts a navigation
   // ends the action: its result goes back in the same record, before the navigation's task runs.
+  //
+  // A target may be in a same-origin frame of this runtime, which has no copy of this file at work:
+  // the action then runs in that frame's place (below), with its window's own members.
 
   const W = global;
   const findMember = (obj, name, kind) => {
@@ -415,82 +422,105 @@
     }
     return undefined;
   };
-  const protoOf = name => (typeof W[name] === "function" ? W[name].prototype : null);
-  const NodeProto = protoOf("Node"), ElementProto = protoOf("Element"), HTMLElementProto = protoOf("HTMLElement");
-  const DocumentProto = protoOf("Document"), InputProto = protoOf("HTMLInputElement"), TextAreaProto = protoOf("HTMLTextAreaElement");
-  const prim = {
-    qsa: findMember(DocumentProto, "querySelectorAll", "value"),
-    qsaElement: findMember(ElementProto, "querySelectorAll", "value"),
-    getElementById: findMember(DocumentProto, "getElementById", "value"),
-    elementFromPoint: findMember(DocumentProto, "elementFromPoint", "value"),
-    activeElement: findMember(DocumentProto, "activeElement", "get"),
-    body: findMember(DocumentProto, "body", "get"),
-    title: findMember(DocumentProto, "title", "get"),
-    getSelection: findMember(DocumentProto, "getSelection", "value"),
-    createTextNode: findMember(DocumentProto, "createTextNode", "value"),
-    createElement: findMember(DocumentProto, "createElement", "value"),
-    contains: findMember(NodeProto, "contains", "value"),
-    parentNode: findMember(NodeProto, "parentNode", "get"),
-    nodeType: findMember(NodeProto, "nodeType", "get"),
-    childNodes: findMember(NodeProto, "childNodes", "get"),
-    lastChild: findMember(NodeProto, "lastChild", "get"),
-    insertBefore: findMember(NodeProto, "insertBefore", "value"),
-    textContent: findMember(NodeProto, "textContent", "get"),
-    getRootNode: findMember(NodeProto, "getRootNode", "value"),
-    data: findMember(protoOf("CharacterData"), "data", "get"),
-    setData: findMember(protoOf("CharacterData"), "data", "set"),
-    nextSibling: findMember(NodeProto, "nextSibling", "get"),
-    localName: findMember(ElementProto, "localName", "get"),
-    namespaceURI: findMember(ElementProto, "namespaceURI", "get"),
-    getAttribute: findMember(ElementProto, "getAttribute", "value"),
-    hasAttribute: findMember(ElementProto, "hasAttribute", "value"),
-    closest: findMember(ElementProto, "closest", "value"),
-    rect: findMember(ElementProto, "getBoundingClientRect", "value"),
-    scrollIntoView: findMember(ElementProto, "scrollIntoView", "value"),
-    elementScrollTo: findMember(ElementProto, "scrollTo", "value"),
-    scrollTop: findMember(ElementProto, "scrollTop", "get"),
-    scrollLeft: findMember(ElementProto, "scrollLeft", "get"),
-    scrollWidth: findMember(ElementProto, "scrollWidth", "get"),
-    scrollHeight: findMember(ElementProto, "scrollHeight", "get"),
-    clientWidth: findMember(ElementProto, "clientWidth", "get"),
-    clientHeight: findMember(ElementProto, "clientHeight", "get"),
-    focus: findMember(ElementProto, "focus", "value") || findMember(HTMLElementProto, "focus", "value"),
-    blur: findMember(ElementProto, "blur", "value") || findMember(HTMLElementProto, "blur", "value"),
-    isContentEditable: findMember(HTMLElementProto, "isContentEditable", "get"),
-    dispatch: findMember(protoOf("EventTarget"), "dispatchEvent", "value"),
-    addListener: findMember(protoOf("EventTarget"), "addEventListener", "value"),
-    removeListener: findMember(protoOf("EventTarget"), "removeEventListener", "value"),
-    inputValue: findMember(InputProto, "value", "get"), setInputValue: findMember(InputProto, "value", "set"),
-    areaValue: findMember(TextAreaProto, "value", "get"), setAreaValue: findMember(TextAreaProto, "value", "set"),
-    inputType: findMember(InputProto, "type", "get"),
-    checked: findMember(InputProto, "checked", "get"),
-    selStart: findMember(InputProto, "selectionStart", "get"), selEnd: findMember(InputProto, "selectionEnd", "get"),
-    setRange: findMember(InputProto, "setSelectionRange", "value"),
-    areaSelStart: findMember(TextAreaProto, "selectionStart", "get"), areaSelEnd: findMember(TextAreaProto, "selectionEnd", "get"),
-    areaSetRange: findMember(TextAreaProto, "setSelectionRange", "value"),
-    selAnchor: findMember(protoOf("Selection"), "anchorNode", "get"), selAnchorOffset: findMember(protoOf("Selection"), "anchorOffset", "get"),
-    selFocus: findMember(protoOf("Selection"), "focusNode", "get"), selFocusOffset: findMember(protoOf("Selection"), "focusOffset", "get"),
-    selCollapse: findMember(protoOf("Selection"), "collapse", "value"),
-    historyGo: findMember(protoOf("History"), "go", "value"),
-    setTimeout: W.setTimeout,
-    getComputedStyle: W.getComputedStyle,
-    windowScrollTo: W.scrollTo,
-    scrollX: findMember(W, "scrollX", "get"), scrollY: findMember(W, "scrollY", "get"),
-  };
+  const protoIn = (win, name) => (typeof win[name] === "function" ? win[name].prototype : null);
+  const protoOf = name => protoIn(W, name);
+  // The DOM members a window's actions use. Focus, form values, the selection and hit tests are the
+  // glue's, and work only on their own window's document, so each window has its own set.
+  function membersOf(W) {
+    const NodeProto = protoIn(W, "Node"), ElementProto = protoIn(W, "Element"), HTMLElementProto = protoIn(W, "HTMLElement");
+    const DocumentProto = protoIn(W, "Document"), InputProto = protoIn(W, "HTMLInputElement"), TextAreaProto = protoIn(W, "HTMLTextAreaElement");
+    return {
+      qsa: findMember(DocumentProto, "querySelectorAll", "value"),
+      qsaElement: findMember(ElementProto, "querySelectorAll", "value"),
+      getElementById: findMember(DocumentProto, "getElementById", "value"),
+      elementFromPoint: findMember(DocumentProto, "elementFromPoint", "value"),
+      activeElement: findMember(DocumentProto, "activeElement", "get"),
+      body: findMember(DocumentProto, "body", "get"),
+      title: findMember(DocumentProto, "title", "get"),
+      getSelection: findMember(DocumentProto, "getSelection", "value"),
+      createTextNode: findMember(DocumentProto, "createTextNode", "value"),
+      createElement: findMember(DocumentProto, "createElement", "value"),
+      contains: findMember(NodeProto, "contains", "value"),
+      parentNode: findMember(NodeProto, "parentNode", "get"),
+      nodeType: findMember(NodeProto, "nodeType", "get"),
+      childNodes: findMember(NodeProto, "childNodes", "get"),
+      lastChild: findMember(NodeProto, "lastChild", "get"),
+      insertBefore: findMember(NodeProto, "insertBefore", "value"),
+      textContent: findMember(NodeProto, "textContent", "get"),
+      getRootNode: findMember(NodeProto, "getRootNode", "value"),
+      data: findMember(protoIn(W, "CharacterData"), "data", "get"),
+      setData: findMember(protoIn(W, "CharacterData"), "data", "set"),
+      nextSibling: findMember(NodeProto, "nextSibling", "get"),
+      localName: findMember(ElementProto, "localName", "get"),
+      namespaceURI: findMember(ElementProto, "namespaceURI", "get"),
+      getAttribute: findMember(ElementProto, "getAttribute", "value"),
+      hasAttribute: findMember(ElementProto, "hasAttribute", "value"),
+      closest: findMember(ElementProto, "closest", "value"),
+      rect: findMember(ElementProto, "getBoundingClientRect", "value"),
+      scrollIntoView: findMember(ElementProto, "scrollIntoView", "value"),
+      elementScrollTo: findMember(ElementProto, "scrollTo", "value"),
+      scrollTop: findMember(ElementProto, "scrollTop", "get"),
+      scrollLeft: findMember(ElementProto, "scrollLeft", "get"),
+      scrollWidth: findMember(ElementProto, "scrollWidth", "get"),
+      scrollHeight: findMember(ElementProto, "scrollHeight", "get"),
+      clientWidth: findMember(ElementProto, "clientWidth", "get"),
+      clientHeight: findMember(ElementProto, "clientHeight", "get"),
+      offsetWidth: findMember(HTMLElementProto, "offsetWidth", "get"), offsetHeight: findMember(HTMLElementProto, "offsetHeight", "get"),
+      focus: findMember(ElementProto, "focus", "value") || findMember(HTMLElementProto, "focus", "value"),
+      blur: findMember(ElementProto, "blur", "value") || findMember(HTMLElementProto, "blur", "value"),
+      isContentEditable: findMember(HTMLElementProto, "isContentEditable", "get"),
+      dispatch: findMember(protoIn(W, "EventTarget"), "dispatchEvent", "value"),
+      addListener: findMember(protoIn(W, "EventTarget"), "addEventListener", "value"),
+      removeListener: findMember(protoIn(W, "EventTarget"), "removeEventListener", "value"),
+      inputValue: findMember(InputProto, "value", "get"), setInputValue: findMember(InputProto, "value", "set"),
+      areaValue: findMember(TextAreaProto, "value", "get"), setAreaValue: findMember(TextAreaProto, "value", "set"),
+      inputType: findMember(InputProto, "type", "get"),
+      checked: findMember(InputProto, "checked", "get"),
+      selStart: findMember(InputProto, "selectionStart", "get"), selEnd: findMember(InputProto, "selectionEnd", "get"),
+      setRange: findMember(InputProto, "setSelectionRange", "value"),
+      areaSelStart: findMember(TextAreaProto, "selectionStart", "get"), areaSelEnd: findMember(TextAreaProto, "selectionEnd", "get"),
+      areaSetRange: findMember(TextAreaProto, "setSelectionRange", "value"),
+      selAnchor: findMember(protoIn(W, "Selection"), "anchorNode", "get"), selAnchorOffset: findMember(protoIn(W, "Selection"), "anchorOffset", "get"),
+      selFocus: findMember(protoIn(W, "Selection"), "focusNode", "get"), selFocusOffset: findMember(protoIn(W, "Selection"), "focusOffset", "get"),
+      selCollapse: findMember(protoIn(W, "Selection"), "collapse", "value"),
+      historyGo: findMember(protoIn(W, "History"), "go", "value"),
+      setTimeout: W.setTimeout,
+      getComputedStyle: W.getComputedStyle,
+      windowScrollTo: W.scrollTo,
+      scrollX: findMember(W, "scrollX", "get"), scrollY: findMember(W, "scrollY", "get"),
+      windowFocus: W.focus,
+      shadowFromPoint: findMember(protoIn(W, "ShadowRoot"), "elementFromPoint", "value"),
+    };
+  }
+  const NodeProto = protoOf("Node"), ElementProto = protoOf("Element");
+  const prim = membersOf(W);
   const ownHistory = W.history, ownLocation = W.location;
   const locationAssign = ownLocation && findMember(ownLocation, "assign", "value");
   const locationReload = ownLocation && findMember(ownLocation, "reload", "value");
   const locationHref = ownLocation && findMember(ownLocation, "href", "get");
-  const controlDefault = mrt && mrt.controlDefault, historyPosition = mrt && mrt.historyPosition;
+  const historyPosition = mrt && mrt.historyPosition;
   const forgetEarlierDocuments = mrt && mrt.forgetEarlierDocuments;
-  const EventCtors = { Event: W.Event, MouseEvent: W.MouseEvent, PointerEvent: W.PointerEvent || W.MouseEvent,
-                       KeyboardEvent: W.KeyboardEvent, InputEvent: W.InputEvent || W.Event, FocusEvent: W.FocusEvent };
+  // What actions in window `win` use, taken before its scripts run
+  function inputOf(win, members) {
+    const own = win.__mrt, input = create(null);
+    input.win = win;
+    input.prim = members;
+    input.mrt = own;
+    input.trust = own && own.events && own.events.trust ? own.events.trust : e => e;
+    input.controlDefault = own && own.controlDefault;
+    input.nativeInterface = own && own.nativeInterface;
+    input.StaticRange = null;
+    input.ctors = { __proto__: null, Event: win.Event, MouseEvent: win.MouseEvent, PointerEvent: win.PointerEvent || win.MouseEvent,
+                    KeyboardEvent: win.KeyboardEvent, InputEvent: win.InputEvent || win.Event };
+    return input;
+  }
   const XHTML = "http://www.w3.org/1999/xhtml";
   const MAX_TEXT = 1024, MAX_LOG = 256;
   const call = (fn, self, ...args) => apply(fn, self, args);
   const toLower = String.prototype.toLowerCase, toUpper = String.prototype.toUpperCase, indexOf = String.prototype.indexOf;
   const lastIndexOf = String.prototype.lastIndexOf, regexpTest = RegExp.prototype.test;
   const lower = s => apply(toLower, s, []);
+  const parseNumber = global.parseFloat;
   const fromCodePoint = String.fromCodePoint, codePointAt = String.prototype.codePointAt;
   const test = (re, s) => apply(regexpTest, re, [s]);
   const inList = (list, x) => { for (let i = 0; i < list.length; i++) if (list[i] === x) return true; return false; };
@@ -511,69 +541,152 @@
   const has = (el, name) => call(prim.hasAttribute, el, name);
   const typeOf = el => lower(attr(el, "type") || "");
   const parentOf = n => call(prim.parentNode, n);
+
+  // ---- places: this document, and the documents of the same-origin frames in it ----
+  //
+  // A place is a document as it was found: `up` the place its frame element `frame` is in (null for
+  // this file's own document), `doc` the document and `input` its window's (inputOf). A frame keeps
+  // its window when it navigates, and the nodes of its old document stay connected in that one, so
+  // whether a reference still holds is asked of the whole chain (isCurrent).
+  function placeOf(up, frame, doc, entry) {
+    const place = create(null);
+    place.up = up;
+    place.frame = frame;
+    place.doc = doc;
+    place.input = entry.input;
+    place.reads = entry.read;
+    return place;
+  }
+  // the place of the document in frame element `el` of place `up`, or null: none, or another
+  // origin's or runtime's
+  function placeIn(up, el) {
+    const entry = windowOfFrame(el), doc = entry && frameWindows(1, el);
+    return doc ? placeOf(up, el, doc, entry) : null;
+  }
+  function isCurrent(place) {
+    for (let p = place; p.up !== null; p = p.up)
+      if (!call(nodeConnected, p.frame) || call(nodeDocument, p.frame) !== p.up.doc || frameWindows(1, p.frame) !== p.doc) return false;
+    return true;
+  }
+  // The place the running step of an action works in: `here.prim` and the like. Set by `within`
+  // alone, but for resolveTarget and keyTarget, which move the step to their element's place.
+  let home = null, here = null;            // (home: this document; both made with the window table)
+  let on = null;                           // here.input
+  function moveTo(place) { here = place; on = place.input; }
+  function within(place, fn) {
+    const before = here;
+    moveTo(place);
+    try { return fn(); } finally { moveTo(before); }
+  }
+  const isFrame = el => { const name = tag(el); return name === "iframe" || name === "frame"; };
+
   // (an element named for a result: tag, id and the caller's reference, never its content)
   function nodeName(n) {
     if (!isElement(n)) return n === ownDocument ? "#document" : n ? "#node" : null;
     const id = attr(n, "id");
     return call(prim.localName, n) + (id ? "#" + id : "");
   }
-  const activeElement = () => call(prim.activeElement, ownDocument);
+  const activeElement = () => call(on.prim.activeElement, here.doc);
   const TEXT_TYPES = { "": 1, text: 1, search: 1, url: 1, tel: 1, email: 1, password: 1, number: 1 };
   const isTextInput = el => tag(el) === "input" && hasOwn(TEXT_TYPES, typeOf(el));
   const isTextControl = el => isTextInput(el) || tag(el) === "textarea";
   const editingHost = el => {
-    if (!isElement(el) || !prim.isContentEditable || !call(prim.isContentEditable, el)) return null;
+    if (!isElement(el) || !on.prim.isContentEditable || !call(on.prim.isContentEditable, el)) return null;
     let host = el;
-    for (let p = parentOf(host); isElement(p) && call(prim.isContentEditable, p); p = parentOf(p)) host = p;
+    for (let p = parentOf(host); isElement(p) && call(on.prim.isContentEditable, p); p = parentOf(p)) host = p;
     return host;
   };
   const disabled = el => {
     if (!isElement(el)) return false;
     if (inList(["button", "input", "select", "textarea", "optgroup", "option", "fieldset"], tag(el)) && has(el, "disabled")) return true;
-    const set = parentOf(el) && isElement(parentOf(el)) ? call(prim.closest, parentOf(el), "fieldset[disabled]") : null;
+    const set = parentOf(el) && isElement(parentOf(el)) ? call(on.prim.closest, parentOf(el), "fieldset[disabled]") : null;
     if (!set || !inList(["button", "input", "select", "textarea"], tag(el))) return false;
-    const legend = call(prim.qsaElement, set, ":scope > legend")[0];
-    return !(legend && call(prim.contains, legend, el));
+    const legend = call(on.prim.qsaElement, set, ":scope > legend")[0];
+    return !(legend && call(on.prim.contains, legend, el));
   };
 
   // ---- targets ----
 
   // The one element `target` names: {selector} (in this document; not into frames or shadow trees)
-  // or {node_ref} (a reference context.ref gave).
-  function resolveTarget(target) {
+  // or {node_ref} (a reference context.ref or page.read gave, also in a same-origin frame). The
+  // action goes on in that element's place.
+  function resolveTarget(run, target) {
     if (target === null || typeof target !== "object") throw makeError("invalid_request", "target must be {selector} or {node_ref}");
     const hasSel = typeof target.selector === "string", hasRef = typeof target.node_ref === "string";
     if (hasSel === hasRef) throw makeError("invalid_request", "target needs exactly one of selector and node_ref");
     if (hasRef) {
-      const node = nodeFor(target.node_ref);
-      if (!isElement(node)) throw makeError("invalid_request", "the referenced node is not an element");
-      return node;
+      const entry = entryFor(target.node_ref);
+      if (!isElement(entry.node)) throw makeError("invalid_request", "the referenced node is not an element");
+      moveTo(run.place = entry.place);
+      return entry.node;
     }
     let list;
-    try { list = call(prim.qsa, ownDocument, target.selector); }
+    try { list = call(on.prim.qsa, here.doc, target.selector); }
     catch (e) { throw makeError("invalid_request", "the selector is not valid: " + describe(e)); }
     if (list.length === 0) throw makeError("target_not_found", "no element matches the selector");
     if (list.length > 1) throw makeError("ambiguous_target", list.length + " elements match the selector; it must match one");
     return list[0];
   }
   // (a getter, or a value the driver's resize sets)
-  const windowNumber = name => { const d = getDescriptor(W, name); return d ? (d.get ? call(d.get, W) : d.value) : 0; };
+  const windowNumber = name => { const d = getDescriptor(on.win, name); return d ? (d.get ? call(d.get, on.win) : d.value) : 0; };
   const viewport = () => ({ width: windowNumber("innerWidth"), height: windowNumber("innerHeight") });
+  const inView = (x, y) => { const v = viewport(); return x >= 0 && y >= 0 && x < v.width && y < v.height; };
+  const isShown = (el, r) => {
+    const style = on.prim.getComputedStyle ? call(on.prim.getComputedStyle, on.win, el) : null;
+    return r.width > 0 && r.height > 0 && !(style && (style.visibility !== "visible" || style.display === "none"));
+  };
   // The target's box, visible and in the viewport (scrolled there if not, as Firefox's WebDriver
-  // does), and the point at its centre
+  // does), and the point at its centre: a path of {place, el, x, y, screenX, screenY}, the target's
+  // own first, then each frame element around it with the point in that one's document. The screen
+  // is the outermost document's viewport.
   function pointOf(el) {
-    let r = call(prim.rect, el);
-    const style = prim.getComputedStyle ? call(prim.getComputedStyle, W, el) : null;
-    if (!(r.width > 0 && r.height > 0) || (style && (style.visibility !== "visible" || style.display === "none")))
-      throw makeError("target_not_visible", nodeName(el) + " is not rendered or not visible");
-    const v = viewport();
-    const inside = r => r.left + r.width / 2 >= 0 && r.top + r.height / 2 >= 0 && r.left + r.width / 2 < v.width && r.top + r.height / 2 < v.height;
+    let r = call(on.prim.rect, el);
+    if (!isShown(el, r)) throw makeError("target_not_visible", nodeName(el) + " is not rendered or not visible");
+    const inside = r => inView(r.left + r.width / 2, r.top + r.height / 2);
     if (!inside(r)) {
-      call(prim.scrollIntoView, el, { block: "center", inline: "center", behavior: "instant" });
-      r = call(prim.rect, el);
+      call(on.prim.scrollIntoView, el, { block: "center", inline: "center", behavior: "instant" });
+      r = call(on.prim.rect, el);
       if (!inside(r)) throw makeError("target_not_visible", nodeName(el) + "'s centre cannot be scrolled into the viewport");
     }
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    const path = [{ place: here, el, x: r.left + r.width / 2, y: r.top + r.height / 2 }];
+    for (let place = here; place.up !== null; place = place.up) {
+      const inner = path[path.length - 1], frame = place.frame;
+      path[path.length] = within(place.up, () => outerPoint(frame, inner));
+    }
+    const outermost = path[path.length - 1];
+    for (let i = 0; i < path.length; i++) { path[i].screenX = outermost.x; path[i].screenY = outermost.y; }
+    return path;
+  }
+  // The point `inner` of `frame`'s document in the frame element's own (here), scrolled into view:
+  // the frame itself first, then, when it is larger than the viewport, the point
+  function outerPoint(frame, inner) {
+    const point = () => {
+      if (!isShown(frame, call(on.prim.rect, frame))) throw makeError("target_not_visible", "the target's frame " + nodeName(frame) + " is not rendered or not visible");
+      const box = contentBox(frame);
+      return { place: here, el: frame, x: box.x + inner.x * box.scaleX, y: box.y + inner.y * box.scaleY };
+    };
+    let p = point();
+    if (!inView(p.x, p.y)) {
+      call(on.prim.scrollIntoView, frame, { block: "center", inline: "center", behavior: "instant" });
+      p = point();
+    }
+    if (!inView(p.x, p.y)) {
+      const v = viewport();
+      call(on.prim.windowScrollTo, on.win, { left: call(on.prim.scrollX, on.win) + p.x - v.width / 2, top: call(on.prim.scrollY, on.win) + p.y - v.height / 2, behavior: "instant" });
+      p = point();
+      if (!inView(p.x, p.y)) throw makeError("target_not_visible", "the target's place in its frame " + nodeName(frame) + " cannot be scrolled into the viewport");
+    }
+    return p;
+  }
+  // Where a frame element's document is in the element's own (here): the client position of its
+  // origin, inside the border and padding, and its scale (a CSS transform's; a rotation is not
+  // followed, and its point then fails the hit test or hits what is there)
+  function contentBox(frame) {
+    const r = call(on.prim.rect, frame), edge = side => (parseNumber(css(frame, "border-" + side + "-width")) || 0) + (parseNumber(css(frame, "padding-" + side)) || 0);
+    // (offsetWidth and offsetHeight are rounded)
+    const scale = (size, own) => (own > 0 && (size - own > 1 || own - size > 1) ? size / own : 1);
+    const scaleX = scale(r.width, call(on.prim.offsetWidth, frame)), scaleY = scale(r.height, call(on.prim.offsetHeight, frame));
+    return { x: r.left + edge("left") * scaleX, y: r.top + edge("top") * scaleY, scaleX, scaleY };
   }
   // whether `n` is `el` or in it as rendered: through slots and shadow roots
   function renderedIn(el, n) {
@@ -584,11 +697,21 @@
   // shadow tree (page.read gives references to those) is looked for in that tree: the document has
   // only its host there.
   function hitAt(el, p) {
-    if (!prim.elementFromPoint) return el;
-    const root = call(prim.getRootNode, el);
-    const hit = call(isShadow(root) ? readDom.shadowFromPoint : prim.elementFromPoint, isShadow(root) ? root : ownDocument, p.x, p.y);
+    if (!on.prim.elementFromPoint) return el;
+    const root = call(on.prim.getRootNode, el);
+    const hit = call(isShadow(root) ? on.prim.shadowFromPoint : on.prim.elementFromPoint, isShadow(root) ? root : here.doc, p.x, p.y);
     if (hit && renderedIn(el, hit)) return hit;
-    throw makeError("target_obscured", nodeName(el) + " is covered at its centre by " + (nodeName(hit) || "nothing"));
+    throw makeError("target_obscured", nodeName(el) + " is covered at " + (p.inner ? "the target's place" : "its centre") + " by " + (nodeName(hit) || "nothing"));
+  }
+  // what is at the target's point (hitAt), with each frame around it uncovered there too: the path
+  // with that node as its first element
+  function hitPath(path) {
+    path[0].el = hitAt(path[0].el, path[0]);
+    for (let i = 1; i < path.length; i++) {
+      path[i].inner = true;
+      within(path[i].place, () => hitAt(path[i].el, path[i]));
+    }
+    return path;
   }
 
   // ---- events ----
@@ -596,7 +719,7 @@
   // Dispatch a trusted `type` event of interface `iface` at `target`, with `fields` as its own
   // values (as fireInput sets the browser's); logged. Returns whether it was cancelled.
   function fire(run, target, iface, type, init, fields) {
-    const C = EventCtors[iface] || EventCtors.Event;
+    const C = on.ctors[iface] || on.ctors.Event;
     const e = new C(type, init);
     if (fields) {
       const keys = ownKeys(fields);
@@ -604,7 +727,7 @@
     }
     // (isTrusted is the event's own unforgeable accessor: the runtime marks it, just before the
     // dispatch, as it does its own events)
-    const cancelled = !call(prim.dispatch, target, trustEvent(e));
+    const cancelled = !call(on.prim.dispatch, target, on.trust(e));
     if (run.log.length < MAX_LOG) run.log[run.log.length] = { type, target: nodeName(target), cancelled };
     else run.logDropped++;
     run.dispatched = true;
@@ -616,47 +739,110 @@
     const pointer = sliceOf(type, 0, 7) === "pointer";
     const bubbles = !test(/(enter|leave)$/, type);
     const fields = assign(modifierFields(run.modifiers), {
-      clientX: p.x, clientY: p.y, screenX: p.x, screenY: p.y, x: p.x, y: p.y,
-      pageX: p.x + call(prim.scrollX, W), pageY: p.y + call(prim.scrollY, W),
-      button: run.button, buttons: 0, detail: 0, view: W,
+      clientX: p.x, clientY: p.y, screenX: p.screenX, screenY: p.screenY, x: p.x, y: p.y,
+      pageX: p.x + call(on.prim.scrollX, on.win), pageY: p.y + call(on.prim.scrollY, on.win),
+      button: run.button, buttons: 0, detail: 0, view: on.win,
     }, extra || {});
     if (pointer) assign(fields, { pointerId: 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: fields.buttons ? 0.5 : 0 });
-    return fire(run, target, pointer ? "PointerEvent" : "MouseEvent", type, { bubbles, cancelable: bubbles, composed: true, view: W }, fields);
+    return fire(run, target, pointer ? "PointerEvent" : "MouseEvent", type, { bubbles, cancelable: bubbles, composed: true, view: on.win }, fields);
   }
 
   // ---- pointer: hover, press, release, click ----
 
-  let hovered = null;   // the element the last action's pointer was over, in this document
+  // what the last action's pointer was over: {place, el}, this document's first, then, while it was
+  // in a frame's, that one's
+  let hovered = [];
   const ancestry = el => { const out = []; for (let n = el; isElement(n); n = parentOf(n)) out[out.length] = n; return out; };
-  function moveTo(run, el, p) {
-    if (hovered !== el) {
-      const from = hovered && call(prim.contains, ownDocument, hovered) ? hovered : null;
-      const fromChain = from ? ancestry(from) : [], toChain = ancestry(el);
-      const inTo = n => inList(toChain, n), inFrom = n => inList(fromChain, n);
-      if (from) {
-        mouse(run, from, "pointerout", p, { relatedTarget: el });
-        for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "pointerleave", p, { relatedTarget: el });
-        mouse(run, from, "mouseout", p, { relatedTarget: el });
-        for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "mouseleave", p, { relatedTarget: el });
-      }
-      mouse(run, el, "pointerover", p, { relatedTarget: from });
-      for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "pointerenter", p, { relatedTarget: from });
-      mouse(run, el, "mouseover", p, { relatedTarget: from });
-      for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "mouseenter", p, { relatedTarget: from });
-      hovered = el;
+  // The pointer goes from `from` to `to`, elements of here or null (outside this document)
+  function cross(run, from, to, p) {
+    const fromChain = from ? ancestry(from) : [], toChain = to ? ancestry(to) : [];
+    const inTo = n => inList(toChain, n), inFrom = n => inList(fromChain, n);
+    if (from) {
+      mouse(run, from, "pointerout", p, { relatedTarget: to });
+      for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "pointerleave", p, { relatedTarget: to });
+      mouse(run, from, "mouseout", p, { relatedTarget: to });
+      for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "mouseleave", p, { relatedTarget: to });
     }
-    mouse(run, el, "pointermove", p);
-    mouse(run, el, "mousemove", p);
+    if (!to) return;
+    mouse(run, to, "pointerover", p, { relatedTarget: from });
+    for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "pointerenter", p, { relatedTarget: from });
+    mouse(run, to, "mouseover", p, { relatedTarget: from });
+    for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "mouseenter", p, { relatedTarget: from });
+  }
+  // The pointer moves to `path` (hitPath's). A document sees it leave for a frame as a move to the
+  // frame element, and a frame's sees it come from and go to nothing, as in Firefox: first the
+  // frames it leaves, the innermost first, then the documents it is in from the outermost.
+  function hover(run, path) {
+    const last = path.length - 1, was = hovered;
+    let shared = 0;
+    while (shared < was.length && shared <= last && was[shared].place.doc === path[last - shared].place.doc) shared++;
+    // (the point in each frame left, from its place in the document around it)
+    const left = [];
+    for (let i = shared, p = path[last - shared + 1]; i < was.length && isCurrent(was[i].place); i++) {
+      const box = within(was[i].place.up, () => contentBox(was[i].place.frame));
+      p = { x: (p.x - box.x) / box.scaleX, y: (p.y - box.y) / box.scaleY, screenX: p.screenX, screenY: p.screenY };
+      left[left.length] = p;
+    }
+    const inPlace = at => call(on.prim.contains, here.doc, at.el) ? at.el : null;
+    for (let i = left.length - 1; i >= 0; i--) within(was[shared + i].place, () => cross(run, inPlace(was[shared + i]), null, left[i]));
+    for (let i = 0; i <= last; i++) {
+      const at = path[last - i];
+      within(at.place, () => { if (i >= shared || was[i].el !== at.el) cross(run, i < shared ? inPlace(was[i]) : null, at.el, at); });
+    }
+    hovered = [];
+    for (let i = last; i >= 0; i--) hovered[hovered.length] = { place: path[i].place, el: path[i].el };
+    mouse(run, path[0].el, "pointermove", path[0]);
+    mouse(run, path[0].el, "mousemove", path[0]);
+  }
+
+  // ---- focus ----
+
+  // The element with the focus and its place: a focused frame element's document has it
+  function focusedNow() {
+    for (let place = home; ;) {
+      const el = within(place, activeElement);
+      const inner = isFrame(el) ? placeIn(place, el) : null;
+      if (inner === null) return { place, el };
+      place = inner;
+    }
+  }
+  // whether `el` of here (or the editing host it is in) has the focus
+  function hasFocus(el) {
+    if (focusedNow().place.doc !== here.doc) return false;
+    const active = activeElement();
+    return active === el || (active !== null && active === editingHost(el));
+  }
+  // The focus moves into here's document from another: the element that has it loses it, and each
+  // frame element around here is its document's active one (Window.focus, which fires nothing at
+  // the frame element, as in Firefox). Unlike Firefox, the document left forgets which element had it.
+  function focusDocument() {
+    const now = focusedNow();
+    if (now.place.doc === here.doc) return;
+    const drop = () => {
+      const el = activeElement();
+      if (el && el !== call(on.prim.body, here.doc) && !isFrame(el)) call(on.prim.blur, el);
+    };
+    within(now.place, drop);
+    // (a frame here that had it: no longer active)
+    if (isFrame(activeElement())) call(on.prim.windowFocus, on.win);
+    const chain = [];
+    for (let p = here; p.up !== null; p = p.up) chain[chain.length] = p;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const p = chain[i];
+      if (within(p.up, activeElement) === p.frame) continue;
+      within(p.up, drop);
+      call(p.input.prim.windowFocus, p.input.win);
+    }
   }
   // nsFocusManager on mousedown: the nearest focusable element from the target up takes the focus;
   // with none, the focused element loses it
   function focusFrom(el) {
     for (let n = el; isElement(n); n = parentOf(n)) {
-      call(prim.focus, n, { preventScroll: true });
+      call(on.prim.focus, n, { preventScroll: true });
       if (activeElement() === n) return n;
     }
     const old = activeElement();
-    if (old && old !== call(prim.body, ownDocument)) call(prim.blur, old);
+    if (old && old !== call(on.prim.body, here.doc)) call(on.prim.blur, old);
     return null;
   }
   // A text control or editing host the action focused: its caret at the end (no text positions
@@ -669,16 +855,16 @@
     }
     const host = editingHost(el);
     if (!host) return;
-    const sel = call(prim.getSelection, ownDocument);
+    const sel = call(on.prim.getSelection, here.doc);
     const last = lastText(host);
-    if (last) call(prim.selCollapse, sel, last, call(prim.data, last).length);
-    else call(prim.selCollapse, sel, host, call(prim.childNodes, host).length);
+    if (last) call(on.prim.selCollapse, sel, last, call(on.prim.data, last).length);
+    else call(on.prim.selCollapse, sel, host, call(on.prim.childNodes, host).length);
   }
   const lastText = n => {
-    const kids = call(prim.childNodes, n);
+    const kids = call(on.prim.childNodes, n);
     for (let i = kids.length - 1; i >= 0; i--) {
       const k = kids[i];
-      if (call(prim.nodeType, k) === 3) return k;
+      if (call(on.prim.nodeType, k) === 3) return k;
       const t = lastText(k);
       if (t) return t;
     }
@@ -690,28 +876,29 @@
   function activateClick(run, el, dispatchClick) {
     const cancelled = dispatchClick();
     if (cancelled || (tag(el) === "input" && (typeOf(el) === "checkbox" || typeOf(el) === "radio"))) return;
-    if (controlDefault) call(controlDefault, mrt, el, run.lastEvent);
+    if (on.controlDefault) call(on.controlDefault, on.mrt, el, run.lastEvent);
   }
   const BUTTONS = { left: 0, middle: 1, right: 2 };
   function clickAction(run, params) {
-    const el = resolveTarget(params.target);
+    const el = resolveTarget(run, params.target);
     if (disabled(el)) throw makeError("target_disabled", nodeName(el) + " is disabled");
     if (tag(el) === "select" || (tag(el) === "input" && inList(["file", "color", "date", "time", "datetime-local", "month", "week"], typeOf(el))))
       throw makeError("unsupported_target", nodeName(el) + " opens a browser picker, which actions do not drive; set it with page.evaluate");
     const button = params.button === undefined ? "left" : params.button;
     if (!hasOwn(BUTTONS, button)) throw makeError("invalid_request", "button must be left, middle or right");
     run.button = BUTTONS[button];
-    const p = pointOf(el);
-    const hit = hitAt(el, p);
+    const path = hitPath(pointOf(el));
+    const p = path[0], hit = p.el;
     const bit = [1, 4, 2][run.button];
     run.target = hit;
     // press: one task (pointerdown, mousedown and the focus they move)
-    moveTo(run, hit, p);
+    hover(run, path);
     const downCancelled = mouse(run, hit, "pointerdown", p, { buttons: bit, detail: 1 });
     // (a cancelled pointerdown suppresses the compatibility mouse events)
     const mouseDownCancelled = downCancelled ? true : mouse(run, hit, "mousedown", p, { buttons: bit, detail: 1 });
     if (!mouseDownCancelled) {
-      const was = activeElement();
+      const was = focusedNow().el;
+      focusDocument();
       const focused = focusFrom(hit);
       if (focused && focused !== was && (isTextControl(focused) || editingHost(focused))) caretToEnd(focused);
     }
@@ -731,13 +918,13 @@
 
   // ---- keys and editing ----
 
-  const textValue = el => call(tag(el) === "textarea" ? prim.areaValue : prim.inputValue, el);
-  const setTextValue = (el, v) => call(tag(el) === "textarea" ? prim.setAreaValue : prim.setInputValue, el, v);
+  const textValue = el => call(tag(el) === "textarea" ? on.prim.areaValue : on.prim.inputValue, el);
+  const setTextValue = (el, v) => call(tag(el) === "textarea" ? on.prim.setAreaValue : on.prim.setInputValue, el, v);
   // (an email or number input has a caret its members do not show: selectionStart is null and
   // setSelectionRange throws, so it stays where setting the value puts it, at the end)
   const hidesSelection = el => tag(el) === "input" && inList(["email", "number"], typeOf(el));
-  const textSelection = el => hidesSelection(el) ? [textValue(el).length, textValue(el).length] : tag(el) === "textarea" ? [call(prim.areaSelStart, el), call(prim.areaSelEnd, el)] : [call(prim.selStart, el), call(prim.selEnd, el)];
-  const setTextSelection = (el, s, e) => hidesSelection(el) ? undefined : call(tag(el) === "textarea" ? prim.areaSetRange : prim.setRange, el, s, e);
+  const textSelection = el => hidesSelection(el) ? [textValue(el).length, textValue(el).length] : tag(el) === "textarea" ? [call(on.prim.areaSelStart, el), call(on.prim.areaSelEnd, el)] : [call(on.prim.selStart, el), call(on.prim.selEnd, el)];
+  const setTextSelection = (el, s, e) => hidesSelection(el) ? undefined : call(tag(el) === "textarea" ? on.prim.areaSetRange : on.prim.setRange, el, s, e);
 
   const NAMED = {
     Enter: { code: "Enter", keyCode: 13, press: true }, Backspace: { code: "Backspace", keyCode: 8 },
@@ -799,39 +986,39 @@
   // one character within the text node; Enter inserts a <br> (a line break: Firefox would split
   // the paragraph). Anything else is refused.
   function hostEdit(host, edit) {
-    const sel = call(prim.getSelection, ownDocument);
-    const a = call(prim.selAnchor, sel), ao = call(prim.selAnchorOffset, sel), f = call(prim.selFocus, sel), fo = call(prim.selFocusOffset, sel);
-    if (!a || !call(prim.contains, host, a)) throw makeError("unsupported_edit", "the selection is not inside the editing host");
+    const sel = call(on.prim.getSelection, here.doc);
+    const a = call(on.prim.selAnchor, sel), ao = call(on.prim.selAnchorOffset, sel), f = call(on.prim.selFocus, sel), fo = call(on.prim.selFocusOffset, sel);
+    if (!a || !call(on.prim.contains, host, a)) throw makeError("unsupported_edit", "the selection is not inside the editing host");
     if (a !== f) throw makeError("unsupported_edit", "the selection spans nodes; only a caret or a selection in one text node is edited");
-    const isText = call(prim.nodeType, a) === 3;
+    const isText = call(on.prim.nodeType, a) === 3;
     const start = ao < fo ? ao : fo, end = ao < fo ? fo : ao;
     if (!isText) {
       if (start !== end || edit.inputType !== "insertText" && edit.inputType !== "insertLineBreak")
         throw makeError("unsupported_edit", "the caret is not in a text node");
       return withRange(() => {
-        const node = edit.inputType === "insertText" ? call(prim.createTextNode, ownDocument, edit.data) : call(prim.createElement, ownDocument, "br");
-        call(prim.insertBefore, a, node, call(prim.childNodes, a)[start] || null);
-        if (edit.inputType === "insertText") call(prim.selCollapse, sel, node, edit.data.length);
-        else call(prim.selCollapse, sel, a, start + 1);
+        const node = edit.inputType === "insertText" ? call(on.prim.createTextNode, here.doc, edit.data) : call(on.prim.createElement, here.doc, "br");
+        call(on.prim.insertBefore, a, node, call(on.prim.childNodes, a)[start] || null);
+        if (edit.inputType === "insertText") call(on.prim.selCollapse, sel, node, edit.data.length);
+        else call(on.prim.selCollapse, sel, a, start + 1);
       }, a, start, start);
     }
-    const data = call(prim.data, a);
+    const data = call(on.prim.data, a);
     let from = start, to = end;
     if (start === end && edit.inputType === "deleteContentBackward") { if (start === 0) throw makeError("unsupported_edit", "deleting across nodes is not in the basic subset"); from = start - 1; }
     if (start === end && edit.inputType === "deleteContentForward") { if (end >= data.length) throw makeError("unsupported_edit", "deleting across nodes is not in the basic subset"); to = end + 1; }
     return withRange(() => {
       const text = edit.inputType === "insertText" ? edit.data : "";
-      call(prim.setData, a, sliceOf(data, 0, from) + text + sliceOf(data, to));
+      call(on.prim.setData, a, sliceOf(data, 0, from) + text + sliceOf(data, to));
       if (edit.inputType === "insertLineBreak") {
         // (Text.splitText: the rest of the text in a new node after it)
-        const whole = call(prim.data, a);
-        const rest = call(prim.createTextNode, ownDocument, sliceOf(whole, from));
-        call(prim.setData, a, sliceOf(whole, 0, from));
-        call(prim.insertBefore, parentOf(a), rest, call(prim.nextSibling, a));
-        const br = call(prim.createElement, ownDocument, "br");
-        call(prim.insertBefore, parentOf(a), br, rest);
-        call(prim.selCollapse, sel, rest, 0);
-      } else call(prim.selCollapse, sel, a, from + text.length);
+        const whole = call(on.prim.data, a);
+        const rest = call(on.prim.createTextNode, here.doc, sliceOf(whole, from));
+        call(on.prim.setData, a, sliceOf(whole, 0, from));
+        call(on.prim.insertBefore, parentOf(a), rest, call(on.prim.nextSibling, a));
+        const br = call(on.prim.createElement, here.doc, "br");
+        call(on.prim.insertBefore, parentOf(a), br, rest);
+        call(on.prim.selCollapse, sel, rest, 0);
+      } else call(on.prim.selCollapse, sel, a, from + text.length);
     }, a, from, to);
   }
   // (the edit's target range in `node`, from..to: its beforeinput's getTargetRanges, B423)
@@ -839,10 +1026,9 @@
     doEdit.range = { __proto__: null, node, from, to };
     return doEdit;
   }
-  let StaticRangeCtor = null;
   const staticRange = r => {
-    StaticRangeCtor = StaticRangeCtor || (mrt && mrt.nativeInterface ? call(mrt.nativeInterface, mrt, "StaticRange") : W.StaticRange);
-    return new StaticRangeCtor({ startContainer: r.node, startOffset: r.from, endContainer: r.node, endOffset: r.to });
+    if (on.StaticRange === null) on.StaticRange = on.nativeInterface ? call(on.nativeInterface, on.mrt, "StaticRange") : on.win.StaticRange;
+    return new on.StaticRange({ startContainer: r.node, startOffset: r.from, endContainer: r.node, endOffset: r.to });
   };
   function moveCaret(el, move) {
     if (!isTextControl(el)) return false;
@@ -864,8 +1050,8 @@
   // or radio.
   function pressKey(run, el, info, m) {
     const base = assign(modifierFields(m), { key: info.key, code: info.code, keyCode: info.keyCode, charCode: 0, which: info.keyCode,
-                                                    location: 0, repeat: false, isComposing: false, view: W });
-    const init = { bubbles: true, cancelable: true, composed: true, view: W };
+                                                    location: 0, repeat: false, isComposing: false, view: on.win });
+    const init = { bubbles: true, cancelable: true, composed: true, view: on.win };
     const edit = keyEdit(el, info, m);
     // (refused before any event: an edit outside the basic subset)
     const host = edit && edit.inputType && !isTextControl(el) ? editingHost(el) : null;
@@ -876,7 +1062,7 @@
       const ch = info.char !== null ? call(codePointAt, info.char, 0) : 13;
       cancelled = fire(run, el, "KeyboardEvent", "keypress", init, assign({}, base, { keyCode: info.char !== null ? 0 : 13, charCode: ch, which: ch }));
       if (!cancelled && info.key === "Enter" && !edit) {
-        if (isTextInput(el) && controlDefault) call(controlDefault, mrt, el, run.lastEvent);
+        if (isTextInput(el) && on.controlDefault) call(on.controlDefault, on.mrt, el, run.lastEvent);
         else if (tag(el) === "button" || (tag(el) === "a" && has(el, "href")) || (tag(el) === "input" && inList(["submit", "button", "reset", "image"], typeOf(el))))
           activateClick(run, el, () => fire(run, el, "MouseEvent", "click", init, assign(modifierFields(m), { button: 0, detail: 0 })));
       }
@@ -889,11 +1075,11 @@
           const fields = { inputType: edit.inputType, data: edit.data, isComposing: false };
           // (an editing host's edit has its target range; a text control's none, as in Firefox)
           const targetRanges = typeof doEdit === "function" && doEdit.range ? [staticRange(doEdit.range)] : [];
-          if (!fire(run, el, "InputEvent", "beforeinput", { bubbles: true, cancelable: true, composed: true, view: W, targetRanges }, fields)) {
+          if (!fire(run, el, "InputEvent", "beforeinput", { bubbles: true, cancelable: true, composed: true, view: on.win, targetRanges }, fields)) {
             if (typeof doEdit === "function") doEdit();
             else { setTextValue(el, doEdit.value); setTextSelection(el, doEdit.caret, doEdit.caret); }
             run.edits++;
-            fire(run, el, "InputEvent", "input", { bubbles: true, cancelable: false, composed: true, view: W }, fields);
+            fire(run, el, "InputEvent", "input", { bubbles: true, cancelable: false, composed: true, view: on.win }, fields);
           }
         }
       }
@@ -903,26 +1089,29 @@
       activateClick(run, el, () => fire(run, el, "MouseEvent", "click", init, assign(modifierFields(m), { button: 0, detail: 0 })));
   }
   // The element keys go to: `target` focused first (its caret at the end when the action moved
-  // the focus to it), else the focused element, else the body
+  // the focus to it), else the focused element (in a focused same-origin frame, that one's), else
+  // the body
   function keyTarget(run, params, needEditable) {
     if (params.target === undefined || params.target === null) {
-      const el = activeElement() || call(prim.body, ownDocument);
+      const now = focusedNow();
+      moveTo(run.place = now.place);
+      const el = now.el || call(on.prim.body, here.doc);
       if (!el) throw makeError("target_not_found", "nothing is focused and the document has no body");
       if (needEditable && !isTextControl(el) && !editingHost(el)) throw makeError("target_not_editable", nodeName(el) + " is not a text control or editing host");
       return el;
     }
-    const el = resolveTarget(params.target);
+    const el = resolveTarget(run, params.target);
     if (disabled(el)) throw makeError("target_disabled", nodeName(el) + " is disabled");
     if (needEditable) {
       if (tag(el) === "input" && !isTextInput(el)) throw makeError("unsupported_target", nodeName(el) + " is an input of type " + typeOf(el) + ", which typing does not edit");
       if (!isTextControl(el) && !editingHost(el)) throw makeError("target_not_editable", nodeName(el) + " is not a text control or editing host");
       if (isTextControl(el) && has(el, "readonly")) throw makeError("target_not_editable", nodeName(el) + " is read-only");
     }
-    if (activeElement() !== el && !(editingHost(el) && activeElement() === editingHost(el))) {
+    if (!hasFocus(el)) {
       pointOf(el);
-      call(prim.focus, editingHost(el) || el, { preventScroll: true });
-      const now = activeElement();
-      if (now !== el && now !== editingHost(el)) throw makeError("target_not_focusable", nodeName(el) + " cannot take the focus");
+      focusDocument();
+      call(on.prim.focus, editingHost(el) || el, { preventScroll: true });
+      if (!hasFocus(el)) throw makeError("target_not_focusable", nodeName(el) + " cannot take the focus");
       caretToEnd(el);
     }
     return el;
@@ -966,7 +1155,7 @@
     run.target = el;
     let i = 0;
     const next = () => {
-      if (activeElement() !== el && activeElement() !== editingHost(el)) throw makeError("focus_lost", "the target lost the focus after " + i + " of " + keys.length + " keys");
+      if (!hasFocus(el)) throw makeError("focus_lost", "the target lost the focus after " + i + " of " + keys.length + " keys");
       pressKey(run, el, keys[i++], run.modifiers);
       run.typed = i;
       return i < keys.length ? next : null;
@@ -982,23 +1171,23 @@
     if ((to === undefined) === (by === undefined) || !pair(to === undefined ? by : to))
       throw makeError("invalid_request", "give exactly one of to: [x, y] and by: [dx, dy]");
     if (params.target === undefined || params.target === null) {
-      const before = [call(prim.scrollX, W), call(prim.scrollY, W)];
+      const before = [call(on.prim.scrollX, on.win), call(on.prim.scrollY, on.win)];
       const x = to ? to[0] : before[0] + by[0], y = to ? to[1] : before[1] + by[1];
-      call(prim.windowScrollTo, W, { left: x, top: y, behavior: "instant" });
+      call(on.prim.windowScrollTo, on.win, { left: x, top: y, behavior: "instant" });
       run.dispatched = true;
-      run.scroll = { element: null, before, after: [call(prim.scrollX, W), call(prim.scrollY, W)] };
+      run.scroll = { element: null, before, after: [call(on.prim.scrollX, on.win), call(on.prim.scrollY, on.win)] };
       return null;
     }
-    const el = resolveTarget(params.target);
+    const el = resolveTarget(run, params.target);
     run.target = el;
-    const style = prim.getComputedStyle ? call(prim.getComputedStyle, W, el) : null;
+    const style = on.prim.getComputedStyle ? call(on.prim.getComputedStyle, on.win, el) : null;
     const scrollable = style && test(/(auto|scroll|hidden)/, style.overflowX + " " + style.overflowY) &&
-      (call(prim.scrollHeight, el) > call(prim.clientHeight, el) || call(prim.scrollWidth, el) > call(prim.clientWidth, el));
+      (call(on.prim.scrollHeight, el) > call(on.prim.clientHeight, el) || call(on.prim.scrollWidth, el) > call(on.prim.clientWidth, el));
     if (!scrollable) throw makeError("target_not_scrollable", nodeName(el) + " is not a scroll container with anything to scroll");
-    const before = [call(prim.scrollLeft, el), call(prim.scrollTop, el)];
-    call(prim.elementScrollTo, el, { left: to ? to[0] : before[0] + by[0], top: to ? to[1] : before[1] + by[1], behavior: "instant" });
+    const before = [call(on.prim.scrollLeft, el), call(on.prim.scrollTop, el)];
+    call(on.prim.elementScrollTo, el, { left: to ? to[0] : before[0] + by[0], top: to ? to[1] : before[1] + by[1], behavior: "instant" });
     run.dispatched = true;
-    run.scroll = { element: nodeName(el), before, after: [call(prim.scrollLeft, el), call(prim.scrollTop, el)] };
+    run.scroll = { element: nodeName(el), before, after: [call(on.prim.scrollLeft, el), call(on.prim.scrollTop, el)] };
     return null;
   }
 
@@ -1052,17 +1241,17 @@
       out.value = v.length > 4096 ? sliceOf(v, 0, 4096) : v;
       out.selection = textSelection(el);
     } else if (editingHost(el)) {
-      const t = call(prim.textContent, editingHost(el));
+      const t = call(on.prim.textContent, editingHost(el));
       out.text = t.length > 4096 ? sliceOf(t, 0, 4096) : t;
-    } else if (tag(el) === "input" && (typeOf(el) === "checkbox" || typeOf(el) === "radio")) out.checked = call(prim.checked, el);
+    } else if (tag(el) === "input" && (typeOf(el) === "checkbox" || typeOf(el) === "radio")) out.checked = call(on.prim.checked, el);
     return out;
   }
   function actionResult(run) {
     const out = { action: run.action, events: run.log, input: { source: "mcp", trusted_events: true, user_activation: false } };
     if (run.logDropped) out.events_dropped = run.logDropped;
     if (run.target) out.target = describeFocus(run.target);
-    const active = activeElement();
-    out.focused = active ? describeFocus(active) : null;
+    const focused = focusedNow();
+    out.focused = focused.el ? within(focused.place, () => describeFocus(focused.el)) : null;
     if (run.action === "type") out.typed = run.typed;
     if (run.action === "type" || run.action === "key") out.edits = run.edits;
     if (run.defaultAction) out.default_action = run.defaultAction;
@@ -1075,11 +1264,15 @@
     return out;
   }
   const ACTIONS = { click: clickAction, type: typeAction, key: keyAction, scroll: scrollAction, navigate: navigateAction };
-  // Run one step of `entry`'s action; settles it when the action ends or fails
+  // Run one step of `entry`'s action, in its target's place; settles it when the action ends or fails
   function step(id, entry, fn) {
+    within(entry.run.place, () => stepHere(id, entry, fn));
+  }
+  function stepHere(id, entry, fn) {
     const run = entry.run;
     let next;
     try {
+      if (!isCurrent(here)) throw makeError("stale_node", "the target's frame left the page or has another document since the action's last step");
       next = fn();
     } catch (e) {
       const code = e && typeof e.code === "string" && e.name === "ControlError" ? e.code : "execution_unknown";
@@ -1109,7 +1302,7 @@
     counts.started++;
     const entry = { settled: false, envelope: null, cleanups: [], controller: null, cancelled: false, next: null,
                     run: { action: request.action, log: [], logDropped: 0, dispatched: false, edits: 0, typed: 0, button: 0,
-                           modifiers: { ctrl: false, shift: false, alt: false, meta: false }, target: null } };
+                           modifiers: { ctrl: false, shift: false, alt: false, meta: false }, target: null, place: home } };
     pending[id] = entry;
     pendingCount++;
     step(id, entry, () => ACTIONS[request.action](entry.run, params));
@@ -1381,7 +1574,6 @@
     shadowRoot: findMember(ElementProto, "shadowRoot", "get"),
     host: findMember(protoOf("ShadowRoot"), "host", "get"),
     assignedSlot: findMember(ElementProto, "assignedSlot", "get"), assignedSlotText: findMember(protoOf("Text"), "assignedSlot", "get"),
-    shadowFromPoint: findMember(protoOf("ShadowRoot"), "elementFromPoint", "value"),
     shadowById: findMember(protoOf("ShadowRoot"), "getElementById", "value"),
   };
   // What the bridge knows of each of this runtime's windows (__mrt.controlRead), taken as each is
@@ -1398,17 +1590,18 @@
     const entry = create(null);
     entry.win = win;
     entry.read = win.__mrt.controlRead;
+    entry.input = inputOf(win, win === global ? prim : membersOf(win));
     push(windowReads, entry);
     const names = ownKeys(win);
     for (let i = 0; i < names.length; i++) if (typeof names[i] === "string" && sliceOf(names[i], 0, 4) === "HTML") void win[names[i]];
   }
   noteWindow(global);
-  const ownReads = windowReads[0].read;
-  // that of the window in frame element `el`, or null: none, or another origin's or runtime's
-  function readsOfFrame(el) {
+  moveTo(home = placeOf(null, null, ownDocument, windowReads[0]));
+  // the entry of the window in frame element `el`, or null: none, or another origin's or runtime's
+  function windowOfFrame(el) {
     if (!isElement(el) || !frameWindows(1, el)) return null;
     const win = frameWindows(0, el);
-    for (let i = 1; i < windowReads.length; i++) if (windowReads[i].win === win) return windowReads[i].read;
+    for (let i = 1; i < windowReads.length; i++) if (windowReads[i].win === win) return windowReads[i];
     return null;
   }
 
@@ -1742,9 +1935,7 @@
 
   // ---- links, buttons and frames ----
 
-  // (a frame document of this runtime has no frame_id, and actions do not reach into it: no
-  // node_ref for what is in it)
-  const refMember = (run, el) => { if (!run.own) return ""; run.refs++; return ',"node_ref":"' + addRef(el) + '"'; };
+  const refMember = (run, el) => { run.refs++; return ',"node_ref":"' + addRef(el, run.place) + '"'; };
   function linkItem(run, el, ctx) {
     const found = create(null);
     found.heading = ctx.heading;
@@ -1770,8 +1961,8 @@
     let out = '{"type":"frame"' + (name ? member("name", clipped(name, READ_NAME)) : "");
     const id = run.reads.frame(el);
     if (id !== undefined) return out + member("frame", id) + "}";
-    const reads = readsOfFrame(el);
-    if (reads) { run.refs++; return out + textMember("url", reads.url(), READ_URL) + ',"frame_ref":"' + addRef(el) + '"}'; }
+    const inner = placeIn(run.place, el);
+    if (inner) { run.refs++; return out + textMember("url", inner.reads.url(), READ_URL) + ',"frame_ref":"' + addRef(el, run.place) + '"}'; }
     const src = attr(el, "src");
     return out + (src === null ? "" : textMember("src", src, READ_URL)) + "}";
   }
@@ -1785,8 +1976,7 @@
     for (let i = 0; i < run.stack.length; i++) push(stack, copyPosition(run.stack[i]));
     saved.stack = stack;
     saved.offset = offset;
-    saved.doc = run.doc;
-    saved.frame = run.frame;
+    saved.place = run.place;
     saved.tail = run.tail;
     saved.heading = run.textHeading;
     const id = "c-" + toStr(++cursorNext);
@@ -1926,30 +2116,28 @@
         const saved = cursors[request.cursor];
         const stale = () => errorEnvelope("stale_cursor", "admission", "the page changed where the cursor stood, or the cursor was dropped; read again from the start");
         if (saved === undefined) return stale();
-        if (saved.frame !== null && (!call(nodeConnected, saved.frame) || frameWindows(1, saved.frame) !== saved.doc)) return stale();
+        if (!isCurrent(saved.place)) return stale();
         run.stack = newList();
         for (let i = 0; i < saved.stack.length; i++) {
           if (!holds(saved.stack[i])) return stale();
           push(run.stack, copyPosition(saved.stack[i]));
         }
-        run.doc = saved.doc;
-        run.frame = saved.frame;
+        run.place = saved.place;
         offset = saved.offset;
         run.tail = saved.tail;
         // (the heading the cut text had: the walk compares the next text node's against it)
         run.textHeading = saved.heading;
       } else {
-        run.frame = null;
-        run.doc = ownDocument;
+        run.place = home;
         if (request.frame_ref !== null) {
-          run.frame = request.frame_ref in refs ? refs[request.frame_ref].node : null;
-          if (run.frame === null || !call(nodeConnected, run.frame))
+          const entry = request.frame_ref in refs ? refs[request.frame_ref] : null;
+          if (entry === null || !refHolds(entry))
             return errorEnvelope("stale_node", "admission", "no such frame_ref (unknown, dropped or no longer in the document)");
-          run.doc = readsOfFrame(run.frame) ? frameWindows(1, run.frame) : null;
-          if (run.doc === null) return errorEnvelope("frame_not_found", "admission", "the frame_ref is not a frame whose document is read this way");
+          run.place = placeIn(entry.place, entry.node);
+          if (run.place === null) return errorEnvelope("frame_not_found", "admission", "the frame_ref is not a frame whose document is read this way");
         }
         run.stack = newList();
-        const top = enter(run.doc);
+        const top = enter(run.place.doc);
         top.ctx = create(null);
         top.ctx.heading = 0;
         top.ctx.quiet = false;
@@ -1958,10 +2146,9 @@
         top.element = null;
         push(run.stack, top);
       }
-      run.own = run.frame === null;
-      run.reads = run.own ? ownReads : readsOfFrame(run.frame);
+      run.reads = run.place.reads;
       const next = walk(run, offset, end);
-      const titles = elementsOf(run.doc, 1, n => tag(n) === "title"), bases = elementsOf(run.doc, 1, n => tag(n) === "base" && has(n, "href"));
+      const titles = elementsOf(run.place.doc, 1, n => tag(n) === "title"), bases = elementsOf(run.place.doc, 1, n => tag(n) === "base" && has(n, "href"));
       return '{"s":"done","k":"value","v":{"url":' + stringify(run.reads.url()) +
         ',"base":' + (bases.length ? stringify(attr(bases[0], "href")) : "null") +
         ',"title":' + stringify(titles.length ? clipped(squeeze(call(prim.textContent, titles[0])), READ_NAME) : "") +

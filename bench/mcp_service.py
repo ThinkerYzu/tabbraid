@@ -64,7 +64,7 @@ DOCUMENT = dict(ID, description="The frame's current document id, from page.info
 TIMEOUT = {"type": "integer", "minimum": 1, "maximum": runtime_control.MAX_DEADLINE_MS,
            "description": f"Total deadline from admission, in ms (default {runtime_control.DEADLINE_MS})"}
 TARGET = {"type": "object", "description": "Exactly one element: a CSS selector matched in the document, or a node_ref from "
-                                           "context.ref", "minProperties": 1, "maxProperties": 1, "additionalProperties": False,
+                                           "page.read (also one in a frame read by frame_ref) or context.ref", "minProperties": 1, "maxProperties": 1, "additionalProperties": False,
           "properties": {"selector": {"type": "string", "minLength": 1, "maxLength": 4096},
                          "node_ref": {"type": "string", "minLength": 1, "maxLength": 4096}}}
 MODIFIERS = {"type": "array", "items": {"enum": ["ctrl", "shift", "alt", "meta"]}, "uniqueItems": True}

@@ -208,8 +208,16 @@ A part can end in the middle of a text, even in the middle of a word. The next p
 Frames are listed where they are in the page, and each is read by its own call.
 
 - A frame of another site has `frame_id`, `document_id` and `url`. Read it with those. Its references work with the other page tools and the same `frame_id`.
-- A same-origin frame that shares its parent's runtime has no `frame_id`. It has a `frame_ref` and `url`. Read it with the parent's `frame_id` and `document_id` and that `frame_ref`. Its links, buttons and fields have no `node_ref`, because `page.click` and `page.type` do not reach into such a frame; act on it with `page.evaluate` from the parent. Frames inside it are listed the same way.
+- A same-origin frame that shares its parent's runtime has no `frame_id`. It has a `frame_ref` and `url`. Read it with the parent's `frame_id` and `document_id` and that `frame_ref`. Frames inside it are listed the same way.
 - A frame with neither has no document to read yet, for example while it loads. It has its `src`.
+
+The links, buttons and fields in a frame read by `frame_ref` have a `node_ref` too. Use it with `page.click`, `page.type` and `page.key` and the same `frame_id` and `document_id` as for the read, however deep the frame is:
+
+- The page is scrolled so that the target shows. A frame covered there by something of the page around it is `target_obscured`; a hidden one is `target_not_visible`.
+- The runtime does not scroll such a frame's own document. A target below or beside the part of it that shows is `target_not_visible`, with nothing done.
+- The focus moves into the frame, and out of it with the next click or typing elsewhere. `page.key` without a target goes to the focused element, also in such a frame.
+- When the frame loads another document or is removed, its references fail with `stale_node`, although the page's `document_id` stays the same: read the frame again. During an action the same happens with `execution_state: "started"`.
+- A `selector` matches the page's own document only.
 
 ### Whether a script was sent into the page
 
