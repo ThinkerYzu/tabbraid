@@ -273,6 +273,108 @@ class BrokerChecks(unittest.TestCase):
             self.broker.execute("h", self.runtime_id, frame, doc, "return '1'")
         self.assertEqual(e.exception.code, "frame_not_found")
 
+    # page.info's `injected`: whether a caller's script was admitted since the main document loaded
+
+    def injected(self):
+        return self.broker.info(self.runtime_id)["injected"]
+
+    def test_injected_counts_scripts_from_admission(self):
+        self.assertIs(self.injected(), False)
+        self.execute("queued")
+        self.assertIs(self.injected(), True)            # (nothing has taken it)
+        self.viewer.navigation_committed("http://example.test/2", 2)
+        self.assertIs(self.injected(), False)
+        self.doc = self.broker.documents["main"].id
+        self.evaluate("e")
+        self.assertIs(self.injected(), True)
+        # one withdrawn before it ran counts, and its repeat after a navigation is not a new one
+        self.assertEqual(self.broker.cancel("e")["error"]["execution_state"], "not_started")
+        self.assertIs(self.injected(), True)
+        self.viewer.navigation_committed("http://example.test/3", 3)
+        self.evaluate("e")
+        self.assertIs(self.injected(), False)
+
+    def test_injected_ignores_refused_scripts_and_other_tools(self):
+        for refused in (lambda: self.execute("x", document_id="d-nope"), lambda: self.evaluate("y", ""),
+                        lambda: self.broker.evaluate("z", self.runtime_id, "f-nope", self.doc, "() => 1")):
+            self.assertRaises(ControlError, refused)
+        for tool, params in (("page.click", {"target": {"selector": "a"}}), ("page.type", {"target": {"selector": "a"}, "text": "t"}),
+                             ("page.key", {"key": "Enter"}), ("page.scroll", {"to": [0, 1]}), ("page.navigate", {"action": "reload"})):
+            self.broker.act(tool, tool, self.runtime_id, "main", self.doc, params)
+        self.broker.read(self.runtime_id, "main", self.doc)
+        self.broker.diagnostics(self.runtime_id)
+        self.assertEqual(self.broker.stats["admitted"], 6)
+        self.assertIs(self.injected(), False)
+
+    def test_injected_in_a_frame_stays_after_the_frame(self):
+        self.viewer.add_frame(7)
+        frame = self.broker.frame_id(7)
+        self.broker.evaluate("f", self.runtime_id, frame, self.broker.documents[frame].id, "() => 1")
+        self.assertIs(self.injected(), True)
+        self.broker.document_replaced(7)                # (the frame navigates)
+        self.assertIs(self.injected(), True)
+        self.viewer.remove_frame(7)
+        self.assertIs(self.injected(), True)
+        self.viewer.navigation_started("http://example.test/next")
+        self.viewer.navigation_committed("http://example.test/next", 2)
+        self.assertIs(self.injected(), False)
+
+    def test_injected_stays_when_a_navigation_fails(self):
+        self.execute("x")
+        self.viewer.navigation_started("http://example.test/next")
+        self.viewer.navigation_failed("http://example.test/next", "no")
+        self.assertIs(self.injected(), True)
+
+    def test_injected_in_a_frame_of_the_loading_page_carries_over(self):
+        # (a destination's frames are listed before it commits; this one is gone again by then)
+        self.viewer.navigation_started("http://example.test/next")
+        self.viewer.add_frame(8)
+        frame = self.broker.frame_id(8)
+        self.broker.evaluate("f", self.runtime_id, frame, self.broker.documents[frame].id, "() => 1")
+        self.viewer.remove_frame(8)
+        self.viewer.navigation_committed("http://example.test/next", 2)
+        self.assertIs(self.injected(), True)
+        self.viewer.navigation_started("http://example.test/last")
+        self.viewer.navigation_committed("http://example.test/last", 3)
+        self.assertIs(self.injected(), False)
+
+    def test_injected_carries_over_with_an_open_window(self):
+        def navigate(pid, closing=False):
+            self.viewer.navigation_started("http://example.test/next")
+            if closing:
+                self.viewer.window_event(1, "closed")
+            self.viewer.navigation_committed("http://example.test/next", pid)
+            self.doc = self.broker.documents["main"].id
+        self.viewer.window_event(1, "opening", url="http://example.test/w")
+        navigate(2)
+        self.assertIs(self.injected(), False)           # (no script ever)
+        self.execute("x")
+        self.viewer.window_event(1, "ready")
+        navigate(3)
+        self.assertIs(self.injected(), True)
+        navigate(4, closing=True)                       # (its last message may have reached this page)
+        self.assertIs(self.injected(), True)
+        navigate(5)
+        self.assertIs(self.injected(), False)
+
+    def test_injected_carries_over_to_a_document_the_page_made(self):
+        self.viewer.navigation_committed("http://example.test/", 2, True)
+        self.assertIs(self.injected(), False)
+        self.doc = self.broker.documents["main"].id
+        self.execute("x")
+        self.viewer.navigation_committed("http://example.test/", 3, True)
+        self.assertIs(self.injected(), True)
+        self.viewer.navigation_committed("http://example.test/", 4)
+        self.assertIs(self.injected(), False)
+
+    def test_injected_starts_clean_in_a_new_runtime(self):
+        self.execute("x")
+        self.broker.runtime_ended()
+        self.runtime_id = self.broker.runtime_opening("http://example.test/")
+        self.assertIs(self.injected(), False)           # (no document yet)
+        self.broker.runtime_started(http_viewer.Viewer("page", "http://example.test/", [800, 600]), None)
+        self.assertIs(self.injected(), False)
+
     def test_async_polls_without_holding_the_queue(self):
         op = self.execute("p", poll="return 'poll'")
         (start,) = self.rt.take()
@@ -1483,6 +1585,107 @@ class Actions(Evaluate):
             time.sleep(0.05)
         self.assertNotIn("abcXX", seen)
         self.assertNotIn("abcc", seen)
+
+
+class Injected(Actions):
+    """page.info's `injected` in the real runtime, and what a script leaves for later documents."""
+
+    def info(self, info):
+        return self.ok("page.info", {"runtime_id": info["runtime_id"]})
+
+    def navigate(self, info, op_id, action="reload", **params):
+        self.done(info, "page.navigate", op_id, action=action, **params)
+        return self.info(info)
+
+    def wait_info(self, info, accept, timeout=20):
+        end = time.monotonic() + timeout
+        while not accept(now := self.info(info)):
+            self.assertLess(time.monotonic(), end, now)
+            time.sleep(0.05)
+        return now
+
+    def test_new_documents_start_clean(self):
+        info = self.open("form.html")
+        self.assertIs(info["injected"], False)
+        self.done(info, "page.click", "click", target={"selector": "body"})
+        self.ok("page.read", {"runtime_id": info["runtime_id"], "document_id": info["frames"][0]["document_id"]})
+        self.assertIs(self.info(info)["injected"], False)
+        # what a script can leave running in its document: a timer, a shared worker, a channel
+        # (each reports to localStorage, which later documents share)
+        self.value(info, """() => {
+            const mark = who => localStorage.setItem(who, String(Number(localStorage.getItem(who) || 0) + 1));
+            const worker = new SharedWorker(URL.createObjectURL(new Blob(["onconnect = e => setInterval(() => e.ports[0].postMessage(1), 20)"])));
+            worker.port.onmessage = () => mark('worker');
+            new BroadcastChannel('c').onmessage = () => mark('channel');
+            setInterval(() => mark('timer'), 20);
+            window.left = 1;
+        }""", "leave")
+        self.value(info, "() => new Promise(done => setTimeout(done, 500))", "let-run")
+        self.assertIs(self.info(info)["injected"], True)
+        self.value(info, "() => { location.hash = 'here'; history.pushState(1, '', '?pushed'); }", "same-document")
+        self.assertIs(self.info(info)["injected"], True)
+        pid = self.info(info)["pid"]
+        reloaded = self.navigate(info, "reload")
+        self.assertIs(reloaded["injected"], False)
+        self.assertNotEqual(reloaded["pid"], pid)
+        self.assertFalse(os.path.exists(f"/proc/{pid}"))
+        counts = "() => [typeof left, ...['timer', 'worker'].map(k => Number(localStorage.getItem(k)))]"
+        first = self.value(reloaded, counts, "counts-1")["value"]
+        self.assertEqual(first[0], "undefined")
+        self.assertGreater(min(first[1:]), 0)           # (they did run before)
+        self.value(reloaded, "() => { new SharedWorker('data:,'); new BroadcastChannel('c').postMessage(1); return new Promise(done => setTimeout(done, 500)); }", "wait")
+        self.assertEqual(self.value(reloaded, counts, "counts-2")["value"], first)
+        # Back loads the document again, in a new process: nothing of the scripted one is restored
+        self.value(reloaded, "() => { window.left = 2; }", "leave-2")
+        away = self.navigate(reloaded, "away", "goto", url=self.base + "second.html")
+        self.assertIs(away["injected"], False)
+        back = self.navigate(away, "back", "back")
+        self.assertIs(back["injected"], False)
+        self.assertEqual(self.value(back, "() => typeof left", "left")["value"], "undefined")
+
+    def test_document_made_by_a_script(self):
+        info = self.open("form.html")
+        self.value(info, """() => { location.href = "javascript:'<title>made</title><script>window.mine = 1<\\/script>'"; }""", "make")
+        made = self.wait_info(info, lambda i: (i["frames"][0]["state"] or {}).get("title") == "made")
+        self.assertNotEqual(made["frames"][0]["document_id"], info["frames"][0]["document_id"])
+        self.assertIs(made["injected"], True)
+        self.assertEqual(self.value(made, "() => window.mine", "mine")["value"], 1)
+        self.assertIs(self.navigate(made, "reload")["injected"], False)
+
+    def test_open_window_reaches_later_documents(self):
+        info = self.open("form.html")
+        # (window.open needs a person's click: page.click gives no user activation)
+        session, batches = self.snapshot()
+        keep, seq = self.element(batches, "keep"), batches[-1]["seq"]
+        self.api("input", {"session": session, "ack": seq, "events": []})
+        self.api("input", {"session": session, "ack": seq, "events": [
+            {"type": "click", "iface": "MouseEvent", "target": keep, "active": keep, "task": 1, "bubbles": True,
+             "cancelable": True, "composed": True, "fields": {"button": 0}}]})
+        self.assertIs(self.value(info, "() => { window.w = open('/second.html'); return w !== null; }", "open")["value"], True)
+        self.wait_child(info)
+        code = "setInterval(() => { opener.location = 'javascript:document.title=%22reached%22;void 0'; }, 200); void 0"
+        self.value(info, "code => { w.location = 'javascript:' + code; }", "script-child", code)
+        self.wait_info(info, lambda i: self.title(i, "t" + str(time.monotonic())) == "reached")
+        later = self.navigate(info, "away", "goto", url=self.base + "second.html")
+        # (read without a script of ours: the title is the earlier document's window's doing)
+        self.assertIs(later["injected"], True)
+        end = time.monotonic() + 10
+        while (title := self.ok("page.read", {"runtime_id": info["runtime_id"], "document_id": later["frames"][0]["document_id"]})["title"]) != "reached":
+            self.assertLess(time.monotonic(), end, title)
+            time.sleep(0.1)
+
+    def title(self, info, op_id):
+        return self.value(info, "() => document.title", op_id)["value"]
+
+    def wait_child(self, info):
+        end = time.monotonic() + 30
+        while True:
+            log = "".join(p.read_text() for p in (self.root / "logs").glob("window-*.log"))
+            if "VIEWER_URL" in log:
+                time.sleep(2)
+                return
+            self.assertLess(time.monotonic(), end, log)
+            time.sleep(0.1)
 
 
 class Diagnostics(Evaluate):

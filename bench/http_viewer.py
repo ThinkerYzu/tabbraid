@@ -300,6 +300,7 @@ class Viewer:
         self.windows = {}
         self.windows_seq = 0
         self.windows_floor = 0
+        self.navigating_windows = False     # whether any was open when the current navigation started
         self.polled_windows = 0
         self.closed = False
         # runtime control (bench/runtime_control.py): the broker told of waits, frames and document
@@ -646,6 +647,12 @@ class Viewer:
         with self.lock:
             return [dict(window) for window in self.windows.values() if window["state"] in ("opening", "ready")]
 
+    def windows_outlive_navigation(self):
+        """For the document a navigation just committed: whether a window an earlier document opened is
+        open, or was when the navigation started (its last message may have reached the new page)."""
+        with self.lock:
+            return self.navigating_windows or bool(self.open_windows())
+
     def slow_script(self, fid, ms, worker=False):
         """Runtime `fid`'s page script has run for `ms` (its SlowScriptInterrupt asks each second from
         the limit on): whether to end it. A stopping session ends it; an attached viewer's user is
@@ -698,6 +705,7 @@ class Viewer:
     def navigation_started(self, url):
         with self.lock:
             self.navigating = url
+            self.navigating_windows = bool(self.open_windows())
             self._notify_all()
 
     def navigation_failed(self, url, why):
@@ -719,10 +727,11 @@ class Viewer:
         self.notice, self.notice_seq = text[:2000], self.notice_seq + 1
         self._notify_all()
 
-    def navigation_committed(self, url, pid):
+    def navigation_committed(self, url, pid, made_by_page=False):
         """The page is a new runtime's document: the session ends (its viewer attaches again and gets
         a snapshot of the new document), and everything kept for the old document goes: accepted
-        input, media handles and bytes, the WebGL history and contexts"""
+        input, media handles and bytes, the WebGL history and contexts. `made_by_page`: the new
+        document is a javascript: URL's result, a string the old one's script made"""
         with self.lock:
             if self.session:
                 self.navigated_sessions.add(self.session)
@@ -748,7 +757,7 @@ class Viewer:
             self.doc_epoch += 1
             self._notify_all()
         if self.observer:
-            self.observer.document_replaced(None, pid)
+            self.observer.document_replaced(None, pid, made_by_page)
 
     def input(self, session, ack, events, viewport=None, visible=None):
         if not isinstance(events, list) or len(events) > 256 or any(not isinstance(e, dict) for e in events):

@@ -147,7 +147,7 @@ Every page tool takes `runtime_id`, `frame_id` (default `main`) and the frame's 
 | `runtime.list` | The open runtime (none or one): id, state, URL, PID, whether a viewer tab is attached; what became of the previous one |
 | `runtime.open` | Open an http(s) URL into the empty slot (`runtime_exists` otherwise); returns once the document is parsed and DOMContentLoaded ran, with its ids and the `viewer_url` a person can open |
 | `runtime.close` | Close the page and its frames; the endpoint and viewer URL stay |
-| `page.info` | URL, state, viewport, viewer state; each frame's id, document id, and last-read URL, title and Back/Forward availability. While a URL given to the launcher is still opening, the state is `starting` and the frame list may be empty: ask again until it is `ready` (`runtime.open` waits for this itself) |
+| `page.info` | URL, state, viewport, viewer state; each frame's id, document id, and last-read URL, title and Back/Forward availability; and `injected`, whether a script was sent into the page ([below](#whether-a-script-was-sent-into-the-page)). While a URL given to the launcher is still opening, the state is `starting` and the frame list may be empty: ask again until it is `ready` (`runtime.open` waits for this itself) |
 | `page.read` | The document as a person sees it: text, links, buttons, form fields and child frames in page order, without running any script of yours ([below](#reading-a-page)) |
 | `page.evaluate` | Call a JavaScript function expression as `fn(args, context)` in the page and await its Promise ([details](viewer.md#runtime-control)) |
 | `page.click`, `page.type`, `page.key`, `page.scroll`, `page.navigate` | Basic input through the runtime's own event and default-action path, with or without a viewer tab ([details](viewer.md#runtime-control)) |
@@ -209,6 +209,27 @@ Frames are listed where they are in the page, and each is read by its own call.
 - A frame of another site has `frame_id`, `document_id` and `url`. Read it with those. Its references work with the other page tools and the same `frame_id`.
 - A same-origin frame that shares its parent's runtime has no `frame_id`. It has a `frame_ref` and `url`. Read it with the parent's `frame_id` and `document_id` and that `frame_ref`. Its links, buttons and fields have no `node_ref`, because `page.click` and `page.type` do not reach into such a frame; act on it with `page.evaluate` from the parent. Frames inside it are listed the same way.
 - A frame with neither has no document to read yet, for example while it loads. It has its `src`.
+
+### Whether a script was sent into the page
+
+`page.info` (and `runtime.open`'s answer) has `injected`, true or false: whether a caller's script was admitted for the current main document, or for any frame in it, since that document loaded. A program that takes over a page from another client can check it before it types something private.
+
+| | |
+|---|---|
+| Counts | `page.evaluate`, and `broker.execute` of the [control interface](viewer.md#runtime-control). They count once admitted, also when the script is still queued, was cancelled before it ran, or failed |
+| Does not count | `page.read`, `page.click`, `page.type`, `page.key`, `page.scroll`, `page.navigate`, `page.diagnostics`; a script refused before admission (`stale_document`, `invalid_request`, `queue_full`); repeating an `operation_id` whose outcome is still kept |
+| Stays true | When the URL changes within the document (a fragment, `history.pushState`), when the frame navigates or is removed, and when a navigation fails |
+| Becomes false | When another document replaces the main one, also by `page.navigate` with `reload`, `back` or `forward`, except in the cases below; and in a new runtime |
+
+**Can an earlier script act in a later document?** Mostly not. Every new main document runs in a new process, also after Back or Forward, which load the page again. The old process is killed with its timers, promises, workers, shared workers and channels before the new document gets its `document_id`, and so are its frames' processes. Operations sent to the old document end with it. There are no service workers. In these cases an earlier script can still act, and `injected` stays true in the new document:
+
+- **The script wrote the new document.** Setting `location` to a `javascript:` URL that returns a string makes a new document from that string, at the same URL.
+- **A window opened from the page is still open.** It keeps running when the page that opened it is replaced, and it can navigate its opener to a `javascript:` URL, which runs in the main window's current document. `injected` stays true if the document before had it and any such window was open when the navigation started or finished, whoever opened it. Close the windows, then load the page again. The [open-tabs resource](#subscribe-to-new-tabs) lists them.
+- **The script went to a frame while a navigation was loading.** The frame may belong to the page that is loading. Such a script counts for both documents.
+
+`injected` is about code, not data. A script can leave cookies, localStorage, sessionStorage, IndexedDB and Cache Storage behind, and can choose the URL that loads next. The site's own code in a later document may act on those.
+
+Stop the other clients' calls before you read `injected`: it says nothing about a script sent afterwards. If `navigation` is not null, a new document is on its way; wait for it and read again.
 
 ### Pages that replace a field while you type
 

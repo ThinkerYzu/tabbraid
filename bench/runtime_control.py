@@ -89,6 +89,8 @@ HELPER_CODES = ("script_error", "unsupported_value", "result_too_large", "stale_
                 "target_not_focusable", "target_not_scrollable", "unsupported_target", "unsupported_key", "unsupported_edit",
                 "focus_lost", "no_history_entry")
 
+# the operations that run a caller's own code: page.evaluate and broker.execute (page.info's `injected`)
+SCRIPT_TOOLS = ("evaluate", "execute")
 # the basic actions (DESIGN "Basic interaction semantics"): tool -> the helper's action name
 ACTIONS = {"page.click": "click", "page.type": "type", "page.key": "key", "page.scroll": "scroll", "page.navigate": "navigate"}
 HELPER_TOOLS = ("evaluate", "page.read") + tuple(ACTIONS)
@@ -264,6 +266,9 @@ class Document:
         self.state = None           # its URL, title and history position, as last read: {..., "sequence"}
         self.diag_captured = 0      # diagnostics its helper had recorded, as last read (state or drain)
         self.diag_drained = 0       # of those, handed over to the runtime's ring
+        # (the main document's) a caller's script was admitted for it or a frame of it, or one
+        # admitted earlier can still act in it: page.info's `injected`
+        self.injected = False
 
 
 class Diagnostics:
@@ -331,6 +336,7 @@ class Broker:
         self.previous = None        # what became of the last runtime: {"runtime_id", "state", "error"}
         self.documents = {}         # frame id ("main" or an opaque child id) -> Document
         self.frame_ids = {}         # driver frame number -> opaque frame id
+        self.loading_injected = False   # a script was admitted for a frame while a navigation loads (_mark_injected)
         self.kill_runtime = self._kill_runtime   # (the checks replace it)
         self.ops = {}               # operation id -> Operation, not finished
         self.records = {}           # record id -> Operation, records sent and not answered
@@ -357,6 +363,7 @@ class Broker:
                          "opened": time.time(), "close": False, "error": None, "terminating": None}
             self.documents.clear()
             self.frame_ids.clear()
+            self.loading_injected = False
             self.diag = Diagnostics()
             self.drains.clear()
             self.lock.notify_all()
@@ -437,8 +444,9 @@ class Broker:
                 self._diag_lost(frame, self.documents.pop(frame, None), "the frame was removed")
                 self._document_gone(frame)
 
-    def document_replaced(self, fid, pid=None):
-        """A navigation committed: the frame's document is a new one, under a fresh document_id."""
+    def document_replaced(self, fid, pid=None, made_by_page=False):
+        """A navigation committed: the frame's document is a new one, under a fresh document_id.
+        `made_by_page`: its HTML is a string the old document's script made (a javascript: URL)."""
         with self.lock:
             frame = self.frame_id(fid)
             if frame is None or self.slot is None:
@@ -453,6 +461,8 @@ class Broker:
             doc.ready = True
             if fid is None:
                 self.slot.update(pid=pid, url=viewer.page_url)
+                doc.injected = self._injection_outlives(old, made_by_page)
+                self.loading_injected = False
             # a page.navigate waiting for this document: done, with the new identity
             for op in navigating:
                 value = dict(op.result["value"]) if op.result else {}
@@ -470,6 +480,7 @@ class Broker:
         and the document it started from stays."""
         with self.lock:
             if kind == "failed" and self.slot is not None:
+                self.loading_injected = False   # (the destination is gone, with its frames)
                 doc = self.documents.get("main")
                 self.diag.stage({"kind": "request_failed", "frame_id": "main", "document_id": doc.id if doc else None,
                                  "resource": "document", "method": "GET", "url": str(url)[:8192], "error": str(message)[:4096]})
@@ -612,9 +623,36 @@ class Broker:
                              **({"parent": "main"} if doc.fid is not None else {}),
                              # (as the helper last read it: at readiness, after an evaluation or an action)
                              "state": doc.state})
-            out.update(frames=docs, viewport=list(viewer.viewport) if viewer else None,
+            main = self.documents.get("main")
+            out.update(frames=docs, injected=bool(main and main.injected), viewport=list(viewer.viewport) if viewer else None,
                        navigation={"state": "loading", "url": viewer.navigating} if viewer and viewer.navigating else None)
             return out
+
+    def _mark_injected(self, frame_id):
+        """(under the lock) a caller's script is admitted for `frame_id`: the main document has it from
+        now on, whatever becomes of the operation or the frame.
+
+        While a navigation loads, the frame may be the destination's (its frames are listed before it
+        commits), so the next main document has it too."""
+        main = self.documents.get("main")
+        if main is not None:
+            main.injected = True
+        viewer = self.slot["viewer"]
+        # (the epoch differs when the commit is done and document_replaced has not run yet)
+        if frame_id != "main" and viewer is not None and (viewer.navigating or main is None or viewer.doc_epoch != main.epoch):
+            self.loading_injected = True
+
+    def _injection_outlives(self, old, made_by_page):
+        """(under the lock) whether a script admitted before main document `old` was replaced can still
+        act in the new one, which otherwise starts clean: its runtime is a new process, and the old
+        one was killed with its frames and workers.
+
+        Three ways are left. The script made the new document's HTML (a javascript: URL); a window
+        opened from the page is still open, which can navigate this one to a javascript: URL; or the
+        script went to a frame of the new document while that was loading."""
+        if self.loading_injected:
+            return True
+        return bool(old is not None and old.injected and (made_by_page or self.slot["viewer"].windows_outlive_navigation()))
 
     def _require_runtime(self, runtime_id):
         if self.slot is None or self.slot["id"] != runtime_id:
@@ -941,6 +979,8 @@ class Broker:
                 raise ControlError("queue_full", "too many operations are pending; retry later")
             self.ops[op_id] = op
             self.stats["admitted"] += 1
+            if tool in SCRIPT_TOOLS:
+                self._mark_injected(frame_id)
             self._dispatch(op, doc, source)
             return op
 

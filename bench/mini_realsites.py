@@ -4906,6 +4906,7 @@ def run(name, url, app=None):
                     "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(width), str(height)] + doc_args + shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"]
             new = Runtime(None, None, origin, open(os.path.join(OUT_DIR, f"{name}-nav{n}-requests.jsonl"), "w"), None)
             new.viewport = [width, height]
+            new.made_by_page = inherit
             new.document_route = {"route": "held" if got.get("held") else "file", "fetch_ms": round(got.get("fetchMs") or 0, 1),
                                   "handoff_ms": round(handoff_ms, 1), "bytes": got.get("length") if got.get("held") else len(got.get("raw") or b"")}
             if inherit:
@@ -4985,7 +4986,7 @@ def run(name, url, app=None):
             new.api = None
             old_api.close()
             page, proc = new, new.proc
-            frames.viewer.navigation_committed(new.url, new.proc.pid)
+            frames.viewer.navigation_committed(new.url, new.proc.pid, new.made_by_page)
 
         if frames.viewer:
             frames.navigate, frames.on_switch = navigate, switch

@@ -87,8 +87,10 @@ OUTCOME = obj({"operation_id": {"type": "string"}, "runtime_id": {"type": "strin
 RUNTIME_INFO = obj({"runtime_id": {"type": "string"}, "state": {"type": "string"}, "url": {"type": ["string", "null"]},
                     "pid": {"type": ["integer", "null"]}, "renderer": {"type": "object"}},
                    ("runtime_id", "state", "url", "pid", "renderer"), extra=True)
-PAGE_INFO = dict(RUNTIME_INFO, required=RUNTIME_INFO["required"] + ["frames"],
-                 properties=dict(RUNTIME_INFO["properties"], frames={"type": "array", "items": {"type": "object"}}))
+PAGE_INFO = dict(RUNTIME_INFO, required=RUNTIME_INFO["required"] + ["frames", "injected"],
+                 properties=dict(RUNTIME_INFO["properties"], frames={"type": "array", "items": {"type": "object"}},
+                                 injected={"type": "boolean", "description": "Whether a caller's script (page.evaluate) was admitted "
+                                           "for the current main document or a frame of it, or an earlier one can still act in it"}))
 
 READ_ONLY = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
 MUTATING = types.ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True)
@@ -112,7 +114,8 @@ TOOLS = {
                       obj({"runtime_id": {"type": "string"}, "state": {"const": "closed"}, "forced": {"type": "boolean"},
                            "operation_id": {"type": "string"}}, ("runtime_id", "state", "operation_id"), extra=True), MUTATING),
     "page.info": ("The page's URL, state, viewport, viewer state, and each frame's frame_id with its current document_id and "
-                  "last-read URL, title and history position.", obj({"runtime_id": RUNTIME}, ("runtime_id",)), PAGE_INFO, READ_ONLY),
+                  "last-read URL, title and history position; and `injected`, whether a script was sent into the page since "
+                  "its main document loaded.", obj({"runtime_id": RUNTIME}, ("runtime_id",)), PAGE_INFO, READ_ONLY),
     "page.read": ("Read the document as a person sees it, without running any script of yours: visible text (with its heading "
                   "level), links, buttons, form fields (label, type, choices, required, current value; a password field says only "
                   "whether it is filled) and child frames, in page order. Changes nothing. Each link, button and field has a "

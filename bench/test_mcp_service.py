@@ -381,6 +381,27 @@ class Endpoint(Driver):
         for text in ("bad thing", "nobody caught", "nothing-here"):
             self.assertNotIn(text, log)
 
+    def test_injected(self):
+        """page.info's `injected` through both client modes: false until page.evaluate, false again
+        after a reload"""
+        self.start(self.base + "main.html")
+
+        async def flow(mode):
+            async with self.client(*mode) as client:
+                info = await self.started(client)
+                rid = info["runtime_id"]
+                tool = next(t for t in (await client.list_tools()).tools if t.name == "page.info")
+                self.assertIn("injected", tool.output_schema["required"])
+                doc = info["frames"][0]["document_id"]
+                await self.ok(client, "page.read", runtime_id=rid, document_id=doc)
+                self.assertIs((await self.ok(client, "page.info", runtime_id=rid))["injected"], False)
+                await self.evaluate(client, info, doc, "() => 1")
+                self.assertIs((await self.ok(client, "page.info", runtime_id=rid))["injected"], True)
+                await self.ok(client, "page.navigate", runtime_id=rid, document_id=doc, operation_id=self.op("reload"), action="reload")
+                self.assertIs((await self.ok(client, "page.info", runtime_id=rid))["injected"], False)
+        self.run_async(flow(()))
+        self.run_async(flow(("legacy",)))
+
     def test_legacy_client_and_sse(self):
         """2025-11-25 client (initialize handshake, a protocol session, SSE responses): same tools;
         the session's end closes nothing"""
