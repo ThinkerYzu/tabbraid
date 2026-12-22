@@ -1517,7 +1517,7 @@ class WindowOpenFailure(unittest.TestCase):
         import viewer_windows
         out = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, out, True)
-        windows = viewer_windows.Windows(out, "/nonexistent.py", "demo", os.path.join(out, "store"), lambda *a: None, lambda: None)
+        windows = viewer_windows.Windows(out, "/nonexistent.py", "demo", os.path.join(out, "store"), lambda *a: None, lambda: None, lambda: ["http://localhost:1", None])
         rt = types.SimpleNamespace(origin="http://localhost:1", doc=None)
         emfile = OSError(errno.EMFILE, "Too many open files")
         with mock.patch.dict(os.environ, VIEWER_HTTP="127.0.0.1:0"), mock.patch.object(viewer_windows.subprocess, "Popen", side_effect=emfile):

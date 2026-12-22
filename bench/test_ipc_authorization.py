@@ -38,7 +38,7 @@ def load(names, **settings):
     return namespace
 
 
-NS = load(("Frames", "Runtime", "FRAME_OPS", "may_navigate"))
+NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener"))
 
 
 def site(url):
@@ -201,6 +201,14 @@ class Authorization(unittest.TestCase):
                 self.assertFalse(may(sender, target, url), (sender, target, url))
         for url in ("http://c.test/", "https://c.test/?javascript:1", "/javascript:1", "about:blank"):
             self.assertTrue(may("http://b.test", a, url), url)
+
+    def test_navigating_the_opener(self):
+        may, a, b = NS["may_navigate_opener"], "http://a.test", "http://b.test"
+        for sender, opener, above in ((a, a, None), (a, "http://x.a.test", None), (a, "http://a.test:81", b), (a, b, a), (a, "null", a)):
+            self.assertTrue(may(sender, opener, above, site), (sender, opener, above))
+        for sender, opener, above in ((a, b, None), (a, b, b), (a, b, "http://c.test"), (a, b, "http://x.a.test"), (a, b, "http://a.test:81"),
+                                      (a, "null", None), (a, None, None), ("null", "null", "null"), ("null", a, None), (None, None, None)):
+            self.assertFalse(may(sender, opener, above, site), (sender, opener, above))
 
     def test_transferred_ports(self):
         f = self.frames

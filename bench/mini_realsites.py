@@ -2198,14 +2198,33 @@ STOP_GRACE_S = 5
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate")
 
 
+def is_javascript_url(url):
+    """Whether `url` is a javascript: URL. The scheme is read as the URL parser reads it: no control
+    characters or spaces before it, no tabs or newlines in it."""
+    scheme = str(url).translate({9: None, 10: None, 13: None}).lstrip("".join(map(chr, range(0x21))))
+    return scheme.lower().startswith("javascript:")
+
+
 def may_navigate(sender, target, url):
     """Whether a window of origin `sender` may set the location of a top-level window whose document is
-    of origin `target` to `url`. Only a javascript: URL can be refused: it runs in that document, so
-    both must be of one origin (nsJSThunk::EvaluateScript; an opaque origin, "null", equals no other).
-    Firefox ignores a refused one without an exception. The scheme is read as the URL parser reads it:
-    no control characters or spaces before it, no tabs or newlines in it."""
-    scheme = str(url).translate({9: None, 10: None, 13: None}).lstrip("".join(map(chr, range(0x21))))
-    return not scheme.lower().startswith("javascript:") or (sender == target and sender not in (None, "null"))
+    of origin `target` to `url`, as far as the URL goes. Only a javascript: URL can be refused: it runs
+    in that document, so both must be of one origin (nsJSThunk::EvaluateScript; an opaque origin,
+    "null", equals no other). Firefox ignores a refused one without an exception."""
+    return not is_javascript_url(url) or (sender == target and sender not in (None, "null"))
+
+
+def may_navigate_opener(sender, opener, above, site_of):
+    """Whether a window whose document is of origin `sender` may navigate its opener, now of origin
+    `opener`; `above` is the origin of the opener's own opener, or None. Firefox allows an opener of
+    the window's site, which is in its process, and one whose own opener is of the window's origin
+    (nsContentUtils::CanNavigate). User activation does not matter. A window may always navigate the
+    windows it opened."""
+    if sender in (None, "null"):
+        return False
+    if sender in (opener, above):
+        return True
+    site = site_of(sender + "/")
+    return site is not None and opener not in (None, "null") and site_of(opener + "/") == site
 
 
 class Runtime:
@@ -5001,6 +5020,8 @@ def run(name, url, app=None):
             new.api = None
             old_api.close()
             page, proc = new, new.proc
+            if windows is not None:
+                windows.tell_origins()
             frames.viewer.navigation_committed(new.url, new.proc.pid, new.made_by_page)
 
         if frames.viewer:
@@ -5008,30 +5029,38 @@ def run(name, url, app=None):
 
         # ---- top-level windows (DESIGN "Top-level windows in the HTTP viewer", GAPS B188) ----
         windows = None
+        # in a window another page opened: the origins of its opener's page and of that one's opener,
+        # as the opener's driver last told them ([None, None] without window.opener)
+        opener_origins = (WINDOW.get("openerOrigins") if WINDOW and WINDOW.get("opener") else None) or [None, None]
 
         def deliver_window(msg):
             """A message about another top-level window for the current page, a task of its window. A
             postMessage's targetOrigin is checked against the page's origin now (Window::PostMessage
             checks it at dispatch: the window may have navigated), and so is the sender's origin for
-            a javascript: URL."""
+            a location change: this page may have navigated since the sender's driver checked it."""
             target = frames.page        # (one page for the check and the queue: a navigation may commit meanwhile)
             if msg["kind"] == "windowMessage" and msg.get("targetOrigin") not in ("*", target.origin):
                 return
-            if msg["kind"] == "windowNavigate" and not may_navigate(msg.get("origin"), target.origin, msg.get("url")):
-                return
+            if msg["kind"] == "windowNavigate":
+                if not may_navigate(msg.get("origin"), target.origin, msg.get("url")):
+                    return
+                if msg["from"] != "opener" and not may_navigate_opener(msg.get("origin"), target.origin, opener_origins[0], frames.site):
+                    return
             with frames.serving:
                 target.queue.append(dict(msg, time=0.0))
             frames.viewer.wake()
 
         def window_op(rt, req):
             """openWindow and the ops on a window: `to` a number this page got, or (in a window another
-            page opened) "opener" or "self"."""
+            page opened) "opener" or "self". A location change the opener refuses answers
+            {"refused": True}, a SecurityError in the page."""
             nonlocal windows
             kind, to = req["op"], req.get("to")
             if kind == "openWindow":
                 if windows is None:
                     import viewer_windows
-                    windows = viewer_windows.Windows(OUT_DIR, os.path.abspath(__file__), name, os.path.abspath(api.store), deliver_window, lambda: frames.viewer)
+                    windows = viewer_windows.Windows(OUT_DIR, os.path.abspath(__file__), name, os.path.abspath(api.store), deliver_window, lambda: frames.viewer,
+                                                     lambda: [frames.page.origin, opener_origins[0]])
                 return windows.open(rt, req, api_site(rt))
             if to == "self":
                 if kind == "windowClose" and OPENER_LINK is not None:
@@ -5043,6 +5072,9 @@ def run(name, url, app=None):
                         OPENER_LINK.send({"kind": "message", "origin": req.get("origin") or rt.origin, "data": req.get("data"),
                                           "targetOrigin": req.get("targetOrigin")})
                     elif kind == "windowNavigate":
+                        # (a javascript: URL is dropped by the other driver, without an exception)
+                        if not is_javascript_url(req.get("url")) and not may_navigate_opener(req["origin"], *opener_origins, frames.site):
+                            return {"ok": {"refused": True}}
                         OPENER_LINK.send({"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or ""})
                 return {"ok": None}
             if windows is not None and isinstance(to, int):
@@ -5068,6 +5100,7 @@ def run(name, url, app=None):
             frames.running_windows = lambda: windows.running() if windows is not None else []
         if OPENER_LINK is not None:
             def from_opener(msg):
+                nonlocal opener_origins
                 kind = msg.get("kind")
                 if kind == "message":
                     deliver_window({"kind": "windowMessage", "from": "opener", "origin": msg.get("origin"), "data": msg.get("data"),
@@ -5075,6 +5108,11 @@ def run(name, url, app=None):
                 elif kind == "navigate":
                     deliver_window({"kind": "windowNavigate", "from": "opener", "origin": msg.get("origin"), "url": msg.get("url"),
                                     "referrer": msg.get("referrer") or ""})
+                elif kind == "origins":
+                    if WINDOW.get("opener"):
+                        opener_origins = msg["origins"]
+                        if windows is not None:
+                            windows.tell_origins()
                 elif kind == "close":
                     frames.viewer.close_window()
             OPENER_LINK.on_message = from_opener

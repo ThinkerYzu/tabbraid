@@ -15026,7 +15026,8 @@
   // WindowProxy here (and its opener's, "opener", in it) is a cross-runtime one, as a cross-origin
   // frame's: also for a window of this origin, whose document is in another process (no synchronous
   // access). Messages, location changes and close go through the drivers' link; "windowClosed" says
-  // the window ended.
+  // the window ended. The driver knows the opener's current origin, so it decides whether this window
+  // may navigate it (nsContentUtils::CanNavigate).
   const auxWindows = new Map();   // its number, or "opener" -> { closed, proxy }
   function auxState(id) {
     let w = auxWindows.get(id);
@@ -15041,7 +15042,8 @@
       let url;
       try { url = new URL(resolve(String(u), documentBase())).href; }
       catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
-      if (!w.closed) bridge("windowNavigate", { to: id, url, referrer: referrerURL() });
+      const reply = w.closed ? null : bridge("windowNavigate", { to: id, url, referrer: referrerURL() });
+      if (reply && reply.refused) throw new DOMException("Property access denied.", "SecurityError");
     };
     const methods = {
       postMessage(message, options = "/") {

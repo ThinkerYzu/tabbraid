@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import signal
 import sqlite3
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import http_viewer
@@ -554,6 +556,29 @@ const timer = setInterval(() => {
   opener.postMessage([document.title, location.search], '*');
 }, 100);
 onmessage = e => { clearInterval(timer); opener.location = e.data; };
+</script>""",
+    # a window that sets its opener's location as a message tells it to, and says what came of it. A
+    # click opens the window at ?next=, which the messages are then for, and whose answers it passes on
+    "up.html": """<!doctype html><title>up</title><p id=keep>up</p><script>
+const next = new URLSearchParams(location.search).get('next'), tell = data => opener && opener.postMessage(data, '*');
+let child = null, onClick = null;
+const go = ({ url, how, click }) => {
+  const clicked = click ? ' clicked' : '';
+  try {
+    if (how === 'replace') opener.location.replace(url); else if (how === 'href') opener.location.href = url; else opener.location = url;
+    tell(how + ' set' + clicked);
+  } catch (e) { tell(how + ' ' + (e instanceof DOMException) + ' ' + e.name + clicked); }
+};
+onmessage = ({ source, data }) => {
+  if (source !== opener) tell(data);
+  else if (child) child.postMessage(data, '*');
+  else if (data.click) onClick = () => go(data);
+  else if (data.delay) setTimeout(() => setInterval(go, 100, data), data.delay);
+  else go(data);
+};
+document.getElementById('keep').onclick = () => { if (next) child = open(next); else if (onClick) onClick(); };
+// (again and again: a window's later document cannot reach its opener while it loads)
+setInterval(tell, 200, 'loaded ' + location.pathname + location.search);
 </script>""",
     "second.html": "<!doctype html><title>second</title><p>second</p>",
     "frames.html": """<!doctype html><title>frames</title><p id=p>frames</p>
@@ -1949,7 +1974,7 @@ class Injected(Actions):
 
     def javascript_urls(self, base, reached):
         """The page and a window of `base` set each other's location: a javascript: URL runs if
-        `reached`, an http one always navigates."""
+        `reached`, an http one navigates (not the opener, if the window is of another site)."""
         info = self.open("form.html")
         self.open_window(info, base + "reach.html")
         self.value(info, """() => { w.location = ' JavaScript:document.title="reached";void 0'; }""", "down")
@@ -1957,8 +1982,9 @@ class Injected(Actions):
         self.assertEqual(self.read_title(info), "reached" if reached else "form")
         self.value(info, "url => { w.location = url; }", "down-http", base + "reach.html?again")
         self.assertEqual(self.heard(info, "heard-again", "?again"), "reach")
-        self.value(info, "url => { w.postMessage(url, '*'); }", "up-http", self.base + "second.html")
-        self.wait_info(info, lambda i: i["url"].endswith("/second.html"))
+        if reached:
+            self.value(info, "url => { w.postMessage(url, '*'); }", "up-http", self.base + "second.html")
+            self.wait_info(info, lambda i: i["url"].endswith("/second.html"))
 
     def test_window_javascript_url_same_origin(self):
         self.javascript_urls(self.base, True)
@@ -1976,15 +2002,96 @@ class Injected(Actions):
         self.assertEqual(self.read_title(info), "second")
         self.assertIs(info["injected"], True)       # (back at the first origin, the window can act again)
 
-    def open_window(self, info, url="/second.html"):
-        """The page of form.html opens `url` in a new window, `w`, which is ready."""
-        # (window.open needs a person's click: page.click gives no user activation)
+    def up(self, *hosts):
+        """form.html on localhost opens up.html at the first of `hosts`, which opens it at the second if
+        there is one: the page's info. A host may have a port of its own. The page keeps what it hears in
+        `heard`."""
+        urls = [f"http://{h if ':' in h else f'{h}:{self.server.server_port}'}/up.html" for h in hosts]
+        info = self.open("form.html")
+        self.value(info, "() => { window.heard = []; addEventListener('message', e => heard.push(e.data)); }", "listen")
+        self.open_window(info, urls[0] + ("?next=" + quote(urls[1], safe="") if urls[1:] else ""))
+        if urls[1:]:
+            self.click_window(self.root / "logs")
+            self.hear(info, "loaded /up.html")
+        return info
+
+    def hear(self, info, text):
+        """Wait until the page has heard `text`."""
+        end = time.monotonic() + 20
+        while text not in (heard := self.value(info, "() => window.heard", f"heard-{time.monotonic()}")["value"]):
+            self.assertLess(time.monotonic(), end, (text, heard))
+            time.sleep(0.1)
+
+    def tell(self, info, **data):
+        self.value(info, "data => { w.postMessage(data, '*'); }", f"tell-{time.monotonic()}", data)
+
+    def click_window(self, logs):
+        """A person's click on #keep in the window whose log is in `logs`, through its own viewer."""
+        url = re.search(r"VIEWER_URL (\S+)", (logs / "window-1.log").read_text())[1]
+        page = self.origin, self.viewer_token
+        self.origin, self.viewer_token = url.split("/?")[0], url.split("token=")[1]
+        try:
+            self.click_keep()
+        finally:
+            self.origin, self.viewer_token = page
+
+    def test_window_navigates_opener_of_another_site(self):
+        info = self.up("127.0.0.1")
+        url = self.base + "second.html"
+        for how in ("location", "href", "replace"):
+            self.tell(info, url=url, how=how)
+            self.hear(info, how + " true SecurityError")
+        # (the window's user activation does not matter)
+        self.tell(info, url=url, how="location", click=True)
+        self.click_window(self.root / "logs")
+        self.hear(info, "location true SecurityError clicked")
+        self.assertTrue(self.info(info)["url"].endswith("/form.html"))
+        # the opener comes to the window's site: the window may navigate it
+        far = self.base.replace("localhost", "127.0.0.1")
+        self.tell(info, url=far + "second.html?landed", how="location", delay=100)
+        info = self.navigate(info, "near", "goto", url=far + "second.html")
+        self.wait_info(info, lambda i: i["url"].endswith("?landed"))
+
+    def test_window_navigates_opener_of_its_site(self):
+        # (another port of localhost)
+        other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        info = self.up(f"localhost:{other.server_port}")
+        self.tell(info, url=self.base + "second.html?landed", how="location")
+        self.wait_info(info, lambda i: i["url"].endswith("?landed"))
+
+    def test_window_navigates_opener_that_left_its_site(self):
+        info = self.up("localhost")
+        self.tell(info, url=self.base + "second.html?landed", how="location", delay=5000)
+        info = self.navigate(info, "away", "goto", url=self.base.replace("localhost", "127.0.0.1") + "form.html")
+        self.value(info, "() => { window.heard = []; addEventListener('message', e => heard.push(e.data)); }", "listen-again")
+        self.hear(info, "location true SecurityError")
+        self.assertTrue(self.info(info)["url"].endswith("/form.html"))
+
+    def test_window_navigates_opener_opened_by_its_origin(self):
+        info = self.up("127.0.0.1", "localhost")
+        self.tell(info, url=self.base.replace("localhost", "127.0.0.1") + "up.html?landed", how="location")
+        self.hear(info, "loaded /up.html?landed")
+
+    def test_window_navigates_opener_opened_by_another_site(self):
+        info = self.up("localhost", "127.0.0.1")
+        self.tell(info, url=self.base + "up.html?landed", how="location")
+        self.hear(info, "location true SecurityError")
+
+    def click_keep(self):
+        """A person's click on #keep (page.click gives no user activation)."""
         session, batches = self.snapshot()
         keep, seq = self.element(batches, "keep"), batches[-1]["seq"]
         self.api("input", {"session": session, "ack": seq, "events": []})
         self.api("input", {"session": session, "ack": seq, "events": [
             {"type": "click", "iface": "MouseEvent", "target": keep, "active": keep, "task": 1, "bubbles": True,
              "cancelable": True, "composed": True, "fields": {"button": 0}}]})
+
+    def open_window(self, info, url="/second.html"):
+        """The page of form.html opens `url` in a new window, `w`, which is ready."""
+        self.click_keep()       # (window.open needs it)
         self.assertIs(self.value(info, "url => { window.w = open(url); return w !== null; }", "open", url)["value"], True)
         self.wait_child(info)
 
