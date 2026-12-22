@@ -545,20 +545,21 @@ impl Host {
         }
     }
 
-    /// A frame window's document `doc` was made (the window of frame element `frame`, or a root window
-    /// when `frame` is NONE, laid out at `size`): it gets its layout.
     /// (task 64af4) A root window's viewport (a window with no frame element, laid out at its frame's
     /// size in its embedder's runtime): what a checkpoint makes it again at.
     pub(crate) fn root_viewport(&self, doc: NodeId) -> Option<(i32, i32)> {
         self.shells.get(&doc).filter(|s| s.frame == NONE).and_then(|s| s.viewport)
     }
 
+    /// A frame window's document `doc` was made (the window of frame element `frame`, or a root window
+    /// when `frame` is NONE, laid out at `size`): it gets its layout.
     pub fn window_opened(&mut self, doc: NodeId, frame: NodeId, size: (i32, i32)) {
         let viewport = if frame == NONE { Some(size) } else { None };
         let mut shell = PresShell::new(frame, viewport);
         // a frame navigated to another origin gets a new window (its old one closes after): the
         // docshell, and so the size its document had, are the frame's
         if let Some(old) = self.shells.values().find(|s| frame != NONE && s.frame == frame) {
+            shell.viewport = old.viewport;
             shell.resize_size = old.resize_size;
         }
         self.shells.insert(doc, shell);
@@ -566,10 +567,11 @@ impl Host {
 
     /// A frame's window got a new document (a `src` or `srcdoc` loaded into it): the old document's
     /// layout goes, the size its window had stays (Gecko makes the new document's PresShell at the
-    /// docshell's size).
+    /// docshell's size). The frame element's document may have nothing to flush, so nothing else would
+    /// give the new one its size (task ad430); if it has, a layout read flushes it first, as ever.
     pub fn window_document_changed(&mut self, old: NodeId, doc: NodeId) {
         let Some(shell) = self.shells.get(&old) else { return };
-        let (frame, resize_size, viewport) = (shell.frame, shell.resize_size, if shell.frame == NONE { shell.viewport } else { None });
+        let (frame, resize_size, viewport) = (shell.frame, shell.resize_size, shell.viewport);
         self.window_closed(old);
         let mut shell = PresShell::new(frame, viewport);
         shell.resize_size = resize_size;

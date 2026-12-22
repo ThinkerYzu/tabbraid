@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><title>frame-self-navigation child</title><meta charset="utf-8">
+<style>body { margin: 0; } #p { margin: 4px; width: 50%; height: 10px; } @media (max-width: 300px) { #p { height: 20px; } }</style></head>
+<body><p id="p">x</p><a id="a">link</a>
+<script>
+{
+  // what this document sees of its own layout, told to the page; read while it loads, at its load
+  // event and some frames later, with the resize events it got by then. (In a block, and silent once
+  // its document is gone: the runtime keeps a frame's window for its next same-origin document,
+  // GAPS B379.)
+  const step = location.search.slice(1), own = document;
+  let resizes = 0;
+  const on = (type, f) => addEventListener(type, e => { if (document === own) f(e); });
+  on("resize", () => resizes++);
+  const report = when => {
+    const p = document.getElementById("p"), r = p.getBoundingClientRect();
+    top.postMessage({ step, when, resizes, state: [innerWidth, innerHeight, "root", document.documentElement.clientWidth,
+      "p", r.x, r.y, r.width, r.height, "display", JSON.stringify(getComputedStyle(p).display)].join(" ") }, "*");
+  };
+  report("loading");
+  on("load", () => { report("load"); setTimeout(() => report("later"), 150); });
+}
+</script></body></html>

@@ -2695,8 +2695,6 @@ class Read(Service):
         # the inner frame follows its own link: the page stays, the old document's references end
         self.done(info, "page.click", "link", target=self.ref(inner, "Inner link"))
         self.wait_value(info, "() => frames[0][0].document.title === 'done'")
-        # (a frame's new document has no layout until the document around it is laid out again)
-        self.js(info, "() => { frames[0].document.body.append('x'); }")
         for tool, params in (("page.click", {}), ("page.type", {"text": "a"}), ("page.key", {"key": "a"})):
             error = self.fails(info, tool, "old" + tool, target=self.ref(inner, "Inner field"), **params)
             self.assertEqual((error["code"], error["execution_state"]), ("stale_node", "not_started"))
@@ -2707,7 +2705,6 @@ class Read(Service):
         # the outer one replaced: what was in the frame inside it is gone too
         self.js(info, "() => { frames[0].location.href = 'act-inner.html'; }")
         self.wait_value(info, "() => frames[0].document.title === 'inner'")
-        self.js(info, "() => { document.body.append('x'); }")
         for n, target in enumerate((self.ref(outer, "Outer button"), self.ref(done["items"], "Done button"))):
             self.assertEqual(self.fails(info, "page.click", f"gone{n}", target=target)["code"], "stale_node")
         self.assertEqual(self.read_error(info, frame_ref=frame_ref)["code"], "stale_node")

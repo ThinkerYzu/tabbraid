@@ -1,0 +1,82 @@
+<!doctype html>
+<!-- The layout of a frame's new document when the frame navigates itself and nothing in the document
+     around it changes, against release Firefox: bench/compare_bridge.py frame-self-navigation (task
+     ad430). Each frame loads step 1, then goes to step 2 from inside: by location, by a link, in a
+     frame inside a frame, with the outer frame, to another origin of the site (where a next
+     navigation is another matter: GAPS B380), hidden, shown again, and resized just before. Each
+     document reports its size, a box, a computed style and its resize events. -->
+<html><head><title>frame-self-navigation</title><meta charset="utf-8">
+<style>
+  body { margin: 0; }
+  iframe { width: 420px; height: 130px; border: 3px solid black; display: block; }
+</style></head>
+<body>
+<script>
+  window.__log = [];
+  const log = (...a) => window.__log.push(a.join(" "));
+  const other = `http://localhost:${new URLSearchParams(location.search).get("other")}/`;
+  const page = (step, base = "") => `${base}frame-self-navigation-child.html?${step}`;
+  // the reports of a step's document, up to the one it sends some frames after its load
+  const waiting = new Map(), first = new Set(["nested-1", "nested-3"]);
+  window.addEventListener("message", e => {
+    const { step, when, state, resizes } = e.data;
+    // (the first document is loaded by the page, not by the frame: its events are another matter)
+    log(step, when, state, ...(first.has(step) ? [] : ["resizes", resizes]));
+    if (when === "later") waiting.get(step)?.();
+  });
+  const settled = step => new Promise(resolve => waiting.set(step, resolve));
+  async function load(step, style = "") {
+    const f = document.createElement("iframe");
+    f.style.cssText = style;
+    f.src = page(step);
+    first.add(step);
+    const done = settled(step);
+    document.body.append(f);
+    await done;
+    f.getBoundingClientRect();
+    return f;
+  }
+  async function go(step, start) {
+    const done = settled(step);
+    start();
+    await done;
+  }
+  (async () => {
+    let f = await load("location-1");
+    await go("location-2", () => { f.contentWindow.location.href = page("location-2"); });
+    log("seen from the page", f.contentWindow.innerWidth, f.contentDocument.getElementById("p").getBoundingClientRect().width);
+    await go("location-3", () => { f.contentWindow.location.replace(page("location-3")); });
+
+    f = await load("link-1");
+    await go("link-2", () => { const a = f.contentDocument.getElementById("a"); a.href = page("link-2"); a.click(); });
+
+    f = await load("outer-1");
+    const nest = async (name) => {
+      const d = f.contentDocument, g = d.createElement("iframe");
+      g.style.cssText = "width: 50%; height: 60px; border: 0";
+      g.src = page(name);
+      await go(name, () => d.body.append(g));
+      g.getBoundingClientRect();
+      return g;
+    };
+    const g = await nest("nested-1");
+    await go("nested-2", () => { g.contentWindow.location.href = page("nested-2"); });
+    await go("outer-2", () => { f.contentWindow.location.href = page("outer-2"); });
+    await nest("nested-3");
+
+    f = await load("origin-1");
+    await go("origin-2", () => { f.contentWindow.location.href = page("origin-2", other); });
+
+    f = await load("hidden-1", "display: none");
+    await go("hidden-2", () => { f.contentWindow.location.href = page("hidden-2"); });
+    f.style.display = "block";
+    log("shown", f.contentWindow.innerWidth, f.contentWindow.innerHeight);
+    await go("hidden-3", () => { f.contentWindow.location.href = page("hidden-3"); });
+    f.style.display = "none";
+    await go("hidden-4", () => { f.contentWindow.location.href = page("hidden-4"); });
+
+    f = await load("resized-1");
+    await go("resized-2", () => { f.style.width = "210px"; f.getBoundingClientRect(); f.contentWindow.location.href = page("resized-2"); });
+    log("done");
+  })();
+</script></body></html>
