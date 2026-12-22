@@ -2198,6 +2198,16 @@ STOP_GRACE_S = 5
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate")
 
 
+def may_navigate(sender, target, url):
+    """Whether a window of origin `sender` may set the location of a top-level window whose document is
+    of origin `target` to `url`. Only a javascript: URL can be refused: it runs in that document, so
+    both must be of one origin (nsJSThunk::EvaluateScript; an opaque origin, "null", equals no other).
+    Firefox ignores a refused one without an exception. The scheme is read as the URL parser reads it:
+    no control characters or spaces before it, no tabs or newlines in it."""
+    scheme = str(url).translate({9: None, 10: None, 13: None}).lstrip("".join(map(chr, range(0x21))))
+    return not scheme.lower().startswith("javascript:") or (sender == target and sender not in (None, "null"))
+
+
 class Runtime:
     """A mini runtime the driver serves: the page's, or a cross-origin frame's (SPEC decision 15)."""
 
@@ -3483,7 +3493,7 @@ class Frames:
         claimed = req.get("origin")
         if claimed is not None and claimed != origin and claimed != "null":
             return f"origin {claimed!r} is not its window's"
-        if "origin" in req or req["op"] in ("frameMessage", "frameOpen", "frameContext", "windowMessage"):
+        if "origin" in req or req["op"] in ("frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
         if op_ in ("frameMessage", "frameLoaded", "frameNavigate"):
@@ -5002,11 +5012,15 @@ def run(name, url, app=None):
         def deliver_window(msg):
             """A message about another top-level window for the current page, a task of its window. A
             postMessage's targetOrigin is checked against the page's origin now (Window::PostMessage
-            checks it at dispatch: the window may have navigated)."""
-            if msg["kind"] == "windowMessage" and msg.get("targetOrigin") not in ("*", frames.page.origin):
+            checks it at dispatch: the window may have navigated), and so is the sender's origin for
+            a javascript: URL."""
+            target = frames.page        # (one page for the check and the queue: a navigation may commit meanwhile)
+            if msg["kind"] == "windowMessage" and msg.get("targetOrigin") not in ("*", target.origin):
+                return
+            if msg["kind"] == "windowNavigate" and not may_navigate(msg.get("origin"), target.origin, msg.get("url")):
                 return
             with frames.serving:
-                frames.page.queue.append(dict(msg, time=0.0))
+                target.queue.append(dict(msg, time=0.0))
             frames.viewer.wake()
 
         def window_op(rt, req):
@@ -5029,14 +5043,14 @@ def run(name, url, app=None):
                         OPENER_LINK.send({"kind": "message", "origin": req.get("origin") or rt.origin, "data": req.get("data"),
                                           "targetOrigin": req.get("targetOrigin")})
                     elif kind == "windowNavigate":
-                        OPENER_LINK.send({"kind": "navigate", "url": req.get("url"), "referrer": req.get("referrer") or ""})
+                        OPENER_LINK.send({"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or ""})
                 return {"ok": None}
             if windows is not None and isinstance(to, int):
                 if kind == "windowMessage":
                     windows.send(to, {"kind": "message", "origin": req.get("origin") or rt.origin, "data": req.get("data"),
                                       "targetOrigin": req.get("targetOrigin")})
                 elif kind == "windowNavigate":
-                    windows.send(to, {"kind": "navigate", "url": req.get("url"), "referrer": req.get("referrer") or ""})
+                    windows.send(to, {"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or ""})
                 elif kind == "windowClose":
                     windows.send(to, {"kind": "close"})
             return {"ok": None}
@@ -5059,7 +5073,8 @@ def run(name, url, app=None):
                     deliver_window({"kind": "windowMessage", "from": "opener", "origin": msg.get("origin"), "data": msg.get("data"),
                                     "targetOrigin": msg.get("targetOrigin")})
                 elif kind == "navigate":
-                    deliver_window({"kind": "windowNavigate", "from": "opener", "url": msg.get("url"), "referrer": msg.get("referrer") or ""})
+                    deliver_window({"kind": "windowNavigate", "from": "opener", "origin": msg.get("origin"), "url": msg.get("url"),
+                                    "referrer": msg.get("referrer") or ""})
                 elif kind == "close":
                     frames.viewer.close_window()
             OPENER_LINK.on_message = from_opener

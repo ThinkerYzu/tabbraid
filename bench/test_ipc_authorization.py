@@ -38,7 +38,7 @@ def load(names, **settings):
     return namespace
 
 
-NS = load(("Frames", "Runtime", "FRAME_OPS"))
+NS = load(("Frames", "Runtime", "FRAME_OPS", "may_navigate"))
 
 
 def site(url):
@@ -181,6 +181,26 @@ class Authorization(unittest.TestCase):
         self.assertIn("not authorized", self.refused(self.page, dict(msg, origin="http://b.test"))["err"])
         self.assertEqual(self.frames.handle(self.page, dict(msg, ctx="mrt-ctx-0", origin="http://x.a.test")), {"ok": None})
         self.assertEqual(sent, ["http://x.a.test"])
+
+    def test_window_navigations(self):
+        # a location change of another top-level window carries the window's origin, claimed or not
+        sent = []
+        self.frames.window_op = lambda rt, req: sent.append(req["origin"]) or {"ok": None}
+        msg = {"op": "windowNavigate", "to": "opener", "url": "javascript:1"}
+        self.assertIn("not authorized", self.refused(self.page, dict(msg, origin="http://b.test"))["err"])
+        for extra in ({}, {"origin": "http://a.test"}, {"origin": "null"}, {"ctx": "mrt-ctx-0"}):
+            self.assertEqual(self.frames.handle(self.page, dict(msg, **extra)), {"ok": None})
+        self.assertEqual(sent, ["http://a.test", "http://a.test", "null", "http://x.a.test"])
+
+    def test_javascript_url_needs_one_origin(self):
+        may, a = NS["may_navigate"], "http://a.test"
+        for url in ("javascript:1", "JavaScript:1", " \x01\tjavascript:1", "java\nscr\tipt\r:1", "\njavascript\t:1"):
+            self.assertTrue(may(a, a, url), url)
+            for sender, target in (("http://b.test", a), ("http://x.a.test", a), ("http://a.test:81", a), ("https://a.test", a),
+                                   ("null", "null"), ("null", a), (a, "null"), (None, a), (None, None)):
+                self.assertFalse(may(sender, target, url), (sender, target, url))
+        for url in ("http://c.test/", "https://c.test/?javascript:1", "/javascript:1", "about:blank"):
+            self.assertTrue(may("http://b.test", a, url), url)
 
     def test_transferred_ports(self):
         f = self.frames

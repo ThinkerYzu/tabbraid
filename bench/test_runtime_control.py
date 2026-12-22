@@ -546,6 +546,15 @@ document.getElementById('b').addEventListener('click', () => { log.push('click')
   document.getElementById('n').textContent = String(++n); });
 </script>""",
     "child.html": "<!doctype html><title>child</title><p>child</p><script>window.childMark = 'child:' + location.host;</script>",
+    # a window that keeps setting its opener's location to a javascript: URL and says what its own
+    # title is; a message to it is a URL to send the opener to
+    "reach.html": """<!doctype html><title>reach</title><script>
+const timer = setInterval(() => {
+  opener.location = 'javascript:document.title="reached";void 0';
+  opener.postMessage([document.title, location.search], '*');
+}, 100);
+onmessage = e => { clearInterval(timer); opener.location = e.data; };
+</script>""",
     "second.html": "<!doctype html><title>second</title><p>second</p>",
     "frames.html": """<!doctype html><title>frames</title><p id=p>frames</p>
 <iframe id=same src="same.html"></iframe>
@@ -1853,8 +1862,49 @@ class Injected(Actions):
             self.assertLess(time.monotonic(), end, title)
             time.sleep(0.1)
 
-    def open_window(self, info):
-        """The page of form.html opens second.html in a new window, `w`, which is ready."""
+    def read_title(self, info):
+        """The page's title, read without a script of ours."""
+        return self.ok("page.read", {"runtime_id": info["runtime_id"], "document_id": info["frames"][0]["document_id"]})["title"]
+
+    def heard(self, info, op_id, search=""):
+        """What reach.html, at `search`, says its title is, at its fifth message from now: it has tried
+        its opener's location each time."""
+        return self.value(info, """search => new Promise(done => {
+            let n = 0;
+            addEventListener('message', e => { if (e.data[1] === search && ++n === 5) done(e.data[0]); });
+        })""", op_id, search)["value"]
+
+    def javascript_urls(self, base, reached):
+        """The page and a window of `base` set each other's location: a javascript: URL runs if
+        `reached`, an http one always navigates."""
+        info = self.open("form.html")
+        self.open_window(info, base + "reach.html")
+        self.value(info, """() => { w.location = ' JavaScript:document.title="reached";void 0'; }""", "down")
+        self.assertEqual(self.heard(info, "heard"), "reached" if reached else "reach")
+        self.assertEqual(self.read_title(info), "reached" if reached else "form")
+        self.value(info, "url => { w.location = url; }", "down-http", base + "reach.html?again")
+        self.assertEqual(self.heard(info, "heard-again", "?again"), "reach")
+        self.value(info, "url => { w.postMessage(url, '*'); }", "up-http", self.base + "second.html")
+        self.wait_info(info, lambda i: i["url"].endswith("/second.html"))
+
+    def test_window_javascript_url_same_origin(self):
+        self.javascript_urls(self.base, True)
+
+    def test_window_javascript_url_cross_origin(self):
+        self.javascript_urls(self.base.replace("localhost", "127.0.0.1"), False)
+
+    def test_window_javascript_url_opener_changed_origin(self):
+        info = self.open("form.html")
+        self.open_window(info, "/reach.html")
+        self.assertEqual(self.heard(info, "heard"), "reach")
+        self.assertEqual(self.read_title(info), "reached")
+        info = self.navigate(info, "away", "goto", url=self.base.replace("localhost", "127.0.0.1") + "second.html")
+        self.assertEqual(self.heard(info, "heard-later"), "reach")
+        self.assertEqual(self.read_title(info), "second")
+        self.assertIs(info["injected"], True)       # (back at the first origin, the window can act again)
+
+    def open_window(self, info, url="/second.html"):
+        """The page of form.html opens `url` in a new window, `w`, which is ready."""
         # (window.open needs a person's click: page.click gives no user activation)
         session, batches = self.snapshot()
         keep, seq = self.element(batches, "keep"), batches[-1]["seq"]
@@ -1862,7 +1912,7 @@ class Injected(Actions):
         self.api("input", {"session": session, "ack": seq, "events": [
             {"type": "click", "iface": "MouseEvent", "target": keep, "active": keep, "task": 1, "bubbles": True,
              "cancelable": True, "composed": True, "fields": {"button": 0}}]})
-        self.assertIs(self.value(info, "() => { window.w = open('/second.html'); return w !== null; }", "open")["value"], True)
+        self.assertIs(self.value(info, "url => { window.w = open(url); return w !== null; }", "open", url)["value"], True)
         self.wait_child(info)
 
     STORED = """async () => {

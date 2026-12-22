@@ -6,7 +6,7 @@ runtime and API processes, on the same profile store, so the two windows share c
 The opener's driver and the child are linked by a socketpair carrying JSON lines:
 
   opener -> child   {"kind": "message", "origin", "data", "targetOrigin"}   postMessage
-                    {"kind": "navigate", "url", "referrer"}                  location set
+                    {"kind": "navigate", "origin", "url", "referrer"}        location set
                     {"kind": "close"}                                        close()
   child -> opener   {"kind": "ready", "viewer", "url", "pid"}               its listener is up
                     {"kind": "failed", "why"}                                its document did not load
@@ -14,6 +14,8 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
                     {"kind": "closed"}                                       it ended
 
 `Windows` is the opener's side (the windows its page opened); `ChildLink` is the child's side.
+`origin` is the sending window's, as its driver knows it: a javascript: URL runs only in a document of
+that origin (mini_realsites.py may_navigate).
 A closed link ends the child, so the tree of drivers ends with the launcher's.
 """
 import json
@@ -103,7 +105,7 @@ class Windows:
             n = self.names.get(name) if name else None
             child = self.children.get(n) if n is not None else None
             if child is not None and child["state"] in ("opening", "ready"):
-                child["link"].send({"kind": "navigate", "url": req["url"], "referrer": req.get("referrer") or ""})
+                child["link"].send({"kind": "navigate", "origin": req.get("origin") or rt.origin, "url": req["url"], "referrer": req.get("referrer") or ""})
                 return {"ok": {"id": n, "reused": True}}
             n = self.next
             self.next += 1
