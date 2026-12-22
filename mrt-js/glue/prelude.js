@@ -4379,8 +4379,14 @@
     reported(what, e) { notifyReport("uncaught", "error", [what, e, e && e.stack]); },
     // The runtime's report observer, and its window observer, which is given each window the
     // runtime makes from now on (a same-origin frame's) before the window's scripts run: the
-    // driver's helper (bench/runtime_control.js), for page.diagnostics. One of each per runtime.
-    observeReports(onReport, onWindow) { shared.reportObserver = onReport; shared.windowObserver = onWindow; },
+    // driver's helper (bench/runtime_control.js), for page.diagnostics. `onLoaded` is given such a
+    // window once bridge.js has loaded in it, still before its scripts (for page.read). One of each
+    // per runtime.
+    observeReports(onReport, onWindow, onLoaded) {
+      shared.reportObserver = onReport;
+      shared.windowObserver = onWindow;
+      shared.loadedObserver = onLoaded;
+    },
     // unhandledrejection (cancelable) and rejectionhandled at the window, from the C++ layer's
     // rejection tracking (Gecko's NotifyUnhandledRejections and PromiseRejectionTrackerCallback)
     rejectionEvent(type, promise, reason) {

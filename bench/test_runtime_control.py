@@ -1644,6 +1644,488 @@ class Diagnostics(Evaluate):
         self.assertEqual([(r["kind"], r["count"], r["document_id"]) for r in lost], [("records_lost", 1, info["frames"][0]["document_id"])], lost)
 
 
+READ_FIXTURES = {
+    # (test_mcp_service.py's)
+    "read-login.html": """<!doctype html><title>login</title><h1>Sign in <em>now</em></h1><form onsubmit="return false"><label>Email <input type=email required></label>
+<label for=p>Password</label><input id=p type=password><button>Go</button> <a href="/forgot">Forgot?</a></form>""",
+    "read.html": """<!DOCTYPE html><html><head><title> Read
+ me </title><base href="/sub/"><style>.gone { display: none } .unseen { visibility: hidden }</style></head><body>
+<h1>Welcome <em>back</em></h1>
+<p>See <a id="docs" href="docs?q=a b#top">the
+   docs</a> for   more.<br>Second line</p>
+<div class="gone">display none <a href="/x">no</a><input name="no1"></div>
+<p class="unseen">visibility hidden <button>no</button> <span style="visibility: visible">seen again</span></p>
+<details><summary>More</summary><p>closed details</p></details>
+<details open><summary>Less</summary><p>open details</p></details>
+<svg width="9" height="9"><title>svg title</title><text>drawn</text></svg><my-el>custom</my-el><progress>p</progress>
+<script>var notText = 1;</script><noscript>no script</noscript>
+<div role="heading" aria-level="3">Sign in</div>
+<a href="https://other.example/r"><h2>Result title</h2><span>snippet</span></a>
+<a href="/icon"><img alt="Home" src="data:,"></a>
+<button id="go">Go <b>now</b></button><button disabled aria-label="Close"></button>
+<div role="button" tabindex="0">Fake <input name="nested" value="n"></div>
+<input type="submit" value="Send"><input type="submit"><input type="hidden" name="tok" value="hidden-token">
+<pre>a
+  b</pre>
+<table><tr><td>one</td><td>two</td></tr></table>
+</body></html>""",
+    "read-form.html": """<!DOCTYPE html><html><head><title>form</title></head><body><form>
+<label for="user">User name</label><input id="user" name="user" type="email" autocomplete="username" required value="start@example.com" placeholder="you@example.com">
+<label>Password <input id="pw" type="password" name="pw" value="attr-SECRET-1" required></label>
+<input id="pw2" type="password" aria-label="Again"><input id="shown" type="text" autocomplete="section-a current-password" title="Shown" value="attr-SECRET-2">
+<span id="l1">Card</span><span id="l2" style="display:none">number</span><input id="card" aria-labelledby="l1 l2" inputmode="numeric">
+<label><input type="checkbox" id="keep" name="keep" checked> Keep me signed in</label>
+<label><input type="radio" name="plan" value="a"> Plan A</label><label><input type="radio" name="plan" value="b" id="pb"> Plan B</label>
+<label for="country">Country</label><select id="country" name="country"><option value="">Pick one<option value="fr">France<optgroup label="Asia"><option value="tw">Taiwan<option disabled>Closed</optgroup></select>
+<select id="many" multiple aria-label="Many"><option selected>x<option>y<option selected>z</select>
+<label for="note">Note</label><textarea id="note" aria-required="true">
+first
+second</textarea>
+<fieldset disabled><legend><input id="inlegend"></legend><input id="infieldset"></fieldset>
+<input id="ro" readonly value="fixed"><input id="odd" type="nonsense" value="odd"><input type="file" id="file">
+<div contenteditable id="editor" aria-label="Editor">rich <b>text</b></div>
+<div role="checkbox" aria-checked="true" aria-label="Fancy"></div>
+</form></body></html>""",
+    "long.html": """<!DOCTYPE html><html><head><title>long</title></head><body><h1>Long</h1><div id="host"></div><pre id="big"></pre><script>
+for (let i = 0; i < 700; i++) {
+  const p = document.createElement('p');
+  p.innerHTML = 'para ' + i + ' <a href="/p' + i + '">link ' + i + '</a> tail ' + i;
+  document.getElementById('host').append(p);
+}
+document.getElementById('big').textContent = Array.from({length: 3000}, (_, i) => 'w' + i + (i % 7 ? ' ' : '\\u{1F600}')).join('');
+</script></body></html>""",
+    "shadow.html": """<!DOCTYPE html><html><head><title>shadow</title></head><body><div id="h"><span slot="s">slotted</span><i>unslotted</i><b slot="b">Slotted label</b></div><script>
+const r = document.getElementById('h').attachShadow({mode: 'open'});
+r.innerHTML = '<p>before <slot name="s">fallback</slot> after</p><slot name="none">empty slot</slot><label for="in">Inner</label><input id="in" value="v"><button>Inner button</button><button><slot name="b"></slot></button>';
+for (const b of r.querySelectorAll('button')) b.addEventListener('click', () => { window.clicked = (window.clicked || 0) + 1; });
+</script></body></html>""",
+    "read-frames.html": """<!DOCTYPE html><html><head><title>frames</title></head><body><p>top</p>
+<iframe title="Local" src="local.html"></iframe>
+<iframe name="far" src="http://127.0.0.1:@PORT@/childform.html"></iframe><p>end</p></body></html>""",
+    "local.html": """<!DOCTYPE html><html><head><title>local</title></head><body><p>in local</p><input id="li" aria-label="Local field" value="x">
+<input type="password" id="lp" aria-label="Local secret"><a href="next">next</a><iframe srcdoc="<p>innermost</p>"></iframe></body></html>""",
+}
+FIXTURES.update(READ_FIXTURES)
+
+
+class Read(Service):
+    """page.read in the real runtime: what it returns, and that no page code runs for it."""
+    open, evaluate, value, stats, wait_frame = Evaluate.open, Evaluate.evaluate, Evaluate.value, Evaluate.stats, Evaluate.wait_frame
+    act, done, fails = Actions.act, Actions.done, Actions.fails
+
+    def read_raw(self, info, frame="main", **params):
+        doc = params.pop("document_id", None) or next(f["document_id"] for f in info["frames"] if f["frame_id"] == frame)
+        return self.control("page.read", {"runtime_id": info["runtime_id"], "frame_id": frame, "document_id": doc, **params})
+
+    def read(self, info, **params):
+        out = self.read_raw(info, **params)
+        self.assertIn("result", out, out)
+        return out["result"]
+
+    def read_error(self, info, **params):
+        out = self.read_raw(info, **params)
+        self.assertIn("error", out, out)
+        return out["error"]
+
+    def read_all(self, info, **params):
+        """Every part of a long page: (items, number of calls)"""
+        out = self.read(info, **params)
+        items, calls = out["items"], 1
+        while out["has_more"]:
+            out = self.read(info, cursor=out["next_cursor"], **{k: v for k, v in params.items() if k != "frame_ref"})
+            items += out["items"]
+            calls += 1
+            self.assertLess(calls, 2000)
+        self.assertIsNone(out["next_cursor"])
+        return items, calls
+
+    @staticmethod
+    def plain(items):
+        """The items without their references"""
+        return [{k: v for k, v in item.items() if k not in ("node_ref", "frame_ref")} for item in items]
+
+    @staticmethod
+    def field(items, key, value):
+        found = [i for i in items if i["type"] == "field" and i.get(key) == value]
+        assert len(found) == 1, (key, value, items)
+        return found[0]
+
+    def test_text_links_and_buttons(self):
+        info = self.open("read.html")
+        before = self.value(info, "() => document.documentElement.outerHTML", "b")
+        out = self.read(info)
+        self.assertEqual((out["runtime_id"], out["frame_id"], out["document_id"]), (info["runtime_id"], "main", info["frames"][0]["document_id"]))
+        self.assertEqual((out["url"], out["title"], out["has_more"], out["next_cursor"]), (self.base + "read.html", "Read me", False, None))
+        self.assertEqual(self.plain(out["items"]), [
+            {"type": "text", "heading": 1, "text": "Welcome back"},
+            {"type": "text", "text": "See"},
+            {"type": "link", "text": "the docs", "href": self.base + "sub/docs?q=a%20b#top"},
+            {"type": "text", "text": "for more.\nSecond line"},
+            {"type": "text", "text": "seen again"},
+            {"type": "button", "text": "More"},
+            {"type": "button", "text": "Less"},
+            {"type": "text", "text": "open details"},
+            {"type": "text", "text": "drawncustom"},
+            {"type": "text", "heading": 3, "text": "Sign in"},
+            {"type": "link", "heading": 2, "text": "Result title snippet", "href": "https://other.example/r"},
+            {"type": "link", "text": "Home", "href": self.base + "icon"},
+            {"type": "button", "text": "Go now"},
+            {"type": "button", "text": "Close", "disabled": True},
+            {"type": "button", "text": "Fake"},
+            {"type": "field", "field": "text", "label": "", "name": "nested", "required": False, "value": "n"},
+            {"type": "button", "text": "Send"},
+            {"type": "button", "text": "Submit Query"},
+            {"type": "text", "text": "a\n  b"},
+            {"type": "text", "text": "one"},
+            {"type": "text", "text": "two"},
+        ])
+        # every link, button and field has a reference, and the page is as it was
+        self.assertTrue(all(i["type"] == "text" or i["node_ref"].startswith("n-") for i in out["items"]))
+        self.assertEqual(self.value(info, "() => document.documentElement.outerHTML", "a"), before)
+        # the same node has the same reference the next time
+        self.assertEqual(self.read(info)["items"], out["items"])
+
+    def test_form_fields(self):
+        info = self.open("read-form.html")
+        out = self.read(info)
+        items = out["items"]
+        self.assertEqual(self.plain([self.field(items, "name", "user")])[0],
+                         {"type": "field", "field": "email", "label": "User name", "name": "user", "placeholder": "you@example.com",
+                          "autocomplete": "username", "required": True, "value": "start@example.com"})
+        pw = self.field(items, "name", "pw")
+        self.assertEqual((pw["field"], pw["label"], pw["required"], pw["filled"], "value" in pw), ("password", "Password", True, True, False))
+        again = self.field(items, "label", "Again")
+        self.assertEqual((again["filled"], "value" in again), (False, False))
+        shown = self.field(items, "label", "Shown")
+        self.assertEqual((shown["field"], shown["filled"], "value" in shown), ("text", True, False))
+        self.assertEqual(self.field(items, "label", "Card number")["value"], "")
+        keep = self.field(items, "name", "keep")
+        self.assertEqual((keep["label"], keep["checked"], keep["value"]), ("Keep me signed in", True, "on"))
+        self.assertEqual([(i["label"], i["value"], i["checked"]) for i in items if i.get("name") == "plan"], [("Plan A", "a", False), ("Plan B", "b", False)])
+        country = self.field(items, "name", "country")
+        self.assertEqual((country["field"], country["label"], country["value"]), ("select", "Country", ""))
+        self.assertEqual(country["options"], [{"text": "Pick one", "value": "", "selected": True}, {"text": "France", "value": "fr"},
+                                              {"text": "Taiwan", "value": "tw", "group": "Asia"},
+                                              {"text": "Closed", "value": "Closed", "group": "Asia", "disabled": True}])
+        many = self.field(items, "label", "Many")
+        self.assertEqual((many["multiple"], [o["text"] for o in many["options"] if o.get("selected")]), (True, ["x", "z"]))
+        note = self.field(items, "label", "Note")
+        self.assertEqual((note["field"], note["value"], note["required"]), ("textarea", "first\nsecond", True))
+        self.assertEqual(self.field(items, "value", "fixed")["readonly"], True)
+        self.assertEqual(self.field(items, "value", "odd")["field"], "text")
+        self.assertNotIn("value", self.field(items, "field", "file"))
+        self.assertEqual(self.field(items, "label", "Editor")["value"], "rich text")
+        self.assertEqual(self.field(items, "label", "Fancy")["checked"], True)
+        unlabelled = [i.get("disabled", False) for i in items if i.get("label") == "" and i["field"] == "text" and i["value"] == ""]
+        self.assertEqual(unlabelled, [False, True])   # (in the disabled fieldset's legend, and in the fieldset)
+
+        # the values as script and typing left them, by the references of the first read
+        self.done(info, "page.type", "t1", target={"node_ref": self.field(items, "name", "user")["node_ref"]}, text="!")
+        self.done(info, "page.type", "t2", target={"node_ref": again["node_ref"]}, text="typed-SECRET-3")
+        self.done(info, "page.type", "t3", target={"node_ref": note["node_ref"]}, text=" third")
+        self.done(info, "page.click", "c1", target={"node_ref": keep["node_ref"]})
+        self.done(info, "page.click", "c2", target={"node_ref": next(i for i in items if i.get("value") == "b")["node_ref"]})
+        self.value(info, "() => { document.getElementById('country').value = 'tw'; document.getElementById('pw').value = ''; "
+                         "document.getElementById('shown').value = 'script-SECRET-4'; }", "set")
+        raw = self.read_raw(info)
+        items = raw["result"]["items"]
+        self.assertEqual(self.field(items, "name", "user")["value"], "start@example.com!")
+        self.assertEqual(self.field(items, "label", "Note")["value"], "first\nsecond third")
+        self.assertEqual(self.field(items, "name", "keep")["checked"], False)
+        self.assertEqual([i["checked"] for i in items if i.get("name") == "plan"], [False, True])
+        country = self.field(items, "name", "country")
+        self.assertEqual((country["value"], [o["text"] for o in country["options"] if o.get("selected")]), ("tw", ["Taiwan"]))
+        self.assertEqual((self.field(items, "name", "pw")["filled"], self.field(items, "label", "Again")["filled"]), (False, True))
+        # no password anywhere in either answer
+        for text in (json.dumps(out), json.dumps(raw)):
+            self.assertNotIn("SECRET", text)
+        # (a field the page turns into a text input is still one: its autocomplete says so)
+        self.assertEqual(self.field(items, "label", "Shown")["filled"], True)
+
+    def test_click_by_reference(self):
+        info = self.open("read.html")
+        self.value(info, "() => { window.log = []; for (const el of document.querySelectorAll('a, button')) el.addEventListener('click', e => { e.preventDefault(); log.push(el.textContent.trim()); }); }", "l")
+        items = self.read(info)["items"]
+        for n, text in enumerate(("Go now", "the docs")):
+            self.done(info, "page.click", f"c{n}", target={"node_ref": next(i for i in items if i.get("text") == text)["node_ref"]})
+        self.assertEqual(self.value(info, "() => log", "r")["value"], ["Go now", "the\n   docs"])
+
+    def test_long_page_and_cursors(self):
+        info = self.open("long.html")
+        whole, calls = self.read_all(info, max_chars=200000)
+        self.assertEqual(calls, 2)   # (700 links: at most 500 references a call)
+        self.assertEqual([i["text"] for i in whole if i["type"] == "link"], [f"link {n}" for n in range(700)])
+        self.assertEqual([i["text"] for i in whole if i["type"] == "text"][:4], ["Long", "para 0", "tail 0", "para 1"])
+        big = "".join(f"w{i}" + (" " if i % 7 else "\U0001F600") for i in range(3000))
+        self.assertEqual(whole[-1]["text"], big.rstrip())
+        # in small parts: the same content, each part near its bound
+        out = self.read(info, max_chars=1000)
+        self.assertLess(len(json.dumps(out["items"])), 2000)
+        parts, calls = self.read_all(info, max_chars=1000)
+        self.assertGreater(calls, 50)
+        links = [i for i in parts if i["type"] == "link"]
+        self.assertEqual([i["href"] for i in links], [i["href"] for i in whole if i["type"] == "link"])
+        after = parts[parts.index(links[-1]) + 1:]
+        self.assertEqual(after[0]["text"], "tail 699")
+        self.assertEqual("".join(i["text"] for i in after[1:]).replace(" ", ""), big.replace(" ", ""))
+        # (a call gives at most 500 references of the 1024 kept: those of the latest are good)
+        last = self.read(info, cursor=self.read(info, max_chars=200000)["next_cursor"], max_chars=200000)["items"]
+        for n, item in enumerate(i for i in (last[0], last[-3]) if i["type"] == "link"):
+            self.assertEqual(self.value(info, "(a, context) => context.node(a.ref).localName", f"n{n}", {"ref": item["node_ref"]})["value"], "a")
+        # a cursor can be used again, and goes stale when its place leaves the page
+        first = self.read(info, max_chars=1000)
+        a, b = (self.read(info, cursor=first["next_cursor"], max_chars=1000) for _ in range(2))
+        self.assertEqual(a["items"], b["items"])
+        self.value(info, "() => { document.getElementById('host').firstChild.remove(); }", "other")
+        self.assertEqual(self.read(info, cursor=first["next_cursor"], max_chars=1000)["items"], a["items"])
+        self.value(info, "() => { document.getElementById('host').replaceChildren(); }", "gone")
+        error = self.read_error(info, cursor=first["next_cursor"])
+        self.assertEqual((error["code"], error["execution_state"]), ("stale_cursor", "not_started"))
+        self.assertEqual(self.read_error(info, cursor="c-999")["code"], "stale_cursor")
+
+    def test_bounds_of_one_item(self):
+        """Long values, addresses and choices are cut and say so; eight cursors are kept"""
+        info = self.open("second.html")
+        self.value(info, """() => { document.body.innerHTML = '<textarea aria-label="t"></textarea><select aria-label="s">' + Array.from({length: 1200},
+                (_, i) => '<option value=' + i + (i === 1100 ? ' selected' : '') + '>o' + i).join('') + '</select><a>x</a><input type="email" aria-label="e">';
+            document.querySelector('textarea').value = 'v'.repeat(30000);
+            document.querySelector('a').href = '/' + 'u'.repeat(5000); }""", "make")
+        text, select, link, email = [i for i in self.read(info, max_chars=200000)["items"]]
+        self.assertEqual((len(text["value"]), text["value_truncated"]), (20000, True))
+        self.assertEqual((len(select["options"]), select["options_omitted"], select["value"]), (1000, 200, "1100"))
+        self.assertEqual((len(link["href"]), link["href_truncated"]), (4096, True))
+        # an email field shows its caret to nobody, and is typed into all the same
+        for n in range(2):
+            self.done(info, "page.type", f"e{n}", target={"node_ref": email["node_ref"]}, text="a@b")
+        self.done(info, "page.key", "back", target={"node_ref": email["node_ref"]}, key="Backspace")
+        self.assertEqual(self.field(self.read(info, max_chars=200000)["items"], "label", "e")["value"], "a@ba@")
+        cursors = [self.read(info, max_chars=500)["next_cursor"] for _ in range(9)]
+        self.assertEqual(self.read_error(info, cursor=cursors[0])["code"], "stale_cursor")
+        self.assertTrue(self.read(info, cursor=cursors[1], max_chars=500)["items"])
+
+    def test_shadow_trees(self):
+        info = self.open("shadow.html")
+        items = self.read(info)["items"]
+        self.assertEqual(self.plain(items), [
+            {"type": "text", "text": "before slotted after"}, {"type": "text", "text": "empty slotInner"},
+            {"type": "field", "field": "text", "label": "Inner", "required": False, "value": "v"},
+            {"type": "button", "text": "Inner button"}, {"type": "button", "text": "Slotted label"}])
+        # their references work as the document's own do
+        for n, text in enumerate(("Inner button", "Slotted label")):
+            self.done(info, "page.click", f"c{n}", target={"node_ref": next(i for i in items if i.get("text") == text)["node_ref"]})
+        self.assertEqual(self.value(info, "() => clicked", "clicked")["value"], 2)
+        field = self.field(items, "label", "Inner")
+        self.done(info, "page.type", "t", target={"node_ref": field["node_ref"]}, text="!")
+        self.assertEqual(self.field(self.read(info)["items"], "label", "Inner")["value"], "v!")
+
+    def test_frames(self):
+        self.start()
+        info = self.ok("runtime.open", {"url": self.base + "read-frames.html"})
+        info, frame = self.wait_frame(info["runtime_id"])
+        items = self.read(info)["items"]
+        self.assertEqual([i["type"] for i in items], ["text", "frame", "frame", "text"])
+        local, far = items[1:3]
+        self.assertEqual({k: v for k, v in local.items() if k != "frame_ref"}, {"type": "frame", "name": "Local", "url": self.base + "local.html"})
+        self.assertEqual(far, {"type": "frame", "name": "far", "frame_id": frame["frame_id"], "document_id": frame["document_id"],
+                               "url": f"http://127.0.0.1:{self.server.server_port}/childform.html"})
+        # a frame with its own frame_id is read with it
+        child = self.read(info, frame=far["frame_id"], document_id=far["document_id"])
+        self.assertEqual((child["frame_id"], child["url"]), (far["frame_id"], far["url"]))
+        self.assertEqual(self.field(child["items"], "value", "in")["field"], "text")
+        # one without is read by its frame_ref: no references to act on, passwords kept back the same
+        self.value(info, "() => { const d = frames[0].document; d.getElementById('li').value = 'set'; d.getElementById('lp').value = 'SECRET'; }", "s")
+        inside = self.read(info, frame_ref=local["frame_ref"])
+        self.assertEqual((inside["frame_id"], inside["url"], inside["title"]), ("main", self.base + "local.html", "local"))
+        self.assertEqual(self.plain(inside["items"]), [
+            {"type": "text", "text": "in local"},
+            {"type": "field", "field": "text", "label": "Local field", "required": False, "value": "set"},
+            {"type": "field", "field": "password", "label": "Local secret", "required": False, "filled": True},
+            {"type": "link", "text": "next", "href": self.base + "next"}, {"type": "frame", "url": "about:srcdoc"}])
+        self.assertFalse(any("node_ref" in i for i in inside["items"]))
+        nested = self.read(info, frame_ref=inside["items"][-1]["frame_ref"])
+        self.assertEqual(self.plain(nested["items"]), [{"type": "text", "text": "innermost"}])
+        self.assertEqual(self.read_error(info, frame_ref="n-999")["code"], "stale_node")
+        # a reference to something that is no frame
+        ref = self.value(info, "(a, context) => context.ref(document.body)", "ref")["value"]
+        self.assertEqual(self.read_error(info, frame_ref=ref)["code"], "frame_not_found")
+
+    def test_identity_and_retention(self):
+        info = self.open("read.html")
+        doc = info["frames"][0]["document_id"]
+        self.value(info, "() => 1", "kept")
+        for _ in range(40):
+            self.read(info, max_chars=500)
+        # reads are not kept, and push nothing out
+        self.assertEqual(self.ok("operation.status", {"operation_id": "kept"})["state"], "done")
+        cursor = self.read(info, max_chars=500)["next_cursor"]
+        self.assertIsNotNone(cursor)
+        for bad in ({"cursor": cursor, "frame_ref": "n-1"}, {"max_chars": 10}, {"max_chars": "all"}, {"cursor": 5}):
+            self.assertEqual(self.read_error(info, **bad)["code"], "invalid_request", bad)
+        self.assertEqual(self.read_error(info, document_id="d-other")["code"], "stale_document")
+        self.assertEqual(self.read_error(dict(info, runtime_id="r-other"))["code"], "runtime_not_found")
+        self.assertEqual(self.read_error(info, frame="f-other", document_id=doc)["code"], "frame_not_found")
+        moved = self.done(info, "page.navigate", "nav", action="goto", url=self.base + "read-form.html")
+        self.assertEqual(self.read_error(info)["code"], "stale_document")
+        self.assertEqual(self.read(info, document_id=moved["document_id"])["title"], "form")
+        # a cursor is its document's
+        self.assertEqual(self.read_error(info, document_id=moved["document_id"], cursor=cursor)["code"], "stale_cursor")
+
+    # Every function, getter and setter the page can reach, replaced by one that notes a call made
+    # under the reader (its stack names runtime_control.js's read) and answers as the original does,
+    # or, for the DOM's (`lie`), with nonsense.
+    TRAPS = """({lie}) => {
+        const own = Reflect.ownKeys, desc = Reflect.getOwnPropertyDescriptor, define = Reflect.defineProperty, call = Reflect.apply;
+        const proto = Reflect.getPrototypeOf, construct = Reflect.construct, stackOf = desc(Error.prototype, 'stack').get, Err = Error;
+        const has = String.prototype.includes, seen = new Set(), add = Set.prototype.add, known = Set.prototype.has;
+        const hits = {__proto__: null}; let total = 0, traps = 0, calls = 0, busy = false;
+        const note = name => {
+            if (busy) return false;
+            busy = true;
+            calls++;
+            const reading = call(has, call(stackOf, new Err(), []), ['read@']);
+            if (reading) { hits[name] = (hits[name] || 0) + 1; total++; }
+            busy = false;
+            return reading;
+        };
+        const wrap = (f, name, dom) => new Proxy(f, {__proto__: null,
+            apply(t, self, args) { return note(name) || (dom && lie) ? (dom && lie ? 'LIE' : call(t, self, args)) : call(t, self, args); },
+            construct(t, args, n) { note('new ' + name); return construct(t, args, n === undefined ? t : n); }});
+        const skip = {__proto__: null, Function: 1, Object: 1, __mrtControl: 1, __mrt: 1};
+        const visit = (o, path, depth) => {
+            if (o === null || (typeof o !== 'object' && typeof o !== 'function') || call(known, seen, [o])) return;
+            call(add, seen, [o]);
+            const dom = /^(Node|Element|HTML\\w*|Document|ShadowRoot|CharacterData|Text|NodeList|CSSStyle\\w*)\\.prototype$/.test(path);
+            const keys = own(o);
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i], name = path + '.' + String(k);
+                if (depth === 0 && (typeof k !== 'string' || k in skip)) continue;
+                const d = desc(o, k);
+                if (!d) continue;
+                if (depth < 2 && 'value' in d && (k === 'prototype' || depth === 0)) visit(d.value, depth === 0 ? String(k) : name, depth + 1);
+                if (!d.configurable || k === 'constructor') continue;
+                const next = {__proto__: null, configurable: true, enumerable: d.enumerable};
+                if ('value' in d) {
+                    if (typeof d.value !== 'function') continue;
+                    if (depth === 0 && d.value.prototype) continue;   // (an interface: its prototype is trapped)
+                    next.value = wrap(d.value, name, dom); next.writable = true;
+                } else {
+                    if (d.get) next.get = wrap(d.get, 'get ' + name, dom);
+                    if (d.set) next.set = wrap(d.set, 'set ' + name, false);
+                }
+                if (define(o, k, next)) traps++;
+            }
+        };
+        visit(globalThis, 'window', 0);
+        // what a lookup that misses, or a store to a new index, would reach
+        for (const [o, name] of [[Object.prototype, 'Object.prototype'], [Array.prototype, 'Array.prototype'], [String.prototype, 'String.prototype']])
+            for (const k of ['0', '1', '2', 'cursor', 'heading', 'node', 'frame', 'list', 'kid', 'toJSON', 'value', 'get', 'pre', 'block', 'maxChars', 'frame_ref', 'length2'])
+                define(o, k, {__proto__: null, configurable: true, get() { note('get ' + name + '.' + k); return undefined; },
+                              set(v) { note('set ' + name + '.' + k); define(this, k, {__proto__: null, value: v, writable: true, enumerable: true, configurable: true}); }});
+        globalThis.trapReport = () => ({__proto__: null, total, traps, calls, hits: JSON.stringify(hits)});
+    }"""
+
+    def test_no_page_code_runs(self):
+        for page in ("read-form.html", "read.html", "shadow.html"):
+            info = self.open(page)
+            if page == "read-form.html":
+                self.value(info, "() => { document.getElementById('user').value = 'set'; document.getElementById('pw').value = 'SECRET'; "
+                                 "document.getElementById('note').value = 'n1'; document.getElementById('country').value = 'fr'; document.getElementById('keep').checked = false; }", "set")
+            before = self.read(info)
+            # (`note` must see the reader: its functions are on the stack under the name read)
+            self.value(info, self.TRAPS, "trap", {"lie": False})
+            after = self.read(info)
+            part = self.read(info, max_chars=500)
+            if part["has_more"]:
+                self.read(info, cursor=part["next_cursor"])
+            report = self.value(info, "() => { const r = trapReport(); return {total: r.total, traps: r.traps, calls: r.calls, hits: r.hits}; }", "report")["value"]
+            self.assertGreater(report["traps"], 2000)
+            self.assertGreater(report["calls"], 0)
+            self.assertEqual((report["total"], report["hits"]), (0, "{}"), page)
+            self.assertEqual(after, before)
+            self.assertNotIn("SECRET", json.dumps(after))
+
+    def test_no_built_in_is_looked_up(self):
+        """The built-ins alone replaced, on pages whose elements no script has touched: the runtime
+        makes an element's interface when it is first needed, and must not need the page's built-ins"""
+        for page in ("read-form.html", "read.html", "shadow.html", "read-frames.html"):
+            self.start()
+            info = self.ok("runtime.open", {"url": self.base + page})
+            if page == "read-frames.html":
+                info, _ = self.wait_frame(info["runtime_id"])
+            self.value(info, """({frames}) => {
+                const stack = Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get, includes = String.prototype.includes;
+                const {apply, defineProperty, getOwnPropertyDescriptor, ownKeys} = Reflect, Err = Error, P = Proxy;
+                const seen = window.seen = {__proto__: null, calls: 0};
+                let busy = false;
+                for (const w of frames ? [window, window[0]] : [window])
+                    for (const n of ['Object', 'Array', 'String', 'Number', 'RegExp', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Function', 'Promise', 'Symbol', 'Reflect', 'Math', 'JSON', 'Iterator', 'Date'])
+                        for (const o of [w[n], w[n].prototype]) for (const k of o ? ownKeys(o) : []) {
+                            const d = getOwnPropertyDescriptor(o, k);
+                            if (!d.configurable || k === 'constructor') continue;
+                            for (const f of ['value', 'get', 'set']) if (typeof d[f] === 'function') {
+                                const name = n + '.' + String(k);
+                                d[f] = new P(d[f], {__proto__: null, apply(t, self, a) {
+                                    if (!busy) {
+                                        busy = true;
+                                        seen.calls++;
+                                        if (apply(includes, apply(stack, new Err(), []), ['read@'])) seen[name] = (seen[name] || 0) + 1;
+                                        busy = false;
+                                    }
+                                    return apply(t, self, a);
+                                }});
+                            }
+                            defineProperty(o, k, d);
+                        }
+            }""", "trap", {"frames": page == "read-frames.html"})
+            out = self.read(info)
+            for item in out["items"]:
+                if "frame_ref" in item:
+                    self.assertTrue(self.read(info, frame_ref=item["frame_ref"])["items"])
+            seen = self.value(info, "() => { const {calls, ...rest} = seen; return {calls, rest: JSON.stringify(rest)}; }", "seen")["value"]
+            self.assertGreater(seen["calls"], 0)
+            self.assertEqual(seen["rest"], "{}", page)
+
+    def test_lying_getters_change_nothing(self):
+        info = self.open("read-form.html")
+        self.value(info, "() => { document.getElementById('user').value = 'set'; document.getElementById('pw').value = 'SECRET'; }", "set")
+        before = self.read(info)
+        self.value(info, """() => {
+            window.ran = 0;
+            const lie = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); if (!d || !d.configurable) throw new Error('no ' + k);
+                const f = function () { ran++; return 'LIE'; };
+                Object.defineProperty(o, k, 'value' in d ? {value: f, configurable: true, writable: true} : {get: f, configurable: true}); };
+            for (const [C, keys] of [[HTMLInputElement, ['value', 'type', 'checked', 'labels', 'required']], [HTMLTextAreaElement, ['value']],
+                    [HTMLSelectElement, ['value', 'options', 'selectedIndex']], [HTMLOptionElement, ['selected', 'text', 'value']],
+                    [Element, ['getAttribute', 'hasAttribute', 'localName', 'shadowRoot', 'closest', 'querySelectorAll']],
+                    [Node, ['nodeType', 'firstChild', 'nextSibling', 'childNodes', 'parentNode', 'textContent', 'getRootNode']],
+                    [CharacterData, ['data']], [CSSStyleDeclaration, ['getPropertyValue']], [NodeList, ['length', 'item']],
+                    [WeakMap, ['get', 'has']], [Map, ['get', 'forEach']], [RegExp, ['exec', 'test']], [URL, ['href']],
+                    [String, ['slice', 'indexOf', 'charCodeAt', 'toLowerCase', 'trim', 'replace']]])
+                for (const k of keys) lie(C.prototype, k);
+            window.getComputedStyle = () => { ran++; return {display: 'none'}; };
+            Object.defineProperty(document.getElementById('user'), 'value', {get() { ran++; return 'LIE'; }});
+            window.__mrtFormState = window.__mrtComputed = () => { ran++; return -1; };
+            ran = 0;
+        }""", "lie")
+        after = self.read(info)
+        self.assertEqual(after, before)
+
+    def test_speed_on_a_large_page(self):
+        """A page of 60,000 nodes: no call comes near the 1 s a synchronous turn may take"""
+        info = self.open("second.html")
+        self.value(info, """() => { const h = document.createElement('div'); let s = '';
+            for (let i = 0; i < 12000; i++) s += '<div><span>row ' + i + '</span> <b>x</b></div>'; h.innerHTML = s; document.body.append(h); }""", "grow", timeout_ms=30000)
+        self.value(info, "() => document.body.offsetHeight", "layout", timeout_ms=30000)
+        slowest, out, texts = 0, None, 0
+        while out is None or out["has_more"]:
+            start = time.monotonic()
+            out = self.read(info, max_chars=200000, **({"cursor": out["next_cursor"]} if out else {}))
+            slowest = max(slowest, time.monotonic() - start)
+            texts += sum(1 for i in out["items"] if i["text"].startswith("row "))
+        self.assertEqual(texts, 12000)
+        self.assertLess(slowest, 1.0)
+
+
 # (Actions and Diagnostics reuse Evaluate's helpers, not its checks)
 for _cls in (Actions, Diagnostics):
     for _name in [n for n in dir(Evaluate) if n.startswith("test_")]:

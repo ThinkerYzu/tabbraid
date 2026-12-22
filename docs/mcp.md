@@ -1,6 +1,6 @@
 # MCP service
 
-TabBraid supports the [Model Context Protocol](https://modelcontextprotocol.io/) over stdio and Streamable HTTP. Clients can open a page, inspect it with JavaScript, click, type, scroll and navigate while a person uses the same page in the browser viewer. Run commands that use `tools/` from the source checkout root.
+TabBraid supports the [Model Context Protocol](https://modelcontextprotocol.io/) over stdio and Streamable HTTP. Clients can open a page, read it, inspect it with JavaScript, click, type, scroll and navigate while a person uses the same page in the browser viewer. Run commands that use `tools/` from the source checkout root.
 
 ## Install and launch
 
@@ -148,15 +148,69 @@ Every page tool takes `runtime_id`, `frame_id` (default `main`) and the frame's 
 | `runtime.open` | Open an http(s) URL into the empty slot (`runtime_exists` otherwise); returns once the document is parsed and DOMContentLoaded ran, with its ids and the `viewer_url` a person can open |
 | `runtime.close` | Close the page and its frames; the endpoint and viewer URL stay |
 | `page.info` | URL, state, viewport, viewer state; each frame's id, document id, and last-read URL, title and Back/Forward availability. While a URL given to the launcher is still opening, the state is `starting` and the frame list may be empty: ask again until it is `ready` (`runtime.open` waits for this itself) |
+| `page.read` | The document as a person sees it: text, links, buttons, form fields and child frames in page order, without running any script of yours ([below](#reading-a-page)) |
 | `page.evaluate` | Call a JavaScript function expression as `fn(args, context)` in the page and await its Promise ([details](viewer.md#runtime-control)) |
 | `page.click`, `page.type`, `page.key`, `page.scroll`, `page.navigate` | Basic input through the runtime's own event and default-action path, with or without a viewer tab ([details](viewer.md#runtime-control)) |
 | `page.diagnostics` | The page's console errors and warnings, uncaught errors, unhandled rejections and failed requests, of the page and its frames, oldest first, 100 at a time ([below](#page-diagnostics)) |
 | `operation.status` | An operation's state and kept outcome; `unknown` after eviction (32 outcomes, 5 minutes) |
 | `operation.cancel` | A queued operation never runs; a started one is asked to stop, and is not undone |
 
+### Reading a page
+
+`page.read` returns a document's content using only TabBraid's own code. You pass data options, never a script, and the page does not change: no event, focus, scroll or attribute. It takes no `operation_id`, and its answer is not kept for `operation.status`.
+
+| Argument | Meaning |
+|---|---|
+| `runtime_id`, `frame_id`, `document_id` | As for the other page tools, with the same `stale_document`, `frame_not_found` and `runtime_not_found` errors |
+| `max_chars` | About how much to return, in characters of JSON: 500 to 200,000, default 20,000 |
+| `cursor` | A previous answer's `next_cursor`: go on from there |
+| `frame_ref` | Read the document of a frame that has no `frame_id` ([child frames](#child-frames)). Not together with `cursor` |
+| `timeout_ms` | As for the other page tools |
+
+```json
+{"runtime_id": "r-…", "frame_id": "main", "document_id": "d-…", "url": "https://shop.example/login", "title": "Sign in",
+ "items": [
+  {"type": "text", "heading": 1, "text": "Sign in"},
+  {"type": "field", "field": "email", "label": "Email", "name": "user", "autocomplete": "username", "required": true, "value": "", "node_ref": "n-1"},
+  {"type": "field", "field": "password", "label": "Password", "name": "pw", "required": true, "filled": false, "node_ref": "n-2"},
+  {"type": "field", "field": "select", "label": "Country", "required": false, "value": "fr",
+   "options": [{"text": "France", "value": "fr", "selected": true}, {"text": "Taiwan", "value": "tw"}], "node_ref": "n-3"},
+  {"type": "button", "text": "Continue", "node_ref": "n-4"},
+  {"type": "link", "text": "Forgot password?", "href": "https://shop.example/reset", "node_ref": "n-5"},
+  {"type": "frame", "name": "Captcha", "frame_id": "f-…", "document_id": "d-…", "url": "https://captcha.example/"}],
+ "next_cursor": null, "has_more": false}
+```
+
+| `type` | Members |
+|---|---|
+| `text` | `text`, and `heading` (its level) in a heading. White space is collapsed except in preformatted text; a `<br>` is a line break |
+| `link` | `text`, `href` (absolute, but as written in an `about:srcdoc` frame without a `<base>`), `heading` when the link is in a heading or holds one |
+| `button` | `text`, `heading`, `disabled`. Includes `<summary>` and elements with a button, tab, menu item or option role |
+| `field` | `field` (the input's type, or `select`, `textarea`, `contenteditable`, or a role: `checkbox`, `radio`, `switch`), `label`, `name`, `placeholder`, `autocomplete`, `required`, `disabled`, `readonly`, then its value: `value`; `checked` for a checkbox, radio or switch; `options` (and `multiple`) for a select; nothing for a file input |
+| `frame` | A child frame ([below](#child-frames)) |
+
+Members that do not apply are left out; `required` is always there for a field, and `disabled`, `readonly`, `multiple` and an option's `selected` only when true. Text cut at its bound is marked, for example `value_truncated` (values 20,000 characters, URLs 4,096, other names 1,000); a select with more than 1,000 choices says how many it leaves out in `options_omitted`.
+
+- **Passwords.** A password field has `filled`, true or false, and never its value. The same goes for a field with `autocomplete` `current-password` or `new-password`, which a "show password" button may have turned into a text field. Text the page itself shows or copies elsewhere, such as a password written into a paragraph, is page text like any other.
+- **References.** Each link, button and field has a `node_ref` for the `target` of `page.click`, `page.type` and `page.key`, also inside open shadow trees. The document keeps its latest 1,024 references, and one call gives at most 500. What those tools refuse, they still refuse: `page.click` on a `<select>` is `unsupported_target`.
+- **What counts as visible.** Elements that are not displayed, or whose `visibility` is hidden, are left out, as is the content of a closed `<details>`. Text that is covered, transparent, off screen or clipped is included. Not included: images other than their alternative text inside a link or button, CSS generated text, canvas content and closed shadow trees.
+- **Page code does not run.** Getters, methods and built-ins the page replaced are neither called nor believed.
+
+#### Long pages
+
+A call stops at `max_chars`, at 500 references, or after about 0.3 s, and then has `has_more: true` and a `next_cursor`. Repeat the call with that `cursor` until `has_more` is false. An answer can have few or no items and still have more to come. The page may change between calls. A cursor fails with `stale_cursor` when its place has left the document, when the document was replaced, or once eight newer cursors exist: start again without one.
+
+#### Child frames
+
+Frames are listed where they are in the page, and each is read by its own call.
+
+- A frame of another site has `frame_id`, `document_id` and `url`. Read it with those. Its references work with the other page tools and the same `frame_id`.
+- A same-origin frame that shares its parent's runtime has no `frame_id`. It has a `frame_ref` and `url`. Read it with the parent's `frame_id` and `document_id` and that `frame_ref`. Its links, buttons and fields have no `node_ref`, because `page.click` and `page.type` do not reach into such a frame; act on it with `page.evaluate` from the parent. Frames inside it are listed the same way.
+- A frame with neither has no document to read yet, for example while it loads. It has its `src`.
+
 ### Pages that replace a field while you type
 
-`page.type` sends its keys to its target and stops with `focus_lost` (`execution_state: "started"`; the keys typed so far stay) when the focus leaves it. Some sites do this on purpose: Wikipedia's search box is replaced by the search app's own input once that loads, with the value and the focus carried over. Read `document.activeElement` with `page.evaluate`, type the rest into it (`context.ref` gives its `node_ref`), and send Enter with `page.key` and no `target`, which goes to the focused element as a person's key would.
+`page.type` sends its keys to its target and stops with `focus_lost` (`execution_state: "started"`; the keys typed so far stay) when the focus leaves it. Some sites do this on purpose: Wikipedia's search box is replaced by the search app's own input once that loads, with the value and the focus carried over. Find the new field with `page.read`, or read `document.activeElement` with `page.evaluate` (`context.ref` gives its `node_ref`), type the rest into it, and send Enter with `page.key` and no `target`, which goes to the focused element as a person's key would.
 
 ### Results and errors
 
@@ -174,7 +228,7 @@ A successful call returns the outcome as `structuredContent`, with the same JSON
  "operation_id": "…", "runtime_id": "…", "frame_id": "main", "document_id": "…", "state": "failed"}
 ```
 
-`execution_state` says whether any of the operation ran: `not_started`, `started` (it may have changed the page), `unknown`, or `runtime_terminated` (the runtime was killed; its page state is gone). Codes include `invalid_request`, `operation_conflict`, `runtime_not_found`, `runtime_exists`, `frame_not_found`, `stale_document`, `document_changed`, `target_not_found`, `ambiguous_target`, `target_not_visible`, `target_obscured`, `unsupported_value`, `result_too_large`, `script_error`, `stale_node`, `focus_lost`, `deadline_exceeded`, `cancelled`, `queue_full`, `navigation_failed`, `navigation_refused`, `no_history_entry`, `runtime_exited` and `execution_unknown`. Wrong credentials, hosts and malformed protocol messages are HTTP or protocol errors, not tool results.
+`execution_state` says whether any of the operation ran: `not_started`, `started` (it may have changed the page), `unknown`, or `runtime_terminated` (the runtime was killed; its page state is gone). Codes include `invalid_request`, `operation_conflict`, `runtime_not_found`, `runtime_exists`, `frame_not_found`, `stale_document`, `document_changed`, `target_not_found`, `ambiguous_target`, `target_not_visible`, `target_obscured`, `unsupported_value`, `result_too_large`, `script_error`, `stale_node`, `stale_cursor`, `focus_lost`, `deadline_exceeded`, `cancelled`, `queue_full`, `navigation_failed`, `navigation_refused`, `no_history_entry`, `runtime_exited` and `execution_unknown`. Wrong credentials, hosts and malformed protocol messages are HTTP or protocol errors, not tool results.
 
 ### Page diagnostics
 
@@ -219,6 +273,7 @@ A lost reply is not evidence that nothing happened. Ask `operation.status` with 
 | Pending operations | 64 (4 MiB of sources), 8 awaiting Promises |
 | Deadline | 1 to 60,000 ms from admission, default 10,000 |
 | Legacy HTTP protocol sessions | 16 at once, ended after 10 idle minutes |
+| Page read | 20,000 characters of items by default, 200,000 at most; 500 references and about 0.3 s per call; 8 cursors per document |
 | Page diagnostics | 1000 records / 1 MiB kept per runtime, 100 per call; 500 records / 512 KiB per document between calls |
 
 The HTTP endpoint listens on IPv4 loopback with the viewer. Before the SDK reads the request, the endpoint requires the listener's own `Host`, an `Origin` (when sent) equal to the viewer's origin, an empty query string and the bearer token. Each service controls one top-level page. Use the open-tabs resource to discover child viewer URLs. Not supported: remote hosting, OAuth, screenshots, isolated script worlds and scripts that run on every new document.

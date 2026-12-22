@@ -461,7 +461,7 @@ class Headless(Service):
     async def flow(self):
         async with self.client() as client:
             tools = {t.name for t in (await client.list_tools()).tools}
-            self.assertEqual(tools, {"runtime.list", "runtime.open", "runtime.close", "page.info", "page.evaluate", "page.click",
+            self.assertEqual(tools, {"runtime.list", "runtime.open", "runtime.close", "page.info", "page.read", "page.evaluate", "page.click",
                                      "page.type", "page.key", "page.scroll", "page.navigate", "page.diagnostics",
                                      "operation.status", "operation.cancel"})
             self.assertEqual((await self.ok(client, "runtime.list"))["runtimes"], [])

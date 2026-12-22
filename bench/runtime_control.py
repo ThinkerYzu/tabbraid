@@ -21,6 +21,11 @@ page.scroll, page.navigate) use the same path: the helper runs each step of an a
 task, and page.navigate then waits here for the driver's evidence (the new document's commit, a
 failed load or a refusal).
 
+page.read returns the document's content (text, links, buttons, form fields, frames) as the helper's
+own code reads it: the caller gives data only, nothing in the page changes, and its outcome is not
+kept. The helper names a child frame by the driver's number and a link by its attribute; `_read_value`
+makes them the frame's ids and an absolute URL.
+
 page.diagnostics collects, on each call, what each document's helper recorded (console errors and
 warnings, uncaught errors and rejections) and the failed requests the driver saw (request_outcome),
 into one bounded ring per runtime, numbered in the order they happened (Diagnostics).
@@ -45,7 +50,7 @@ import os
 import secrets
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 # Bounds (DESIGN "Bounds, authentication and evidence")
 MAX_QUEUED = 64                     # operations admitted and not finished, async ones excepted
@@ -77,6 +82,8 @@ FINAL = ("done", "failed", "cancelled")
 
 # the codes a helper envelope may carry (runtime_control.js); anything else is a protocol failure
 HELPER_CODES = ("script_error", "unsupported_value", "result_too_large", "stale_node", "invalid_request", "queue_full", "execution_unknown",
+                # (page.read's)
+                "stale_cursor", "frame_not_found",
                 # (the basic actions')
                 "target_not_found", "ambiguous_target", "target_not_visible", "target_obscured", "target_disabled", "target_not_editable",
                 "target_not_focusable", "target_not_scrollable", "unsupported_target", "unsupported_key", "unsupported_edit",
@@ -84,8 +91,10 @@ HELPER_CODES = ("script_error", "unsupported_value", "result_too_large", "stale_
 
 # the basic actions (DESIGN "Basic interaction semantics"): tool -> the helper's action name
 ACTIONS = {"page.click": "click", "page.type": "type", "page.key": "key", "page.scroll": "scroll", "page.navigate": "navigate"}
-HELPER_TOOLS = ("evaluate",) + tuple(ACTIONS)
+HELPER_TOOLS = ("evaluate", "page.read") + tuple(ACTIONS)
 MAX_TYPE = 1024                     # page.type's text, in characters
+READ_CHARS = 20000                  # page.read: characters of items in one answer, encoded, by default
+READ_MIN_CHARS, READ_MAX_CHARS = 500, 200000
 
 # the evaluation half of the helper's protocol: present, or a clear error instead of a ReferenceError
 HELPER_GUARD = ("if (typeof __mrtControl !== 'object' || __mrtControl === null) return "
@@ -182,6 +191,31 @@ def action_params(tool, frame_id, params):
         elif "url" in params:
             bad("url is only for goto")
     return params
+
+
+def absolute_url(base, href):
+    """`href`, a link's attribute, as an absolute URL against `base`, as the URL Standard reads it:
+    white space and control characters at its ends and line breaks and tabs in it dropped, "\\" as "/"
+    in an http(s) URL, other than ASCII percent-encoded after the host. What cannot be resolved is
+    returned as it was."""
+    text = href.strip("".join(map(chr, range(33)))).translate({9: None, 10: None, 13: None})
+    try:
+        scheme = urlsplit(text).scheme or urlsplit(base).scheme
+        if scheme in ("http", "https"):
+            end = min([i for i in (text.find("?"), text.find("#")) if i >= 0] or [len(text)])
+            text = text[:end].replace("\\", "/") + text[end:]
+        url = urljoin(base, text) if text else base.split("#")[0]
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            return url
+        kept = "".join(map(chr, range(33, 127))).translate({ord(c): None for c in '"<>`'})
+        path, query, fragment = (quote(part, safe=kept, errors="replace") for part in (parts.path or "/", parts.query, parts.fragment))
+        # (put together by hand: urlunsplit drops an empty query or fragment, which the URL keeps)
+        rest = url.split("#", 1)
+        return (f"{parts.scheme}://{parts.netloc}{path}" + ("?" + query if "?" in rest[0] else "") +
+                ("#" + fragment if len(rest) > 1 else ""))
+    except ValueError:
+        return href
 
 
 class Operation:
@@ -651,6 +685,54 @@ class Broker:
                                 "params": params, "timeout_ms": timeout_ms})
         return self._admit(op_id, tool, fp, (runtime_id, frame_id, document_id), source, poll, timeout_ms, MAX_RESULT + 4096, cancel)
 
+    def read(self, runtime_id, frame_id, document_id, cursor=None, frame_ref=None, max_chars=None, timeout_ms=None):
+        """Admit page.read: the frame's document's content from the start, or on from `cursor` (a
+        previous read's next_cursor); `frame_ref` reads a same-runtime child frame's document
+        instead. Only this data reaches the page's helper. The operation's id is the broker's own,
+        and its outcome is not kept (_finish): `read_outcome` gives it to the waiting caller."""
+        for name, value in (("cursor", cursor), ("frame_ref", frame_ref)):
+            if value is not None and (not isinstance(value, str) or not 1 <= len(value) <= 128):
+                raise ControlError("invalid_request", f"{name} must be a string of 1 to 128 characters")
+        if cursor is not None and frame_ref is not None:
+            raise ControlError("invalid_request", "give cursor or frame_ref, not both: a cursor goes on in the document it came from")
+        if max_chars is None:
+            max_chars = READ_CHARS
+        if type(max_chars) is not int or not READ_MIN_CHARS <= max_chars <= READ_MAX_CHARS:
+            raise ControlError("invalid_request", f"max_chars must be an integer from {READ_MIN_CHARS} to {READ_MAX_CHARS}")
+        request = {"cursor": cursor, "frame_ref": frame_ref, "maxChars": max_chars}
+        source = HELPER_GUARD + "return __mrtControl.read(" + json.dumps(request) + ");"
+        return self._admit(opaque("read-"), "page.read", None, (runtime_id, frame_id, document_id), source, None, timeout_ms,
+                           MAX_RESULT + 4096, None)
+
+    def read_outcome(self, op):
+        """Wait for page.read `op`: its result, or its failure raised."""
+        outcome = self.wait(op)
+        where = {k: outcome[k] for k in ("runtime_id", "frame_id", "document_id")}
+        if "error" in outcome:
+            raise OperationFailed(dict(where, state=outcome["state"], error=outcome["error"]))
+        return dict(where, **self._read_value(outcome["result"]["value"]))
+
+    def _read_value(self, value):
+        """The helper's page.read value with each child frame's driver number as its frame_id, current
+        document_id and URL, and each link's address made absolute."""
+        base = absolute_url(value["url"], value["base"]) if value["base"] is not None else value["url"]
+        with self.lock:
+            frames = self.slot["frames"] if self.slot else None
+            for item in value["items"]:
+                if item["type"] == "link" and "href" in item and not item.get("href_truncated"):
+                    item["href"] = absolute_url(base, item["href"])
+                if item["type"] != "frame":
+                    continue
+                if "src" in item and not item.get("src_truncated"):
+                    item["src"] = absolute_url(base, item["src"])
+                fid = item.pop("frame", None)
+                doc = self.documents.get(self.frame_ids.get(fid) or "") if fid is not None else None
+                if doc is not None:
+                    url = (doc.state or {}).get("url") or (frames.frame_url.get(fid) if frames else None)
+                    item.update(frame_id=self.frame_ids[fid], document_id=doc.id, url=url)
+        return {"url": value["url"], "title": value["title"], "items": value["items"], "next_cursor": value["next_cursor"],
+                "has_more": value["next_cursor"] is not None}
+
     def _probe(self, doc):
         """(under the lock) read `doc`'s URL, title and history position (page.info's state) at its
         place in the order; not an operation: nothing waits for it."""
@@ -967,8 +1049,11 @@ class Broker:
         op.record = op.ack = None
         self.ops.pop(op.id, None)
         op.bytes += len(json.dumps(op.result)) if op.result is not None else 0
-        self.retained[op.id] = op
-        self.retained_bytes += op.bytes
+        # (page.read changes nothing, so nobody needs its outcome again: the page's text does not stay
+        # here, and reads do not push out what operation.status is asked for)
+        if op.tool != "page.read":
+            self.retained[op.id] = op
+            self.retained_bytes += op.bytes
         self._trim()
         op.done.set()
         self.lock.notify_all()
@@ -1234,6 +1319,9 @@ class Application:
             return broker.info(req.get("runtime_id"))
         if op == "page.diagnostics":
             return broker.diagnostics(req.get("runtime_id"), req.get("cursor", 0), req.get("limit", DIAG_PAGE))
+        if op == "page.read":
+            return broker.read_outcome(broker.read(req.get("runtime_id"), req.get("frame_id", "main"), req.get("document_id"),
+                                                   req.get("cursor"), req.get("frame_ref"), req.get("max_chars"), req.get("timeout_ms")))
         if op == "operation.status":
             return broker.status(req.get("operation_id"))
         if op == "operation.cancel":

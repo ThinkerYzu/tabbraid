@@ -36,7 +36,7 @@ from test_runtime_control import FIXTURES
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-TOOLS = {"runtime.list", "runtime.open", "runtime.close", "page.info", "page.evaluate", "page.click", "page.type", "page.key",
+TOOLS = {"runtime.list", "runtime.open", "runtime.close", "page.info", "page.read", "page.evaluate", "page.click", "page.type", "page.key",
          "page.scroll", "page.navigate", "page.diagnostics", "operation.status", "operation.cancel"}
 MODERN = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json", "MCP-Protocol-Version": "2026-07-28"}
 
@@ -279,6 +279,57 @@ class Endpoint(Driver):
         self.assertIn("tool page.evaluate op=v1 ok", log)
         for secret in (self.token, self.viewer_token, "boom", "document.title", "deep"):
             self.assertNotIn(secret, log)
+
+    def test_read(self):
+        """page.read through both client modes: a form's fields, typing by a field's reference, a long
+        page in parts, stale documents; no password in a result, nothing of the page in the log"""
+        self.start()
+
+        async def flow(mode):
+            async with self.client(mode) as client:
+                tool = {t.name: t for t in (await client.list_tools()).tools}["page.read"]
+                self.assertTrue(tool.annotations.read_only_hint)
+                self.assertNotIn("operation_id", tool.input_schema["properties"])
+                info, doc = await self.open(client, "read-login.html")
+                where = {"runtime_id": info["runtime_id"], "document_id": doc}
+                out = await self.ok(client, "page.read", **where)
+                self.assertEqual((out["runtime_id"], out["frame_id"], out["document_id"], out["title"], out["has_more"], out["next_cursor"]),
+                                 (info["runtime_id"], "main", doc, "login", False, None))
+                items = out["items"]
+                self.assertEqual([(i["type"], i.get("text") or i.get("label")) for i in items],
+                                 [("text", "Sign in now"), ("text", "Email"), ("field", "Email"), ("text", "Password"), ("field", "Password"),
+                                  ("button", "Go"), ("link", "Forgot?")])
+                self.assertEqual((items[2]["required"], items[2]["value"], items[4]["filled"]), (True, "", False))
+                for ref, text in ((items[2]["node_ref"], "me@example.com"), (items[4]["node_ref"], "hunter2-SECRET")):
+                    await self.ok(client, "page.type", **where, operation_id=self.op(), target={"node_ref": ref}, text=text)
+                out = await self.ok(client, "page.read", **where)
+                self.assertEqual((out["items"][2]["value"], out["items"][4]["filled"]), ("me@example.com", True))
+                self.assertNotIn("SECRET", json.dumps(out))
+                await self.ok(client, "page.click", **where, operation_id=self.op(), target={"node_ref": items[5]["node_ref"]})
+                # a long page in parts
+                await self.evaluate(client, info, doc, "() => { for (let i = 0; i < 200; i++) { const p = document.createElement('p'); "
+                                                       "p.textContent = 'line ' + i; document.body.append(p); } }")
+                texts, cursor, calls = [], None, 0
+                while cursor or not calls:
+                    out = await self.ok(client, "page.read", **where, max_chars=1000, **({"cursor": cursor} if cursor else {}))
+                    self.assertEqual(out["has_more"], out["next_cursor"] is not None)
+                    texts += [i["text"] for i in out["items"] if i["type"] == "text"]
+                    cursor, calls = out["next_cursor"], calls + 1
+                self.assertEqual(texts[-200:], [f"line {n}" for n in range(200)])
+                self.assertGreater(calls, 3)
+                await self.fails(client, "page.read", "stale_cursor", **where, cursor="c-0")
+                await self.fails(client, "page.read", "invalid_request", **where, max_chars=1)
+                await self.fails(client, "page.read", "invalid_request", **where, script="() => 1")
+                await self.fails(client, "page.read", "stale_document", runtime_id=info["runtime_id"], document_id="d-gone")
+                await self.fails(client, "page.read", "frame_not_found", **where, frame_id="f-gone")
+                await self.ok(client, "runtime.close", runtime_id=info["runtime_id"], operation_id=self.op("close"))
+        self.run_async(flow("auto"))
+        self.run_async(flow("legacy"))
+        log = (self.root / "logs" / "mcp.log").read_text()
+        self.assertIn("tool page.read op=- ok", log)
+        self.assertIn("tool page.read op=- stale_cursor", log)
+        for text in ("SECRET", "me@example", "Forgot"):
+            self.assertNotIn(text, log)
 
     def test_diagnostics(self):
         """page.diagnostics through both client modes: the page's and its child frame's errors, a

@@ -6023,6 +6023,14 @@
     delete global.__mrtValidity;
     global.__mrt.nativeInterface("ValidityState");
   }
+  // What page.read (bench/runtime_control.js) cannot learn of this window from the native DOM, filled
+  // in where each table is. Nothing in these functions looks anything up on a prototype or a global
+  // the page can replace: the WeakMap get is the one this file captured (listLengthOf's), and a URL's
+  // parts are own properties.
+  //   area(el), input(el)  the value script or the owner gave a textarea or an input, else undefined
+  //   frame(el)            the driver's id of the frame runtime with `el`'s document, else undefined
+  //   url()                the window's document's URL
+  global.__mrt.controlRead = { __proto__: null };
   const customValidity = share("customValidity", () => new WeakMap());
   const typeOf = el => (el.getAttribute("type") || "").toLowerCase();
   // each resettable control's reset algorithm (HTML #concept-form-reset-control; Gecko's Reset() of
@@ -6040,6 +6048,7 @@
     // (native stand-ins over the piece "forms-textarea": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_TEXTAREA);
     const textareaValues = new WeakMap();
+    global.__mrt.controlRead.area = el => listLengthOf(textareaValues, el);
     const normalizeLines = v => v.replace(/\r\n?/g, "\n");
     LZ(HTMLTextAreaElement.prototype, "defaultValue", "accessor");
     LZ(HTMLTextAreaElement.prototype, "value", "accessor");
@@ -6178,6 +6187,7 @@
     // (native stand-ins over the piece "forms-input": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_INPUT);
     const inputValues = new WeakMap(), inputChecked = new WeakMap();
+    global.__mrt.controlRead.input = el => listLengthOf(inputValues, el);
     const DEFAULT_MODE = new Set(["hidden", "submit", "image", "reset", "button"]);
     // the value-mode types whose sanitization is not the text types' (not done here; an unknown
     // type is text)
@@ -15461,6 +15471,11 @@
     }
   }
   const crossFrameOf = new WeakMap();
+  global.__mrt.controlRead.frame = el => listLengthOf(crossFrameOf, el);
+  global.__mrt.controlRead.url = () => pageURL.protocol + (pageURL.hostname ? "//" + (pageURL._user ? pageURL._user + "@" : "") + pageURL.hostname +
+      (pageURL.port ? ":" + pageURL.port : "") : "") + pageURL._path + pageURL._search + pageURL._hash;
+  // (whole now, and the page's scripts have not run)
+  Object.freeze(global.__mrt.controlRead);
   // a frame element's own contentWindow and contentDocument accessors (the C++ layer's), which the
   // piece "html-misc" wraps
   const frameContent = { __proto__: null, window: undefined, document: undefined };
@@ -16863,6 +16878,9 @@
         defineOwn(location, key, "value" in objectGetOwnPropertyDescriptor(location, key) ? { writable: false, configurable: false } : { configurable: false });
       }
       bindingsLoaded();
+      if (isFrameWindow && typeof shared.loadedObserver === "function") {
+        try { shared.loadedObserver(global); } catch (_) {}
+      }
     }
   }
 })(this);

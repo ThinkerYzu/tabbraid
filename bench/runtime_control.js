@@ -14,6 +14,7 @@
 //                        diagnostics it has recorded
 //   drain(maxBytes)      page.diagnostics: hand over the console, error and rejection records made
 //                        since the last drain (below)
+//   read(request)        page.read: the document's content (below)
 //   cancel(id, reason)   end a pending evaluation: abort its signal, run its cleanups, forget it
 //   stats()              what the tables hold, for the checks
 //
@@ -67,9 +68,9 @@
   // ---- tables (null prototype: the page's Object.prototype cannot reach them) ----
   const pending = create(null);   // operation id -> {settled, envelope, cleanups, controller, cancelled}
   let pendingCount = 0;
-  const refs = create(null);      // reference -> node; strong (see refFor)
-  const refOrder = [];            // references, oldest first
-  let refHead = 0, refCount = 0, refNext = 0;
+  const refs = create(null);      // reference -> {ref, node, newer, older}; strong (see refFor)
+  const refOf = new WeakMap(), weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;   // node -> its entry
+  let refOldest = null, refNewest = null, refCount = 0, refNext = 0;
   const counts = { started: 0, settled: 0, cancelled: 0, cleanups: 0, cleanupErrors: 0, refsEvicted: 0 };
 
   class Refusal {
@@ -200,26 +201,42 @@
   function refFor(node) {
     if (!NodeCtor || !(node instanceof NodeCtor) || apply(nodeDocument, node, []) !== ownDocument)
       throw new TypeError("context.ref: not a node of this document");
-    for (let i = refHead; i < refOrder.length; i++) {
-      const r = refOrder[i];
-      if (r !== undefined && refs[r] === node) return r;
+    return addRef(node);
+  }
+  // (also page.read's, which gives it nodes only)
+  function addRef(node) {
+    let entry = apply(weakGet, refOf, [node]);
+    if (entry !== undefined && refs[entry.ref] === entry) unlinkRef(entry);
+    else {
+      entry = create(null);
+      entry.ref = "n-" + toStr(++refNext);
+      entry.node = node;
+      refs[entry.ref] = entry;
+      apply(weakSet, refOf, [node, entry]);
+      refCount++;
     }
-    const ref = "n-" + toStr(++refNext);
-    refs[ref] = node;
-    refOrder[refOrder.length] = ref;
-    refCount++;
+    // (the newest, also when it is given again: it is the last to be dropped)
+    entry.older = refNewest;
+    entry.newer = null;
+    if (refNewest !== null) refNewest.newer = entry; else refOldest = entry;
+    refNewest = entry;
     while (refCount > MAX_REFS) {
-      const old = refOrder[refHead];
-      refOrder[refHead++] = undefined;
-      if (old !== undefined && old in refs) { delete refs[old]; refCount--; counts.refsEvicted++; }
+      const old = refOldest;
+      unlinkRef(old);
+      delete refs[old.ref];
+      refCount--;
+      counts.refsEvicted++;
     }
-    if (refHead > 4096) { apply(splice, refOrder, [0, refHead]); refHead = 0; }
-    return ref;
+    return entry.ref;
+  }
+  function unlinkRef(entry) {
+    if (entry.older !== null) entry.older.newer = entry.newer; else refOldest = entry.newer;
+    if (entry.newer !== null) entry.newer.older = entry.older; else refNewest = entry.older;
   }
 
   // The node of `ref`; a dropped, unknown or disconnected one throws a stale_node error.
   function nodeFor(ref) {
-    const node = typeof ref === "string" ? refs[ref] : undefined;
+    const node = typeof ref === "string" && ref in refs ? refs[ref].node : undefined;
     if (node === undefined) throw makeError("stale_node", "no such node reference (unknown, dropped or of another document)");
     if (!apply(nodeConnected, node, [])) throw makeError("stale_node", "the referenced node is not in the document");
     return node;
@@ -555,11 +572,19 @@
     }
     return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
   }
-  // what is at the point: the target or a node inside it, else the target is covered
+  // whether `n` is `el` or in it as rendered: through slots and shadow roots
+  function renderedIn(el, n) {
+    for (let at = n; at; at = (isElement(at) && slotOf(at)) || (isShadow(at) ? call(readDom.host, at) : parentOf(at))) if (at === el) return true;
+    return false;
+  }
+  // what is at the point: the target or a node inside it, else the target is covered. A target in a
+  // shadow tree (page.read gives references to those) is looked for in that tree: the document has
+  // only its host there.
   function hitAt(el, p) {
     if (!prim.elementFromPoint) return el;
-    const hit = call(prim.elementFromPoint, ownDocument, p.x, p.y);
-    if (hit === el || (hit && call(prim.contains, el, hit))) return hit;
+    const root = call(prim.getRootNode, el);
+    const hit = call(isShadow(root) ? readDom.shadowFromPoint : prim.elementFromPoint, isShadow(root) ? root : ownDocument, p.x, p.y);
+    if (hit && renderedIn(el, hit)) return hit;
     throw makeError("target_obscured", nodeName(el) + " is covered at its centre by " + (nodeName(hit) || "nothing"));
   }
 
@@ -689,7 +714,7 @@
     }
     // release, in the next task
     return () => {
-      if (!call(prim.contains, ownDocument, hit)) throw makeError("stale_node", "the target left the document between press and release");
+      if (!call(nodeConnected, hit)) throw makeError("stale_node", "the target left the document between press and release");
       mouse(run, hit, "pointerup", p, { detail: 1 });
       if (!downCancelled) mouse(run, hit, "mouseup", p, { detail: 1 });
       if (run.button === 0) activateClick(run, hit, () => mouse(run, hit, "click", p, { detail: 1 }));
@@ -705,8 +730,11 @@
 
   const textValue = el => call(tag(el) === "textarea" ? prim.areaValue : prim.inputValue, el);
   const setTextValue = (el, v) => call(tag(el) === "textarea" ? prim.setAreaValue : prim.setInputValue, el, v);
-  const textSelection = el => tag(el) === "textarea" ? [call(prim.areaSelStart, el), call(prim.areaSelEnd, el)] : [call(prim.selStart, el), call(prim.selEnd, el)];
-  const setTextSelection = (el, s, e) => call(tag(el) === "textarea" ? prim.areaSetRange : prim.setRange, el, s, e);
+  // (an email or number input has a caret its members do not show: selectionStart is null and
+  // setSelectionRange throws, so it stays where setting the value puts it, at the end)
+  const hidesSelection = el => tag(el) === "input" && inList(["email", "number"], typeOf(el));
+  const textSelection = el => hidesSelection(el) ? [textValue(el).length, textValue(el).length] : tag(el) === "textarea" ? [call(prim.areaSelStart, el), call(prim.areaSelEnd, el)] : [call(prim.selStart, el), call(prim.selEnd, el)];
+  const setTextSelection = (el, s, e) => hidesSelection(el) ? undefined : call(tag(el) === "textarea" ? prim.areaSetRange : prim.setRange, el, s, e);
 
   const NAMED = {
     Enter: { code: "Enter", keyCode: 13, press: true }, Backspace: { code: "Backspace", keyCode: 8 },
@@ -1242,6 +1270,7 @@
     apply(mrt.observeReports, mrt, [
       (kind, level, args, win) => consoleRecord(level, args, kind === "uncaught", win),
       win => { try { wrapConsole(win); } catch (_) {} },
+      noteWindow,
     ]);
   }
   const addListener = global.addEventListener;
@@ -1305,10 +1334,619 @@
            ',"more":' + (diagHead < diag.length ? "true" : "false") + "}}";
   }
 
+  // ---- page.read: the document's content, by this file's own code ----
+  //
+  // Reads the rendered tree (light children, open shadow roots, slots' assigned nodes) from the top
+  // and writes items in page order: text (with its heading level), links, buttons, form fields and
+  // child frames. The caller gives data only. Nothing here runs page code or takes its word: every
+  // DOM read is a native getter or method captured above, called with apply; form state is the
+  // arena's (__mrtFormState) and the edited text the bridge's (__mrt.controlRead), since the form
+  // getters look things up on prototypes the page can replace; lists have a null prototype and the
+  // JSON is written piece by piece, so no setter or getter on Object.prototype or Array.prototype is
+  // reached; no regular expression is used (RegExp.prototype.exec can be replaced). It changes
+  // nothing: no event, focus, scroll or attribute; only this file's node references and cursors.
+  //
+  // One call stops at `maxChars` of items, READ_REFS node references or READ_MS of time, whichever
+  // comes first, and leaves a cursor: the walk's stack at the next node to visit. A later call goes
+  // on from there if those nodes are still where they were, else it fails with stale_cursor.
+  const READ_MS = 300, READ_REFS = 500, READ_CURSORS = 8;
+  const READ_NAME = 1000, READ_VALUE = 20000, READ_URL = 4096, READ_OPTIONS = 1000, READ_OPTION_CHARS = 200000;
+  const FORM = { __proto__: null, DIRTY: 1, EMPTY: 2, CHECKED_SET: 4, CHECKED: 8, SELECTED_SET: 32, SELECTED: 64, SELECT_NONE: 128, DEFAULT_PICK: 256 };
+  const setPrototypeOf = Reflect.setPrototypeOf, charCodeAt = String.prototype.charCodeAt, parseInteger = global.parseInt;
+  const frameWindows = global.__mrtWindows, formState = global.__mrtFormState, computed = global.__mrtComputed;
+  const newList = () => { const list = []; setPrototypeOf(list, null); return list; };
+  const push = (list, v) => { list[list.length] = v; };
+  // (a table's own entry: its prototype is null)
+  const tableOf = names => { const t = create(null); for (let i = 0; i < names.length; i++) t[names[i]] = true; return t; };
+  const readDom = {
+    firstChild: findMember(NodeProto, "firstChild", "get"),
+    shadowRoot: findMember(ElementProto, "shadowRoot", "get"),
+    host: findMember(protoOf("ShadowRoot"), "host", "get"),
+    assignedSlot: findMember(ElementProto, "assignedSlot", "get"), assignedSlotText: findMember(protoOf("Text"), "assignedSlot", "get"),
+    shadowFromPoint: findMember(protoOf("ShadowRoot"), "elementFromPoint", "value"),
+    shadowById: findMember(protoOf("ShadowRoot"), "getElementById", "value"),
+  };
+  // What the bridge knows of each of this runtime's windows (__mrt.controlRead), taken as each is
+  // made, before its scripts run. A window is noted once, and looked up by the window the C++ layer
+  // gives for a frame element, so nothing the page passes to the observer later is ever asked.
+  //
+  // Its HTML element interfaces are made now too. The window makes each when an element first needs
+  // it, in the glue's JS (prelude.js htmlInterfaceMade), which calls built-ins the page may have
+  // replaced by then; a read that is the first to touch an element would run those. All 71 take
+  // about 2 ms.
+  const windowReads = newList();
+  function noteWindow(win) {
+    for (let i = 0; i < windowReads.length; i++) if (windowReads[i].win === win) return;
+    const entry = create(null);
+    entry.win = win;
+    entry.read = win.__mrt.controlRead;
+    push(windowReads, entry);
+    const names = ownKeys(win);
+    for (let i = 0; i < names.length; i++) if (typeof names[i] === "string" && sliceOf(names[i], 0, 4) === "HTML") void win[names[i]];
+  }
+  noteWindow(global);
+  const ownReads = windowReads[0].read;
+  // that of the window in frame element `el`, or null: none, or another origin's or runtime's
+  function readsOfFrame(el) {
+    if (!isElement(el) || !frameWindows(1, el)) return null;
+    const win = frameWindows(0, el);
+    for (let i = 1; i < windowReads.length; i++) if (windowReads[i].win === win) return windowReads[i].read;
+    return null;
+  }
+
+  const isSpace = c => c === 32 || (c >= 9 && c <= 13 && c !== 11);
+  // `s` without white space at its ends, runs of it inside as one space
+  function squeeze(s) {
+    let out = "", from = -1;
+    for (let i = 0; i <= s.length; i++) {
+      const space = i === s.length || isSpace(call(charCodeAt, s, i));
+      if (!space) { if (from < 0) from = i; continue; }
+      if (from >= 0) { out += (out ? " " : "") + sliceOf(s, from, i); from = -1; }
+    }
+    return out;
+  }
+  // `s` in at most `n` characters, a surrogate pair kept whole
+  function clipped(s, n) {
+    if (s.length <= n) return s;
+    const c = call(charCodeAt, s, n - 1);
+    return sliceOf(s, 0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
+  }
+  const words = s => {
+    const out = newList();
+    for (let i = 0, from = -1; i <= s.length; i++) {
+      const space = i === s.length || isSpace(call(charCodeAt, s, i));
+      if (!space && from < 0) from = i;
+      if (space && from >= 0) { push(out, sliceOf(s, from, i)); from = -1; }
+    }
+    return out;
+  };
+  // The elements of `root`'s own tree that `test` takes, in tree order, at most `max`: not a selector,
+  // whose result list is made with stores a setter on Array.prototype would see
+  function elementsOf(root, max, test) {
+    const out = newList();
+    for (let n = call(readDom.firstChild, root); n && out.length < max;) {
+      if (isElement(n) && test(n)) push(out, n);
+      let next = call(readDom.firstChild, n);
+      for (; !next && n !== root; n = parentOf(n)) next = n === root ? null : call(prim.nextSibling, n);
+      n = next;
+    }
+    return out;
+  }
+
+  // JSON members: ,"name":value (nothing for undefined)
+  const member = (name, v) => (v === undefined ? "" : ',"' + name + '":' + stringify(v));
+  const flag = (name, v) => (v ? ',"' + name + '":true' : "");
+  const textMember = (name, s, max) => (s === null || s === undefined ? "" : member(name, clipped(s, max)) + flag(name + "_truncated", s.length > max));
+
+  // elements whose content is not page text: not rendered, or a control's or player's own
+  const NO_CONTENT = tableOf(["script", "style", "noscript", "template", "head", "datalist", "audio", "video", "canvas", "object", "embed",
+                              "progress", "meter", "textarea", "select", "input", "iframe", "frame", "img", "br"]);
+  const NO_CONTENT_SVG = tableOf(["title", "desc", "defs", "metadata", "symbol", "style", "script"]);
+  const BUTTON_TYPES = tableOf(["submit", "button", "reset", "image"]);
+  const INPUT_TYPES = tableOf(["text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number",
+                               "range", "color", "checkbox", "radio", "file"]);
+  const BUTTON_ROLES = tableOf(["button", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option"]);
+  const FIELD_ROLES = tableOf(["checkbox", "radio", "switch"]);
+  const HEADINGS = { __proto__: null, h1: 1, h2: 2, h3: 3, h4: 4, h5: 5, h6: 6 };
+  const DISABLEABLE = tableOf(["button", "input", "select", "textarea"]);
+
+  const isShadow = n => n !== null && typeof n === "object" && call(prim.nodeType, n) === 11;
+  const roleOf = el => { const r = words(lower(attr(el, "role") || "")); return r.length ? r[0] : ""; };
+  function headingOf(el, name) {
+    if (name in HEADINGS) return HEADINGS[name];
+    if (roleOf(el) !== "heading") return 0;
+    const level = parseInteger(attr(el, "aria-level"), 10);
+    return level > 0 && level < 100 ? level : 2;
+  }
+  // what an element is to the reader: "link", "button", "field", "frame" or "" (none of them)
+  function kindOf(el, name) {
+    if (name === "iframe" || name === "frame") return "frame";
+    if (name === "input") { const t = typeOf(el); return t === "hidden" ? "" : t in BUTTON_TYPES ? "button" : "field"; }
+    if (name === "select" || name === "textarea") return "field";
+    if (name === "button" || name === "summary") return "button";
+    if ((name === "a" || name === "area") && has(el, "href")) return "link";
+    const role = roleOf(el);
+    if (role === "link") return "link";
+    if (role in BUTTON_ROLES) return "button";
+    if (role in FIELD_ROLES) return "field";
+    return isEditingHost(el) ? "field" : "";
+  }
+  // an element made editable itself: isContentEditable's own rule, on the attribute alone
+  function isEditingHost(el) {
+    const v = attr(el, "contenteditable");
+    return v !== null && (v === "" || lower(v) === "true" || lower(v) === "plaintext-only");
+  }
+  function isDisabled(el) {
+    const name = tag(el);
+    if (!(name in DISABLEABLE)) return attr(el, "aria-disabled") === "true";
+    if (has(el, "disabled")) return true;
+    // (a disabled fieldset's, but for what is in its first legend)
+    for (let n = el, p = parentOf(el); isElement(p); n = p, p = parentOf(p)) {
+      if (tag(p) !== "fieldset" || !has(p, "disabled")) continue;
+      if (tag(n) !== "legend") return true;
+      for (let c = call(readDom.firstChild, p); c !== n; c = call(prim.nextSibling, c)) if (tag(c) === "legend") return true;
+    }
+    return false;
+  }
+  // (the computed value from the C++ layer: a CSSStyleDeclaration's getter asks running animations,
+  // whose code the page can reach; none of these properties is one of theirs)
+  const css = (el, name) => computed(0, el, "", name);
+  const isInline = display => sliceOf(display, 0, 6) === "inline" || display === "contents" || sliceOf(display, 0, 4) === "ruby";
+
+  const slotOf = n => call(isElement(n) ? readDom.assignedSlot : readDom.assignedSlotText, n);
+  // a slot's assigned nodes: its host's children that are assigned to it
+  function assignedTo(slot) {
+    const out = newList(), root = call(prim.getRootNode, slot);
+    if (!isShadow(root)) return out;
+    for (let c = call(readDom.firstChild, call(readDom.host, root)); c; c = call(prim.nextSibling, c)) {
+      const type = call(prim.nodeType, c);
+      if ((type === 1 || type === 3) && slotOf(c) === slot) push(out, c);
+    }
+    return out;
+  }
+  // The first of `node`'s children in the rendered tree, as a walk's position in them: the open
+  // shadow root's, a slot's assigned nodes, else its own
+  function enter(node) {
+    const at = create(null);
+    at.list = null;
+    at.index = 0;
+    at.parent = node;
+    if (isElement(node)) {
+      const root = call(readDom.shadowRoot, node);
+      if (root) at.parent = root;
+      else if (tag(node) === "slot") {
+        const assigned = assignedTo(node);
+        if (assigned.length) at.list = assigned;
+      }
+    }
+    at.kid = at.list ? at.list[0] : call(readDom.firstChild, at.parent);
+    return at;
+  }
+  function advance(at) {
+    if (at.list) at.kid = ++at.index < at.list.length ? at.list[at.index] : null;
+    else at.kid = call(prim.nextSibling, at.kid);
+  }
+  // whether `at` still holds: its node is in the document, at the place it had
+  function holds(at) {
+    if (at.kid === null) return call(nodeConnected, at.parent);
+    if (!call(nodeConnected, at.kid)) return false;
+    if (!at.list) return parentOf(at.kid) === at.parent;
+    return slotOf(at.kid) === at.parent;
+  }
+  // a closed <details> shows its first summary alone
+  function hiddenByDetails(parent, kid) {
+    if (tag(parent) !== "details" || has(parent, "open")) return false;
+    if (tag(kid) !== "summary") return true;
+    for (let c = call(readDom.firstChild, parent); c !== kid; c = call(prim.nextSibling, c)) if (tag(c) === "summary") return true;
+    return false;
+  }
+
+  // The text in `el`, white space collapsed, at most about `max` characters: with images' alternative
+  // texts, without controls' contents. `visible`: only what is displayed (a link's or button's text;
+  // a label may be hidden). `found.heading`: the first heading's level in it.
+  function innerTextOf(el, max, visible, found) {
+    let text = "", seen = 0;
+    const stack = newList();
+    const top = enter(el);
+    top.shown = !visible || css(el, "visibility") === "visible";
+    push(stack, top);
+    while (stack.length && text.length < max * 2 && seen < 20000) {
+      const at = stack[stack.length - 1], n = at.kid;
+      if (n === null) { stack.length--; if (at.block) text += " "; continue; }
+      advance(at);
+      seen++;
+      const type = call(prim.nodeType, n);
+      if (type === 3 || type === 4) { if (at.shown) text += clipped(call(prim.data, n), max * 2); continue; }
+      if (type !== 1) continue;
+      const name = tag(n);
+      let shown = true, block = false;
+      if (visible) {
+        if (hiddenByDetails(at.parent, n)) continue;
+        const display = css(n, "display");
+        if (display === "none") continue;
+        shown = css(n, "visibility") === "visible";
+        block = !isInline(display);
+      }
+      if (name === "br") text += " ";
+      if (name === "img" && shown) text += " " + clipped(attr(n, "alt") || "", max) + " ";
+      if (name in NO_CONTENT || (name === "" && call(prim.localName, n) in NO_CONTENT_SVG) || (n !== el && isEditingHost(n))) continue;
+      if (found && !found.heading) found.heading = headingOf(n, name);
+      if (block) text += " ";
+      const inner = enter(n);
+      inner.shown = shown;
+      inner.block = block;
+      push(stack, inner);
+    }
+    return squeeze(text);
+  }
+
+  // ---- fields ----
+
+  const rootOf = el => call(prim.getRootNode, el);
+  const byId = (root, id) => (id ? call(isShadow(root) ? readDom.shadowById : prim.getElementById, root, id) : null);
+  // The labels of `root`'s tree by the id they are for, made once a call
+  function labelsOf(run, root) {
+    for (let i = 0; i < run.labelRoots.length; i++) if (run.labelRoots[i].root === root) return run.labelRoots[i].byFor;
+    const entry = create(null), byFor = create(null), all = elementsOf(root, 1e9, n => tag(n) === "label" && has(n, "for"));
+    for (let i = 0; i < all.length; i++) {
+      const id = attr(all[i], "for");
+      if (!(id in byFor)) byFor[id] = newList();
+      push(byFor[id], all[i]);
+    }
+    entry.root = root;
+    entry.byFor = byFor;
+    push(run.labelRoots, entry);
+    return byFor;
+  }
+  // A field's (or an unnamed link's or button's) label: aria-labelledby, aria-label, its <label>s, title
+  function labelOf(run, el) {
+    let text = "";
+    const add = s => { if (s) text += (text ? " " : "") + s; };
+    const root = rootOf(el), ids = words(attr(el, "aria-labelledby") || "");
+    for (let i = 0; i < ids.length && i < 16; i++) { const n = byId(root, ids[i]); if (n) add(innerTextOf(n, READ_NAME, false, null)); }
+    if (!text) add(squeeze(attr(el, "aria-label") || ""));
+    if (!text) {
+      const id = attr(el, "id"), byFor = id ? labelsOf(run, root) : null;
+      if (byFor && id in byFor) for (let i = 0; i < byFor[id].length && i < 16; i++) add(innerTextOf(byFor[id][i], READ_NAME, false, null));
+      for (let p = parentOf(el); isElement(p); p = parentOf(p)) {
+        if (tag(p) !== "label") continue;
+        if (!has(p, "for")) add(innerTextOf(p, READ_NAME, false, null));
+        break;
+      }
+    }
+    if (!text) add(squeeze(attr(el, "title") || ""));
+    return text;
+  }
+  // A text control's value as its value getter gives it (bridge.js forms-input, forms-textarea)
+  function controlValue(run, el, name, type) {
+    if (name === "textarea") {
+      const edited = run.reads.area(el);
+      const v = edited === undefined ? call(prim.textContent, el) : edited;
+      let out = "", from = 0;
+      for (let i = call(indexOf, v, "\r"); i >= 0; i = call(indexOf, v, "\r", from)) {
+        out += sliceOf(v, from, i) + "\n";
+        from = call(charCodeAt, v, i + 1) === 10 ? i + 2 : i + 1;
+      }
+      return out + sliceOf(v, from);
+    }
+    if (type === "checkbox" || type === "radio") { const v = attr(el, "value"); return v === null ? "on" : v; }
+    const edited = run.reads.input(el);
+    return edited === undefined ? attr(el, "value") || "" : edited;
+  }
+  // Whether a password is there, without reading it when the page or the owner put it there
+  function isFilled(el) {
+    const state = formState(el);
+    return state & FORM.DIRTY ? !(state & FORM.EMPTY) : (attr(el, "value") || "") !== "";
+  }
+  // A password field: by its type, or by what the page says goes in it (a "show password" button
+  // makes the same field a text input)
+  function isSecret(el, type) {
+    if (type === "password") return true;
+    const tokens = words(lower(attr(el, "autocomplete") || ""));
+    for (let i = 0; i < tokens.length; i++) if (tokens[i] === "current-password" || tokens[i] === "new-password") return true;
+    return false;
+  }
+  // A select's options in order, each with whether it is selected, by the rules bridge.js's
+  // selectedness has, from the arena's bits: nothing is remembered here, where reading
+  // select.value records the option picked by default
+  function optionsOf(select) {
+    const out = newList();
+    const walk = (parent, group, depth) => {
+      for (let c = call(readDom.firstChild, parent); c; c = call(prim.nextSibling, c)) {
+        if (!isElement(c)) continue;
+        const name = tag(c);
+        if (name === "option") {
+          const o = create(null), state = formState(c);
+          o.el = c;
+          o.group = group;
+          o.disabled = has(c, "disabled") || (group !== null && has(group, "disabled"));
+          o.raw = state & FORM.SELECTED_SET ? (state & FORM.SELECTED) !== 0 : has(c, "selected");
+          o.kept = (state & FORM.DEFAULT_PICK) !== 0;
+          push(out, o);
+        } else if (name === "optgroup") { if (group === null) walk(c, c, depth + 1); }
+        else if (name !== "select" && name !== "hr" && name !== "datalist" && depth < 64) walk(c, group, depth + 1);
+      }
+    };
+    walk(select, null, 0);
+    if (has(select, "multiple")) { for (let i = 0; i < out.length; i++) out[i].selected = out[i].raw; return out; }
+    let pick = -1;
+    for (let i = 0; i < out.length; i++) if (out[i].raw) pick = i;
+    const size = parseInteger(attr(select, "size"), 10);
+    if (pick < 0 && !(size > 1) && !(formState(select) & FORM.SELECT_NONE)) {
+      for (let i = 0; i < out.length && pick < 0; i++) if (out[i].kept && !out[i].disabled) pick = i;
+      for (let i = 0; i < out.length && pick < 0; i++) if (!out[i].disabled) pick = i;
+    }
+    for (let i = 0; i < out.length; i++) out[i].selected = i === pick;
+    return out;
+  }
+  function selectMembers(el) {
+    const options = optionsOf(el), multiple = has(el, "multiple");
+    let list = "", shown = 0, value = null;
+    for (let i = 0; i < options.length; i++) {
+      const o = options[i];
+      const text = o.selected || shown === i ? innerTextOf(o.el, READ_NAME, false, null) : "";
+      const v = o.selected || shown === i ? attr(o.el, "value") : null;
+      if (o.selected && !multiple) value = v === null ? text : v;
+      if (shown !== i || i >= READ_OPTIONS || list.length > READ_OPTION_CHARS) continue;
+      const label = attr(o.el, "label");
+      list += (i ? "," : "") + '{"text":' + stringify(clipped(label || text, READ_NAME)) + textMember("value", v === null ? text : v, READ_NAME) +
+        (o.group ? member("group", clipped(squeeze(attr(o.group, "label") || ""), READ_NAME)) : "") +
+        flag("selected", o.selected) + flag("disabled", o.disabled) + "}";
+      shown++;
+    }
+    return flag("multiple", multiple) + (multiple ? "" : textMember("value", value === null ? "" : value, READ_VALUE)) + ',"options":[' + list + "]" +
+      (shown < options.length ? member("options_omitted", options.length - shown) : "");
+  }
+  function fieldItem(run, el, name) {
+    const role = name === "input" || name === "select" || name === "textarea" ? "" : roleOf(el);
+    let type = name === "input" ? typeOf(el) : name;
+    if (name === "input" && !(type in INPUT_TYPES)) type = "text";
+    if (name !== "input" && name !== "select" && name !== "textarea") type = role in FIELD_ROLES ? role : "contenteditable";
+    let out = '{"type":"field","field":' + stringify(type) + member("label", clipped(labelOf(run, el), READ_NAME));
+    const native = role === "" && type !== "contenteditable";
+    if (native) out += textMember("name", attr(el, "name"), READ_NAME);
+    const placeholder = attr(el, "placeholder") || attr(el, "aria-placeholder");
+    if (placeholder) out += textMember("placeholder", placeholder, READ_NAME);
+    if (native && has(el, "autocomplete")) out += textMember("autocomplete", attr(el, "autocomplete"), READ_NAME);
+    out += ',"required":' + (native && has(el, "required") || attr(el, "aria-required") === "true" ? "true" : "false");
+    out += flag("disabled", isDisabled(el)) + flag("readonly", native && has(el, "readonly") || attr(el, "aria-readonly") === "true");
+    if (name === "select") out += selectMembers(el);
+    else if (native && isSecret(el, type)) out += ',"filled":' + isFilled(el);
+    else if (type === "file") {} // (its files are not the page's to say, nor kept here)
+    else if (type === "contenteditable") out += textMember("value", innerTextOf(el, READ_VALUE, true, null), READ_VALUE);
+    else if (type === "checkbox" || type === "radio" || type === "switch") {
+      const state = native ? formState(el) : 0;
+      const checked = !native ? attr(el, "aria-checked") === "true" : state & FORM.CHECKED_SET ? (state & FORM.CHECKED) !== 0 : has(el, "checked");
+      out += ',"checked":' + checked + (native ? textMember("value", controlValue(run, el, name, type), READ_VALUE) : "");
+    } else out += textMember("value", controlValue(run, el, name, type), READ_VALUE);
+    return out + refMember(run, el) + "}";
+  }
+
+  // ---- links, buttons and frames ----
+
+  // (a frame document of this runtime has no frame_id, and actions do not reach into it: no
+  // node_ref for what is in it)
+  const refMember = (run, el) => { if (!run.own) return ""; run.refs++; return ',"node_ref":"' + addRef(el) + '"'; };
+  function linkItem(run, el, ctx) {
+    const found = create(null);
+    found.heading = ctx.heading;
+    const text = innerTextOf(el, READ_NAME, true, found) || labelOf(run, el) || squeeze(attr(el, "alt") || "");
+    // (as written; the driver resolves it against `base`)
+    const href = attr(el, "href");
+    return '{"type":"link"' + (found.heading ? member("heading", found.heading) : "") + member("text", clipped(text, READ_NAME)) +
+      (href === null ? "" : textMember("href", href, READ_URL)) + refMember(run, el) + "}";
+  }
+  function buttonItem(run, el, name, ctx) {
+    const found = create(null);
+    found.heading = ctx.heading;
+    let text;
+    if (name === "input") {
+      const type = typeOf(el), v = attr(el, type === "image" ? "alt" : "value");
+      text = squeeze(v || "") || labelOf(run, el) || (type === "submit" || type === "image" ? "Submit Query" : type === "reset" ? "Reset" : "");
+    } else text = innerTextOf(el, READ_NAME, true, found) || labelOf(run, el);
+    return '{"type":"button"' + (found.heading ? member("heading", found.heading) : "") + member("text", clipped(text, READ_NAME)) +
+      flag("disabled", isDisabled(el)) + refMember(run, el) + "}";
+  }
+  function frameItem(run, el) {
+    const name = squeeze(attr(el, "title") || attr(el, "aria-label") || attr(el, "name") || "");
+    let out = '{"type":"frame"' + (name ? member("name", clipped(name, READ_NAME)) : "");
+    const id = run.reads.frame(el);
+    if (id !== undefined) return out + member("frame", id) + "}";
+    const reads = readsOfFrame(el);
+    if (reads) { run.refs++; return out + textMember("url", reads.url(), READ_URL) + ',"frame_ref":"' + addRef(el) + '"}'; }
+    const src = attr(el, "src");
+    return out + (src === null ? "" : textMember("src", src, READ_URL)) + "}";
+  }
+
+  // ---- the walk ----
+
+  const cursors = create(null), cursorOrder = newList();
+  let cursorNext = 0;
+  function saveCursor(run, offset) {
+    const saved = create(null), stack = newList();
+    for (let i = 0; i < run.stack.length; i++) push(stack, copyPosition(run.stack[i]));
+    saved.stack = stack;
+    saved.offset = offset;
+    saved.doc = run.doc;
+    saved.frame = run.frame;
+    const id = "c-" + toStr(++cursorNext);
+    cursors[id] = saved;
+    push(cursorOrder, id);
+    if (cursorOrder.length > READ_CURSORS) {
+      delete cursors[cursorOrder[0]];
+      for (let i = 1; i < cursorOrder.length; i++) cursorOrder[i - 1] = cursorOrder[i];
+      cursorOrder.length--;
+    }
+    return id;
+  }
+  const copyPosition = at => {
+    const copy = create(null);
+    copy.list = at.list; copy.index = at.index; copy.parent = at.parent; copy.kid = at.kid;
+    copy.ctx = at.ctx; copy.block = at.block; copy.shown = at.shown; copy.pre = at.pre; copy.element = at.element;
+    return copy;
+  };
+
+  function emit(run, json) {
+    run.items += (run.count ? "," : "") + json;
+    run.size += json.length + 1;
+    run.count++;
+  }
+  // the text gathered so far as an item, at a block's edge or before another item
+  function flushText(run) {
+    const text = run.text;
+    run.text = "";
+    if (!text) return;
+    let end = text.length;
+    while (end > 0 && isSpace(call(charCodeAt, text, end - 1))) end--;
+    if (end === 0) return;
+    emit(run, '{"type":"text"' + (run.textHeading ? member("heading", run.textHeading) : "") + member("text", sliceOf(text, 0, end)) + "}");
+  }
+  // Characters of a text node from `offset`, as rendered: white space collapsed unless `pre`. Returns
+  // the offset it stopped at: the node's end, or where `room` characters were taken.
+  function takeText(run, data, offset, pre, room) {
+    let i = offset, from = -1, out = "", last = run.text ? call(charCodeAt, run.text, run.text.length - 1) : 32;
+    while (i < data.length && i - offset < room) {
+      const c = call(charCodeAt, data, i);
+      if (pre || !isSpace(c)) { if (from < 0) from = i; last = c; i++; continue; }
+      if (from >= 0) { out += sliceOf(data, from, i); from = -1; }
+      if (!isSpace(last)) { out += " "; last = 32; }
+      i++;
+    }
+    // (a surrogate pair is not split)
+    if (i < data.length && from >= 0 && i > from + 1) { const c = call(charCodeAt, data, i - 1); if (c >= 0xd800 && c <= 0xdbff) i--; }
+    if (from >= 0) out += sliceOf(data, from, i);
+    run.text += out;
+    return i;
+  }
+  const isPre = el => {
+    const v = css(el, "white-space-collapse");
+    return v !== "" && v !== "collapse";
+  };
+  // Visit one node; the element to go into, or null
+  function visit(run, at, n) {
+    const type = call(prim.nodeType, n);
+    if (type !== 1) return null;
+    const name = tag(n);
+    if (hiddenByDetails(at.parent, n)) return null;
+    if (name === "br") { if (!at.ctx.quiet && run.text) run.text += "\n"; return null; }
+    const display = css(n, "display");
+    if (display === "none") return null;
+    const shown = css(n, "visibility") === "visible", inline = isInline(display);
+    if (!inline) flushText(run);
+    let ctx = at.ctx;
+    const heading = headingOf(n, name), kind = shown ? kindOf(n, name) : "";
+    if (kind) {
+      flushText(run);
+      if (kind === "link") emit(run, linkItem(run, n, ctx));
+      else if (kind === "button") emit(run, buttonItem(run, n, name, ctx));
+      else if (kind === "field") emit(run, fieldItem(run, n, name));
+      else emit(run, frameItem(run, n));
+    }
+    if (name in NO_CONTENT || (name === "" && call(prim.localName, n) in NO_CONTENT_SVG)) return null;
+    if (css(n, "content-visibility") === "hidden") return null;
+    if (heading !== 0 && heading !== ctx.heading || (kind !== "" && !ctx.quiet)) {
+      // (the text of a link, button or field is its item's: only what is in it besides is read)
+      const inner = create(null);
+      inner.heading = heading || ctx.heading;
+      inner.quiet = ctx.quiet || kind !== "";
+      ctx = inner;
+    }
+    const inner = enter(n);
+    inner.ctx = ctx;
+    inner.block = !inline;
+    inner.shown = shown;
+    inner.element = n;
+    return inner;
+  }
+  // Walk on from run.stack until the end or a bound; the cursor to go on with, or null at the end
+  function walk(run, offset, end) {
+    const stack = run.stack;
+    for (let steps = 1; stack.length; steps++) {
+      const at = stack[stack.length - 1], n = at.kid;
+      if (n === null) { if (at.block) flushText(run); stack.length--; continue; }
+      const full = run.size + run.text.length >= run.maxChars || run.refs >= READ_REFS || (steps % 16 === 0 && wallNow() > end);
+      if (full && (run.count || run.text || steps > 1)) { flushText(run); return saveCursor(run, offset); }
+      if (call(prim.nodeType, n) === 3 || call(prim.nodeType, n) === 4) {
+        if (at.shown && !at.ctx.quiet && !hiddenByDetails(at.parent, n)) {
+          if (run.text && run.textHeading !== at.ctx.heading) flushText(run);
+          run.textHeading = at.ctx.heading;
+          if (at.pre === undefined) at.pre = at.element !== null && isPre(at.element);
+          const data = call(prim.data, n), room = run.maxChars - run.size - run.text.length;
+          const next = takeText(run, data, offset, at.pre, room > 64 ? room : 64);
+          if (next < data.length) { offset = next; continue; }
+        }
+        offset = 0;
+        advance(at);
+        continue;
+      }
+      const inner = visit(run, at, n);
+      advance(at);
+      if (inner) push(stack, inner);
+    }
+    flushText(run);
+    return null;
+  }
+
+  // page.read. `request`: {cursor, frame_ref (strings or null), maxChars}
+  function read(request) {
+    const end = wallNow() + READ_MS;
+    const run = create(null);
+    run.items = ""; run.size = 0; run.count = 0; run.refs = 0; run.text = ""; run.textHeading = 0;
+    run.labelRoots = newList();
+    run.maxChars = request.maxChars;
+    try {
+      let offset = 0;
+      if (request.cursor !== null) {
+        const saved = cursors[request.cursor];
+        const stale = () => errorEnvelope("stale_cursor", "admission", "the page changed where the cursor stood, or the cursor was dropped; read again from the start");
+        if (saved === undefined) return stale();
+        if (saved.frame !== null && (!call(nodeConnected, saved.frame) || frameWindows(1, saved.frame) !== saved.doc)) return stale();
+        run.stack = newList();
+        for (let i = 0; i < saved.stack.length; i++) {
+          if (!holds(saved.stack[i])) return stale();
+          push(run.stack, copyPosition(saved.stack[i]));
+        }
+        run.doc = saved.doc;
+        run.frame = saved.frame;
+        offset = saved.offset;
+      } else {
+        run.frame = null;
+        run.doc = ownDocument;
+        if (request.frame_ref !== null) {
+          run.frame = request.frame_ref in refs ? refs[request.frame_ref].node : null;
+          if (run.frame === null || !call(nodeConnected, run.frame))
+            return errorEnvelope("stale_node", "admission", "no such frame_ref (unknown, dropped or no longer in the document)");
+          run.doc = readsOfFrame(run.frame) ? frameWindows(1, run.frame) : null;
+          if (run.doc === null) return errorEnvelope("frame_not_found", "admission", "the frame_ref is not a frame whose document is read this way");
+        }
+        run.stack = newList();
+        const top = enter(run.doc);
+        top.ctx = create(null);
+        top.ctx.heading = 0;
+        top.ctx.quiet = false;
+        top.block = true;
+        top.shown = true;
+        top.element = null;
+        push(run.stack, top);
+      }
+      run.own = run.frame === null;
+      run.reads = run.own ? ownReads : readsOfFrame(run.frame);
+      const next = walk(run, offset, end);
+      const titles = elementsOf(run.doc, 1, n => tag(n) === "title"), bases = elementsOf(run.doc, 1, n => tag(n) === "base" && has(n, "href"));
+      return '{"s":"done","k":"value","v":{"url":' + stringify(run.reads.url()) +
+        ',"base":' + (bases.length ? stringify(attr(bases[0], "href")) : "null") +
+        ',"title":' + stringify(titles.length ? clipped(squeeze(call(prim.textContent, titles[0])), READ_NAME) : "") +
+        ',"items":[' + run.items + '],"next_cursor":' + (next === null ? "null" : '"' + next + '"') + "}}";
+    } catch (e) {
+      return errorEnvelope("execution_unknown", "execution", "reading the page threw: " + formatArg(e));
+    }
+  }
+
   const api = create(null);
   api.start = start;
   api.act = act;
   api.drain = drain;
+  api.read = read;
   // (with the count of diagnostics recorded so far: a replaced document's unread ones are disclosed)
   api.state = () => valueEnvelope(assign(pageState(), { diagnostics: diagCaptured }), { maxBytes: MAX_BYTES, maxDepth: MAX_DEPTH });
   api.poll = take;

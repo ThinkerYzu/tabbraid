@@ -113,6 +113,25 @@ TOOLS = {
                            "operation_id": {"type": "string"}}, ("runtime_id", "state", "operation_id"), extra=True), MUTATING),
     "page.info": ("The page's URL, state, viewport, viewer state, and each frame's frame_id with its current document_id and "
                   "last-read URL, title and history position.", obj({"runtime_id": RUNTIME}, ("runtime_id",)), PAGE_INFO, READ_ONLY),
+    "page.read": ("Read the document as a person sees it, without running any script of yours: visible text (with its heading "
+                  "level), links, buttons, form fields (label, type, choices, required, current value; a password field says only "
+                  "whether it is filled) and child frames, in page order. Changes nothing. Each link, button and field has a "
+                  "node_ref for page.click, page.type and page.key. A long page comes in parts: pass next_cursor as cursor for the "
+                  "next one. Read a child frame with its frame_id and document_id, or, when it has none, with its frame_ref.",
+                  obj({"runtime_id": RUNTIME, "frame_id": FRAME, "document_id": DOCUMENT,
+                       "cursor": dict(ID, description="A previous call's next_cursor: go on from there (stale_cursor when the page "
+                                                      "changed at that place: start again)"),
+                       "frame_ref": dict(ID, description="A frame item's frame_ref: read that frame's document"),
+                       "max_chars": {"type": "integer", "minimum": runtime_control.READ_MIN_CHARS,
+                                     "maximum": runtime_control.READ_MAX_CHARS, "default": runtime_control.READ_CHARS,
+                                     "description": "About how much to return, in characters of JSON"},
+                       "timeout_ms": TIMEOUT}, ("runtime_id", "document_id")),
+                  obj({"runtime_id": {"type": "string"}, "frame_id": {"type": "string"}, "document_id": {"type": "string"},
+                       "url": {"type": "string"}, "title": {"type": "string"},
+                       "items": {"type": "array", "items": obj({"type": {"enum": ["text", "link", "button", "field", "frame"]}},
+                                                               ("type",), extra=True)},
+                       "next_cursor": {"type": ["string", "null"]}, "has_more": {"type": "boolean"}},
+                      ("runtime_id", "frame_id", "document_id", "url", "title", "items", "next_cursor", "has_more")), READ_ONLY),
     "page.evaluate": ("Call `script`, a JavaScript function expression, once as fn(args, context) in the document's page realm "
                       "and await a returned Promise. The value must be JSON data (null, booleans, strings, finite numbers, "
                       "dense arrays, plain objects): result is {kind: 'value', value} or {kind: 'undefined'}; anything else is "
@@ -180,8 +199,8 @@ TOOLS = {
 }
 
 INSTRUCTIONS = ("Controls one mini-runtime page. Open one with runtime.open (or find it with runtime.list), read frame and "
-                "document ids with page.info, then use page.evaluate for custom inspection, waiting and scripted "
-                "interaction, page.click/type/key/scroll/navigate for basic input, and page.diagnostics for the page's "
+                "document ids with page.info, read the page with page.read, then use page.evaluate for custom "
+                "inspection, waiting and scripted interaction, page.click/type/key/scroll/navigate for basic input, and page.diagnostics for the page's "
                 "errors and failed requests. Every page tool needs the current document_id; mutating tools need a fresh "
                 "operation_id. A person can watch the same page at the viewer URL. Discover child tabs by reading "
                 "mini-runtime://viewer/windows or subscribing to its changes.")
@@ -366,6 +385,8 @@ class ToolServer:
         if name == "page.diagnostics":
             return await self.blocking(broker.diagnostics, args["runtime_id"], args.get("cursor", 0),
                                        args.get("limit", runtime_control.DIAG_PAGE))
+        if name == "page.read":
+            return await self.run_read(args)
         if name == "operation.status":
             return await self.blocking(self.status, args["operation_id"])
         if name == "operation.cancel":
@@ -434,6 +455,18 @@ class ToolServer:
             entry.result, entry.error, entry.state = result, error, state
             entry.finished = time.monotonic()
         entry.done.set()
+
+    async def run_read(self, args):
+        """page.read: an operation without a caller's id, cancelled when its request goes away"""
+        broker = self.broker
+        op = await self.blocking(lambda: broker.read(args["runtime_id"], args.get("frame_id", "main"), args["document_id"],
+                                                     args.get("cursor"), args.get("frame_ref"), args.get("max_chars"), args.get("timeout_ms")))
+        try:
+            return await self.blocking(broker.read_outcome, op, limiter=self.work)
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(broker.cancel, op.id, limiter=self.quick)
+            raise
 
     async def run_operation(self, name, args):
         """page.evaluate and the basic actions: admitted by the broker, then awaited; a request that
