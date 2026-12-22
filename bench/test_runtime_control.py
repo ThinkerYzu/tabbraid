@@ -577,8 +577,18 @@ onmessage = ({ source, data }) => {
   else go(data);
 };
 document.getElementById('keep').onclick = () => { if (next) child = open(next); else if (onClick) onClick(); };
-// (again and again: a window's later document cannot reach its opener while it loads)
-setInterval(tell, 200, 'loaded ' + location.pathname + location.search);
+tell('loaded ' + location.pathname + location.search);
+</script>""",
+    # a window's later document that uses its opener only while it loads, as an OAuth callback page
+    # does. ?ask stays in its script until the opener's answer has been sent
+    "early.html": """<!doctype html><title>early</title><script>
+const [how, url] = location.search.slice(1).split('=').map(decodeURIComponent), tell = data => opener.postMessage(data, '*');
+onmessage = e => { if (e.source === opener) tell('got ' + e.data + ' ' + document.readyState); };
+tell('early ' + how);
+if (how === 'ask') { const end = Date.now() + 1500; while (Date.now() < end); }
+if (how === 'go') { try { opener.location = url; tell('set'); } catch (e) { tell(e.name); } }
+if (how === 'close') { close(); tell('after close'); }
+while (how === 'loop');
 </script>""",
     "second.html": "<!doctype html><title>second</title><p>second</p>",
     "frames.html": """<!doctype html><title>frames</title><p id=p>frames</p>
@@ -2148,6 +2158,52 @@ class Injected(Actions):
         info = self.up("localhost", "127.0.0.1")
         self.tell(info, url=self.base + "up.html?landed", how="location")
         self.hear(info, "location true SecurityError")
+
+    def early(self, search, host="localhost"):
+        """up.html in a window of the page on localhost, which then goes to early.html?`search` at `host`;
+        the page answers "early ask" at once. The page's info."""
+        info = self.up("localhost")
+        self.value(info, """() => addEventListener('message', e => { if (e.data === 'early ask') e.source.postMessage('answer', '*'); })""", "answer")
+        self.value(info, "url => { w.location = url; }", "later", f"http://{host}:{self.server.server_port}/early.html?{search}")
+        return info
+
+    def test_later_document_messages_its_opener_while_it_loads(self):
+        info = self.early("ask", "127.0.0.1")
+        self.hear(info, "got answer complete")      # (sent to the document that was loading)
+        heard = self.value(info, "() => window.heard", "all")["value"]
+        self.assertEqual(heard, ["loaded /up.html", "early ask", "got answer complete"])
+
+    def test_later_document_navigates_its_opener_while_it_loads(self):
+        info = self.early("go=" + quote(self.base + "second.html?landed", safe=""))
+        self.wait_info(info, lambda i: i["url"].endswith("?landed"))
+
+    def test_later_document_of_another_site_navigates_its_opener_while_it_loads(self):
+        # (its origin is the new document's, not the one it replaces)
+        info = self.early("go=" + quote(self.base + "second.html?landed", safe=""), "127.0.0.1")
+        self.hear(info, "SecurityError")
+        self.assertTrue(self.info(info)["url"].endswith("/form.html"))
+
+    def test_later_document_closes_itself_while_it_loads(self):
+        info = self.early("close")
+        self.hear(info, "after close")
+        end = time.monotonic() + 15
+        while not self.value(info, "() => w.closed", f"closed-{time.monotonic()}")["value"]:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.1)
+
+    def test_window_whose_later_document_does_not_load(self):
+        info = self.early("loop", "127.0.0.1")
+        self.hear(info, "early loop")
+        os.kill(self.child_pid(f"http://127.0.0.1:{self.server.server_port}/early.html?loop"), signal.SIGKILL)
+        # its old document stays, hears its opener again and may navigate it
+        end = time.monotonic() + 20
+        while not self.info(info)["url"].endswith("?landed"):
+            self.assertLess(time.monotonic(), end)
+            try:
+                self.tell(info, url=self.base + "second.html?landed", how="location")
+            except AssertionError:      # (the page is navigating)
+                pass
+            time.sleep(0.5)
 
     def click_keep(self):
         """A person's click on #keep (page.click gives no user activation)."""

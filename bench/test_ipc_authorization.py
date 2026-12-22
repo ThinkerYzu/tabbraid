@@ -192,6 +192,17 @@ class Authorization(unittest.TestCase):
             self.assertEqual(self.frames.handle(self.page, dict(msg, **extra)), {"ok": None})
         self.assertEqual(sent, ["http://a.test", "http://a.test", "null", "http://x.a.test"])
 
+    def test_window_ops_of_a_loading_document(self):
+        # the document that is replacing the page may use the windows; another runtime may not
+        self.frames.window_op = lambda rt, req: {"ok": req["origin"]}
+        msg = {"op": "windowMessage", "to": "opener", "data": {}, "targetOrigin": "*"}
+        new = runtime(None, "http://d.test")
+        self.assertIn("err", self.frames.handle(new, dict(msg)))
+        self.frames.loading = new
+        self.assertEqual(self.frames.handle(new, dict(msg)), {"ok": "http://d.test"})
+        self.assertEqual(self.frames.handle(self.page, dict(msg)), {"ok": "http://a.test"})
+        self.assertIn("err", self.frames.handle(self.b, dict(msg)))
+
     def test_javascript_url_needs_one_origin(self):
         may, a = NS["may_navigate"], "http://a.test"
         for url in ("javascript:1", "JavaScript:1", " \x01\tjavascript:1", "java\nscr\tipt\r:1", "\njavascript\t:1"):

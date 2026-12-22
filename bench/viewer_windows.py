@@ -17,7 +17,8 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
 `Windows` is the opener's side (the windows its page opened); `ChildLink` is the child's side.
 `origin` is the sending window's, as its driver knows it: a javascript: URL runs only in a document of
 that origin (mini_realsites.py may_navigate). A window may navigate its opener only by the origins in
-"origins" (may_navigate_opener), which are sent when it opens and at each navigation of either page.
+"origins" (may_navigate_opener), which are sent when it opens and at each navigation of either page,
+before the new document's scripts run.
 A closed link ends the child, so the tree of drivers ends with the launcher's.
 """
 import json
@@ -87,9 +88,9 @@ def child_env(out_dir, n, runtime, url, request, link_fd, store):
 class Windows:
     """The top-level windows a driver's page opened (its children). `runtime` is the runtime name
     each window's viewer lists (the opener's), `store` the profile store they share; `deliver(msg)` queues a message for the driver's
-    current page (windowMessage, windowClosed, windowNavigate); `viewer()` is the current viewer,
+    current document, one still loading included (windowMessage, windowClosed, windowNavigate); `viewer()` is the current viewer,
     told of each window's state for the browser tab it shows it in; `origins()` the origins of the
-    driver's current page and of its opener's page (None: no opener)."""
+    driver's current document and of its opener's page (None: no opener)."""
 
     def __init__(self, out_dir, script, runtime, store, deliver, viewer, origins):
         self.out_dir, self.script, self.runtime, self.store = out_dir, script, runtime, store

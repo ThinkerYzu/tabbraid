@@ -3565,7 +3565,8 @@ class Frames:
                     self.control_cv.notify_all()
             return {"ok": None}
         if req["op"] in ("openWindow", "windowMessage", "windowClose", "windowNavigate"):
-            if self.window_op is None or rt is not self.page:
+            # (the page, or the document replacing it, whose scripts run before it is the page)
+            if self.window_op is None or (rt is not self.page and rt is not self.loading):
                 return {"err": "new windows need the HTTP viewer's page (VIEWER_HTTP; GAPS B188)"}
             return self.window_op(rt, req)
         if req["op"] == "frameOpen":
@@ -4958,6 +4959,7 @@ def run(name, url, app=None):
             # (the replacing document's own env: its viewport, CSP and navigation state)
             env_grant(env, new_api, api_site(new), top_of(new), new, frames.gen)
             new.proc = start_realsite(args, open(os.path.join(OUT_DIR, f"{name}-nav{n}.log"), "w"), env)
+            reach(new)
             why = frames.load_until_ready(new)
             if why:
                 if new.proc.poll() is None:
@@ -4997,6 +4999,7 @@ def run(name, url, app=None):
                 new, why = None, repr(e)[:300]
             record["ms"] = round((time.time() - t) * 1000)
             if new is None:
+                reach(page)
                 new_api.close()
                 record["error"] = why
                 navigations.append(record)
@@ -5020,8 +5023,6 @@ def run(name, url, app=None):
             new.api = None
             old_api.close()
             page, proc = new, new.proc
-            if windows is not None:
-                windows.tell_origins()
             frames.viewer.navigation_committed(new.url, new.proc.pid, new.made_by_page)
 
         if frames.viewer:
@@ -5032,13 +5033,26 @@ def run(name, url, app=None):
         # in a window another page opened: the origins of its opener's page and of that one's opener,
         # as the opener's driver last told them ([None, None] without window.opener)
         opener_origins = (WINDOW.get("openerOrigins") if WINDOW and WINDOW.get("opener") else None) or [None, None]
+        # the document other windows reach. A navigation's destination is it from the start of its
+        # scripts, as in Firefox, where it is committed by then; here it is the page only later
+        window_page = page
+
+        def reach(rt):
+            """Make `rt` the document other windows reach: a navigation's destination that is about to
+            run, or the page again when that one did not load."""
+            nonlocal window_page
+            if rt is window_page:
+                return
+            window_page = rt
+            if windows is not None:
+                windows.tell_origins()
 
         def deliver_window(msg):
-            """A message about another top-level window for the current page, a task of its window. A
+            """A message about another top-level window for the document here, a task of its window. A
             postMessage's targetOrigin is checked against the page's origin now (Window::PostMessage
             checks it at dispatch: the window may have navigated), and so is the sender's origin for
             a location change: this page may have navigated since the sender's driver checked it."""
-            target = frames.page        # (one page for the check and the queue: a navigation may commit meanwhile)
+            target = window_page        # (one document for the check and the queue: a navigation may start meanwhile)
             if msg["kind"] == "windowMessage" and msg.get("targetOrigin") not in ("*", target.origin):
                 return
             if msg["kind"] == "windowNavigate":
@@ -5048,6 +5062,9 @@ def run(name, url, app=None):
                     return
             with frames.serving:
                 target.queue.append(dict(msg, time=0.0))
+                if msg["kind"] == "windowClosed" and target is not frames.page:
+                    # (the page stays if the destination does not load, and must know too)
+                    frames.page.queue.append(dict(msg, time=0.0))
             frames.viewer.wake()
 
         def window_op(rt, req):
@@ -5060,7 +5077,7 @@ def run(name, url, app=None):
                 if windows is None:
                     import viewer_windows
                     windows = viewer_windows.Windows(OUT_DIR, os.path.abspath(__file__), name, os.path.abspath(api.store), deliver_window, lambda: frames.viewer,
-                                                     lambda: [frames.page.origin, opener_origins[0]])
+                                                     lambda: [window_page.origin, opener_origins[0]])
                 return windows.open(rt, req, api_site(rt))
             if to == "self":
                 if kind == "windowClose" and OPENER_LINK is not None:
