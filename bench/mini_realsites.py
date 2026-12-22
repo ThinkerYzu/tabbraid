@@ -2371,6 +2371,11 @@ class Frames:
         # the HTTP viewer's top-level windows (run()'s handler of openWindow and the window ops,
         # bench/viewer_windows.py)
         self.window_op = None
+        # page.clear_history's (run(); runtime_control.py): forget the tab's earlier documents, close
+        # the windows and return (how many, those still running), and which windows are running
+        self.forget_history = lambda: None
+        self.close_windows = lambda timeout: (0, [])
+        self.running_windows = lambda: []
         self.pending_page = None
         self.unloaded = False
         self.on_switch = None
@@ -5036,8 +5041,17 @@ def run(name, url, app=None):
                     windows.send(to, {"kind": "close"})
             return {"ok": None}
 
+        def forget_history():
+            """page.clear_history: what this driver keeps of the tab's earlier documents. The page's
+            runtime forgets its own first, so a navigation it starts later brings none of it back."""
+            tab_session.clear()
+            entry_referrer.clear()
+
         if frames.viewer:
             frames.window_op = window_op
+            frames.forget_history = forget_history
+            frames.close_windows = lambda timeout: windows.close_open(timeout) if windows is not None else (0, [])
+            frames.running_windows = lambda: windows.running() if windows is not None else []
         if OPENER_LINK is not None:
             def from_opener(msg):
                 kind = msg.get("kind")

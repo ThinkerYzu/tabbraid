@@ -37,7 +37,7 @@ from test_runtime_control import FIXTURES
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TOOLS = {"runtime.list", "runtime.open", "runtime.close", "page.info", "page.read", "page.evaluate", "page.click", "page.type", "page.key",
-         "page.scroll", "page.navigate", "page.diagnostics", "operation.status", "operation.cancel"}
+         "page.scroll", "page.navigate", "page.diagnostics", "page.clear_history", "operation.status", "operation.cancel"}
 MODERN = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json", "MCP-Protocol-Version": "2026-07-28"}
 
 
@@ -399,6 +399,43 @@ class Endpoint(Driver):
                 self.assertIs((await self.ok(client, "page.info", runtime_id=rid))["injected"], True)
                 await self.ok(client, "page.navigate", runtime_id=rid, document_id=doc, operation_id=self.op("reload"), action="reload")
                 self.assertIs((await self.ok(client, "page.info", runtime_id=rid))["injected"], False)
+        self.run_async(flow(()))
+        self.run_async(flow(("legacy",)))
+
+    def test_clear_history(self):
+        """page.clear_history through both client modes: the outcomes of the page operations and of
+        runtime.open and runtime.close are forgotten, and a failure names its part"""
+        self.start()
+
+        async def flow(mode):
+            async with self.client(*mode) as client:
+                info, _ = await self.open(client, "main.html")
+                await self.ok(client, "runtime.close", runtime_id=info["runtime_id"], operation_id=self.op("close"))
+                closed = f"close-{self.counter}"
+                info, doc = await self.open(client, "main.html?secret")
+                rid = info["runtime_id"]
+                moved = await self.ok(client, "page.navigate", runtime_id=rid, document_id=doc, operation_id=self.op("nav"),
+                                      action="goto", url=self.base + "second.html")
+                nav, new = moved["operation_id"], moved["result"]["value"]["document_id"]
+                self.assertIn("secret", json.dumps(await self.ok(client, "operation.status", operation_id=info["operation_id"])))
+                self.assertIn("previous", await self.ok(client, "runtime.list"))
+                await self.fails(client, "page.clear_history", "stale_document", runtime_id=rid, document_id=doc)
+                await self.fails(client, "page.clear_history", "invalid_request", runtime_id=rid)
+                # an operation that does not finish in time is named
+                waiting = asyncio.create_task(self.evaluate(client, info, new, "() => new Promise(done => setTimeout(done, 2500))"))
+                await asyncio.sleep(0.5)
+                left = await self.fails(client, "page.clear_history", "clear_incomplete", runtime_id=rid, document_id=new, timeout_ms=500)
+                self.assertEqual(list(left["not_cleared"]), ["operations"])
+                self.assertNotIn("operations", left["cleared"])
+                self.assertFalse((await waiting)[1])
+                out = await self.ok(client, "page.clear_history", runtime_id=rid, document_id=new)
+                self.assertEqual(out, {"runtime_id": rid, "document_id": new, "windows_closed": 0,
+                                       "cleared": ["windows", "history", "session_storage", "diagnostics", "operations"]})
+                for op_id in (info["operation_id"], closed, nav):
+                    self.assertEqual((await self.ok(client, "operation.status", operation_id=op_id))["state"], "unknown")
+                self.assertNotIn("previous", await self.ok(client, "runtime.list"))
+                self.assertEqual((await self.ok(client, "page.info", runtime_id=rid))["frames"][0]["document_id"], new)
+                await self.ok(client, "runtime.close", runtime_id=rid, operation_id=self.op("close"))
         self.run_async(flow(()))
         self.run_async(flow(("legacy",)))
 

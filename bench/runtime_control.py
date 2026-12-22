@@ -30,6 +30,11 @@ page.diagnostics collects, on each call, what each document's helper recorded (c
 warnings, uncaught errors and rejections) and the failed requests the driver saw (request_outcome),
 into one bounded ring per runtime, numbered in the order they happened (Diagnostics).
 
+page.clear_history drops what is left of the documents before the current one (Broker.clear_history):
+child windows, the session history and sessionStorage in the runtimes and in the driver,
+diagnostics, and finished operations' outcomes. Every part is tried, and a part that was not
+cleared is named in the error.
+
 A started operation that is cancelled or passes its deadline is not just forgotten: a cancel record
 goes to the runtime (the helper's cancel for an evaluation, a no-op for a plain execute) and the
 runtime must answer it within CANCEL_GRACE_S. So must a record the runtime took, within
@@ -76,6 +81,7 @@ DIAG_BYTES = 1024 * 1024            # and their encoded size
 DIAG_PAGE = 100                     # records returned by one call, at most
 DIAG_DRAIN_S = 2.0                  # how long a call waits for the documents' helpers to hand over their records
 DIAG_DRAIN_BYTES = 1024 * 1024      # one helper's hand-over, at most (the rest waits for the next call)
+CLEAR_PARTS = ("windows", "history", "session_storage", "diagnostics", "operations")   # page.clear_history's parts
 DIAG_JOBS = 4096                    # live request jobs remembered for their URL until their last poll
 
 FINAL = ("done", "failed", "cancelled")
@@ -125,6 +131,18 @@ class OperationFailed(ControlError):
 
     def to_json(self):
         return dict(super().to_json(), **{k: v for k, v in self.outcome.items() if k not in ("error", "result")})
+
+
+class ClearIncomplete(ControlError):
+    """page.clear_history left something: `failed` says why, by part (CLEAR_PARTS)."""
+
+    def __init__(self, identity, cleared, failed):
+        super().__init__("clear_incomplete", "not cleared: " + "; ".join(f"{part} ({failed[part]})" for part in CLEAR_PARTS if part in failed),
+                         "execution", "started")
+        self.report = dict(identity, cleared=cleared, not_cleared=failed)
+
+    def to_json(self):
+        return dict(super().to_json(), **self.report)
 
 
 def opaque(prefix):
@@ -266,6 +284,7 @@ class Document:
         self.state = None           # its URL, title and history position, as last read: {..., "sequence"}
         self.diag_captured = 0      # diagnostics its helper had recorded, as last read (state or drain)
         self.diag_drained = 0       # of those, handed over to the runtime's ring
+        self.cleared = None         # whether its helper did what page.clear_history last asked of it
         # (the main document's) a caller's script was admitted for it or a frame of it, or one
         # admitted earlier can still act in it: page.info's `injected`
         self.injected = False
@@ -310,6 +329,12 @@ class Diagnostics:
                 self.evicted += 1
         self.staged.clear()
 
+    def clear(self):
+        """Forget every record. `seq` goes on, so a caller's cursor stays valid."""
+        self.ring.clear()
+        self.staged.clear()
+        self.bytes = self.evicted = self.lost = 0
+
     def read(self, cursor, limit):
         last = self.next_seq - 1
         if cursor > last:
@@ -342,6 +367,7 @@ class Broker:
         self.records = {}           # record id -> Operation, records sent and not answered
         self.probes = {}            # record id -> Document, page-state reads sent and not answered
         self.drains = {}            # record id -> Document, diagnostics hand-overs sent and not answered
+        self.clears = {}            # record id -> Document, page.clear_history's records sent and not answered
         self.diag = Diagnostics()   # the slot's runtime's page.diagnostics records
         self.retained = OrderedDict()   # operation id -> Operation, finished
         self.retained_bytes = 0
@@ -366,6 +392,7 @@ class Broker:
             self.loading_injected = False
             self.diag = Diagnostics()
             self.drains.clear()
+            self.clears.clear()
             self.lock.notify_all()
             return self.slot["id"]
 
@@ -499,6 +526,11 @@ class Broker:
             doc = self.drains.pop(req.get("id"), None)
             if doc is not None:
                 self._drained(doc, req)
+                self.lock.notify_all()
+                return
+            doc = self.clears.pop(req.get("id"), None)
+            if doc is not None:
+                self._cleared(doc, req)
                 self.lock.notify_all()
                 return
             op = self.records.pop(req.get("id"), None)
@@ -803,8 +835,12 @@ class Broker:
         hand over are lost; how many, as far as the last read of it knew, is recorded."""
         if doc is None:
             return
-        for ident in [i for i, d in self.drains.items() if d is doc]:
-            del self.drains[ident]
+        for sent in (self.drains, self.clears):
+            for ident in [i for i, d in sent.items() if d is doc]:
+                del sent[ident]
+        # (its unfinished requests' URLs, which would be taken for those of the frame's next document)
+        for job in [j for j in self.diag.jobs if j[0] == doc.fid]:
+            del self.diag.jobs[job]
         unread = doc.diag_captured - doc.diag_drained
         if unread > 0:
             self.diag.stage({"kind": "records_lost", "frame_id": frame, "document_id": doc.id, "count": unread,
@@ -953,6 +989,102 @@ class Broker:
             self.lock.wait(0.05)
         # (a runtime that ended meanwhile: its records are read as the previous runtime's)
         return sorted({frame for i, frame in sent.items() if i in self.drains})
+
+    # ---- page.clear_history ----
+
+    def clear_history(self, runtime_id, document_id, timeout_ms=None, other_outcomes=()):
+        """page.clear_history: drop what is left of the documents before main document
+        `document_id`, which stays as it is but for the history and sessionStorage it can see.
+
+        Every part is tried; ClearIncomplete names those that were not cleared within the deadline.
+        The windows go first, since one can still send the page somewhere; then each runtime, then
+        the driver, whose copies come from the runtimes. `other_outcomes`: functions that forget
+        outcomes kept outside the broker and return how many are unfinished."""
+        if timeout_ms is None:
+            timeout_ms = DEADLINE_MS
+        if type(timeout_ms) is not int or not 1 <= timeout_ms <= MAX_DEADLINE_MS:
+            raise ControlError("invalid_request", f"timeout_ms must be an integer from 1 to {MAX_DEADLINE_MS}")
+        end = time.monotonic() + timeout_ms / 1000
+        failed = {}
+        with self.lock:
+            main = self._target(runtime_id, "main", document_id)
+            frames = self.slot["frames"]
+        # (not under the lock: a window's end is told to the viewer. At most half the time: the
+        # documents need the rest, whatever a window does)
+        closed, _ = frames.close_windows(timeout_ms / 2000) if frames else (0, [])
+        # (nor under this one: the MCP service takes the broker's lock under its own)
+        unfinished = sum(forget() for forget in other_outcomes)
+        with self.lock:
+            unanswered = self._clear_documents(main, end)
+            if unanswered:
+                failed["history"] = failed["session_storage"] = failed["diagnostics"] = "no answer from " + ", ".join(unanswered)
+                if "main" not in unanswered:
+                    del failed["history"]       # (a frame's document has no part of the tab's history)
+            if frames:
+                frames.forget_history()
+            while self.ops and self._is_current(main) and time.monotonic() < end:
+                self.lock.wait(0.05)
+            unfinished += len(self.ops)
+            self.retained.clear()
+            self.retained_bytes = 0
+            self.previous = None
+            if unfinished:
+                failed["operations"] = f"{unfinished} unfinished"
+            self.diag.clear()
+            # (looked at last: a window can open, and the page can navigate, while this runs)
+            running = frames.running_windows() if frames else []
+            if running:
+                failed["windows"] = "still open: " + ", ".join(map(str, running))
+            if not self._is_current(main):
+                reason = "the page navigated or ended meanwhile"
+                failed.update(history=reason, session_storage=reason, diagnostics=reason)
+            identity = {"runtime_id": runtime_id, "document_id": document_id}
+            cleared = [part for part in CLEAR_PARTS if part not in failed]
+            if failed:
+                raise ClearIncomplete(identity, cleared, failed)
+            return dict(identity, cleared=cleared, windows_closed=closed)
+
+    def _is_current(self, main):
+        """(under the lock) whether `main` is still the page's document, with no navigation loading."""
+        return self.documents.get("main") is main and self.slot is not None and not self.slot["viewer"].navigating \
+            and not self.slot["close"] and not self.slot["terminating"]
+
+    def _clear_documents(self, main, end):
+        """(under the lock) have the helper of the main document and of each ready frame's clear its
+        part, until `end`: the frames that did not. A frame still loading has nothing to clear: its
+        runtime is new, and starts with no sessionStorage."""
+        viewer = self.slot["viewer"] if self.slot else None
+        if viewer is None:
+            return ["main"]
+        asked = {}
+        for frame, doc in self.documents.items():
+            if doc is not main and not doc.ready:
+                continue
+            ident = opaque("h-")
+            record = {"type": "control", "id": ident, "task": "control:" + ident,
+                      "source": HELPER_GUARD + "return __mrtControl.clear();", "limit": 4096}
+            doc.cleared = False
+            asked[frame] = doc
+            if viewer.control(doc.fid, record, doc.epoch) is not None:
+                self.clears[ident] = doc
+        while any(d in asked.values() for d in self.clears.values()) and time.monotonic() < end:
+            self.lock.wait(0.05)
+        for ident in [i for i, d in self.clears.items() if d in asked.values()]:
+            del self.clears[ident]
+        # (a frame that went meanwhile took its data with it)
+        return [frame for frame, doc in asked.items() if not doc.cleared and (doc is main or self.documents.get(frame) is doc)]
+
+    def _cleared(self, doc, req):
+        """(under the lock) a helper's answer to page.clear_history (runtime_control.js clear)."""
+        try:
+            env = json.loads(req.get("value") or "")
+            out = env["v"] if env.get("s") == "done" else {}
+            doc.cleared = out.get("cleared") is True
+            captured = out.get("captured")
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return
+        if type(captured) is int:
+            doc.diag_captured = doc.diag_drained = captured
 
     def _admit(self, op_id, tool, fp, target, source, poll, timeout_ms, limit, cancel_source):
         runtime_id, frame_id, document_id = target
@@ -1207,6 +1339,7 @@ class Application:
         self.shutdown = False
         self.interrupt_open = None
         self.open_viewport = None
+        self.other_outcomes = []     # Broker.clear_history's: the MCP service's own kept outcomes
         self.token = None
         self.token_file = token_file
         if token_file is not None:
@@ -1345,6 +1478,9 @@ class Application:
                 broker.lock.wait(0.2)
         return {"runtime_id": runtime_id, "state": "closed", "forced": killed}
 
+    def clear_history(self, req):
+        return self.broker.clear_history(req.get("runtime_id"), req.get("document_id"), req.get("timeout_ms"), self.other_outcomes)
+
     def call(self, op, req):
         """One control call: its JSON result; a ControlError is a tool failure. Status, cancel,
         list and info never wait behind queued work."""
@@ -1359,6 +1495,8 @@ class Application:
             return broker.info(req.get("runtime_id"))
         if op == "page.diagnostics":
             return broker.diagnostics(req.get("runtime_id"), req.get("cursor", 0), req.get("limit", DIAG_PAGE))
+        if op == "page.clear_history":
+            return self.clear_history(req)
         if op == "page.read":
             return broker.read_outcome(broker.read(req.get("runtime_id"), req.get("frame_id", "main"), req.get("document_id"),
                                                    req.get("cursor"), req.get("frame_ref"), req.get("max_chars"), req.get("timeout_ms")))

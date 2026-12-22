@@ -15,6 +15,8 @@
 //   drain(maxBytes)      page.diagnostics: hand over the console, error and rejection records made
 //                        since the last drain (below)
 //   read(request)        page.read: the document's content (below)
+//   clear()              page.clear_history: forget earlier documents' history and sessionStorage, and
+//                        the diagnostics not handed over yet
 //   cancel(id, reason)   end a pending evaluation: abort its signal, run its cleanups, forget it
 //   stats()              what the tables hold, for the checks
 //
@@ -480,6 +482,7 @@
   const locationReload = ownLocation && findMember(ownLocation, "reload", "value");
   const locationHref = ownLocation && findMember(ownLocation, "href", "get");
   const controlDefault = mrt && mrt.controlDefault, historyPosition = mrt && mrt.historyPosition;
+  const forgetEarlierDocuments = mrt && mrt.forgetEarlierDocuments;
   const EventCtors = { Event: W.Event, MouseEvent: W.MouseEvent, PointerEvent: W.PointerEvent || W.MouseEvent,
                        KeyboardEvent: W.KeyboardEvent, InputEvent: W.InputEvent || W.Event, FocusEvent: W.FocusEvent };
   const XHTML = "http://www.w3.org/1999/xhtml";
@@ -1334,6 +1337,21 @@
            ',"more":' + (diagHead < diag.length ? "true" : "false") + "}}";
   }
 
+  // page.clear_history's half in this document: what the runtime keeps of earlier documents
+  // (__mrt.forgetEarlierDocuments), and the records above, which no later drain hands over.
+  // `cleared` is false while a navigation is about to start; `captured` is as drain's.
+  function clear() {
+    if (typeof forgetEarlierDocuments !== "function")
+      return errorEnvelope("execution_unknown", "execution", "this runtime cannot forget its history");
+    let cleared = false;
+    try { cleared = call(forgetEarlierDocuments, mrt) === true; } catch (e) {
+      return errorEnvelope("execution_unknown", "execution", describe(e));
+    }
+    diag.length = 0;
+    diagHead = diagBytes = diagDropped = 0;
+    return '{"s":"done","k":"value","v":{"cleared":' + (cleared ? "true" : "false") + ',"captured":' + diagCaptured + "}}";
+  }
+
   // ---- page.read: the document's content, by this file's own code ----
   //
   // Reads the rendered tree (light children, open shadow roots, slots' assigned nodes) from the top
@@ -1957,6 +1975,7 @@
   api.start = start;
   api.act = act;
   api.drain = drain;
+  api.clear = clear;
   api.read = read;
   // (with the count of diagnostics recorded so far: a replaced document's unread ones are disclosed)
   api.state = () => valueEnvelope(assign(pageState(), { diagnostics: diagCaptured }), { maxBytes: MAX_BYTES, maxDepth: MAX_DEPTH });

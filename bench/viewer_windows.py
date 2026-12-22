@@ -22,6 +22,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 
 class Link:
@@ -134,7 +135,7 @@ class Windows:
         log.close()
         link = Link(mine)
         with self.lock:
-            self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None}
+            self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None, "ended": False}
             if name:
                 self.names[name] = n
             self.log.append({"window": n, "url": req["url"], "name": name, "opener": bool(req.get("opener")), "pid": proc.pid})
@@ -173,6 +174,8 @@ class Windows:
         if not failed:
             self._state(n, "closed")
         self.deliver({"kind": "windowClosed", "from": n})
+        with self.lock:
+            child["ended"] = True
 
     def _state(self, n, state, **fields):
         with self.lock:
@@ -195,6 +198,25 @@ class Windows:
             child = self.children.get(n)
         if child is not None and child["state"] in ("opening", "ready"):
             child["link"].send(msg)
+
+    def running(self):
+        """The numbers of the windows whose driver has not ended, whatever state they reported; one that
+        has is no longer in the viewer's list of open windows either."""
+        with self.lock:
+            return [n for n, child in self.children.items() if not child["ended"]]
+
+    def close_open(self, timeout):
+        """Close every window and wait up to `timeout` seconds for their drivers to end (each ends the
+        windows its own page opened first): how many there were, and the numbers still running."""
+        numbers = self.running()
+        with self.lock:
+            children = [self.children[n] for n in numbers]
+        for child in children:
+            child["link"].close()
+        end = time.monotonic() + timeout
+        while (left := [n for n in self.running() if n in numbers]) and time.monotonic() < end:
+            time.sleep(0.02)
+        return len(numbers), left
 
     def close_all(self):
         """The opener's driver ends: every window it opened ends with it (their links close)."""

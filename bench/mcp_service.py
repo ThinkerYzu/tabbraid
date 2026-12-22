@@ -163,6 +163,20 @@ TOOLS = {
                       document_tool({"action": {"enum": ["goto", "reload", "back", "forward"]},
                                      "url": {"type": "string", "pattern": "^https?://", "maxLength": 8192}}, ("action",)),
                       OUTCOME, MUTATING),
+    "page.clear_history": ("Drop what is left of the documents before the current one: the other back and forward entries, "
+                           "sessionStorage of every origin, page.diagnostics records, kept operation outcomes "
+                           "(operation.status then answers unknown) and windows opened from the page, which are closed. Cookies, "
+                           "localStorage, IndexedDB, Cache Storage and permissions stay. Go to another document first: the "
+                           "current one keeps its content. Fails with clear_incomplete, naming each part in not_cleared, when "
+                           "anything is left; calling again is safe. Not cancelled when the request goes away.",
+                           obj({"runtime_id": RUNTIME, "document_id": dict(ID, description="The main frame's current document id"),
+                                "timeout_ms": dict(TIMEOUT, description="Total deadline, in ms "
+                                                   f"(default {runtime_control.DEADLINE_MS})")}, ("runtime_id", "document_id")),
+                           obj({"runtime_id": {"type": "string"}, "document_id": {"type": "string"},
+                                "cleared": {"type": "array", "items": {"enum": list(runtime_control.CLEAR_PARTS)}},
+                                "windows_closed": {"type": "integer"}},
+                               ("runtime_id", "document_id", "cleared", "windows_closed")),
+                           types.ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)),
     "page.diagnostics": ("The page's console errors and warnings, uncaught errors, unhandled promise rejections and failed "
                          "requests (network errors, HTTP error statuses, images that did not load, WebSockets that did not "
                          "open), of the top document and its frames, oldest first. Records since the last call are collected "
@@ -249,6 +263,7 @@ class ToolServer:
         self.quick = anyio.CapacityLimiter(16)
         self.lock = threading.Lock()
         self.lifecycle = OrderedDict()
+        app.other_outcomes.append(self.forget_outcomes)
         self.log = logging.getLogger("mrt.mcp")
         self.log.propagate = False
         self.log.setLevel(logging.INFO)
@@ -390,6 +405,8 @@ class ToolServer:
                                        args.get("limit", runtime_control.DIAG_PAGE))
         if name == "page.read":
             return await self.run_read(args)
+        if name == "page.clear_history":
+            return await self.blocking(self.app.clear_history, args, limiter=self.work)
         if name == "operation.status":
             return await self.blocking(self.status, args["operation_id"])
         if name == "operation.cancel":
@@ -419,6 +436,14 @@ class ToolServer:
             if now - entry.finished > RETAIN_S or len(finished) > RETAIN_COUNT:
                 del self.lifecycle[k]
                 finished.remove(k)
+
+    def forget_outcomes(self):
+        """page.clear_history: forget the kept runtime.open and runtime.close outcomes, which have the
+        page's URL and title; how many are still running."""
+        with self.lock:
+            for op_id in [k for k, e in self.lifecycle.items() if e.finished is not None]:
+                del self.lifecycle[op_id]
+            return len(self.lifecycle)
 
     async def run_lifecycle(self, name, args):
         """runtime.open and runtime.close: deduplicated by operation_id, run to their end in a

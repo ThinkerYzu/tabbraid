@@ -152,6 +152,7 @@ Every page tool takes `runtime_id`, `frame_id` (default `main`) and the frame's 
 | `page.evaluate` | Call a JavaScript function expression as `fn(args, context)` in the page and await its Promise ([details](viewer.md#runtime-control)) |
 | `page.click`, `page.type`, `page.key`, `page.scroll`, `page.navigate` | Basic input through the runtime's own event and default-action path, with or without a viewer tab ([details](viewer.md#runtime-control)) |
 | `page.diagnostics` | The page's console errors and warnings, uncaught errors, unhandled rejections and failed requests, of the page and its frames, oldest first, 100 at a time ([below](#page-diagnostics)) |
+| `page.clear_history` | Drop what is left of the documents before the current one: history, sessionStorage, diagnostics, kept outcomes and open windows ([below](#clearing-what-earlier-documents-left)) |
 | `operation.status` | An operation's state and kept outcome; `unknown` after eviction (32 outcomes, 5 minutes) |
 | `operation.cancel` | A queued operation never runs; a started one is asked to stop, and is not undone |
 
@@ -224,12 +225,49 @@ Frames are listed where they are in the page, and each is read by its own call.
 **Can an earlier script act in a later document?** Mostly not. Every new main document runs in a new process, also after Back or Forward, which load the page again. The old process is killed with its timers, promises, workers, shared workers and channels before the new document gets its `document_id`, and so are its frames' processes. Operations sent to the old document end with it. There are no service workers. In these cases an earlier script can still act, and `injected` stays true in the new document:
 
 - **The script wrote the new document.** Setting `location` to a `javascript:` URL that returns a string makes a new document from that string, at the same URL.
-- **A window opened from the page is still open.** It keeps running when the page that opened it is replaced, and it can navigate its opener to a `javascript:` URL, which runs in the main window's current document. `injected` stays true if the document before had it and any such window was open when the navigation started or finished, whoever opened it. Close the windows, then load the page again. The [open-tabs resource](#subscribe-to-new-tabs) lists them.
+- **A window opened from the page is still open.** It keeps running when the page that opened it is replaced, and it can navigate its opener to a `javascript:` URL, which runs in the main window's current document. `injected` stays true if the document before had it and any such window was open when the navigation started or finished, whoever opened it. Close the windows, for example with [`page.clear_history`](#clearing-what-earlier-documents-left), then load the page again. The [open-tabs resource](#subscribe-to-new-tabs) lists them.
 - **The script went to a frame while a navigation was loading.** The frame may belong to the page that is loading. Such a script counts for both documents.
 
 `injected` is about code, not data. A script can leave cookies, localStorage, sessionStorage, IndexedDB and Cache Storage behind, and can choose the URL that loads next. The site's own code in a later document may act on those.
 
 Stop the other clients' calls before you read `injected`: it says nothing about a script sent afterwards. If `navigation` is not null, a new document is on its way; wait for it and read again.
+
+### Clearing what earlier documents left
+
+`page.clear_history` drops what the running service still holds of the documents before the current one, so that the next client cannot read it. Use it after a program has typed something private and has moved the page elsewhere with `page.navigate`. The current document keeps its content, so go to another one first.
+
+It takes `runtime_id`, the main frame's current `document_id` and optionally `timeout_ms` (default 10,000). It has no `operation_id`: calling it again is safe.
+
+```json
+{"runtime_id": "r-…", "document_id": "d-…", "cleared": ["windows", "history", "session_storage", "diagnostics", "operations"], "windows_closed": 1}
+```
+
+| Part | What goes |
+|---|---|
+| `windows` | Every window opened from the page is closed, whichever document opened it, and the windows those opened. A window that has not ended after half of `timeout_ms` counts as not cleared |
+| `history` | Back and forward entries other than the current one, with their `pushState` state. `document.referrer`, the previous page's address, becomes empty |
+| `session_storage` | sessionStorage of every origin, in the page, its frames and the service. What the current document stored goes too |
+| `diagnostics` | All `page.diagnostics` records, also those not collected from the documents yet. `seq` goes on from where it was, and `missed` counts the cleared records for an older cursor |
+| `operations` | The kept outcomes of all operations, `runtime.open` and `runtime.close` included: `operation.status` answers `unknown`, and a repeated `operation_id` is a new operation. Also the `previous` runtime in `runtime.list` |
+
+Cookies, localStorage, IndexedDB, Cache Storage and permissions stay.
+
+**Failure.** Every part is tried. If any is not cleared, the call fails with `clear_incomplete`, and `not_cleared` gives the reason for each such part:
+
+```json
+{"error": {"code": "clear_incomplete", "message": "not cleared: windows (still open: 1)", "phase": "execution", "execution_state": "started"},
+ "runtime_id": "r-…", "document_id": "d-…", "cleared": ["history", "session_storage", "diagnostics", "operations"], "not_cleared": {"windows": "still open: 1"}}
+```
+
+Reasons are a window that did not end, a page or frame that did not answer, an operation still unfinished, and a page that navigated meanwhile. With any other error, such as `stale_document`, nothing was cleared. Treat every error, and a lost reply, as not cleared: call again or close the browser. A request that goes away does not stop the command.
+
+Stop other clients' calls first. An operation sent while the command runs, or afterwards, is kept as usual.
+
+**Not cleared:**
+
+- What the current document already read, for example a script that copied `document.referrer`.
+- `injected` in `page.info`. If a window was open when the current document loaded, it can stay true; load the page again after clearing.
+- Files in the [session directory](viewer.md), such as saved documents, request logs and `mcp.log`. No tool reads them. Delete the directory after the service stops.
 
 ### Pages that replace a field while you type
 
@@ -251,7 +289,7 @@ A successful call returns the outcome as `structuredContent`, with the same JSON
  "operation_id": "…", "runtime_id": "…", "frame_id": "main", "document_id": "…", "state": "failed"}
 ```
 
-`execution_state` says whether any of the operation ran: `not_started`, `started` (it may have changed the page), `unknown`, or `runtime_terminated` (the runtime was killed; its page state is gone). Codes include `invalid_request`, `operation_conflict`, `runtime_not_found`, `runtime_exists`, `frame_not_found`, `stale_document`, `document_changed`, `target_not_found`, `ambiguous_target`, `target_not_visible`, `target_obscured`, `unsupported_value`, `result_too_large`, `script_error`, `stale_node`, `stale_cursor`, `focus_lost`, `deadline_exceeded`, `cancelled`, `queue_full`, `navigation_failed`, `navigation_refused`, `no_history_entry`, `runtime_exited` and `execution_unknown`. Wrong credentials, hosts and malformed protocol messages are HTTP or protocol errors, not tool results.
+`execution_state` says whether any of the operation ran: `not_started`, `started` (it may have changed the page), `unknown`, or `runtime_terminated` (the runtime was killed; its page state is gone). Codes include `invalid_request`, `operation_conflict`, `clear_incomplete`, `runtime_not_found`, `runtime_exists`, `frame_not_found`, `stale_document`, `document_changed`, `target_not_found`, `ambiguous_target`, `target_not_visible`, `target_obscured`, `unsupported_value`, `result_too_large`, `script_error`, `stale_node`, `stale_cursor`, `focus_lost`, `deadline_exceeded`, `cancelled`, `queue_full`, `navigation_failed`, `navigation_refused`, `no_history_entry`, `runtime_exited` and `execution_unknown`. Wrong credentials, hosts and malformed protocol messages are HTTP or protocol errors, not tool results.
 
 ### Page diagnostics
 
@@ -282,7 +320,7 @@ Messages are bounded (4 KiB, stacks 8 KiB) and made without running page code: a
 
 ### Cancellation and lost replies
 
-A call whose request goes away cancels its own operation, and only that one: a 2026-07-28 client closing the response stream, or a 2025-11-25 client's `notifications/cancelled`. A cancelled operation that had started is asked to stop in the page (its cleanup handlers run); it is not rolled back. A runtime that cannot answer within a second is killed, as described in [cancellation and runaway scripts](viewer.md#runtime-control). `runtime.open` and `runtime.close` are not cancelled by a lost request; they finish.
+A call whose request goes away cancels its own operation, and only that one: a 2026-07-28 client closing the response stream, or a 2025-11-25 client's `notifications/cancelled`. A cancelled operation that had started is asked to stop in the page (its cleanup handlers run); it is not rolled back. A runtime that cannot answer within a second is killed, as described in [cancellation and runaway scripts](viewer.md#runtime-control). `runtime.open`, `runtime.close` and `page.clear_history` are not cancelled by a lost request; they finish.
 
 A lost reply is not evidence that nothing happened. Ask `operation.status` with the same `operation_id`; do not retry a mutating operation whose status is `unknown`.
 

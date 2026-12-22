@@ -4,6 +4,7 @@ Broker: the queue, deduplication, cancellation, deadlines, retention and identit
 viewer channel with no runtime behind it (the test plays the runtime). Service: the real driver and
 runtime on local fixtures, with no renderer unless a test attaches one through the viewer API.
 """
+import contextlib
 import functools
 import http.server
 import json
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import selectors
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -374,6 +376,116 @@ class BrokerChecks(unittest.TestCase):
         self.assertIs(self.injected(), False)           # (no document yet)
         self.broker.runtime_started(http_viewer.Viewer("page", "http://example.test/", [800, 600]), None)
         self.assertIs(self.injected(), False)
+
+    # page.clear_history
+
+    def clear(self, answers=("main",), timeout_ms=2000, captured=0, cleared=True, before=None, others=()):
+        """clear_history while the test answers for the documents named in `answers`; `before` runs once
+        their records are out. Its result, or its error's JSON."""
+        def call():
+            try:
+                return self.broker.clear_history(self.runtime_id, self.doc, timeout_ms, others)
+            except ControlError as e:
+                return e.to_json()
+        thread, out = self.in_thread(call)
+        end = time.monotonic() + 1
+        while not self.broker.clears and thread.is_alive() and time.monotonic() < end:
+            time.sleep(0.01)
+        if before:
+            before()
+        for ident, doc in list(self.broker.clears.items()):
+            if self.broker.frame_id(doc.fid) in answers:
+                self.broker.control_result(doc.fid, {"id": ident, "value": json.dumps(
+                    {"s": "done", "k": "value", "v": {"cleared": cleared, "captured": captured}})})
+        thread.join(10)
+        return out["value"]
+
+    def finish(self, op_id):
+        self.execute(op_id)
+        self.rt.answer([r for r in self.rt.take() if not r["id"].startswith("h-")][-1], '"secret"')
+
+    def test_clear_history_drops_what_the_broker_keeps(self):
+        self.finish("kept")
+        self.broker.previous = {"runtime_id": "r-old", "state": "closed", "url": "http://example.test/old"}
+        self.broker.request_outcome(None, "fetch", {"url": "http://example.test/late", "call": "start"}, {"ok": {"job": 5}})
+        self.viewer.navigation_committed("http://example.test/2", 2)
+        self.assertEqual(self.broker.diag.jobs, {})
+        self.doc = self.broker.documents["main"].id
+        self.broker.request_outcome(None, "fetch", {"url": "http://example.test/x"}, {"ok": {"status": 404}})
+        self.broker.diag.commit()
+        self.broker.request_outcome(None, "fetch", {"url": "http://example.test/y"}, {"ok": {"status": 404}})   # (staged)
+        self.assertEqual(self.clear(captured=3), {"runtime_id": self.runtime_id, "document_id": self.doc, "windows_closed": 0,
+                                                  "cleared": list(runtime_control.CLEAR_PARTS)})
+        self.assertEqual(self.broker.status("kept"), {"operation_id": "kept", "state": "unknown"})
+        self.assertEqual((len(self.broker.retained), self.broker.retained_bytes), (0, 0))
+        self.assertNotIn("previous", self.broker.list())
+        # a cursor from before stays valid, and what comes later is recorded and kept as ever
+        self.broker.request_outcome(None, "fetch", {"url": "http://example.test/z"}, {"ok": {"status": 404}})
+        self.broker.documents["main"].ready = False     # (no hand-over: nobody answers one here)
+        diag = self.broker.diagnostics(self.runtime_id, 1)
+        self.assertEqual([e["url"] for e in diag["entries"]], ["http://example.test/z"])
+        self.finish("later")
+        self.assertEqual(self.broker.status("later")["state"], "done")
+        # (the cleared records are not reported as lost with their document)
+        self.viewer.navigation_committed("http://example.test/3", 3)
+        self.assertEqual([r for _, _, r in self.broker.diag.staged if r["kind"] == "records_lost"], [])
+
+    def test_clear_history_refuses_another_document(self):
+        self.finish("kept")
+        for runtime_id, doc, code in ((self.runtime_id, "d-old", "stale_document"), ("r-old", self.doc, "runtime_not_found")):
+            with self.assertRaises(ControlError) as e:
+                self.broker.clear_history(runtime_id, doc)
+            self.assertEqual((e.exception.code, e.exception.execution_state), (code, "not_started"))
+        self.assertRaises(ControlError, self.broker.clear_history, self.runtime_id, self.doc, 0)
+        self.assertEqual(self.broker.status("kept")["state"], "done")
+
+    def incomplete(self, out, *parts):
+        self.assertEqual(out["code"], "clear_incomplete", out)
+        self.assertEqual(set(out["not_cleared"]), set(parts), out)
+        self.assertEqual(out["cleared"], [p for p in runtime_control.CLEAR_PARTS if p not in parts])
+        for part in parts:
+            self.assertIn(part, out["message"])
+        return out["not_cleared"]
+
+    def test_clear_history_reports_what_is_left(self):
+        in_page = ("history", "session_storage", "diagnostics")
+        self.finish("kept")
+        # the page does not answer, or is about to navigate: the rest is still cleared
+        self.incomplete(self.clear(answers=(), timeout_ms=100), *in_page)
+        self.assertEqual(self.broker.status("kept")["state"], "unknown")
+        self.assertEqual(self.broker.clears, {})
+        self.incomplete(self.clear(cleared=False), *in_page)
+        # a frame that does not answer; one still loading, and one that goes meanwhile, are no failure
+        self.viewer.add_frame(7)
+        self.viewer.add_frame(8)
+        self.broker.waited(7)
+        frame = self.broker.frame_id(7)
+        self.assertIn(frame, self.incomplete(self.clear(timeout_ms=300), "session_storage", "diagnostics")["session_storage"])
+        self.assertIn("windows_closed", self.clear(before=lambda: self.viewer.remove_frame(7)))
+        # an operation that does not finish, here or in the MCP service
+        self.execute("running")
+        self.assertIn("1 unfinished", self.incomplete(self.clear(timeout_ms=300), "operations")["operations"])
+        self.broker.cancel("running")
+        self.incomplete(self.clear(others=[lambda: 1]), "operations")
+        # the page navigates, or a navigation is loading at the end
+        self.incomplete(self.clear(before=lambda: self.viewer.navigation_started("http://example.test/2")), *in_page)
+        self.incomplete(self.clear(before=lambda: self.viewer.navigation_committed("http://example.test/2", 2)), *in_page)
+
+    def test_clear_history_closes_windows(self):
+        running, forgotten = [4], []
+
+        class Frames:
+            close_windows = staticmethod(lambda timeout: (2, list(running)))
+            running_windows = staticmethod(lambda: list(running))
+            forget_history = staticmethod(lambda: forgotten.append(1))
+            frame_url = {}
+        self.broker.slot["frames"] = Frames
+        self.assertIn("4", self.incomplete(self.clear(), "windows")["windows"])
+        running.clear()
+        self.assertEqual(self.clear()["windows_closed"], 2)
+        # (one that opened while the command ran)
+        self.incomplete(self.clear(before=lambda: running.append(5)), "windows")
+        self.assertEqual(len(forgotten), 3)
 
     def test_async_polls_without_holding_the_queue(self):
         op = self.execute("p", poll="return 'poll'")
@@ -1588,7 +1700,8 @@ class Actions(Evaluate):
 
 
 class Injected(Actions):
-    """page.info's `injected` in the real runtime, and what a script leaves for later documents."""
+    """page.info's `injected` in the real runtime, what a script leaves for later documents, and
+    page.clear_history, which drops what documents leave."""
 
     def info(self, info):
         return self.ok("page.info", {"runtime_id": info["runtime_id"]})
@@ -1654,15 +1767,7 @@ class Injected(Actions):
 
     def test_open_window_reaches_later_documents(self):
         info = self.open("form.html")
-        # (window.open needs a person's click: page.click gives no user activation)
-        session, batches = self.snapshot()
-        keep, seq = self.element(batches, "keep"), batches[-1]["seq"]
-        self.api("input", {"session": session, "ack": seq, "events": []})
-        self.api("input", {"session": session, "ack": seq, "events": [
-            {"type": "click", "iface": "MouseEvent", "target": keep, "active": keep, "task": 1, "bubbles": True,
-             "cancelable": True, "composed": True, "fields": {"button": 0}}]})
-        self.assertIs(self.value(info, "() => { window.w = open('/second.html'); return w !== null; }", "open")["value"], True)
-        self.wait_child(info)
+        self.open_window(info)
         code = "setInterval(() => { opener.location = 'javascript:document.title=%22reached%22;void 0'; }, 200); void 0"
         self.value(info, "code => { w.location = 'javascript:' + code; }", "script-child", code)
         self.wait_info(info, lambda i: self.title(i, "t" + str(time.monotonic())) == "reached")
@@ -1673,6 +1778,125 @@ class Injected(Actions):
         while (title := self.ok("page.read", {"runtime_id": info["runtime_id"], "document_id": later["frames"][0]["document_id"]})["title"]) != "reached":
             self.assertLess(time.monotonic(), end, title)
             time.sleep(0.1)
+
+    def open_window(self, info):
+        """The page of form.html opens second.html in a new window, `w`, which is ready."""
+        # (window.open needs a person's click: page.click gives no user activation)
+        session, batches = self.snapshot()
+        keep, seq = self.element(batches, "keep"), batches[-1]["seq"]
+        self.api("input", {"session": session, "ack": seq, "events": []})
+        self.api("input", {"session": session, "ack": seq, "events": [
+            {"type": "click", "iface": "MouseEvent", "target": keep, "active": keep, "task": 1, "bubbles": True,
+             "cancelable": True, "composed": True, "fields": {"button": 0}}]})
+        self.assertIs(self.value(info, "() => { window.w = open('/second.html'); return w !== null; }", "open")["value"], True)
+        self.wait_child(info)
+
+    STORED = """async () => {
+        const idb = await new Promise((done, fail) => {
+            const r = indexedDB.open('kept', 1);
+            r.onupgradeneeded = () => r.result.createObjectStore('s').put('idb', 'k');
+            r.onsuccess = () => { const g = r.result.transaction('s').objectStore('s').get('k'); g.onsuccess = () => { r.result.close(); done(g.result); }; };
+            r.onerror = () => fail(r.error);
+        });
+        const hit = await (await caches.open('kept')).match('/k');
+        return [document.cookie, localStorage.getItem('kept'), idb, hit ? await hit.text() : null,
+                (await navigator.permissions.query({name: 'geolocation'})).state];
+    }"""
+
+    def clear(self, info, **params):
+        return self.control("page.clear_history", {"runtime_id": info["runtime_id"], "document_id": info["frames"][0]["document_id"], **params})
+
+    def test_clear_history(self):
+        other = self.base.replace("localhost", "127.0.0.1")
+        # (a permission the profile has granted; asking for one needs a person at the viewer)
+        (self.root / "profile").mkdir()
+        with contextlib.closing(sqlite3.connect(self.root / "profile" / "permissions.sqlite")) as db, db:
+            db.execute("CREATE TABLE moz_perms (id INTEGER PRIMARY KEY, origin TEXT, type TEXT, permission INTEGER, "
+                       "expireType INTEGER, expireTime INTEGER, modificationTime INTEGER)")
+            db.execute("INSERT INTO moz_perms VALUES (1, ?, 'geo', 1, 0, 0, 0)", (self.base.rstrip("/"),))
+        info = self.open("second.html?account=7")
+        kept = self.value(info, """async () => {
+            document.cookie = 'kept=cookie; max-age=3600'; localStorage.setItem('kept', 'local');
+            await (await caches.open('kept')).put('/k', new Response('cached'));
+            sessionStorage.setItem('left', 'one'); history.pushState({left: 1}, '', '?pushed'); window.name = 'left';
+            console.error('left in the console'); await fetch('/missing?left');
+        }""", "leave-1")
+        self.assertEqual(kept, {"kind": "undefined"})
+        stored = self.value(info, self.STORED, "stored-1")["value"]
+        self.assertEqual(stored, ["kept=cookie", "local", "idb", "cached", "granted"])
+        self.assertTrue(self.ok("page.diagnostics", {"runtime_id": info["runtime_id"]})["entries"])
+        info = self.navigate(info, "nav-1", "goto", url=other + "second.html")
+        self.value(info, "() => { sessionStorage.setItem('left', 'two'); }", "leave-2")
+        info = self.navigate(info, "nav-2", "goto", url=self.base + "second.html?account=8")
+        self.navigate(info, "nav-3", "goto", url=self.base + "framed.html")
+        info, frame = self.wait_frame(info["runtime_id"])
+        frame = frame["frame_id"]
+        self.value(info, "() => { sessionStorage.setItem('left', 'three'); }", "leave-3", frame=frame)
+        self.value(info, "() => { console.error('not collected'); }", "leave-4")
+        left = "() => [history.length, sessionStorage.length, document.referrer, history.state, window.name]"
+        # (what is there before: history.state and window.name do not come along)
+        self.assertEqual(self.value(info, left, "before")["value"], [5, 1, self.base + "second.html?account=8", None, ""])
+        self.assertEqual(self.ok("operation.status", {"operation_id": "nav-1"})["state"], "done")
+
+        out = self.clear(info)
+        self.assertEqual(out.get("result"), {"runtime_id": info["runtime_id"], "document_id": info["frames"][0]["document_id"],
+                                             "cleared": list(runtime_control.CLEAR_PARTS), "windows_closed": 0}, out)
+        for op_id in ("leave-1", "nav-1", "nav-3", "before"):
+            self.assertEqual(self.ok("operation.status", {"operation_id": op_id})["state"], "unknown")
+        self.assertEqual(self.ok("page.diagnostics", {"runtime_id": info["runtime_id"]})["entries"], [])
+        # the page itself stays
+        now = self.info(info)
+        self.assertEqual([f["document_id"] for f in now["frames"]], [f["document_id"] for f in info["frames"]])
+        self.assertEqual(self.value(info, left, "after")["value"], [1, 0, "", None, ""])
+        self.assertEqual(self.value(info, "() => sessionStorage.length", "after-frame", frame=frame)["value"], 0)
+        self.assertEqual(self.fails(info, "page.navigate", "back", action="back")["code"], "no_history_entry")
+        self.assertEqual(self.value(info, self.STORED, "stored-2")["value"], stored)
+        # the driver has no copy for a later document either, and history starts again from here
+        info = self.navigate(info, "nav-4", "goto", url=other + "second.html")
+        self.assertEqual(self.value(info, left, "later")["value"][:2], [2, 0])
+        info = self.navigate(info, "nav-5", "back")
+        self.assertTrue(info["url"].endswith("/framed.html"))
+        self.assertEqual(self.value(info, "() => [history.length, sessionStorage.length]", "back-there")["value"], [2, 0])
+        self.assertEqual(self.value(info, self.STORED, "stored-3")["value"], stored)
+
+    def test_clear_history_closes_windows(self):
+        info = self.open("form.html")
+        self.open_window(info)
+        info = self.navigate(info, "away", "goto", url=self.base + "second.html")
+        drivers = [pid for pid, line in self.window_processes() if "mini_realsites.py" in line]
+        self.assertEqual(len(drivers), 1)
+        # a window that does not end in time is a failure; the rest is cleared
+        os.kill(drivers[0], signal.SIGSTOP)
+        try:
+            error = self.clear(info, timeout_ms=1000)["error"]
+        finally:
+            os.kill(drivers[0], signal.SIGCONT)
+        self.assertEqual((error["code"], list(error["not_cleared"])), ("clear_incomplete", ["windows"]), error)
+        self.assertEqual(error["cleared"], [p for p in runtime_control.CLEAR_PARTS if p != "windows"])
+        self.assertIn("result", self.clear(info))
+        self.assertEqual(self.window_processes(), [])
+
+    def test_clear_history_closes_a_ready_window(self):
+        info = self.open("form.html")
+        self.open_window(info)
+        info = self.navigate(info, "away", "goto", url=self.base + "second.html")
+        self.assertTrue(self.window_processes())
+        out = self.clear(info)
+        self.assertEqual(out["result"]["windows_closed"], 1, out)
+        self.assertEqual(self.window_processes(), [])
+        # (a document after this one owes nothing to the window)
+        self.assertIs(self.navigate(info, "reload")["injected"], False)
+
+    def window_processes(self):
+        """The processes of the windows the page opened: their session directory is in the page's."""
+        found = []
+        for entry in Path("/proc").iterdir():
+            try:
+                if entry.name.isdigit() and b"\0MINI_DIR=" + str(self.root / "logs" / "window-").encode() in b"\0" + (entry / "environ").read_bytes():
+                    found.append((int(entry.name), (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")))
+            except OSError:   # (gone, or another user's)
+                pass
+        return [f for f in found if f[1]]
 
     def title(self, info, op_id):
         return self.value(info, "() => document.title", op_id)["value"]

@@ -8172,10 +8172,16 @@ static mrt_xslt::Hooks XSLTHooks(XSLTHostCall* call) {
 // __mrtSessionStorage(origin, op, key, value): SessionStorage's methods over the origin's cache.
 // op: "length", "key" (key is the index), "getItem", "setItem" (false if the quota is exceeded:
 // the caller throws QuotaExceededError), "removeItem", "clear", "names" (GetSupportedNames).
+// "clearAll" empties every origin's cache, whatever `origin` is.
 static bool Global_mrtSessionStorage(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   std::string origin, op;
   if (!ArgUTF8(cx, args.get(0), origin) || !ArgUTF8(cx, args.get(1), op)) return false;
+  if (op == "clearAll") {
+    tJs->sessionStorage.clear();
+    args.rval().setUndefined();
+    return true;
+  }
   SessionStorageCache& cache = tJs->sessionStorage[origin];
   std::u16string key, value;
   if (op == "length") {

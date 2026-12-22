@@ -14598,6 +14598,21 @@
       return { index: i, length: entries.length, back: kind(entries[i - 1]), forward: kind(entries[i + 1]),
                pending: navigation.pending ? navigation.pending.url : null };
     },
+    // (HTTP viewer control) page.clear_history: forget what this runtime holds of the tab's earlier
+    // documents. The session history keeps only its current entry, sessionStorage is emptied for
+    // every origin of the runtime, and document.referrer, the previous page's URL, becomes "".
+    // False, with nothing changed, while a navigation of this document is about to start.
+    forgetEarlierDocuments() {
+      if (navigation.pending) return false;
+      if (!isFrameWindow) {
+        const entries = historyEntries();
+        historyState.entries = [entries[historyState.index]];
+        historyState.index = 0;
+        documentReferrer = "";
+      }
+      __mrtSessionStorage("", "clearAll");
+      return true;
+    },
     mirrorNodeId(node) {
       let id = mirror.ids.get(node);
       if (!id) { id = mirror.next++; mirror.ids.set(node, id); }
