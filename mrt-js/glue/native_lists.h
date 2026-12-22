@@ -1110,7 +1110,21 @@ template <bool kIndex>
 static bool Options_get(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject select(cx);
-  return OptionsSelect(cx, args, &select) && JS_GetProperty(cx, select, kIndex ? "selectedIndex" : "length", args.rval());
+  if (!OptionsSelect(cx, args, &select)) return false;
+  // length from the options the list holds, while they are current: a loop over the list reads it at
+  // each step, and the select counts its options. (A list out of date is not read again for it: a
+  // page that appends at options.length each time would make the whole array each time.)
+  if (!kIndex) {
+    JS::RootedObject list(cx, ThisList(args));
+    NativeList* st = ListState(list);
+    if (st->cached && st->generation == DomGeneration()) {
+      uint32_t n;
+      if (!ListLength(cx, list, &n)) return false;
+      args.rval().setNumber(n);
+      return true;
+    }
+  }
+  return JS_GetProperty(cx, select, kIndex ? "selectedIndex" : "length", args.rval());
 }
 template <bool kIndex>
 static bool Options_set(JSContext* cx, unsigned argc, JS::Value* vp) {

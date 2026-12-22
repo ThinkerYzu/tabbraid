@@ -1148,6 +1148,79 @@ class Evaluate(Service):
                 }""" % fill, f"fill{i}")
                 self.assertEqual(out["value"], [2400, 0, "v2399", None, True, 7, 0, -1])
 
+    def test_reading_selected_of_each_option(self):
+        """selected and index of each of 2400 options, well inside one turn (1 s): the time grew with
+        the square of their number (task 24c19)."""
+        info = self.open()
+        for i, (kind, setup, chosen) in enumerate([
+            ("default pick", "", [0]), ("last one", "s.lastChild.setAttribute('selected', '')", [2399]),
+            ("each one", "for (const o of s.options) o.defaultSelected = true", [2399]),
+            ("multiple", "s.multiple = true; s.options[3].selected = s.options[9].selected = true", [3, 9]),
+            ("none", "s.selectedIndex = -1", []),
+        ]):
+            with self.subTest(kind):
+                out = self.value(info, """() => {
+                  const n = 2400, s = document.createElement('select');
+                  s.innerHTML = Array.from({length: n}, (_, i) => `<option value=v${i}>o${i}</option>`).join('');
+                  document.body.append(s); %s; s.offsetWidth;
+                  const on = [], t = performance.now();
+                  let wrong = 0, i = 0;
+                  for (const o of s.options) { if (o.selected) on.push(i); if (o.index !== i++) wrong++; }
+                  const ms = performance.now() - t;
+                  s.remove();
+                  return [on, wrong, i, ms];
+                }""" % setup, f"selected{i}")
+                self.assertEqual(out["value"][:3], [chosen, 0, 2400])
+                self.assertLess(out["value"][3], 500)
+
+    # Random changes to three selects; after each run of them selected is read, of some options in any
+    # order and then of all, and compared with selectedOptions, selectedIndex and :checked, which look
+    # at every option. Gives [the runs made, the selected options seen, a hash of every read].
+    SELECTED_READS = """() => {
+      let seed = 11, hash = 0, seen = 0, run = 0;
+      const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n);
+      const note = v => { hash = (Math.imul(hash, 31) + v) >>> 0; };
+      const form = document.createElement('form');
+      form.innerHTML = '<select></select><select size=1></select><select multiple></select>';
+      document.body.append(form);
+      const selects = [...form.children], all = () => [...form.querySelectorAll('option')];
+      const pick = l => l[rand(l.length)], some = f => { const o = pick(all()); if (o) f(o); };
+      const make = () => { const o = new Option('x', 'v' + rand(5), !rand(6), !rand(5)); o.disabled = !rand(4); return o; };
+      const ops = [
+        () => pick(selects).append(make()), () => pick(selects).prepend(make()), () => pick(selects).add(make(), rand(4)),
+        () => some(o => o.before(make())), () => some(o => o.remove()), () => some(o => pick(selects).prepend(o)),
+        () => { const g = document.createElement('optgroup'); g.disabled = !rand(2); g.append(make(), make()); pick(selects).prepend(g); },
+        () => { const g = form.querySelector('optgroup'); if (g) rand(2) ? g.remove() : g.toggleAttribute('disabled'); },
+        () => some(o => o.toggleAttribute(pick(['disabled', 'selected']))), () => some(o => { o.selected = !rand(2); }),
+        () => { pick(selects).value = 'v' + rand(6); }, () => { pick(selects).selectedIndex = rand(5) - 1; },
+        () => pick(selects).toggleAttribute('multiple'), () => pick(selects).setAttribute('size', rand(3)),
+        () => { pick(selects).length = rand(5); }, () => form.reset(),
+      ];
+      for (; run < 1500; run++) {
+        for (let k = 1 + rand(5); k > 0; k--) pick(ops)();
+        for (let k = rand(4); k > 0; k--) some(o => note(o.selected));
+        for (const s of selects) {
+          const options = [...s.options], got = options.map(o => o.selected), on = options.filter((o, i) => got[i]);
+          got.forEach(v => note(v)); note(options.length); seen += on.length;
+          if (on.length !== s.selectedOptions.length || on.some((o, i) => o !== s.selectedOptions[i])) return [run, 'selectedOptions', s.outerHTML];
+          if (s.selectedIndex !== got.indexOf(true)) return [run, 'selectedIndex', s.outerHTML];
+          if (options.some((o, i) => o.index !== i || s.options.length !== options.length)) return [run, 'index', s.outerHTML];
+          const checked = s.querySelectorAll('option:checked');
+          if (checked.length !== on.length || on.some((o, i) => o !== checked[i])) return [run, ':checked', s.outerHTML];
+          if (options.length > 12) s.length = 3;
+        }
+      }
+      const lone = new Option('x', 'v', false, true), none = document.createElement('option');
+      return [run, seen, hash, lone.selected, lone.index, none.selected, none.index];
+    }"""
+
+    def test_selected_reads_agree(self):
+        """An option's selected, worked out from it alone where that is enough, is what the select's
+        whole list says, after any run of changes (task 24c19)."""
+        out = self.value(self.open(), self.SELECTED_READS, "reads", timeout_ms=30000)["value"]
+        self.assertEqual([out[0], *out[3:]], [1500, True, 0, False, 0], out)
+        self.assertGreater(out[1], 2000)
+
     def test_select_states_restyle(self):
         """After any run of changes to selects and their options, the styles of :checked, :invalid and
         :valid are those of what matches now: old states are recorded once per restyle (task 3f2d6)."""

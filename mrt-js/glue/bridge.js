@@ -6270,11 +6270,14 @@
   };
   let setOptionAt = null;  // (the indexed setter, below)
   // (from the arena, mrt-dom forms.rs, by the rule of nearestSelect: a page that adds options with
-  // add() or options[i] asks for them at each one)
+  // add() or options[i], or reads selected or index of each, asks for them at each one)
   const optionsNative = global.__mrtSelectOptions;
   const selectOptions = select => optionsNative(select, -1), optionCount = select => optionsNative(select, -2);
   // the option at `index` (an unsigned long), or null
   const optionAtIndex = (select, index) => (index <= 0x7fffffff ? optionsNative(select, index) : null);
+  // an option's index in its select (0 without one), and whether an option selected itself is so in
+  // its select: no later option of a single select is
+  const optionIndex = option => optionsNative(option, -3), optionStaysSelected = option => optionsNative(option, -4);
   // IsOptionDisabled: its own disabled attribute, or that of the optgroup it is in
   const optionDisabled = option => {
     if (option.hasAttribute("disabled")) return true;
@@ -6287,6 +6290,8 @@
   const optionSelectedSet = share("optionSelectedSet", () => new WeakMap());
   const selectNone = share("selectNone", () => new WeakSet());
   const defaultPicks = share("selectDefaultPicks", () => new WeakMap());
+  // the option last found selected in a single select: while it is, the select has no default pick
+  const lastSelected = new WeakMap();
   const rawSelected = o => (optionSelectedSet.has(o) ? optionSelectedSet.get(o) : o.hasAttribute("selected"));
   // (each also written to the arena's form state)
   const setRawSelected = (o, v) => { optionSelectedSet.set(o, v); setFormState(o, FORM_SELECTED_SET | FORM_SELECTED, FORM_SELECTED_SET | (v ? FORM_SELECTED : 0)); };
@@ -6316,6 +6321,7 @@
     const raw = options.map(rawSelected);
     if (select.hasAttribute("multiple")) return raw;
     const last = raw.lastIndexOf(true);
+    if (last >= 0) lastSelected.set(select, options[last]);
     const out = raw.map((_, i) => i === last);
     if (last < 0 && displaySize(select) === 1 && !selectNone.has(select)) {
       const kept = options.indexOf(defaultPicks.get(select));
@@ -6326,11 +6332,27 @@
   };
   // Before an option is put in: the option picked by default now is remembered, as reading the
   // selectedness does, and all that a page adding options one by one needs of it. A pick that still
-  // stands is found without looking at the other options.
+  // stands, or an option still selected (then there is none to remember), is found without looking
+  // at the other options.
   const keepDefaultPick = select => {
     const pick = defaultPicks.get(select);
     if (pick && nearestSelect(pick) === select && !optionDisabled(pick)) return;
+    const last = lastSelected.get(select);
+    if (last && rawSelected(last) && nearestSelect(last) === select) return;
+    if (select.hasAttribute("multiple") || selectNone.has(select) || displaySize(select) !== 1) return;
     selectedness(select);
+  };
+  // One option's selectedness, with the default pick remembered: what selectedness(select) has for
+  // it. A page reads this for each option in turn (React's select updates), so the other options are
+  // looked at only for an option selected itself and for the default pick.
+  const optionSelected = option => {
+    const select = nearestSelect(option), raw = rawSelected(option);
+    if (!select || select.hasAttribute("multiple")) return raw;
+    if (raw) return optionStaysSelected(option);
+    keepDefaultPick(select);
+    if (defaultPicks.get(select) !== option) return false;
+    const options = selectOptions(select);
+    return selectedness(select, options)[options.indexOf(option)];
   };
   // SetSelectedIndexInternal: every option unselected, then the one at index selected; an index
   // out of range leaves none
@@ -6423,22 +6445,14 @@
       def("HTMLOptionElement", "value", function () { return this.getAttribute("value") ?? optionText(this); }, function (v) { writeAttribute(this, "value", String(v)); });
       def("HTMLOptionElement", "label", function () { return this.getAttribute("label") ?? optionText(this); }, function (v) { writeAttribute(this, "label", String(v)); });
       def("HTMLOptionElement", "defaultSelected", function () { return this.hasAttribute("selected"); }, function (v) { if (v) writeAttribute(this, "selected", ""); else deleteAttribute(this, "selected"); });
-      def("HTMLOptionElement", "selected", function () {
-            const select = nearestSelect(this);
-            if (!select) return rawSelected(this);
-            const options = selectOptions(select);
-            return selectedness(select, options)[options.indexOf(this)];
-          }, function (v) {
+      def("HTMLOptionElement", "selected", function () { return optionSelected(this); }, function (v) {
             v = !!v;
             const select = nearestSelect(this);
             if (select && v && !select.hasAttribute("multiple")) for (const o of selectOptions(select)) setRawSelected(o, false);
             setRawSelected(this, v);
             if (select) setSelectNone(select, false);
           });
-      def("HTMLOptionElement", "index", function () {
-            const select = nearestSelect(this);
-            return select ? mathMax(0, selectOptions(select).indexOf(this)) : 0;
-          });
+      def("HTMLOptionElement", "index", function () { return optionIndex(this); });
       def("HTMLOptionElement", "form", function () { const select = nearestSelect(this); return select ? formOwner(select) : null; });
       def("HTMLSelectElement", "options", function () {
             const select = this;

@@ -2878,6 +2878,9 @@ extern "C" fn mrt_dom_query(h: *mut c_void, root: u32, sel: *const c_char, len: 
 /// The options of select `id`: with `index` -1 all of them into the result list, read with
 /// `mrt_dom_result`, and their number; with -2 only their number; else the id of the option at
 /// `index`, 0 for none. (An element that is not a select has none.)
+///
+/// With `index` -3 or -4 `id` is an option: its index in its select, 0 without one; or 1 when it is
+/// selected (`Dom::option_selectedness`), else 0.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_select_options(h: *mut c_void, id: u32, index: i32) -> u32 {
     let h = unsafe { host(h) };
@@ -2890,6 +2893,8 @@ extern "C" fn mrt_dom_select_options(h: *mut c_void, id: u32, index: i32) -> u32
             h.results.len() as u32
         }
         -2 => h.dom.options_from(id, id).count() as u32,
+        -3 => h.dom.option_index(id) as u32,
+        -4 => h.dom.option_selectedness(id) as u32,
         _ => usize::try_from(index).ok().and_then(|i| h.dom.options_from(id, id).nth(i)).unwrap_or(NONE),
     }
 }

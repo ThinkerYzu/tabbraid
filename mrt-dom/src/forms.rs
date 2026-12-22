@@ -217,6 +217,12 @@ impl Dom {
         .filter(move |&o| self.html_tag(o) == Some("option") && self.option_select(o) == select)
     }
 
+    /// An option's index among its select's options, 0 for an option in none.
+    pub fn option_index(&self, option: NodeId) -> usize {
+        let select = self.option_select(option);
+        if select == NONE { 0 } else { self.options_from(select, select).position(|o| o == option).unwrap_or(0) }
+    }
+
     /// An option's own selectedness, whatever its select makes of it: as script set it, else its
     /// `selected` attribute.
     fn option_own_selectedness(&self, option: NodeId) -> bool {

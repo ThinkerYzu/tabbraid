@@ -3444,6 +3444,7 @@ mod tests {
             let list = d.select_selectedness(s, &options);
             let each: Vec<bool> = options.iter().map(|&o| d.option_selectedness(o)).collect();
             assert_eq!(each, list, "{html}");
+            assert!(options.iter().enumerate().all(|(i, &o)| d.option_index(o) == i), "{html}");
             if list.contains(&true) { picked += 1 } else { none += 1 }
             assert!(d.option_selectedness(by_id(&d, "out")));
         }

@@ -4483,7 +4483,8 @@ NATIVE(Global_mrtSetFormState) {
 }
 
 // __mrtSelectOptions(select, index = -1): a select's options as an array; with index -2 their number,
-// with an index from 0 the option there or null (mrt_dom_select_options).
+// with an index from 0 the option there or null (mrt_dom_select_options). Of an option instead: with
+// -3 its index in its select, with -4 whether it is selected.
 NATIVE(Global_mrtSelectOptions) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   uint32_t id = NodeOf(args.get(0));
@@ -4491,8 +4492,12 @@ NATIVE(Global_mrtSelectOptions) {
   int32_t index = args.get(1).isInt32() ? args[1].toInt32() : -1;
   uint32_t n = mrt_dom_select_options(tJs->host, id, index);
   if (index >= 0) return Wrap(cx, n, args.rval());
-  if (index == -2) {
+  if (index == -2 || index == -3) {
     args.rval().setNumber(n);
+    return true;
+  }
+  if (index == -4) {
+    args.rval().setBoolean(n != 0);
     return true;
   }
   // (the ids first, as in Query)

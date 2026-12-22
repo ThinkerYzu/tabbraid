@@ -530,6 +530,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.selectNone", "nodes"),
     ("bridge.js defaultPicks", "nodes"),
     ("bridge.js shared.selectDefaultPicks", "nodes"),
+    // (which option was last found selected: only a shortcut, found again at the next read)
+    ("bridge.js lastSelected", "rebuild"),
     ("bridge.js customValidity", "nodes"),
     ("bridge.js shared.customValidity", "nodes"),
     // (a form's elements list's RadioNodeLists by name, made again with the list by its getter; a
