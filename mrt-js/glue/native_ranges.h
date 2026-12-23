@@ -291,11 +291,11 @@ static bool ArgRNode(JSContext* cx, const JS::CallArgs& args, unsigned i, const 
   return ThrowTypeError(cx, "%s: Argument %u does not implement interface Node.", what, i + 1);
 }
 
-// ---- the DOM calls the algorithms make (each its own custom element reaction scope) ----
+// ---- the DOM calls the algorithms make (in the member's custom element reactions scope, as each
+// member is one [CEReactions] method) ----
 
 static uint32_t NewFragmentIn(uint32_t doc) { return OwnedBy(doc, mrt_dom_create_node(tJs->host, 5, nullptr, 0)); }
 static bool CloneOf(JSContext* cx, uint32_t node, bool deep, uint32_t* out) {
-  AutoCEReaction ceReaction(cx);
   if (mrt_dom_kind(tJs->host, node) == KIND_SHADOW_ROOT) {
     return ThrowNamedDOMException(cx, "NotSupportedError", "ShadowRoot nodes are not clonable.");
   }
@@ -313,7 +313,6 @@ static JSString* Substring(JSContext* cx, uint32_t node, uint32_t offset, uint32
 }
 // CharacterData's data setter
 static bool SetData(JSContext* cx, uint32_t node, JS::HandleString data) {
-  AutoCEReaction ceReaction(cx);
   std::string text;
   JS::RootedValue v(cx, JS::StringValue(data));
   if (!ArgDOMString(cx, v, text)) return false;
@@ -322,7 +321,6 @@ static bool SetData(JSContext* cx, uint32_t node, JS::HandleString data) {
 }
 // replaceData(offset, count, "")
 static bool DeleteData(JSContext* cx, uint32_t node, uint32_t offset, uint32_t count) {
-  AutoCEReaction ceReaction(cx);
   JS::RootedString empty(cx, JS_GetEmptyString(cx));
   return ReplaceData(cx, node, offset, count, empty);
 }
@@ -334,7 +332,6 @@ static bool InsertNode(JSContext* cx, JS::HandleObject global, uint32_t parent, 
   });
 }
 static bool RemoveNode(JSContext* cx, uint32_t parent, uint32_t child) {
-  AutoCEReaction ceReaction(cx);
   if (ParentNode(child) != parent) return ThrowDOMException(cx, 2);
   RemoveChildInternal(cx, parent, child);
   return true;
@@ -463,7 +460,6 @@ static bool RangeInsert(JSContext* cx, JS::HandleObject global, JS::HandleObject
   if (parent.attr || node.attr) return ThrowHierarchyRequestError(cx);
   if (int32_t r = mrt_dom_check_insert(tJs->host, parent.id, node.id, reference.id)) return ThrowDOMException(cx, r);
   if (RIsText(b.s)) {
-    AutoCEReaction ceReaction(cx);
     uint32_t split;
     if (!SplitText(cx, b.s.id, b.so, &split)) return false;
     reference = RNode{split};
@@ -668,6 +664,7 @@ NATIVE(Range_compareBoundaryPoints) {
 }
 NATIVE(Range_deleteContents) {
   RANGE_MEMBER;
+  AutoCEReaction ceReaction(cx);
   args.rval().setUndefined();
   if (b.collapsed()) return true;
   if (b.s == b.e && RIsCharacterData(b.s)) return DeleteData(cx, b.s.id, b.so, b.eo - b.so);
@@ -717,18 +714,21 @@ static bool ExtractContents(JSContext* cx, JS::HandleObject global, JS::HandleOb
 }
 NATIVE(Range_extractContents) {
   RANGE_MEMBER;
+  AutoCEReaction ceReaction(cx);
   JS::RootedObject global(cx, MemberGlobal(args));
   uint32_t fragment;
   return ExtractContents(cx, global, range, attrs, &fragment) && Wrap(cx, fragment, args.rval());
 }
 NATIVE(Range_cloneContents) {
   RANGE_MEMBER;
+  AutoCEReaction ceReaction(cx);
   JS::RootedObject global(cx, MemberGlobal(args));
   uint32_t fragment;
   return ExtractOrClone(cx, global, attrs, b, false, &fragment) && Wrap(cx, fragment, args.rval());
 }
 NATIVE(Range_insertNode) {
   RANGE_MEMBER;
+  AutoCEReaction ceReaction(cx);
   JS::RootedObject global(cx, MemberGlobal(args));
   RNode node;
   if (!ArgRNode(cx, args, 0, "Range.insertNode", attrs, &node) || !RangeInsert(cx, global, range, attrs, node)) return false;
@@ -737,6 +737,7 @@ NATIVE(Range_insertNode) {
 }
 NATIVE(Range_surroundContents) {
   RANGE_MEMBER;
+  AutoCEReaction ceReaction(cx);
   JS::RootedObject global(cx, MemberGlobal(args));
   RNode newParent;
   if (!ArgRNode(cx, args, 0, "Range.surroundContents", attrs, &newParent)) return false;

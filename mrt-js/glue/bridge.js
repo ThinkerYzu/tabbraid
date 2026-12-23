@@ -2968,7 +2968,7 @@
   //   for a request without user activation), mozRequestFullScreen, requestPointerLock (no lock:
   //   pointerlockerror), setCapture/releaseCapture/hasPointerCapture (no capture), checkVisibility
   //   (rendered boxes, with the options' visibility and opacity checks), mozMatchesSelector (matches),
-  //   getHTML/setHTMLUnsafe (the innerHTML serializer and parser; no shadow roots, GAPS B306), setHTML (scripts, handlers and
+  //   getHTML (the innerHTML serializer; no shadow roots, GAPS B306), setHTML (scripts, handlers and
   //   javascript: URLs dropped first), ariaNotify (nothing to announce)
   // - prefix, part (a DOMTokenList), scrollTopMax/scrollLeftMax, currentCSSZoom (1),
   //   customElementRegistry (the window's), onfullscreenchange/onfullscreenerror, and ARIAMixin:
@@ -3003,7 +3003,11 @@
     // (the first three reject their promise for a `this` of another interface: prelude.js's PROMISE_MEMBERS)
     for (const name of ["requestFullscreen", "mozRequestFullScreen", "requestPointerLock"]) L(EP, name, "promise", 0);
     for (const [name, length] of [["setCapture", 0], ["releaseCapture", 0], ["hasPointerCapture", 1], ["checkVisibility", 0], ["mozMatchesSelector", 1],
-      ["getHTML", 0], ["setHTMLUnsafe", 1], ["setHTML", 1], ["ariaNotify", 1]]) L(EP, name, "method", length);
+      ["getHTML", 0], ["setHTMLUnsafe", 1], ["setHTML", 1], ["ariaNotify", 1]]) {
+      // (setHTMLUnsafe is the C++ layer's, native_nodes.h)
+      if (name === "setHTMLUnsafe") nativeNodeMember("Element", name);
+      else L(EP, name, "method", length);
+    }
     // (Element.part is the C++ layer's, native_lists.h)
     nativeNodeMember("Element", "part");
     // HTML's DOMTokenList attributes and their supported tokens (Gecko: Element::sAnchorAndFormRelValues,
@@ -3265,12 +3269,7 @@
       }, 0);
       defM("Element", "mozMatchesSelector", function (selector) { return EP.matches.apply(this, arguments); }, 1);
       // (innerHTML as the element has it: its accessor is on the element's own interface chain)
-      const innerHTMLDesc = { get: function () { return this.innerHTML; }, set: function (v) { this.innerHTML = v; } };
-      defM("Element", "getHTML", function (options) { return innerHTMLDesc.get.call(this); }, 0);
-      defM("Element", "setHTMLUnsafe", function (html) {
-        if (arguments.length < 1) throw new TypeError("Element.setHTMLUnsafe: At least 1 argument required, but only 0 passed");
-        innerHTMLDesc.set.call(this, html);
-      }, 1);
+      defM("Element", "getHTML", function (options) { return this.innerHTML; }, 0);
       defM("Element", "setHTML", function (html, options) {
         if (arguments.length < 1) throw new TypeError("Element.setHTML: At least 1 argument required, but only 0 passed");
         const doc = document.implementation.createHTMLDocument("");
@@ -12788,6 +12787,7 @@
       setterSink(Element.prototype, "innerHTML", "TrustedHTML", "Element innerHTML");
       setterSink(ShadowRoot.prototype, "innerHTML", "TrustedHTML", "ShadowRoot innerHTML");
       setterSink(Element.prototype, "outerHTML", "TrustedHTML", "Element outerHTML");
+      methodSink(Element.prototype, "setHTMLUnsafe", 0, "TrustedHTML", "Element setHTMLUnsafe");
       methodSink(Element.prototype, "insertAdjacentHTML", 1, "TrustedHTML", "Element insertAdjacentHTML");
       methodSink(Range.prototype, "createContextualFragment", 0, "TrustedHTML", "Range createContextualFragment");
       methodSink(DOMParser.prototype, "parseFromString", 0, "TrustedHTML", "DOMParser parseFromString");

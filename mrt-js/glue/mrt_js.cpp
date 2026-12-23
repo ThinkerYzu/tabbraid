@@ -3581,8 +3581,11 @@ static void SignalSlotChange(JSContext* cx, uint32_t aSlot) {
 // nsINode::ReplaceOrInsertBefore (not replacing): 0, or the DOMException code. The pre-insertion
 // checks come first; a node is taken out of its old parent in a batch of its own; a fragment's
 // children are taken out of it (back to front) and inserted in one batch on the parent.
+//
+// The caller has the custom element reactions scope (AutoCEReaction). One here would run the inserted
+// elements' callbacks before those the caller has queued, such as disconnectedCallback of the
+// elements it removed first (B465).
 static int32_t InsertInternal(JSContext* cx, uint32_t parent, uint32_t child, uint32_t before) {
-  AutoCEReaction ceReaction(cx);
   bool deferFrames = tJs->deferNextFrames;
   tJs->deferNextFrames = false;
   if (int32_t r = mrt_dom_check_insert(tJs->host, parent, child, before)) return r;
@@ -3756,9 +3759,9 @@ static void RemoveChildInternal(JSContext* cx, uint32_t parent, uint32_t child);
 
 // nsINode::ReplaceOrInsertBefore replacing `child` by `node`: 0, or the DOMException code. As in
 // Gecko, `node` leaves its old parent first, in a batch of its own; then `child` is removed and
-// `node` inserted where it was, in one batch (one childList record).
+// `node` inserted where it was, in one batch (one childList record). The caller has the reactions
+// scope, as for InsertInternal.
 static int32_t ReplaceInternal(JSContext* cx, uint32_t parent, uint32_t node, uint32_t child) {
-  AutoCEReaction ceReaction(cx);
   if (int32_t r = mrt_dom_check_replace(tJs->host, parent, node, child)) return r;
   uint32_t before = NextSibling(child);
   if (before == node) before = NextSibling(node);

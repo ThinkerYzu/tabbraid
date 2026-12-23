@@ -937,6 +937,7 @@ static bool PreInsertMember(JSContext* cx, JS::CallArgs& args, uint32_t self, JS
   bool nodeIsAttr = false, childIsAttr = false;
   if (!IsAttrValue(cx, nodeValue, &nodeIsAttr) || (hasChild && !IsAttrValue(cx, childValue, &childIsAttr))) return false;
   if (nodeIsAttr || childIsAttr) return PreInsertAttr(cx, self, nodeValue, childValue);
+  AutoCEReaction ceReaction(cx);
   uint32_t node, child = 0;
   if (!ArgNode(cx, args, 0, &node) || (hasChild && !ArgNode(cx, args, 1, &child, true))) return false;
   JS::RootedObject global(cx, MemberGlobal(args));
@@ -1668,10 +1669,11 @@ static bool IsRawTextHTML(uint32_t el) { return IsHTMLNamed(el, "style") || IsHT
 
 // The fragment `html` parses into in the context of element `context` (0: a <body>), its scripts
 // marked never to run (nsHtml5TreeOperation's PreventExecution, prelude.js's __mrt.preventExecution,
-// the scripts service's).
-static bool ParseFragment(JSContext* cx, const std::string& html, uint32_t context, uint32_t* fragment) {
+// the scripts service's). Its custom elements' upgrades are queued here, unless it is for a
+// <template>'s contents (`inert`), whose document has no registry.
+static bool ParseFragment(JSContext* cx, const std::string& html, uint32_t context, uint32_t* fragment, bool inert = false) {
   *fragment = mrt_dom_parse_fragment(tJs->host, html.data(), html.size(), context);
-  EnqueueUpgradesForNewSubtree(*fragment);
+  if (!inert) EnqueueUpgradesForNewSubtree(*fragment);
   JS::RootedValueArray<1> a(cx);
   JS::RootedValue rval(cx);
   if (!Wrap(cx, *fragment, a[0])) return false;
@@ -1693,9 +1695,33 @@ NATIVE(InnerHTML_get) {
   }
   return NewString(cx, out.data(), out.size(), args.rval());
 }
-// The innerHTML setter ([LegacyNullToEmptyString]): the children replaced in one mutation batch
-// (FragmentOrElement::SetInnerHTMLInternal); a shadow root's markup is parsed in its host's context,
-// a <template>'s in its own; a style or script element gets the text.
+// The children of `self` (a <template>'s contents) replaced by the markup in one mutation batch, for
+// innerHTML and setHTMLUnsafe; a shadow root's markup is parsed in its host's context, a <template>'s
+// in its own.
+//
+// The parse queues the new custom elements' upgrades and the removal queues the old ones'
+// disconnectedCallback, so which comes first is what the page's callbacks see. innerHTML removes
+// first (FragmentOrElement::SetInnerHTMLInternal); setHTMLUnsafe parses first
+// (nsContentUtils::SetHTMLUnsafe).
+enum class MarkupOrder { RemoveFirst, ParseFirst };
+static bool ReplaceChildrenWithMarkup(JSContext* cx, uint32_t self, const std::string& html, MarkupOrder order) {
+  uint32_t context = NodeTypeOf(self) == 11 ? mrt_dom_link(tJs->host, self, LINK_HOST) : self;
+  uint32_t target = ContentOf(self), fragment = 0;
+  // (setHTMLUnsafe's fragment is the element's own document's, also for a <template>: Firefox upgrades it)
+  bool inert = target != self && order == MarkupOrder::RemoveFirst;
+  auto parse = [&] { return html.empty() || ParseFragment(cx, html, context, &fragment, inert); };
+  if (order == MarkupOrder::ParseFirst && !parse()) return false;
+  nsAutoMutationBatch mb(target, true, false);
+  while (uint32_t first = FirstChild(target)) RemoveChildInternal(cx, target, first);
+  mb.RemovalDone();
+  if (order == MarkupOrder::RemoveFirst && !parse()) return false;
+  if (fragment) {
+    if (int32_t r = InsertInternal(cx, target, fragment, 0)) return ThrowDOMException(cx, r);
+  }
+  mb.NodesAdded();
+  return true;
+}
+// The innerHTML setter ([LegacyNullToEmptyString]): a style or script element gets the text.
 NATIVE(InnerHTML_set) {
   THIS_NODE;
   AutoCEReaction ceReaction(cx);
@@ -1708,18 +1734,16 @@ NATIVE(InnerHTML_set) {
     ScriptChildrenChanged(cx, global, self);
     return true;
   }
-  uint32_t context = NodeTypeOf(self) == 11 ? mrt_dom_link(tJs->host, self, LINK_HOST) : self;
-  uint32_t fragment = 0;
-  if (!html.empty() && !ParseFragment(cx, html, context, &fragment)) return false;
-  uint32_t target = ContentOf(self);
-  nsAutoMutationBatch mb(target, true, false);
-  while (uint32_t first = FirstChild(target)) RemoveChildInternal(cx, target, first);
-  mb.RemovalDone();
-  if (fragment) {
-    if (int32_t r = InsertInternal(cx, target, fragment, 0)) return ThrowDOMException(cx, r);
-  }
-  mb.NodesAdded();
-  return true;
+  return ReplaceChildrenWithMarkup(cx, self, html, MarkupOrder::RemoveFirst);
+}
+// Element.setHTMLUnsafe(html) (its options and declarative shadow roots are not built, GAPS B306)
+NATIVE(Element_setHTMLUnsafe) {
+  THIS_NODE;
+  AutoCEReaction ceReaction(cx);
+  std::string html;
+  if (!ArgDOMString(cx, args.get(0), html)) return false;
+  args.rval().setUndefined();
+  return ReplaceChildrenWithMarkup(cx, self, html, MarkupOrder::ParseFirst);
 }
 // Element.outerHTML: the element's own markup
 NATIVE(Element_outerHTML) {
@@ -2152,6 +2176,7 @@ static const NodeMember kNodeMembers[] = {
     {SLOT_DOCUMENT, "createAttributeNS", Document_createAttributeNS, nullptr, 2, false},
     {SLOT_ELEMENT, "innerHTML", InnerHTML_get, InnerHTML_set, 0, true},
     {SLOT_DOCUMENT_FRAGMENT, "innerHTML", InnerHTML_get, InnerHTML_set, 0, true},
+    {SLOT_ELEMENT, "setHTMLUnsafe", Element_setHTMLUnsafe, nullptr, 1, false},
     {SLOT_ELEMENT, "outerHTML", Element_outerHTML, Element_set_outerHTML, 0, true},
     {SLOT_ELEMENT, "insertAdjacentHTML", Element_insertAdjacentHTML, nullptr, 2, false, 0},
     {SLOT_ELEMENT, "insertAdjacentElement", Element_insertAdjacentElement, nullptr, 2, false},

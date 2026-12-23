@@ -1,0 +1,150 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>reaction-order</title>
+<!-- B465 (task e61f1): the order of custom element reactions when markup or nodes replace custom
+     elements (innerHTML and its neighbours), and the mutation records of each change. Every step
+     logs the callbacks in order, then the records. Logged lines are compared with Firefox. -->
+<body>
+<div id="root"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+let calls = [], hook = null;
+const call = (el, what) => { calls.push(`${what} ${el.id || "?"}`); if (hook) hook(el, what); };
+class X extends HTMLElement {
+  static observedAttributes = ["a"];
+  constructor() { super(); call(this, "new"); }
+  connectedCallback() { call(this, `in${this.isConnected ? "" : "(gone)"}`); }
+  disconnectedCallback() { call(this, `out${this.isConnected ? "(connected)" : ""}`); }
+  attributeChangedCallback(name, from, to) { call(this, `${name}:${from}>${to}`); }
+}
+customElements.define("x-e", X);
+class F extends X { static formAssociated = true; formAssociatedCallback(form) { call(this, `form=${form && form.id}`); } }
+customElements.define("x-f", F);
+
+const root = document.getElementById("root");
+const name = n => n.id || (n.nodeType === 3 ? JSON.stringify(n.data) : n.nodeType === 11 ? "fragment" : n.localName || n.nodeName);
+const record = r => `${r.type}@${name(r.target)} -[${[...r.removedNodes].map(name)}] +[${[...r.addedNodes].map(name)}] prev=${r.previousSibling && name(r.previousSibling)} next=${r.nextSibling && name(r.nextSibling)}`;
+const observer = new MutationObserver(() => {});
+const x = (...ids) => ids.map(id => `<x-e id=${id}></x-e>`).join("");
+// `make` gives the target; `change` is what is watched
+function step(what, make, change, observed = true) {
+  hook = null;
+  root.textContent = "";
+  const target = make();
+  observer.disconnect();
+  if (observed) for (const n of [root, target, target.content, target.shadowRoot]) if (n) observer.observe(n, { childList: true, subtree: true });
+  calls = [];
+  let result = "";
+  try { change(target); } catch (e) { result = ` threw ${e.name}`; }
+  log(`${what}:${result} ${calls.join(", ") || "none"}`);
+  hook = null;
+  if (observed) log(`  ${observer.takeRecords().map(record).join(" | ") || "no record"}`);
+}
+const box = (html, tag = "div", id = "box") => () => {
+  const el = document.createElement(tag);
+  el.id = id;
+  el.innerHTML = html;
+  root.append(el);
+  return el;
+};
+const two = box(x("a", "b"));
+
+// ---- innerHTML ----
+step("innerHTML", two, t => { t.innerHTML = x("c", "d"); });
+step("innerHTML, no observer", two, t => { t.innerHTML = x("c", "d"); }, false);
+step("innerHTML +=", two, t => { t.innerHTML += ""; });
+step("innerHTML, nested", box("<p>t<x-e id=a><x-e id=b></x-e></x-e></p>text"), t => { t.innerHTML = "one<p><x-e id=c a=1><x-e id=d></x-e></x-e></p><!--c-->"; });
+step("innerHTML, empty", two, t => { t.innerHTML = ""; });
+step("innerHTML, null", two, t => { t.innerHTML = null; });
+step("innerHTML, text", two, t => { t.innerHTML = "text"; });
+step("innerHTML, entity", two, t => { t.innerHTML = "a&amp;b"; });
+step("innerHTML, was empty", box(""), t => { t.innerHTML = x("c"); });
+step("innerHTML, empty to empty", box(""), t => { t.innerHTML = ""; });
+step("innerHTML, detached", () => { const d = document.createElement("div"); d.id = "box"; d.innerHTML = x("a"); return d; }, t => { t.innerHTML = x("c"); });
+step("innerHTML, scripts", box(x("a") + "<script>1<\/script>"), t => { t.innerHTML = "<script>window.ranIt = 1<\/script>" + x("c"); });
+log(`the script ran: ${!!window.ranIt}`);
+step("innerHTML, table", box(`<tbody id=tb><tr><td>${x("a")}</td></tr></tbody>`, "table"), t => { t.innerHTML = `<tr><td>${x("c")}</td></tr>`; });
+step("innerHTML, an element's own", box("", "x-e"), t => { t.innerHTML = x("c"); t.innerHTML = x("d"); });
+step("innerHTML, twice", two, t => { t.innerHTML = x("c"); t.innerHTML = x("d"); });
+step("innerHTML, form", box("<x-f id=a></x-f><x-f id=b></x-f>", "form"), t => { t.innerHTML += ""; });
+step("innerHTML, shadow root", () => {
+  const h = box("")();
+  h.attachShadow({ mode: "open" }).innerHTML = x("a", "b");
+  return h;
+}, t => { t.shadowRoot.innerHTML = x("c", "d"); });
+step("innerHTML, template", box(x("a"), "template"), t => { t.innerHTML = x("c"); });
+step("innerHTML, not defined yet", box("<x-later id=a></x-later>"), t => { t.innerHTML = "<x-later id=b></x-later>"; });
+
+// ---- what callbacks see, and changes they make ----
+step("the tree in each callback", two, t => {
+  hook = () => calls.push(`<${[...t.childNodes].map(name)}>`);
+  t.innerHTML = x("c", "d");
+});
+step("innerHTML in disconnectedCallback", two, t => {
+  hook = (el, what) => { if (what === "out" && el.id === "a") t.innerHTML = x("e"); };
+  t.innerHTML = x("c", "d");
+});
+step("innerHTML in connectedCallback", two, t => {
+  hook = (el, what) => { if (what === "in" && el.id === "c") t.innerHTML = x("e"); };
+  t.innerHTML = x("c", "d");
+});
+step("a removed one put back in disconnectedCallback", two, t => {
+  hook = (el, what) => { if (what === "out" && el.id === "a") { hook = null; t.append(el); } };
+  t.innerHTML = x("c");
+});
+
+// ---- its neighbours ----
+step("outerHTML", two, t => { t.firstChild.outerHTML = x("c", "d"); });
+step("outerHTML, empty", two, t => { t.firstChild.outerHTML = ""; });
+step("outerHTML, the parent", two, t => { t.outerHTML = x("c"); });
+for (const where of ["beforebegin", "afterbegin", "beforeend", "afterend"]) {
+  step(`insertAdjacentHTML ${where}`, two, t => { t.firstChild.insertAdjacentHTML(where, x("c")); });
+}
+step("setHTMLUnsafe", two, t => { t.setHTMLUnsafe(x("c", "d")); });
+step("textContent", two, t => { t.textContent = "text"; });
+step("innerText", two, t => { t.innerText = "one\ntwo"; });
+const range = (html, where) => { const r = document.createRange(); r.selectNodeContents(where); return r.createContextualFragment(html); };
+step("replaceChildren, a fragment", two, t => { t.replaceChildren(range(x("c", "d"), t)); });
+step("replaceChildren, elements", two, t => { t.replaceChildren(document.createElement("x-e"), "text"); });
+step("replaceChildren, its own", two, t => { t.replaceChildren(t.lastChild, t.firstChild); });
+step("replaceChild", two, t => { t.replaceChild(range(x("c"), t), t.firstChild); });
+step("replaceWith", two, t => { t.firstChild.replaceWith(range(x("c"), t)); });
+step("cloneNode", two, t => { t.replaceChildren(t.firstChild.cloneNode(true)); });
+
+step("setHTMLUnsafe, template", box(x("a"), "template"), t => { t.setHTMLUnsafe(x("c")); });
+step("setHTMLUnsafe, null", two, t => { t.setHTMLUnsafe(null); });
+step("setHTMLUnsafe, no argument", two, t => { t.setHTMLUnsafe(); });
+
+// ---- insertions, with a script among the nodes: which runs first ----
+const withScript = t => {
+  const f = document.createDocumentFragment(), s = document.createElement("script"), e = document.createElement("x-e");
+  s.id = "s"; e.id = "e";
+  s.textContent = "calls.push('script'); document.getElementById('box').append(document.createElement('x-e'))";
+  f.append(e, s);
+  calls = [];
+  observer.takeRecords();
+  return f;
+};
+step("appendChild, a script", two, t => { t.appendChild(withScript(t)); });
+step("insertBefore, a script", two, t => { t.insertBefore(withScript(t), t.lastChild); });
+step("append, a script", two, t => { t.append(withScript(t)); });
+step("before, a script", two, t => { t.firstChild.before(withScript(t)); });
+step("replaceChild, a script", two, t => { t.replaceChild(withScript(t), t.firstChild); });
+step("replaceChildren, a script", two, t => { t.replaceChildren(withScript(t)); });
+step("appendChild, moved", two, t => { t.appendChild(t.firstChild); });
+step("append, two moved", two, t => { t.append(t.lastChild, t.firstChild); });
+step("Range.insertNode", two, t => { const f = withScript(t), r = document.createRange(); r.setStart(t, 1); r.insertNode(f); });
+step("Range.surroundContents", two, t => { const r = document.createRange(), e = document.createElement("x-e"); e.id = "w"; calls = []; r.selectNodeContents(t); r.surroundContents(e); });
+
+step("Range.extractContents", two, t => { const r = document.createRange(); r.selectNodeContents(t); r.extractContents(); });
+step("Range.deleteContents", two, t => { const r = document.createRange(); r.selectNodeContents(t); r.deleteContents(); });
+step("Range.cloneContents", two, t => { const r = document.createRange(); r.selectNodeContents(t); r.cloneContents(); });
+
+// ---- one delivery to an observer, with one record ----
+hook = null; observer.disconnect(); root.textContent = "";
+const last = two();
+let deliveries = 0;
+new MutationObserver(records => log(`delivery ${++deliveries}: ${records.map(record).join(" | ")}`)).observe(last, { childList: true, subtree: true });
+last.innerHTML = x("c", "d");
+</script>

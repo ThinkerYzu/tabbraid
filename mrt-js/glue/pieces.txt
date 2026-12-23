@@ -2,7 +2,7 @@
 # and its parameters. Do not edit.
 websocket 921e7176ff628aa8 Event EventTarget MemoryBlobImpl URL arrayFrom bodyAsBytes brand bridge bridgeLostHooks bytesOf calls clockNow currentPageURL define defineOwn eventTask events freshBuffer fromBase64 geckoException global mathMax newBlob objectAssign objectEntries objectGetOwnPropertyDescriptor objectSetPrototypeOf reflectConstruct report requireCheckpointServices resolve toBase64 trustEvent wsRelease
 html-numbers c5143d7b4bd675a4 getAttribute lazyImpls mathMax mathMin numberIsFinite numberIsNaN reflectApply setAttribute
-html-members 66f43be423607eca EP Event FIXED_TYPES HTML_NS arrayFrom attachInternals bodyGet defineOwn deleteAttribute dialogReturn domCreateElement domSetInnerHTML elementInternals eventTask formControlNative global lazyImpls mathFround mathMax missing modalDialogs objectEntries objectFreeze promiseReject reflectApply trustEvent writeAttribute writeAttributeNS
+html-members 770c3e59b5a0d3d7 EP Event FIXED_TYPES HTML_NS arrayFrom attachInternals bodyGet defineOwn deleteAttribute dialogReturn domCreateElement domSetInnerHTML elementInternals eventTask formControlNative global lazyImpls mathFround mathMax missing modalDialogs objectEntries objectFreeze promiseReject reflectApply trustEvent writeAttribute writeAttributeNS
 html-text ae51b8cce1914137 Document HTML_ATTRIBUTE_OWNERS HYPERLINK_PARTS Node Text URL ceReactions lazyImpls nodeBase writeAttribute
 forms-form 2ae2de8939cc89d3 HTMLCollection HTMLFormControlsCollection LIST_FORM_MEMBERS formControlNamed formControls formElements formRadioLists lazyDef listLengthSet listedElementsIn liveList objectCreate reflectApply sameObject
 forms-labels 9894bf977dcedbab labelsOf lazyDef

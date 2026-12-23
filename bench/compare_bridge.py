@@ -243,6 +243,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 about:blank: the frame element's load and the frame's new document
   face-features  form-associated custom elements (GAPS B464): :state() and what it restyles, a label's click,
                 focus(), blur() and activeElement with a shadow root that delegates focus, ElementInternals.shadowRoot
+  reaction-order  custom element reactions when innerHTML and its neighbours (outerHTML, insertAdjacentHTML,
+                setHTMLUnsafe, replaceChildren, textContent) replace custom elements (GAPS B465): the callbacks'
+                order, the tree each one sees, and the mutation records
   form-data     a form's data (GAPS B463): fieldset.elements, new FormData(form) and the formdata event, the bytes
                 the server gets of a binary File from a form, fetch and XMLHttpRequest, an <output> and its form's reset
   form-target   links and forms whose target names a frame (GAPS B462): GET and POST and its encodings, a submit
