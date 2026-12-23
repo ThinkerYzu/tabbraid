@@ -13,7 +13,8 @@
 //! and `required` with no value; the type, pattern, length, range and step checks are not made
 //! (GAPS B27).
 use crate::{Dom, Kind, NodeId, NONE, NS_HTML};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 /// `Dom::form_state` bits, written by bridge.js.
 /// An input in the value mode or a textarea has a dirty value (set by script or typed): its value is
@@ -57,6 +58,41 @@ const OTHER_SANITIZED: [&str; 8] = ["number", "range", "color", "date", "time", 
 /// Input types in the default value mode (bridge.js `DEFAULT_MODE`).
 const DEFAULT_MODE: [&str; 5] = ["hidden", "submit", "image", "reset", "button"];
 
+/// What a radio button's state needs of its group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RadioGroup {
+    pub(crate) required: bool,
+    pub(crate) checked: bool,
+}
+
+/// The radio groups of one tree, by form owner (`NONE` for none) and name.
+#[derive(Default)]
+struct TreeRadioGroups {
+    groups: HashMap<NodeId, HashMap<Box<str>, RadioGroup>>,
+    /// A radio has a `form` attribute, so any element's `id` can decide its form owner.
+    follow_ids: bool,
+}
+
+/// The radio groups of each tree whose radios' states were asked for, by the tree's root, kept until
+/// a change they follow (`Dom::radio_groups_follow_*`).
+///
+/// Finding a group takes a walk of its tree, and a restyle or a script's loop asks for the state of
+/// each radio. Not page state: neither saved nor cloned. The lock is for the threads that style.
+#[derive(Default)]
+pub(crate) struct RadioGroups(Mutex<HashMap<NodeId, TreeRadioGroups>>);
+
+impl Clone for RadioGroups {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl RadioGroups {
+    fn trees(&mut self) -> &mut HashMap<NodeId, TreeRadioGroups> {
+        self.0.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl Dom {
     /// An element's `FORM_*` bits (0 for none).
     pub fn form_state(&self, id: NodeId) -> u16 {
@@ -65,7 +101,11 @@ impl Dom {
 
     /// Replaces the bits of `mask` in an element's `FORM_*` bits with those of `bits`.
     pub fn set_form_state(&mut self, id: NodeId, mask: u16, bits: u16) {
-        let new = (self.form_state(id) & !mask) | (bits & mask & FORM_STATE_ALL);
+        let old = self.form_state(id);
+        let new = (old & !mask) | (bits & mask & FORM_STATE_ALL);
+        if (old ^ new) & (FORM_CHECKED_SET | FORM_CHECKED) != 0 && self.is_radio(id) {
+            self.radio_groups.trees().clear();
+        }
         if new == 0 {
             self.form_state.remove(&id);
         } else {
@@ -162,25 +202,79 @@ impl Dom {
         NONE
     }
 
-    /// The radio buttons of a radio's group (HTML #radio-button-group, as bridge.js finds them):
+    pub(crate) fn is_radio(&self, id: NodeId) -> bool {
+        self.html_tag(id) == Some("input") && self.attr_in(id, 0, "type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+    }
+
+    /// What a radio's state needs of its group (HTML #radio-button-group, as bridge.js finds it):
     /// the radios of its tree with the same non-empty name and the same form owner, itself included.
     /// Only itself when it has no name.
-    pub fn radio_group(&self, id: NodeId) -> Vec<NodeId> {
-        let Some(name) = self.attr_in(id, 0, "name").filter(|n| !n.is_empty()) else {
-            return vec![id];
+    pub(crate) fn radio_group(&self, radio: NodeId) -> RadioGroup {
+        let Some(name) = self.attr_in(radio, 0, "name").filter(|n| !n.is_empty()) else {
+            return RadioGroup { required: self.attr_in(radio, 0, "required").is_some(), checked: self.input_checkedness(radio) };
         };
-        let form = self.form_owner(id);
-        let root = self.tree_root(id);
-        std::iter::once(root)
-            .chain(self.descendants(root))
-            .filter(|&e| {
-                e == id
-                    || (self.html_tag(e) == Some("input")
-                        && self.input_type(e) == "radio"
-                        && self.attr_in(e, 0, "name") == Some(name)
-                        && self.form_owner(e) == form)
-            })
-            .collect()
+        let (form, root) = (self.form_owner(radio), self.tree_root(radio));
+        let mut trees = self.radio_groups.0.lock().unwrap_or_else(|e| e.into_inner());
+        let tree = trees.entry(root).or_insert_with(|| self.find_radio_groups(root));
+        tree.groups.get(&form).and_then(|names| names.get(name)).copied().unwrap_or_default()
+    }
+
+    /// The radio groups of the tree of `root`, in one walk.
+    fn find_radio_groups(&self, root: NodeId) -> TreeRadioGroups {
+        let mut tree = TreeRadioGroups::default();
+        // (the owners of the `form` attributes met: each takes a walk to find)
+        let mut named_owners: HashMap<&str, NodeId> = HashMap::new();
+        for e in std::iter::once(root).chain(self.descendants(root)).filter(|&e| self.is_radio(e)) {
+            let Some(name) = self.attr_in(e, 0, "name").filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let form = match self.attr_in(e, 0, "form") {
+                Some(form_id) => {
+                    tree.follow_ids = true;
+                    *named_owners.entry(form_id).or_insert_with(|| self.form_owner(e))
+                }
+                None => self.form_owner(e),
+            };
+            let names = tree.groups.entry(form).or_default();
+            if !names.contains_key(name) {
+                names.insert(name.into(), RadioGroup::default());
+            }
+            let group = names.get_mut(name).unwrap();
+            group.required |= self.attr_in(e, 0, "required").is_some();
+            group.checked |= self.input_checkedness(e);
+        }
+        tree
+    }
+
+    /// Call before attribute `name` (its local name) of `id` changes: drops the radio groups found if
+    /// they can follow it. Any other attribute keeps them, so that a script that disables each radio
+    /// of a group does not have the tree walked for each (task 619a1).
+    pub(crate) fn radio_groups_follow_attribute(&mut self, id: NodeId, name: &str) {
+        if self.radio_groups.trees().is_empty() {
+            return;
+        }
+        let follows = match name {
+            "type" => self.html_tag(id) == Some("input"),
+            "name" | "form" | "required" | "checked" => self.is_radio(id),
+            "id" => self.radio_groups.trees().values().any(|t| t.follow_ids),
+            _ => false,
+        };
+        if follows {
+            self.radio_groups.trees().clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn radio_groups_are_dropped(&mut self) -> bool {
+        self.radio_groups.trees().is_empty()
+    }
+
+    /// Call when `id` enters or leaves its parent: drops the radio groups found, but for a text or
+    /// comment, which no group follows.
+    pub(crate) fn radio_groups_follow_move(&mut self, id: NodeId) {
+        if !self.radio_groups.trees().is_empty() && !matches!(self.node(id).kind, Kind::Text | Kind::Comment) {
+            self.radio_groups.trees().clear();
+        }
     }
 
     /// An option's nearest select (bridge.js `nearestSelect`, Gecko's IsValidOption): its closest
@@ -406,7 +500,7 @@ impl Dom {
                 let t = self.input_type(id);
                 if t == "radio" {
                     let group = self.radio_group(id);
-                    return group.iter().any(|&r| self.attr_in(r, 0, "required").is_some()) && !group.iter().any(|&r| self.input_checkedness(r));
+                    return group.required && !group.checked;
                 }
                 if self.required_state(id) != Some(true) {
                     return false;
@@ -467,7 +561,7 @@ impl Dom {
                     s.indeterminate = match t.as_str() {
                         "checkbox" => self.form_state(id) & FORM_INDETERMINATE != 0,
                         // Gecko's UpdateIndeterminateState: no radio of its group checked
-                        "radio" => !self.radio_group(id).iter().any(|&r| self.input_checkedness(r)),
+                        "radio" => !self.radio_group(id).checked,
                         _ => false,
                     };
                     // PlaceholderApplies: the single-line text controls and number
@@ -526,13 +620,15 @@ impl Dom {
     /// any). Empty when nothing form-related is involved. A superset: the restyle compares the
     /// states before and after. `wants_options` says of a select whether its options are to be
     /// given too: a caller that has them already leaves them out, so that adding options one by one
-    /// does not list them all each time.
+    /// does not list them all each time. `wants_radios` says the same of the radios of a name in the
+    /// tree of a root: finding them walks the tree.
     pub fn form_state_dependents(
         &self,
         node: NodeId,
         parent: NodeId,
         attr: Option<(&str, Option<&str>)>,
         wants_options: impl Fn(NodeId) -> bool,
+        wants_radios: impl Fn(NodeId, &str) -> bool,
     ) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = Vec::new();
         let mut seen: HashSet<NodeId> = HashSet::new();
@@ -623,7 +719,9 @@ impl Dom {
             }
         }
         // the radios of the groups a radio leaves or joins (by name: a superset of the groups)
-        names.retain(|n| !n.is_empty());
+        names.sort_unstable();
+        names.dedup();
+        names.retain(|n| !n.is_empty() && wants_radios(root, n));
         if !names.is_empty() {
             for d in std::iter::once(root).chain(self.descendants(root)) {
                 if self.html_tag(d) == Some("input") && self.attr_in(d, 0, "name").is_some_and(|n| names.contains(&n)) {

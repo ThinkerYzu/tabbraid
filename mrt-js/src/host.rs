@@ -2701,9 +2701,20 @@ fn form_state_will_change(h: &mut Host, node: NodeId, parent: NodeId, attr: Opti
 ///
 /// Only the first state since the last flush counts, so the others are not worked out: that walks a
 /// select's options, or all of a form, and a script that fills a select changes it once per option.
+/// For the same reason a select's options, and the radio buttons of a name, are listed only once.
 fn record_form_states(h: &mut Host, node: NodeId, parent: NodeId, attr: Option<(&str, Option<&str>)>, except: NodeId, flip: u64) {
     let wants_options = |select: NodeId| h.restyle_log(select).is_some_and(|r| r.wants_select_options(select));
-    let dependents = h.dom.form_state_dependents(node, parent, attr, wants_options);
+    // (the log of the tree the change is in: an inserted node is not in it yet)
+    let place = if parent != NONE { parent } else { node };
+    let radios = std::cell::RefCell::new(Vec::new());
+    let wants_radios = |root: NodeId, name: &str| {
+        let wants = h.restyle_log(place).is_some_and(|r| r.wants_radios(root, name));
+        if wants {
+            radios.borrow_mut().push((root, name.to_string()));
+        }
+        wants
+    };
+    let dependents = h.dom.form_state_dependents(node, parent, attr, wants_options, wants_radios);
     let selects: Vec<NodeId> = dependents.iter().copied().filter(|&e| wants_options(e) && h.dom.tag(e) == "select").collect();
     for e in dependents {
         if e != except && h.restyle_log(e).is_some_and(|r| r.wants_state(e)) {
@@ -2713,6 +2724,9 @@ fn record_form_states(h: &mut Host, node: NodeId, parent: NodeId, attr: Option<(
     }
     for select in selects {
         h.restyle(select, |r, _| r.select_options_recorded(select));
+    }
+    for (root, name) in radios.into_inner() {
+        h.restyle(place, |r, _| r.radios_recorded(root, name));
     }
 }
 

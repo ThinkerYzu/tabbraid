@@ -1329,7 +1329,7 @@ class Evaluate(Service):
     def test_writing_an_attribute_of_each_member(self):
         """An attribute written on each of 2400 members of a live list of the tree, and selectedOptions
         read to its end, well inside one turn (1 s): the time grew with the square of their number, as
-        each write had the list read again (tasks 19c07 and bd194)."""
+        each write had the list read again (tasks 19c07, bd194 and 619a1)."""
         info = self.open()
         options = "<select multiple>${list('option')}</select>"
         for i, (kind, html, members, step) in enumerate([
@@ -1344,6 +1344,10 @@ class Evaluate(Service):
             ("form.elements", "<form>${list('input')}</form>", "root.elements", "e.disabled = true"),
             ("a form's RadioNodeList", "<form>${list('input name=r')}</form>", "root.elements.r", "e.disabled = true"),
             ("form.elements[i]", "<form>${list('input')}</form>", "Array(n).keys()", "root.elements[e].disabled = root.elements.length > e"),
+            ("radio buttons of a name", "<form>${list('input type=radio name=r')}</form>", "root.elements.r", "e.disabled = true"),
+            ("radio buttons of a name, required", "<form>${list('input type=radio name=r')}</form>", "root.elements.r", "e.required = true"),
+            ("radio buttons of a name, checked", "<form>${list('input type=radio name=r')}</form>", "root.elements.r", "e.defaultChecked = true"),
+            ("radio buttons of a name, renamed", "<form>${list('input type=radio name=r')}</form>", "[...root.elements.r]", "e.name = 'q'"),
             ("getElementsByClassName", "<div>${list('i class=a')}</div>", "root.getElementsByClassName('a')", "e.title = 'a'"),
             ("getElementsByName", "<div>${list('i name=each')}</div>", "document.getElementsByName('each')", "e.title = 'a'"),
             ("links", "<div>${list('a href=#a')}</div>", "document.links", "e.target = 'a'"),

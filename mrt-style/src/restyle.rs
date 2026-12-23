@@ -63,6 +63,9 @@ pub struct RestyleRecorder {
     /// The selects whose options' old states were all recorded since the last style build
     /// (`select_options_recorded`).
     recorded_selects: HashSet<NodeId>,
+    /// The names, each with its tree's root, whose radio buttons' old states were all recorded since
+    /// the last style build (`radios_recorded`).
+    recorded_radios: HashMap<NodeId, HashSet<String>>,
     /// RestyleManager::mRestyledAsWholeContainer.
     restyled_as_whole_container: HashSet<NodeId>,
 }
@@ -78,6 +81,7 @@ impl RestyleRecorder {
         self.ops.clear();
         self.snapshots.clear();
         self.recorded_selects.clear();
+        self.recorded_radios.clear();
         self.restyled_as_whole_container.clear();
     }
 
@@ -90,6 +94,7 @@ impl RestyleRecorder {
     pub fn take_ops(&mut self) -> Vec<RestyleOp> {
         self.snapshots.clear();
         self.recorded_selects.clear();
+        self.recorded_radios.clear();
         self.restyled_as_whole_container.clear();
         std::mem::take(&mut self.ops)
     }
@@ -102,6 +107,7 @@ impl RestyleRecorder {
             self.ops.clear();
             self.snapshots.clear();
             self.recorded_selects.clear();
+            self.recorded_radios.clear();
             self.ops.push(RestyleOp::Everything);
             return;
         }
@@ -495,6 +501,21 @@ impl RestyleRecorder {
     /// Call once the old states of all of `select`'s options were given to `state_will_change`.
     pub fn select_options_recorded(&mut self, select: NodeId) {
         self.recorded_selects.insert(select);
+    }
+
+    /// Whether a change that the radio groups of `name` follow, in the tree of `root`, needs the old
+    /// states of the radios of that name recorded.
+    ///
+    /// Once is enough, as for a select's options: a radio that gets the name or enters the tree since
+    /// then either has no style data, or was recorded itself at that change.
+    pub fn wants_radios(&self, root: NodeId, name: &str) -> bool {
+        !self.is_everything() && !self.recorded_radios.get(&root).is_some_and(|names| names.contains(name))
+    }
+
+    /// Call once the old states of all radios of `name` in the tree of `root` were given to
+    /// `state_will_change`.
+    pub fn radios_recorded(&mut self, root: NodeId, name: String) {
+        self.recorded_radios.entry(root).or_default().insert(name);
     }
 
     /// Call after a shadow root was attached to `host`: its children leave the flattened tree unless

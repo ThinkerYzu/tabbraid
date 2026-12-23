@@ -384,6 +384,8 @@ pub struct Dom {
     /// contents of the document's `<template>`s, made the first time one needs it. An owner is its
     /// own owner, so nested templates' contents stay in it. Kept through hibernation.
     pub template_owners: HashMap<NodeId, NodeId>,
+    /// The radio groups found (forms.rs), until a change they follow. Not saved.
+    pub(crate) radio_groups: RadioGroups,
 }
 
 /// A change a script made to a sheet's rules through the CSSOM, kept as the script gave it: replayed
@@ -554,6 +556,7 @@ impl Dom {
             document_encodings: HashMap::new(),
             document_content_types: HashMap::new(),
             template_owners: HashMap::new(),
+            radio_groups: RadioGroups::default(),
         }
     }
 
@@ -926,6 +929,7 @@ impl Dom {
         if parent == NONE {
             return;
         }
+        self.radio_groups_follow_move(id);
         if prev != NONE {
             self.nodes[prev as usize].next_sibling = next;
         } else {
@@ -944,6 +948,7 @@ impl Dom {
 
     pub(crate) fn append(&mut self, child: NodeId, parent: NodeId) {
         self.detach(child);
+        self.radio_groups_follow_move(child);
         let last = self.node(parent).last_child;
         {
             let c = &mut self.nodes[child as usize];
@@ -961,6 +966,7 @@ impl Dom {
     /// Put `child` just before `before`, which must have a parent.
     pub(crate) fn insert_before(&mut self, child: NodeId, before: NodeId) {
         self.detach(child);
+        self.radio_groups_follow_move(child);
         let parent = self.node(before).parent;
         let prev = self.node(before).prev_sibling;
         {
@@ -1728,6 +1734,7 @@ impl Dom {
     /// (`namespace_number`), and nothing changes.
     pub fn set_attribute_ns(&mut self, id: NodeId, namespace: &str, prefix: Option<&str>, local: &str, value: &str) -> bool {
         let Some(ns) = self.namespace_number(namespace) else { return false };
+        self.radio_groups_follow_attribute(id, local);
         let off = self.text.len() as u32;
         self.text.extend_from_slice(value.as_bytes());
         if let Some(i) = self.find_attr_ns(id, ns, local) {
@@ -1747,6 +1754,7 @@ impl Dom {
         let i = self.find_attr_ns(id, ns, local)?;
         let name = self.attr_qualified_name(&self.attrs[i]).into_owned();
         let end = (self.node(id).data + self.node(id).len) as usize;
+        self.radio_groups_follow_attribute(id, local);
         self.attrs.copy_within(i + 1..end, i);
         self.nodes[id as usize].len -= 1;
         Some(name)
@@ -2156,6 +2164,7 @@ impl Dom {
     /// end of the element's list (moving the list to the end of `attrs` when another element's
     /// attributes follow it).
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
+        self.radio_groups_follow_attribute(id, name);
         let off = self.text.len() as u32;
         self.text.extend_from_slice(value.as_bytes());
         // an existing attribute of that qualified name keeps its namespace (Element::SetAttribute)
@@ -2173,6 +2182,7 @@ impl Dom {
         let n = *self.node(id);
         let end = (n.data + n.len) as usize;
         if let Some(i) = self.find_attr_by_qualified_name(id, name) {
+            self.radio_groups_follow_attribute(id, name);
             self.attrs.copy_within(i + 1..end, i);
             self.nodes[id as usize].len -= 1;
         }
@@ -2671,7 +2681,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, image_states, document_encodings, document_content_types, template_owners })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, image_states, document_encodings, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -3461,10 +3471,65 @@ mod tests {
             v.sort();
             v
         };
-        assert_eq!(sorted(d.form_state_dependents(fresh, s, None, |_| true)), sorted(vec![fresh, s, a, b, f]));
-        assert_eq!(sorted(d.form_state_dependents(fresh, s, None, |_| false)), sorted(vec![fresh, s, f]));
+        assert_eq!(sorted(d.form_state_dependents(fresh, s, None, |_| true, |_, _| true)), sorted(vec![fresh, s, a, b, f]));
+        assert_eq!(sorted(d.form_state_dependents(fresh, s, None, |_| false, |_, _| true)), sorted(vec![fresh, s, f]));
         // the option that leaves is always given: it may be put into another select
-        assert_eq!(sorted(d.form_state_dependents(a, s, None, |_| false)), sorted(vec![a, s, f]));
+        assert_eq!(sorted(d.form_state_dependents(a, s, None, |_| false, |_, _| true)), sorted(vec![a, s, f]));
+    }
+
+    /// After any run of changes, a radio's state from the groups kept is that from groups found anew.
+    #[test]
+    fn radio_groups_kept_agree() {
+        let mut d = Dom::parse("<!doctype html><body><form id=f><p></p></form><form id=g></form><div></div></body>");
+        let mut seed = 7u32;
+        let mut rand = move |n: usize| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let mut places = vec![by_id(&d, "f"), by_id(&d, "g"), body(&d), d.create_element("div")];
+        let p = d.node(places[0]).first_child;
+        places.push(p);
+        let radios: Vec<NodeId> = (0..12)
+            .map(|_| {
+                let e = d.create_element("input");
+                d.set_attribute(e, "type", "radio");
+                e
+            })
+            .collect();
+        let values = [("type", "Radio"), ("type", "text"), ("name", "a"), ("name", "b"), ("name", ""), ("form", "f"), ("form", "g"), ("required", ""), ("checked", ""), ("disabled", ""), ("id", "g")];
+        let (mut missing, mut checked) = (0, 0);
+        for step in 0..6000 {
+            let e = radios[rand(radios.len())];
+            let (name, value) = values[rand(values.len())];
+            match rand(9) {
+                0 | 1 => d.append(e, places[rand(places.len())]),
+                2 => d.detach(e),
+                3 => d.remove_attribute(e, name),
+                4 => drop(d.remove_attribute_ns(e, "", name)),
+                5 => assert!(d.set_attribute_ns(e, "", None, name, value)),
+                6 => d.set_form_state(e, FORM_CHECKED_SET | FORM_CHECKED, [0, FORM_CHECKED_SET, FORM_CHECKED_SET | FORM_CHECKED][rand(3)]),
+                7 if rand(4) == 0 => d.set_attribute(places[rand(2)], "id", ["f", "g", "x"][rand(3)]),
+                7 if rand(4) == 0 => d.append(p, places[rand(4)]),
+                _ => d.set_attribute(e, name, value),
+            }
+            let fresh = d.clone();
+            for &r in &radios {
+                assert_eq!(d.form_selector_state(r), fresh.form_selector_state(r), "step {step}");
+                assert_eq!(d.value_missing(r), fresh.value_missing(r), "step {step}");
+                missing += d.value_missing(r) as u32;
+                checked += (d.is_radio(r) && d.radio_group(r).checked) as u32;
+            }
+        }
+        assert!(missing > 1000 && checked > 1000, "{missing} {checked}");
+        // an attribute that no group follows keeps them
+        d.form_selector_state(radios[0]);
+        d.set_attribute(radios[0], "name", "a");
+        d.set_attribute(radios[0], "type", "radio");
+        d.form_selector_state(radios[0]);
+        d.set_attribute(radios[0], "disabled", "");
+        assert!(!d.radio_groups_are_dropped());
+        d.set_attribute(radios[0], "required", "");
+        assert!(d.radio_groups_are_dropped());
     }
 
     #[test]
@@ -3514,7 +3579,7 @@ mod tests {
         assert_eq!((st(&d, t).valid, st(&d, fs).valid), (None, Some(true)));
         // the elements a change can alter: an attribute of a radio reaches its group and form; an
         // insertion under the fieldset its fieldset and form; a text change in the page nothing
-        let deps = d.form_state_dependents(r1, f, Some(("checked", Some(""))), |_| true);
+        let deps = d.form_state_dependents(r1, f, Some(("checked", Some(""))), |_| true, |_, _| true);
         assert!([r1, r2, f].iter().all(|e| deps.contains(e)));
         // only a change that a radio group's state follows, of an input that is or becomes a radio, reaches
         // the others of its name (task bd194)
@@ -3523,25 +3588,25 @@ mod tests {
             (r1, ("", None), true), (r1, ("disabled", Some("")), false), (r1, ("title", Some("a")), false),
             (t, ("type", Some("RADIO")), false), (t, ("name", Some("r")), false),
         ] {
-            let deps = d.form_state_dependents(e, d.node(e).parent, Some(attr), |_| true);
+            let deps = d.form_state_dependents(e, d.node(e).parent, Some(attr), |_| true, |_, _| true);
             assert_eq!(deps.contains(&r2), reaches, "{attr:?}");
         }
         d.set_attribute(t, "name", "r");
-        assert!(d.form_state_dependents(t, fs, Some(("type", Some("RADIO"))), |_| true).contains(&r2));
-        assert!(!d.form_state_dependents(t, fs, Some(("required", None)), |_| true).contains(&r2));
-        assert!(d.form_state_dependents(f, body(&d), Some(("id", None)), |_| true).contains(&id(&d, "o")));
+        assert!(d.form_state_dependents(t, fs, Some(("type", Some("RADIO"))), |_| true, |_, _| true).contains(&r2));
+        assert!(!d.form_state_dependents(t, fs, Some(("required", None)), |_| true, |_, _| true).contains(&r2));
+        assert!(d.form_state_dependents(f, body(&d), Some(("id", None)), |_| true, |_, _| true).contains(&id(&d, "o")));
         // the form that a new form attribute names gets the control
         let other = d.create_element("form");
         d.set_attribute(other, "id", "g");
         let end = body(&d);
         d.insert_child(end, other, NONE);
-        assert!(d.form_state_dependents(t, fs, Some(("form", Some("g"))), |_| true).contains(&other));
+        assert!(d.form_state_dependents(t, fs, Some(("form", Some("g"))), |_| true, |_, _| true).contains(&other));
         let fresh = d.create_element("input");
-        let deps = d.form_state_dependents(fresh, fs, None, |_| true);
+        let deps = d.form_state_dependents(fresh, fs, None, |_| true, |_, _| true);
         assert!(deps.contains(&fs) && deps.contains(&f) && deps.contains(&fresh));
         let text = d.create_text("x");
-        assert!(d.form_state_dependents(text, body(&d), None, |_| true).is_empty());
-        assert!(d.form_state_dependents(text, ta, None, |_| true).contains(&ta));
+        assert!(d.form_state_dependents(text, body(&d), None, |_| true, |_, _| true).is_empty());
+        assert!(d.form_state_dependents(text, ta, None, |_| true, |_, _| true).contains(&ta));
         // saved with the page; a bit outside FORM_STATE_ALL is refused
         let back = Dom::from_bytes(&d.to_bytes()).expect("restores");
         assert_eq!(back.form_state, d.form_state);
