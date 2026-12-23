@@ -42,7 +42,7 @@ VIEWER_BROWSER=1 FIREFOX_BIN=/path/to/firefox PYTHONPATH=~/.local/share/mini-run
   xvfb-run -a <browser python> bench/test_mcp.py Viewer
 ```
 
-`bench/test_mcp.py Stdio` runs the stdio cases without a browser. It checks both protocol versions, page control, the loopback viewer, and cleanup on stdin EOF. The two tab subscription tests drive a delayed `window.open()` through the renderer input path, read the ready child's viewer URL over MCP and verify an update when the child closes.
+`bench/test_mcp.py Stdio` runs the stdio cases without a browser. It checks both protocol versions, page control, the loopback viewer, and cleanup on stdin EOF. The two tab subscription tests drive a delayed `window.open()` through the renderer input path, read the ready child's viewer URL over MCP and verify an update when the child closes. `test_lone_surrogates` opens a page whose text, title, console message, script result and thrown error each hold a lone surrogate, and checks that every reply arrives with U+FFFD in its place and the service keeps answering; `Headless` runs it over HTTP in both protocol modes.
 
 Set `MRT_TEST_WHEEL=/absolute/path/to/viewer.whl` when running `bench/test_mcp.py Stdio` to launch the installed command through `uvx` from a temporary directory. `Stdio.test_frame_policy_flags` opens a page with both `--frame-ad-rules` and `--frame-policy-script` enabled, so it also checks that the wheel includes both policy loaders. [Create a wheel](build.md#build-a-viewer-wheel-for-uvx) · [Release test suite](build.md#release-test-suite)
 

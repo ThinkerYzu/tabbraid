@@ -74,6 +74,14 @@ document.getElementById('open').addEventListener('click', () => {
   setTimeout(openWhenReleased, 25);
 });
 </script>""",
+    # strings with half of a surrogate pair, which UTF-8 cannot encode, beside a whole pair
+    "surrogate.html": r"""<!doctype html><title>t</title><p id=p></p><button id=b>b</button>
+<script>
+p.textContent = 'text \ud800 \ud83d\ude00';
+document.title = 'title \udc00 end';
+console.error('console \ud800');
+</script>""",
+    "whole.html": r"""<!doctype html><title>whole</title><p id=p></p><script>p.textContent = 'text \ud83d\ude00';</script>""",
 }
 
 
@@ -286,6 +294,53 @@ class Service(unittest.TestCase):
             while await on_change(subscription):
                 pass
 
+    async def lone_surrogate_flow(self, client):
+        """Each reply with a lone surrogate from the page arrives with U+FFFD in its place, and the
+        next call still works."""
+        async def open_page(name):
+            opened = await self.ok(client, "runtime.open", url=self.base + name, operation_id=self.op())
+            rid = opened["runtime_id"]
+            return rid, (await self.frames(client, rid, count=1))["main"]["document_id"]
+
+        async def text(rid, doc):
+            page = await self.ok(client, "page.read", runtime_id=rid, document_id=doc)
+            return page["title"], " ".join(item["text"] for item in page["items"] if item["type"] == "text")
+
+        # a control: a whole pair is one character and is left alone
+        rid, doc = await open_page("whole.html")
+        self.assertEqual(await text(rid, doc), ("whole", "text \U0001f600"))
+        self.assertEqual(await self.value_of(client, rid, doc, "() => p.textContent"), "text \U0001f600")
+        await self.ok(client, "runtime.close", runtime_id=rid, operation_id=self.op())
+
+        rid, doc = await open_page("surrogate.html")
+        title, body = await text(rid, doc)
+        self.assertEqual(title, "title \ufffd end")
+        self.assertIn("text \ufffd \U0001f600", body)
+        self.assertEqual((await self.frames(client, rid, count=1))["main"]["state"]["title"], "title \ufffd end")
+        records = await self.ok(client, "page.diagnostics", runtime_id=rid)
+        self.assertIn("console \ufffd", [entry.get("message") for entry in records["entries"]])
+
+        # a result, its key and its JSON text; then the same outcome read back
+        page, status_id = {"runtime_id": rid, "document_id": doc}, self.op("surrogate")
+        out = await client.call_tool("page.evaluate", {**page, "operation_id": status_id,
+                                                       "script": r"() => ({text: p.textContent, ['key \udc00']: ['\ude00\ud83d']})"})
+        self.assertFalse(out.is_error, out)
+        value = {"text": "text \ufffd \U0001f600", "key \ufffd": ["\ufffd\ufffd"]}
+        self.assertEqual(out.structured_content["result"]["value"], value)
+        self.assertEqual(json.loads(out.content[0].text), out.structured_content)
+        status = await self.ok(client, "operation.status", operation_id=status_id)
+        self.assertEqual(status["result"]["value"], value)
+
+        error = await self.fails(client, "page.evaluate", "script_error", **page, operation_id=self.op(),
+                                 script=r"() => { throw new Error('thrown \ud800'); }")
+        self.assertEqual(error["error"]["message"], "Error: thrown \ufffd")
+
+        # the page's own strings are as it made them
+        self.assertEqual(await self.value_of(client, rid, doc, "() => [p.textContent.charCodeAt(5), document.title.charCodeAt(6)]"),
+                         [0xd800, 0xdc00])
+        await self.ok(client, "page.click", **page, target={"selector": "#b"}, operation_id=self.op())
+        await self.ok(client, "runtime.close", runtime_id=rid, operation_id=self.op())
+
 
 class Stdio(Service):
     """Launch stdio the way an MCP host does, and verify cleanup without a browser."""
@@ -387,6 +442,14 @@ class Stdio(Service):
 
         self.run_async(flow(), timeout=40)
 
+    def test_lone_surrogates(self):
+        async def flow():
+            with (self.root / "stderr.log").open("w") as stderr:
+                async with Client(stdio_client(self.parameters(), errlog=stderr), mode="2026-07-28") as client:
+                    await self.lone_surrogate_flow(client)
+
+        self.run_async(flow(), timeout=60)
+
     @contextmanager
     def launch(self, *args):
         params = self.parameters(*args)
@@ -439,6 +502,21 @@ class Headless(Service):
                 await self.window_subscription_flow(client)
 
         self.run_async(flow(), timeout=40)
+
+    def lone_surrogates(self, mode):
+        self.start()
+
+        async def flow():
+            async with self.client(mode) as client:
+                await self.lone_surrogate_flow(client)
+
+        self.run_async(flow(), timeout=60)
+
+    def test_lone_surrogates(self):
+        self.lone_surrogates("2026-07-28")
+
+    def test_lone_surrogates_legacy(self):
+        self.lone_surrogates("legacy")
 
     def test_access_policy(self):
         self.start()

@@ -299,6 +299,8 @@ A successful call returns the outcome as `structuredContent`, with the same JSON
 
 `execution_state` says whether any of the operation ran: `not_started`, `started` (it may have changed the page), `unknown`, or `runtime_terminated` (the runtime was killed; its page state is gone). Codes include `invalid_request`, `operation_conflict`, `clear_incomplete`, `runtime_not_found`, `runtime_exists`, `frame_not_found`, `stale_document`, `document_changed`, `target_not_found`, `ambiguous_target`, `target_not_visible`, `target_obscured`, `unsupported_value`, `result_too_large`, `script_error`, `stale_node`, `stale_cursor`, `focus_lost`, `deadline_exceeded`, `cancelled`, `queue_full`, `navigation_failed`, `navigation_refused`, `no_history_entry`, `runtime_exited` and `execution_unknown`. Wrong credentials, hosts and malformed protocol messages are HTTP or protocol errors, not tool results.
 
+A JavaScript string can hold half of a surrogate pair (`'\ud800'`), which UTF-8 cannot encode. In every tool's result or error, each such half arrives as U+FFFD (�). The page keeps its own string. To get the exact code units, return them as numbers from `page.evaluate`, for example with `charCodeAt`.
+
 ### Page diagnostics
 
 `page.diagnostics` takes `runtime_id` and optionally `cursor` and `limit` (1 to 100, default 100). Each call first collects what the page's documents and the service recorded since the last call, then returns the records after `cursor`. Start with `cursor` 0 and pass each answer's `next_cursor` to the next call; `has_more` says another page is ready now.

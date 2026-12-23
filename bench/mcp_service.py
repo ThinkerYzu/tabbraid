@@ -384,8 +384,17 @@ class ToolServer:
     @staticmethod
     def result(value, error):
         """A CallToolResult: `value` as structured content and as JSON text, the text dropped to a
-        note when both would pass MAX_RESPONSE"""
+        note when both would pass MAX_RESPONSE. A lone surrogate in it, which a page's strings can
+        hold and UTF-8 cannot, becomes U+FFFD; `value` itself is not changed."""
         text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+        try:
+            text.encode()
+        except UnicodeEncodeError:
+            # Every tool's reply passes here, so no transport meets a string it cannot encode: the
+            # SDK's stdio writer would end the service. Through UTF-16, two halves that meet
+            # become their character.
+            text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+            value = json.loads(text)
         if 2 * len(text) > MAX_RESPONSE:
             text = json.dumps({"note": "the value is in structuredContent only (too large to repeat as text)"})
         return types.CallToolResult(content=[types.TextContent(type="text", text=text)], structured_content=value,
