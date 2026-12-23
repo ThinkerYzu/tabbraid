@@ -560,6 +560,17 @@ static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleStr
       return ThrowTypeError(cx, "%s: 'dataTransfer' member of DragEventInit is not an object.", what);
     }
   }
+  // (FormDataEventInit's formData is required)
+  if (i == IFACE_FormDataEvent) {
+    if (!InitMember(cx, init, "formData", &v)) return false;
+    if (v.isUndefined()) return ThrowTypeError(cx, "%s: Missing required 'formData' member of FormDataEventInit.", what);
+    if (!v.isObject()) return ThrowTypeError(cx, "%s: 'formData' member of FormDataEventInit is not an object.", what);
+    JS::RootedValueArray<1> arg(cx);
+    arg[0].set(v);
+    JS::RootedValue yes(cx);
+    if (!CallMrtHook(cx, "isFormData", arg, &yes)) return false;
+    if (!yes.isTrue()) return ThrowTypeError(cx, "%s: 'formData' member of FormDataEventInit does not implement interface FormData.", what);
+  }
   JS::RootedValueVector special(cx);
   if (i == IFACE_DeviceOrientationEvent &&
       !OrientationFields(cx, init, [&](const char* m) { return std::string(what) + ": '" + m + "' member of DeviceOrientationEventInit"; },
@@ -1339,6 +1350,7 @@ static const EventMember kInputEventMembers[] = {EV_FIELD("data", D_NULL), EV_FI
                                                  EV_FIELD("isComposing", D_FALSE),
                                                  EV_FN("getTargetRanges", InputEvent_getTargetRanges, 0, 0), EV_END};
 static const EventMember kSubmitEventMembers[] = {EV_FIELD("submitter", D_ZERO), EV_END};
+static const EventMember kFormDataEventMembers[] = {EV_FIELD("formData", D_NULL), EV_END};
 static const EventMember kPromiseRejectionEventMembers[] = {EV_FIELD("promise", D_ZERO), EV_FIELD("reason", D_EMPTY), EV_END};
 static const EventMember kTrackEventMembers[] = {EV_FIELD("track", D_NULL), EV_END};
 static const EventMember kAnimationPlaybackEventMembers[] = {EV_FIELD("currentTime", D_NULL), EV_FIELD("timelineTime", D_NULL), EV_END};

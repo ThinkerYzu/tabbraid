@@ -806,7 +806,9 @@
   // that sent it (Google's click handlers send several) does not wait for the transfer.
   navigator.sendBeacon = (url, data) => {
     try {
-      const request = { url: resolve(url, pageURL.href), method: "POST", body: data == null ? null : String(data), noBody: true };
+      const form = formDataBody(data);
+      const request = { url: resolve(url, pageURL.href), method: "POST", body: data == null || form ? null : String(data), noBody: true,
+        ...(form ? { bodyBase64: toBase64(form.bytes), headers: [["content-type", form.contentType]] } : {}) };
       if (env.fetchAsync) request.call = "start";
       const r = bridge("fetch", request);
       if (r && r.job) receiveResponse(r).catch(() => {});
@@ -1297,6 +1299,9 @@
     const impl = blobImplOf(body);
     if (impl && impl.contentType) headers.set("content-type", impl.contentType);
   };
+  // A FormData as a body (FormData::GetSendInfo): its multipart bytes and their content type; null
+  // for anything else
+  const formDataBody = body => (body !== null && typeof body === "object" && implementsInterface(body, "FormData") ? multipartBody(body._list) : null);
   // a body's bytes (a Request's or a Response's), and a Blob of them typed by the content type
   const bodyBlob = (bytes, headers) => createBlob(new MemoryBlobImpl(bytes, makeValidBlobType(headers.get("content-type") || "")));
   const fromBase64 = s => { const bin = atob(s), b = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i); return b; };
@@ -1383,12 +1388,15 @@
         this._fromStream = true;
         body = null;
       }
+      const form = formDataBody(body);
+      if (form) body = form.bytes;
       this._body = init.bodyBase64 != null ? fromBase64(init.bodyBase64) : body == null ? "" : bytesOf(body, "Response constructor: Argument 1") || bodyText(body);
       // (task 33941) a null body: reading it leaves bodyUsed false, as Gecko's (no stream to disturb)
       this._nullBody = body == null && !this._fromStream && init.bodyBase64 == null;
       this.status = init.status === undefined ? 200 : init.status;
       this.statusText = init.statusText || "";
       this.headers = new Headers(init.headers);
+      if (form && !this.headers.has("content-type")) this.headers.set("content-type", form.contentType);
       setBlobContentType(this.headers, body, init.type === undefined);
       this.url = init.url || "";
       this.redirected = !!init.redirected;
@@ -1483,6 +1491,11 @@
       // Request's constructor (MSG_ONLY_IF_CACHED_WITHOUT_SAME_ORIGIN)
       if (this.#request.cache === "only-if-cached" && this.#request.mode !== "same-origin")
         throw new TypeError(`Request constructor: Request mode '${this.#request.mode}' was used, but request cache mode 'only-if-cached' can only be used with request mode 'same-origin'.`);
+      const form = formDataBody(this.#request.body);
+      if (form) {
+        this.#request.body = form.bytes;
+        if (!this.#request.headers.has("content-type")) this.#request.headers.set("content-type", form.contentType);
+      }
       setBlobContentType(this.#request.headers, this.#request.body);
       // a blob: URL's revoked flag, taken when it is parsed (BlobURLProtocolHandler::CreateNewURI)
       if (isBlobURL(this.#request.url)) this.#request.blobLive = inputReq ? inputReq.blobLive : __mrtBlobURL(3, this.#request.url);
@@ -1530,11 +1543,11 @@
   };
   const isBlobURL = url => /^blob:/i.test(url);
   function forward(url, method, headers, body, credentials, options = {}) {
-    const bytes = bytesOf(body);
+    const form = formDataBody(body), bytes = form ? form.bytes : bytesOf(body);
     const sent = bytes ? { body: null, bodyBase64: toBase64(bytes) } : { body: bodyText(body) };
-    // BodyExtractor's type for URLSearchParams, when the page set none
-    const typed = body instanceof URLSearchParams && !headers.has("content-type")
-      ? [["content-type", "application/x-www-form-urlencoded;charset=UTF-8"]] : [];
+    // BodyExtractor's type for URLSearchParams and FormData, when the page set none
+    const type = form ? form.contentType : body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : null;
+    const typed = type !== null && !headers.has("content-type") ? [["content-type", type]] : [];
     const request = objectAssign({ url, method, headers: [...headers, ...typed], credentials }, sent, options);
     if (options.async && env.fetchAsync) request.call = "start";
     return bridge("fetch", request);
@@ -4626,6 +4639,7 @@
     }
     if (!Object.prototype.hasOwnProperty.call(FP, "acceptCharset")) nativeReflect(FP, "acceptCharset", ["string", "accept-charset"]);
     lazyMember(FP, "length", "getter", 0, LAZY_FORM);
+    lazyMember(HTMLFieldSetElement.prototype, "elements", "getter", 0, LAZY_FORM);
     lazyPieces[LAZY_FORM] = () => {
       // @PIECE forms-form
       lazyDef("HTMLFormElement", "elements", function () {
@@ -4638,6 +4652,12 @@
         });
       });
       lazyDef("HTMLFormElement", "length", function () { return reflectApply(formElements, this, []).length; });
+      // (HTMLFieldSetElement::Elements: every listed element in it, image inputs and other forms'
+      // controls too)
+      lazyDef("HTMLFieldSetElement", "elements", function () {
+        const set = this;
+        return sameObject(set, "elements", () => liveList(HTMLCollection, () => listedElementsIn(set), { depends: LIST_FORM_MEMBERS }));
+      });
       // @END forms-form
     };
     // The form's named getter (HTMLFormElement::NamedGetter, HTML #the-form-element's supported
@@ -5440,10 +5460,10 @@
   const eventInterfaces = { __proto__: null, Event, CustomEvent };
   for (const name of ["UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "MessageEvent", "CloseEvent",
     "ErrorEvent", "PopStateEvent", "StorageEvent", "ProgressEvent", "PageTransitionEvent", "HashChangeEvent", "AnimationEvent", "TransitionEvent",
-    "WheelEvent", "DragEvent", "TouchEvent", "InputEvent", "SubmitEvent", "PromiseRejectionEvent", "TrackEvent", "AnimationPlaybackEvent",
+    "WheelEvent", "DragEvent", "TouchEvent", "InputEvent", "SubmitEvent", "FormDataEvent", "PromiseRejectionEvent", "TrackEvent", "AnimationPlaybackEvent",
     "ToggleEvent", "SecurityPolicyViolationEvent"]) {
     if (name === "TouchEvent" && !touchEnabled) continue;
-    if (name === "DragEvent" && isWorker) continue;
+    if ((name === "DragEvent" || name === "FormDataEvent") && isWorker) continue;
     const C = eventInterfaces[name] = global.__mrt.nativeInterface(name);
     if (name === "TransitionEvent" || name === "AnimationEvent") global.__mrt.setAnimationEventPrototype(name, C.prototype);
   }
@@ -6048,6 +6068,27 @@
     LZ(HTMLTextAreaElement.prototype, "defaultValue", "accessor");
     LZ(HTMLTextAreaElement.prototype, "value", "accessor");
     LZ(HTMLTextAreaElement.prototype, "textLength", "getter");
+    // HTMLOutputElement's value and defaultValue: its value is its text. The default value is its text
+    // too until script sets the value; it is kept here from then until a reset (Gecko's
+    // mValueModeFlag eModeValue and mDefaultValue), so its reflector is kept too: a collected one
+    // would take the entry with it.
+    const outputDefaults = new WeakMap();
+    // nsContentUtils::SetNodeTextContent with aTryReuse: the first text child is kept and changed
+    const setOutputText = (el, v) => {
+      const isText = n => n.nodeType === 3 || n.nodeType === 4;
+      if (v !== "") {
+        while (el.firstChild && !isText(el.firstChild)) el.removeChild(el.firstChild);
+        const text = el.firstChild;
+        if (text) {
+          text.data = v;
+          while (el.lastChild && el.lastChild !== text) el.removeChild(el.lastChild);
+          return;
+        }
+      }
+      reflectApply(domTextContent.set, el, [v]);
+    };
+    LZ(HTMLOutputElement.prototype, "defaultValue", "accessor");
+    LZ(HTMLOutputElement.prototype, "value", "accessor");
     lazyPieces[LAZY_TEXTAREA] = () => {
       // @PIECE forms-textarea
       const def = lazyDef, defM = lazyDefM;
@@ -6061,6 +6102,16 @@
             textValueSet(this, old);
           });
       def("HTMLTextAreaElement", "textLength", function () { return this.value.length; });
+      def("HTMLOutputElement", "defaultValue", function () { return outputDefaults.has(this) ? outputDefaults.get(this) : this.textContent; }, ceReactions(function (v) {
+            v = `${v}`;
+            if (outputDefaults.has(this)) outputDefaults.set(this, v);
+            else setOutputText(this, v);
+          }));
+      def("HTMLOutputElement", "value", function () { return this.textContent; }, ceReactions(function (v) {
+            v = `${v}`;
+            if (!outputDefaults.has(this)) { outputDefaults.set(this, this.textContent); formControlNative(5, this); }
+            setOutputText(this, v);
+          }));
       // @END forms-textarea
     };
     controlResets.textarea = el => {
@@ -6068,6 +6119,11 @@
       textareaValues.delete(el);
       setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, 0);
       textValueSet(el, old);
+    };
+    controlResets.output = el => {
+      const value = outputDefaults.has(el) ? outputDefaults.get(el) : el.textContent;
+      outputDefaults.delete(el);
+      setOutputText(el, value);
     };
   }
   // A text control's selection (B214: Instagram's search box calls select() as it opens, and the
@@ -8736,7 +8792,8 @@
     input.unhandled.push(why + " " + url);
     try { bridge("navigate", { url, refused: why }); } catch (e) {}
   }
-  // navigate(): `opts` {replace, reload, traverse, method, body, contentType, target, noReferrer,
+  // navigate(): `opts` {replace, reload, traverse, method, body, bodyBase64 (a body of
+  // bytes, in place of `body`), contentType, target, noReferrer,
   // referrerPolicy, user, link, location, activated, form} (link: from a hyperlink, whose bad URL is
   // ignored, not thrown; location: a Location member's, whose caller had user activation if
   // `activated`, this window's own when it is not given; form: a form's submission)
@@ -8822,7 +8879,7 @@
       return;
     }
     navigation.pending = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, traverse: opts.traverse,
-      method: opts.method || "GET", body: opts.body, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
+      method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
       referrerPolicy: opts.referrerPolicy || "", user: !!opts.user || navigation.input > 0,
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}) };
     if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
@@ -8834,7 +8891,7 @@
   const navigationInitiator = opts => ({ ctx: bridgeContext, origin: global.origin, referrer: opts.noReferrer ? "" : referrerURL(),
     referrerPolicy: opts.referrerPolicy || "", metaReferrer: docMetaReferrer() });
   // what a frame's document request carries besides its URL (loadFrame's `request`)
-  const frameRequest = (opts, initiator) => ({ method: opts.method || "GET", body: opts.body ?? null,
+  const frameRequest = (opts, initiator) => ({ method: opts.method || "GET", body: opts.body ?? null, bodyBase64: opts.bodyBase64,
     headers: opts.contentType ? [["content-type", opts.contentType]] : [], user: !!opts.user || navigation.input > 0, initiator });
   // The frame a target name means for this window, or null: Gecko's
   // WindowGlobalChild::FindBrowsingContextWithName, first below this window, then each ancestor and
@@ -8876,7 +8933,7 @@
     // the parent's load waits from now on, as for the docshell's load (the load itself starts in a task)
     const unblock = el ? mrt.blockOnload("frame " + url.href) : null;
     if (window) {
-      window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, contentType: opts.contentType, user: !!opts.user || navigation.input > 0,
+      window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, user: !!opts.user || navigation.input > 0,
         initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
       if (unblock) global.__mrt.queueTask(unblock);
     } else {
@@ -9067,6 +9124,13 @@
     return found.filter(c => formOwner(c) === form);
   }
   const elementMatches = isWorker ? null : Element.prototype.matches;
+  // The listed elements (HTML's; Gecko's nsIFormControl) below `el`, in tree order
+  const LISTED_ELEMENTS = "button, fieldset, input, object, output, select, textarea";
+  function listedElementsIn(el) {
+    const custom = hasCustomControls();
+    return arrayFrom(reflectApply(elementQueryAll, el, [custom ? "*" : LISTED_ELEMENTS])).filter(c => isHTMLElement(c) &&
+      (!custom || isCustomControl(c) || reflectApply(elementMatches, c, [LISTED_ELEMENTS])));
+  }
   // The anchor's activation (HTMLAnchorElement::PostHandleEvent, nsContentUtils::TriggerLink)
   function followHyperlink(link, user, newWindow) {
     const href = link.getAttribute("href");
@@ -9356,43 +9420,82 @@
     if (clickOutcome.has(event) && event.isTrusted !== true) activate(this == null ? global : this, event, false, true);
     return result;
   } }.dispatchEvent);
-  // The form's entry list (constructing the entry list; Gecko's HTMLFormElement::ConstructEntryList):
-  // in tree order, each enabled control with a name, a checkbox or radio only when checked, the
+  // The values of the form's controls (Gecko's SubmitNamesValues of each), as [name, a string or a
+  // File] in tree order: each enabled control with a name, a checkbox or radio only when checked, the
   // submitter alone of the buttons, an image button as name.x and name.y (0, 0), a file input as an
   // empty file (no files are picked here); a form-associated custom element's value, if it has one
-  // (ElementInternals::SubmitNamesValues: a FormData's entries, whatever the element's name)
-  function entryList(form, submitter) {
+  // (a FormData's entries, whatever the element's name)
+  function controlEntries(form, submitter) {
     const out = [];
-    const lines = s => s.replace(/\r\n?|\n/g, "\r\n");
-    // (a File's bytes go into the body as text: one that is not UTF-8 is not sent as it is)
-    const entry = (k, v) => [lines(k), typeof v === "string" ? lines(v) :
-      { file: v.name, type: v.type, text: new TextDecoder().decode(readBlobImpl(blobImplOf(v))) }];
+    const add = (name, value) => { out.push([toUSVString(name), typeof value === "string" ? toUSVString(value) : value]); };
     for (const c of controlsOwnedBy(form, "input, select, textarea, button")) {
-      if (c.closest("datalist")) continue;
+      if (isDisabledControl(c)) continue;
+      const name = c.getAttribute("name");
       if (isCustomControl(c)) {
-        const internals = isDisabledControl(c) ? undefined : elementInternals.get(c);
-        const value = internals ? internalsStates.get(internals).value : null, name = c.getAttribute("name");
-        if (value !== null && typeof value === "object" && implementsInterface(value, "FormData")) for (const [k, v] of value._list) out.push(entry(k, v));
-        else if (value !== null && name) out.push(entry(name, value));
+        const internals = elementInternals.get(c), value = internals ? internalsStates.get(internals).value : null;
+        if (value !== null && typeof value === "object" && implementsInterface(value, "FormData")) for (const [k, v] of value._list) out.push([k, v]);
+        else if (value !== null && name) add(name, value);
         continue;
       }
-      if (c.hasAttribute("disabled") || (c.closest("fieldset[disabled]") && !c.closest("legend"))) continue;
-      const t = typeOf(c), name = c.getAttribute("name");
+      const t = typeOf(c);
       const button = c.localName === "button" || (c.localName === "input" && ["submit", "image", "reset", "button"].includes(t));
       if (button && c !== submitter) continue;
       if (c.localName === "input" && t === "image") {
         const prefix = name ? name + "." : "";
-        out.push([prefix + "x", "0"], [prefix + "y", "0"]);
+        add(prefix + "x", "0");
+        add(prefix + "y", "0");
         continue;
       }
       if (!name) continue;
       if (c.localName === "input" && (t === "checkbox" || t === "radio") && !c.checked) continue;
       if (c.localName === "select") {
-        for (const o of c.querySelectorAll("option")) if (o.selected && !o.hasAttribute("disabled")) out.push([name, o.value]);
-      } else if (c.localName === "input" && t === "file") out.push([name, { file: "" }]);
-      else out.push([name, String(c.value).replace(/\r\n?|\n/g, "\r\n")]);
+        for (const o of selectOptions(c)) if (!optionDisabled(o) && o.selected) add(name, o.value);
+      } else if (c.localName === "input" && t === "file") add(name, createBlob(new MultipartBlobImpl([], "application/octet-stream", "")));
+      // (bodies and queries are always encoded as UTF-8 here)
+      else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) add(name, "UTF-8");
+      // (a submit button with no value attribute submits its default label)
+      else if (c.localName === "input" && t === "submit" && !c.hasAttribute("value")) add(name, "Submit Query");
+      else add(name, String(c.value));
     }
     return out;
+  }
+  // The form's entry list (HTML #constructing-the-form-data-set; HTMLFormElement::ConstructEntryList):
+  // its controls' values, then what the listeners of its trusted, bubbling formdata event made of
+  // them. null while the form's entry list is being constructed already.
+  const constructingForms = new WeakSet();
+  function entryList(form, submitter) {
+    if (constructingForms.has(form)) return null;
+    constructingForms.add(form);
+    try {
+      const formData = new FormData();
+      formData._list = controlEntries(form, submitter);
+      const FormDataEvent = eventInterfaces.FormDataEvent;
+      reflectApply(ownDispatch, form, [trustEvent(new FormDataEvent("formdata", { bubbles: true, formData }))]);
+      return formData._list.slice();
+    } finally { constructingForms.delete(form); }
+  }
+  // line breaks as a submission sends them (EncodeVal's linebreak conversion)
+  const crlfLines = s => s.replace(/\r\n?|\n/g, "\r\n");
+  // The multipart/form-data body of an entry list, as bytes, and its content type
+  // (FSMultipartFormData): a File's bytes as they are; a file's name keeps its line breaks, escaped.
+  function multipartBody(list) {
+    const boundary = "----geckoformboundary" + arrayFrom({ length: 16 }, () => mathFloor(mathRandom() * 16).toString(16)).join("");
+    const quote = v => v.replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+    const encoder = new TextEncoder(), chunks = [];
+    let text = "";
+    for (const [name, value] of list) {
+      text += `--${boundary}\r\nContent-Disposition: form-data; name="${quote(crlfLines(name))}"`;
+      if (typeof value === "string") { text += `\r\n\r\n${crlfLines(value)}\r\n`; continue; }
+      const impl = blobImplOf(value);
+      text += `; filename="${quote(impl.name)}"\r\nContent-Type: ${impl.contentType || "application/octet-stream"}\r\n\r\n`;
+      chunks.push(encoder.encode(text), readBlobImpl(impl));
+      text = "\r\n";
+    }
+    chunks.push(encoder.encode(text + `--${boundary}--\r\n`));
+    const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let at = 0;
+    for (const c of chunks) { bytes.set(c, at); at += c.length; }
+    return { bytes, contentType: "multipart/form-data; boundary=" + boundary };
   }
   // The form's controls that do not satisfy their constraints (HTMLFormElement::CheckValidFormSubmission:
   // a custom error, a missing value or a flag setValidity gave; GAPS B27: the other checks are not made); `invalid` fires at
@@ -9410,8 +9513,8 @@
   // else form.submit()'s or a submit event that was not canceled
   function submitForm(form, submitter, { request, user }) {
     // (a form in no document submits nothing and fires no submit event: MaybeSubmit's and DoSubmit's
-    // GetComposedDoc check)
-    if (!form.isConnected) return;
+    // GetComposedDoc check), nor one submitted by a listener of its own formdata event
+    if (!form.isConnected || constructingForms.has(form)) return;
     const attr = (name, formName) => (submitter && submitter.hasAttribute(formName) ? submitter.getAttribute(formName) : form.getAttribute(name));
     if (request) {
       const novalidate = form.hasAttribute("novalidate") || (submitter && submitter.hasAttribute("formnovalidate"));
@@ -9422,6 +9525,9 @@
     }
     // (a frame's window submits too: navigateTo has its frame element load the result, B427)
     if (isWorker) return;
+    // (before the action is looked at, whatever its scheme and the method: BuildSubmission)
+    const entries = entryList(form, submitter);
+    if (!form.isConnected) return;
     const action = attr("action", "formaction") || pageURL.href;
     const method = (attr("method", "formmethod") || "get").toLowerCase();
     let enctype = (attr("enctype", "formenctype") || "").toLowerCase();
@@ -9443,23 +9549,16 @@
     const dataInFrame = url.protocol === "data:" && (isFrameWindow || (target && frameTarget(target, form) !== null));
     if (dataInFrame && method === "post") return navigateTo(url.href, common);
     if (!dataInFrame && url.protocol !== "http:" && url.protocol !== "https:") return refuseNavigation(url.href, "form action scheme " + url.protocol);
-    const entries = entryList(form, submitter);
-    // (a file's name, with a value's line breaks, where its bytes are not sent)
-    const valueText = v => (typeof v === "string" ? v : v.file.replace(/\r\n?|\n/g, "\r\n"));
-    if (method !== "post") {
-      const query = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(valueText(v))).join("&");
-      return navigateTo(url.href.replace(/[?#].*$/s, "") + "?" + query + url.hash, common);
-    }
-    let body, contentType = enctype;
+    // (a file's name where its bytes are not sent)
+    const text = v => crlfLines(typeof v === "string" ? v : blobImplOf(v).name);
+    const urlencoded = () => entries.map(([k, v]) => formEncode(text(k)) + "=" + formEncode(text(v))).join("&");
+    if (method !== "post") return navigateTo(url.href.replace(/[?#].*$/s, "") + "?" + urlencoded() + url.hash, common);
+    let sent;
     if (enctype === "multipart/form-data") {
-      const boundary = "----geckoformboundary" + arrayFrom({ length: 16 }, () => mathFloor(mathRandom() * 16).toString(16)).join("");
-      const quote = v => v.replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-      body = entries.map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${quote(k)}"` +
-        (typeof v === "string" ? `\r\n\r\n${v}\r\n` : `; filename="${quote(v.file)}"\r\nContent-Type: ${v.type || "application/octet-stream"}\r\n\r\n${v.text || ""}\r\n`)).join("") + `--${boundary}--\r\n`;
-      contentType += "; boundary=" + boundary;
-    } else if (enctype === "text/plain") body = entries.map(([k, v]) => `${k}=${valueText(v)}\r\n`).join("");
-    else body = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(valueText(v))).join("&");
-    navigateTo(url.href, objectAssign(common, { method: "POST", body, contentType }));
+      const { bytes, contentType } = multipartBody(entries);
+      sent = { bodyBase64: toBase64(bytes), contentType };
+    } else sent = { body: enctype === "text/plain" ? entries.map(([k, v]) => `${text(k)}=${text(v)}\r\n`).join("") : urlencoded(), contentType: enctype };
+    navigateTo(url.href, objectAssign(common, { method: "POST" }, sent));
   }
   // Resetting a form (HTML #concept-form-reset; Gecko's HTMLFormElement::Reset and DoReset): a
   // trusted, bubbling, cancelable reset event at the form, then, unless it was canceled, each
@@ -9478,7 +9577,7 @@
   }
   // (also for a reset event the owner's input made in the tab that the page did not cancel)
   function resetFormControls(form) {
-    for (const c of controlsOwnedBy(form, "input, select, textarea")) {
+    for (const c of controlsOwnedBy(form, "input, output, select, textarea")) {
       if (isCustomControl(c)) formControlNative(3, c);
       else if (isHTMLElement(c)) controlResets[reflectApply(elementLocalName, c, [])](c);
     }
@@ -11168,15 +11267,57 @@
     if (filename !== undefined) return blobToFile(value, toUSVString(filename));
     return impl.isFile ? value : blobToFile(value, "blob");
   };
+  // new FormData(form, submitter) (FormData::Constructor): the form's entry list
+  const formDataOfForm = (form, submitter) => {
+    const argument = (v, n, iface) => {
+      if (v === null || (typeof v !== "object" && typeof v !== "function")) throw new TypeError(`FormData constructor: Argument ${n} is not an object.`);
+      if (isWorker || !implementsInterface(v, iface)) throw new TypeError(`FormData constructor: Argument ${n} does not implement interface ${iface}.`);
+    };
+    argument(form, 1, "HTMLFormElement");
+    if (submitter === undefined) submitter = null;
+    if (submitter !== null) {
+      argument(submitter, 2, "HTMLElement");
+      if (!isSubmitButton(submitter)) throw new TypeError("FormData constructor: The submitter is not a submit button.");
+      if (formOwner(submitter) !== form) throw new DOMException("FormData constructor: The submitter is not owned by this form.", "NotFoundError");
+    }
+    const list = entryList(form, submitter);
+    if (list === null) throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
+    return list;
+  };
+  // append's and set's arguments as an entry: with a file name the value must be a Blob
+  const formDataEntry = (member, args) => {
+    if (args.length < 2) throw new TypeError(`FormData.${member}: ${args.length} is not a valid argument count for any overload.`);
+    const [name, value, filename] = args;
+    if (args.length > 2 && !blobImplOf(value)) {
+      const isObject = value !== null && (typeof value === "object" || typeof value === "function");
+      throw new TypeError(`FormData.${member}: Argument 2 ${isObject ? "does not implement interface Blob" : "is not an object"}.`);
+    }
+    return [toUSVString(name), formDataValue(value, filename)];
+  };
+  const formDataName = (member, args) => {
+    if (args.length < 1) throw new TypeError(`FormData.${member}: At least 1 argument required, but only 0 passed`);
+    return toUSVString(args[0]);
+  };
   class FormData {
-    constructor() { brand(this, FormData); this._list = []; }
-    append(k, v, filename) { this._list.push([toUSVString(k), formDataValue(v, filename)]); }
-    set(k, v, filename) { this.delete(k); this.append(k, v, filename); }
-    get(k) { const e = this._list.find(p => p[0] === k); return e ? e[1] : null; } getAll(k) { return this._list.filter(p => p[0] === k).map(p => p[1]); }
-    has(k) { return this._list.some(p => p[0] === k); } delete(k) { this._list = this._list.filter(p => p[0] !== k); }
-    entries() { return this._list[Symbol.iterator](); } [Symbol.iterator]() { return this.entries(); }
-    toString() { return new URLSearchParams(this._list.map(([k, v]) => [k, String(v)])).toString(); }
+    constructor() {
+      brand(this, FormData);
+      this._list = arguments[0] === undefined ? [] : formDataOfForm(arguments[0], arguments[1]);
+    }
+    append(name, value) { this._list.push(formDataEntry("append", arguments)); }
+    delete(name) { const k = formDataName("delete", arguments); this._list = this._list.filter(p => p[0] !== k); }
+    get(name) { const k = formDataName("get", arguments), e = this._list.find(p => p[0] === k); return e ? e[1] : null; }
+    getAll(name) { const k = formDataName("getAll", arguments); return this._list.filter(p => p[0] === k).map(p => p[1]); }
+    has(name) { const k = formDataName("has", arguments); return this._list.some(p => p[0] === k); }
+    // (the first entry of the name takes the value, in its place; the others go)
+    set(name, value) {
+      const entry = formDataEntry("set", arguments), at = this._list.findIndex(p => p[0] === entry[0]);
+      if (at < 0) { this._list.push(entry); return; }
+      this._list = this._list.filter((p, i) => i <= at || p[0] !== entry[0]);
+      this._list[at] = entry;
+    }
   }
+  // (native_events.h's check of FormDataEventInit's member)
+  global.__mrt.isFormData = v => implementsInterface(v, "FormData");
   define(global, "Blob", Blob);
   define(global, "File", File);
   // A persistent checkpoint's Blobs and Files (task e39c6, src/checkpoint): what one holds, for the
@@ -11203,6 +11344,7 @@
     impl.setLastModified(lastModified);
     return createBlob(impl);
   };
+  defineOwn(FormData.prototype, Symbol.toStringTag, { value: "FormData", configurable: true });
   pairIterable(FormData, "FormData", o => o._list);
   define(global, "FormData", FormData);
 
@@ -15434,7 +15576,7 @@
     const items = noopener ? [] : __mrtSessionStorage(pageURL.origin, "names").map(k => [k, __mrtSessionStorage(pageURL.origin, "getItem", k)]);
     let reply;
     try {
-      reply = bridge("openWindow", { url: href, method: opts.method || "GET", body: opts.body, contentType: opts.contentType,
+      reply = bridge("openWindow", { url: href, method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType,
         origin: global.origin, referrer: opts.noReferrer ? "" : referrerURL(), referrerPolicy: opts.referrerPolicy || "",
         metaReferrer: docMetaReferrer(), user: true, name: blank ? "" : rawTarget, opener: !noopener,
         sessionStorage: { origin: pageURL.origin, items } });

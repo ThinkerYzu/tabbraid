@@ -1,0 +1,209 @@
+<!doctype html>
+<!-- A form's data, against release Firefox: bench/compare_bridge.py form-data (GAPS B463).
+     fieldset.elements, new FormData(form) and the formdata event, the bytes a server gets of a
+     binary File, and an <output> with its form's reset. Loaded from ws_echo.py, whose /frame and /h
+     answer with the body they got, a character per byte (DOC_CASES). -->
+<html><head><meta charset="utf-8"><title>form-data</title></head><body><p>form data</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const ascii = s => String(s).replace(/[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const L = (...a) => log.push(ascii(a.join(" ")).replaceAll(location.port, "PORT"));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const A = async (title, f) => { try { L(title, JSON.stringify(await f())); } catch (e) { L(title, "rejects", e.name, e.message); } };
+  const here = document.getElementById("here");
+  const put = html => { here.innerHTML = html; return here.firstElementChild; };
+  const show = v => typeof v === "string" ? v : `${v.constructor.name}(${v.name},${v.type},${v.size})`;
+  const list = fd => [...fd].map(([k, v]) => k + "=" + show(v));
+  customElements.define("x-face", class extends HTMLElement {
+    static formAssociated = true;
+    constructor() { super(); this.i = this.attachInternals(); }
+  });
+  customElements.define("x-plain", class extends HTMLElement {});
+
+  // fieldset.elements
+  const set = put(`<fieldset id=set><legend><input id=l></legend><input id=a name=n><input type=image id=im><img id=no>
+    <fieldset id=inner><button id=b name=n></button><select id=s><option></select><textarea id=t></textarea></fieldset>
+    <output id=o></output><object id=ob></object><x-face id=x></x-face><x-plain></x-plain><label></label><form><input id=f></form></fieldset>`);
+  const ids = c => [...c].map(e => e.id).join(",");
+  T("elements", () => [set.elements.constructor.name, set.elements.length, ids(set.elements), set.elements === set.elements]);
+  T("inner", () => ids(document.getElementById("inner").elements));
+  T("named", () => [set.elements.namedItem("n").id, set.elements.b.id, set.elements[1].id, Object.getOwnPropertyNames(set.elements).join()]);
+  const live = set.elements;
+  T("live", () => {
+    const out = [live.length];
+    document.getElementById("inner").remove(); out.push(ids(live));
+    set.append(document.createElement("input"), document.createElementNS("http://www.w3.org/2000/svg", "input")); out.push(live.length);
+    const later = document.createElement("x-later"); set.append(later); out.push(live.length);
+    customElements.define("x-later", class extends HTMLElement { static formAssociated = true; }); out.push(live.length);
+    return out;
+  });
+  T("receiver", () => Object.getOwnPropertyDescriptor(HTMLFieldSetElement.prototype, "elements").get.call(document.body));
+  T("fieldset members", () => Object.getOwnPropertyNames(HTMLFieldSetElement.prototype).sort());
+
+  // the interfaces
+  T("FormData", () => [FormData.length, String(new FormData()), Object.keys(FormData.prototype),
+    ...["append", "delete", "get", "getAll", "has", "set"].map(k => FormData.prototype[k].length)]);
+  T("FormDataEvent", () => [FormDataEvent.length, Object.keys(FormDataEvent.prototype), Object.getPrototypeOf(FormDataEvent).name]);
+  T("event none", () => new FormDataEvent("a"));
+  T("event empty", () => new FormDataEvent("a", {}));
+  T("event null", () => new FormDataEvent("a", { formData: null }));
+  T("event object", () => new FormDataEvent("a", { formData: {} }));
+  T("event no new", () => FormDataEvent("a", {}));
+  T("event", () => { const formData = new FormData(), e = new FormDataEvent("a", { formData, bubbles: true }); return [e.type, e.bubbles, e.isTrusted, e.formData === formData, String(e)]; });
+  T("createEvent", () => String(document.createEvent("FormDataEvent")));
+
+  // the methods
+  const fd = new FormData();
+  T("append 0", () => fd.append());
+  T("append 1", () => fd.append("a"));
+  T("append string name", () => fd.append("a", "b", "c"));
+  T("append string undefined", () => fd.append("a", "b", undefined));
+  T("append object name", () => fd.append("a", {}, "c"));
+  T("append blob undefined", () => { fd.append("u", new Blob(["x"]), undefined); return list(fd); });
+  T("get 0", () => fd.get());
+  T("set in place", () => {
+    const d = new FormData();
+    for (const [k, v] of [["a", 1], ["b", 2], ["a", 3], ["c", 4], ["a", 5]]) d.append(k, v);
+    d.set("a", "new"); d.set("z", "last"); d.set("b", new Blob(["q"]), "b.bin");
+    return list(d);
+  });
+  T("surrogate", () => { fd.append("k\ud800", "v\udc00"); return [fd.has("k\ufffd"), fd.get("k\ufffd")]; });
+  T("own", () => Object.keys(fd).filter(k => k[0] !== "_"));
+
+  // new FormData(form)
+  T("null form", () => new FormData(null));
+  T("undefined form", () => list(new FormData(undefined)));
+  T("not a form", () => new FormData(document.body));
+  T("string form", () => new FormData("f"));
+  const form = put(`<form id=form><input name=text value="a&#10;b"><input value=noname><input type=hidden name=h value="1
+2"><input type=hidden name=_charset_ value=x>
+    <input type=checkbox name=c1><input type=checkbox name=c2 checked><input type=radio name=r value=1><input type=radio name=r value=2 checked>
+    <textarea name=ta>
+x
+y</textarea><select name=s1><option>o1<option value=2>o2</select><select name=s2 multiple><option selected>m1<option selected disabled>m2<optgroup disabled><option selected>m3</optgroup><optgroup><option selected>m4</optgroup></select>
+    <input type=file name=file><input type=submit name=sub><input type=submit name=sub2 value=v><button name=b value=bv>t</button><button name=bn type=button value=1></button>
+    <input type=image name=img><input type=image id=img2><input type=reset name=res value=r>
+    <input name=dis disabled value=1><fieldset disabled><legend><input name=inlegend value=1></legend><input name=infs value=1><legend><input name=second value=1></legend></fieldset>
+    <fieldset disabled><div><legend><input name=deeplegend value=1></legend></div></fieldset>
+    <output name=out>o</output><object name=obj></object><x-face name=x></x-face><x-face name=y disabled></x-face><datalist><input name=dl value=1></datalist>
+    <input type=number name=num value=3></form><input form=form name=outside value=1>`);
+  const q = s => here.querySelector(s);
+  q("x-face").i.setFormValue(new File([new Uint8Array([0, 255])], "x.bin"));
+  q("x-face[disabled]").i.setFormValue("no");
+  T("form", () => list(new FormData(form)));
+  T("file", () => { const f = new FormData(form).get("file"); return [f instanceof File, f.name, f.size, f.type]; });
+  for (const s of ["[name=sub]", "[name=sub2]", "[name=b]", "[name=img]", "#img2"]) {
+    T("submitter " + s, () => { const without = list(new FormData(form)); return list(new FormData(form, q(s))).filter(e => !without.includes(e)); });
+  }
+  T("submitter null", () => list(new FormData(form, null)).length === list(new FormData(form)).length);
+  T("submitter button", () => new FormData(form, q("[name=bn]")));
+  T("submitter div", () => new FormData(form, here));
+  T("submitter object", () => new FormData(form, {}));
+  T("submitter other", () => new FormData(form, document.createElement("button")));
+  T("submitter disabled", () => { const b = q("[name=b]"); b.disabled = true; const n = list(new FormData(form, b)).includes("b=bv"); b.disabled = false; return n; });
+  T("entries stay", () => { const d = new FormData(form); q("[name=text]").value = "later"; return d.get("text"); });
+  T("disconnected", () => { const f = document.createElement("form"); f.innerHTML = "<input name=a value=1>"; let n = 0; f.onformdata = () => n++; return [list(new FormData(f)), n]; });
+  T("shadowed", () => { const f = put("<form><input name=dispatchEvent value=1><input name=isConnected value=2><input name=getRootNode value=3></form>"); return list(new FormData(f)); });
+
+  // the formdata event
+  const small = put(`<form id=small><input name=a value=1></form>`);
+  T("event of the form", () => {
+    const seen = [];
+    let data;
+    const on = e => { data = e.formData; seen.push(e.constructor.name, e.type, e.target.id, e.currentTarget === window, e.bubbles, e.cancelable, e.composed, e.isTrusted, list(data).join()); data.append("b", "2"); data.delete("a"); };
+    addEventListener("formdata", on, { once: true });
+    const got = new FormData(small);
+    data.append("c", "3");
+    return [seen, list(got), got === data];
+  });
+  T("attribute", () => { small.setAttribute("onformdata", "event.formData.set('a', this.id)"); const l = list(new FormData(small)); small.removeAttribute("onformdata"); return l; });
+  T("again inside", () => {
+    let inner;
+    small.addEventListener("formdata", () => { try { new FormData(small); inner = "made"; } catch (e) { inner = e.name + " " + e.message; } }, { once: true });
+    const l = list(new FormData(small));
+    return [inner, l, list(new FormData(small))];
+  });
+  T("throwing listener", () => { onerror = () => true; small.addEventListener("formdata", () => { throw new Error("x"); }, { once: true }); const l = list(new FormData(small)); onerror = null; return l; });
+
+  // what the server gets
+  const all = Uint8Array.from({ length: 256 }, (_, i) => i);
+  const body = r => { const b = /boundary=(\S+)/.exec(r["content-type"] || ""); return b ? JSON.stringify(r).replaceAll(b[1], "BOUNDARY") : JSON.stringify(r); };
+  const answer = new Map();
+  addEventListener("message", e => { if (e.data && e.data.request && answer.has(e.data.name)) answer.get(e.data.name)(e.data.request); });
+  let n = 0;
+  const submitted = (attrs, fill, go = f => f.submit()) => new Promise(resolve => {
+    const name = "out" + n++, frame = document.createElement("iframe"), f = document.createElement("form");
+    frame.name = name;
+    Object.entries({ action: "/frame", method: "post", target: name, ...attrs }).forEach(([k, v]) => f.setAttribute(k, v));
+    f.innerHTML = `<input name=a value="1">`;
+    here.append(frame, f);
+    f.addEventListener("formdata", e => fill(e.formData));
+    const timer = setTimeout(() => done("nothing"), 3000);
+    const done = r => { clearTimeout(timer); answer.delete(name); frame.remove(); f.remove(); resolve(typeof r === "string" ? r : body(r)); };
+    answer.set(name, done);
+    try { go(f); } catch (e) { done("throws " + e.name); }
+  });
+  const binary = d => { d.append("n\n\"m", new File([all, "\u00e9\r\n", all], "f\n\r\"\u00e9.bin", { type: "application/x-b" })); d.append("t", "x\ny\u00e9"); d.append("e", new Blob([])); };
+  for (const enctype of ["multipart/form-data", "text/plain", "application/x-www-form-urlencoded"]) await A("post " + enctype, () => submitted({ enctype }, binary));
+  await A("get", () => submitted({ method: "get", enctype: "multipart/form-data" }, binary));
+  await A("emptied", () => submitted({ enctype: "multipart/form-data" }, d => d.delete("a")));
+  await A("requestSubmit", () => submitted({}, d => d.append("b", "2"), f => f.requestSubmit()));
+  await A("click", () => submitted({}, d => d.append("b", "2"), f => { const b = document.createElement("button"); b.name = "go"; b.value = "3"; f.append(b); b.click(); }));
+  await A("submit inside", () => { let k = 0; return submitted({}, () => { k++; }, f => { f.addEventListener("formdata", () => { f.submit(); f.requestSubmit(); }); f.submit(); }).then(r => [r, k]); });
+  T("removed inside", () => { const f = put("<form action='/frame?removed'></form>"); f.onformdata = () => f.remove(); f.submit(); return f.isConnected; });
+  T("javascript action", () => { const f = put("<form action='javascript:void 0'></form>"); let k = 0; f.onformdata = () => k++; f.submit(); return k; });
+  await A("custom element", () => submitted({ enctype: "multipart/form-data" }, () => {}, f => {
+    const x = document.createElement("x-face"); x.setAttribute("name", "face"); f.append(x);
+    x.i.setFormValue(new File([all], "face.bin", { type: "a/b" })); f.submit();
+  }));
+
+  // a FormData as a body
+  const data = () => { const d = new FormData(); binary(d); return d; };
+  const echoed = async (init, url = "/h") => { const r = await fetch(url, { method: "POST", ...init }); return body(await r.json()); };
+  await A("fetch", () => echoed({ body: data() }));
+  await A("fetch type", () => echoed({ body: data(), headers: { "content-type": "x/y" } }).then(s => s.replace(/geckoformboundary\w+/g, "BOUNDARY")));
+  await A("xhr", () => new Promise(resolve => { const x = new XMLHttpRequest(); x.open("POST", "/h"); x.onload = () => resolve(body(JSON.parse(x.responseText))); x.send(data()); }));
+  const plain = async b => { const type = b.headers.get("content-type"), m = /boundary=(\S+)/.exec(type); const bytes = new Uint8Array(await b.arrayBuffer()); return [type, String.fromCharCode(...bytes)].map(s => s.replaceAll(m[1], "BOUNDARY")); };
+  await A("Response", () => plain(new Response(data())));
+  await A("Request", () => plain(new Request("/h", { method: "POST", body: data() })));
+  await A("beacon", async () => {
+    await fetch("/log?clear=1");
+    const sent = navigator.sendBeacon("/h?id=beacon", data());
+    for (let i = 0; i < 30; i++) {
+      const l = (await (await fetch("/log")).json()).filter(e => e.id === "beacon");
+      if (l.length) return [sent, l[0].method, l[0].h["content-type"].replace(/boundary=\S+/, "BOUNDARY")];
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return "not sent";
+  });
+
+  // output
+  const o = put("<form><output id=out>first<b>bold</b></output></form>").firstElementChild, of = o.form;
+  const state = () => [o.value, o.defaultValue, o.innerHTML];
+  T("output", state);
+  T("output value", () => { o.value = "v"; return state(); });
+  T("output text in value mode", () => { o.textContent = "w"; return state(); });
+  T("output default in value mode", () => { o.defaultValue = "d"; return state(); });
+  T("output reset", () => { of.reset(); return state(); });
+  T("output text after reset", () => { o.innerHTML = "<i>n</i>ew"; return state(); });
+  T("output default", () => { o.defaultValue = "dd"; return state(); });
+  T("output null", () => { o.value = null; return state(); });
+  T("output reset again", () => { of.reset(); of.reset(); return state(); });
+  T("output empty", () => { o.value = ""; return [state(), o.childNodes.length]; });
+  T("output clone", () => { o.defaultValue = "kept"; o.value = "now"; const c = o.cloneNode(true); return [c.value, c.defaultValue]; });
+  T("output canceled", () => { of.addEventListener("reset", e => e.preventDefault(), { once: true }); of.reset(); return state(); });
+  T("output text node", () => { of.reset(); o.innerHTML = "<i>1</i>two<b>3</b>"; const t = o.childNodes[1]; o.value = "one"; return [o.firstChild === t, o.childNodes.length]; });
+  T("output members", () => Object.getOwnPropertyNames(HTMLOutputElement.prototype).sort());
+  await A("output mutations", async () => {
+    of.reset(); o.textContent = "text";
+    const m = new MutationObserver(() => {});
+    m.observe(o, { childList: true, characterData: true, subtree: true });
+    o.value = "x"; of.reset(); o.value = "";
+    return m.takeRecords().map(r => `${r.type} +${r.addedNodes.length} -${r.removedNodes.length}`);
+  });
+  T("output outside", () => { o.value = "x"; const other = put("<form id=g></form><output form=g>a</output>"); const p = here.lastElementChild; p.value = "b"; other.reset(); return [o.value, p.value]; });
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

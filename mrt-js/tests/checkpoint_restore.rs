@@ -81,7 +81,7 @@ mod linux {
          <form><input name='field' id='text' value='default'><label for='text'>Text</label>\
          <input type='checkbox' id='check'><textarea id='area'>default text</textarea>\
          <select id='pick'><option>one</option><option>two</option><option>three</option></select></form>\
-         <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'></body></html>";
+         <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'><output id='out'>first</output></body></html>";
     const QUERIES: &str = include_str!("checkpoint/queries.js");
     /// The queries fixture's document: a list of three items with an attribute.
     const QUERIES_HTML: &str = "<!doctype html><body><ul id='list' title='the list'><li id='a'>alpha</li><li id='b'>beta</li>\
@@ -1767,6 +1767,8 @@ mod linux {
                 if (text.validationMessage !== "custom error" || !text.validity.customError || document.querySelector("input:invalid") !== text) fail("custom validity");
                 if (!check.checked || document.querySelector("input:checked") !== check) fail("checkedness");
                 if (document.getElementById("area").value !== "typed\ntext") fail("textarea value");
+                const output = document.getElementById("out");
+                if (output.value !== "now" || output.defaultValue !== "first") fail("output value " + output.value + " " + output.defaultValue);
                 if (select.selectedIndex !== 2 || select.value !== "three" || lists.options.selectedIndex !== 2 ||
                     document.querySelector("option:checked").textContent !== "three") fail("selectedness");
                 // sheet identity and the rule script added

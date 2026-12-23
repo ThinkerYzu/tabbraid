@@ -523,6 +523,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js inputValues", "nodes"),
     ("bridge.js inputChecked", "nodes"),
     ("bridge.js textareaValues", "nodes"),
+    // (task 4400a) an output's default value, while its value is script's
+    ("bridge.js outputDefaults", "nodes"),
     ("bridge.js textSelections", "nodes"),
     ("bridge.js optionSelectedSet", "nodes"),
     ("bridge.js shared.optionSelectedSet", "nodes"),

@@ -72,6 +72,7 @@ if (lists.bridged) {
   text.setCustomValidity("custom error");
   document.getElementById("check").checked = true;
   document.getElementById("area").value = "typed\ntext";
+  document.getElementById("out").value = "now";
   select.selectedIndex = 2;
   lists.sheet = document.querySelector("style").sheet;
   lists.sheet.note = "sheet expando";

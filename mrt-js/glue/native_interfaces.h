@@ -119,6 +119,7 @@ static const NativeConst kDOMExceptionConsts[] = {
   X(TouchEvent, IFACE_UIEvent, nullptr, true)                        \
   X(InputEvent, IFACE_UIEvent, nullptr, true)                        \
   X(SubmitEvent, IFACE_Event, nullptr, true)                         \
+  X(FormDataEvent, IFACE_Event, nullptr, true)                       \
   X(PromiseRejectionEvent, IFACE_Event, nullptr, true)               \
   X(TrackEvent, IFACE_Event, nullptr, true)                          \
   X(AnimationPlaybackEvent, IFACE_Event, nullptr, true)              \

@@ -384,10 +384,11 @@ if os.environ.get("VIEWER_FRAME_POLICY_SCRIPT"):
         sys.exit(f"VIEWER_FRAME_POLICY_SCRIPT: {e}")
 # a top-level window another page opened (DESIGN "Top-level windows in the HTTP viewer", GAPS B188):
 # the request that opened it and the link to its opener's driver (bench/viewer_windows.py)
-WINDOW = json.loads(os.environ["MRT_WINDOW"]) if VIEWER_HTTP and os.environ.get("MRT_WINDOW") else None
-OPENER_LINK = None
-if WINDOW is not None and os.environ.get("MRT_WINDOW_FD"):
+WINDOW = OPENER_LINK = None
+if VIEWER_HTTP and os.environ.get("MRT_WINDOW"):
     import viewer_windows
+    WINDOW = viewer_windows.opening_request(int(os.environ["MRT_WINDOW"]))
+if WINDOW is not None and os.environ.get("MRT_WINDOW_FD"):
     OPENER_LINK = viewer_windows.ChildLink(WINDOW, int(os.environ["MRT_WINDOW_FD"]))
 VIEWER_CONTROL = (os.environ.get("VIEWER_CONTROL") or VIEWER_MCP) if VIEWER_HTTP else None
 CONTROL_ENABLED = VIEWER_CONTROL or VIEWER_MCP_STDIO
@@ -2197,8 +2198,8 @@ STOP_GRACE_S = 5
 # the driver's ops between the runtimes of a page's frames, answered empty however they end
 def frame_submission(req, headers=()):
     """The method, body and headers of a frame's document request: a form's submission into the frame
-    (frameOpen's or frameContext's `method`, `body` and `headers`; GAPS B462), else a GET."""
-    return {"method": "POST" if req.get("method") == "POST" else "GET", "body": req.get("body"),
+    (frameOpen's or frameContext's `method`, `body` or `bodyBase64`, and `headers`; GAPS B462), else a GET."""
+    return {"method": "POST" if req.get("method") == "POST" else "GET", "body": req.get("body"), "bodyBase64": req.get("bodyBase64"),
             "headers": [*headers, *(req.get("headers") or [])], **({"initiator": req["initiator"]} if req.get("initiator") else {})}
 
 
@@ -4269,7 +4270,7 @@ def run(name, url, app=None):
             # destination is fetched (load_destination)
             nav_req = {"op": "fetch", "navigate": True, "url": final, "method": WINDOW.get("method") or "GET",
                        "headers": [["content-type", WINDOW["contentType"]]] if WINDOW.get("contentType") else [],
-                       "body": WINDOW.get("body"), "origin": WINDOW.get("origin") or "null", "referrer": WINDOW.get("referrer") or "",
+                       "body": WINDOW.get("body"), "bodyBase64": WINDOW.get("bodyBase64"), "origin": WINDOW.get("origin") or "null", "referrer": WINDOW.get("referrer") or "",
                        "referrerPolicy": WINDOW.get("referrerPolicy") or "", "metaReferrer": WINDOW.get("metaReferrer") or "",
                        "initiatorSite": WINDOW.get("initiatorSite"), "user": bool(WINDOW.get("user")), "cache": "default", "bytes": True}
             if WINDOW.get("doc"):
@@ -4916,7 +4917,7 @@ def run(name, url, app=None):
                 return start_destination(rt, req, new_api, n, got, entries, index, kind, inherit=True)
             fetch_req = {"op": "fetch", "navigate": True, "url": url, "method": req.get("method") or "GET",
                          "headers": [["content-type", req["contentType"]]] if req.get("contentType") else [],
-                         "body": req.get("body"), "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or "",
+                         "body": req.get("body"), "bodyBase64": req.get("bodyBase64"), "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or "",
                          "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
                          "initiatorSite": api_site(rt), "user": bool(req.get("user")), "cache": "reload" if req.get("reload") else "default", "bytes": True}
             if rt.doc:

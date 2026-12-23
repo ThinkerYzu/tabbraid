@@ -2369,6 +2369,29 @@ class Injected(Actions):
         self.assertEqual(self.read_title(info), "second")
         self.assertIs(info["injected"], True)       # (back at the first origin, the window can act again)
 
+    def test_form_file_bytes(self):
+        """A binary File that a formdata listener adds to a form arrives as it is, posted into a new
+        window (200 KB) and into the page's own (task 4400a)."""
+        info = self.open("form.html")
+        self.click_keep()
+        self.value(info, """() => {
+            const f = window.f = document.createElement('form');
+            f.method = 'post'; f.enctype = 'multipart/form-data'; f.action = '/second.html?new'; f.target = '_blank';
+            f.addEventListener('formdata', e => {
+                e.formData.append('file', new File([Uint8Array.from({length: 200000}, (_, i) => i * 7 >> (i & 3))], 'a.bin', {type: 'a/b'}));
+            });
+            document.body.append(f);
+            f.submit();
+        }""", "new-window")
+        self.wait_child(info)
+        self.value(info, "() => { f.action = '/second.html?self'; f.target = ''; f.submit(); }", "self")
+        self.wait_info(info, lambda i: i["url"].endswith("/second.html?self"))
+        self.assertEqual([path for path, _, _ in self.posted], ["/second.html?new", "/second.html?self"])
+        for _, kind, body in self.posted:
+            boundary = kind.split("boundary=")[1].encode()
+            self.assertEqual(body, b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\nContent-Type: a/b\r\n\r\n' +
+                             bytes((i * 7 >> (i & 3)) & 255 for i in range(200000)) + b"\r\n--" + boundary + b"--\r\n")
+
     def up(self, *hosts):
         """form.html on localhost opens up.html at the first of `hosts`, which opens it at the second if
         there is one: the page's info. A host may have a port of its own. The page keeps what it hears in

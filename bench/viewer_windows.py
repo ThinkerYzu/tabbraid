@@ -69,10 +69,11 @@ class Link:
         self.sock.close()
 
 
-def child_env(out_dir, n, runtime, url, request, link_fd, store):
+def child_env(out_dir, n, runtime, url, request_fd, link_fd, store):
     """The environment of window `n`'s driver: this one's, with its own listener (a free port of the
     same loopback host), session directory and first page, no runtime control, and this driver's
-    profile store `store` (a launcher's, or a direct run's own)."""
+    profile store `store` (a launcher's, or a direct run's own). `request_fd`: the file with the request
+    that opened it."""
     env = dict(os.environ, MRT_VIEWER_STORE=store)
     if any([env.pop(key, None) for key in ("VIEWER_CONTROL", "VIEWER_MCP", "VIEWER_MCP_STDIO")]):
         # (the control helper the service injected; the child has no control endpoint)
@@ -81,7 +82,7 @@ def child_env(out_dir, n, runtime, url, request, link_fd, store):
     session = os.path.join(out_dir, f"window-{n}")
     env.update(VIEWER_HTTP=f"{host}:0", MINI_DIR=session, MINI_OUT=os.path.join(session, "report.json"),
                MRT_CONSOLE_DIR=os.path.join(session, "console"), ONLY=runtime, EXTRA_SITES=json.dumps({runtime: url}),
-               MRT_WINDOW=json.dumps(request), MRT_WINDOW_FD=str(link_fd))
+               MRT_WINDOW=str(request_fd), MRT_WINDOW_FD=str(link_fd))
     return env, session
 
 
@@ -115,7 +116,7 @@ class Windows:
             n = self.next
             self.next += 1
         ss = req.get("sessionStorage") or {}
-        request = {"url": req["url"], "method": req.get("method") or "GET", "body": req.get("body"),
+        request = {"url": req["url"], "method": req.get("method") or "GET", "body": req.get("body"), "bodyBase64": req.get("bodyBase64"),
                    "contentType": req.get("contentType"), "origin": req.get("origin") or rt.origin,
                    "referrer": req.get("referrer") or "", "referrerPolicy": req.get("referrerPolicy") or "",
                    "metaReferrer": req.get("metaReferrer") or "", "initiatorSite": initiator_site, "user": bool(req.get("user")),
@@ -125,12 +126,17 @@ class Windows:
         try:
             mine, theirs = socket.socketpair()
             opened += [mine, theirs]
-            env, session = child_env(self.out_dir, n, self.runtime, req["url"], request, theirs.fileno(), self.store)
+            # (a file, not the environment, where Linux refuses a string over 128 KiB: a posted File)
+            request_file = os.fdopen(os.memfd_create("mrt-window"), "w+")
+            opened.append(request_file)
+            json.dump(request, request_file)
+            request_file.flush()
+            env, session = child_env(self.out_dir, n, self.runtime, req["url"], request_file.fileno(), theirs.fileno(), self.store)
             os.makedirs(session, exist_ok=True)
             log = open(os.path.join(self.out_dir, f"window-{n}.log"), "w")
             opened.append(log)
             args = [sys.executable] + (["-S"] if sys.flags.no_site else []) + [self.script]
-            proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, pass_fds=(theirs.fileno(),))
+            proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, pass_fds=(theirs.fileno(), request_file.fileno()))
         except OSError as e:
             # Out of descriptors (EMFILE, B365) or processes: this window.open fails, as a blocked
             # popup does (null in the page), and the service and its other windows go on.
@@ -139,6 +145,7 @@ class Windows:
             print(f"window {n}: not opened: {e!r}"[:300], file=sys.stderr, flush=True)
             return {"err": f"window.open: {e!r}"[:300]}
         theirs.close()
+        request_file.close()
         log.close()
         link = Link(mine)
         with self.lock:
@@ -247,9 +254,16 @@ class Windows:
                 child["proc"].wait()
 
 
+def opening_request(fd):
+    """The request that opened this window, from the file its opener's driver made (MRT_WINDOW)."""
+    with os.fdopen(fd) as f:
+        f.seek(0)       # (the position is the opener's too, at the end)
+        return json.load(f)
+
+
 class ChildLink:
     """The child's side: its link to the opener's driver (MRT_WINDOW_FD) and the request that opened
-    it (MRT_WINDOW). `on_message(msg)` gets the opener's messages; `on_end()` runs when the link
+    it (from MRT_WINDOW's file). `on_message(msg)` gets the opener's messages; `on_end()` runs when the link
     closes (the opener's driver ended): this window ends too."""
 
     def __init__(self, request, fd):

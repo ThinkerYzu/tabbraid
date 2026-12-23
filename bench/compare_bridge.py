@@ -241,6 +241,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 (submit(), a submit button, requestSubmit, Facebook's 1 x 1 inner frame whose onload submits
                 to another site), a link clicked in it, its own location to this origin, another site and
                 about:blank: the frame element's load and the frame's new document
+  form-data     a form's data (GAPS B463): fieldset.elements, new FormData(form) and the formdata event, the bytes
+                the server gets of a binary File from a form, fetch and XMLHttpRequest, an <output> and its form's reset
   form-target   links and forms whose target names a frame (GAPS B462): GET and POST and its encodings, a submit
                 button's formtarget, <base target>, renamed, nested, sibling and still loading frames, frames
                 of the site and of another site, redirects, referrers, and a frame's own POST
@@ -293,7 +295,7 @@ URL_SUFFIXES = {"form-target": f"?ws2={SECOND_WS_PORT}", "character-sets": f"?ot
 
 
 # a case whose document needs response headers: served by ws_echo.py's /doc/ with <case>.html.headers
-DOC_CASES = ("form-target", "fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
+DOC_CASES = ("form-target", "form-data", "fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
 
 
 # a case loaded from another host than localhost (permissions-profile: a subdomain of a subdomain,
@@ -339,7 +341,7 @@ CASE_PROFILES = {"permissions-profile": PERMISSIONS_PROFILE}
 
 # environment for the runtime's side of a case (class-strings: no missing-API log, whose proxies sit
 # in the prototype chains the case walks; form-target: requests as navigations, which a tab's fetch is not)
-CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}}
+CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}, "form-data": {"API_PROCESS": "all"}}
 
 # a case whose profile Firefox makes by running a page (<case>-seed.html) on a fresh one: what that page
 # stores (idb-profile: IndexedDB databases) is then in each side's copy
@@ -358,7 +360,7 @@ def seed_profile(case, path):
 # how long a case with input runs in the runtime (INTERACTIVE_S), when 8 s is not enough
 INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
 # when Firefox's tab is read (firefox_probe.py's EVERY, twice), for a case that runs longer than 12 s
-PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30"}
+PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20"}
 
 
 def run(case, tmp):

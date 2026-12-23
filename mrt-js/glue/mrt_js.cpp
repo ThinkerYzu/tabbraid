@@ -4626,6 +4626,7 @@ NATIVE(Global_mrtSetFormState) {
 //   2 HTMLElement.attachInternals()'s checks but "attached already": throws, or undefined
 //   3 its formResetCallback is due
 //   4 its shadow root, open or closed, or null (ElementInternals.shadowRoot)
+//   5 its reflector is preserved: a table of bridge.js keyed by it holds state the page can read
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -4670,6 +4671,9 @@ NATIVE(Global_mrtFormControl) {
     }
     case 3: EnqueueLifecycleCallback(ElementCallbackType::eFormReset, id, {}); return true;
     case 4: return Wrap(cx, mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT), args.rval());
+    case 5:
+      if (size_t(id) < tJs->preserved.size()) tJs->preserved[id] = 1;
+      return true;
   }
   return true;
 }
