@@ -103,12 +103,13 @@ impl RadioGroups {
     }
 }
 
-/// The elements whose form owner the parser can set: Gecko's SetFormElement, less images.
-const PARSER_TIED: [&str; 7] = ["button", "fieldset", "input", "object", "output", "select", "textarea"];
+/// The elements whose form owner the parser can set (Gecko's SetFormElement).
+const PARSER_TIED: [&str; 8] = ["button", "fieldset", "img", "input", "object", "output", "select", "textarea"];
 
 /// The form owners that the tree does not show. In `<table><form><tr><td><input>` the form ends up
-/// empty beside the row, and the parser still makes it the input's owner. Page state, kept through
-/// hibernation; a clone of a node has none.
+/// empty beside the row, and the parser still makes it the input's owner. An image counts as a control
+/// here, but for the `form` attribute, which it does not have. Page state, kept through hibernation; a
+/// clone of a node has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParserForms {
     /// Each such control's form, while neither has left the tree without the other and the control
@@ -125,7 +126,7 @@ impl Dom {
     /// attribute or the two are in different trees. Kept only where the tree gives another answer.
     pub(crate) fn set_parser_form(&mut self, control: NodeId, form: NodeId) {
         if self.html_tag(control).is_some_and(|t| PARSER_TIED.contains(&t))
-            && self.attr_in(control, 0, "form").is_none()
+            && self.form_attribute(control).is_none()
             && self.form_ancestor(control) != form
             && self.tree_root(control) == self.tree_root(form)
         {
@@ -136,6 +137,11 @@ impl Dom {
     /// Whether a control's owner is not what its `form` attribute and ancestors say (`ParserForms`).
     pub fn has_hidden_form_owner(&self, control: NodeId) -> bool {
         self.parser_forms.owners.contains_key(&control) || self.parser_forms.ownerless.contains(&control)
+    }
+
+    /// Whether any element has such an owner.
+    pub fn has_hidden_form_owners(&self) -> bool {
+        !self.parser_forms.owners.is_empty() || !self.parser_forms.ownerless.is_empty()
     }
 
     /// The form the parser gave a control, where the tree does not show it (`ParserForms`).
@@ -188,7 +194,7 @@ impl Dom {
     /// Call when attribute `name` (in no namespace) of `id` is set: a `form` attribute decides the
     /// owner from now on, and its removal does not bring the parser's back.
     pub(crate) fn parser_forms_follow_attribute(&mut self, id: NodeId, name: &str) {
-        if name == "form" {
+        if name == "form" && self.html_tag(id) != Some("img") {
             self.parser_forms.owners.remove(&id);
             self.parser_forms.ownerless.remove(&id);
         }
@@ -289,9 +295,10 @@ impl Dom {
     /// A control's form owner (`control.form`; Gecko's nsGenericHTMLFormElement::UpdateFormOwner):
     /// its `form` attribute's element in its tree, if that is a form, else the form the parser gave it
     /// (`ParserForms`), else its nearest form ancestor; `NONE` for none. A control with a `form`
-    /// attribute that is in no document has none.
+    /// attribute that is in no document has none. For an image, the form that has it by name
+    /// (HTMLImageElement::UpdateFormOwner), whatever its `form` attribute says.
     pub fn form_owner(&self, id: NodeId) -> NodeId {
-        if let Some(form_id) = self.attr_in(id, 0, "form") {
+        if let Some(form_id) = self.form_attribute(id) {
             let root = self.tree_root(id);
             if form_id.is_empty() || self.node(self.shadow_including_root(id)).kind != Kind::Document {
                 return NONE;
@@ -309,6 +316,11 @@ impl Dom {
             return NONE;
         }
         self.form_ancestor(id)
+    }
+
+    /// The `form` attribute that names an element's owner: an image's names none.
+    fn form_attribute(&self, id: NodeId) -> Option<&str> {
+        self.attr_in(id, 0, "form").filter(|_| self.html_tag(id) != Some("img"))
     }
 
     /// An element's nearest form ancestor, `NONE` for none.
@@ -1027,6 +1039,28 @@ mod tests {
             let i = id(d, "i");
             d.set_attribute_ns(i, "urn:x", Some("x"), "form", "g");
         }).as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn parser_form_of_an_image() {
+        let mut d = Dom::parse(&TABLE.replace("<input id=i required>", "<img id=i form=g>"));
+        let (i, f, g) = (id(&d, "i"), id(&d, "f"), id(&d, "g"));
+        assert_eq!(d.form_owner(i), f);
+        assert_eq!(Dom::from_bytes(&d.to_bytes()).unwrap().form_owner(i), f);
+        // its form attribute says nothing
+        d.set_attribute(i, "form", "");
+        d.remove_attribute(i, "form");
+        assert_eq!(d.form_owner(i), f);
+        // in another form, then without the parser's, then inserted again
+        let (t, p, c) = (id(&d, "t"), id(&d, "p"), id(&d, "c"));
+        d.insert_child(p, t, NONE);
+        assert_eq!(d.form_owner(i), f);
+        d.remove_child(d.node(f).parent, f);
+        assert_eq!(d.form_owner(i), NONE);
+        assert!(d.has_hidden_form_owners());
+        d.insert_child(c, i, NONE);
+        assert_eq!(d.form_owner(i), g);
+        assert!(!d.has_hidden_form_owners());
     }
 
     #[test]

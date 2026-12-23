@@ -3,7 +3,8 @@
 <title>form-in-table</title>
 <!-- B461 (task 035a0): a form misplaced in a table ends up empty beside the rows, and the parser still
      makes it the form owner of the controls in them, until one of the two leaves the tree without the
-     other or the control gets a form attribute. Logged lines are compared with Firefox. -->
+     other or the control gets a form attribute. The same for images, whose form attribute says nothing (B466,
+     task f1cb1). Logged lines are compared with Firefox. -->
 <div id="page"></div>
 <div id="first"><table id="t1"><form id="f1" action="javascript:void 0"><input type="hidden" name="hid" value="h"><tr id="r1"><td><input id="in" name="a" value="1"><button id="bu" name="b" value="2"></button>
 <textarea id="ta" name="c">3</textarea><select id="se" name="d"><option id="op" value="4"></option></select><fieldset id="fs"><legend id="lg"></legend></fieldset>
@@ -106,8 +107,52 @@ document.write(`<table><form id=w1><tr><td><input id=w2><table><form id=w3><tr><
 log(`written ${["w2", "w4", "w5", "w6"].map(id => name($(id).form)).join(" ")} ${$("w3")} ${$("w1").length}`);
 document.write("<form id=x1><div></form><form id=x2><input id=x3></form><input id=x4></div>");
 log(`crossed ${name($("x3").form)} ${name($("x4").form)} ${name($("x3").closest("form"))} ${$("x1").length} ${$("x2").length}`);
-document.write("<table><form id=y1><tr><td>"); $("y1").remove(); document.write("<input id=y2></table>");
+document.write("<table><form id=y1><tr><td>"); $("y1").remove(); // (</form>: the parser would drop every later form while it still has this one)
+document.write("<input id=y2></table></form>");
 log(`form gone while parsing ${name($("y2").form)}`);
+
+// images (B466): such a form has them by name, and is on the scope chain of their handlers
+const what = v => v === undefined || v === null ? String(v) : v instanceof RadioNodeList ? `list ${list(v)}` : v instanceof Element ? name(v) : typeof v;
+const pictures = `<div id=out><img id=k name=pic><table id=t><tbody id=b><form id=f><tr id=r><td id=c><img id=i name=pic><img id=j name=both form=g><input id=n name=both></td></tr></form></table></div><form id=g><p id=p><img id=l name=pic></p></form><div id=d></div>`;
+const withImages = (w, change) => {
+  const doc = new DOMParser().parseFromString(pictures, "text/html"), q = id => doc.getElementById(id);
+  const i = q("i"), j = q("j"), f = q("f"), g = q("g");
+  let extra;
+  try { extra = change(q, doc, i, f, g); } catch (e) { extra = `${e.name}`; }
+  log(`images, ${w}: f ${[f.pic, f.i, f.j, f.both].map(what).join(", ")}; g ${[g.pic, g.i, g.j].map(what).join(", ")}; ${f.length}${extra === undefined ? "" : ` ${extra}`}`);
+};
+withImages("parsed", (q, doc, i, f) => `${what(f.elements.pic)} ${"pic" in f} ${"k" in f} ${f.contains(i)}`);
+withImages("past name", (q, doc, i, f) => { f.pic; i.name = "other"; return `${what(f.pic)} ${what(f.other)}`; });
+withImages("past name, removed", (q, doc, i, f) => { f.pic; i.name = "other"; i.remove(); });
+withImages("two of a name", (q, doc, i, f) => { q("j").name = "pic"; });
+withImages("two of a name, reordered", (q, doc, i, f) => { const j = q("j"); j.name = "pic"; j.after(i); });
+withImages("control gone", q => { q("n").remove(); });
+withImages("form attribute", (q, doc, i) => { i.setAttribute("form", "g"); });
+withImages("form attribute, removed", q => { q("j").removeAttribute("form"); });
+withImages("table removed", q => { q("t").remove(); });
+withImages("table moved into a form", q => { q("p").append(q("t")); });
+withImages("then its form removed", q => { q("p").append(q("t")); q("f").remove(); });
+withImages("then the row moved", q => { q("p").append(q("t")); q("f").remove(); q("p").append(q("r")); });
+withImages("form removed", q => { q("f").remove(); });
+withImages("form moved", q => { q("d").append(q("f")); });
+withImages("form moved around the table", q => { const f = q("f"); q("out").append(f); f.append(q("t")); });
+withImages("image removed", (q, doc, i) => { i.remove(); });
+withImages("image moved", (q, doc, i) => { q("c").append(i); });
+withImages("image moved into the form", (q, doc, i, f) => { f.append(i); });
+withImages("image moved into another form", (q, doc, i) => { q("p").prepend(i); });
+withImages("row moved into another form", q => { q("p").append(q("r")); });
+withImages("inner HTML again", q => { q("out").innerHTML = q("out").innerHTML; const f = q("f"); return `now ${what(f.pic)} ${what(f.both)}`; });
+withImages("cloned", q => { const f = q("t").cloneNode(true).querySelector("form"); return `clone ${what(f.pic)}`; });
+withImages("adopted", q => { document.adoptNode(q("t")); });
+// (what the handler's scope chain finds: the form's own members, and its named image)
+window.scoped = (e, form, image) => log(`handler of ${e.id}: ${form} ${image}`);
+const handler = "scoped(this, typeof requestSubmit, typeof zp)";
+document.write(`<img id=z0 onclick="${handler}"><table><form id=z1><tr><td><img id=z2 name=zp onclick="${handler}"><img id=z3 name=zq form=f2 onclick="${handler}"><img id=z4 onclick="${handler}"></table></form>`);
+const click = id => $(id).dispatchEvent(new Event("click"));
+log(`written images ${what($("z1").zp)} ${what($("z1").zq)}`);
+click("z0"); click("z2"); click("z3");
+// (z4: the engine keeps the scope chain of an element's first compiled handler for its later ones)
+$("z1").remove(); click("z4");
 </script>
 <table><form id="late"><tr><td><input id="before"><script>
 log(`while parsing ${name($("before").form)} ${$("late").length}`);

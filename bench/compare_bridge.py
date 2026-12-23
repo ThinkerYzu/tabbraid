@@ -63,7 +63,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 errors, the value submitted, reset, disabled
   form-in-table  a form misplaced in a table (GAPS B461, task 035a0): the parser makes it the owner of the
                 controls in the rows; submission, validity, radio groups, and the owner after the form, a
-                control or the table moves, a form attribute, cloning, DOMParser and document.write
+                control or the table moves, a form attribute, cloning, DOMParser and document.write; the images
+                it has by name (B466, task f1cb1)
   legacy-factories  new Image(), new Audio() and new Option() with the page's createElement, createTextNode,
                 setAttribute, appendChild and media src setter replaced (GAPS B447, task 4ff7c: Fidelity's
                 Ensighten watched the runtime's beacon images): none is called, and the elements' state

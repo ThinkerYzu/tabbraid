@@ -90,8 +90,8 @@ var interfacesFixture = (() => {
   face.internals.states.add("on");
   face.internals.ariaLabel = "label";
   const faceStates = face.internals.states, faceValidity = face.internals.validity;
-  // (task 035a0) a form misplaced in a table, which only the parser made its control's owner
-  const tableForm = new DOMParser().parseFromString("<table><form><tr><td><input name=cell>", "text/html").querySelector("form");
+  // (task 035a0) a form misplaced in a table, which only the parser made its control's and image's owner
+  const tableForm = new DOMParser().parseFromString("<table><form><tr><td><input name=cell><img name=pic>", "text/html").querySelector("form");
   document.body.append(tableForm.parentNode);
   // a form's past names map: the control a name gave, after the control's name changed
   const pastForm = document.createElement("form");

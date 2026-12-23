@@ -300,14 +300,13 @@
   // (bridge.js takes it from the window)
   const formControlNative = isWorker ? null : global.__mrtFormControl;
   // its form owner (HTML #reset-the-form-owner; the C++ layer's, as bridge.js's formOwner); for a
-  // legend, its fieldset's; for an image, its nearest form ancestor
+  // legend, its fieldset's
   function formOwnerForScope(el, local) {
     if (local === "legend") {
       const p = el.parentElement;
       return p && reflectApply(namespaceOf, p, []) === HTML_NS && reflectApply(localNameOf, p, []) === "fieldset" ? formOwnerForScope(p, "fieldset") : null;
     }
-    if (local !== "img") return formControlNative(0, el);
-    return el.parentElement ? el.parentElement.closest("form") : null;
+    return formControlNative(0, el);
   }
   const rawHandler = (body, element) => { const r = { __proto__: null, body, element }; rawHandlers.add(r); return r; };
   // Where element `el`'s content attribute `name` puts its handler: the element; the window of its

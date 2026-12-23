@@ -2826,10 +2826,11 @@ extern "C" fn mrt_dom_form_owner(h: *mut c_void, id: u32) -> u32 {
 }
 
 /// Whether a control's form owner is not what its `form` attribute and ancestors say
-/// (`Dom::has_hidden_form_owner`): 1 or 0.
+/// (`Dom::has_hidden_form_owner`), or for id 0 whether that is so of any control: 1 or 0.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_has_hidden_form_owner(h: *mut c_void, id: u32) -> i32 {
-    unsafe { host(h) }.dom.has_hidden_form_owner(id) as i32
+    let dom = &unsafe { host(h) }.dom;
+    (if id == 0 { dom.has_hidden_form_owners() } else { dom.has_hidden_form_owner(id) }) as i32
 }
 
 /// Whether a form control is disabled (`Dom::disabled_state`): 1 or 0.

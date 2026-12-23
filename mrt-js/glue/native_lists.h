@@ -971,6 +971,16 @@ static void FormControlIds(uint32_t form, std::vector<uint32_t>& out) {
   }
 }
 
+// The images that are `form`'s by name, as node ids in tree order: those below it, or, once the parser
+// has given any element a form that the tree does not show, all of the tree's whose owner it is.
+static void FormImageIds(uint32_t form, std::vector<uint32_t>& out) {
+  if (!mrt_dom_has_hidden_form_owner(tJs->host, 0)) return QueryIds(form, "img", out);
+  uint32_t root = form;
+  while (uint32_t p = mrt_dom_link(tJs->host, root, LINK_PARENT)) root = p;
+  QueryIds(root, "img", out);
+  std::erase_if(out, [form](uint32_t el) { return mrt_dom_form_owner(tJs->host, el) != form; });
+}
+
 // ---- bridge.js's adapters (__mrtList, deleted from the window once taken) ----
 //
 // __mrtList(op, ...): 0 (iface, proto, query, named, names, setter, depends, node, key): a query list,
@@ -983,6 +993,7 @@ static void FormControlIds(uint32_t form, std::vector<uint32_t>& out) {
 // 3 (node, key): node's list `key` when it is alive, else undefined.
 // 4 (node, key, list): records `list` (a native list) as node's list `key`; returns it.
 // 5 (form): the controls of form.elements as a new array (FormControlIds).
+// 6 (form): the form's images as a new array (FormImageIds).
 NATIVE(Global_mrtList) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -1079,11 +1090,12 @@ NATIVE(Global_mrtList) {
       args.rval().set(args.get(3));
       return true;
     }
-    case 5: {
+    case 5:
+    case 6: {
       uint32_t form = NodeOf(args.get(1));
       if (!form) return ThrowTypeError(cx, "__mrtList: (form)");
       std::vector<uint32_t> ids;
-      FormControlIds(form, ids);
+      (args[0].toInt32() == 5 ? FormControlIds : FormImageIds)(form, ids);
       JS::RootedObject arr(cx, JS::NewArrayObject(cx, ids.size()));
       if (!arr) return false;
       JS::RootedValue v(cx);

@@ -4619,8 +4619,6 @@
       if (found.length < 2) return found[0];
       return radioList(list, name);
     };
-    // (through Node's own members: a form's named properties shadow its built-ins)
-    const nodeContains = Node.prototype.contains, qsaAll = Element.prototype.querySelectorAll;
     const formControls = form => listNative(5, form);
     // (native stand-ins over the piece "forms-form" below: native_html.h, task bd9f6)
     lazyMember(HTMLFormElement.prototype, "elements", "getter", 0, LAZY_FORM);
@@ -4661,11 +4659,10 @@
     };
     // The form's named getter (HTMLFormElement::NamedGetter, HTML #the-form-element's supported
     // property names): its controls whose id or name is the name, one or a RadioNodeList as
-    // elements.namedItem gives; else its <img> descendants with that id or name; else the element
+    // elements.namedItem gives; else its images (<img>) with that id or name; else the element
     // the name last gave (the past names map) while the form still owns it.
     const pastNames = new WeakMap();
     const isHTMLImg = el => el.localName === "img" && el.namespaceURI === "http://www.w3.org/1999/xhtml";
-    const ownedBy = (el, form) => isHTMLImg(el) ? reflectApply(nodeContains, form, [el]) : formOwner(el) === form;
     // each name's controls and images, in tree order, kept while what they depend on is unchanged
     // (every property read on a form looks its name up here, form.elements too)
     const nameTables = new WeakMap();
@@ -4683,7 +4680,7 @@
         if (!list.includes(el)) list.push(el);
       };
       for (const el of formControls(form)) { add(table.controls, el.getAttribute("id"), el); add(table.controls, el.getAttribute("name"), el); }
-      for (const el of arrayFrom(reflectApply(qsaAll, form, ["img"]))) {
+      for (const el of listNative(6, form)) {
         if (isHTMLImg(el)) { add(table.images, el.getAttribute("id"), el); add(table.images, el.getAttribute("name"), el); }
       }
       return table;
@@ -4705,7 +4702,7 @@
         return found;
       }
       const el = past && past.get(name);
-      if (el && ownedBy(el, form)) return el;
+      if (el && formOwner(el) === form) return el;
       if (el) past.delete(name);
       return undefined;
     };
