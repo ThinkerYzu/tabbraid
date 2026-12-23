@@ -241,6 +241,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 (submit(), a submit button, requestSubmit, Facebook's 1 x 1 inner frame whose onload submits
                 to another site), a link clicked in it, its own location to this origin, another site and
                 about:blank: the frame element's load and the frame's new document
+  face-features  form-associated custom elements (GAPS B464): :state() and what it restyles, a label's click,
+                focus(), blur() and activeElement with a shadow root that delegates focus, ElementInternals.shadowRoot
   form-data     a form's data (GAPS B463): fieldset.elements, new FormData(form) and the formdata event, the bytes
                 the server gets of a binary File from a form, fetch and XMLHttpRequest, an <output> and its form's reset
   form-target   links and forms whose target names a frame (GAPS B462): GET and POST and its encodings, a submit
@@ -415,8 +417,8 @@ def run(case, tmp):
 
 def main():
     # a page named *-child.html is loaded by a case (a frame's src), and *-seed.html makes a case's
-    # profile (CASE_SEEDS): not cases
-    cases = sys.argv[1:] or sorted(f[:-5] for f in os.listdir(CASES) if f.endswith(".html") and not f.endswith(("-child.html", "-seed.html")))
+    # profile (CASE_SEEDS): not cases; controls-restore needs a driver that reloads (test_runtime_control.py)
+    cases = sys.argv[1:] or sorted(f[:-5] for f in os.listdir(CASES) if f.endswith(".html") and not f.endswith(("-child.html", "-seed.html")) and not f.startswith("controls-restore"))
     server = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "-d", CASES],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # the same cases on another port: another origin of the same site (sframes, SPEC decision 19)

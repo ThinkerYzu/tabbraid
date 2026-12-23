@@ -52,6 +52,10 @@
   const fi = fx.face.internals;
   if (!(fi instanceof ElementInternals) || fi.form !== fx.faceForm || fx.faceForm.elements[1] !== fx.face) fail("ElementInternals form");
   if (fi.validationMessage !== "bad" || !fi.validity.badInput || fi.validity !== fx.faceValidity || fi.validity.valid || fi.willValidate) fail("ElementInternals validity");
+  // (task 74e5d) the arena's copy of the states, and changes of them after the load
+  if (!fx.face.matches(":state(on)")) fail(":state()");
+  fi.states.add("later");
+  if (!fx.face.matches(":state(later)") || !fi.states.delete("later") || fx.face.matches(":state(later)")) fail(":state() after a change");
   if (fi.states !== fx.faceStates || [...fi.states].join() !== "on" || fi.ariaLabel !== "label" || fi.role !== null) fail("ElementInternals states");
   if (!fx.face.matches(":disabled")) fail("x-face disabled");
   try { fx.face.attachInternals(); fail("attachInternals twice"); } catch (e) { if (e.name !== "NotSupportedError") throw e; }

@@ -928,6 +928,7 @@ impl StyleDom {
         use style::values::GenericAtomIdent;
         let mut snapshot = style::selector_parser::ServoElementSnapshot::new();
         snapshot.state = data.state.map(style_dom::ElementState::from_bits_retain);
+        snapshot.custom_states = data.custom_states.as_ref().map(|names| names.iter().map(|n| style::values::AtomIdent::from(&**n)).collect());
         snapshot.attrs = data.attrs.as_ref().map(|attrs| {
             attrs
                 .iter()

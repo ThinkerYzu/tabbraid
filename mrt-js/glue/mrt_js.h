@@ -278,6 +278,8 @@ int32_t mrt_dom_attr_index(void* host, uint32_t id, const char* name, size_t nam
 void mrt_dom_set_target(void* host, uint32_t doc, uint32_t element);
 // A form control's state bits (FORM_* in mrt-dom's forms.rs): those of `mask` set to `bits`.
 void mrt_dom_set_form_state(void* host, uint32_t id, uint32_t mask, uint32_t bits);
+// Adds a name to an element's custom states (ElementInternals.states, for :state()), or removes it.
+void mrt_dom_set_custom_state(void* host, uint32_t id, const char* name, size_t len, int32_t on);
 // An <img>'s image state for layout: status 0 no request, 1 loading, 2 loaded with its size, 3 broken.
 void mrt_dom_set_image_state(void* host, uint32_t id, uint32_t status, uint32_t width, uint32_t height);
 // The FORM_* bits, 1 << 16 for willValidate and 1 << 17 for valueMissing; -1 for a non-element.

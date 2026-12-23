@@ -1,0 +1,18 @@
+<!doctype html><meta charset="utf-8"><title>Label focus</title>
+<style>body{margin:20px;font:16px sans-serif} label,x-d{display:block;margin:10px} p{margin:0}</style>
+<label id="label" for="field">Label</label><x-d id="field"></x-d><label id="other" for="plain">Other</label><input id="plain">
+<script>
+// Task 74e5d (B464): a label of a form-associated custom element whose shadow root delegates focus.
+// The viewer's copy has no custom elements, so its browser does nothing for the label's click: the
+// runtime focuses the input inside, and the copy follows. The owner then types into it.
+const log=s=>console.log(s);
+customElements.define('x-d',class extends HTMLElement{
+ static formAssociated=true;
+ constructor(){super();this.root=this.attachShadow({mode:'open',delegatesFocus:true});this.root.innerHTML='<p id=text>text</p><input id=inner>';}
+});
+const field=document.getElementById('field'), inner=field.root.getElementById('inner');
+inner.addEventListener('focus',()=>log('FOCUS '+document.activeElement.id+' '+field.root.activeElement.id));
+inner.addEventListener('blur',()=>log('BLUR inner'));
+inner.addEventListener('input',()=>log('INPUT '+inner.value+' '+document.activeElement.id+' '+field.root.activeElement?.id));
+field.addEventListener('click',e=>log('CLICK '+e.target.id));
+</script>

@@ -1610,6 +1610,9 @@ mrt-js/glue/xpath/txXSLTProcessor.cpp
 mrt-js/glue/xpath/txXSLTProcessor.h
 mrt-js/glue/xpath/xmltok_bytetypes.h
 mrt-js/tools/gen_dom_arity.py
+bench/bridge-cases/controls-restore-away.html
+bench/bridge-cases/controls-restore.html
+bench/bridge-cases/face-features.html
 bench/bridge-cases/form-data.html
 bench/bridge-cases/form-in-table-child.html
 bench/bridge-cases/form-in-table.html
@@ -1621,3 +1624,4 @@ mrt-dom/src/forms.rs
 bench/wpt/tests/dom-final-fixes.html
 bench/wpt/tests/beforeunload-coercion-event.html
 bench/wpt/tests/cloned-script-already-started.html
+bench/http-viewer/label-focus.html

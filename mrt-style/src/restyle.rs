@@ -27,6 +27,8 @@ pub struct ElementSnapshotData {
     pub attrs: Option<Vec<(String, String, String)>>,
     /// `ElementState` bits, if the state changed.
     pub state: Option<u64>,
+    /// The custom states (`:state()`), if they changed.
+    pub custom_states: Option<Vec<Box<str>>>,
     pub changed_attrs: Vec<String>,
     pub id_changed: bool,
     pub class_changed: bool,
@@ -476,6 +478,18 @@ impl RestyleRecorder {
         };
         if snapshot.state.is_none() {
             snapshot.state = Some(old_state);
+        }
+    }
+
+    /// Call before the custom states of `element` (`ElementInternals.states`) change.
+    // Gecko: layout/style/RestyleManager.cpp RestyleManager::CustomStatesWillChange
+    // (MaybeRestyleForNthOfCustomState: NOT PORTED, as `:nth-child(... of S)` does not parse, GAPS B76)
+    pub fn custom_states_will_change(&mut self, dom: &Dom, element: NodeId) {
+        if !self.styled.contains(&element) {
+            return;
+        }
+        if let Some(snapshot) = self.snapshot_for(element) {
+            snapshot.custom_states.get_or_insert_with(|| dom.custom_states(element).to_vec());
         }
     }
 

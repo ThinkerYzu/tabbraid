@@ -173,7 +173,11 @@ pub fn encode_ops(ops: &[RestyleOp]) -> Vec<u8> {
                 for a in &s.changed_attrs {
                     put_str(&mut out, a);
                 }
-                put_u32(&mut out, s.id_changed as u32 | (s.class_changed as u32) << 1 | (s.other_attributes_changed as u32) << 2);
+                put_u32(&mut out, s.id_changed as u32 | (s.class_changed as u32) << 1 | (s.other_attributes_changed as u32) << 2 | (s.custom_states.is_some() as u32) << 3);
+                if let Some(names) = &s.custom_states {
+                    put_u32(&mut out, names.len() as u32);
+                    names.iter().for_each(|n| put_str(&mut out, n));
+                }
             }
             RestyleOp::Everything => put_u32(&mut out, 4),
         }
@@ -200,9 +204,10 @@ pub fn decode_ops(b: &[u8]) -> Vec<RestyleOp> {
                 let state = (r.u32() == 1).then(|| r.u64());
                 let changed_attrs = (0..r.u32()).map(|_| r.string()).collect();
                 let bits = r.u32();
+                let custom_states = (bits & 8 != 0).then(|| (0..r.u32()).map(|_| r.string().into()).collect());
                 RestyleOp::Snapshot(
                     n,
-                    ElementSnapshotData { attrs, state, changed_attrs, id_changed: bits & 1 != 0, class_changed: bits & 2 != 0, other_attributes_changed: bits & 4 != 0 },
+                    ElementSnapshotData { attrs, state, custom_states, changed_attrs, id_changed: bits & 1 != 0, class_changed: bits & 2 != 0, other_attributes_changed: bits & 4 != 0 },
                 )
             }
             4 => RestyleOp::Everything,

@@ -727,7 +727,7 @@ function build(spec) {
 }
 function shadow(host, spec) {
   let root = host.shadowRoot;
-  try { root = root || host.attachShadow({ mode: "open" }); } catch (e) { return; }
+  try { root = root || host.attachShadow({ mode: "open", delegatesFocus: !!spec.f }); } catch (e) { return; }
   nodes.set(spec.i, root);
   ids.set(root, spec.i);
   if (globalThis.inputWatch) globalThis.inputWatch(root);
@@ -759,7 +759,9 @@ for (const op of ops) {
     // the element the page focused (id, or 0 for none, then seq): the tab's copy takes the focus; its
     // focus and blur events are not the owner's (INPUT_CAPTURE)
     globalThis.mirrorFocusSeq = arg;
-    const el = id ? nodes.get(id) : null, active = doc.activeElement;
+    const el = id ? nodes.get(id) : null;
+    let active = doc.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
     globalThis.mirrorPageFocus = true;
     try {
       if (el) el.focus({ preventScroll: true });
@@ -889,7 +891,9 @@ const listener = e => {
   if (startsTask(e.type)) task++;
   lastType = e.type;
   // the tab's scroll offset with every event, and the page's last scroll the tab has applied
-  const ev = { type: e.type, iface, target, active: idOf(doc.activeElement), task, bubbles: e.bubbles,
+  let active = doc.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  const ev = { type: e.type, iface, target, active: idOf(active), task, bubbles: e.bubbles,
     cancelable: e.cancelable, composed: e.composed, fields, scroll: [window.scrollX, window.scrollY],
     scrollSeq: globalThis.mirrorScrollSeq || 0, focusSeq: globalThis.mirrorFocusSeq || 0, at: Date.now() };
   // the tab's events of the page's own scroll (MIRROR_APPLY), which the runtime fired itself: the
@@ -4887,6 +4891,9 @@ def run(name, url, app=None):
         # a document URL of the tab's history -> the referrer its load sent: a traversal back to it
         # sends that one again, as Gecko's session history entry keeps its referrer info
         entry_referrer = {}
+        # a history entry's index -> (its URL, the states its document's form-associated custom elements
+        # had when it was left), given back when a reload or a traversal loads that URL there again
+        entry_controls = {}
         page.url = document_url(doc["ok"]["url"], final)
 
         def load_destination(rt, req, new_api, n):
@@ -4953,6 +4960,9 @@ def run(name, url, app=None):
             javascript: URL's result)."""
             url = req["url"]
             dest = document_url(got["url"], url)
+            kept_url, controls = entry_controls.get(index, (None, None))
+            if kind == 0 or kept_url != entries[index]:
+                controls = None
             entries[index] = dest
             origin, secure, isolated = document_global(dest, got.get("headers"))
             if env_key(secure, isolated) not in load_env(env_path)["entries"]:
@@ -4987,6 +4997,9 @@ def run(name, url, app=None):
             entry_referrer[dest] = got.get("referrer") or ""
             new.navigation = {"referrer": got.get("referrer") or "", "history": {"entries": entries, "index": index}, "type": kind,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
+            # (a redirect can lead to another origin than the one the states are from)
+            if controls and document_global(kept_url, [])[0] == document_global(dest, [])[0]:
+                new.navigation["controls"] = controls
             if WINDOW is not None:
                 # (a window keeps its opener across its navigations; its name is not carried)
                 new.navigation.update(auxiliary=True, opener=bool(WINDOW.get("opener")))
@@ -5021,6 +5034,8 @@ def run(name, url, app=None):
                 tab_session[kept["origin"]] = kept.get("items") or []
             hist = req.get("history") or {}
             current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
+            leaving = int(hist.get("index") or 0)
+            entry_controls[leaving] = (current, req.get("controls") or {})
             record = {"from": current, "url": req["url"], "method": req.get("method") or "GET",
                       "how": "traverse" if req.get("traverse") is not None else "reload" if req.get("reload") else "replace" if req.get("replace") else "push"}
             t = time.time()
@@ -5042,6 +5057,10 @@ def run(name, url, app=None):
             record.update(url=new.url, origin=new.origin, pid=new.proc.pid, document=new.document_route)
             navigations.append(record)
             frames.pending_page = new
+            # (the entries a new document replaced or cut off are gone)
+            if record["how"] in ("push", "replace"):
+                for i in [i for i in entry_controls if i > leaving or (i == leaving and record["how"] == "replace")]:
+                    del entry_controls[i]
             return {"ok": {"committed": True}}
 
         def switch(old, new):
@@ -5148,6 +5167,7 @@ def run(name, url, app=None):
             runtime forgets its own first, so a navigation it starts later brings none of it back."""
             tab_session.clear()
             entry_referrer.clear()
+            entry_controls.clear()
 
         if frames.viewer:
             frames.window_op = window_op

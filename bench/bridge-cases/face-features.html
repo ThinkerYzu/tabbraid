@@ -1,0 +1,140 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>face-features</title>
+<!-- B464 (task 74e5d): custom elements' :state(), the focus of a shadow root that delegates focus (a
+     label's click, focus(), blur(), activeElement) and ElementInternals.shadowRoot. Logged lines are
+     compared with Firefox. formStateRestoreCallback needs a reload: controls-restore.html. -->
+<style>
+  x-s { display: block; color: rgb(0, 0, 0) }
+  x-s:state(on) { color: rgb(1, 1, 1) }
+  x-s:state(on):state(big) { color: rgb(2, 2, 2) }
+  x-s:state(on) + p { color: rgb(3, 3, 3) }
+  x-s:state(on) .in { color: rgb(4, 4, 4) }
+  x-s:not(:state(on)) .out { color: rgb(5, 5, 5) }
+  x-s:state(On) { background-color: rgb(6, 6, 6) }
+  #list > :state(on) ~ :state(on) { color: rgb(7, 7, 7) }
+</style>
+<x-s id="s1"><b class="in">i</b><b class="out">o</b></x-s><p id="after">p</p>
+<div id="list"><x-s></x-s><x-s></x-s><x-s></x-s><x-s></x-s></div>
+<label id="l1" for="d1">one <span id="l1s">span</span></label><x-d id="d1"></x-d>
+<label id="l2">two <x-d id="d2"></x-d></label>
+<label id="l3" for="d3">three</label><x-d id="d3" disabled></x-d>
+<label id="l4" for="n1">four</label><x-n id="n1"></x-n>
+<input id="plain">
+<x-late id="late"></x-late>
+<x-decl id="decl"><template shadowrootmode="closed"><i>declared</i></template></x-decl>
+<x-c1 id="c1"><template shadowrootmode="open" shadowrootclonable>c</template></x-c1>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const attempt = fn => { try { return String(fn()); } catch (e) { return `${e.name}: ${e.message}`; } };
+const color = (el, pseudo) => getComputedStyle(el, pseudo).color.replace(/^rgb\((\d+), .*/, "$1");
+
+// ---- :state() ----
+class S extends HTMLElement {
+  constructor() {
+    super();
+    this.i = this.attachInternals();
+    this.root = this.attachShadow({ mode: "open" });
+    this.root.innerHTML = "<style>:host(:state(on)) u { color: rgb(20, 20, 20) }</style><u>u</u><slot></slot>";
+  }
+}
+customElements.define("x-s", S);
+const s1 = $("s1"), states = s1.i.states;
+const look = what => log(`${what}: self=${color(s1)} next=${color($("after"))} in=${color(s1.querySelector(".in"))} out=${color(s1.querySelector(".out"))} ` +
+  `host=${color(s1.root.querySelector("u"))} bg=${getComputedStyle(s1).backgroundColor} ` +
+  `matches=${s1.matches(":state(on)")},${s1.matches(":state(big)")} found=${document.querySelectorAll(":state(on)").length} closest=${!!s1.querySelector("b").closest(":state(on)")}`);
+look("none");
+states.add("on"); look("on");
+states.add("big"); look("on big");
+states.add("on"); look("on again");
+log(`delete: ${states.delete("on")} ${states.delete("on")}`); look("big");
+states.add("on"); states.clear(); look("cleared");
+states.add("on"); states.delete("on"); look("on and off at once");
+states.add("ON"); look("ON"); states.clear();
+states.add("a b"); states.add(""); log(`odd names: ${s1.matches(":state(a\\ b)")} ${[...states].map(x => `[${x}]`).join("")}`); states.clear();
+for (const sel of [":state()", ":state(1)", ":state(a b)", ":state", ":--on", ":state( on )", ":STATE(on)"]) log(`${sel}: ${attempt(() => s1.matches(sel)).split(":")[0]}`);
+const list = [...$("list").children], nth = () => list.map(e => color(e)).join();
+log(`list, none: ${nth()}`);
+list[0].i.states.add("on"); list[2].i.states.add("on"); log(`first and third: ${nth()}`);
+list[1].i.states.add("on"); log(`second too: ${nth()}`);
+list[0].i.states.clear(); log(`first cleared: ${nth()}`);
+const copy = list[1].cloneNode(true); log(`clone: ${copy.matches(":state(on)")} ${copy.i.states.size}`);
+list[1].remove(); log(`removed: ${list[1].matches(":state(on)")}`); $("list").append(list[1]); log(`back: ${nth()}`);
+const free = document.createElement("x-s"); free.i.states.add("on"); log(`never inserted: ${free.matches(":state(on)")}`);
+$("list").append(free); log(`inserted: ${color(free)}`);
+
+// ---- focus ----
+class D extends HTMLElement {
+  static formAssociated = true;
+  constructor() {
+    super();
+    this.i = this.attachInternals();
+    this.root = this.attachShadow({ mode: "closed", delegatesFocus: true });
+    this.root.innerHTML = "<p>text</p><input disabled><input id=first><input id=second><slot></slot>";
+  }
+}
+customElements.define("x-d", D);
+customElements.define("x-n", class extends HTMLElement {
+  static formAssociated = true;
+  constructor() { super(); this.i = this.attachInternals(); this.root = this.attachShadow({ mode: "open" }); this.root.innerHTML = "<input id=inner>"; }
+});
+const name = el => el === null ? "null" : el === undefined ? "undefined" : el === document.body ? "body" : el.id || el.localName;
+let seen = [];
+for (const type of ["focus", "blur", "focusin", "focusout"]) {
+  // (not the document's own, when the window gets the focus: B153)
+  document.addEventListener(type, e => { if (e.target.nodeType === 1) seen.push(`${type}@${name(e.target)}<${name(e.relatedTarget)}`); }, true);
+}
+document.addEventListener("click", e => seen.push(`click@${name(e.target)}`), true);
+const roots = [["d1", $("d1").root], ["d2", $("d2").root], ["d3", $("d3").root], ["n1", $("n1").root]];
+for (const [id, root] of roots) for (const type of ["focus", "blur"]) root.addEventListener(type, e => seen.push(`${id}/${type}@${name(e.target)}<${name(e.relatedTarget)}`), true);
+const focused = what => {
+  log(`${what}: ${name(document.activeElement)} ${roots.map(([id, r]) => `${id}=${name(r.activeElement)}`).join(" ")} [${seen.join(" ")}]`);
+  seen = [];
+};
+$("l1").click(); focused("label for=");
+$("l1s").click(); focused("again, a span in the label");
+$("plain").focus(); focused("an input");
+$("l2").click(); focused("label around");
+$("d1").root.getElementById("second").focus(); focused("second input");
+$("l1").click(); focused("label, focus already inside");
+$("d1").focus(); focused("focus(), focus already inside");
+$("d1").blur(); focused("host blur()");
+$("d2").blur(); focused("blur() of a host without the focus");
+$("l3").click(); focused("label of a disabled one");
+$("d3").focus(); focused("focus() of a disabled one"); $("d3").blur(); focused("its blur()");
+$("l4").click(); focused("label, no delegation");
+$("n1").focus(); focused("focus(), no delegation");
+$("n1").root.getElementById("inner").focus(); focused("inside, no delegation");
+$("n1").blur(); focused("host blur(), no delegation");
+$("n1").root.getElementById("inner").blur(); focused("inner blur()");
+$("d1").tabIndex = 0; $("d1").focus(); focused("a tabindex on the host"); $("d1").blur(); $("d1").removeAttribute("tabindex"); seen = [];
+$("d1").root.getElementById("second").setAttribute("autofocus", ""); $("d1").focus(); focused("autofocus inside"); $("d1").blur(); seen = [];
+const outer = document.createElement("div"); outer.id = "outer"; document.body.append(outer);
+const outerRoot = outer.attachShadow({ mode: "open", delegatesFocus: true });
+outerRoot.innerHTML = "<div id=mid></div><button id=late>b</button>";
+const midRoot = outerRoot.getElementById("mid").attachShadow({ mode: "open", delegatesFocus: true });
+midRoot.innerHTML = "<a>no link</a><a id=deep href=x>link</a>";
+outer.focus(); log(`nested: ${name(document.activeElement)} ${name(outerRoot.activeElement)} ${name(midRoot.activeElement)}`);
+midRoot.innerHTML = ""; log(`focused one removed: ${name(document.activeElement)} ${name(outerRoot.activeElement)} ${name(midRoot.activeElement)}`);
+outer.focus(); log(`next delegate: ${name(document.activeElement)} ${name(outerRoot.activeElement)}`);
+outer.blur(); outer.style.display = "none"; outer.focus(); log(`not rendered: ${name(document.activeElement)}`);
+outer.style.display = ""; outerRoot.innerHTML = "<p>x</p>"; outer.innerHTML = "<input id=light>"; outer.focus(); log(`only light children: ${name(document.activeElement)}`);
+log(`activeElement of a stranger: ${attempt(() => Object.getOwnPropertyDescriptor(ShadowRoot.prototype, "activeElement").get.call(document.createDocumentFragment())).split(":")[0]}`);
+
+// ---- ElementInternals.shadowRoot ----
+const root = r => r === null ? "null" : r instanceof ShadowRoot ? `${r.mode} ${r.textContent}` : String(r);
+const early = $("late").attachShadow({ mode: "open" }); early.textContent = "before";
+class R extends HTMLElement { constructor() { super(); this.i = this.attachInternals(); this.atStart = this.i.shadowRoot; } }
+customElements.define("x-late", R);
+log(`attached before upgrade: ${root($("late").i.shadowRoot)} ${root($("late").shadowRoot)}`);
+customElements.define("x-decl", class extends R {});
+log(`declarative: ${root($("decl").atStart)} ${root($("decl").shadowRoot)}`);
+const own = new R(); own.attachShadow({ mode: "closed" }).textContent = "after"; log(`attached after: ${root(own.atStart)} ${root(own.i.shadowRoot)}`);
+customElements.define("x-ctor", class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "closed" }).textContent = "in"; this.i = this.attachInternals(); } });
+const upgraded = document.createElement("div"); upgraded.innerHTML = "<x-ctor></x-ctor>"; document.body.append(upgraded);
+log(`in the constructor: ${root(upgraded.firstChild.i.shadowRoot)}`);
+const cloned = $("c1").cloneNode(true); document.body.append(cloned); customElements.define("x-c1", class extends R {});
+log(`a declarative one: ${root($("c1").i.shadowRoot)}, its clone: ${root(cloned.i.shadowRoot)} ${root(cloned.shadowRoot)}`);
+</script>

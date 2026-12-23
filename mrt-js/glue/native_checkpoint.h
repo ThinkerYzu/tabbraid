@@ -620,8 +620,9 @@ static bool DebuggerGlobal_mutationObservers(JSContext* cx, unsigned argc, JS::V
 
 // customElementState() in the debugger global: {definitions: [[name, constructor, adopted,
 // attributeChanged, connected, connectedMove, disconnected, observedAttributes, formAssociated,
-// disableInternals, disableShadow, and when formAssociated: formAssociated, formDisabled and formReset
-// callbacks]...], elements: [[node, definition index]...] (by node), promises:
+// disableInternals, disableShadow, and when formAssociated: formAssociated, formDisabled, formReset and
+// formStateRestore callbacks]...], elements: [[node, definition index, and a control's state key if it
+// has one]...] (by node), promises:
 // [[name, promise]...] the whenDefined promises waiting, by name}, values wrapped for the caller. Reads only.
 static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -637,8 +638,8 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
   if (registry) {
     for (auto& def : registry->mDefinitions) {
       index[def.get()] = uint32_t(index.size());
-      JS::RootedValueArray<14> item(cx);
-      const int fields = def->mFormAssociated ? 14 : 11;
+      JS::RootedValueArray<15> item(cx);
+      const int fields = def->mFormAssociated ? 15 : 11;
       if (!NewString(cx, def->mType.data(), def->mType.size(), item[0])) return false;
       item[1].setObject(*def->mConstructor);
       JSObject* callbacks[] = {def->mAdoptedCallback, def->mAttributeChangedCallback, def->mConnectedCallback,
@@ -654,8 +655,9 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
       item[8].setBoolean(def->mFormAssociated);
       item[9].setBoolean(def->mDisableInternals);
       item[10].setBoolean(def->mDisableShadow);
-      JSObject* formCallbacks[] = {def->mFormAssociatedCallback, def->mFormDisabledCallback, def->mFormResetCallback};
-      for (int k = 0; k < 3; k++) item[11 + k].set(formCallbacks[k] ? JS::ObjectValue(*formCallbacks[k]) : JS::NullValue());
+      JSObject* formCallbacks[] = {def->mFormAssociatedCallback, def->mFormDisabledCallback, def->mFormResetCallback,
+                                   def->mFormStateRestoreCallback};
+      for (int k = 0; k < 4; k++) item[11 + k].set(formCallbacks[k] ? JS::ObjectValue(*formCallbacks[k]) : JS::NullValue());
       for (int k = 0; k < fields; k++) {
         if (!JS_WrapValue(cx, item[k])) return false;
       }
@@ -671,10 +673,13 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
   }
   std::sort(list.begin(), list.end());
   for (auto [node, i] : list) {
-    JS::RootedValueArray<2> pair(cx);
-    pair[0].setNumber(node);
-    pair[1].setNumber(i);
-    JSObject* array = JS::NewArrayObject(cx, pair);
+    JS::RootedValueArray<3> item(cx);
+    item[0].setNumber(node);
+    item[1].setNumber(i);
+    auto control = js->ce.mControls.find(node);
+    const bool keyed = control != js->ce.mControls.end() && !control->second.mStateKey.empty();
+    if (keyed && !NewString(cx, control->second.mStateKey.data(), control->second.mStateKey.size(), item[2])) return false;
+    JSObject* array = JS::NewArrayObject(cx, JS::HandleValueArray::subarray(item, 0, keyed ? 3 : 2));
     if (!array || !elements.append(JS::ObjectValue(*array))) return false;
   }
   JS::RootedObject out(cx, JS_NewPlainObject(cx));
@@ -2541,7 +2546,7 @@ static bool CheckpointNatives_mutationRecord(JSContext* cx, unsigned argc, JS::V
 
 // defineElement(name, constructor, adopted, attributeChanged, connected, connectedMove, disconnected,
 // observedAttributes, formAssociated, disableInternals, disableShadow, then for a form-associated one
-// its formAssociated, formDisabled and formReset callbacks): a definition of the page
+// its formAssociated, formDisabled, formReset and formStateRestore callbacks): a definition of the page
 // window's registry, after those defined before it, as define() made it, without reading the
 // constructor or its prototype: a valid custom element name not defined yet, a constructor no other
 // definition has, callbacks that are callable or null, the observed attributes only with an
@@ -2572,8 +2577,8 @@ static bool CheckpointNatives_defineElement(JSContext* cx, unsigned argc, JS::Va
     *callbacks[k] = &cb.toObject();
   }
   JS::Heap<JSObject*>* formCallbacks[] = {&definition->mFormAssociatedCallback, &definition->mFormDisabledCallback,
-                                          &definition->mFormResetCallback};
-  for (int k = 0; k < 3; k++) {
+                                          &definition->mFormResetCallback, &definition->mFormStateRestoreCallback};
+  for (int k = 0; k < 4; k++) {
     JS::HandleValue cb = args.get(11 + k);
     if (cb.isNullOrUndefined()) continue;
     if (!args[8].toBoolean() || !cb.isObject() || !JS::IsCallable(&cb.toObject())) return CheckpointFail(cx, "custom element callback");
@@ -2600,9 +2605,9 @@ static bool CheckpointNatives_defineElement(JSContext* cx, unsigned argc, JS::Va
   return true;
 }
 
-// elementDefinition(node, index): the element of node ID `node` (an element of the restored arena whose
+// elementDefinition(node, index, key): the element of node ID `node` (an element of the restored arena whose
 // state is custom, of the definition's name, with none yet) has the page registry's definition `index`.
-// (an element that failed to upgrade has none)
+// (an element that failed to upgrade has none). `key`: a custom control's state key, or undefined.
 static bool CheckpointNatives_elementDefinition(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   args.rval().setUndefined();
@@ -2619,7 +2624,8 @@ static bool CheckpointNatives_elementDefinition(JSContext* cx, unsigned argc, JS
   tJs->ce.mElementDefinition[node] = def;
   // (a custom control: its callbacks were told of the form owner and disabled state it has)
   if (mrt_dom_form_state(tJs->host, node) & FORM_CUSTOM_CONTROL) {
-    tJs->ce.mControls[node] = {mrt_dom_form_owner(tJs->host, node), mrt_dom_control_disabled(tJs->host, node) != 0};
+    tJs->ce.mControls[node] = {mrt_dom_form_owner(tJs->host, node), mrt_dom_control_disabled(tJs->host, node) != 0, ""};
+    if (args.get(2).isString() && !ArgUTF8(cx, args[2], tJs->ce.mControls[node].mStateKey)) return false;
   }
   return true;
 }
@@ -2883,7 +2889,7 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("observe", CheckpointNatives_observe, 10, 0),
     JS_FN("mutationRecord", CheckpointNatives_mutationRecord, 10, 0),
     JS_FN("defineElement", CheckpointNatives_defineElement, 11, 0),
-    JS_FN("elementDefinition", CheckpointNatives_elementDefinition, 2, 0),
+    JS_FN("elementDefinition", CheckpointNatives_elementDefinition, 3, 0),
     JS_FN("blobURL", CheckpointNatives_blobURL, 4, 0),
     JS_FN("error", CheckpointNatives_error, 1, 0),
     JS_FN("rejected", CheckpointNatives_rejected, 2, 0),

@@ -272,6 +272,7 @@ impl Element for H<'_> {
             | NonTSPseudoClass::Optional
             | NonTSPseudoClass::PlaceholderShown => self.state().intersects(pseudo_class.state_flag()),
             // the DEFINED state bit (see `state`)
+            NonTSPseudoClass::CustomState(ref state) => self.has_custom_state(&state.0),
             NonTSPseudoClass::Defined => self.t().dom.is_defined(self.id),
             NonTSPseudoClass::Disabled => self.t().dom.disabled_state(self.id) == Some(true),
             NonTSPseudoClass::Enabled => self.t().dom.disabled_state(self.id) == Some(false),
@@ -370,8 +371,8 @@ impl Element for H<'_> {
     fn is_root(&self) -> bool {
         self.node().parent == self.t().doc
     }
-    fn has_custom_state(&self, _name: &AtomIdent) -> bool {
-        false
+    fn has_custom_state(&self, name: &AtomIdent) -> bool {
+        self.t().dom.custom_states(self.id).iter().any(|s| **s == ***name)
     }
     fn add_element_unique_hashes(&self, _filter: &mut selectors::bloom::BloomFilter) -> bool {
         false
@@ -805,7 +806,11 @@ impl<'a> TElement for H<'a> {
         // Container queries are off for now: no sizes known.
         Default::default()
     }
-    fn each_custom_state<F: FnMut(&AtomIdent)>(&self, _callback: F) {}
+    fn each_custom_state<F: FnMut(&AtomIdent)>(&self, mut callback: F) {
+        for name in self.t().dom.custom_states(self.id) {
+            callback(&AtomIdent::from(&**name));
+        }
+    }
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
         self.selector_flags_now().contains(flags)
     }

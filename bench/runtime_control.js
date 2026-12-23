@@ -509,6 +509,7 @@
     input.trust = own && own.events && own.events.trust ? own.events.trust : e => e;
     input.controlDefault = own && own.controlDefault;
     input.nativeInterface = own && own.nativeInterface;
+    input.focusState = own && own.focusState;
     input.StaticRange = null;
     input.ctors = { __proto__: null, Event: win.Event, MouseEvent: win.MouseEvent, PointerEvent: win.PointerEvent || win.MouseEvent,
                     KeyboardEvent: win.KeyboardEvent, InputEvent: win.InputEvent || win.Event };
@@ -586,7 +587,11 @@
     const id = attr(n, "id");
     return call(prim.localName, n) + (id ? "#" + id : "");
   }
-  const activeElement = () => call(on.prim.activeElement, here.doc);
+  // (the focused element itself when it is in a shadow tree, not the host document.activeElement gives)
+  const activeElement = () => {
+    const el = call(on.prim.activeElement, here.doc);
+    return el === null || el === call(on.prim.body, here.doc) || !on.focusState ? el : call(on.focusState, on.mrt)[0];
+  };
   const TEXT_TYPES = { "": 1, text: 1, search: 1, url: 1, tel: 1, email: 1, password: 1, number: 1 };
   const isTextInput = el => tag(el) === "input" && hasOwn(TEXT_TYPES, typeOf(el));
   const isTextControl = el => isTextInput(el) || tag(el) === "textarea";

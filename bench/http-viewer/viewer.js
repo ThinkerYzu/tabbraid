@@ -168,7 +168,7 @@ function undoKey(task) {
   k.node.value = k.value;
   lastValues.set(k.node, k.value);
   k.after = null;
-  if (k.node.ownerDocument.activeElement === k.node) {
+  if (focusedIn(k.node.ownerDocument) === k.node) {
     try { k.node.setSelectionRange(k.start, k.end, k.direction); } catch (e) {}
   }
 }
@@ -176,15 +176,21 @@ function undoKey(task) {
 // runtime's last "v" op. An input event carries it as `base`, the value Firefox's editor edited
 // here, which the runtime's value may no longer be (task 464ad: a "v" op still on its way).
 let lastValues = new WeakMap();
+// The focused element of a document of the copy, through its shadow trees
+function focusedIn(doc) {
+  let el = doc.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return el;
+}
 function pageFocus() {
-  const doc = frame.contentDocument, node = focusWanted, active = doc.activeElement;
+  const doc = frame.contentDocument, node = focusWanted, active = focusedIn(doc);
   if (node && !node.isConnected) { focusWanted = null; return; }
   pageFocusing = true;
   try {
     if (node) node.focus({preventScroll: true});
     else if (active && active !== doc.body) active.blur();
   } finally { pageFocusing = false; }
-  if (!node || doc.activeElement === node) focusWanted = null;
+  if (!node || focusedIn(doc) === node) focusWanted = null;
 }
 function scrollElement(node, x, y) {
   node.scrollTo({left: x, top: y, behavior: "instant"});
@@ -712,7 +718,7 @@ function build(spec, doc = frame.contentDocument) {
   return node;
 }
 function shadow(host, spec) {
-  const root = host.shadowRoot || host.attachShadow({mode: "open"});
+  const root = host.shadowRoot || host.attachShadow({mode: "open", delegatesFocus: !!spec.f});
   nodes.set(spec.i, root); ids.set(root, spec.i);
   root.replaceChildren(...spec.c.map(c => build(c, host.ownerDocument)));
   mirrorAdoptedSheets(root, spec.adopted);
@@ -862,7 +868,7 @@ function apply(batch) {
     else if (kind === "v") {
       if (node.value !== arg) {
         node.value = arg;
-        if (keyStart?.node === node && keyStart.value === arg && node.ownerDocument.activeElement === node) {
+        if (keyStart?.node === node && keyStart.value === arg && focusedIn(node.ownerDocument) === node) {
           try { node.setSelectionRange(keyStart.start, keyStart.end, keyStart.direction); } catch (e) {}
         }
       }
@@ -930,9 +936,9 @@ function capture(e) {
   const doc = path[0].nodeType === 9 ? path[0] : path[0].ownerDocument, view = doc.defaultView || win;
   const iface = Object.prototype.toString.call(e).slice(8, -1), fields = {};
   for (let i = iface; OWN[i]; i = OWN[i][0]) for (const f of OWN[i][1]) fields[f] = e[f];
-  const ev = {type: e.type, iface, target, active: idOf(doc.activeElement), task: ++task, bubbles: e.bubbles,
+  const ev = {type: e.type, iface, target, active: idOf(focusedIn(doc)), task: ++task, bubbles: e.bubbles,
     cancelable: e.cancelable, composed: e.composed, fields, scroll: [win.scrollX, win.scrollY], scrollSeq, focusSeq, at: Date.now()};
-  if (doc !== top) ev.outerActive = idOf(top.activeElement);
+  if (doc !== top) ev.outerActive = idOf(focusedIn(top));
   if (element) ev.elementScroll = [element.scrollLeft, element.scrollTop, elementSeqs.get(element) ?? 0];
   else if (scrolled && keyScroll?.canceled) {
     const root = keyScroll.root;

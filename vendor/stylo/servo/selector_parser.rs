@@ -841,6 +841,8 @@ pub struct ServoElementSnapshot {
     pub id_changed: bool,
     /// Whether other attributes other than id or class changed or not.
     pub other_attributes_changed: bool,
+    /// The custom states (`:state()`) before the change, if they changed (mini runtime, GAPS B464).
+    pub custom_states: Option<Vec<AtomIdent>>,
 }
 
 impl ServoElementSnapshot {
@@ -955,20 +957,21 @@ impl ElementSnapshot for ServoElementSnapshot {
     /// Returns true if the snapshot has stored state for custom states
     #[inline]
     fn has_custom_states(&self) -> bool {
-        false
+        self.custom_states.is_some()
     }
 
     /// Returns true if the snapshot has a given CustomState
     #[inline]
-    fn has_custom_state(&self, _state: &AtomIdent) -> bool {
-        false
+    fn has_custom_state(&self, state: &AtomIdent) -> bool {
+        self.custom_states.as_ref().is_some_and(|states| states.contains(state))
     }
 
     #[inline]
-    fn each_custom_state<F>(&self, mut _callback: F)
+    fn each_custom_state<F>(&self, callback: F)
     where
         F: FnMut(&AtomIdent),
     {
+        self.custom_states.iter().flatten().for_each(callback);
     }
 }
 

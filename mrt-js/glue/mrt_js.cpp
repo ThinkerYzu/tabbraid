@@ -156,7 +156,7 @@ enum NodeLink { LINK_PARENT, LINK_FIRST, LINK_LAST, LINK_NEXT, LINK_PREV, LINK_H
                 LINK_SHADOW_INCLUDING_PARENT, LINK_ASSIGNED_SLOT };
 // A shadow root's options, as mrt_dom's SR_* constants.
 enum ShadowRootFlags { SR_CLOSED = 1, SR_CLONABLE = 2, SR_SERIALIZABLE = 4, SR_DELEGATES_FOCUS = 8, SR_MANUAL_SLOTS = 16,
-                       SR_DECLARATIVE = 32 };
+                       SR_DECLARATIVE = 32, SR_FOR_INTERNALS = 64 };
 static const int32_t NS_HTML = 3;
 static const int32_t NS_SVG = 6;
 static const int32_t NS_MATHML = 5;
@@ -167,7 +167,8 @@ static const int32_t NS_MATHML = 5;
 enum CustomElementState { CE_UNCUSTOMIZED = 0, CE_UNDEFINED = 1, CE_FAILED = 2, CE_PRECUSTOMIZED = 3, CE_CUSTOM = 4 };
 
 enum class ElementCallbackType {
-  eConnected, eDisconnected, eAdopted, eAttributeChanged, eConnectedMove, eFormAssociated, eFormDisabled, eFormReset
+  eConnected, eDisconnected, eAdopted, eAttributeChanged, eConnectedMove, eFormAssociated, eFormDisabled, eFormReset,
+  eFormStateRestore
 };
 
 // LifecycleCallbackArgs: the attribute's name, old and new values (nullopt is null) for
@@ -178,6 +179,7 @@ struct LifecycleCallbackArgs {
   std::string mNamespace;  // "" for none (null in script)
   uint32_t mForm = 0;      // formAssociatedCallback's form, 0 for null
   bool mDisabled = false;  // formDisabledCallback's argument
+  std::shared_ptr<JS::PersistentRootedValue> mState;  // formStateRestoreCallback's state
 };
 
 struct CustomElementDefinition {
@@ -187,9 +189,8 @@ struct CustomElementDefinition {
   // LifecycleCallbacks; null when the prototype has none
   JS::Heap<JSObject*> mConnectedCallback, mDisconnectedCallback, mAdoptedCallback, mAttributeChangedCallback,
       mConnectedMoveCallback;
-  // FormAssociatedLifecycleCallbacks, read only when mFormAssociated (formStateRestoreCallback is
-  // checked and never called: nothing restores a control's state here)
-  JS::Heap<JSObject*> mFormAssociatedCallback, mFormDisabledCallback, mFormResetCallback;
+  // FormAssociatedLifecycleCallbacks, read only when mFormAssociated
+  JS::Heap<JSObject*> mFormAssociatedCallback, mFormDisabledCallback, mFormResetCallback, mFormStateRestoreCallback;
   std::vector<std::string> mObservedAttributes;
   bool mFormAssociated = false, mDisableInternals = false, mDisableShadow = false;
   // Elements being upgraded, innermost last; ALREADY_CONSTRUCTED_MARKER once its constructor ran.
@@ -241,8 +242,16 @@ struct CustomElements {
   struct CustomControl {
     uint32_t mForm = 0;
     bool mDisabled = false;
+    // what its state is kept under when the page's document is left, and found by when it is loaded
+    // again (nsContentUtils::GenerateStateKey); empty for an element whose state is not kept
+    std::string mStateKey;
   };
   std::map<uint32_t, CustomControl> mControls;
+  // The undefined custom elements the parser put into the page's document, each with its number among
+  // them: only the parser's elements get a state key (HTML_ELEMENT_INHIBIT_RESTORATION)
+  std::unordered_map<uint32_t, uint32_t> mParserElements;
+  // the document came back with its controls' states: bridge.js is asked for each control's
+  bool mRestoresStates = false;
   // CustomElementData::mType of the elements createElement(name, {is}) made, which have no `is`
   // attribute: their is value (IsValueOf; task 4881e)
   std::unordered_map<uint32_t, std::string> mIsValue;
@@ -849,7 +858,7 @@ static void TracePreserved(JSTracer* trc, void* data) {
       JS::TraceEdge(trc, &def->mConstructor, "custom element constructor");
       for (JS::Heap<JSObject*>* cb : {&def->mConnectedCallback, &def->mDisconnectedCallback, &def->mAdoptedCallback,
                                       &def->mAttributeChangedCallback, &def->mConnectedMoveCallback, &def->mFormAssociatedCallback,
-                                      &def->mFormDisabledCallback, &def->mFormResetCallback}) {
+                                      &def->mFormDisabledCallback, &def->mFormResetCallback, &def->mFormStateRestoreCallback}) {
         if (cb->unbarrieredGet()) JS::TraceEdge(trc, cb, "custom element callback");
       }
     }
@@ -2112,6 +2121,7 @@ static JSObject* CallbackOf(CustomElementDefinition* aDefinition, ElementCallbac
     case ElementCallbackType::eFormAssociated: return aDefinition->mFormAssociatedCallback;
     case ElementCallbackType::eFormDisabled: return aDefinition->mFormDisabledCallback;
     case ElementCallbackType::eFormReset: return aDefinition->mFormResetCallback;
+    case ElementCallbackType::eFormStateRestore: return aDefinition->mFormStateRestoreCallback;
   }
   return nullptr;
 }
@@ -2251,12 +2261,44 @@ static void UpdateCustomControlsForAttr(uint32_t aElement, const std::string& aN
   }
 }
 
-// `aElement` became custom: a form control from now on, when its definition says so.
+// The key a custom control's state is kept under, "" for none.
+//
+// Gecko's has the control's and its form's numbers in the document; the element's number among the
+// parser's custom elements stands for both, as it is the same each time the document is loaded.
+static std::string StateKeyOf(uint32_t aElement) {
+  auto number = tJs->ce.mParserElements.find(aElement);
+  if (number == tJs->ce.mParserElements.end()) return "";
+  uint32_t root = aElement;
+  while (uint32_t p = mrt_dom_link(tJs->host, root, LINK_PARENT)) root = p;
+  auto autocompleteOff = [](uint32_t n) {
+    std::string v = AttrOf(n, "autocomplete").value_or("");
+    return v.size() == 3 && strcasecmp(v.c_str(), "off") == 0;
+  };
+  uint32_t form = mrt_dom_form_owner(tJs->host, aElement);
+  if (root != 1 || autocompleteOff(aElement) || (form && autocompleteOff(form))) return "";
+  return std::to_string(number->second) + ">" + LocalName(aElement) + ">" + (form ? "f" + AttrOf(form, "name").value_or("") : "d") + ">" +
+         AttrOf(aElement, "name").value_or("");
+}
+
+static void CallWindowHook(JSContext* cx, JS::HandleObject global, const char* name, const JS::HandleValueArray& args);
+
+// `aElement` became custom: a form control from now on, when its definition says so. In a document
+// that came back with its controls' states, bridge.js then looks for this one's (__mrt.controlRestored).
 static void BecomeCustomControl(uint32_t aElement, CustomElementDefinition* aDefinition) {
   if (!aDefinition->mFormAssociated || aDefinition->mLocalName != aDefinition->mType) return;
   mrt_dom_set_form_state(tJs->host, aElement, FORM_CUSTOM_CONTROL, FORM_CUSTOM_CONTROL);
   tJs->ce.mControls[aElement] = {};
   UpdateCustomControl(aElement);
+  std::string key = StateKeyOf(aElement);
+  if (key.empty()) return;
+  tJs->ce.mControls[aElement].mStateKey = key;
+  if (!tJs->ce.mRestoresStates) return;
+  JSContext* cx = tJs->cx;
+  JS::RootedObject global(cx, WindowGlobalForDoc(1));
+  JS::RootedValueArray<2> args(cx);
+  if (global && Wrap(cx, aElement, args[0]) && NewString(cx, key.data(), key.size(), args[1])) {
+    CallWindowHook(cx, global, "controlRestored", args);
+  }
 }
 
 // Element::SetAttrAndNotify and UnsetAttr's step: attributeChangedCallback for an observed
@@ -2317,6 +2359,10 @@ static bool CallCustomElementCallback(JSContext* cx, uint32_t aElement, const Cu
   } else if (aReaction.mType == ElementCallbackType::eFormDisabled) {
     argv[0].setBoolean(aReaction.mArgs.mDisabled);
     argc = 1;
+  } else if (aReaction.mType == ElementCallbackType::eFormStateRestore) {
+    argv[0].set(aReaction.mArgs.mState->get());
+    if (!NewString(cx, "restore", 7, argv[1])) return false;
+    argc = 2;
   }
   JS::RootedValue fval(cx, JS::ObjectValue(*func));
   return JS::Call(cx, thisv, fval, JS::HandleValueArray::subarray(argv, 0, argc), &rval);
@@ -4625,8 +4671,14 @@ NATIVE(Global_mrtSetFormState) {
 //     (it has no form owner yet), 2 yes; with no element, whether the page has any (2)
 //   2 HTMLElement.attachInternals()'s checks but "attached already": throws, or undefined
 //   3 its formResetCallback is due
-//   4 its shadow root, open or closed, or null (ElementInternals.shadowRoot)
+//   4 its shadow root, open or closed, or null (ElementInternals.shadowRoot: also null for one attached
+//     before the element was custom)
 //   5 its reflector is preserved: a table of bridge.js keyed by it holds state the page can read
+//   6 (name), 7 (name): adds or removes a custom state (ElementInternals.states)
+//   8 its shadow root when that delegates focus, else null
+//   9 (state): its formStateRestoreCallback is due
+//  10, with no element: from now on __mrt.controlRestored is asked for each control's state
+//  11, with no element: the controls whose state is kept, as [element, key, element, key...]
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -4634,6 +4686,23 @@ NATIVE(Global_mrtFormControl) {
   args.rval().setUndefined();
   if (op == 1 && !id) {
     args.rval().setInt32(tJs->ce.mControls.empty() ? 0 : 2);
+    return true;
+  }
+  if (op == 10) {
+    tJs->ce.mRestoresStates = true;
+    return true;
+  }
+  if (op == 11) {
+    JS::RootedValueVector list(cx);
+    JS::RootedValue v(cx);
+    for (auto& [n, control] : tJs->ce.mControls) {
+      const std::string& key = control.mStateKey;
+      if (key.empty()) continue;
+      if (!Wrap(cx, n, &v) || !list.append(v) || !NewString(cx, key.data(), key.size(), &v) || !list.append(v)) return false;
+    }
+    JSObject* array = JS::NewArrayObject(cx, list);
+    if (!array) return false;
+    args.rval().setObject(*array);
     return true;
   }
   if (!id) return ThrowTypeError(cx, "a form control's member was used on an object that is not an element.");
@@ -4670,10 +4739,28 @@ NATIVE(Global_mrtFormControl) {
       return true;
     }
     case 3: EnqueueLifecycleCallback(ElementCallbackType::eFormReset, id, {}); return true;
-    case 4: return Wrap(cx, mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT), args.rval());
+    case 4:
+    case 8: {
+      uint32_t root = mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT);
+      if (root && !(mrt_dom_shadow_flags(tJs->host, root) & (op == 4 ? SR_FOR_INTERNALS : SR_DELEGATES_FOCUS))) root = 0;
+      return Wrap(cx, root, args.rval());
+    }
     case 5:
       if (size_t(id) < tJs->preserved.size()) tJs->preserved[id] = 1;
       return true;
+    case 6:
+    case 7: {
+      std::string name;
+      if (!ArgUTF8(cx, args.get(2), name)) return false;
+      mrt_dom_set_custom_state(tJs->host, id, name.data(), name.size(), op == 6);
+      return true;
+    }
+    case 9: {
+      LifecycleCallbackArgs restored;
+      restored.mState = std::make_shared<JS::PersistentRootedValue>(cx, args.get(2));
+      EnqueueLifecycleCallback(ElementCallbackType::eFormStateRestore, id, std::move(restored));
+      return true;
+    }
   }
   return true;
 }
@@ -5749,6 +5836,8 @@ NATIVE(Element_attachShadow) {
       return false;
     }
   }
+  int32_t ceState = mrt_dom_ce_state(tJs->host, self);
+  if (ceState == CE_PRECUSTOMIZED || ceState == CE_CUSTOM) flags |= SR_FOR_INTERNALS;
   bool hadRoot = mrt_dom_link(tJs->host, self, LINK_SHADOW_ROOT) != 0;
   int64_t root = mrt_dom_attach_shadow(tJs->host, self, flags);
   if (root < 0) {
@@ -5802,7 +5891,7 @@ NATIVE(ShadowRoot_slotAssignment) {
 NATIVE(ShadowRoot_clonable) { return ShadowFlag(cx, argc, vp, SR_CLONABLE); }
 NATIVE(ShadowRoot_serializable) { return ShadowFlag(cx, argc, vp, SR_SERIALIZABLE); }
 NATIVE(ShadowRoot_delegatesFocus) { return ShadowFlag(cx, argc, vp, SR_DELEGATES_FOCUS); }
-// The runtime's focus knows only the document (GAPS B307): nothing in a shadow tree is active.
+// (bridge.js, which has the focus, puts its own getter in this one's place)
 NATIVE(ShadowRoot_activeElement) {
   THIS_NODE;
   args.rval().setNull();
@@ -6178,7 +6267,7 @@ NATIVE(CustomElementRegistry_define) {
       if (!GetLifecycleCallback(cx, proto, "formAssociatedCallback", &definition->mFormAssociatedCallback) ||
           !GetLifecycleCallback(cx, proto, "formDisabledCallback", &definition->mFormDisabledCallback) ||
           !GetLifecycleCallback(cx, proto, "formResetCallback", &definition->mFormResetCallback) ||
-          !GetLifecycleCallback(cx, proto, "formStateRestoreCallback", nullptr)) {
+          !GetLifecycleCallback(cx, proto, "formStateRestoreCallback", &definition->mFormStateRestoreCallback)) {
         return false;
       }
     }
@@ -11996,6 +12085,9 @@ extern "C" void mrt_js_parser_inserted(uint32_t aParent, uint32_t aChild) {
   if (!tJs || !aParent) return;
   NotifyChildAdded(aParent, aChild, !NextSibling(aChild));
   tJs->parserInserted.push_back(aChild);
+  if (mrt_dom_ce_state(tJs->host, aChild) == CE_UNDEFINED && mrt_dom_node_document(tJs->host, aChild) == 1) {
+    tJs->ce.mParserElements.emplace(aChild, uint32_t(tJs->ce.mParserElements.size()));
+  }
 }
 
 // The parser's declarative shadow root on element `aElement`, named `aName` (HTML namespace): 1 when

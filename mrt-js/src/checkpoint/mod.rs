@@ -5031,14 +5031,14 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
     }
 
     // Custom element definitions (task e39c6): [name, constructor, five callbacks (an object or null),
-    // observed attribute names, three flags, and for a form-associated one three form callbacks (task
-    // fddfa)], names unique; elements [node ID, definition index] by
+    // observed attribute names, three flags, and for a form-associated one four form callbacks (task
+    // fddfa)], names unique; elements [node ID, definition index, a control's state key if any] by
     // node, each once.
     let ce = graph["customElements"].as_object().ok_or_else(invalid)?;
     let definitions = ce.get("definitions").and_then(Value::as_array).filter(|d| d.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut names = HashSet::new();
     for definition in definitions {
-        let d = definition.as_array().filter(|d| d.len() == 11 || (d.len() == 14 && d[8] == json!(true))).ok_or_else(invalid)?;
+        let d = definition.as_array().filter(|d| d.len() == 11 || (d.len() == 15 && d[8] == json!(true))).ok_or_else(invalid)?;
         let name = d[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && n.contains('-') && names.insert(*n)).ok_or_else(invalid)?;
         let _ = name;
         value(&d[1], true)?;
@@ -5070,7 +5070,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
     let elements = ce.get("elements").and_then(Value::as_array).filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut last = 0;
     for element in elements {
-        let pair = element.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        let pair = element.as_array().filter(|p| p.len() == 2 || (p.len() == 3 && p[2].as_str().is_some_and(|k| k.len() <= MAX_NAME_BYTES))).ok_or_else(invalid)?;
         let node = pair[0].as_u64().filter(|&n| n > last && n <= u64::from(u32::MAX)).ok_or_else(invalid)?;
         last = node;
         pair[1].as_u64().filter(|&i| (i as usize) < definitions.len()).ok_or_else(invalid)?;

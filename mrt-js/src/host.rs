@@ -2760,6 +2760,22 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     }
 }
 
+/// Adds `name` to the custom states of element `id` (`ElementInternals.states`, which `:state()`
+/// matches), or removes it.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_set_custom_state(h: *mut c_void, id: u32, name: *const c_char, len: usize, on: i32) {
+    let h = unsafe { host(h) };
+    let name = unsafe { text(name, len) };
+    if !valid(h, id) || h.dom.node(id).kind != Kind::Element || h.dom.custom_states(id).iter().any(|s| **s == *name) == (on != 0) {
+        return;
+    }
+    h.restyle(id, |r, dom| r.custom_states_will_change(dom, id));
+    h.dom.set_custom_state(id, name, on != 0);
+    h.changed();
+    // (no list of nodes follows it)
+    h.form_state_changes += 1;
+}
+
 /// An `<img>`'s image state for layout (mrt-dom's images.rs): `status` 0 no request, 1 loading, 2 loaded
 /// with its natural size, 3 broken. bridge.js calls it whenever the element's current request changes;
 /// the element is reframed, as its frame's class and size follow (nsImageFrame's NotifyNewCurrentRequest

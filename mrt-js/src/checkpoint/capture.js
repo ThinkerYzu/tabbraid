@@ -3800,9 +3800,10 @@
         return [name, value(debuggee(constructor))].concat(rest.slice(0, 5).map(cb => value(debuggee(cb))), [observed], rest.slice(6, 9), rest.slice(9).map(cb => value(debuggee(cb))));
       }),
       elements: Array.from(ceState.elements, e => {
-        const [node, index] = Array.from(e);
+        const [node, index, ...key] = Array.from(e);
         if (index >= ceState.definitions.length) throw new Error("custom element of another registry");
-        return [node, index];
+        if (key.length && key[0].length > limits.name) return [node, index];
+        return [node, index, ...key];
       }),
       whenDefined,
     };

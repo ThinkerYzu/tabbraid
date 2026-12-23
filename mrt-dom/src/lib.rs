@@ -135,6 +135,9 @@ pub const SR_MANUAL_SLOTS: u8 = 16;
 /// Attached by the parser from `<template shadowrootmode>` and not yet taken over by
 /// `attachShadow` (`ShadowRoot::IsDeclarative`).
 pub const SR_DECLARATIVE: u8 = 32;
+/// `ElementInternals.shadowRoot` gives it (`ShadowRoot::IsAvailableToElementInternals`): attached by
+/// the parser, or when the host was already custom or its constructor was running.
+pub const SR_FOR_INTERNALS: u8 = 64;
 
 /// The local names `attachShadow` accepts besides custom element names
 /// (`nsContentUtils::IsValidShadowHostName`).
@@ -372,6 +375,8 @@ pub struct Dom {
     pub form_state: HashMap<NodeId, u32>,
     /// The form owners only the parser knows (forms.rs). Page state, kept through hibernation.
     pub parser_forms: ParserForms,
+    /// The names in each element's `ElementInternals.states`, which `:state()` matches; none empty.
+    pub custom_states: HashMap<NodeId, Vec<Box<str>>>,
     /// The `<img>` elements that have an image request, with what layout needs of it (images.rs). Page
     /// state, kept through hibernation.
     pub image_states: HashMap<NodeId, ImageState>,
@@ -555,6 +560,7 @@ impl Dom {
             manual_slot_of: HashMap::new(),
             form_state: HashMap::new(),
             parser_forms: ParserForms::default(),
+            custom_states: HashMap::new(),
             image_states: HashMap::new(),
             document_encodings: HashMap::new(),
             document_content_types: HashMap::new(),
@@ -1473,7 +1479,25 @@ impl Dom {
         if !self.can_attach_shadow(host) || self.shadow_roots.contains_key(&host) {
             return NONE;
         }
-        self.new_shadow_root(host, flags | SR_DECLARATIVE)
+        self.new_shadow_root(host, flags | SR_DECLARATIVE | SR_FOR_INTERNALS)
+    }
+
+    /// The names in an element's `ElementInternals.states`.
+    pub fn custom_states(&self, id: NodeId) -> &[Box<str>] {
+        self.custom_states.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds `name` to an element's custom states, or removes it.
+    pub fn set_custom_state(&mut self, id: NodeId, name: &str, on: bool) {
+        let states = self.custom_states.entry(id).or_default();
+        match states.iter().position(|s| &**s == name) {
+            None if on => states.push(name.into()),
+            Some(i) if !on => drop(states.remove(i)),
+            _ => {}
+        }
+        if states.is_empty() {
+            self.custom_states.remove(&id);
+        }
     }
 
     /// An element's shadow root, or `NONE`.
@@ -2476,6 +2500,17 @@ impl Dom {
             u32s(&mut out, control);
             u32s(&mut out, form);
         }
+        // custom states (format 16): count, then element, count and names
+        let mut states: Vec<_> = self.custom_states.iter().collect();
+        states.sort_by_key(|&(&e, _)| e);
+        u32s(&mut out, states.len() as u32);
+        for (&e, names) in states {
+            u32s(&mut out, e);
+            u32s(&mut out, names.len() as u32);
+            for name in names {
+                string(&mut out, name);
+            }
+        }
         out
     }
 
@@ -2665,6 +2700,23 @@ impl Dom {
                 return None;
             }
         }
+        let nstates = r.u32()? as usize;
+        let mut custom_states: HashMap<NodeId, Vec<Box<str>>> = HashMap::with_capacity(nstates.min(1 << 16));
+        for _ in 0..nstates {
+            let (e, count) = (r.u32()?, r.u32()?);
+            if e as usize >= nn || nodes[e as usize].kind != Kind::Element || count == 0 || custom_states.contains_key(&e) {
+                return None;
+            }
+            let mut names: Vec<Box<str>> = Vec::new();
+            for _ in 0..count {
+                let name = r.string()?.into_boxed_str();
+                if names.contains(&name) {
+                    return None;
+                }
+                names.push(name);
+            }
+            custom_states.insert(e, names);
+        }
         // an owner is its own owner
         if template_owners.values().any(|o| template_owners.get(o) != Some(o)) {
             return None;
@@ -2735,7 +2787,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, image_states, document_encodings, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, image_states, document_encodings, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -2839,6 +2891,7 @@ impl Dom {
                 + self.manual_slot_of.capacity() * 9
                 + self.form_state.capacity() * 9
                 + self.parser_forms.owners.capacity() * 9
+                + self.custom_states.values().map(|v| v.iter().map(|s| s.len() + 16).sum::<usize>() + 40).sum::<usize>()
                 + self.image_states.capacity() * 17,
         }
     }
@@ -2854,7 +2907,7 @@ fn ops_bytes(ops: &Vec<RuleOp>) -> usize {
 }
 
 /// The first bytes of a saved DOM (`Dom::to_bytes`): a name and a format version.
-const SAVE_MAGIC: &[u8; 8] = b"MRTDOM15";
+const SAVE_MAGIC: &[u8; 8] = b"MRTDOM16";
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -3277,7 +3330,7 @@ mod tests {
         assert_ne!(root, NONE);
         assert_eq!(d.node(root).kind, Kind::ShadowRoot);
         assert_eq!(d.host(root), h);
-        assert_eq!(d.node(root).flags, SR_CLONABLE | SR_DECLARATIVE);
+        assert_eq!(d.node(root).flags, SR_CLONABLE | SR_DECLARATIVE | SR_FOR_INTERNALS);
         // the template is not inserted; its children are the shadow root's
         assert!(d.children(h).all(|c| d.node(c).kind != Kind::Element || d.tag(c) != "template"));
         assert_eq!(d.children(root).count(), 3);
@@ -3310,7 +3363,7 @@ mod tests {
         assert_eq!(d.shadow_root(by_id(&d, "m")), NONE);
         let two = by_id(&d, "two");
         let root = d.shadow_root(two);
-        assert_eq!(d.node(root).flags, SR_CLOSED | SR_DECLARATIVE);
+        assert_eq!(d.node(root).flags, SR_CLOSED | SR_DECLARATIVE | SR_FOR_INTERNALS);
         assert_eq!(d.children(two).filter(|&c| d.tag(c) == "template").count(), 1);
         let f = d.parse_fragment("<div><template shadowrootmode=open><b></b></template></div>", NONE);
         let div = d.node(f).first_child;
@@ -3332,7 +3385,7 @@ mod tests {
         };
         let frame = d.parse_frame_document(src);
         let div = first_in_body(&d, frame);
-        assert_eq!(d.node(d.shadow_root(div)).flags, SR_CLOSED | SR_DECLARATIVE);
+        assert_eq!(d.node(d.shadow_root(div)).flags, SR_CLOSED | SR_DECLARATIVE | SR_FOR_INTERNALS);
         assert_eq!(d.tag(d.node(d.shadow_root(div)).first_child), "b");
         assert!(d.allows_declarative_shadow_roots(frame));
         let written = d.parse_scripted_document(src, false);
@@ -3684,8 +3737,8 @@ mod tests {
         let mut bytes = d.to_bytes();
         let back = Dom::from_bytes(&bytes).expect("restores");
         assert_eq!((back.image_states.len(), &back.image_states), (3, &d.image_states));
-        // (the last image's status, before its size and the count of the parser's form owners)
-        let status = bytes.len() - 16;
+        // (the last image's status, before its size and the count of the parser's form owners and of the custom states)
+        let status = bytes.len() - 20;
         bytes[status..status + 4].copy_from_slice(&9u32.to_le_bytes());
         assert!(Dom::from_bytes(&bytes).is_none());
     }
@@ -3791,6 +3844,25 @@ mod tests {
         let at = bytes.windows(4).rposition(|w| w == doctype.to_le_bytes()).unwrap();
         bytes[at..at + 4].copy_from_slice(&root.to_le_bytes());
         assert!(Dom::from_bytes(&bytes).is_none());
+    }
+
+    #[test]
+    fn custom_states_are_saved_and_not_cloned() {
+        let mut d = Dom::parse("<x-a></x-a><p>x</p>");
+        let e = (0..d.nodes.len() as NodeId).find(|&n| d.node(n).kind == Kind::Element && d.tag(n) == "x-a").unwrap();
+        for name in ["on", "Größe", "on"] {
+            d.set_custom_state(e, name, true);
+        }
+        assert_eq!(d.custom_states(e), ["on".into(), "Größe".into()] as [Box<str>; 2]);
+        let copy = d.clone_node(e, true);
+        assert!(d.custom_states(copy).is_empty());
+        let back = Dom::from_bytes(&d.to_bytes()).expect("restores");
+        assert_eq!(back.custom_states, d.custom_states);
+        d.set_custom_state(e, "off", false);
+        d.set_custom_state(e, "on", false);
+        assert_eq!(d.custom_states(e).len(), 1);
+        d.set_custom_state(e, "Größe", false);
+        assert!(d.custom_states.is_empty());
     }
 
     #[test]

@@ -5111,10 +5111,30 @@
     global.__mrt.focusState = () => [focus.element, focus.seq];
     global.__mrt.restoreFocus = (el, seq) => { focus.element = el; focus.seq = seq; focus.sent = -1; };
   }
-  if (!isWorker) getter(Document.prototype, "activeElement", function () {
+  // the focused element itself, in a shadow tree or not, or null
+  const focusedElement = () => {
     const el = focus.element;
-    return el && this === global.document && el.isConnected && el.ownerDocument === this ? el : this.body;
-  });
+    return el && el.isConnected && el.ownerDocument === global.document ? el : null;
+  };
+  // DocumentOrShadowRoot::Retarget: what of the tree of `root` stands for `el`, which is `el` or the
+  // host around it there; null when nothing does
+  const retargetTo = (root, el) => {
+    while (el) {
+      const top = reflectApply(nodeGetRootNode, el, []);
+      if (top === root) return el;
+      el = top.nodeType === 11 && top.host || null;
+    }
+    return null;
+  };
+  if (!isWorker) {
+    getter(Document.prototype, "activeElement", function () {
+      return (this === global.document && retargetTo(this, focusedElement())) || this.body;
+    });
+    getter(ShadowRoot.prototype, "activeElement", function () {
+      if (!(this instanceof ShadowRoot)) throw new TypeError("'get activeElement' called on an object that does not implement interface ShadowRoot.");
+      return retargetTo(this, focusedElement());
+    });
+  }
   // Element::IsFocusableWithoutStyle and nsIFrame::IsFocusable, as far as the runtime has them: an
   // element with a frame and visible, with a tabindex, an editing host, a link, an enabled form
   // control, a frame element, a details' summary or a media element with controls. Not done:
@@ -5132,7 +5152,7 @@
   const isFocusable = el => {
     if (!el.isConnected || !hasFrame(el)) return false;
     if (el.ownerDocument.defaultView?.getComputedStyle(el).visibility !== "visible") return false;
-    if (isCustomControl(el) && isDisabledControl(el)) return false;
+    if (formControlNative(8, el) || (isCustomControl(el) && isDisabledControl(el))) return false;
     if (/^\s*[+-]?\d/.test(el.getAttribute("tabindex") ?? "")) return true;
     if (el.namespaceURI === "http://www.w3.org/2000/svg") return el.localName === "a" && (el.hasAttribute("href") || el.hasAttribute("xlink:href"));
     if (el.namespaceURI !== XHTML_NS) return false;
@@ -5153,6 +5173,30 @@
     }
     return false;
   };
+  // nsIContent::GetFocusDelegate for a shadow root that delegates focus: its first focusable element
+  // with autofocus, else its first focusable one, each looked for in the delegating shadow trees inside too
+  const focusDelegate = root => {
+    let first = null;
+    for (const el of reflectApply(rootQueryAll, root, ["*"])) {
+      const autofocus = el.namespaceURI === XHTML_NS && el.hasAttribute("autofocus");
+      if (first && !autofocus) continue;
+      const inner = formControlNative(8, el);
+      const found = isFocusable(el) ? el : inner && focusDelegate(inner);
+      if (found && autofocus) return found;
+      first = first || found;
+    }
+    return first;
+  };
+  // nsFocusManager::GetTheFocusableArea: what takes the focus for `el`, which is `el`, or for the host
+  // of a shadow root that delegates focus the element inside that has it or its delegate; null for none
+  const focusableArea = el => {
+    if (isFocusable(el)) return el;
+    const root = formControlNative(8, el);
+    if (!root || !el.isConnected || !hasFrame(el)) return null;
+    const now = focusedElement();
+    return now && retargetTo(root, now) ? now : focusDelegate(root);
+  };
+  const rootQueryAll = isWorker ? null : DocumentFragment.prototype.querySelectorAll;
   // nsFocusManager::Blur then Focus: blur and focusout at the element losing the focus, then focus
   // and focusin at the one gaining it, each naming the other (relatedTarget), at once and trusted
   const fireFocus = (el, type, related) => {
@@ -5161,8 +5205,8 @@
   };
   const ownScrollIntoView = isWorker ? null : objectGetOwnPropertyDescriptor(Element.prototype, "scrollIntoView").value;
   const moveFocus = to => {
-    const from = global.document.activeElement;
-    const old = from && from !== global.document.body ? from : null;
+    const from = focusedElement();
+    const old = from !== global.document.body ? from : null;
     focus.element = to;
     focus.seq++;
     if (old) { fireFocus(old, "blur", to); fireFocus(old, "focusout", to); }
@@ -6630,7 +6674,7 @@
   // layer's. Kept here, by ElementInternals object: its element, the value it submits and the state
   // given with it (null, a string, a File or a FormData), its validation message and anchor, its
   // states and its ARIA defaults (nothing reads those: there is no accessibility tree).
-  // Not built: the :state() pseudo-class, and restoring a control's state (formStateRestoreCallback).
+  // The names of its states are the arena's too, for :state().
   const internalsStates = share("internalsStates", () => new WeakMap());
   const elementInternals = share("elementInternals", () => new WeakMap());
   const customStates = share("customStates", () => new WeakMap());
@@ -6712,7 +6756,7 @@
         const st = internalsStates.get(this);
         if (!st.states) {
           st.states = brand(objectCreate(CustomStateSet.prototype));
-          customStates.set(st.states, { names: new Set() });
+          customStates.set(st.states, { names: new Set(), target: st.target });
         }
         return st.states;
       },
@@ -6744,9 +6788,21 @@
     };
     for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors({
       get size() { return namesOf(this).size; },
-      add(state) { namesOf(this).add(needArgument(arguments, "add")); },
-      delete(state) { return namesOf(this).delete(needArgument(arguments, "delete")); },
-      clear() { namesOf(this).clear(); },
+      add(state) {
+        const name = needArgument(arguments, "add");
+        namesOf(this).add(name);
+        formControlNative(6, customStates.get(this).target, name);
+      },
+      delete(state) {
+        const name = needArgument(arguments, "delete");
+        formControlNative(7, customStates.get(this).target, name);
+        return namesOf(this).delete(name);
+      },
+      clear() {
+        const { names, target } = customStates.get(this);
+        names.forEach(name => { formControlNative(7, target, name); });
+        names.clear();
+      },
       has(state) { return namesOf(this).has(needArgument(arguments, "has")); },
       forEach(callback, thisArg = undefined) {
         if (typeof callback !== "function") throw new TypeError("CustomStateSet.forEach: Argument 1 is not callable.");
@@ -6770,6 +6826,47 @@
     elementInternals.set(el, internals);
     return internals;
   };
+
+  // The states of the page's form-associated custom elements, kept while its document is left and
+  // given back when it is loaded again by a reload or a history traversal (HTMLElement::SaveState and
+  // RestoreFormAssociatedCustomElementState; GAPS B464). The driver keeps them with the history entry,
+  // as [submitted value, state] by the element's key (mrt_js.cpp StateKeyOf). Other form controls'
+  // values are not kept (GAPS B473).
+  const packValue = v => {
+    if (v === null || typeof v === "string") return v;
+    if (implementsInterface(v, "FormData")) return { entries: v._list.map(([name, value]) => [name, packValue(value)]) };
+    const [bytes, type, name, lastModified] = global.__mrt.blobState(v);
+    return { file: name, type, lastModified, bytes: toBase64(bytes) };
+  };
+  const unpackValue = v => {
+    if (v === null || typeof v === "string") return v;
+    if (!v.entries) return global.__mrt.makeBlob(fromBase64(v.bytes), v.type, v.file, v.lastModified);
+    const data = new FormData();
+    for (const [name, value] of v.entries) data._list.push([name, unpackValue(value)]);
+    return data;
+  };
+  const controlStates = () => {
+    const out = { __proto__: null }, list = formControlNative(11);
+    for (let i = 0; i < list.length; i += 2) {
+      const internals = elementInternals.get(list[i]);
+      const st = internals && internalsStates.get(internals);
+      if (!st || (st.value === null && st.state === null) || !list[i].isConnected || reflectApply(nodeGetRootNode, list[i], []) !== document) continue;
+      out[list[i + 1]] = [packValue(st.value), packValue(st.state)];
+    }
+    return out;
+  };
+  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.controls) {
+    formControlNative(10);
+    const kept = objectAssign({ __proto__: null }, env.navigation.controls);
+    // the C++ layer: an element with that key became custom
+    global.__mrt.controlRestored = (el, key) => {
+      if (!(key in kept)) return;
+      const value = unpackValue(kept[key][0]), state = unpackValue(kept[key][1]);
+      const internals = elementInternals.get(el);
+      if (internals) objectAssign(internalsStates.get(internals), { value, state });
+      if (state !== null) formControlNative(9, el, state);
+    };
+  }
 
   // ---- text tracks: the cue classes and tracks as data (dom/media/webvtt); nothing plays ----
 
@@ -9079,7 +9176,7 @@
     try {
       reply = bridge("navigate", { ...nav, origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
         metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index },
-        sessionStorage: { origin: pageURL.origin, items } });
+        sessionStorage: { origin: pageURL.origin, items }, controls: controlStates() });
     } catch (e) {
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigate: /, "")]);
       return;
@@ -11743,12 +11840,12 @@
   // them to the frame's window and document, which the runtime does not fire: GAPS B153).
   if (!isWorker) realmMember(null, "Window.focusFrame", el => {
     if (el.ownerDocument !== global.document || !isFocusable(el)) return;
-    if (global.document.activeElement !== el) { focus.element = el; focus.seq++; }
+    if (focusedElement() !== el) { focus.element = el; focus.seq++; }
   });
   define(global, "focus", { focus() {
     if (isWorker) return;
     if (focus.element && focus.element.localName === "iframe" && focus.element.namespaceURI === XHTML_NS &&
-        global.document.activeElement === focus.element) { focus.element = null; focus.seq++; }
+        focusedElement() === focus.element) { focus.element = null; focus.seq++; }
     if (!isFrameWindow) return;
     const frame = __mrtWindows(3);
     if (frame) realmMember(frame, "Window.focusFrame")(frame);
@@ -13317,7 +13414,7 @@
     mirror.roots.add(root);
     const kids = arrayFrom(childNodes(root), k => mirrorSpec(k, ops));
     rec.k = kids.map(k => (typeof k === "number" ? k : k.i)).join(",");
-    return { i, o: root.mode, c: kids, adopted: mirrorAdopted(root, rec) };
+    return { i, o: root.mode, f: root.delegatesFocus || undefined, c: kids, adopted: mirrorAdopted(root, rec) };
   }
   // a node the tab has: what changed in it and below it
   function mirrorWalk(node, ops) {
@@ -13594,7 +13691,7 @@
     // the element the page focused since (or the body, after a blur()), once the tab has it; a new
     // tab gets the focused element with its snapshot
     if (focus.sent !== focus.seq || mirror.snapshot) {
-      const el = global.document.activeElement, id = el === global.document.body ? 0 : mirror.ids.get(el);
+      const el = focusedElement(), id = !el || el === global.document.body ? 0 : mirror.ids.get(el);
       if (id === 0 || (id && mirror.sent.has(el))) { focus.sent = focus.seq; ops.push(["focus", id, focus.seq]); }
     }
     for (const [url, crossOrigin, referrerPolicy] of viewerPreloads.splice(0)) ops.push(["img", url, crossOrigin, referrerPolicy]);
@@ -14546,7 +14643,13 @@
     // and in the HTTP viewer (whose frame has no forms) submits; Enter there submits implicitly
     if (ev.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: true });
     else if (ev.type === "reset" && target.localName === "form") resetFormControls(target);
-    else if (ev.type === "click") activate(target, e, true, !!env.httpViewer);
+    else if (ev.type === "click") {
+      // (the copy has no custom elements, so its Firefox made no click of one a label is for)
+      const path = hasCustomControls() && e.button === 0 ? clickPath(target, e) : [];
+      const label = path.find(n => isHTMLElement(n) && n.localName === "label"), control = label && labelControl(label);
+      if (control && isCustomControl(control)) activateLabel(label, path, e);
+      activate(target, e, true, !!env.httpViewer);
+    }
     else if (ev.type === "keypress" && env.httpViewer) {
       if (enterKey && enterKey.field === target) enterKey.submits = true;
       implicitSubmit(target, e, true, true);
@@ -14674,14 +14777,21 @@
     // nsFocusManager on a mousedown nobody cancelled: the nearest focusable inclusive ancestor takes
     // the focus, or none does (EventStateManager::PostHandleEvent eMouseDown)
     const focusFromPress = node => {
-      let el = node;
-      while (el && !(el.nodeType === 1 && isFocusable(el))) el = flatParent(el);
+      // (a host whose shadow root delegates focus gives it to its delegate)
+      let el = null;
+      for (let n = node; n && !el; n = flatParent(n)) {
+        if (n.nodeType !== 1) continue;
+        const root = formControlNative(8, n);
+        el = isFocusable(n) ? n : root && hasFrame(n) ? focusDelegate(root) : null;
+      }
       const now = focus.element && focus.element.isConnected ? focus.element : null;
       if ((el || null) !== now) moveFocus(el || null);
     };
     async function pointerMove(p, a) {
       const [x, y] = target(a, p);
       p.x = x; p.y = y;
+      // (a move ends a run of clicks: Marionette's clickTracker.reset())
+      p.clickAt = -1e9;
       if (p.down) p.moved = p.moved || mathAbs(x - p.startX) > 5 || mathAbs(y - p.startY) > 5;
       if (p.type === "touch") {
         if (!p.down) return;
@@ -14817,7 +14927,8 @@
     // modifier keys' state.
     async function sendKeys(element, keys) {
       if (!(element instanceof Element)) throw new TypeError("send_keys: an element");
-      if (focus.element !== element) { if (isFocusable(element)) moveFocus(element); }
+      const area = focusableArea(element);
+      if (area && focus.element !== area) moveFocus(area);
       // (a control the editor types into: a textarea, or an input of a text or number type; at its
       // selection, or at the end when it has none, as a number input)
       const text = isControl(element) && (element.localName === "textarea" ||
@@ -17077,15 +17188,18 @@
         if (t) reflectApply(domTextContent.set, t, [String(v)]);
       });
     const focus_ = function focus(options) {
-      if (this.ownerDocument !== global.document || !isFocusable(this)) return;
-      if (global.document.activeElement !== this) moveFocus(this);
+      const area = this.ownerDocument === global.document ? focusableArea(this) : null;
+      if (!area) return;
+      if (focusedElement() !== area) moveFocus(area);
       if (options !== null && typeof options === "object" && options.preventScroll) return;
-      const r = this.getBoundingClientRect();
+      const r = area.getBoundingClientRect();
       const block = r.bottom <= 0 || r.top >= global.innerHeight, inline = r.right <= 0 || r.left >= global.innerWidth;
-      if (block || inline) ownScrollIntoView.call(this, { block: block ? "center" : "nearest", inline: inline ? "center" : "nearest" });
+      if (block || inline) ownScrollIntoView.call(area, { block: block ? "center" : "nearest", inline: inline ? "center" : "nearest" });
     };
     const blur_ = function blur() {
-      if (this.ownerDocument === global.document && global.document.activeElement === this) moveFocus(null);
+      // (Element::ShouldBlur: also the host of a shadow root that delegates focus, around the focused element)
+      const now = focusedElement(), root = now && now !== this ? formControlNative(8, this) : null;
+      if (now && (now === this || (root && retargetTo(root, now)))) moveFocus(null);
     };
     for (const iface of ["HTMLElement", "SVGElement"]) { lazyDefM(iface, "focus", focus_); lazyDefM(iface, "blur", blur_); }
     for (const iface of HTML_ATTRIBUTE_OWNERS.sheet || ["Element"]) {

@@ -2167,6 +2167,8 @@ class Runtime(unittest.TestCase):
             page = "element-scroll.html"
         if self._testMethodName == "test_browser_page_focus":
             page = "page-focus.html"
+        if self._testMethodName == "test_browser_label_focus":
+            page = "label-focus.html"
         if self._testMethodName == "test_browser_canceled_scroll":
             page = "canceled-scroll.html"
         if self._testMethodName in ("test_browser_scroll_anchoring", "test_browser_scroll_anchoring_in_flight", "test_scroll_anchoring_event_before_trim",
@@ -7416,6 +7418,46 @@ onmessage = e => {{
             self.until(lambda: "RELOADED" in log.read_text())
             self.assertIn("BEFORE_LOAD true", log.read_text())
             self.assertIn("AFTER_LOAD 0 true", log.read_text())
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_label_focus(self):
+        # Task 74e5d (B464): the owner clicks the label of a custom element that delegates focus into
+        # its shadow tree, types there, moves to another field by its label, and presses text inside
+        # the custom element, which gives its field the focus again.
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        active = "const a = document.activeElement; return [a.id || a.localName, a.shadowRoot?.activeElement?.id ?? null]"
+        body = lambda: browser.find_element("css selector", "body")
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(status).startswith("Connected"))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            browser.find_element("id", "label").click()
+            self.until(lambda: "FOCUS field inner" in log.read_text())
+            self.until(lambda: browser.execute_script(active) == ["field", "inner"])
+            self.assertEqual(log.read_text().count("CLICK field"), 1)
+            body().send_keys("ab")
+            self.until(lambda: "INPUT ab field inner" in log.read_text())
+            browser.find_element("id", "other").click()
+            self.until(lambda: "BLUR inner" in log.read_text())
+            self.until(lambda: browser.execute_script(active) == ["plain", None])
+            browser.execute_script('return document.getElementById("field").shadowRoot.getElementById("text")').click()
+            self.until(lambda: log.read_text().count("FOCUS field inner") == 2)
+            self.until(lambda: browser.execute_script(active) == ["field", "inner"])
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:

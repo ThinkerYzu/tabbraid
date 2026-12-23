@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore</title>
+<!-- B464 (task 74e5d): formStateRestoreCallback. The page sets its controls' values, reloads, goes to
+     another document and comes back, and logs what each load was given. It needs a driver that reloads
+     and traverses (the viewer's: bench/test_runtime_control.py Navigate.test_controls_restored); in
+     Firefox, firefox_probe.py. The unload listener keeps it out of Firefox's back/forward cache. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+const show = async v => v === null || typeof v === "string" ? JSON.stringify(v)
+  : v instanceof File ? `File(${v.name} ${v.type} ${v.lastModified === 5} ${[...new Uint8Array(await v.arrayBuffer())]})`
+  : v instanceof FormData ? `FormData(${(await Promise.all([...v].map(async ([k, x]) => `${k}=${await show(x)}`))).join()})` : String(v);
+const shown = [];
+class C extends HTMLElement {
+  static formAssociated = true;
+  constructor() { super(); this.i = this.attachInternals(); this.calls = []; }
+  connectedCallback() { this.calls.push("connected"); }
+  formAssociatedCallback(form) { this.calls.push(`form ${form && form.id}`); }
+  formDisabledCallback(d) { this.calls.push(`disabled ${d}`); }
+  formStateRestoreCallback(...args) {
+    this.calls.push(`restore ${args.length} ${args[1]}`);
+    shown.push(show(args[0]).then(s => [this.id, s]));
+  }
+}
+customElements.define("c-e", C);
+</script>
+<form id="f" name="ff">
+  <c-e id="text" name="t"></c-e><c-e id="file"></c-e><c-e id="data"></c-e><c-e id="nostate"></c-e>
+  <c-e id="same"></c-e><c-e id="unset"></c-e><c-e id="emptied"></c-e><c-e id="off" autocomplete="off"></c-e>
+  <u-e id="late1" disabled></u-e><u-e id="late2"></u-e>
+</form>
+<form autocomplete="off"><c-e id="offform"></c-e></form>
+<c-e id="noform"></c-e>
+<div id="made"></div>
+<script>
+customElements.define("u-e", class extends C {});
+const $ = id => document.getElementById(id);
+$("made").innerHTML = "<c-e id=inner></c-e>";
+const byScript = document.createElement("c-e"); byScript.id = "script"; $("made").append(byScript);
+const all = () => [...document.querySelectorAll("c-e, u-e")];
+const values = () => { const d = new FormData($("f")); return [...d.keys()].join(); };
+addEventListener("load", () => setTimeout(async () => {
+  const given = new Map(await Promise.all(shown));
+  for (const e of all()) log(`${e.id}: ${e.calls.join("; ")}${given.has(e.id) ? " " + given.get(e.id) : ""}`);
+  log(`submitted names: ${values()}`);
+  if (load === 0) {
+    const data = new FormData(); data.append("a", "1"); data.append("b", new File([new Uint8Array([0, 255])], "in.bin", { lastModified: 5 }));
+    $("text").i.setFormValue("value", "state");
+    $("file").i.setFormValue("v", new File([new Uint8Array([1, 128, 0])], "é.bin", { type: "x/y", lastModified: 5 }));
+    $("data").i.setFormValue(data);
+    $("nostate").i.setFormValue("only a value", null);
+    $("same").i.setFormValue("both\ud800");
+    $("emptied").i.setFormValue("x"); $("emptied").i.setFormValue(null);
+    for (const id of ["off", "offform", "noform", "inner", "script", "late1"]) $(id).i.setFormValue(id);
+    $("late2").i.setFormValue(null, "state only");
+    location.reload();
+  } else if (load === 1) {
+    $("text").i.setFormValue("second");
+    location.href = "controls-restore-away.html";
+  } else window.__log = lines;
+}, 50));
+</script>

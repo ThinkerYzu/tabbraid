@@ -1035,6 +1035,7 @@ class Service(unittest.TestCase):
                     found.append(spec["i"])
                 for c in spec.get("c", []):
                     visit(c)
+                visit(spec.get("r"))   # (its shadow root)
         for batch in batches:
             for op in batch["ops"]:
                 if op[0] == "c":
@@ -2222,6 +2223,33 @@ class Actions(Evaluate):
         error = self.fails(info, "page.type", "lost", target={"selector": "#q"}, text="ab")
         self.assertEqual((error["code"], error["execution_state"]), ("focus_lost", "started"))
 
+    def test_label_of_a_delegating_host(self):
+        """A click on the label of a form-associated custom element whose shadow root delegates focus
+        focuses inside it: page.click's, and the owner's, for which the copy's browser does nothing, as
+        its element is not custom. The copy then gets the focus (GAPS B464)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            customElements.define('x-d', class extends HTMLElement {
+              static formAssociated = true;
+              constructor() { super(); this.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<p>t</p><input id=in>'; }
+            });
+            document.body.insertAdjacentHTML('beforeend', '<label id=l for=d>label</label><x-d id=d></x-d>');
+        }""", "make")
+        where = "() => [document.activeElement.id, document.getElementById('d').shadowRoot.activeElement?.id ?? null]"
+        self.assertEqual(self.value(info, where, "before")["value"], ["", None])
+        self.done(info, "page.click", "label", target={"selector": "#l"})
+        self.assertEqual(self.value(info, where, "clicked")["value"], ["d", "in"])
+        self.value(info, "() => document.getElementById('d').blur()", "blur")
+        self.assertEqual(self.value(info, where, "blurred")["value"], ["", None])
+        session, batches = self.snapshot()
+        label, inner, seq = self.element(batches, "l"), self.element(batches, "in"), batches[-1]["seq"]
+        self.api("input", {"session": session, "ack": seq, "events": [
+            {"type": "click", "iface": "PointerEvent", "target": label, "active": None, "task": 1, "bubbles": True, "cancelable": True,
+             "composed": True, "fields": {"button": 0, "detail": 1}}]})
+        self.assertEqual(self.value(info, where, "owner")["value"], ["d", "in"])
+        polled = json.dumps(self.api("poll?session=" + session + "&after=" + str(seq)))
+        self.assertIn(f'["focus", {inner}, ', polled)
+
     def test_mixed_human_and_mcp_edits(self):
         info = self.open("form.html")
         session, batches = self.snapshot()
@@ -2247,6 +2275,54 @@ class Actions(Evaluate):
         self.assertNotIn("abcc", seen)
 
 
+CONTROLS_RESTORED = """\
+0: text: connected; form f
+0: file: connected; form f
+0: data: connected; form f
+0: nostate: connected; form f
+0: same: connected; form f
+0: unset: connected; form f
+0: emptied: connected; form f
+0: off: connected; form f
+0: late1: connected; form f; disabled true
+0: late2: connected; form f
+0: offform: connected; form 
+0: noform: connected
+0: inner: connected
+0: script: connected
+0: submitted names: 
+1: text: connected; form f; restore 2 restore "state"
+1: file: connected; form f; restore 2 restore File(é.bin x/y true 1,128,0)
+1: data: connected; form f; restore 2 restore FormData(a="1",b=File(in.bin  true 0,255))
+1: nostate: connected; form f
+1: same: connected; form f; restore 2 restore "both�"
+1: unset: connected; form f
+1: emptied: connected; form f
+1: off: connected; form f
+1: late1: connected; form f; disabled true; restore 2 restore "late1"
+1: late2: connected; form f; restore 2 restore "state only"
+1: offform: connected; form 
+1: noform: connected; restore 2 restore "noform"
+1: inner: connected
+1: script: connected
+1: submitted names: t,a,b
+2: text: connected; form f; restore 2 restore "second"
+2: file: connected; form f; restore 2 restore File(é.bin x/y true 1,128,0)
+2: data: connected; form f; restore 2 restore FormData(a="1",b=File(in.bin  true 0,255))
+2: nostate: connected; form f
+2: same: connected; form f; restore 2 restore "both�"
+2: unset: connected; form f
+2: emptied: connected; form f
+2: off: connected; form f
+2: late1: connected; form f; disabled true; restore 2 restore "late1"
+2: late2: connected; form f; restore 2 restore "state only"
+2: offform: connected; form 
+2: noform: connected; restore 2 restore "noform"
+2: inner: connected
+2: script: connected
+2: submitted names: t,a,b"""
+
+
 class Injected(Actions):
     """page.info's `injected` in the real runtime, what a script leaves for later documents, and
     page.clear_history, which drops what documents leave."""
@@ -2264,6 +2340,22 @@ class Injected(Actions):
             self.assertLess(time.monotonic(), end, now)
             time.sleep(0.05)
         return now
+
+    def test_controls_restored(self):
+        """A reload and Back give form-associated custom elements the state they had, as Firefox does
+        (bridge-cases/controls-restore.html, whose log in Firefox is CONTROLS_RESTORED; GAPS B464)."""
+        for name in ("controls-restore.html", "controls-restore-away.html"):
+            (self.root / "site" / name).write_text((HERE / "bridge-cases" / name).read_text())
+        self.maxDiff = None
+        info = self.open("controls-restore.html")
+        end = time.monotonic() + 30
+        log = None
+        while log is None and time.monotonic() < end:
+            time.sleep(0.2)
+            out = self.control("page.evaluate", {"operation_id": "log" + str(time.monotonic()), "runtime_id": info["runtime_id"],
+                "document_id": self.info(info)["frames"][0]["document_id"], "script": "() => window.__log || null"})
+            log = ((out.get("result") or {}).get("result") or {}).get("value")
+        self.assertEqual("\n".join(log or []), CONTROLS_RESTORED)
 
     def test_new_documents_start_clean(self):
         info = self.open("form.html")
