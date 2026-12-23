@@ -370,6 +370,8 @@ pub struct Dom {
     /// dirty value's emptiness, checkedness, a custom error, option selectedness). Only elements with
     /// a bit set have an entry. Page state, kept through hibernation.
     pub form_state: HashMap<NodeId, u32>,
+    /// The form owners only the parser knows (forms.rs). Page state, kept through hibernation.
+    pub parser_forms: ParserForms,
     /// The `<img>` elements that have an image request, with what layout needs of it (images.rs). Page
     /// state, kept through hibernation.
     pub image_states: HashMap<NodeId, ImageState>,
@@ -552,6 +554,7 @@ impl Dom {
             manual_slot_nodes: HashMap::new(),
             manual_slot_of: HashMap::new(),
             form_state: HashMap::new(),
+            parser_forms: ParserForms::default(),
             image_states: HashMap::new(),
             document_encodings: HashMap::new(),
             document_content_types: HashMap::new(),
@@ -944,6 +947,7 @@ impl Dom {
         n.parent = NONE;
         n.prev_sibling = NONE;
         n.next_sibling = NONE;
+        self.parser_forms_follow_removal(id);
     }
 
     pub(crate) fn append(&mut self, child: NodeId, parent: NodeId) {
@@ -961,6 +965,7 @@ impl Dom {
             self.nodes[parent as usize].first_child = child;
         }
         self.nodes[parent as usize].last_child = child;
+        self.parser_forms_follow_insertion(child);
     }
 
     /// Put `child` just before `before`, which must have a parent.
@@ -981,6 +986,7 @@ impl Dom {
         } else {
             self.nodes[parent as usize].first_child = child;
         }
+        self.parser_forms_follow_insertion(child);
     }
 
     /// Add text at the end of `prev` (a text node): in place when its bytes are the last in the
@@ -1289,8 +1295,28 @@ impl Dom {
             };
             self.insert_child(doc, id, NONE);
         }
+        self.copy_parser_forms(&tmp, doc);
         self.place_in(doc, doc);
         doc
+    }
+
+    /// The form owners only the parser of `tmp` knows, given to its document's copy `doc` (`build`
+    /// made its nodes in the same order).
+    fn copy_parser_forms(&mut self, tmp: &Dom, doc: NodeId) {
+        if tmp.parser_forms.owners.is_empty() {
+            return;
+        }
+        let mut copies: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut stack = vec![(DOCUMENT, doc)];
+        while let Some((a, b)) = stack.pop() {
+            copies.insert(a, b);
+            stack.extend(tmp.children(a).zip(self.children(b)));
+        }
+        for (control, form) in &tmp.parser_forms.owners {
+            if let (Some(&control), Some(&form)) = (copies.get(control), copies.get(form)) {
+                self.parser_forms.owners.insert(control, form);
+            }
+        }
     }
 
     /// The script positions of `from` and its descendants in `tmp`, given to their copies under `to`
@@ -1735,6 +1761,9 @@ impl Dom {
     pub fn set_attribute_ns(&mut self, id: NodeId, namespace: &str, prefix: Option<&str>, local: &str, value: &str) -> bool {
         let Some(ns) = self.namespace_number(namespace) else { return false };
         self.radio_groups_follow_attribute(id, local);
+        if ns == 0 {
+            self.parser_forms_follow_attribute(id, local);
+        }
         let off = self.text.len() as u32;
         self.text.extend_from_slice(value.as_bytes());
         if let Some(i) = self.find_attr_ns(id, ns, local) {
@@ -2165,6 +2194,7 @@ impl Dom {
     /// attributes follow it).
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
         self.radio_groups_follow_attribute(id, name);
+        self.parser_forms_follow_attribute(id, name);
         let off = self.text.len() as u32;
         self.text.extend_from_slice(value.as_bytes());
         // an existing attribute of that qualified name keeps its namespace (Element::SetAttribute)
@@ -2436,6 +2466,16 @@ impl Dom {
                 u32s(&mut out, v);
             }
         }
+        // the parser's form owners (format 15): count, then control and form (0 for a control that
+        // lost its own)
+        let mut tied: Vec<_> = self.parser_forms.owners.iter().map(|(&c, &f)| (c, f)).collect();
+        tied.extend(self.parser_forms.ownerless.iter().map(|&c| (c, NONE)));
+        tied.sort_unstable();
+        u32s(&mut out, tied.len() as u32);
+        for (control, form) in tied {
+            u32s(&mut out, control);
+            u32s(&mut out, form);
+        }
         out
     }
 
@@ -2611,6 +2651,20 @@ impl Dom {
                 return None;
             }
         }
+        let ntied = r.u32()? as usize;
+        let mut parser_forms = ParserForms::default();
+        for _ in 0..ntied {
+            let (control, form) = (r.u32()?, r.u32()?);
+            let is_element = |e: u32| (e as usize) < nn && nodes[e as usize].kind == Kind::Element;
+            let new = match form {
+                NONE => parser_forms.ownerless.insert(control),
+                _ if is_element(form) => parser_forms.owners.insert(control, form).is_none(),
+                _ => false,
+            };
+            if !new || !is_element(control) {
+                return None;
+            }
+        }
         // an owner is its own owner
         if template_owners.values().any(|o| template_owners.get(o) != Some(o)) {
             return None;
@@ -2681,7 +2735,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, image_states, document_encodings, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, image_states, document_encodings, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -2784,6 +2838,7 @@ impl Dom {
                 + self.manual_slot_nodes.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
                 + self.manual_slot_of.capacity() * 9
                 + self.form_state.capacity() * 9
+                + self.parser_forms.owners.capacity() * 9
                 + self.image_states.capacity() * 17,
         }
     }
@@ -2799,7 +2854,7 @@ fn ops_bytes(ops: &Vec<RuleOp>) -> usize {
 }
 
 /// The first bytes of a saved DOM (`Dom::to_bytes`): a name and a format version.
-const SAVE_MAGIC: &[u8; 8] = b"MRTDOM14";
+const SAVE_MAGIC: &[u8; 8] = b"MRTDOM15";
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -3629,7 +3684,8 @@ mod tests {
         let mut bytes = d.to_bytes();
         let back = Dom::from_bytes(&bytes).expect("restores");
         assert_eq!((back.image_states.len(), &back.image_states), (3, &d.image_states));
-        let status = bytes.len() - 12;
+        // (the last image's status, before its size and the count of the parser's form owners)
+        let status = bytes.len() - 16;
         bytes[status..status + 4].copy_from_slice(&9u32.to_le_bytes());
         assert!(Dom::from_bytes(&bytes).is_none());
     }

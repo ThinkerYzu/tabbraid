@@ -90,6 +90,9 @@ var interfacesFixture = (() => {
   face.internals.states.add("on");
   face.internals.ariaLabel = "label";
   const faceStates = face.internals.states, faceValidity = face.internals.validity;
+  // (task 035a0) a form misplaced in a table, which only the parser made its control's owner
+  const tableForm = new DOMParser().parseFromString("<table><form><tr><td><input name=cell>", "text/html").querySelector("form");
+  document.body.append(tableForm.parentNode);
   // a form's past names map: the control a name gave, after the control's name changed
   const pastForm = document.createElement("form");
   pastForm.innerHTML = "<input name=pn>";
@@ -307,7 +310,7 @@ var interfacesFixture = (() => {
     navigator.geolocation.clearWatch(navigator.geolocation.watchPosition(() => runtimeLog.push("cleared watch")));
     return runtimeLog.length === 0;
   };
-  return { adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, tableForm, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

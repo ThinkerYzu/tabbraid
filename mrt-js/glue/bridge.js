@@ -6234,10 +6234,7 @@
             setChecked(this, !!v);
             const name = this.getAttribute("name");
             if (!v || typeOf(this) !== "radio" || !name) return;
-            const form = this.closest("form"), root = this.getRootNode();
-            for (const other of root.querySelectorAll("input")) {
-              if (other !== this && typeOf(other) === "radio" && other.getAttribute("name") === name && other.closest("form") === form) setChecked(other, false);
-            }
+            for (const other of radioGroupOthers(this, name)) setChecked(other, false);
           });
       // @END forms-input
     };
@@ -8977,6 +8974,13 @@
   // A control's form owner: its form attribute's element in its tree, if that is a form, else its
   // nearest form ancestor (Dom::form_owner)
   function formOwner(el) { return formControlNative(0, el); }
+  // The other radio buttons of `radio`'s group: those of its tree with its name (not empty) and its form
+  // owner. (Two with the same form attribute have the same owner; finding it walks the tree.)
+  function radioGroupOthers(radio, name) {
+    const id = radio.getAttribute("form"), form = formOwner(radio);
+    return arrayFrom(radio.getRootNode().querySelectorAll("input")).filter(o => o !== radio && typeOf(o) === "radio" &&
+      o.getAttribute("name") === name && ((id !== null && o.getAttribute("form") === id) || formOwner(o) === form));
+  }
   const nodeGetRootNode = isWorker ? null : Node.prototype.getRootNode, elementQueryAll = isWorker ? null : Element.prototype.querySelectorAll;
   // The controls `form` owns that match `selector`, and the form-associated custom elements it owns,
   // in tree order. (A form's own members may be shadowed by its named properties.)
@@ -9140,9 +9144,8 @@
       return () => { if (indeterminate) box.indeterminate = true; domCall(DOM_OWN.setInputChecked, box, checked); };
     }
     if (checked) return null;
-    const name = box.getAttribute("name"), form = box.closest("form");
-    const was = name ? arrayFrom(box.getRootNode().querySelectorAll("input")).find(o => o !== box && typeOf(o) === "radio" &&
-      o.getAttribute("name") === name && o.closest("form") === form && domCall(DOM_OWN.inputChecked, o)) : null;
+    const name = box.getAttribute("name");
+    const was = name ? radioGroupOthers(box, name).find(o => domCall(DOM_OWN.inputChecked, o)) : null;
     domCall(DOM_OWN.setInputChecked, box, true);
     return () => { if (was) domCall(DOM_OWN.setInputChecked, was, true); else domCall(DOM_OWN.setInputChecked, box, false); };
   }

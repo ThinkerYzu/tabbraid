@@ -90,6 +90,8 @@ struct Ctx {
     dom: *mut Dom,
     document: NodeId,
     observer: Option<*mut dyn ParserObserver>,
+    /// The element just made and the parser's form for it, until it is inserted.
+    form_of_new: Option<(NodeId, NodeId)>,
 }
 
 /// A document parsed at its scripts' pace, as a document loaded in a tab whose scripts run (scripting
@@ -108,7 +110,7 @@ pub struct DocumentParser {
 impl DocumentParser {
     pub fn new(html: &str) -> DocumentParser {
         let units: Vec<u16> = crate::private_form_to_utf16(html);
-        let mut ctx = Box::new(Ctx { dom: std::ptr::null_mut(), document: DOCUMENT, observer: None });
+        let mut ctx = Box::new(Ctx { dom: std::ptr::null_mut(), document: DOCUMENT, observer: None, form_of_new: None });
         let sink = Box::new(make_sink(&mut *ctx as *mut Ctx as *mut c_void));
         let parser = unsafe {
             mrt_parser_init();
@@ -122,7 +124,7 @@ impl DocumentParser {
     /// `doc`, whose children the caller has removed; its input is complete after `end`. With
     /// `declarative_shadow_roots` (the document's flag), `<template shadowrootmode>` attaches a root.
     pub fn new_script_created(doc: NodeId, declarative_shadow_roots: bool) -> DocumentParser {
-        let mut ctx = Box::new(Ctx { dom: std::ptr::null_mut(), document: doc, observer: None });
+        let mut ctx = Box::new(Ctx { dom: std::ptr::null_mut(), document: doc, observer: None, form_of_new: None });
         let sink = Box::new(make_sink(&mut *ctx as *mut Ctx as *mut c_void));
         let parser = unsafe {
             mrt_parser_init();
@@ -156,7 +158,7 @@ impl DocumentParser {
     /// An XML document (XML, XHTML or SVG) parsed at its scripts' pace into the page's document,
     /// which gets these `DOC_*` flags (`DOC_XML` and its content type); `url` is the document's.
     pub fn new_xml(src: &str, doc_flags: u8, url: &str) -> DocumentParser {
-        let mut ctx = Box::new(Ctx { dom: std::ptr::null_mut(), document: DOCUMENT, observer: None });
+        let mut ctx = Box::new(Ctx { dom: std::ptr::null_mut(), document: DOCUMENT, observer: None, form_of_new: None });
         let sink = Box::new(make_sink(&mut *ctx as *mut Ctx as *mut c_void));
         let xml = Box::new(crate::XmlParser::new(src, DOCUMENT, doc_flags, true, url));
         DocumentParser { parser: std::ptr::null_mut(), xml: Some(xml), _sink: sink, ctx, done: false }
@@ -249,7 +251,7 @@ pub fn parse_fragment(html: &str, context: &str, context_ns: i32, quirks: bool) 
 fn parse_with(html: &str, declarative_shadow_roots: bool, scripting_enabled: bool, context: Option<(&str, i32, bool)>) -> Dom {
     let units: Vec<u16> = crate::private_form_to_utf16(html);
     let mut dom = Dom::new();
-    let mut ctx = Ctx { dom: &mut dom as *mut Dom, document: DOCUMENT, observer: None };
+    let mut ctx = Ctx { dom: &mut dom as *mut Dom, document: DOCUMENT, observer: None, form_of_new: None };
     let sink = make_sink(&mut ctx as *mut Ctx as *mut c_void);
     unsafe {
         mrt_parser_init();
@@ -330,7 +332,7 @@ unsafe fn make_element(d: &mut Dom, ns: i32, name: *const u16, name_len: u32, at
     id
 }
 
-extern "C" fn create_element(ctx: *mut c_void, ns: i32, name: *const u16, name_len: u32, attrs: *const MrtAttr, n: u32, _form: u32) -> u32 {
+extern "C" fn create_element(ctx: *mut c_void, ns: i32, name: *const u16, name_len: u32, attrs: *const MrtAttr, n: u32, form: u32) -> u32 {
     let d = unsafe { dom(ctx) };
     let id = unsafe { make_element(d, ns, name, name_len, attrs, n) };
     // A <template> gets its own contents node, as the DOM spec has it, in its document's template
@@ -338,7 +340,18 @@ extern "C" fn create_element(ctx: *mut c_void, ns: i32, name: *const u16, name_l
     if ns == crate::NS_HTML as i32 && d.tag(id) == "template" {
         d.add_template_contents(id);
     }
+    unsafe { (*(ctx as *mut Ctx)).form_of_new = (form != NONE).then_some((id, form)) };
     id
+}
+
+/// Gives a control the parser just inserted the form it was made with. The parser inserts each
+/// element right after making it.
+fn take_parser_form(ctx: *mut c_void, d: &mut Dom, node: NodeId) {
+    if let Some((control, form)) = unsafe { (*(ctx as *mut Ctx)).form_of_new.take() } {
+        if control == node {
+            d.set_parser_form(control, form);
+        }
+    }
 }
 
 /// A node the parser just put under a parent of another document takes the parent's: a node in a
@@ -371,6 +384,7 @@ extern "C" fn create_root(ctx: *mut c_void, name: *const u16, name_len: u32, att
 extern "C" fn append_child(ctx: *mut c_void, child: u32, parent: u32) {
     let d = unsafe { dom(ctx) };
     d.append(child, parent_or_document(ctx, parent));
+    take_parser_form(ctx, d, child);
     take_parent_document(ctx, d, child);
     notify(ctx, |o| o.inserted(child));
 }
@@ -402,6 +416,7 @@ extern "C" fn insert_foster_parented(ctx: *mut c_void, child: u32, table: u32, s
     } else {
         d.append(child, stack_parent);
     }
+    take_parser_form(ctx, d, child);
     take_parent_document(ctx, d, child);
     notify(ctx, |o| o.inserted(child));
 }

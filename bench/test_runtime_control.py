@@ -1558,6 +1558,52 @@ class Evaluate(Service):
         self.assertEqual(parts, [field % n + "\r\n\r\n" + v for n, v in [("a", "1"), ("b", "2"), ("c", "3")]] +
                          [field % "d" + '; filename="n.txt"\r\nContent-Type: text/plain\r\n\r\nh\u00e9', field % "e" + "\r\n\r\n5"])
 
+    def test_parser_forms_agree(self):
+        """After any run of changes to tables with a form misplaced in them, a control's form,
+        form.elements and the styles of :invalid and :indeterminate agree (task 035a0)."""
+        out = self.value(self.open(), """async () => {
+          let seed = 11;
+          const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n), pick = l => l[rand(l.length)];
+          const style = document.createElement('style');
+          style.textContent = '*{color:rgb(0,0,1)} form:invalid{color:rgb(9,0,0)} input:indeterminate{color:rgb(0,9,0)}';
+          document.head.append(style);
+          const box = document.createElement('div'), out = document.createElement('form');
+          out.innerHTML = '<p></p>'; document.body.append(box, out);
+          const markup = '<table><form><tr><td><input required><input type=radio name=n checked><td><input type=radio name=n></tr></form><form><tr><td><input type=radio name=n required><input></table>';
+          const fresh = () => document.adoptNode(new DOMParser().parseFromString(markup, 'text/html').querySelector('table'));
+          let run = 0, owned = 0, tied = 0, invalid = 0, mixed = 0;
+          for (; run < 600; run++) {
+            if (run % 50 === 49) await new Promise(r => setTimeout(r));
+            if (run % 6 === 0) { box.textContent = ''; out.firstChild.textContent = ''; box.append(fresh(), fresh()); }
+            const all = s => [...document.querySelectorAll(s)], some = (s, then) => { const l = all(s); if (l.length) then(pick(l)); };
+            const op = pick([
+              () => some('form', f => { if (f !== out) f.remove(); }), () => some('table', t => out.firstChild.append(t)), () => some('table', t => box.append(t)),
+              () => some('tr', r => r.remove()), () => some('td', d => pick(all('tr')).append(d)), () => some('input', i => i.remove()),
+              () => some('input', i => pick(all('td')).append(i)), () => some('input', i => { i.required = !i.required; }), () => some('input[type=radio]', i => { i.checked = !i.checked; }),
+              () => some('input', i => i.setAttribute('form', '')), () => some('input', i => i.removeAttribute('form')), () => some('input', i => { i.value = i.value ? '' : 'v'; }),
+            ]);
+            try { op(); } catch (e) { if (!(e instanceof DOMException || e instanceof TypeError)) throw e; }
+            for (const i of all('input')) {
+              const form = i.form;
+              if (all('form').some(f => [...f.elements].includes(i) !== (f === form))) return [run, 'elements', i.outerHTML, String(op)];
+              owned += !!form; tied += !!form && !form.contains(i);
+              if (i.type !== 'radio') continue;
+              const none = !all('input[type=radio]').some(o => o.form === form && o.checked);
+              if (i.matches(':indeterminate') !== none) return [run, 'group', i.outerHTML, String(op)];
+              if (getComputedStyle(i).color !== (none ? 'rgb(0, 9, 0)' : 'rgb(0, 0, 1)')) return [run, 'radio style', i.outerHTML, String(op)];
+              mixed += none;
+            }
+            for (const f of all('form')) {
+              const bad = [...f.elements].some(i => i.matches(':invalid'));
+              if (f.matches(':invalid') !== bad) return [run, 'validity', f.outerHTML, String(op)];
+              if (getComputedStyle(f).color !== (bad ? 'rgb(9, 0, 0)' : 'rgb(0, 0, 1)')) return [run, 'form style', f.outerHTML, String(op)];
+              invalid += bad;
+            }
+          }
+          return [run, owned > 500, tied > 500, invalid > 100, mixed > 100];
+        }""", "agree")
+        self.assertEqual(out["value"], [600, True, True, True, True])
+
     def test_custom_controls_agree(self):
         """After any run of changes to a tree with form-associated custom elements, the last form and
         disabled state each was told are those it has, form.elements holds it, and the styles of

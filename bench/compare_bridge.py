@@ -61,6 +61,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   form-owner    the form property of the form controls, legends and labels, and form-associated custom elements
                 (GAPS B291, task fddfa): ElementInternals' form, callbacks, validity, labels, states and
                 errors, the value submitted, reset, disabled
+  form-in-table  a form misplaced in a table (GAPS B461, task 035a0): the parser makes it the owner of the
+                controls in the rows; submission, validity, radio groups, and the owner after the form, a
+                control or the table moves, a form attribute, cloning, DOMParser and document.write
   legacy-factories  new Image(), new Audio() and new Option() with the page's createElement, createTextNode,
                 setAttribute, appendChild and media src setter replaced (GAPS B447, task 4ff7c: Fidelity's
                 Ensighten watched the runtime's beacon images): none is called, and the elements' state

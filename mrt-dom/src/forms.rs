@@ -103,7 +103,97 @@ impl RadioGroups {
     }
 }
 
+/// The elements whose form owner the parser can set: Gecko's SetFormElement, less images.
+const PARSER_TIED: [&str; 7] = ["button", "fieldset", "input", "object", "output", "select", "textarea"];
+
+/// The form owners that the tree does not show. In `<table><form><tr><td><input>` the form ends up
+/// empty beside the row, and the parser still makes it the input's owner. Page state, kept through
+/// hibernation; a clone of a node has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParserForms {
+    /// Each such control's form, while neither has left the tree without the other and the control
+    /// has had no `form` attribute.
+    pub(crate) owners: HashMap<NodeId, NodeId>,
+    /// The controls that lost such an owner while inside another form: they have none until they are
+    /// inserted again.
+    pub(crate) ownerless: HashSet<NodeId>,
+}
+
 impl Dom {
+    /// The parser made `control` with `form` as its form element pointer, and just inserted it
+    /// (nsHtml5TreeOperation::SetFormElement): the form is its owner, unless it has a `form`
+    /// attribute or the two are in different trees. Kept only where the tree gives another answer.
+    pub(crate) fn set_parser_form(&mut self, control: NodeId, form: NodeId) {
+        if self.html_tag(control).is_some_and(|t| PARSER_TIED.contains(&t))
+            && self.attr_in(control, 0, "form").is_none()
+            && self.form_ancestor(control) != form
+            && self.tree_root(control) == self.tree_root(form)
+        {
+            self.parser_forms.owners.insert(control, form);
+        }
+    }
+
+    /// Whether a control's owner is not what its `form` attribute and ancestors say (`ParserForms`).
+    pub fn has_hidden_form_owner(&self, control: NodeId) -> bool {
+        self.parser_forms.owners.contains_key(&control) || self.parser_forms.ownerless.contains(&control)
+    }
+
+    /// The form the parser gave a control, where the tree does not show it (`ParserForms`).
+    fn parser_form(&self, control: NodeId) -> Option<NodeId> {
+        self.parser_forms.owners.get(&control).copied()
+    }
+
+    /// The controls whose owner is `form` by the parser only.
+    fn parser_controls(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.parser_forms.owners.iter().filter(move |&(_, &f)| f == form).map(|(&c, _)| c)
+    }
+
+    /// Call when the subtree of `root` has left its parent: ends the parser's ties that do not
+    /// survive it.
+    ///
+    /// A control in the subtree keeps its form if that is in it too, or if it is below any form there
+    /// (nsGenericHTMLFormElement::UnbindFromTree, FindAncestorForm); the subtree's root never does. A
+    /// control left behind loses a form that went (HTMLFormElement's CollectOrphans).
+    pub(crate) fn parser_forms_follow_removal(&mut self, root: NodeId) {
+        if self.parser_forms.owners.is_empty() {
+            return;
+        }
+        let mut lost: Vec<NodeId> = Vec::new();
+        for n in std::iter::once(root).chain(self.descendants(root)) {
+            if let Some(form) = self.parser_form(n) {
+                if n == root || (self.form_ancestor(n) == NONE && !self.is_inclusive_descendant(form, root)) {
+                    lost.push(n);
+                }
+            }
+            if self.html_tag(n) == Some("form") {
+                lost.extend(self.parser_controls(n).filter(|&c| !self.is_inclusive_descendant(c, root)));
+            }
+        }
+        for control in lost {
+            self.parser_forms.owners.remove(&control);
+            if self.form_ancestor(control) != NONE {
+                self.parser_forms.ownerless.insert(control);
+            }
+        }
+    }
+
+    /// Call when the subtree of `root` has been inserted: its controls look for their owner again.
+    pub(crate) fn parser_forms_follow_insertion(&mut self, root: NodeId) {
+        let found: Vec<NodeId> = self.parser_forms.ownerless.iter().copied().filter(|&c| self.is_inclusive_descendant(c, root)).collect();
+        for control in found {
+            self.parser_forms.ownerless.remove(&control);
+        }
+    }
+
+    /// Call when attribute `name` (in no namespace) of `id` is set: a `form` attribute decides the
+    /// owner from now on, and its removal does not bring the parser's back.
+    pub(crate) fn parser_forms_follow_attribute(&mut self, id: NodeId, name: &str) {
+        if name == "form" {
+            self.parser_forms.owners.remove(&id);
+            self.parser_forms.ownerless.remove(&id);
+        }
+    }
+
     /// An element's `FORM_*` bits (0 for none).
     pub fn form_state(&self, id: NodeId) -> u32 {
         self.form_state.get(&id).copied().unwrap_or(0)
@@ -197,9 +287,9 @@ impl Dom {
     }
 
     /// A control's form owner (`control.form`; Gecko's nsGenericHTMLFormElement::UpdateFormOwner):
-    /// its `form` attribute's element in its tree, if that is a form, else its nearest form ancestor;
-    /// `NONE` for none. A control with a `form` attribute that is in no document has none. (Not the
-    /// parser's form element pointer: a form a table's markup misplaced owns nothing here.)
+    /// its `form` attribute's element in its tree, if that is a form, else the form the parser gave it
+    /// (`ParserForms`), else its nearest form ancestor; `NONE` for none. A control with a `form`
+    /// attribute that is in no document has none.
     pub fn form_owner(&self, id: NodeId) -> NodeId {
         if let Some(form_id) = self.attr_in(id, 0, "form") {
             let root = self.tree_root(id);
@@ -212,6 +302,17 @@ impl Dom {
                 .filter(|&e| self.html_tag(e) == Some("form"))
                 .unwrap_or(NONE);
         }
+        if let Some(form) = self.parser_form(id) {
+            return form;
+        }
+        if self.parser_forms.ownerless.contains(&id) {
+            return NONE;
+        }
+        self.form_ancestor(id)
+    }
+
+    /// An element's nearest form ancestor, `NONE` for none.
+    fn form_ancestor(&self, id: NodeId) -> NodeId {
         let mut p = self.node(id).parent;
         while p != NONE {
             if self.html_tag(p) == Some("form") {
@@ -610,10 +711,13 @@ impl Dom {
     }
 
     /// Whether a control whose form owner is `form` is invalid: one below it (not claimed by another
-    /// form through its `form` attribute), or, when the form has an id, one in its tree that names
-    /// it with its `form` attribute.
+    /// form through its `form` attribute), one the parser gave it, or, when the form has an id, one in
+    /// its tree that names it with its `form` attribute.
     fn form_has_invalid_control(&self, form: NodeId) -> bool {
         if self.descendants(form).any(|d| self.is_invalid_control(d) && self.form_owner(d) == form) {
+            return true;
+        }
+        if self.parser_controls(form).any(|c| self.is_invalid_control(c)) {
             return true;
         }
         if self.attr_in(form, 0, "id").is_none() {
@@ -698,6 +802,11 @@ impl Dom {
                 }
                 v.extend(self.descendants(node).filter(|&d| self.node(d).kind == Kind::Element));
                 v.retain(|&e| self.is_form_related(e));
+                // (a form that goes leaves the controls the parser gave it, which are elsewhere)
+                if !self.parser_forms.owners.is_empty() {
+                    let forms: Vec<NodeId> = v.iter().copied().filter(|&e| self.html_tag(e) == Some("form")).collect();
+                    v.extend(forms.into_iter().flat_map(|f| self.parser_controls(f)));
+                }
                 if v.is_empty() && !inside_control {
                     return out;
                 }
@@ -827,4 +936,106 @@ fn parse_float(v: &str) -> Option<f64> {
         s = &s[..s.len() - 1];
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DOCUMENT;
+
+    const TABLE: &str = "<!doctype html><body><div id=out><table id=t><form id=f><tr id=r><td id=c><input id=i required></td></tr></form></table></div><form id=g><p id=p></p></form>";
+
+    fn id(d: &Dom, id: &str) -> NodeId {
+        d.descendants(DOCUMENT).find(|&n| d.node(n).kind == Kind::Element && d.get_attribute(n, "id") == Some(id)).unwrap()
+    }
+
+    #[test]
+    fn parser_form_in_a_table() {
+        let d = Dom::parse(TABLE);
+        let (i, f) = (id(&d, "i"), id(&d, "f"));
+        assert_eq!(d.node(f).first_child, NONE);
+        assert_eq!(d.form_owner(i), f);
+        assert_eq!(d.form_selector_state(f).valid, Some(false));
+        let back = Dom::from_bytes(&d.to_bytes()).unwrap();
+        assert_eq!(back.parser_forms, d.parser_forms);
+        assert_eq!(back.form_owner(i), f);
+        // an ordinary form needs nothing kept; a fragment and a template have no such form
+        assert!(Dom::parse("<form><p><input></p></form>").parser_forms.owners.is_empty());
+        assert!(Dom::parse("<template><table><form><tr><td><input></table></template>").parser_forms.owners.is_empty());
+        let mut d = d;
+        let g = id(&d, "g");
+        let frag = d.parse_fragment("<table><form><tr><td><input></td></tr></form></table>", g);
+        assert_eq!(d.parser_forms.owners.len(), 1);
+        d.insert_child(g, frag, NONE);
+        let doc = d.parse_document(TABLE);
+        assert_eq!(d.parser_forms.owners.len(), 2);
+        let copy = d.descendants(doc).find(|&n| d.node(n).kind == Kind::Element && d.tag(n) == "input").unwrap();
+        assert_eq!(d.tree_root(d.form_owner(copy)), doc);
+    }
+
+    #[test]
+    fn parser_form_after_moves() {
+        let owner_after = |change: &dyn Fn(&mut Dom)| {
+            let mut d = Dom::parse(TABLE);
+            change(&mut d);
+            let owner = d.form_owner(id_anywhere(&d, "i"));
+            if owner == NONE { None } else { d.get_attribute(owner, "id").map(str::to_string) }
+        };
+        fn id_anywhere(d: &Dom, name: &str) -> NodeId {
+            (1..d.nodes.len() as NodeId).find(|&n| d.node(n).kind == Kind::Element && d.get_attribute(n, "id") == Some(name)).unwrap()
+        }
+        let moved = |d: &mut Dom, what: &str, to: &str| {
+            let (what, to) = (id_anywhere(d, what), id_anywhere(d, to));
+            d.insert_child(to, what, NONE);
+        };
+        let removed = |d: &mut Dom, what: &str| {
+            let n = id_anywhere(d, what);
+            d.remove_child(d.node(n).parent, n);
+        };
+        assert_eq!(owner_after(&|_| {}).as_deref(), Some("f"));
+        // the two together
+        assert_eq!(owner_after(&|d| removed(d, "t")).as_deref(), Some("f"));
+        assert_eq!(owner_after(&|d| moved(d, "t", "p")).as_deref(), Some("f"));
+        // the form, the control or an element around it alone
+        for what in ["f", "i", "r", "c"] {
+            assert_eq!(owner_after(&|d| removed(d, what)), None, "{what} removed");
+            assert_eq!(owner_after(&|d| moved(d, what, "out")), None, "{what} moved");
+        }
+        assert_eq!(owner_after(&|d| moved(d, "r", "p")).as_deref(), Some("g"));
+        // in another form, the parser's form goes: no owner until the control is inserted again
+        let left = |d: &mut Dom| {
+            moved(d, "t", "p");
+            removed(d, "f");
+        };
+        assert_eq!(owner_after(&left), None);
+        assert_eq!(owner_after(&|d| {
+            left(d);
+            *d = Dom::from_bytes(&d.to_bytes()).unwrap();
+        }), None);
+        assert_eq!(owner_after(&|d| {
+            left(d);
+            moved(d, "r", "p");
+        }).as_deref(), Some("g"));
+        // a form attribute, and its removal
+        assert_eq!(owner_after(&|d| d.set_attribute(id(d, "i"), "form", "g")).as_deref(), Some("g"));
+        assert_eq!(owner_after(&|d| {
+            let i = id(d, "i");
+            d.set_attribute(i, "form", "g");
+            d.remove_attribute(i, "form");
+        }), None);
+        assert_eq!(owner_after(&|d| {
+            let i = id(d, "i");
+            d.set_attribute_ns(i, "urn:x", Some("x"), "form", "g");
+        }).as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn parser_form_dependents() {
+        let d = Dom::parse("<!doctype html><body><table><form id=f><tr><td><input id=a type=radio name=n><input id=b type=radio name=n checked></td></tr></form></table>");
+        let (f, a, b) = (id(&d, "f"), id(&d, "a"), id(&d, "b"));
+        let out = d.form_state_dependents(f, d.node(f).parent, None, |_| true, |_, _| true);
+        assert!(out.contains(&a) && out.contains(&b));
+        let out = d.form_state_dependents(a, d.node(a).parent, None, |_| true, |_, _| true);
+        assert!(out.contains(&f));
+    }
 }

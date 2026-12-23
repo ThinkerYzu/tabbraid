@@ -60,6 +60,8 @@
   if (!fx.face.matches(":invalid") || !fi.willValidate) fail("x-face invalid");
   fx.faceForm.reset(); fx.faceForm.firstChild.disabled = true; fx.face.setAttribute("form", ""); fx.face.removeAttribute("form");
   if (fx.face.calls.splice(2).join() !== "disabled false,reset,disabled true,none,form") fail("x-face callbacks after");
+  // (task 035a0) the misplaced form's control
+  if (fx.tableForm.firstChild || fx.tableForm.length !== 1 || fx.tableForm.elements[0].form !== fx.tableForm || fx.tableForm.cell !== fx.tableForm.elements[0]) fail("form in a table");
   // the requests' internal requests and the response's state (bodies are read in the last check)
   const rq = fx.request, cp = fx.copy, rs = fx.response;
   if (!(rq instanceof Request) || rq.url !== "http://localhost:8000/api?x=1" || rq.method !== "POST" || rq.mode !== "same-origin") fail("Request " + rq.url);

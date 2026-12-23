@@ -947,6 +947,8 @@ static void FormControlIds(uint32_t form, std::vector<uint32_t>& out) {
         lastId = std::move(id);
       }
       owner = idOwner;
+    } else if (mrt_dom_has_hidden_form_owner(tJs->host, el)) {
+      owner = mrt_dom_form_owner(tJs->host, el);
     } else {
       uint32_t parent = mrt_dom_link(tJs->host, el, LINK_PARENT);
       if (parent != lastParent) {
