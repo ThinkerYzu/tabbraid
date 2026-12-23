@@ -4907,14 +4907,15 @@ static void CallWindowHook(JSContext* cx, JS::HandleObject global, const char* n
 // steps, each resized document's window gets its __mrt.fireResize() (PresShell::RunResizeSteps), in
 // the order the sizes changed; returns how many; 4: the new frame documents given their first size;
 // 5: the generation of the tree and its attributes, which a control's form state does not move;
-// 6: that of the tree alone, which an attribute does not move either.
+// 6: that of the tree alone, which an attribute does not move either; 64 plus a set of attributes: that
+// of the tree and those attributes (native_lists.h's ListDepends).
 NATIVE(Global_mrtRefresh) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = args.get(0).isNumber() ? int32_t(args.get(0).toNumber()) : -1;
   if (op != 3) {
     double r = mrt_dom_refresh(tJs->host, op, nullptr, 0);
     if (op == 0) args.rval().setBoolean(r != 0);
-    else if (op == 1 || op == 5 || op == 6) args.rval().setNumber(r);
+    else if (op == 1 || op == 5 || op == 6 || op >= 64) args.rval().setNumber(r);
     else args.rval().setUndefined();
     return true;
   }

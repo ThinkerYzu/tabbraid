@@ -31,7 +31,14 @@ enum ListSlot { LS_STATE, LS_ROOT, LS_ITEMS, LS_QUERY, LS_NAMED, LS_NAMES, LS_SE
 // What a list's members depend on, as the __mrtRefresh op that gives its generation: any change of the
 // DOM, a control's form state included (selectedOptions); the tree and its attributes; the tree alone.
 // The last keeps its members through a loop that writes an attribute of each (task 19c07).
-enum ListDepends : uint8_t { LD_NOT_KEPT = 0, LD_FORM_STATE = 1, LD_ATTRIBUTES = 5, LD_TREE = 6 };
+//
+// LD_NAMED plus a set of the attributes after it: the tree and those attributes only, so writing
+// `disabled` on each of a form's controls keeps form.elements (task bd194). The bits are in the order
+// of host.rs's MEMBER_ATTRIBUTES.
+enum ListDepends : uint8_t {
+  LD_NOT_KEPT = 0, LD_FORM_STATE = 1, LD_ATTRIBUTES = 5, LD_TREE = 6, LD_NAMED = 64,
+  LD_CLASS = 1, LD_FORM = 2, LD_HREF = 4, LD_ID = 8, LD_NAME = 16, LD_TYPE = 32
+};
 
 struct NativeList {
   ListKind kind;
@@ -109,6 +116,13 @@ static ListDepends DependsOf(const NativeList* st) {
     case LK_CHILDREN:
     case LK_TAG:
     case LK_TAG_NS: return LD_TREE;
+    case LK_CLASS: return ListDepends(LD_NAMED | LD_CLASS);
+    case LK_NAME: return ListDepends(LD_NAMED | LD_NAME);
+    case LK_ALL_NAMED: return ListDepends(LD_NAMED | LD_ID | LD_NAME);
+    case LK_SELECTOR:
+      // (one of kDocumentCollectionSelectors: links reads href, anchors name, the others no attribute)
+      if (st->a.find('[') == std::string::npos) return LD_TREE;
+      return ListDepends(LD_NAMED | LD_HREF | LD_NAME);
     default: return st->depends;
   }
 }
@@ -906,6 +920,51 @@ NATIVE(Document_getElementsByName) {
   return NodeList_for(cx, self, LK_NAME, IFACE_NODE_LIST, std::string("getElementsByName") + '\0' + name, args.rval(), name);
 }
 
+// The controls form.elements holds, as node ids in tree order: the listed elements of the form's tree
+// whose form owner is `form`, without image inputs.
+//
+// The owner is found as bridge.js's formOwner finds it: the form attribute's element in document
+// `doc`, else the nearest form ancestor. Controls mostly share a parent or a form attribute, so the
+// last owner found by each is kept: getElementById walks the document.
+static void FormControlIds(uint32_t form, uint32_t doc, std::vector<uint32_t>& out) {
+  out.clear();
+  uint32_t root = form;
+  while (uint32_t p = mrt_dom_link(tJs->host, root, LINK_PARENT)) root = p;
+  std::vector<uint32_t> listed;
+  QueryIds(root, "button,fieldset,input,object,output,select,textarea", listed);
+  std::optional<std::string> lastId;
+  uint32_t idOwner = 0, lastParent = 0, parentOwner = 0;
+  for (uint32_t el : listed) {
+    uint32_t owner;
+    if (std::optional<std::string> id = NodeAttr(el, "form")) {
+      if (id != lastId) {
+        idOwner = mrt_dom_get_element_by_id(tJs->host, doc, id->data(), id->size());
+        if (idOwner && LocalName(idOwner) != "form") idOwner = 0;
+        lastId = std::move(id);
+      }
+      owner = idOwner;
+    } else {
+      uint32_t parent = mrt_dom_link(tJs->host, el, LINK_PARENT);
+      if (parent != lastParent) {
+        lastParent = parentOwner = parent;
+        while (parentOwner && !(mrt_dom_kind(tJs->host, parentOwner) == KIND_ELEMENT && LocalName(parentOwner) == "form")) {
+          parentOwner = mrt_dom_link(tJs->host, parentOwner, LINK_PARENT);
+        }
+      }
+      owner = parentOwner;
+    }
+    if (owner != form) continue;
+    if (LocalName(el) == "input") {
+      std::string type = NodeAttr(el, "type").value_or("");
+      for (char& c : type) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+      }
+      if (type == "image") continue;
+    }
+    out.push_back(el);
+  }
+}
+
 // ---- bridge.js's adapters (__mrtList, deleted from the window once taken) ----
 //
 // __mrtList(op, ...): 0 (iface, proto, query, named, names, setter, depends, node, key): a query list,
@@ -917,6 +976,7 @@ NATIVE(Document_getElementsByName) {
 // 2 (value): the members of a list as a new array, undefined when `value` is not one;
 // 3 (node, key): node's list `key` when it is alive, else undefined.
 // 4 (node, key, list): records `list` (a native list) as node's list `key`; returns it.
+// 5 (form, document): the controls of form.elements as a new array (FormControlIds).
 NATIVE(Global_mrtList) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -949,7 +1009,8 @@ NATIVE(Global_mrtList) {
       st->iface = ifaceOf(args.get(1));
       st->named = ListIfaceIs(st->iface, IFACE_HTML_COLLECTION);
       int depends = args.get(7).isInt32() ? args[7].toInt32() : -1;
-      if (depends != LD_NOT_KEPT && depends != LD_FORM_STATE && depends != LD_ATTRIBUTES && depends != LD_TREE) {
+      if (depends != LD_NOT_KEPT && depends != LD_FORM_STATE && depends != LD_ATTRIBUTES && depends != LD_TREE &&
+          (depends < LD_NAMED || depends >= 2 * LD_NAMED)) {
         return ThrowTypeError(cx, "__mrtList: depends");
       }
       st->depends = ListDepends(depends);
@@ -1010,6 +1071,20 @@ NATIVE(Global_mrtList) {
       if (!node || !list || !ArgUTF8(cx, args.get(2), key)) return node && list ? false : ThrowTypeError(cx, "__mrtList: (node, key, list)");
       RememberList(node, key, list);
       args.rval().set(args.get(3));
+      return true;
+    }
+    case 5: {
+      uint32_t form = NodeOf(args.get(1)), doc = NodeOf(args.get(2));
+      if (!form || !doc) return ThrowTypeError(cx, "__mrtList: (form, document)");
+      std::vector<uint32_t> ids;
+      FormControlIds(form, doc, ids);
+      JS::RootedObject arr(cx, JS::NewArrayObject(cx, ids.size()));
+      if (!arr) return false;
+      JS::RootedValue v(cx);
+      for (size_t i = 0; i < ids.size(); i++) {
+        if (!Wrap(cx, ids[i], &v) || !JS_WrapValue(cx, &v) || !JS_SetElement(cx, arr, uint32_t(i), v)) return false;
+      }
+      args.rval().setObject(*arr);
       return true;
     }
   }

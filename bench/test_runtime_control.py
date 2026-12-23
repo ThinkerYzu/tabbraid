@@ -1329,7 +1329,7 @@ class Evaluate(Service):
     def test_writing_an_attribute_of_each_member(self):
         """An attribute written on each of 2400 members of a live list of the tree, and selectedOptions
         read to its end, well inside one turn (1 s): the time grew with the square of their number, as
-        each write had the list read again (task 19c07)."""
+        each write had the list read again (tasks 19c07 and bd194)."""
         info = self.open()
         options = "<select multiple>${list('option')}</select>"
         for i, (kind, html, members, step) in enumerate([
@@ -1341,6 +1341,12 @@ class Evaluate(Service):
             ("children", "<div>${list('i')}</div>", "root.children", "e.className = 'a'"),
             ("getElementsByTagName", "<div>${list('i')}</div>", "root.getElementsByTagName('i')", "e.id = 'a'"),
             ("rows", "<table><tbody>${list('tr')}</tbody></table>", "root.rows", "e.hidden = true"),
+            ("form.elements", "<form>${list('input')}</form>", "root.elements", "e.disabled = true"),
+            ("a form's RadioNodeList", "<form>${list('input name=r')}</form>", "root.elements.r", "e.disabled = true"),
+            ("form.elements[i]", "<form>${list('input')}</form>", "Array(n).keys()", "root.elements[e].disabled = root.elements.length > e"),
+            ("getElementsByClassName", "<div>${list('i class=a')}</div>", "root.getElementsByClassName('a')", "e.title = 'a'"),
+            ("getElementsByName", "<div>${list('i name=each')}</div>", "document.getElementsByName('each')", "e.title = 'a'"),
+            ("links", "<div>${list('a href=#a')}</div>", "document.links", "e.target = 'a'"),
         ]):
             with self.subTest(kind):
                 out = self.value(info, """() => {
@@ -1360,7 +1366,7 @@ class Evaluate(Service):
         """After any run of changes to the tree, attributes and selectedness, live lists held from the
         start have what a new walk of the tree finds, whatever each list's members depend on; and a
         default pick is remembered by a read of selectedOptions (task 19c07)."""
-        out = self.value(self.open(), """() => {
+        out = self.value(self.open(), """async () => {
           let seed = 11, run = 0, seen = 0;
           const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n), pick = l => l[rand(l.length)];
           const box = document.createElement('div');
@@ -1370,13 +1376,19 @@ class Evaluate(Service):
           const walk = (root, test) => { const out = [], go = n => { for (let c = n.firstChild; c; c = c.nextSibling) { if (test(c)) out.push(c); go(c); } }; go(root); return out; };
           const tag = (...t) => n => n.nodeType === 1 && t.includes(n.localName);
           const kids = (root, test) => walk(root, n => n.parentNode === root && test(n));
+          const owned = n => { const f = n.hasAttribute('form') ? walk(document, e => e.nodeType === 1 && e.id === n.getAttribute('form'))[0] : n.closest('form'); return f === form; };
+          const controls = () => walk(document, n => tag('input', 'select')(n) && n.type !== 'image' && owned(n));
+          // (two controls named a, so that the form has a radio list of them to hold)
+          one.setAttribute('name', 'a'); many.setAttribute('name', 'a');
           const lists = {
             childNodes: [div.childNodes, () => kids(div, () => true)], children: [div.children, () => kids(div, n => n.nodeType === 1)],
             tag: [box.getElementsByTagName('input'), () => walk(box, tag('input'))], ns: [box.getElementsByTagNameNS('*', 'option'), () => walk(box, tag('option'))],
             class: [box.getElementsByClassName('a'), () => walk(box, n => n.nodeType === 1 && n.classList.contains('a'))],
             name: [document.getElementsByName('a'), () => walk(document, n => n.nodeType === 1 && n.getAttribute('name') === 'a')],
             links: [document.links, () => walk(document, n => tag('a')(n) && n.hasAttribute('href'))],
-            elements: [form.elements, () => walk(box, n => tag('input', 'select')(n) && n.type !== 'image' && (n.hasAttribute('form') ? n.getAttribute('form') === 'f' : form.contains(n)))],
+            elements: [form.elements, () => controls()],
+            radios: [form.elements.namedItem('a'), () => controls().filter(n => n.id === 'a' || n.getAttribute('name') === 'a')],
+            anchors: [document.anchors, () => walk(document, n => tag('a')(n) && n.hasAttribute('name'))], images: [document.images, () => walk(document, tag('img'))],
             labels: [one.labels, () => walk(box, n => tag('label')(n) && n.htmlFor === 'one' && one.id === 'one')],
             options: [one.options, () => walk(one, tag('option'))], many: [many.options, () => walk(many, tag('option'))],
             selected: [one.selectedOptions, () => walk(one, tag('option')).filter(o => o.selected)],
@@ -1389,18 +1401,19 @@ class Evaluate(Service):
           const opt = () => pick(walk(box, tag('option')));
           const changes = [
             () => pick([one, many, data]).append(make('option')), () => pick([one, many]).prepend(make('option')), () => { const o = opt(); if (o) o.remove(); },
-            () => { const o = opt(); if (o) pick([one, many, data]).append(o); }, () => div.append(pick([make('input'), 'text', make('a'), make('label')])),
+            () => { const o = opt(); if (o) pick([one, many, data]).append(o); }, () => div.append(pick([make('input'), 'text', make('a'), make('label'), make('img')])),
             () => { if (div.firstChild) div.firstChild.remove(); }, () => table.append(make(pick(['tbody', 'thead', 'tfoot']))),
             () => { if (table.firstChild) table.firstChild.append(make('tr')); }, () => { if (table.rows[0]) table.rows[0].remove(); },
             () => { if (table.children.length > 4) table.firstChild.remove(); }, () => { if (rand(4) === 0) one.innerHTML = '<option>a<option selected>b<option>c'; },
           ], writes = [
             () => flip(any(), 'class', 'a'), () => flip(any(), 'name', 'a'), () => flip(any(), 'href', '#'), () => flip(any(), 'form', pick(['f', 'g'])),
-            () => flip(any(), 'for', 'one'), () => flip(one, 'id', 'one'), () => flip(any(), 'type', 'image'), () => flip(any(), 'disabled', ''),
+            () => flip(any(), 'for', 'one'), () => flip(any(), 'id', 'a'), () => flip(form, 'id', 'f'), () => flip(div, 'id', 'f'), () => flip(pick([one, many]), 'name', 'a'), () => flip(one, 'id', 'one'), () => flip(any(), 'type', 'image'), () => flip(any(), 'disabled', ''),
             () => { const o = opt(); if (o) flip(o, 'selected', ''); }, () => { const o = opt(); if (o) o.selected = !rand(3); },
             () => { const o = opt(); if (o) o.disabled = !o.disabled; }, () => { one.selectedIndex = rand(5) - 1; }, () => flip(one, 'multiple', ''),
             () => { const o = opt(); if (o) o.setAttributeNS(null, 'selected', ''); }, () => { const o = opt(); if (o) o.removeAttributeNS(null, 'selected'); }, () => form.reset(),
           ];
           for (; run < 1500; run++) {
+            if (run % 50 === 49) await new Promise(r => setTimeout(r)); // (a turn may take 1 s)
             for (let k = 1 + rand(4); k > 0; k--) pick(rand(3) ? writes : changes)();
             for (const [name, [list, fresh]] of Object.entries(lists)) {
               const got = [...list], want = fresh();
@@ -1408,6 +1421,9 @@ class Evaluate(Service):
               if (list.length !== want.length || list[want.length - 1] !== want[want.length - 1]) return [run, name, 'length'];
               seen += got.length > 0;
             }
+            const named = controls().filter(n => n.id === 'a' || n.getAttribute('name') === 'a'), item = form.a;
+            const images = walk(form, tag('img')).filter(n => n.id === 'a' || n.getAttribute('name') === 'a');
+            if (named.length === 1 ? item !== named[0] : named.length > 1 ? item !== lists.radios[0] : images.length === 1 && item !== images[0]) return [run, 'form.a', named.length, images.length];
           }
           box.innerHTML = '<select><option>a<option>b</select>';
           const s = box.firstChild, chosen = s.selectedOptions, first = chosen[0];
@@ -1462,6 +1478,47 @@ class Evaluate(Service):
           return [run, checked > 300, invalid > 100];
         }""", "restyle", timeout_ms=30000)
         self.assertEqual(out["value"], [400, True, True])
+
+    def test_radio_states_restyle(self):
+        """After any run of changes to radio buttons and the inputs around them, the styles of :checked,
+        :indeterminate and :invalid are those of what matches now: only a change that a radio group's state
+        follows restyles the group (task bd194)."""
+        out = self.value(self.open(), """async () => {
+          let seed = 5;
+          const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n), pick = l => l[rand(l.length)];
+          const style = document.createElement('style');
+          style.textContent = '*{color:rgb(0,0,1);background:rgb(0,0,1)} input:checked{color:rgb(9,0,0)} input:indeterminate{color:rgb(0,9,0)} input:invalid,fieldset:invalid,form:invalid{background:rgb(0,0,9)}';
+          document.head.append(style);
+          const box = document.createElement('div');
+          box.innerHTML = '<form id=f><fieldset></fieldset></form><form id=g></form><p></p>';
+          document.body.append(box);
+          const f = box.firstChild, g = box.children[1], places = [f, f.firstChild, g, box.lastChild], all = () => [...box.querySelectorAll('input')];
+          const values = { type: ['radio', 'RADIO', 'text', 'checkbox'], name: ['a', 'b', ''], form: ['f', 'g', 'none'], required: [''], checked: [''], disabled: [''], title: ['t'], readonly: [''] };
+          const write = e => { const n = pick(Object.keys(values)); rand(3) ? e.setAttribute(n, pick(values[n])) : e.removeAttribute(n); };
+          const make = () => { const e = document.createElement('input'); e.type = rand(4) ? 'radio' : 'text'; e.name = pick(['a', 'b']); if (!rand(4)) e.required = true; if (!rand(4)) e.defaultChecked = true; return e; };
+          const some = then => () => { const e = pick(all()); if (e) then(e); };
+          const ops = [
+            () => pick(places).append(make()), () => pick(places).prepend(make()), some(e => e.remove()), some(e => pick(places).append(e)),
+            some(write), some(write), some(write), some(write), some(e => { e.checked = !rand(3); }), some(e => { e.value = rand(2) ? '' : 'v'; }),
+            some(e => e.setCustomValidity(rand(3) ? '' : 'no')), () => { f.id = rand(3) ? 'f' : 'x'; }, () => { g.id = rand(3) ? 'g' : 'f'; },
+            () => f.firstChild.toggleAttribute('disabled'), () => pick([f, g]).reset(),
+          ];
+          let run = 0, checked = 0, indeterminate = 0, invalid = 0;
+          for (; run < 600; run++) {
+            if (run % 50 === 49) await new Promise(r => setTimeout(r)); // (a turn may take 1 s)
+            const names = [];
+            for (let k = 1 + rand(5); k > 0; k--) { const op = pick(ops); names.push(String(op)); op(); }
+            for (const e of [f, g, f.firstChild, ...all()]) {
+              const c = e.matches('input:indeterminate') ? 'rgb(0, 9, 0)' : e.matches('input:checked') ? 'rgb(9, 0, 0)' : 'rgb(0, 0, 1)';
+              const b = e.matches(':invalid') ? 'rgb(0, 0, 9)' : 'rgb(0, 0, 1)', got = getComputedStyle(e);
+              if (got.color !== c || got.backgroundColor !== b) return [run, e.outerHTML, got.color, c, got.backgroundColor, b, names];
+              checked += c === 'rgb(9, 0, 0)'; indeterminate += c === 'rgb(0, 9, 0)'; invalid += b === 'rgb(0, 0, 9)';
+            }
+            while (all().length > 14) all()[0].remove();
+          }
+          return [run, checked > 300, indeterminate > 300, invalid > 300];
+        }""", "radios", timeout_ms=30000)
+        self.assertEqual(out["value"], [600, True, True, True])
 
     def test_values(self):
         info = self.open()

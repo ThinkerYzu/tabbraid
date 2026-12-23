@@ -3516,6 +3516,26 @@ mod tests {
         // insertion under the fieldset its fieldset and form; a text change in the page nothing
         let deps = d.form_state_dependents(r1, f, Some(("checked", Some(""))), |_| true);
         assert!([r1, r2, f].iter().all(|e| deps.contains(e)));
+        // only a change that a radio group's state follows, of an input that is or becomes a radio, reaches
+        // the others of its name (task bd194)
+        for (e, attr, reaches) in [
+            (r1, ("required", None), true), (r1, ("type", Some("text")), true), (r1, ("name", Some("n")), true), (r1, ("form", Some("x")), true),
+            (r1, ("", None), true), (r1, ("disabled", Some("")), false), (r1, ("title", Some("a")), false),
+            (t, ("type", Some("RADIO")), false), (t, ("name", Some("r")), false),
+        ] {
+            let deps = d.form_state_dependents(e, d.node(e).parent, Some(attr), |_| true);
+            assert_eq!(deps.contains(&r2), reaches, "{attr:?}");
+        }
+        d.set_attribute(t, "name", "r");
+        assert!(d.form_state_dependents(t, fs, Some(("type", Some("RADIO"))), |_| true).contains(&r2));
+        assert!(!d.form_state_dependents(t, fs, Some(("required", None)), |_| true).contains(&r2));
+        assert!(d.form_state_dependents(f, body(&d), Some(("id", None)), |_| true).contains(&id(&d, "o")));
+        // the form that a new form attribute names gets the control
+        let other = d.create_element("form");
+        d.set_attribute(other, "id", "g");
+        let end = body(&d);
+        d.insert_child(end, other, NONE);
+        assert!(d.form_state_dependents(t, fs, Some(("form", Some("g"))), |_| true).contains(&other));
         let fresh = d.create_element("input");
         let deps = d.form_state_dependents(fresh, fs, None, |_| true);
         assert!(deps.contains(&fs) && deps.contains(&f) && deps.contains(&fresh));

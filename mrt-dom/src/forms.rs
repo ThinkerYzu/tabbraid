@@ -582,13 +582,37 @@ impl Dom {
             }
         };
         let root = self.tree_root(if parent != NONE { parent } else { node });
+        // the forms a control's new form attribute, or a form's changed id, can give controls to
+        let gaining_id = match attr {
+            Some(("form", Some(v))) => Some(Some(v)),
+            Some(("id", _)) if self.html_tag(node) == Some("form") => Some(None), // (any form)
+            _ => None,
+        };
+        if let Some(id) = gaining_id {
+            for e in self.descendants(root).filter(|&e| self.html_tag(e) == Some("form")) {
+                if id.is_none() || self.attr_in(e, 0, "id") == id {
+                    add(&mut out, e);
+                }
+            }
+        }
+        // The names whose radio groups the change can alter. Finding a group walks the whole tree, so
+        // only a radio's name counts, and only for a change that its group's state follows: a script
+        // that disables each of a form's inputs would walk the tree once for each (task bd194).
+        //
+        // ("" is a change of the form state, the checkedness included; a form's id moves the radios
+        // that name it.)
+        let groups_follow = match attr {
+            Some((name, _)) => matches!(name, "" | "type" | "name" | "form" | "required" | "checked") || (name == "id" && self.html_tag(node) == Some("form")),
+            None => true,
+        };
+        let becomes_radio = matches!(attr, Some(("type", Some(v))) if v.eq_ignore_ascii_case("radio"));
         let mut names: Vec<&str> = Vec::new();
         for &e in subtree.iter().chain(std::iter::once(&node)) {
             if !self.is_form_related(e) {
                 continue;
             }
             add(&mut out, e);
-            if self.html_tag(e) == Some("input") {
+            if groups_follow && self.html_tag(e) == Some("input") && (self.input_type(e) == "radio" || (e == node && becomes_radio)) {
                 names.extend(self.attr_in(e, 0, "name"));
                 if let Some(("name", Some(v))) = attr.filter(|_| e == node) {
                     names.push(v);

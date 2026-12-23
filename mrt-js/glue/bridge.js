@@ -4515,7 +4515,8 @@
   // A live list of interface C (NodeList, HTMLCollection or a JS subclass of one, StyleSheetList)
   // whose members `query` gives (an array or a list), kept until what they depend on changes:
   // the tree and its attributes, or as `depends` says (native_lists.h's ListDepends: LIST_NOT_KEPT for
-  // state outside the DOM, LIST_FORM_STATE for selectedness too, LIST_TREE for the tree alone);
+  // state outside the DOM, LIST_FORM_STATE for selectedness too, LIST_TREE for the tree alone,
+  // LIST_FORM_MEMBERS for the tree and the attributes that decide a form's controls and their names);
   // `named(items, key)` the named getter (undefined for none) and `names(items)` its names, an
   // HTMLCollection's by default; `indexedSetter(i, v)` HTMLOptionsCollection's; `same: [node, key]`
   // the node's one list for `key` ([SameObject]: the C++ layer keeps it while the page holds it or put
@@ -4526,6 +4527,7 @@
     return listNative(0, native ? C.name : -1, native ? null : C.prototype, query, named, names, indexedSetter, depends, same ? same[0] : null, same ? same[1] : "");
   };
   const LIST_NOT_KEPT = 0, LIST_FORM_STATE = 1, LIST_ATTRIBUTES = 5, LIST_TREE = 6;
+  const LIST_FORM_MEMBERS = 64 | 2 | 8 | 16 | 32; // (LD_NAMED, LD_FORM, LD_ID, LD_NAME, LD_TYPE)
   const LIST_INTERFACES = ["HTMLFormControlsCollection", "RadioNodeList", "HTMLOptionsCollection"];
   // node's list `key` when it has one alive ([SameObject])
   const sameList = (node, key) => listNative(3, node, key);
@@ -4575,14 +4577,14 @@
     const radioList = (list, name) => {
       const lists = listLengthOf(formRadioLists, list);
       if (!lists[name]) {
-        lists[name] = liveList(RadioNodeList, () => controlsNamed(itemsOf(list), name));
+        lists[name] = liveList(RadioNodeList, () => controlsNamed(itemsOf(list), name), { depends: LIST_FORM_MEMBERS });
         radioListOrigins.set(lists[name], [list, name]);
       }
       return lists[name];
     };
     // (a form's images of a name, a new list at each read: its form, name and true)
     const imageRadioList = (form, name) => {
-      const l = liveList(RadioNodeList, () => nameTable(form).images.get(name) || []);
+      const l = liveList(RadioNodeList, () => nameTable(form).images.get(name) || [], { depends: LIST_FORM_MEMBERS });
       radioListOrigins.set(l, [form, name, true]);
       return l;
     };
@@ -4601,14 +4603,9 @@
       if (found.length < 2) return found[0];
       return radioList(list, name);
     };
-    const LISTED = "button, fieldset, input, object, output, select, textarea";
     // (through Node's own members: a form's named properties shadow its built-ins)
-    const nodeGetRootNode = Node.prototype.getRootNode, nodeContains = Node.prototype.contains, qsaAll = Element.prototype.querySelectorAll;
-    const formControls = form => {
-      const root = reflectApply(nodeGetRootNode, form, []);
-      return arrayFrom(reflectApply(root === form ? qsaAll : root.querySelectorAll, root, [LISTED])).filter(c =>
-        !(c.localName === "input" && (c.getAttribute("type") || "").toLowerCase() === "image") && formOwner(c) === form);
-    };
+    const nodeContains = Node.prototype.contains, qsaAll = Element.prototype.querySelectorAll;
+    const formControls = form => listNative(5, form, global.document);
     // (native stand-ins over the piece "forms-form" below: native_html.h, task bd9f6)
     lazyMember(HTMLFormElement.prototype, "elements", "getter", 0, LAZY_FORM);
     const formElements = objectGetOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get, setAttr = Element.prototype.setAttribute;
@@ -4631,7 +4628,7 @@
         const form = this;
         if (!(form instanceof HTMLFormElement)) throw new TypeError("'get elements' called on an object that does not implement interface HTMLFormElement.");
         return sameObject(form, "elements", () => {
-          const list = liveList(HTMLFormControlsCollection, () => formControls(form), { named: (items, name) => formControlNamed(list, items, name) });
+          const list = liveList(HTMLFormControlsCollection, () => formControls(form), { named: (items, name) => formControlNamed(list, items, name), depends: LIST_FORM_MEMBERS });
           listLengthSet(formRadioLists, list, objectCreate(null));
           return list;
         });
@@ -4646,11 +4643,11 @@
     const pastNames = new WeakMap();
     const isHTMLImg = el => el.localName === "img" && el.namespaceURI === "http://www.w3.org/1999/xhtml";
     const ownedBy = (el, form) => isHTMLImg(el) ? reflectApply(nodeContains, form, [el]) : formOwner(el) === form;
-    // each name's controls and images, in tree order, kept while the DOM is unchanged (every
-    // property read on a form looks its name up here)
+    // each name's controls and images, in tree order, kept while what they depend on is unchanged
+    // (every property read on a form looks its name up here, form.elements too)
     const nameTables = new WeakMap();
     const nameTable = form => {
-      const generation = domGeneration(1);
+      const generation = domGeneration(LIST_FORM_MEMBERS);
       let table = nameTables.get(form);
       if (table && table.generation === generation) return table;
       table = { generation, controls: new Map(), images: new Map() };

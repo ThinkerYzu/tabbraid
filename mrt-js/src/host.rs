@@ -50,6 +50,9 @@ pub struct Host {
     /// How many were only of an element's attribute, which a list of the tree's nodes does not depend
     /// on (`tree_generation`).
     attribute_changes: u64,
+    /// The changes of each attribute of `MEMBER_ATTRIBUTES`, for the lists that depend on that
+    /// attribute (`named_generation`).
+    member_attribute_changes: [u64; MEMBER_ATTRIBUTES.len()],
     pub flushes: usize,
     /// Layout reads answered with the boxes of an older DOM because `max_flushes` was used up.
     pub stale_reads: usize,
@@ -207,6 +210,10 @@ impl mrt_style::mrt_dom::ParserObserver for ParserNotifier {
     }
 }
 
+/// The attributes that decide the members of a list which says so (`Host::named_generation`), in the
+/// order of native_lists.h's `LD_CLASS` and the bits after it.
+const MEMBER_ATTRIBUTES: [&str; 6] = ["class", "form", "href", "id", "name", "type"];
+
 /// A style sheet the CSSOM reaches: a `<style>` or `<link>` element's (by element), or a constructed
 /// one (by sheet id).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -339,6 +346,7 @@ impl Host {
             generation: 0,
             form_state_changes: 0,
             attribute_changes: 0,
+            member_attribute_changes: [0; MEMBER_ATTRIBUTES.len()],
             flushes: 0,
             stale_reads: 0,
             max_flushes: usize::MAX,
@@ -772,10 +780,13 @@ impl Host {
         self.generation += 1;
     }
 
-    /// A change of one attribute of an element, and of nothing else in the tree.
-    fn attribute_written(&mut self) {
+    /// A change of attribute `name` of an element, and of nothing else in the tree.
+    fn attribute_written(&mut self, name: &str) {
         self.changed();
         self.attribute_changes += 1;
+        if let Some(i) = MEMBER_ATTRIBUTES.iter().position(|&a| a == name) {
+            self.member_attribute_changes[i] += 1;
+        }
     }
 
     /// A connected node is about to leave its parent: what the frames need to know of the DOM then
@@ -1057,6 +1068,14 @@ impl Host {
     /// script that disables each of a select's options keeps its list of them.
     pub fn tree_generation(&self) -> u64 {
         self.members_generation() - self.attribute_changes
+    }
+
+    /// The generation of the tree and of some attributes: bit i of `attributes` is
+    /// `MEMBER_ATTRIBUTES[i]`. It stays the same when any other attribute is written, so a script that
+    /// disables each of a form's controls keeps its list of them.
+    pub fn named_generation(&self, attributes: u32) -> u64 {
+        let changes = self.member_attribute_changes.iter().enumerate();
+        self.tree_generation() + changes.filter(|(i, _)| attributes >> i & 1 != 0).map(|(_, n)| n).sum::<u64>()
     }
 
     /// The layout phase of a refresh tick for the frames: every document that has a frame document of
@@ -2623,7 +2642,7 @@ extern "C" fn mrt_dom_set_attr(h: *mut c_void, id: u32, name: *const c_char, nam
         h.restyle(id, |r, _| r.attribute_changed(id, name));
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
-        h.attribute_written();
+        h.attribute_written(name);
     }
 }
 
@@ -2640,7 +2659,7 @@ extern "C" fn mrt_dom_remove_attr(h: *mut c_void, id: u32, name: *const c_char, 
         h.restyle(id, |r, _| r.attribute_changed(id, name));
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
-        h.attribute_written();
+        h.attribute_written(name);
     }
 }
 
@@ -2814,7 +2833,7 @@ extern "C" fn mrt_dom_set_attr_ns(
     }
     h.restyle(id, |r, _| r.attribute_changed(id, local));
     h.mirror_touch(id);
-    h.attribute_written();
+    h.attribute_written(local);
     1
 }
 
@@ -2841,7 +2860,7 @@ extern "C" fn mrt_dom_remove_attr_ns(h: *mut c_void, id: u32, ns: *const c_char,
     }
     h.restyle(id, |r, _| r.attribute_changed(id, local));
     h.mirror_touch(id);
-    h.attribute_written();
+    h.attribute_written(local);
     1
 }
 
@@ -4295,7 +4314,8 @@ extern "C" fn mrt_dom_viewport(h: *mut c_void, doc: u32, out: *mut i32) -> i32 {
 /// 2 flush the documents that have frames (Host::flush_frame_parents), 3 take the documents whose size
 /// changed into `out` (at most `max`; returns how many), 4 give the new frame documents their first
 /// size (Host::settle_first_sizes), 5 the generation of the tree and its attributes
-/// (Host::members_generation), 6 that of the tree alone (Host::tree_generation).
+/// (Host::members_generation), 6 that of the tree alone (Host::tree_generation), 64 plus a set of
+/// attributes that of the tree and those attributes (Host::named_generation).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize) -> f64 {
     let h = unsafe { host(h) };
@@ -4318,6 +4338,7 @@ extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize
         }
         5 => h.members_generation() as f64,
         6 => h.tree_generation() as f64,
+        64..128 => h.named_generation(op as u32 - 64) as f64,
         _ => 0.0,
     }
 }
