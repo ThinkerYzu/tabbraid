@@ -921,25 +921,29 @@ NATIVE(Document_getElementsByName) {
 }
 
 // The controls form.elements holds, as node ids in tree order: the listed elements of the form's tree
-// whose form owner is `form`, without image inputs.
+// whose form owner is `form`, without image inputs. (Form-associated custom elements are listed too.)
 //
-// The owner is found as bridge.js's formOwner finds it: the form attribute's element in document
-// `doc`, else the nearest form ancestor. Controls mostly share a parent or a form attribute, so the
-// last owner found by each is kept: getElementById walks the document.
-static void FormControlIds(uint32_t form, uint32_t doc, std::vector<uint32_t>& out) {
+// The owner is found as mrt_dom_form_owner finds it. Controls mostly share a parent or a form
+// attribute, so the last owner found by each is kept: an id's element takes a walk of the tree.
+static void FormControlIds(uint32_t form, std::vector<uint32_t>& out) {
   out.clear();
   uint32_t root = form;
   while (uint32_t p = mrt_dom_link(tJs->host, root, LINK_PARENT)) root = p;
   std::vector<uint32_t> listed;
-  QueryIds(root, "button,fieldset,input,object,output,select,textarea", listed);
+  if (tJs->ce.mControls.empty()) {
+    QueryIds(root, "button,fieldset,input,object,output,select,textarea", listed);
+  } else {
+    static const std::unordered_set<std::string> kListed = {"button", "fieldset", "input", "object", "output", "select", "textarea"};
+    QueryIds(root, "*", listed);
+    std::erase_if(listed, [](uint32_t el) { return !tJs->ce.mControls.count(el) && !kListed.count(LocalName(el)); });
+  }
   std::optional<std::string> lastId;
   uint32_t idOwner = 0, lastParent = 0, parentOwner = 0;
   for (uint32_t el : listed) {
     uint32_t owner;
     if (std::optional<std::string> id = NodeAttr(el, "form")) {
       if (id != lastId) {
-        idOwner = mrt_dom_get_element_by_id(tJs->host, doc, id->data(), id->size());
-        if (idOwner && LocalName(idOwner) != "form") idOwner = 0;
+        idOwner = mrt_dom_form_owner(tJs->host, el);
         lastId = std::move(id);
       }
       owner = idOwner;
@@ -976,7 +980,7 @@ static void FormControlIds(uint32_t form, uint32_t doc, std::vector<uint32_t>& o
 // 2 (value): the members of a list as a new array, undefined when `value` is not one;
 // 3 (node, key): node's list `key` when it is alive, else undefined.
 // 4 (node, key, list): records `list` (a native list) as node's list `key`; returns it.
-// 5 (form, document): the controls of form.elements as a new array (FormControlIds).
+// 5 (form): the controls of form.elements as a new array (FormControlIds).
 NATIVE(Global_mrtList) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -1074,10 +1078,10 @@ NATIVE(Global_mrtList) {
       return true;
     }
     case 5: {
-      uint32_t form = NodeOf(args.get(1)), doc = NodeOf(args.get(2));
-      if (!form || !doc) return ThrowTypeError(cx, "__mrtList: (form, document)");
+      uint32_t form = NodeOf(args.get(1));
+      if (!form) return ThrowTypeError(cx, "__mrtList: (form)");
       std::vector<uint32_t> ids;
-      FormControlIds(form, doc, ids);
+      FormControlIds(form, ids);
       JS::RootedObject arr(cx, JS::NewArrayObject(cx, ids.size()));
       if (!arr) return false;
       JS::RootedValue v(cx);

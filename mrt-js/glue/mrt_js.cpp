@@ -166,7 +166,9 @@ static const int32_t NS_MATHML = 5;
 // CustomElementData::State, kept in the arena node's flags (mrt_dom::CE_*).
 enum CustomElementState { CE_UNCUSTOMIZED = 0, CE_UNDEFINED = 1, CE_FAILED = 2, CE_PRECUSTOMIZED = 3, CE_CUSTOM = 4 };
 
-enum class ElementCallbackType { eConnected, eDisconnected, eAdopted, eAttributeChanged, eConnectedMove };
+enum class ElementCallbackType {
+  eConnected, eDisconnected, eAdopted, eAttributeChanged, eConnectedMove, eFormAssociated, eFormDisabled, eFormReset
+};
 
 // LifecycleCallbackArgs: the attribute's name, old and new values (nullopt is null) for
 // attributeChangedCallback; the namespace is always null (no namespaced attributes from script).
@@ -174,6 +176,8 @@ struct LifecycleCallbackArgs {
   std::string mName;
   std::optional<std::string> mOldValue, mNewValue;
   std::string mNamespace;  // "" for none (null in script)
+  uint32_t mForm = 0;      // formAssociatedCallback's form, 0 for null
+  bool mDisabled = false;  // formDisabledCallback's argument
 };
 
 struct CustomElementDefinition {
@@ -183,6 +187,9 @@ struct CustomElementDefinition {
   // LifecycleCallbacks; null when the prototype has none
   JS::Heap<JSObject*> mConnectedCallback, mDisconnectedCallback, mAdoptedCallback, mAttributeChangedCallback,
       mConnectedMoveCallback;
+  // FormAssociatedLifecycleCallbacks, read only when mFormAssociated (formStateRestoreCallback is
+  // checked and never called: nothing restores a control's state here)
+  JS::Heap<JSObject*> mFormAssociatedCallback, mFormDisabledCallback, mFormResetCallback;
   std::vector<std::string> mObservedAttributes;
   bool mFormAssociated = false, mDisableInternals = false, mDisableShadow = false;
   // Elements being upgraded, innermost last; ALREADY_CONSTRUCTED_MARKER once its constructor ran.
@@ -196,6 +203,8 @@ struct CustomElementDefinition {
   }
 };
 static const uint32_t ALREADY_CONSTRUCTED_MARKER = UINT32_MAX;
+// (mrt-dom's forms.rs)
+static const uint32_t FORM_CUSTOM_CONTROL = 1 << 10;
 
 // One entry of an element's reaction queue: an upgrade, or a lifecycle callback with its arguments.
 struct CustomElementReaction {
@@ -227,6 +236,13 @@ struct CustomElements {
   // CustomElementData::mCustomElementDefinition and mReactionQueue
   std::unordered_map<uint32_t, CustomElementDefinition*> mElementDefinition;
   std::unordered_map<uint32_t, std::vector<CustomElementReaction>> mReactionQueue;
+  // The form-associated custom elements that are custom (FORM_CUSTOM_CONTROL in the arena's form
+  // state), by node id, each with the form owner and disabled state its callbacks were last told
+  struct CustomControl {
+    uint32_t mForm = 0;
+    bool mDisabled = false;
+  };
+  std::map<uint32_t, CustomControl> mControls;
   // CustomElementData::mType of the elements createElement(name, {is}) made, which have no `is`
   // attribute: their is value (IsValueOf; task 4881e)
   std::unordered_map<uint32_t, std::string> mIsValue;
@@ -832,7 +848,8 @@ static void TracePreserved(JSTracer* trc, void* data) {
     for (auto& def : registry->mDefinitions) {
       JS::TraceEdge(trc, &def->mConstructor, "custom element constructor");
       for (JS::Heap<JSObject*>* cb : {&def->mConnectedCallback, &def->mDisconnectedCallback, &def->mAdoptedCallback,
-                                      &def->mAttributeChangedCallback, &def->mConnectedMoveCallback}) {
+                                      &def->mAttributeChangedCallback, &def->mConnectedMoveCallback, &def->mFormAssociatedCallback,
+                                      &def->mFormDisabledCallback, &def->mFormResetCallback}) {
         if (cb->unbarrieredGet()) JS::TraceEdge(trc, cb, "custom element callback");
       }
     }
@@ -2092,6 +2109,9 @@ static JSObject* CallbackOf(CustomElementDefinition* aDefinition, ElementCallbac
     case ElementCallbackType::eAdopted: return aDefinition->mAdoptedCallback;
     case ElementCallbackType::eAttributeChanged: return aDefinition->mAttributeChangedCallback;
     case ElementCallbackType::eConnectedMove: return aDefinition->mConnectedMoveCallback;
+    case ElementCallbackType::eFormAssociated: return aDefinition->mFormAssociatedCallback;
+    case ElementCallbackType::eFormDisabled: return aDefinition->mFormDisabledCallback;
+    case ElementCallbackType::eFormReset: return aDefinition->mFormResetCallback;
   }
   return nullptr;
 }
@@ -2143,15 +2163,115 @@ static void EnqueueDisconnectedReactions(uint32_t aRoot) {
   }
 }
 
+// ---- form-associated custom elements (HTMLElement::UpdateFormOwner, UpdateDisabledState) ----
+//
+// Gecko's controls keep their form owner and fieldset and are told of each change. Here both are
+// worked out from the tree when asked (mrt_dom_form_owner, mrt_dom_control_disabled), so the
+// callbacks come from comparing them with what the element was last told, after each change that
+// can alter them: the functions below, called by the insertions, removals and attribute writes.
+
+// Tells one custom control its form owner and disabled state when they changed.
+static void UpdateCustomControl(uint32_t aElement) {
+  auto it = tJs->ce.mControls.find(aElement);
+  if (it == tJs->ce.mControls.end()) return;
+  LifecycleCallbackArgs args;
+  uint32_t form = mrt_dom_form_owner(tJs->host, aElement);
+  if (form != it->second.mForm) {
+    it->second.mForm = args.mForm = form;
+    EnqueueLifecycleCallback(ElementCallbackType::eFormAssociated, aElement, args);
+  }
+  bool disabled = mrt_dom_control_disabled(tJs->host, aElement);
+  if (disabled != it->second.mDisabled) {
+    it->second.mDisabled = args.mDisabled = disabled;
+    EnqueueLifecycleCallback(ElementCallbackType::eFormDisabled, aElement, args);
+  }
+}
+
+static std::optional<std::string> AttrOf(uint32_t aElement, const char* aName) {
+  const char* s;
+  size_t len;
+  if (!mrt_dom_get_attr(tJs->host, aElement, aName, strlen(aName), &s, &len)) return std::nullopt;
+  return std::string(s, len);
+}
+
+static bool IsHTMLElementNamed(uint32_t aNode, std::string_view aName) {
+  const char* s;
+  size_t len;
+  return mrt_dom_kind(tJs->host, aNode) == KIND_ELEMENT && mrt_dom_name(tJs->host, aNode, &s, &len) == NS_HTML &&
+         std::string_view(s, len) == aName;
+}
+
+// The custom controls a `form` attribute gives their owner: an element that gets, loses or carries
+// an id can change it from anywhere in the tree.
+static void UpdateCustomControlsByFormAttribute() {
+  std::vector<uint32_t> named;
+  for (auto& [n, control] : tJs->ce.mControls) {
+    if (AttrOf(n, "form")) named.push_back(n);
+  }
+  for (uint32_t n : named) UpdateCustomControl(n);
+}
+
+// After the subtree `aRoot` was inserted into or removed from `aParent`.
+static void UpdateCustomControlsMoved(uint32_t aRoot, uint32_t aParent) {
+  auto& controls = tJs->ce.mControls;
+  if (controls.empty()) return;
+  std::unordered_set<std::string> ids;
+  for (auto& [n, control] : controls) {
+    if (std::optional<std::string> id = AttrOf(n, "form")) ids.insert(std::move(*id));
+  }
+  bool named = false;
+  for (uint32_t n = aRoot; n; n = NextInSubtree(n, aRoot)) {
+    if (mrt_dom_kind(tJs->host, n) != KIND_ELEMENT) continue;
+    UpdateCustomControl(n);
+    if (!ids.empty() && !named) {
+      std::optional<std::string> id = AttrOf(n, "id");
+      named = id && ids.count(*id);
+    }
+  }
+  if (named) UpdateCustomControlsByFormAttribute();
+  // (another first legend: HTMLFieldSetElement::NotifyElementsForFirstLegendChange)
+  if (IsHTMLElementNamed(aRoot, "legend") && IsHTMLElementNamed(aParent, "fieldset")) {
+    for (uint32_t n = aParent; n; n = NextInTree(n, aParent)) UpdateCustomControl(n);
+  }
+}
+
+// After attribute `aName` (no namespace) of `aElement` changed.
+static void UpdateCustomControlsForAttr(uint32_t aElement, const std::string& aName) {
+  if (tJs->ce.mControls.empty()) return;
+  if (aName == "id") {
+    UpdateCustomControlsByFormAttribute();
+  } else if (aName == "form") {
+    UpdateCustomControl(aElement);
+  } else if (aName == "disabled") {
+    if (IsHTMLElementNamed(aElement, "fieldset")) {
+      for (uint32_t n = aElement; n; n = NextInTree(n, aElement)) UpdateCustomControl(n);
+    } else {
+      UpdateCustomControl(aElement);
+    }
+  }
+}
+
+// `aElement` became custom: a form control from now on, when its definition says so.
+static void BecomeCustomControl(uint32_t aElement, CustomElementDefinition* aDefinition) {
+  if (!aDefinition->mFormAssociated || aDefinition->mLocalName != aDefinition->mType) return;
+  mrt_dom_set_form_state(tJs->host, aElement, FORM_CUSTOM_CONTROL, FORM_CUSTOM_CONTROL);
+  tJs->ce.mControls[aElement] = {};
+  UpdateCustomControl(aElement);
+}
+
 // Element::SetAttrAndNotify and UnsetAttr's step: attributeChangedCallback for an observed
 // attribute of a custom element. Gecko enqueues it even when the value did not change.
+// Then AfterSetAttr's, for the custom controls that follow the attribute.
 static void EnqueueAttributeChanged(uint32_t aElement, const std::string& aNamespace, const std::string& aName,
                                     std::optional<std::string> aOldValue, std::optional<std::string> aNewValue) {
-  if (mrt_dom_ce_state(tJs->host, aElement) != CE_CUSTOM) return;
-  CustomElementDefinition* definition = GetCustomElementDefinition(aElement);
-  if (!definition || !definition->IsInObservedAttributeList(aName)) return;
-  EnqueueLifecycleCallback(ElementCallbackType::eAttributeChanged, aElement,
-                           LifecycleCallbackArgs{aName, std::move(aOldValue), std::move(aNewValue), aNamespace}, definition);
+  if (mrt_dom_ce_state(tJs->host, aElement) == CE_CUSTOM) {
+    CustomElementDefinition* definition = GetCustomElementDefinition(aElement);
+    if (definition && definition->IsInObservedAttributeList(aName)) {
+      EnqueueLifecycleCallback(ElementCallbackType::eAttributeChanged, aElement,
+                               LifecycleCallbackArgs{aName, std::move(aOldValue), std::move(aNewValue), aNamespace}, definition);
+    }
+  }
+  if (aNamespace.empty()) UpdateCustomControlsForAttr(aElement, aName);
 }
 
 // Elements made by fragment parsing or cloning whose name is defined get an upgrade reaction, as
@@ -2190,6 +2310,13 @@ static bool CallCustomElementCallback(JSContext* cx, uint32_t aElement, const Cu
     if (a.mNamespace.empty()) argv[3].setNull();
     else if (!NewString(cx, a.mNamespace.data(), a.mNamespace.size(), argv[3])) return false;
     argc = 4;
+  } else if (aReaction.mType == ElementCallbackType::eFormAssociated) {
+    if (!aReaction.mArgs.mForm) argv[0].setNull();
+    else if (!Wrap(cx, aReaction.mArgs.mForm, argv[0])) return false;
+    argc = 1;
+  } else if (aReaction.mType == ElementCallbackType::eFormDisabled) {
+    argv[0].setBoolean(aReaction.mArgs.mDisabled);
+    argc = 1;
   }
   JS::RootedValue fval(cx, JS::ObjectValue(*func));
   return JS::Call(cx, thisv, fval, JS::HandleValueArray::subarray(argv, 0, argc), &rval);
@@ -2255,6 +2382,8 @@ static bool Upgrade(JSContext* cx, uint32_t aElement, CustomElementDefinition* a
   }
   // 11. Custom (and :defined).
   mrt_dom_set_ce_state(tJs->host, aElement, CE_CUSTOM);
+  // 10. (for a form-associated one: its form owner and disabled state)
+  BecomeCustomControl(aElement, aDefinition);
   return true;
 }
 
@@ -3431,6 +3560,7 @@ static int32_t InsertInternal(JSContext* cx, uint32_t parent, uint32_t child, ui
     nsAutoMutationBatch mb(oldParent, true, true);
     uint32_t previous = PreviousSibling(child), next = NextSibling(child);
     RemoveChildNode(oldParent, child);
+    UpdateCustomControlsMoved(child, oldParent);
     if (nsAutoMutationBatch::GetCurrentBatch() == &mb) {
       mb.RemovalDone();
       mb.SetPrevSibling(previous);
@@ -3483,6 +3613,11 @@ static int32_t InsertInternal(JSContext* cx, uint32_t parent, uint32_t child, ui
       } else {
         EnqueueConnectedReactions(child);
       }
+    }
+    if (isFragment) {
+      for (uint32_t c : fragChildren) UpdateCustomControlsMoved(c, parent);
+    } else {
+      UpdateCustomControlsMoved(child, parent);
     }
   }
   // the frames inserted get their windows (nsGenericHTMLFrameElement::BindToTree), now or, for
@@ -3542,6 +3677,7 @@ static void MoveInternal(JSContext* cx, uint32_t parent, uint32_t node, uint32_t
       }
     }
   }
+  UpdateCustomControlsMoved(node, parent);
 }
 
 static uint32_t WindowDocumentOfTree(uint32_t aNode);
@@ -3613,6 +3749,7 @@ static void RemoveChildInternal(JSContext* cx, uint32_t parent, uint32_t child) 
   slotWatch.WatchChildren(parent, child);
   RemoveChildNode(parent, child);
   slotWatch.Finish(cx);
+  UpdateCustomControlsMoved(child, parent);
   if (wasConnected) EnqueueDisconnectedReactions(child);
 }
 
@@ -4479,6 +4616,61 @@ NATIVE(Global_mrtSetFormState) {
   if (!JS::ToUint32(cx, args.get(1), &mask) || !JS::ToUint32(cx, args.get(2), &bits)) return false;
   if (uint32_t id = NodeOf(args.get(0))) mrt_dom_set_form_state(tJs->host, id, mask, bits);
   args.rval().setUndefined();
+  return true;
+}
+
+// __mrtFormControl(op, element): what bridge.js and prelude.js ask of a form control.
+//   0 its form owner, or null (mrt_dom_form_owner)
+//   1 whether it is a form-associated custom element: 0 no, 1 one whose constructor has not finished
+//     (it has no form owner yet), 2 yes; with no element, whether the page has any (2)
+//   2 HTMLElement.attachInternals()'s checks but "attached already": throws, or undefined
+//   3 its formResetCallback is due
+//   4 its shadow root, open or closed, or null (ElementInternals.shadowRoot)
+NATIVE(Global_mrtFormControl) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
+  uint32_t id = NodeOf(args.get(1));
+  args.rval().setUndefined();
+  if (op == 1 && !id) {
+    args.rval().setInt32(tJs->ce.mControls.empty() ? 0 : 2);
+    return true;
+  }
+  if (!id) return ThrowTypeError(cx, "a form control's member was used on an object that is not an element.");
+  switch (op) {
+    case 0: return Wrap(cx, mrt_dom_form_owner(tJs->host, id), args.rval());
+    case 1: {
+      int which = 0;
+      if (tJs->ce.mControls.count(id)) {
+        which = 2;
+      } else if (CustomElementDefinition* definition = GetCustomElementDefinition(id)) {
+        which = definition->mFormAssociated && definition->mLocalName == definition->mType ? 1 : 0;
+      }
+      args.rval().setInt32(which);
+      return true;
+    }
+    case 2: {
+      // HTMLElement::AttachInternals, steps 1 to 4 and 6
+      std::string name = LocalName(id), is = IsValueOf(id);
+      auto refuse = [cx](const char* format, const std::string& what) {
+        ThrowNamedDOMException(cx, "NotSupportedError", format, what.c_str());
+        return false;
+      };
+      int32_t state = mrt_dom_ce_state(tJs->host, id);
+      CustomElementDefinition* definition = GetCustomElementDefinition(id);
+      if (!is.empty() && is != name) return refuse("HTMLElement.attachInternals: Cannot attach ElementInternals to a customized built-in or non-custom element '%s'", name);
+      if (!definition && state != CE_UNCUSTOMIZED) definition = LookupCustomElementDefinitionFor(id);
+      // (Firefox 162's two messages: the second for an element that could still be upgraded)
+      if (!definition && state == CE_UNCUSTOMIZED) return refuse("HTMLElement.attachInternals: Cannot attach ElementInternals to a customized built-in or non-custom element '%s'", name);
+      if (!definition) return refuse("HTMLElement.attachInternals: Cannot attach ElementInternals to a non-custom element '%s'", name);
+      if (definition->mDisableInternals) return refuse("HTMLElement.attachInternals: AttachInternal() to '%s' is disabled by disabledFeatures", name);
+      if (state != CE_PRECUSTOMIZED && state != CE_CUSTOM) {
+        return refuse("HTMLElement.attachInternals: Custom element state is not \"precustomized\" or \"custom\".%s", "");
+      }
+      return true;
+    }
+    case 3: EnqueueLifecycleCallback(ElementCallbackType::eFormReset, id, {}); return true;
+    case 4: return Wrap(cx, mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT), args.rval());
+  }
   return true;
 }
 
@@ -5775,6 +5967,7 @@ static bool HTMLConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
     element = OwnedBy(DocOfWindowGlobal(global), mrt_dom_create_element(tJs->host, definition->mLocalName.data(), definition->mLocalName.size()));
     mrt_dom_set_ce_state(tJs->host, element, CE_CUSTOM);
     ce.mElementDefinition[element] = definition;
+    BecomeCustomControl(element, definition);
     // a customized built-in element's is value is its type
     if (definition->mLocalName != definition->mType) ce.mIsValue[element] = definition->mType;
   } else {
@@ -5978,9 +6171,11 @@ NATIVE(CustomElementRegistry_define) {
     if (!JS_GetProperty(cx, constructor, "formAssociated", &formAssociated)) return false;
     definition->mFormAssociated = JS::ToBoolean(formAssociated);
     if (definition->mFormAssociated) {
-      // read and checked as Gecko does; form-associated custom elements are not supported further
-      for (const char* cb : {"formAssociatedCallback", "formDisabledCallback", "formResetCallback", "formStateRestoreCallback"}) {
-        if (!GetLifecycleCallback(cx, proto, cb, nullptr)) return false;
+      if (!GetLifecycleCallback(cx, proto, "formAssociatedCallback", &definition->mFormAssociatedCallback) ||
+          !GetLifecycleCallback(cx, proto, "formDisabledCallback", &definition->mFormDisabledCallback) ||
+          !GetLifecycleCallback(cx, proto, "formResetCallback", &definition->mFormResetCallback) ||
+          !GetLifecycleCallback(cx, proto, "formStateRestoreCallback", nullptr)) {
+        return false;
       }
     }
   }
@@ -8518,6 +8713,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtCompileEventHandler", Global_mrtCompileEventHandler, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetTarget", Global_mrtSetTarget, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFormState", Global_mrtFormState, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtFormControl", Global_mrtFormControl, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSelectOptions", Global_mrtSelectOptions, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetFormState", Global_mrtSetFormState, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetImageState", Global_mrtSetImageState, 4, 0) ||
@@ -11834,7 +12030,10 @@ static void ParserStopped(MrtJs* js, JS::HandleObject global, bool checkpoint) {
   }
   {
     AutoCEReaction ceReaction(cx);
-    for (uint32_t r : roots) EnqueueConnectedReactions(r);
+    for (uint32_t r : roots) {
+      EnqueueConnectedReactions(r);
+      UpdateCustomControlsMoved(r, ParentNode(r));
+    }
   }
   for (uint32_t r : roots) FramesInserted(cx, r);
   JS::RootedValue el(cx);

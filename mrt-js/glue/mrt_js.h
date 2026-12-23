@@ -282,6 +282,9 @@ void mrt_dom_set_form_state(void* host, uint32_t id, uint32_t mask, uint32_t bit
 void mrt_dom_set_image_state(void* host, uint32_t id, uint32_t status, uint32_t width, uint32_t height);
 // The FORM_* bits, 1 << 16 for willValidate and 1 << 17 for valueMissing; -1 for a non-element.
 int32_t mrt_dom_form_state(void* host, uint32_t id);
+// A form control's form owner (0 for none), and whether it is disabled.
+uint32_t mrt_dom_form_owner(void* host, uint32_t id);
+int32_t mrt_dom_control_disabled(void* host, uint32_t id);
 uint32_t mrt_dom_select_options(void* host, uint32_t id, int32_t index);
 // createHTMLDocument: a new document (with a title element if has_title).
 uint32_t mrt_dom_create_html_document(void* host, const char* title, size_t len, int32_t has_title);

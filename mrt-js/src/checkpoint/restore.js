@@ -872,7 +872,7 @@
   // Custom element definitions (task e39c6), in order, and the elements that have one; the
   // constructors and callbacks exist, and nothing reads them.
   for (const [name, constructor, ...rest] of graph.customElements.definitions) {
-    natives.defineElement(name, value(constructor), ...rest.slice(0, 5).map(value), rest[5], rest[6], rest[7], rest[8]);
+    natives.defineElement(name, value(constructor), ...rest.slice(0, 5).map(value), rest[5], rest[6], rest[7], rest[8], ...rest.slice(9).map(value));
   }
   for (const [node, index] of graph.customElements.elements) natives.elementDefinition(node, index);
 

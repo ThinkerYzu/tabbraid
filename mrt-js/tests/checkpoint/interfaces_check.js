@@ -47,6 +47,19 @@
   if (fx.crypto.getRandomValues(new Uint8Array(4)).length !== 4) fail("crypto");
   // the past names map: the renamed control by its old name
   if (fx.pastForm.pn !== fx.pastControl || fx.pastForm.renamed !== fx.pastControl || fx.pastControl.name !== "renamed") fail("past names");
+  // (task fddfa) the form-associated custom element: its form owner, its internals' state, and the
+  // callbacks, called for a change made now and undone
+  const fi = fx.face.internals;
+  if (!(fi instanceof ElementInternals) || fi.form !== fx.faceForm || fx.faceForm.elements[1] !== fx.face) fail("ElementInternals form");
+  if (fi.validationMessage !== "bad" || !fi.validity.badInput || fi.validity !== fx.faceValidity || fi.validity.valid || fi.willValidate) fail("ElementInternals validity");
+  if (fi.states !== fx.faceStates || [...fi.states].join() !== "on" || fi.ariaLabel !== "label" || fi.role !== null) fail("ElementInternals states");
+  if (!fx.face.matches(":disabled")) fail("x-face disabled");
+  try { fx.face.attachInternals(); fail("attachInternals twice"); } catch (e) { if (e.name !== "NotSupportedError") throw e; }
+  if (fx.face.calls.join() !== "form,disabled true") fail("x-face callbacks " + fx.face.calls);
+  fx.faceForm.firstChild.disabled = false;
+  if (!fx.face.matches(":invalid") || !fi.willValidate) fail("x-face invalid");
+  fx.faceForm.reset(); fx.faceForm.firstChild.disabled = true; fx.face.setAttribute("form", ""); fx.face.removeAttribute("form");
+  if (fx.face.calls.splice(2).join() !== "disabled false,reset,disabled true,none,form") fail("x-face callbacks after");
   // the requests' internal requests and the response's state (bodies are read in the last check)
   const rq = fx.request, cp = fx.copy, rs = fx.response;
   if (!(rq instanceof Request) || rq.url !== "http://localhost:8000/api?x=1" || rq.method !== "POST" || rq.mode !== "same-origin") fail("Request " + rq.url);

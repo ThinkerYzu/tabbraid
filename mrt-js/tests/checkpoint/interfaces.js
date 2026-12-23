@@ -71,6 +71,25 @@ var interfacesFixture = (() => {
   const request = new Request("/api?x=1", { method: "post", headers: { "X-Req": "1" }, body: "payload", mode: "same-origin" });
   const copy = new Request(request, { cache: "no-store" });
   const response = new Response("{\"ok\":true}", { status: 201, statusText: "Made", headers: { "Content-Type": "application/json" } });
+  // (task fddfa) a form-associated custom element with its ElementInternals: a value, a FormData as
+  // its state, a validity flag with its message, a state and an ARIA default; the callbacks it had
+  const faceForm = document.createElement("form");
+  customElements.define("x-face", class extends HTMLElement {
+    static formAssociated = true;
+    constructor() { super(); this.internals = this.attachInternals(); this.calls = []; }
+    formAssociatedCallback(f) { this.calls.push(f ? "form" : "none"); }
+    formDisabledCallback(d) { this.calls.push("disabled " + d); }
+    formResetCallback() { this.calls.push("reset"); }
+  });
+  faceForm.innerHTML = "<fieldset disabled><x-face name=face></x-face></fieldset>";
+  document.body.append(faceForm);
+  const face = faceForm.querySelector("x-face"), faceState = new FormData();
+  faceState.append("k", "v");
+  face.internals.setFormValue("value", faceState);
+  face.internals.setValidity({ badInput: true }, "bad");
+  face.internals.states.add("on");
+  face.internals.ariaLabel = "label";
+  const faceStates = face.internals.states, faceValidity = face.internals.validity;
   // a form's past names map: the control a name gave, after the control's name changed
   const pastForm = document.createElement("form");
   pastForm.innerHTML = "<input name=pn>";
@@ -288,7 +307,7 @@ var interfacesFixture = (() => {
     navigator.geolocation.clearWatch(navigator.geolocation.watchPosition(() => runtimeLog.push("cleared watch")));
     return runtimeLog.length === 0;
   };
-  return { adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

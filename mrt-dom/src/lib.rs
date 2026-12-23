@@ -369,7 +369,7 @@ pub struct Dom {
     /// Form controls' `FORM_*` bits (forms.rs): what selectors need of the state bridge.js keeps (a
     /// dirty value's emptiness, checkedness, a custom error, option selectedness). Only elements with
     /// a bit set have an entry. Page state, kept through hibernation.
-    pub form_state: HashMap<NodeId, u16>,
+    pub form_state: HashMap<NodeId, u32>,
     /// The `<img>` elements that have an image request, with what layout needs of it (images.rs). Page
     /// state, kept through hibernation.
     pub image_states: HashMap<NodeId, ImageState>,
@@ -826,7 +826,7 @@ impl Dom {
     }
 
     /// For the elements `:enabled` and `:disabled` apply to (HTML #selector-enabled: button, input,
-    /// select, textarea, optgroup, option, fieldset), whether the element is disabled
+    /// select, textarea, optgroup, option, fieldset, a form-associated custom element), whether the element is disabled
     /// (#concept-fe-disabled, #concept-option-disabled, #concept-fieldset-disabled): it has a
     /// `disabled` attribute; or an option's optgroup parent has one; or, for the others, an
     /// ancestor fieldset has one and the element is not inside that fieldset's first legend child.
@@ -837,7 +837,7 @@ impl Dom {
             return None;
         }
         let tag = self.tag(id);
-        if !matches!(tag, "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset") {
+        if !matches!(tag, "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset") && !self.is_custom_control(id) {
             return None;
         }
         if self.attr_in(id, 0, "disabled").is_some() {
@@ -2401,7 +2401,7 @@ impl Dom {
         u32s(&mut out, forms.len() as u32);
         for (&e, &bits) in forms {
             u32s(&mut out, e);
-            u32s(&mut out, bits as u32);
+            u32s(&mut out, bits);
         }
         // documents' encodings and content types (format 12): count, then document and name
         let mut encodings: Vec<_> = self.document_encodings.iter().collect();
@@ -2570,7 +2570,7 @@ impl Dom {
         let mut form_state = HashMap::with_capacity(nforms.min(1 << 16));
         for _ in 0..nforms {
             let (e, bits) = (r.u32()?, r.u32()?);
-            if e as usize >= nn || nodes[e as usize].kind != Kind::Element || bits == 0 || bits > FORM_STATE_ALL as u32 || form_state.insert(e, bits as u16).is_some() {
+            if e as usize >= nn || nodes[e as usize].kind != Kind::Element || bits == 0 || bits & !FORM_STATE_ALL != 0 || form_state.insert(e, bits).is_some() {
                 return None;
             }
         }
@@ -2783,7 +2783,7 @@ impl Dom {
                 + self.doctype_ids.values().map(|(p, s)| p.len() + s.len() + 48).sum::<usize>()
                 + self.manual_slot_nodes.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
                 + self.manual_slot_of.capacity() * 9
-                + self.form_state.capacity() * 7
+                + self.form_state.capacity() * 9
                 + self.image_states.capacity() * 17,
         }
     }

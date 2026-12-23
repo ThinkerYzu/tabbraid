@@ -538,6 +538,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.selectOnlySelected", "rebuild"),
     ("bridge.js customValidity", "nodes"),
     ("bridge.js shared.customValidity", "nodes"),
+    // (task fddfa) an element's ElementInternals, by element; what each one and its CustomStateSet hold
+    ("bridge.js elementInternals", "nodes"),
+    ("bridge.js shared.elementInternals", "nodes"),
+    ("bridge.js internalsStates", "objects"),
+    ("bridge.js shared.internalsStates", "objects"),
+    ("bridge.js customStates", "objects"),
+    ("bridge.js shared.customStates", "objects"),
+    ("bridge.js internalsBox", "rebuild"),
     // (a form's elements list's RadioNodeLists by name, made again with the list by its getter; a
     // page that holds one is refused, as an unkeyed query list)
     ("bridge.js formRadioLists", "rebuild"),
@@ -849,6 +857,9 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("URLSearchParams", "save"),
     ("Headers", "save"),
     ("FormData", "save"),
+    // (task fddfa) their state is in bridge.js's internalsStates and customStates
+    ("ElementInternals", "save"),
+    ("CustomStateSet", "save"),
     ("TextEncoder", "save"),
     ("TextDecoder", "save"),
     ("CountQueuingStrategy", "save"),
@@ -5018,23 +5029,24 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
     }
 
     // Custom element definitions (task e39c6): [name, constructor, five callbacks (an object or null),
-    // observed attribute names, three flags], names unique; elements [node ID, definition index] by
+    // observed attribute names, three flags, and for a form-associated one three form callbacks (task
+    // fddfa)], names unique; elements [node ID, definition index] by
     // node, each once.
     let ce = graph["customElements"].as_object().ok_or_else(invalid)?;
     let definitions = ce.get("definitions").and_then(Value::as_array).filter(|d| d.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut names = HashSet::new();
     for definition in definitions {
-        let d = definition.as_array().filter(|d| d.len() == 11).ok_or_else(invalid)?;
+        let d = definition.as_array().filter(|d| d.len() == 11 || (d.len() == 14 && d[8] == json!(true))).ok_or_else(invalid)?;
         let name = d[0].as_str().filter(|n| n.len() <= MAX_NAME_BYTES && n.contains('-') && names.insert(*n)).ok_or_else(invalid)?;
         let _ = name;
         value(&d[1], true)?;
-        for callback in &d[2..7] {
+        for callback in d[2..7].iter().chain(&d[11..]) {
             if *callback != json!(["z"]) {
                 value(callback, true)?;
             }
         }
         let observed = d[7].as_array().filter(|o| o.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
-        if !observed.iter().all(|n| n.as_str().is_some_and(|n| n.len() <= MAX_NAME_BYTES)) || !d[8..].iter().all(Value::is_boolean) {
+        if !observed.iter().all(|n| n.as_str().is_some_and(|n| n.len() <= MAX_NAME_BYTES)) || !d[8..11].iter().all(Value::is_boolean) {
             return Err(invalid());
         }
     }

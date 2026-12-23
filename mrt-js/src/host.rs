@@ -2747,14 +2747,17 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
         return;
     }
-    let (mask, bits) = (mask as u16, bits as u16);
     if h.dom.form_state(id) & mask == bits & mask {
         return;
     }
     form_state_will_change(h, id, h.dom.node(id).parent, Some(("", None)));
+    let was_control = h.dom.is_custom_control(id);
     h.dom.set_form_state(id, mask, bits);
     h.changed();
-    h.form_state_changes += 1;
+    // (an element that becomes a custom control joins its form's elements, as if it were inserted)
+    if h.dom.is_custom_control(id) == was_control {
+        h.form_state_changes += 1;
+    }
 }
 
 /// An `<img>`'s image state for layout (mrt-dom's images.rs): `status` 0 no request, 1 loading, 2 loaded
@@ -2791,6 +2794,26 @@ extern "C" fn mrt_dom_form_state(h: *mut c_void, id: u32) -> i32 {
         out |= 1 << 17;
     }
     out
+}
+
+/// A form control's form owner (`Dom::form_owner`), 0 for none.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_form_owner(h: *mut c_void, id: u32) -> u32 {
+    let h = unsafe { host(h) };
+    if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
+        return 0;
+    }
+    match h.dom.form_owner(id) {
+        mrt_style::mrt_dom::NONE => 0,
+        form => form,
+    }
+}
+
+/// Whether a form control is disabled (`Dom::disabled_state`): 1 or 0.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_control_disabled(h: *mut c_void, id: u32) -> i32 {
+    let h = unsafe { host(h) };
+    (valid(h, id) && h.dom.disabled_state(id) == Some(true)) as i32
 }
 
 /// `getAttributeNS`: 1 and the value when element `id` has the attribute in namespace `ns` ("" for

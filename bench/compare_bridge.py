@@ -58,6 +58,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 the errors, query(), a worker's lock dropped when it is terminated, a data: worker
   compression   CompressionStream and DecompressionStream (Gecko's dom/compression): each format's bytes
                 and chunks, the errors, a Response over a stream (the sites' log pings), a worker
+  form-owner    the form property of the form controls, legends and labels, and form-associated custom elements
+                (GAPS B291, task fddfa): ElementInternals' form, callbacks, validity, labels, states and
+                errors, the value submitted, reset, disabled
   legacy-factories  new Image(), new Audio() and new Option() with the page's createElement, createTextNode,
                 setAttribute, appendChild and media src setter replaced (GAPS B447, task 4ff7c: Fidelity's
                 Ensighten watched the runtime's beacon images): none is called, and the elements' state

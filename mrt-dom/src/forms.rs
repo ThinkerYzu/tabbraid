@@ -19,26 +19,36 @@ use std::sync::Mutex;
 /// `Dom::form_state` bits, written by bridge.js.
 /// An input in the value mode or a textarea has a dirty value (set by script or typed): its value is
 /// not the default one.
-pub const FORM_VALUE_DIRTY: u16 = 1 << 0;
+pub const FORM_VALUE_DIRTY: u32 = 1 << 0;
 /// The dirty value is the empty string.
-pub const FORM_VALUE_EMPTY: u16 = 1 << 1;
+pub const FORM_VALUE_EMPTY: u32 = 1 << 1;
 /// A checkbox's or radio's checkedness was set (Gecko's mCheckedChanged): `FORM_CHECKED` is it, not
 /// the `checked` attribute.
-pub const FORM_CHECKED_SET: u16 = 1 << 2;
-pub const FORM_CHECKED: u16 = 1 << 3;
+pub const FORM_CHECKED_SET: u32 = 1 << 2;
+pub const FORM_CHECKED: u32 = 1 << 3;
 /// `setCustomValidity` with a message that is not empty.
-pub const FORM_CUSTOM_ERROR: u16 = 1 << 4;
+pub const FORM_CUSTOM_ERROR: u32 = 1 << 4;
 /// An option's selectedness was set by script (mSelectedChanged): `FORM_SELECTED` is it, not the
 /// `selected` attribute.
-pub const FORM_SELECTED_SET: u16 = 1 << 5;
-pub const FORM_SELECTED: u16 = 1 << 6;
+pub const FORM_SELECTED_SET: u32 = 1 << 5;
+pub const FORM_SELECTED: u32 = 1 << 6;
 /// A select for which script chose no option (selectedIndex -1).
-pub const FORM_SELECT_NONE: u16 = 1 << 7;
+pub const FORM_SELECT_NONE: u32 = 1 << 7;
 /// The option a single select picked by default when none is selected (bridge.js `defaultPicks`).
-pub const FORM_DEFAULT_PICK: u16 = 1 << 8;
+pub const FORM_DEFAULT_PICK: u32 = 1 << 8;
 /// A checkbox's `indeterminate` IDL attribute.
-pub const FORM_INDETERMINATE: u16 = 1 << 9;
-pub const FORM_STATE_ALL: u16 = (1 << 10) - 1;
+pub const FORM_INDETERMINATE: u32 = 1 << 9;
+/// A form-associated custom element (`static formAssociated = true`) that is custom: it is a form
+/// control, with a form owner, a disabled state and a validity of its own (task fddfa). Set by the
+/// C++ layer when its constructor has run.
+pub const FORM_CUSTOM_CONTROL: u32 = 1 << 10;
+/// The validity flags `ElementInternals.setValidity` gave such an element, but customError, which is
+/// `FORM_CUSTOM_ERROR` as for the other controls. (Bits 16 and 17 are `mrt_dom_form_state`'s.)
+pub const FORM_SET_VALUE_MISSING: u32 = 1 << 18;
+/// typeMismatch, patternMismatch, tooLong, tooShort, rangeUnderflow, rangeOverflow, stepMismatch and
+/// badInput, in this order.
+pub const FORM_SET_OTHER_ERRORS: u32 = 0xff << 19;
+pub const FORM_STATE_ALL: u32 = ((1 << 11) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
 
 /// The selector state of a form-related element (`Dom::form_selector_state`), as Gecko's
 /// `ElementState` bits would have them.
@@ -95,12 +105,12 @@ impl RadioGroups {
 
 impl Dom {
     /// An element's `FORM_*` bits (0 for none).
-    pub fn form_state(&self, id: NodeId) -> u16 {
+    pub fn form_state(&self, id: NodeId) -> u32 {
         self.form_state.get(&id).copied().unwrap_or(0)
     }
 
     /// Replaces the bits of `mask` in an element's `FORM_*` bits with those of `bits`.
-    pub fn set_form_state(&mut self, id: NodeId, mask: u16, bits: u16) {
+    pub fn set_form_state(&mut self, id: NodeId, mask: u32, bits: u32) {
         let old = self.form_state(id);
         let new = (old & !mask) | (bits & mask & FORM_STATE_ALL);
         if (old ^ new) & (FORM_CHECKED_SET | FORM_CHECKED) != 0 && self.is_radio(id) {
@@ -111,6 +121,11 @@ impl Dom {
         } else {
             self.form_state.insert(id, new);
         }
+    }
+
+    /// Whether an element is a custom control (`FORM_CUSTOM_CONTROL`).
+    pub fn is_custom_control(&self, id: NodeId) -> bool {
+        self.form_state(id) & FORM_CUSTOM_CONTROL != 0
     }
 
     fn html_tag(&self, id: NodeId) -> Option<&str> {
@@ -181,11 +196,16 @@ impl Dom {
         self.attr_in(id, 0, "checked").is_some()
     }
 
-    /// A control's form owner (bridge.js `formOwner`): its `form` attribute's element in its tree,
-    /// if that is a form, else its nearest form ancestor; `NONE` for none.
+    /// A control's form owner (`control.form`; Gecko's nsGenericHTMLFormElement::UpdateFormOwner):
+    /// its `form` attribute's element in its tree, if that is a form, else its nearest form ancestor;
+    /// `NONE` for none. A control with a `form` attribute that is in no document has none. (Not the
+    /// parser's form element pointer: a form a table's markup misplaced owns nothing here.)
     pub fn form_owner(&self, id: NodeId) -> NodeId {
         if let Some(form_id) = self.attr_in(id, 0, "form") {
             let root = self.tree_root(id);
+            if form_id.is_empty() || self.node(self.shadow_including_root(id)).kind != Kind::Document {
+                return NONE;
+            }
             return self
                 .descendants(root)
                 .find(|&e| self.node(e).kind == Kind::Element && self.attr_in(e, 0, "id") == Some(form_id))
@@ -455,6 +475,11 @@ impl Dom {
                 }
             }
             "select" => {}
+            _ if self.is_custom_control(id) => {
+                if self.attr_in(id, 0, "readonly").is_some() {
+                    return false;
+                }
+            }
             _ => return false,
         }
         if self.disabled_state(id) == Some(true) {
@@ -530,14 +555,14 @@ impl Dom {
                 };
                 !options.iter().enumerate().any(|(i, _)| selected[i] && !placeholder(i))
             }
-            _ => false,
+            _ => self.form_state(id) & FORM_SET_VALUE_MISSING != 0,
         }
     }
 
     /// Whether a candidate control does not satisfy its constraints (a custom error or a missing
     /// value); false for an element that is not a candidate.
     pub fn is_invalid_control(&self, id: NodeId) -> bool {
-        self.will_validate(id) && (self.form_state(id) & FORM_CUSTOM_ERROR != 0 || self.value_missing(id))
+        self.will_validate(id) && (self.form_state(id) & (FORM_CUSTOM_ERROR | FORM_SET_OTHER_ERRORS) != 0 || self.value_missing(id))
     }
 
     /// The selector state of a form-related element (see `FormSelectorState`); the default for any
@@ -578,6 +603,7 @@ impl Dom {
             "fieldset" => s.valid = Some(!self.descendants(id).any(|d| self.is_invalid_control(d))),
             // HTMLFormElement::UpdateValidity: an invalid control the form owns
             "form" => s.valid = Some(!self.form_has_invalid_control(id)),
+            _ if self.will_validate(id) => s.valid = Some(!self.is_invalid_control(id)),
             _ => {}
         }
         s
@@ -604,12 +630,12 @@ impl Dom {
     }
 
     /// Whether an element's tag takes part in form state: a control, an option or optgroup, a
-    /// fieldset, a form, a datalist or a progress bar.
+    /// fieldset, a form, a datalist, a progress bar or a custom control.
     fn is_form_related(&self, id: NodeId) -> bool {
         matches!(
             self.html_tag(id),
             Some("input" | "select" | "textarea" | "button" | "option" | "optgroup" | "fieldset" | "form" | "datalist" | "progress")
-        )
+        ) || self.is_custom_control(id)
     }
 
     /// The elements whose form selector state (`form_selector_state`) a change can alter, for the
@@ -649,7 +675,8 @@ impl Dom {
         }
         let subtree: Vec<NodeId> = match attr {
             Some((name, _)) => {
-                if !self.is_form_related(node) {
+                // ("": the change of the form state may be what makes it a custom control)
+                if !self.is_form_related(node) && !name.is_empty() {
                     return out;
                 }
                 add(&mut out, node);
@@ -759,7 +786,7 @@ impl Dom {
                 }
                 p = self.node(p).parent;
             }
-            if matches!(self.html_tag(e), Some("input" | "select" | "textarea" | "button")) {
+            if matches!(self.html_tag(e), Some("input" | "select" | "textarea" | "button")) || self.is_custom_control(e) || (e == node && attr.is_some_and(|(name, _)| name.is_empty())) {
                 add(&mut out, self.form_owner(e));
             }
         }

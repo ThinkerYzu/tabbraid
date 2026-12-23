@@ -1609,6 +1609,8 @@ mrt-js/glue/xpath/txXSLTProcessor.cpp
 mrt-js/glue/xpath/txXSLTProcessor.h
 mrt-js/glue/xpath/xmltok_bytetypes.h
 mrt-js/tools/gen_dom_arity.py
+bench/bridge-cases/form-owner-child.html
+bench/bridge-cases/form-owner.html
 bench/bridge-cases/form-states.html
 mrt-dom/src/forms.rs
 bench/wpt/tests/dom-final-fixes.html

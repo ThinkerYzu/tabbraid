@@ -1,0 +1,174 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>form-owner</title>
+<!-- B291 (task fddfa): the `form` property of the form controls, and form-associated custom elements
+     (ElementInternals): their form owner, callbacks, submitted value, validity, labels, reset and
+     disabled state. Logged lines are compared with Firefox. -->
+<form id="f1"><fieldset id="fs"><legend id="lg">l</legend><div><legend id="lg2">l</legend></div>
+  <input id="in"><button id="bu" type="button"></button><textarea id="ta"></textarea><select id="se"><option id="op"></option></select>
+  <object id="ob"></object><output id="ou"></output><label id="la" for="in">x</label><label id="lm">y<meter></meter></label><img id="im">
+  <input id="other" form="f2"><input id="none" form="nosuch"><input id="empty" form=""></fieldset></form>
+<form id="f2"><input name="localName"><input name="getRootNode"><input name="nodeType"></form>
+<input id="o1" form="f1"><button id="o2" form="f1"></button><textarea id="o3" form="f1"></textarea><fieldset id="o4" form="f1"><legend id="lg3"></legend></fieldset>
+<object id="o5" form="f1"></object><output id="o6" form="f1"></output><input id="alone"><legend id="lg4"></legend><div id="host"></div>
+<div id="box"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const name = f => f === null ? "null" : f === undefined ? "undefined" : f.getAttribute ? f.getAttribute("id") : String(f);
+const attempt = fn => { try { return String(fn()); } catch (e) { return `${e.name}: ${e.message}`; } };
+const forms = ids => ids.map(id => `${id}=${name($(id).form)}`).join(" ");
+
+log(`inside: ${forms(["fs", "lg", "lg2", "in", "bu", "ta", "se", "op", "ob", "ou", "la", "lm", "im"])}`);
+log(`by attribute: ${forms(["other", "none", "empty", "o1", "o2", "o3", "o4", "lg3", "o5", "o6"])}`);
+log(`without: ${forms(["alone", "lg4"])}`);
+for (const n of ["Input", "Button", "TextArea", "FieldSet", "Object", "Output", "Legend", "Label", "Select", "Option"]) {
+  const C = window[`HTML${n}Element`], d = Object.getOwnPropertyDescriptor(C.prototype, "form");
+  log(`${n}: ${d && [typeof d.get, d.get.name, d.set, d.enumerable, d.configurable].join()} ${attempt(() => C.prototype.form)} ${attempt(() => d.get.call(document.createElement("p")))}`);
+}
+$("in").form = 1;
+log(`read-only: ${name($("in").form)}`);
+
+// changes of the attribute, the ids and the tree
+$("alone").setAttribute("form", "f1"); log(`attribute set: ${name($("alone").form)}`);
+$("f1").id = "f1b"; log(`id gone: ${name($("alone").form)} ${name($("in").form)}`);
+$("f1b").id = "f1"; log(`id back: ${name($("alone").form)}`);
+const twin = document.createElement("p"); twin.id = "f1"; document.body.prepend(twin);
+log(`another element first: ${name($("alone").form)}`); twin.remove();
+$("alone").removeAttribute("form"); log(`attribute removed: ${name($("alone").form)}`);
+const detached = document.createElement("form"); detached.id = "d"; detached.innerHTML = "<input><input form=d>";
+log(`detached: ${name(detached.children[0].form)} ${name(detached.children[1].form)}`);
+const only = document.createElement("input"); only.setAttribute("form", "f1"); log(`never inserted: ${name(only.form)}`);
+const root = $("host").attachShadow({ mode: "open" });
+root.innerHTML = "<form id=sf></form><input form=sf><input form=f1><form id=f1></form>";
+log(`shadow: ${name(root.querySelectorAll("input")[0].form)} ${root.querySelectorAll("input")[1].form === root.getElementById("f1")}`);
+const svg = document.createElementNS("http://www.w3.org/2000/svg", "form"), inSvg = document.createElement("input");
+svg.append(inSvg); log(`svg form: ${name(inSvg.form)}`);
+
+// requestSubmit through the property
+$("f1").addEventListener("submit", e => { e.preventDefault(); log(`submit ${e.isTrusted} ${name(e.submitter)}`); });
+$("o1").form.requestSubmit(); $("bu").form.requestSubmit($("o2"));
+
+// ---- form-associated custom elements ----
+let calls = [];
+class Face extends HTMLElement {
+  static formAssociated = true;
+  static observedAttributes = ["form", "disabled"];
+  constructor() { super(); this.i = this.attachInternals(); calls.push(`constructed ${attempt(() => name(this.i.form))}`); }
+  attributeChangedCallback(n) { calls.push(`attribute ${n}`); }
+  connectedCallback() { calls.push("connected"); }
+  disconnectedCallback() { calls.push("disconnected"); }
+  formAssociatedCallback(f) { calls.push(`associated ${name(f)}`); }
+  formDisabledCallback(d) { calls.push(`disabled ${d}`); }
+  formResetCallback() { calls.push("reset"); }
+}
+const flush = what => { log(`${what}: ${calls.join(", ") || "-"}`); calls = []; };
+const box = $("box");
+box.innerHTML = "<form id=c1><x-face id=a></x-face><fieldset id=cf disabled><x-face id=b form=c2></x-face><legend id=cl></legend></fieldset></form><form id=c2></form>";
+flush("not defined");
+log(`elements: ${$("c1").elements.length} ${$("c2").elements.length}`);
+customElements.define("x-face", Face); flush("upgraded");
+const a = $("a"), b = $("b");
+log(`owners: ${name(a.i.form)} ${name(b.i.form)} own property ${"form" in a}`);
+log(`elements: ${[...$("c1").elements].map(name)} ${[...$("c2").elements].map(name)}`);
+log(`states: ${[a, b].map(e => ["enabled", "disabled", "valid", "invalid", "defined"].filter(s => e.matches(":" + s)))}`);
+$("cf").disabled = false; flush("fieldset enabled");
+b.setAttribute("disabled", ""); flush("disabled");
+b.removeAttribute("disabled"); flush("enabled");
+b.setAttribute("form", "c1"); flush("form changed");
+b.removeAttribute("form"); flush("form removed");
+b.setAttribute("form", "zz"); flush("form unknown");
+$("c2").id = "zz"; flush("id set");
+$("zz").remove(); flush("form taken out");
+a.remove(); flush("removed");
+$("c1").append(a); flush("inserted");
+$("cf").append(a); flush("moved");
+$("c1").remove(); flush("form removed with it"); log(`in a detached form: ${name(a.i.form)}`);
+box.append(document.createElement("form")); box.lastChild.id = "c3"; box.lastChild.append(a, b); b.removeAttribute("form"); flush("another form");
+const made = new Face(); flush("constructed"); log(`made: ${name(made.i.form)} ${made.matches(":enabled")}`);
+const c3 = $("c3");
+c3.reset(); flush("reset()");
+calls = []; c3.replaceChildren(); flush("emptied"); c3.innerHTML = "<x-face></x-face><p><x-face disabled></x-face></p>"; flush("innerHTML");
+
+// the errors
+class Plain extends HTMLElement { constructor() { super(); this.i = this.attachInternals(); } }
+customElements.define("x-plain", Plain);
+customElements.define("x-off", class extends HTMLElement { static disabledFeatures = ["internals"]; });
+customElements.define("x-button", class extends HTMLButtonElement {}, { extends: "button" });
+const plain = new Plain();
+for (const m of ["form", "willValidate", "validity", "validationMessage", "labels"]) log(`plain ${m}: ${attempt(() => plain.i[m])}`);
+for (const m of ["setFormValue", "setValidity", "checkValidity", "reportValidity"]) log(`plain ${m}: ${attempt(() => plain.i[m]("", ""))}`);
+log(`setFormValue(): ${attempt(() => made.i.setFormValue())}`);
+for (const e of [plain, document.createElement("div"), document.createElement("x-unknown"), document.createElement("x-off"),
+  document.createElement("button", { is: "x-button" })]) log(`attachInternals ${e.localName}: ${attempt(() => e.attachInternals())}`);
+log(`constructors: ${attempt(() => new ElementInternals())} | ${attempt(() => ElementInternals())} | ${attempt(() => new CustomStateSet())}`);
+log(`members: ${Object.getOwnPropertyNames(ElementInternals.prototype).sort()}`);
+log(`states members: ${Object.getOwnPropertyNames(CustomStateSet.prototype).sort()}`);
+log(`tags: ${made.i} ${made.i.states} ${made.i.states === made.i.states}`);
+log(`brand: ${attempt(() => Object.getOwnPropertyDescriptor(ElementInternals.prototype, "form").get.call({}))}`);
+
+// validity
+const i = made.i;
+c3.append(made); calls = [];
+const validity = () => `${i.willValidate} ${i.validationMessage} ${["valid", "valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort",
+  "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"].filter(k => i.validity[k])} ${made.matches(":invalid")} ${c3.matches(":invalid")}`;
+made.addEventListener("invalid", e => log(`invalid ${e.isTrusted} ${e.bubbles} ${e.cancelable}`));
+log(`validity: ${validity()} same object ${i.validity === i.validity}`);
+for (const k of ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"]) {
+  i.setValidity({ [k]: true }, k + " message"); log(`${k}: ${validity()} ${i.checkValidity()} ${i.reportValidity()}`);
+}
+made.setAttribute("readonly", ""); log(`readonly: ${validity()}`); made.removeAttribute("readonly");
+log(`no message: ${attempt(() => i.setValidity({ badInput: true }))} | ${attempt(() => i.setValidity({ badInput: true }, ""))}`);
+log(`anchor: ${attempt(() => i.setValidity({ badInput: true }, "m", document.body))} | ${attempt(() => i.setValidity({}, "m", {}))} | ${attempt(() => i.setValidity(1))}`);
+i.setValidity({}, "unused"); log(`cleared: ${validity()} ${i.checkValidity()}`);
+i.setValidity(); log(`no flags: ${validity()}`);
+
+// labels
+made.id = "made";
+box.insertAdjacentHTML("beforeend", "<label id=l1 for=made>one</label><label id=l2><i></i><x-face></x-face><input></label>");
+calls = [];
+log(`labels: ${[...i.labels].map(name)} ${i.labels === i.labels} ${name($("l1").form)} ${$("l2").form}`);
+made.addEventListener("click", e => log(`clicked ${e.isTrusted}`)); $("l1").click();
+
+// states, the shadow root and ARIA defaults
+i.states.add("on"); i.states.add("off"); i.states.add("on");
+log(`states: ${i.states.size} ${[...i.states]} ${i.states.has("on")} ${i.states.delete("on")} ${i.states.delete("on")} ${[...i.states.entries()]}`);
+i.states.clear(); log(`cleared: ${i.states.size}`);
+class Closed extends HTMLElement { constructor() { super(); this.r = this.attachShadow({ mode: "closed" }); this.i = this.attachInternals(); } }
+customElements.define("x-closed", Closed);
+const closed = new Closed(); log(`shadowRoot: ${closed.shadowRoot} ${closed.i.shadowRoot === closed.r} ${i.shadowRoot}`);
+i.role = "button"; i.ariaLabel = "x"; log(`aria: ${i.role} ${i.ariaLabel} ${i.ariaChecked} ${made.role} ${made.hasAttribute("role")}`);
+i.role = null; i.ariaActiveDescendantElement = document.body; log(`aria: ${i.role} ${i.ariaActiveDescendantElement === document.body} ${i.ariaOwnsElements}`);
+
+// an event handler attribute's scope has the form
+made.setAttribute("onclick", "log(`scope ${elements === c3.elements}`)"); made.click();
+
+// submission, in a frame: the value, a FormData's entries, none, and a disabled element
+const frame = document.createElement("iframe");
+const load = start => new Promise(done => { frame.onload = done; start(); });
+const submit = async values => {
+  await load(() => { frame.src = "form-owner-child.html?" + Math.random(); if (!frame.isConnected) document.body.append(frame); });
+  const f = frame.contentDocument.forms[0], faces = f.querySelectorAll("x-face");
+  values(faces[0].i, faces[1].i, faces[2].i, frame.contentWindow);
+  await load(() => f.submit());
+  log(`submitted: ${frame.contentWindow.location.search}`);
+};
+(async () => {
+  await submit((n, unnamed, disabled) => { n.setFormValue("a\nb&", "kept"); unnamed.setFormValue("no name"); disabled.setFormValue("disabled"); });
+  await submit((n, unnamed, disabled, w) => {
+    const data = new w.FormData(); data.append("k1", "v1"); data.append("k2", "v2"); unnamed.setFormValue(data); data.append("k3", "late");
+    n.setFormValue(new w.File(["text"], "name.txt", { type: "text/plain" }));
+  });
+  await submit((n, unnamed) => { n.setFormValue("x"); n.setFormValue(null); unnamed.setFormValue(undefined); });
+  c3.innerHTML = "<x-face></x-face><x-face></x-face>";
+  const s1 = c3.firstChild;
+  s1.i.setValidity({ badInput: true }, "bad"); calls = [];
+  c3.addEventListener("submit", e => { e.preventDefault(); log("submit event"); });
+  s1.addEventListener("invalid", () => log("invalid at requestSubmit"));
+  c3.requestSubmit(); s1.i.setValidity({}); c3.requestSubmit();
+  const reset = document.createElement("button"); reset.type = "reset"; c3.append(reset); calls = [];
+  reset.click(); flush("reset at once"); await null; flush("reset later");
+  window.__done = true;
+})();
+</script>

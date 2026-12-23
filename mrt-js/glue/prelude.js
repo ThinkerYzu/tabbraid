@@ -297,18 +297,16 @@
   // The HTML elements whose form owner is on a handler's scope chain (GetScopeChainParent:
   // nsGenericHTMLFormControlElement, HTMLImageElement, and HTMLLegendElement with its fieldset's)
   const FORM_SCOPE_ELEMENTS = new Set(["button", "fieldset", "input", "object", "output", "select", "textarea", "img", "legend"]);
-  // its form owner (HTML #reset-the-form-owner, as bridge.js's formOwner): the element its form
-  // attribute names, else its nearest form ancestor; for a legend, its fieldset's. (Not the parser's
-  // form element pointer, nor form-associated custom elements.)
+  // (bridge.js takes it from the window)
+  const formControlNative = isWorker ? null : global.__mrtFormControl;
+  // its form owner (HTML #reset-the-form-owner; the C++ layer's, as bridge.js's formOwner); for a
+  // legend, its fieldset's; for an image, its nearest form ancestor
   function formOwnerForScope(el, local) {
     if (local === "legend") {
       const p = el.parentElement;
       return p && reflectApply(namespaceOf, p, []) === HTML_NS && reflectApply(localNameOf, p, []) === "fieldset" ? formOwnerForScope(p, "fieldset") : null;
     }
-    if (local !== "img" && el.hasAttribute("form")) {
-      const f = reflectApply(ownerDocumentOf, el, []).getElementById(el.getAttribute("form"));
-      return f && reflectApply(localNameOf, f, []) === "form" && reflectApply(namespaceOf, f, []) === HTML_NS ? f : null;
-    }
+    if (local !== "img") return formControlNative(0, el);
     return el.parentElement ? el.parentElement.closest("form") : null;
   }
   const rawHandler = (body, element) => { const r = { __proto__: null, body, element }; rawHandlers.add(r); return r; };
@@ -363,7 +361,8 @@
     if (!forWindow) {
       scope.push(el);
       const local = ns === HTML_NS ? reflectApply(localNameOf, el, []) : "";
-      if (FORM_SCOPE_ELEMENTS.has(local)) {
+      // (1: a form-associated custom element)
+      if (FORM_SCOPE_ELEMENTS.has(local) || (local !== "" && formControlNative(1, el) === 2)) {
         const form = formOwnerForScope(el, local);
         if (form) scope.push(form);
       }

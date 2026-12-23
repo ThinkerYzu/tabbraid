@@ -2951,7 +2951,7 @@
   // - accessKey (a string), accessKeyLabel (Alt+Shift+key on Linux), the enumerated inputMode,
   //   enterKeyHint, autocapitalize and popover (null without the attribute)
   // - the popover methods (NotSupportedError on an element that is not a popover), attachInternals
-  //   (NotSupportedError: no ElementInternals here), requestFullscreen (rejected, fullscreenerror, as
+  //   (the piece "element-internals"), requestFullscreen (rejected, fullscreenerror, as
   //   for a request without user activation), mozRequestFullScreen, requestPointerLock (no lock:
   //   pointerlockerror), setCapture/releaseCapture/hasPointerCapture (no capture), checkVisibility
   //   (rendered boxes, with the options' visibility and opacity checks), mozMatchesSelector (matches),
@@ -2963,6 +2963,8 @@
   //   unless set). HTMLImageElement's x and y: the offset from its offset parent (GAPS B139:
   //   Gecko's GetXY measures to the closest layer). CSS Typed OM (attributeStyleMap,
   //   computedStyleMap) is not built (B144).
+  // (the ARIAMixin string members after "aria"; filled in below, for Element and ElementInternals)
+  const ARIA_STRINGS = [];
   if (!isWorker) {
     const HE = HTMLElement.prototype, EP = Element.prototype;
     // The members below with JS state or JS services are native stand-ins (native_html.h, task bd9f6)
@@ -3023,13 +3025,13 @@
     global.__mrt.defineEventHandlers(EP, ["onfullscreenchange", "onfullscreenerror"].filter(n => !(n in EP)));
     // ARIAMixin (ARIAMixin.webidl): role and the aria-* attributes as nullable strings; the
     // element-reference ones hold what was set (Gecko's explicitly set attr-elements), null by default
-    const ARIA = ["Atomic", "AutoComplete", "BrailleLabel", "BrailleRoleDescription", "Busy", "Checked", "ColCount", "ColIndex", "ColIndexText", "ColSpan",
+    ARIA_STRINGS.push("Atomic", "AutoComplete", "BrailleLabel", "BrailleRoleDescription", "Busy", "Checked", "ColCount", "ColIndex", "ColIndexText", "ColSpan",
       "Current", "Description", "Disabled", "Expanded", "HasPopup", "Hidden", "Invalid", "KeyShortcuts", "Label", "Level", "Live", "Modal", "MultiLine",
       "MultiSelectable", "Orientation", "Placeholder", "PosInSet", "Pressed", "ReadOnly", "Relevant", "Required", "RoleDescription", "RowCount",
-      "RowIndex", "RowIndexText", "RowSpan", "Selected", "SetSize", "Sort", "ValueMax", "ValueMin", "ValueNow", "ValueText"];
+      "RowIndex", "RowIndexText", "RowSpan", "Selected", "SetSize", "Sort", "ValueMax", "ValueMin", "ValueNow", "ValueText");
     const nullableString = (prop, attr) => nativeReflect(EP, prop, ["nullable", attr]);
     nullableString("role", "role");
-    for (const n of ARIA) if (!Object.prototype.hasOwnProperty.call(EP, "aria" + n)) nullableString("aria" + n, "aria-" + n.toLowerCase());
+    for (const n of ARIA_STRINGS) if (!Object.prototype.hasOwnProperty.call(EP, "aria" + n)) nullableString("aria" + n, "aria-" + n.toLowerCase());
     void WeakMap;
     for (const n of ["ActiveDescendantElement", "ControlsElements", "DescribedByElements", "DetailsElements", "ErrorMessageElements", "FlowToElements",
       "LabelledByElements", "OwnsElements"]) L(EP, "aria" + n, "accessor");
@@ -3223,7 +3225,9 @@
         return length;
       }, 2);
       defM("HTMLElement", "attachInternals", function () {
-        throw notSupported("HTMLElement.attachInternals: Cannot attach ElementInternals to a customized built-in or non-custom element.");
+        formControlNative(2, this);
+        if (elementInternals.has(this)) throw notSupported(`HTMLElement.attachInternals: AttachInternals() has already been called from '${this.localName}'`);
+        return attachInternals(this);
       }, 0);
       const later = (target, type) => global.__mrt.queueTask(eventTask(target, type, { bubbles: true, composed: true }, "Event"));
       defM("Element", "requestFullscreen", function () {
@@ -4605,7 +4609,7 @@
     };
     // (through Node's own members: a form's named properties shadow its built-ins)
     const nodeContains = Node.prototype.contains, qsaAll = Element.prototype.querySelectorAll;
-    const formControls = form => listNative(5, form, global.document);
+    const formControls = form => listNative(5, form);
     // (native stand-ins over the piece "forms-form" below: native_html.h, task bd9f6)
     lazyMember(HTMLFormElement.prototype, "elements", "getter", 0, LAZY_FORM);
     const formElements = objectGetOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get, setAttr = Element.prototype.setAttribute;
@@ -4706,17 +4710,6 @@
     });
     delete global.__mrtSetLegacyHook;
     const LABELABLE = ["button", "input", "meter", "output", "progress", "select", "textarea"];
-    // the control a label labels (HTMLLabelElement::GetLabeledElement): its for's element when it
-    // is labelable, else its first labelable descendant
-    const labeledControl = label => {
-      const f = label.getAttribute("for");
-      if (f !== null) {
-        const root = label.getRootNode();
-        const el = root.getElementById ? root.getElementById(f) : null;
-        return el && LABELABLE.includes(el.localName) ? el : null;
-      }
-      return label.querySelector(LABELABLE.join(","));
-    };
     for (const name of LABELABLE) {
       const C = global["HTML" + { button: "Button", input: "Input", meter: "Meter", output: "Output", progress: "Progress", select: "Select", textarea: "TextArea" }[name] + "Element"];
       if (!C || Object.prototype.hasOwnProperty.call(C.prototype, "labels")) continue;
@@ -4727,11 +4720,7 @@
       // @PIECE forms-labels
       const labels = function () {
         if (this.localName === "input" && (this.getAttribute("type") || "").toLowerCase() === "hidden") return null;
-        const control = this;
-        return sameObject(control, "labels", () => liveList(NodeList, () => {
-          const root = control.getRootNode();
-          return root.querySelectorAll ? arrayFrom(root.querySelectorAll("label")).filter(l => labeledControl(l) === control) : [];
-        }));
+        return labelsOf(this);
       };
       for (const iface of ["HTMLButtonElement", "HTMLInputElement", "HTMLMeterElement", "HTMLOutputElement", "HTMLProgressElement", "HTMLSelectElement",
         "HTMLTextAreaElement"]) lazyDef(iface, "labels", labels);
@@ -5123,6 +5112,7 @@
   const isFocusable = el => {
     if (!el.isConnected || !hasFrame(el)) return false;
     if (el.ownerDocument.defaultView?.getComputedStyle(el).visibility !== "visible") return false;
+    if (isCustomControl(el) && isDisabledControl(el)) return false;
     if (/^\s*[+-]?\d/.test(el.getAttribute("tabindex") ?? "")) return true;
     if (el.namespaceURI === "http://www.w3.org/2000/svg") return el.localName === "a" && (el.hasAttribute("href") || el.hasAttribute("xlink:href"));
     if (el.namespaceURI !== XHTML_NS) return false;
@@ -6013,6 +6003,12 @@
   const FORM_VALUE_DIRTY = 1, FORM_VALUE_EMPTY = 2, FORM_CHECKED_SET = 4, FORM_CHECKED = 8, FORM_CUSTOM_ERROR = 16,
     FORM_SELECTED_SET = 32, FORM_SELECTED = 64, FORM_SELECT_NONE = 128, FORM_DEFAULT_PICK = 256, FORM_INDETERMINATE = 512;
   const formStateOf = global.__mrtFormState, setFormState = global.__mrtSetFormState;
+  // What the C++ layer knows of a form control (mrt_js.cpp's Global_mrtFormControl): its form owner,
+  // whether it is a form-associated custom element (whose constructor has finished), whether the page
+  // has any
+  const formControlNative = isWorker ? null : global.__mrtFormControl;
+  delete global.__mrtFormControl;
+  const isCustomControl = el => formControlNative(1, el) === 2, hasCustomControls = () => formControlNative(1) === 2;
   // a dirty value: set, and whether it is empty
   const setDirtyValue = (el, v) => setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, FORM_VALUE_DIRTY | (v === "" ? FORM_VALUE_EMPTY : 0));
   // ValidityState is the C++ layer's (native_html.h, task bd9f6): over the form state above; its name
@@ -6572,6 +6568,154 @@
       lazyDefM(iface, "reportValidity", check);
     }
     // @END forms-validation
+  };
+
+  // ---- ElementInternals and CustomStateSet (dom/html/ElementInternals.cpp; GAPS B291) ----
+  //
+  // A form-associated custom element is a form control: its form owner, disabled state and
+  // validity flags are the arena's (mrt-dom forms.rs, FORM_CUSTOM_CONTROL), its callbacks the C++
+  // layer's. Kept here, by ElementInternals object: its element, the value it submits and the state
+  // given with it (null, a string, a File or a FormData), its validation message and anchor, its
+  // states and its ARIA defaults (nothing reads those: there is no accessibility tree).
+  // Not built: the :state() pseudo-class, and restoring a control's state (formStateRestoreCallback).
+  const internalsStates = share("internalsStates", () => new WeakMap());
+  const elementInternals = share("elementInternals", () => new WeakMap());
+  const customStates = share("customStates", () => new WeakMap());
+  // setFormValue's (File or USVString or FormData)?, a FormData copied
+  const submissionValue = v => {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "object" && implementsInterface(v, "FormData")) {
+      const copy = new FormData();
+      for (const [k, value] of v._list) copy.append(k, value);
+      return copy;
+    }
+    const impl = blobImplOf(v);
+    return impl && impl.isFile ? v : toUSVString(v);
+  };
+  // (makes an ElementInternals, once the piece has made the interfaces)
+  const internalsBox = { __proto__: null, internals: null };
+  const makeInternals = isWorker ? null : lazyGlobals(["ElementInternals", "CustomStateSet"], () => {
+    // @PIECE element-internals
+    const ElementInternals = { ElementInternals: function () { throw new TypeError("Illegal constructor."); } }.ElementInternals;
+    const CustomStateSet = { CustomStateSet: function () { throw new TypeError("Illegal constructor."); } }.CustomStateSet;
+    // the state of `internals`, for a member only a form-associated custom element has
+    const controlState = (internals, member) => {
+      const st = internalsStates.get(internals);
+      if (formControlNative(1, st.target) === 0) throw new DOMException(`ElementInternals.${member}: Target element is not a form-associated custom element`, "NotSupportedError");
+      return st;
+    };
+    // ValidityStateFlags' members, in the order they are read, with their form state bits
+    const VALIDITY_FLAGS = [["badInput", 1 << 26], ["customError", FORM_CUSTOM_ERROR], ["patternMismatch", 1 << 20], ["rangeOverflow", 1 << 24],
+      ["rangeUnderflow", 1 << 23], ["stepMismatch", 1 << 25], ["tooLong", 1 << 21], ["tooShort", 1 << 22], ["typeMismatch", 1 << 19], ["valueMissing", 1 << 18]];
+    const ALL_FLAGS = VALIDITY_FLAGS.reduce((all, [, bit]) => all | bit, 0);
+    const checkValidity = el => {
+      if (!willValidate(el) || nativeValidity(el).valid) return true;
+      el.dispatchEvent(trustEvent(new Event("invalid", { cancelable: true })));
+      return false;
+    };
+    for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors({
+      get shadowRoot() { return formControlNative(4, internalsStates.get(this).target); },
+      setFormValue(value) {
+        if (arguments.length < 1) throw new TypeError("ElementInternals.setFormValue: At least 1 argument required, but only 0 passed");
+        const submitted = submissionValue(value), kept = arguments.length > 1 && arguments[1] !== undefined ? submissionValue(arguments[1]) : submitted;
+        const st = controlState(this, "setFormValue");
+        st.value = submitted;
+        st.state = kept;
+      },
+      get form() {
+        const st = controlState(this, "form getter");
+        return isCustomControl(st.target) ? formOwner(st.target) : null;
+      },
+      setValidity() {
+        const flags = arguments[0], anchor = arguments[2];
+        if (flags !== undefined && flags !== null && typeof flags !== "object" && typeof flags !== "function") {
+          throw new TypeError("ElementInternals.setValidity: Argument 1 can't be converted to a dictionary.");
+        }
+        let bits = 0;
+        if (flags !== undefined && flags !== null) for (const [name, bit] of VALIDITY_FLAGS) if (flags[name]) bits |= bit;
+        const message = arguments[1] === undefined ? "" : `${arguments[1]}`;
+        if (anchor !== undefined && !(anchor instanceof HTMLElement)) throw new TypeError("ElementInternals.setValidity: Argument 3 does not implement interface HTMLElement.");
+        const st = controlState(this, "setValidity");
+        if (bits !== 0 && message === "") throw new TypeError("ElementInternals.setValidity: Need to provide validation message");
+        setFormState(st.target, ALL_FLAGS, bits);
+        st.message = bits === 0 ? "" : message;
+        if (anchor !== undefined) {
+          let n = anchor;
+          while (n && n !== st.target) n = n.parentNode || n.host;
+          if (!n) throw new DOMException("ElementInternals.setValidity: Validation anchor is not a shadow-including inclusive descendant of target element", "NotFoundError");
+        }
+        st.anchor = anchor === undefined ? st.target : anchor;
+      },
+      get willValidate() { return willValidate(controlState(this, "willValidate getter").target); },
+      get validity() {
+        const st = controlState(this, "validity getter");
+        return st.validity ??= nativeValidity(st.target);
+      },
+      get validationMessage() { return controlState(this, "validationMessage getter").message; },
+      checkValidity() { return checkValidity(controlState(this, "checkValidity").target); },
+      reportValidity() { return checkValidity(controlState(this, "reportValidity").target); },
+      get labels() { return labelsOf(controlState(this, "labels getter").target); },
+      get states() {
+        const st = internalsStates.get(this);
+        if (!st.states) {
+          st.states = brand(objectCreate(CustomStateSet.prototype));
+          customStates.set(st.states, { names: new Set() });
+        }
+        return st.states;
+      },
+    }))) defineOwn(ElementInternals.prototype, key, { ...desc, enumerable: true });
+    // ARIAMixin: the defaults an element's own attributes override
+    const aria = (name, convert) => {
+      const key = "aria " + name;
+      defineOwn(ElementInternals.prototype, name, { ...objectGetOwnPropertyDescriptor({
+        get [name]() { return internalsStates.get(this)[key] ?? null; },
+        set [name](v) { internalsStates.get(this)[key] = v === null || v === undefined ? null : convert(v); },
+      }, name), enumerable: true });
+    };
+    const element = v => {
+      if (!(v instanceof Element)) throw new TypeError("ElementInternals: Value being assigned does not implement interface Element.");
+      return v;
+    };
+    aria("role", v => `${v}`);
+    for (const name of ARIA_STRINGS) aria("aria" + name, v => `${v}`);
+    aria("ariaActiveDescendantElement", element);
+    for (const name of ["Controls", "DescribedBy", "Details", "ErrorMessage", "FlowTo", "LabelledBy", "Owns"]) {
+      aria(`aria${name}Elements`, v => objectFreeze(arrayFrom(v, element)));
+    }
+    defineOwn(ElementInternals.prototype, Symbol.toStringTag, { value: "ElementInternals", configurable: true });
+    // setlike<DOMString>
+    const namesOf = set => customStates.get(set).names;
+    const needArgument = (args, member) => {
+      if (args.length < 1) throw new TypeError(`CustomStateSet.${member}: At least 1 argument required, but only 0 passed`);
+      return `${args[0]}`;
+    };
+    for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors({
+      get size() { return namesOf(this).size; },
+      add(state) { namesOf(this).add(needArgument(arguments, "add")); },
+      delete(state) { return namesOf(this).delete(needArgument(arguments, "delete")); },
+      clear() { namesOf(this).clear(); },
+      has(state) { return namesOf(this).has(needArgument(arguments, "has")); },
+      forEach(callback, thisArg = undefined) {
+        if (typeof callback !== "function") throw new TypeError("CustomStateSet.forEach: Argument 1 is not callable.");
+        namesOf(this).forEach(name => { reflectApply(callback, thisArg, [name, name, this]); });
+      },
+      entries() { return namesOf(this).entries(); },
+      values() { return namesOf(this).values(); },
+    }))) defineOwn(CustomStateSet.prototype, key, { ...desc, enumerable: true });
+    defineOwn(CustomStateSet.prototype, "keys", { value: CustomStateSet.prototype.values, writable: true, enumerable: true, configurable: true });
+    defineOwn(CustomStateSet.prototype, Symbol.iterator, { value: CustomStateSet.prototype.values, writable: true, configurable: true });
+    defineOwn(CustomStateSet.prototype, Symbol.toStringTag, { value: "CustomStateSet", configurable: true });
+    internalsBox.internals = () => brand(objectCreate(ElementInternals.prototype));
+    define(global, "ElementInternals", ElementInternals);
+    define(global, "CustomStateSet", CustomStateSet);
+    // @END element-internals
+  }, ["ElementInternals", "CustomStateSet"]);
+  const attachInternals = el => {
+    makeInternals();
+    const internals = internalsBox.internals();
+    internalsStates.set(internals, { target: el, value: null, state: null, message: "", anchor: null });
+    elementInternals.set(el, internals);
+    return internals;
   };
 
   // ---- text tracks: the cue classes and tracks as data (dom/media/webvtt); nothing plays ----
@@ -8828,16 +8972,21 @@
   const isSubmitButton = n => isHTMLElement(n) && ((n.localName === "button" && !["reset", "button"].includes(typeOf(n))) ||
     (n.localName === "input" && ["submit", "image"].includes(typeOf(n))));
   const isResetButton = n => isHTMLElement(n) && (n.localName === "button" || n.localName === "input") && typeOf(n) === "reset";
-  // A control's form owner: its form attribute's element, else its nearest form ancestor (the
-  // element's localName through Element's getter: a form's named properties shadow its own)
+  // (the element's localName through Element's getter: a form's named properties shadow its own)
   const elementLocalName = isWorker ? null : objectGetOwnPropertyDescriptor(Element.prototype, "localName").get;
-  function formOwner(el) {
-    if (el.hasAttribute("form")) {
-      const f = global.document.getElementById(el.getAttribute("form"));
-      return f && reflectApply(elementLocalName, f, []) === "form" ? f : null;
-    }
-    return el.closest("form");
+  // A control's form owner: its form attribute's element in its tree, if that is a form, else its
+  // nearest form ancestor (Dom::form_owner)
+  function formOwner(el) { return formControlNative(0, el); }
+  const nodeGetRootNode = isWorker ? null : Node.prototype.getRootNode, elementQueryAll = isWorker ? null : Element.prototype.querySelectorAll;
+  // The controls `form` owns that match `selector`, and the form-associated custom elements it owns,
+  // in tree order. (A form's own members may be shadowed by its named properties.)
+  function controlsOwnedBy(form, selector) {
+    const root = reflectApply(nodeGetRootNode, form, []);
+    const query = s => arrayFrom(root.nodeType === 1 ? reflectApply(elementQueryAll, root, [s]) : root.querySelectorAll(s));
+    const found = hasCustomControls() ? query("*").filter(c => isCustomControl(c) || reflectApply(elementMatches, c, [selector])) : query(selector);
+    return found.filter(c => formOwner(c) === form);
   }
+  const elementMatches = isWorker ? null : Element.prototype.matches;
   // The anchor's activation (HTMLAnchorElement::PostHandleEvent, nsContentUtils::TriggerLink)
   function followHyperlink(link, user, newWindow) {
     const href = link.getAttribute("href");
@@ -8910,7 +9059,7 @@
   // A form control that is disabled (Gecko's IsDisabled): its disabled attribute, or a disabled
   // fieldset it is in, outside that fieldset's first legend
   function isDisabledControl(el) {
-    if (!["button", "input", "select", "textarea", "optgroup", "option", "fieldset"].includes(el.localName)) return false;
+    if (!["button", "input", "select", "textarea", "optgroup", "option", "fieldset"].includes(el.localName) && !isCustomControl(el)) return false;
     if (el.hasAttribute("disabled")) return true;
     const set = el.parentElement && el.parentElement.closest("fieldset[disabled]");
     if (!set) return false;
@@ -8962,10 +9111,21 @@
   // labelable descendant
   function labelControl(label) {
     const f = label.getAttribute("for");
-    if (f === null) return label.querySelector(LABELABLE_CONTROLS);
+    if (f === null) {
+      if (!hasCustomControls()) return label.querySelector(LABELABLE_CONTROLS);
+      return arrayFrom(label.querySelectorAll("*")).find(isLabelable) || null;
+    }
     const root = label.getRootNode();
     const el = root.getElementById ? root.getElementById(f) : null;
-    return el && isHTMLElement(el) && el.matches(LABELABLE_CONTROLS) ? el : null;
+    return el && isLabelable(el) ? el : null;
+  }
+  const isLabelable = el => isHTMLElement(el) && (el.matches(LABELABLE_CONTROLS) || isCustomControl(el));
+  // A control's labels list (nsGenericHTMLElement::LabelsInternal)
+  function labelsOf(control) {
+    return sameObject(control, "labels", () => liveList(NodeList, () => {
+      const root = control.getRootNode();
+      return root.querySelectorAll ? arrayFrom(root.querySelectorAll("label")).filter(l => labelControl(l) === control) : [];
+    }));
   }
   // (any node but a document: a click at a text node inside a checkbox activates the checkbox)
   const clickActivates = (target, e) => !isWorker && e instanceof MouseEvent && e.type === "click" && e.button === 0 &&
@@ -9120,11 +9280,23 @@
   // The form's entry list (constructing the entry list; Gecko's HTMLFormElement::ConstructEntryList):
   // in tree order, each enabled control with a name, a checkbox or radio only when checked, the
   // submitter alone of the buttons, an image button as name.x and name.y (0, 0), a file input as an
-  // empty file (no files are picked here)
+  // empty file (no files are picked here); a form-associated custom element's value, if it has one
+  // (ElementInternals::SubmitNamesValues: a FormData's entries, whatever the element's name)
   function entryList(form, submitter) {
     const out = [];
-    for (const c of global.document.querySelectorAll("input, select, textarea, button")) {
-      if (formOwner(c) !== form || c.closest("datalist")) continue;
+    const lines = s => s.replace(/\r\n?|\n/g, "\r\n");
+    // (a File's bytes go into the body as text: one that is not UTF-8 is not sent as it is)
+    const entry = (k, v) => [lines(k), typeof v === "string" ? lines(v) :
+      { file: v.name, type: v.type, text: new TextDecoder().decode(readBlobImpl(blobImplOf(v))) }];
+    for (const c of controlsOwnedBy(form, "input, select, textarea, button")) {
+      if (c.closest("datalist")) continue;
+      if (isCustomControl(c)) {
+        const internals = isDisabledControl(c) ? undefined : elementInternals.get(c);
+        const value = internals ? internalsStates.get(internals).value : null, name = c.getAttribute("name");
+        if (value !== null && typeof value === "object" && implementsInterface(value, "FormData")) for (const [k, v] of value._list) out.push(entry(k, v));
+        else if (value !== null && name) out.push(entry(name, value));
+        continue;
+      }
       if (c.hasAttribute("disabled") || (c.closest("fieldset[disabled]") && !c.closest("legend"))) continue;
       const t = typeOf(c), name = c.getAttribute("name");
       const button = c.localName === "button" || (c.localName === "input" && ["submit", "image", "reset", "button"].includes(t));
@@ -9144,13 +9316,12 @@
     return out;
   }
   // The form's controls that do not satisfy their constraints (HTMLFormElement::CheckValidFormSubmission:
-  // a custom error or a missing value; GAPS B27: the other checks are not made); `invalid` fires at
+  // a custom error, a missing value or a flag setValidity gave; GAPS B27: the other checks are not made); `invalid` fires at
   // each, and the first stops the submission
   function invalidControls(form) {
     const bad = [];
-    for (const c of global.document.querySelectorAll("input, select, textarea, button")) {
-      if (formOwner(c) !== form || !willValidate(c)) continue;
-      if (customValidity.get(c) || valueMissing(c)) bad.push(c);
+    for (const c of controlsOwnedBy(form, "input, select, textarea, button")) {
+      if (willValidate(c) && !nativeValidity(c).valid) bad.push(c);
     }
     for (const c of bad) c.dispatchEvent(trustEvent(new Event("invalid", { cancelable: true })));
     return bad;
@@ -9189,7 +9360,7 @@
     if (url.protocol !== "http:" && url.protocol !== "https:") return refuseNavigation(url.href, "form action scheme " + url.protocol);
     const entries = entryList(form, submitter);
     if (method !== "post") {
-      const query = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(typeof v === "string" ? v : "")).join("&");
+      const query = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(typeof v === "string" ? v : v.file)).join("&");
       return navigateTo(url.href.replace(/[?#].*$/s, "") + "?" + query + url.hash, common);
     }
     let body, contentType = enctype;
@@ -9197,39 +9368,48 @@
       const boundary = "----geckoformboundary" + arrayFrom({ length: 16 }, () => mathFloor(mathRandom() * 16).toString(16)).join("");
       const quote = v => v.replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
       body = entries.map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${quote(k)}"` +
-        (typeof v === "string" ? `\r\n\r\n${v}\r\n` : `; filename="${quote(v.file)}"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n`)).join("") + `--${boundary}--\r\n`;
+        (typeof v === "string" ? `\r\n\r\n${v}\r\n` : `; filename="${quote(v.file)}"\r\nContent-Type: ${v.type || "application/octet-stream"}\r\n\r\n${v.text || ""}\r\n`)).join("") + `--${boundary}--\r\n`;
       contentType += "; boundary=" + boundary;
-    } else if (enctype === "text/plain") body = entries.map(([k, v]) => `${k}=${typeof v === "string" ? v : ""}\r\n`).join("");
-    else body = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(typeof v === "string" ? v : "")).join("&");
+    } else if (enctype === "text/plain") body = entries.map(([k, v]) => `${k}=${typeof v === "string" ? v : v.file}\r\n`).join("");
+    else body = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(typeof v === "string" ? v : v.file)).join("&");
     navigateTo(url.href, objectAssign(common, { method: "POST", body, contentType }));
   }
   // Resetting a form (HTML #concept-form-reset; Gecko's HTMLFormElement::Reset and DoReset): a
   // trusted, bubbling, cancelable reset event at the form, then, unless it was canceled, each
-  // control it owns reset; not again while its reset event is dispatching (locked for reset)
+  // control it owns reset; not again while its reset event is dispatching (locked for reset). `api`:
+  // for form.reset(), a [CEReactions] method, whose formResetCallbacks run before it returns
   const resettingForms = new WeakSet();
-  function resetForm(form) {
+  function resetForm(form, api = false) {
     if (resettingForms.has(form)) return;
     resettingForms.add(form);
     try {
-      if (ownDispatch.call(form, trustEvent(new Event("reset", { bubbles: true, cancelable: true })))) resetFormControls(form);
+      if (ownDispatch.call(form, trustEvent(new Event("reset", { bubbles: true, cancelable: true })))) {
+        if (api) __mrtCEReactions(resetFormControls, undefined, form);
+        else resetFormControls(form);
+      }
     } finally { resettingForms.delete(form); }
   }
   // (also for a reset event the owner's input made in the tab that the page did not cancel)
   function resetFormControls(form) {
-    for (const c of form.getRootNode().querySelectorAll("input, select, textarea")) {
-      if (isHTMLElement(c) && formOwner(c) === form) controlResets[reflectApply(elementLocalName, c, [])](c);
+    for (const c of controlsOwnedBy(form, "input, select, textarea")) {
+      if (isCustomControl(c)) formControlNative(3, c);
+      else if (isHTMLElement(c)) controlResets[reflectApply(elementLocalName, c, [])](c);
     }
   }
+  const FORM_OWNER_IFACES = ["HTMLButtonElement", "HTMLFieldSetElement", "HTMLInputElement", "HTMLObjectElement", "HTMLOutputElement",
+    "HTMLTextAreaElement", "HTMLLegendElement", "HTMLLabelElement"];
   if (!isWorker) {
     // (native stand-ins over the piece "forms-submit": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_SUBMIT);
     LZ(HTMLFormElement.prototype, "reset", "method", 0);
     LZ(HTMLFormElement.prototype, "submit", "method", 0);
     LZ(HTMLFormElement.prototype, "requestSubmit", "method", 1);
+    // the controls' form owner (GAPS B291; an option's and a select's are in the piece forms-options)
+    for (const name of FORM_OWNER_IFACES) LZ(global[name].prototype, "form", "getter");
     lazyPieces[LAZY_SUBMIT] = () => {
       // @PIECE forms-submit
       const def = lazyDef, defM = lazyDefM;
-      defM("HTMLFormElement", "reset", function reset() { resetForm(this); });
+      defM("HTMLFormElement", "reset", function reset() { resetForm(this, true); });
       defM("HTMLFormElement", "submit", function submit() { submitForm(this, null, { request: false, user: false }); });
       defM("HTMLFormElement", "requestSubmit", function requestSubmit(submitter) {
             if (submitter !== undefined && submitter !== null) {
@@ -9238,6 +9418,17 @@
             }
             submitForm(this, submitter || null, { request: true, user: false });
           });
+      for (const iface of FORM_OWNER_IFACES.slice(0, 6)) def(iface, "form", function () { return formOwner(this); });
+      // (HTMLLegendElement::GetFormInternal: its fieldset's, which is its parent)
+      def("HTMLLegendElement", "form", function () {
+        const set = this.parentElement;
+        return set && isHTMLElement(set) && set.localName === "fieldset" ? formOwner(set) : null;
+      });
+      // (HTMLLabelElement::GetFormInternal: its control's; a meter or progress has none)
+      def("HTMLLabelElement", "form", function () {
+        const control = labelControl(this);
+        return control && control.localName !== "meter" && control.localName !== "progress" ? formOwner(control) : null;
+      });
       // @END forms-submit
     };
   }

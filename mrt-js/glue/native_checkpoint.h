@@ -620,7 +620,8 @@ static bool DebuggerGlobal_mutationObservers(JSContext* cx, unsigned argc, JS::V
 
 // customElementState() in the debugger global: {definitions: [[name, constructor, adopted,
 // attributeChanged, connected, connectedMove, disconnected, observedAttributes, formAssociated,
-// disableInternals, disableShadow]...], elements: [[node, definition index]...] (by node), promises:
+// disableInternals, disableShadow, and when formAssociated: formAssociated, formDisabled and formReset
+// callbacks]...], elements: [[node, definition index]...] (by node), promises:
 // [[name, promise]...] the whenDefined promises waiting, by name}, values wrapped for the caller. Reads only.
 static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -636,7 +637,8 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
   if (registry) {
     for (auto& def : registry->mDefinitions) {
       index[def.get()] = uint32_t(index.size());
-      JS::RootedValueArray<11> item(cx);
+      JS::RootedValueArray<14> item(cx);
+      const int fields = def->mFormAssociated ? 14 : 11;
       if (!NewString(cx, def->mType.data(), def->mType.size(), item[0])) return false;
       item[1].setObject(*def->mConstructor);
       JSObject* callbacks[] = {def->mAdoptedCallback, def->mAttributeChangedCallback, def->mConnectedCallback,
@@ -652,10 +654,12 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
       item[8].setBoolean(def->mFormAssociated);
       item[9].setBoolean(def->mDisableInternals);
       item[10].setBoolean(def->mDisableShadow);
-      for (int k = 0; k < 11; k++) {
+      JSObject* formCallbacks[] = {def->mFormAssociatedCallback, def->mFormDisabledCallback, def->mFormResetCallback};
+      for (int k = 0; k < 3; k++) item[11 + k].set(formCallbacks[k] ? JS::ObjectValue(*formCallbacks[k]) : JS::NullValue());
+      for (int k = 0; k < fields; k++) {
         if (!JS_WrapValue(cx, item[k])) return false;
       }
-      JSObject* array = JS::NewArrayObject(cx, item);
+      JSObject* array = JS::NewArrayObject(cx, JS::HandleValueArray::subarray(item, 0, fields));
       if (!array || !definitions.append(JS::ObjectValue(*array))) return false;
     }
   }
@@ -2536,7 +2540,8 @@ static bool CheckpointNatives_mutationRecord(JSContext* cx, unsigned argc, JS::V
 // ---- custom element definitions (task e39c6) ----
 
 // defineElement(name, constructor, adopted, attributeChanged, connected, connectedMove, disconnected,
-// observedAttributes, formAssociated, disableInternals, disableShadow): a definition of the page
+// observedAttributes, formAssociated, disableInternals, disableShadow, then for a form-associated one
+// its formAssociated, formDisabled and formReset callbacks): a definition of the page
 // window's registry, after those defined before it, as define() made it, without reading the
 // constructor or its prototype: a valid custom element name not defined yet, a constructor no other
 // definition has, callbacks that are callable or null, the observed attributes only with an
@@ -2565,6 +2570,14 @@ static bool CheckpointNatives_defineElement(JSContext* cx, unsigned argc, JS::Va
     if (cb.isNull()) continue;
     if (!cb.isObject() || !JS::IsCallable(&cb.toObject())) return CheckpointFail(cx, "custom element callback");
     *callbacks[k] = &cb.toObject();
+  }
+  JS::Heap<JSObject*>* formCallbacks[] = {&definition->mFormAssociatedCallback, &definition->mFormDisabledCallback,
+                                          &definition->mFormResetCallback};
+  for (int k = 0; k < 3; k++) {
+    JS::HandleValue cb = args.get(11 + k);
+    if (cb.isNullOrUndefined()) continue;
+    if (!args[8].toBoolean() || !cb.isObject() || !JS::IsCallable(&cb.toObject())) return CheckpointFail(cx, "custom element callback");
+    *formCallbacks[k] = &cb.toObject();
   }
   JS::RootedObject observed(cx, &args[7].toObject());
   uint32_t length;
@@ -2604,6 +2617,10 @@ static bool CheckpointNatives_elementDefinition(JSContext* cx, unsigned argc, JS
   int32_t state = mrt_dom_ce_state(tJs->host, node);
   if (state != CE_CUSTOM || LocalName(node) != def->mLocalName) return CheckpointFail(cx, "custom element");
   tJs->ce.mElementDefinition[node] = def;
+  // (a custom control: its callbacks were told of the form owner and disabled state it has)
+  if (mrt_dom_form_state(tJs->host, node) & FORM_CUSTOM_CONTROL) {
+    tJs->ce.mControls[node] = {mrt_dom_form_owner(tJs->host, node), mrt_dom_control_disabled(tJs->host, node) != 0};
+  }
   return true;
 }
 

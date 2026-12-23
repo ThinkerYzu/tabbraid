@@ -3797,7 +3797,7 @@
             observed.some(n => typeof n !== "string" || n.length > limits.name)) {
           throw new Error("custom element definition");
         }
-        return [name, value(debuggee(constructor))].concat(rest.slice(0, 5).map(cb => value(debuggee(cb))), [observed], rest.slice(6, 9));
+        return [name, value(debuggee(constructor))].concat(rest.slice(0, 5).map(cb => value(debuggee(cb))), [observed], rest.slice(6, 9), rest.slice(9).map(cb => value(debuggee(cb))));
       }),
       elements: Array.from(ceState.elements, e => {
         const [node, index] = Array.from(e);

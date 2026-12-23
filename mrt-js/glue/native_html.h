@@ -596,7 +596,8 @@ static bool Global_mrtLazyMember(JSContext* cx, unsigned argc, JS::Value* vp) {
 // members read the arena's form state, which bridge.js writes whenever a control's value, custom
 // error or checkedness changes (FORM_CUSTOM_ERROR: a non-empty custom validity message; bit 17: the
 // arena's value-missing check, Dom::value_missing). The type, pattern, length, range and step checks
-// are not made (GAPS B27): their getters are false, as before.
+// are not made (GAPS B27): their bits (FORM_SET_OTHER_ERRORS) are set only for a form-associated
+// custom element, by ElementInternals.setValidity.
 static const JSClass kValidityStateClass = {"ValidityState", JSCLASS_HAS_RESERVED_SLOTS(1)};
 static bool ValidityState_implements(JSContext* cx, JS::HandleObject obj, bool* yes) {
   *yes = JS::GetClass(obj) == &kValidityStateClass;
@@ -609,29 +610,35 @@ static int32_t ValidityFormState(const JS::CallArgs& args) {
   uint32_t id = NodeOf(el);
   return id ? mrt_dom_form_state(tJs->host, id) : 0;
 }
-enum { VS_CUSTOM_ERROR = 16, VS_VALUE_MISSING = 1 << 17 };
+enum {
+  VS_CUSTOM_ERROR = 16, VS_VALUE_MISSING = 1 << 17,
+  // (FORM_SET_OTHER_ERRORS, in its order)
+  VS_TYPE_MISMATCH = 1 << 19, VS_PATTERN_MISMATCH = 1 << 20, VS_TOO_LONG = 1 << 21, VS_TOO_SHORT = 1 << 22,
+  VS_RANGE_UNDERFLOW = 1 << 23, VS_RANGE_OVERFLOW = 1 << 24, VS_STEP_MISMATCH = 1 << 25, VS_BAD_INPUT = 1 << 26,
+  VS_OTHER_ERRORS = 0xff << 19
+};
 template <int32_t Bit>
 static bool Validity_bit(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  args.rval().setBoolean(Bit && (ValidityFormState(args) & Bit) != 0);
+  args.rval().setBoolean((ValidityFormState(args) & Bit) != 0);
   return true;
 }
 static bool Validity_valid(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  args.rval().setBoolean((ValidityFormState(args) & (VS_CUSTOM_ERROR | VS_VALUE_MISSING)) == 0);
+  args.rval().setBoolean((ValidityFormState(args) & (VS_CUSTOM_ERROR | VS_VALUE_MISSING | VS_OTHER_ERRORS)) == 0);
   return true;
 }
 static const JSPropertySpec kValidityStateProps[] = {
     JS_PSG("customError", Validity_bit<VS_CUSTOM_ERROR>, JSPROP_ENUMERATE),
     JS_PSG("valueMissing", Validity_bit<VS_VALUE_MISSING>, JSPROP_ENUMERATE),
-    JS_PSG("typeMismatch", Validity_bit<0>, JSPROP_ENUMERATE),
-    JS_PSG("patternMismatch", Validity_bit<0>, JSPROP_ENUMERATE),
-    JS_PSG("tooLong", Validity_bit<0>, JSPROP_ENUMERATE),
-    JS_PSG("tooShort", Validity_bit<0>, JSPROP_ENUMERATE),
-    JS_PSG("rangeUnderflow", Validity_bit<0>, JSPROP_ENUMERATE),
-    JS_PSG("rangeOverflow", Validity_bit<0>, JSPROP_ENUMERATE),
-    JS_PSG("stepMismatch", Validity_bit<0>, JSPROP_ENUMERATE),
-    JS_PSG("badInput", Validity_bit<0>, JSPROP_ENUMERATE),
+    JS_PSG("typeMismatch", Validity_bit<VS_TYPE_MISMATCH>, JSPROP_ENUMERATE),
+    JS_PSG("patternMismatch", Validity_bit<VS_PATTERN_MISMATCH>, JSPROP_ENUMERATE),
+    JS_PSG("tooLong", Validity_bit<VS_TOO_LONG>, JSPROP_ENUMERATE),
+    JS_PSG("tooShort", Validity_bit<VS_TOO_SHORT>, JSPROP_ENUMERATE),
+    JS_PSG("rangeUnderflow", Validity_bit<VS_RANGE_UNDERFLOW>, JSPROP_ENUMERATE),
+    JS_PSG("rangeOverflow", Validity_bit<VS_RANGE_OVERFLOW>, JSPROP_ENUMERATE),
+    JS_PSG("stepMismatch", Validity_bit<VS_STEP_MISMATCH>, JSPROP_ENUMERATE),
+    JS_PSG("badInput", Validity_bit<VS_BAD_INPUT>, JSPROP_ENUMERATE),
     JS_PSG("valid", Validity_valid, JSPROP_ENUMERATE),
     JS_PS_END};
 

@@ -1,0 +1,8 @@
+<!doctype html><title>form-owner-child</title>
+<form id=f><x-face name=n></x-face><input name=m value=1><x-face></x-face><x-face name=dis disabled></x-face><x-face name=unset></x-face></form>
+<script>
+customElements.define("x-face", class extends HTMLElement {
+  static formAssociated = true;
+  constructor() { super(); this.i = this.attachInternals(); }
+});
+</script>

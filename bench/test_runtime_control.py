@@ -740,6 +740,11 @@ class Service(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
+            def do_POST(handler):
+                posted.append((handler.path, handler.headers["Content-Type"], handler.rfile.read(int(handler.headers["Content-Length"]))))
+                handler.do_GET()
+
+        self.posted = posted = []   # (path, content type, body) of each form posted
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(site)))
         for name, text in FIXTURES.items():
             (site / name).write_text(text.replace("@PORT@", str(self.server.server_port)))
@@ -1522,6 +1527,91 @@ class Evaluate(Service):
           }
           return [run, checked > 300, indeterminate > 300, invalid > 300];
         }""", "radios", timeout_ms=30000)
+        self.assertEqual(out["value"], [600, True, True, True])
+
+    def test_form_owner(self):
+        """field.form of an input, a button and a textarea in a form, tied to one by their form attribute
+        and in none, and field.form.requestSubmit() submits: a form-associated custom element's value
+        too, a File's bytes with it (task fddfa)."""
+        info = self.open()
+        out = self.value(info, """() => {
+          customElements.define('x-face', class extends HTMLElement {
+            static formAssociated = true;
+            constructor() { super(); this.i = this.attachInternals(); }
+          });
+          document.body.innerHTML = '<form id=f method=post enctype="multipart/form-data" action="second.html?posted"><input name=a value=1><button name=b value=2></button>' +
+            '<textarea name=c>3</textarea><x-face name=d></x-face></form><input form=f name=e value=5><button form=f></button><textarea form=f></textarea>' +
+            '<input><button></button><textarea></textarea>';
+          document.querySelector('x-face').i.setFormValue(new File(['h\u00e9'], 'n.txt', { type: 'text/plain' }));
+          return [...document.querySelectorAll('input, button, textarea')].map(e => e.form && e.form.id);
+        }""", "owners")
+        self.assertEqual(out["value"], ["f"] * 6 + [None] * 3)
+        self.value(info, """() => { document.querySelector('input[form=f]').form.requestSubmit(document.querySelector('button')); }""", "submit")
+        end = time.monotonic() + 10
+        while not self.posted and time.monotonic() < end:
+            time.sleep(0.05)
+        (path, kind, body), = self.posted
+        self.assertEqual(path, "/second.html?posted")
+        boundary = kind.split("boundary=")[1]
+        parts = [p.strip("\r\n") for p in body.decode().split("--" + boundary)[1:-1]]
+        field = 'Content-Disposition: form-data; name="%s"'
+        self.assertEqual(parts, [field % n + "\r\n\r\n" + v for n, v in [("a", "1"), ("b", "2"), ("c", "3")]] +
+                         [field % "d" + '; filename="n.txt"\r\nContent-Type: text/plain\r\n\r\nh\u00e9', field % "e" + "\r\n\r\n5"])
+
+    def test_custom_controls_agree(self):
+        """After any run of changes to a tree with form-associated custom elements, the last form and
+        disabled state each was told are those it has, form.elements holds it, and the styles of
+        :disabled, :invalid and its form's :invalid are those of what matches now (task fddfa)."""
+        out = self.value(self.open(), """async () => {
+          let seed = 7;
+          const rand = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 16) % n), pick = l => l[rand(l.length)];
+          class Face extends HTMLElement {
+            static formAssociated = true;
+            constructor() { super(); this.i = this.attachInternals(); this.told = null; this.off = false; this.calls = 0; }
+            formAssociatedCallback(f) { if (f === this.told) this.twice = true; this.told = f; this.calls++; }
+            formDisabledCallback(d) { if (d === this.off) this.twice = true; this.off = d; this.calls++; }
+          }
+          customElements.define('x-face', Face);
+          const style = document.createElement('style');
+          style.textContent = '*{color:rgb(0,0,1);background:rgb(0,0,1)} x-face:disabled{color:rgb(9,0,0)} x-face:invalid,form:invalid{background:rgb(0,0,9)}';
+          document.head.append(style);
+          const box = document.createElement('div');
+          box.innerHTML = '<form id=f><fieldset><legend></legend><p></p></fieldset></form><form id=g><fieldset></fieldset></form><p></p>';
+          document.body.append(box);
+          const forms = [...box.querySelectorAll('form')], sets = [...box.querySelectorAll('fieldset')], legend = box.querySelector('legend');
+          const places = [...forms, ...sets, legend, sets[0].lastChild, box.lastChild, box], all = [];
+          const make = () => { const e = document.createElement('x-face'); all.push(e); return e; };
+          const some = then => () => { if (all.length) then(pick(all)); };
+          const ops = [
+            () => pick(places).append(make()), () => pick(places).prepend(make()), some(e => e.remove()), some(e => pick(places).append(e)),
+            some(e => rand(3) ? e.setAttribute('form', pick(['f', 'g', 'none', ''])) : e.removeAttribute('form')), some(e => e.toggleAttribute('disabled')),
+            some(e => e.toggleAttribute('readonly')), some(e => e.i.setValidity(rand(2) ? { badInput: true } : {}, 'm')),
+            () => { forms[0].id = pick(['f', 'g', 'x']); }, () => { forms[1].id = pick(['g', 'f']); }, () => pick(sets).toggleAttribute('disabled'),
+            () => { const f = pick(forms); f.isConnected ? f.remove() : box.append(f); }, () => pick(sets).prepend(legend), () => box.lastChild.append(legend),
+            () => { const p = pick(places); p.insertAdjacentHTML('beforeend', '<x-face form=f></x-face>'); if (p.lastChild instanceof Face) all.push(p.lastChild); },
+          ];
+          let run = 0, owned = 0, disabled = 0, invalid = 0;
+          for (; run < 600; run++) {
+            if (run % 50 === 49) await new Promise(r => setTimeout(r)); // (a turn may take 1 s)
+            const names = [];
+            for (let k = 1 + rand(5); k > 0; k--) { const op = pick(ops); names.push(String(op)); op(); }
+            for (const e of all) {
+              const form = e.i.form, off = e.matches(':disabled');
+              if (e.twice || form !== e.told || off !== e.off || (form && ![...form.elements].includes(e))) return [run, e.outerHTML, form && form.id, e.told && e.told.id, off, e.off, names];
+              if (!e.isConnected) continue;
+              const got = getComputedStyle(e), c = off ? 'rgb(9, 0, 0)' : 'rgb(0, 0, 1)', b = e.matches(':invalid') ? 'rgb(0, 0, 9)' : 'rgb(0, 0, 1)';
+              if (got.color !== c || got.backgroundColor !== b) return [run, e.outerHTML, got.color, c, got.backgroundColor, b, names];
+              owned += !!form; disabled += off; invalid += e.matches(':invalid');
+            }
+            for (const f of forms) {
+              const b = f.matches(':invalid') ? 'rgb(0, 0, 9)' : 'rgb(0, 0, 1)';
+              if ([...f.elements].some(e => e.matches('x-face:invalid')) !== f.matches(':invalid')) return [run, 'form', names];
+              if (f.isConnected && getComputedStyle(f).backgroundColor !== b) return [run, f.outerHTML, b, names];
+            }
+            while (all.length > 12) all.shift().remove();
+          }
+          return [run, owned > 300, disabled > 300, invalid > 50];
+        }""", "faces", timeout_ms=30000)
         self.assertEqual(out["value"], [600, True, True, True])
 
     def test_values(self):
