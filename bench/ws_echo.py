@@ -22,6 +22,9 @@ standard library, enough for the case.
              for a preflight, pacao and pstatus for the preflight only, corp, setcookie: Set-Cookie lines,
              type, body, enc: gzip or deflate); without `body`, the request as the server saw it (JSON)
              rc=1: Cache-Control and Pragma reported too (the fetch-policy case's cache modes)
+  /frame?... HTTP, for the form-target case: a document that posts the request it answers (method,
+             query, body, some headers) to the top window; slow=MS waits first, status=204 has no
+             content, status=30x&to=URL redirects
   /log       HTTP: the /h requests seen so far (method, the query's `id`, what they sent), JSON;
              /log?clear empties it
   /doc/FILE  HTTP: bench/bridge-cases/FILE with the response headers listed in FILE.headers (JSON
@@ -139,6 +142,22 @@ class Handler(socketserver.StreamRequestHandler):
             headers[k.strip().lower()] = v.strip()
         if len(request) >= 2 and request[1].split("?")[0] in ("/h", "/log"):
             self.h(request[0], request[1], headers)
+            return
+        if len(request) >= 2 and request[1].split("?")[0] == "/frame":
+            query = request[1].partition("?")[2]
+            q = {k: v[-1] for k, v in parse_qs(query, keep_blank_values=True).items()}
+            body = self.rfile.read(int(headers.get("content-length", "0") or 0)).decode("latin-1")
+            if "slow" in q:
+                time.sleep(int(q["slow"]) / 1000)
+            status = int(q.get("status", "200"))
+            if status != 200:
+                self.answer(status, [("Location", q["to"])] if "to" in q else [], b"")
+                return
+            seen = {"method": request[0], "query": query, "body": body,
+                    **{k: headers[k] for k in ("content-type", "origin", "referer", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user") if k in headers}}
+            text = json.dumps(seen).replace("<", "\\u003c")
+            self.answer(200, [("Content-Type", "text/html; charset=utf-8")],
+                        f"<!doctype html><title>frame</title><body><p>answer</p><script>top.postMessage({{request: {text}, name: window.name}}, '*')</script></body>".encode())
             return
         if len(request) >= 2 and request[1].startswith("/doc/"):
             name = os.path.basename(request[1][len("/doc/"):].split("?")[0])

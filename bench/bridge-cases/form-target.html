@@ -1,0 +1,169 @@
+<!doctype html>
+<!-- Links and forms whose target names a frame, against release Firefox: bench/compare_bridge.py
+     form-target (GAPS B462). Each answer is ws_echo.py's /frame: a document that tells the page what
+     request it was made for. Loaded from ws_echo.py, which takes POSTs (DOC_CASES). -->
+<html><head><meta charset="utf-8"><title>form-target</title></head><body><p>form target</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const site = `http://localhost:${new URLSearchParams(location.search).get("ws2")}`;   // this site, another origin
+  const other = `http://127.0.0.1:${location.port}`;                                    // another site
+  const ports = s => String(s).replaceAll(new URL(site).port, "P2").replaceAll(location.port, "P1");
+  const L = (...a) => log.push(ports(a.join(" ")));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const here = document.getElementById("here");
+  const messages = [];
+  let wake = null;
+  window.addEventListener("message", e => {
+    if (!e.data || !e.data.request) return;
+    let from = "?";
+    // (each frame of the page by its element: a frame's window by index is another object after it
+    // held another origin of the site, GAPS B262)
+    [...document.querySelectorAll("iframe")].forEach((f, i) => { if (f.contentWindow === e.source) from = String(i); });
+    const find = (w, path) => { for (let i = 0; i < w.length; i++) { if (w[i] === e.source) from = path + i; else { try { find(w[i], path + i + "."); } catch (x) {} } } };
+    if (from === "?") find(window, "");
+    const boundary = /boundary=(\S+)/.exec(e.data.request["content-type"] || "");
+    let text = JSON.stringify(e.data.request);
+    if (boundary) text = text.replaceAll(boundary[1], "BOUNDARY");
+    messages.push(`[${from} ${e.data.name}] ${e.origin} ${text}`);
+    if (wake) wake();
+  });
+  const message = async (timeout = 3000) => {
+    const end = Date.now() + timeout;
+    while (!messages.length && Date.now() < end) await new Promise(r => { wake = r; setTimeout(r, 100); });
+    return messages.shift() || "no message";
+  };
+  const quiet = async (ms = 500) => { await sleep(ms); return messages.length ? "extra: " + messages.splice(0).join(" | ") : "quiet"; };
+  const doc = f => { let d; try { d = f.contentDocument; } catch (e) { return e.name; } return d ? `${d.URL} ref=${d.referrer}` : "null"; };
+  const frame = (name, attrs = {}, parent = here) => {
+    const f = parent.ownerDocument.createElement("iframe");
+    if (name !== null) f.name = name;
+    Object.assign(f, attrs);
+    f.loads = 0;
+    f.addEventListener("load", () => f.loads++);
+    parent.appendChild(f);
+    return f;
+  };
+  const form = (attrs, fields = { a: "1 2&é" }, parent = here) => {
+    const d = parent.ownerDocument, f = d.createElement("form");
+    for (const k in attrs) f.setAttribute(k, attrs[k]);
+    for (const k in fields) { const i = d.createElement("input"); i.name = k; i.setAttribute("value", fields[k]); f.appendChild(i); }
+    parent.appendChild(f);
+    return f;
+  };
+  const step = async (title, f, run) => {
+    const n = f.loads;
+    try { run(); } catch (e) { L(title, "threw", e.name); }
+    L(title, "sync", doc(f));
+    L(title, await message(), doc(f));
+    await sleep(100);
+    L(title, "loads", f.loads - n, "name", (() => { try { return f.contentWindow.name; } catch (e) { return e.name; } })(), await quiet(200));
+  };
+
+  // GET and POST into a frame of the page, from its initial document on
+  const out = frame("out");
+  await step("get", out, () => form({ action: "/frame?x=dropped", target: "out" }).submit());
+  await step("post", out, () => form({ action: "/frame?x=1", method: "post", target: "out" }).submit());
+  await step("multipart", out, () => form({ action: "/frame", method: "post", enctype: "multipart/form-data", target: "out" }).submit());
+  await step("plain", out, () => form({ action: "/frame", method: "post", enctype: "text/plain", target: "out" }).submit());
+  await step("empty", out, () => form({ action: "/frame", method: "post", target: "out" }, {}).submit());
+  L("page", location.pathname, history.length > 0);
+
+  // a submit button's click: formtarget, formmethod, formaction; requestSubmit and a canceled submit
+  const second = frame("second");
+  const f1 = form({ action: "/frame?f1", target: "out" });
+  const b = document.createElement("button");
+  b.name = "go"; b.value = "b";
+  f1.appendChild(b);
+  await step("button", out, () => b.click());
+  b.setAttribute("formtarget", "second"); b.setAttribute("formmethod", "post"); b.setAttribute("formaction", "/frame?fa");
+  await step("formtarget", second, () => b.click());
+  await step("requestSubmit", second, () => f1.requestSubmit(b));
+  f1.addEventListener("submit", e => e.preventDefault(), { once: true });
+  f1.requestSubmit(b);
+  L("canceled", await quiet());
+
+  // two submissions at once: the last one is loaded
+  await step("twice", out, () => { form({ action: "/frame?first", method: "post", target: "out" }).submit(); form({ action: "/frame?last", method: "post", target: "out" }).submit(); });
+  // a slow one, then one that answers at once
+  await step("slow first", out, () => { form({ action: "/frame?slow=600", method: "post", target: "out" }).submit(); setTimeout(() => form({ action: "/frame?fast", method: "post", target: "out" }).submit(), 100); });
+  L("slow first", await quiet(900));
+
+  // links; the page's <base target>; a fragment of the frame's document; no content
+  const link = (href, target) => { const a = document.createElement("a"); a.href = href; if (target !== null) a.target = target; here.appendChild(a); return a; };
+  await step("link", out, () => link("/frame?link", "out").click());
+  const loads = out.loads;
+  link("/frame?link#part", "out").click();
+  await sleep(300);
+  L("fragment", doc(out), out.loads - loads, await quiet(100));
+  form({ action: "/frame?status=204", method: "post", target: "out" }).submit();
+  await sleep(400);
+  L("204", doc(out), out.loads - loads, await quiet(100));
+  const base = document.createElement("base");
+  base.target = "second";
+  document.head.appendChild(base);
+  await step("base", second, () => form({ action: "/frame?base", method: "post" }).submit());
+  await step("base link", second, () => link("/frame?base-link", null).click());
+  base.remove();
+
+  // redirects: 303 makes it a GET, 307 keeps the POST
+  await step("303", out, () => form({ action: "/frame?status=303&to=/frame?after", method: "post", target: "out" }).submit());
+  await step("307", out, () => form({ action: "/frame?status=307&to=/frame?after", method: "post", target: "out" }).submit());
+
+  // names: the window's own, the attribute's after it, the first of two, one that differs in case
+  second.contentWindow.name = "byscript";
+  await step("window.name", second, () => form({ action: "/frame?byscript", target: "byscript" }).submit());
+  second.name = "again";
+  await step("renamed", second, () => form({ action: "/frame?again", method: "post", target: "again" }).submit());
+  const twin = frame("again");
+  await step("first of two", second, () => form({ action: "/frame?two", target: "again" }).submit());
+  L("twin", twin.loads, doc(twin));
+
+  // a frame that its src still loads, one removed at once, a srcdoc frame, one in a shadow tree
+  const loading = frame("loading", { src: "/frame?src" });
+  await step("while loading", loading, () => form({ action: "/frame?over", method: "post", target: "loading" }).submit());
+  const gone = frame("gone");
+  form({ action: "/frame?gone", method: "post", target: "gone" }).submit();
+  gone.remove();
+  L("removed", await quiet());
+  const srcdoc = frame("sd", { srcdoc: "<p>srcdoc" });
+  await sleep(200);
+  await step("srcdoc", srcdoc, () => form({ action: "/frame?sd", method: "post", target: "sd" }).submit());
+
+  // from inside frames: a sibling, a frame below, a frame's own POST, a frame of a frame
+  const inner = out.contentDocument;
+  await step("sibling", second, () => form({ action: "/frame?sibling", method: "post", target: "again" }, { a: "s" }, inner.body).submit());
+  const nested = frame("nested", {}, inner.body);
+  await step("nested from top", nested, () => form({ action: "/frame?nested", method: "post", target: "nested" }).submit());
+  await step("top's from nested", second, () => form({ action: "/frame?up", method: "post", target: "again" }, { a: "n" }, nested.contentDocument.body).submit());
+  await step("own", out, () => form({ action: "/frame?own", method: "post" }, { a: "o" }, inner.body).submit());
+
+  // other origins: of the site, of another site, and back
+  const x = frame("x");
+  await step("same site", x, () => form({ action: site + "/frame?ss", method: "post", target: "x" }).submit());
+  await step("same site again", x, () => form({ action: site + "/frame?ss2", method: "post", target: "x" }).submit());
+  await step("back", x, () => form({ action: "/frame?back", method: "post", target: "x" }).submit());
+  await step("other site", x, () => form({ action: other + "/frame?os", method: "post", target: "x" }).submit());
+  await step("other site again", x, () => form({ action: other + "/frame?os2", method: "post", enctype: "multipart/form-data", target: "x" }).submit());
+  await step("other site get", x, () => form({ action: other + "/frame?os3", target: "x" }).submit());
+  await step("back again", x, () => form({ action: "/frame?back2", method: "post", target: "x" }).submit());
+
+  // a data: action: a GET's entries are its query
+  const viaData = m => form({ action: "data:text/html,<script>top.postMessage({request:{data:location.href},name:window.name},'*')</" + "script>", method: m, target: "x" }).submit();
+  await step("data get", x, () => viaData("get"));
+  await step("data post", x, () => viaData("post"));
+
+  // referrers: rel=noreferrer, a policy, the frame's own attribute (not used)
+  x.referrerPolicy = "no-referrer";
+  await step("frame's policy", x, () => form({ action: "/frame?fp", method: "post", target: "x" }).submit());
+  await step("noreferrer", x, () => form({ action: "/frame?nr", method: "post", target: "x", rel: "noreferrer" }).submit());
+
+  // javascript: runs in the frame
+  window.ran = "";
+  form({ action: "javascript:void(parent.ran = window.name)", target: "x" }).submit();
+  await sleep(200);
+  L("javascript", window.ran);
+  L("done");
+})();
+</script></body></html>

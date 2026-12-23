@@ -1632,6 +1632,9 @@ class Runtime(unittest.TestCase):
                 if url.path == "/nav-start":
                     send(200, (HERE / "http-viewer" / "nav-start.html").read_bytes(),
                          extra=[("Set-Cookie", "strict=1; SameSite=Strict; Path=/"), ("Set-Cookie", "lax=1; SameSite=Lax; Path=/")])
+                elif url.path == "/nav-form-echo":
+                    # (task 13437) form-target.html's frames: the request, told to the page
+                    send(200, f"<!doctype html><p>{self.command}</p><script>parent.postMessage({json.dumps(f'{self.command} {url.query} [{body.decode()}]')}, '*')</script>".encode())
                 elif url.path == "/nav-post-start":
                     send(200, b"""<!doctype html><button id="go">Continue</button><script>
                     document.querySelector("#go").onclick = () => {
@@ -2307,6 +2310,8 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
         if self._testMethodName == "test_frame_form_submission":
             page = "frame-form.html"
+        if self._testMethodName == "test_form_target_frame":
+            page = "form-target.html"
         # (task 6ba8a) the proxy-resources fixture: its resources also on a second origin
         proxy_case = "proxy_resources" in self._testMethodName
         if proxy_case:
@@ -4325,6 +4330,23 @@ onmessage = e => {{
         self.call("stop", {})
         self.proc.wait(timeout=15)
         self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)
+
+    def test_form_target_frame(self):
+        """B462 (task 13437): forms whose target names an iframe of the page, a GET then a POST, into a
+        frame of this origin and one of another site, whose document runs in a runtime of its own: the
+        server gets each body, and the page stays."""
+        done = lambda e: e.get("state", {}).get("text", "").count(";") == 4
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, done)
+        self.assertEqual(sorted(elements["state"]["text"].strip("; ").split("; ")), [
+            "far GET a=1 []", "far POST p=2 [b=x+y]", "near GET a=1 []", "near POST p=2 [b=x+y]"])
+        self.assertTrue(elements["far"].get("rf"), elements["far"])
+        self.assertTrue(elements["near"].get("f"), elements["near"])
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual(self.proc.returncode, 0, result)
+        self.assertEqual(result["js_errors"], 0)
 
     def test_frame_form_submission(self):
         """B427 (task 91ad6): a form submitted in a frame's window navigates the frame, as Facebook's

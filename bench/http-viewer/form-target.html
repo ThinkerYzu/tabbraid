@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- (B462, test_http_viewer.py Runtime.test_form_target_frame) Forms whose target names a frame of the
+     page: a GET, then a POST, into a frame of this origin and one of another site. Each answer
+     (/nav-form-echo) tells the page its request. -->
+<meta charset="utf-8"><title>form-target</title>
+<p id="state"></p>
+<iframe id="near" name="near" width="600" height="100"></iframe>
+<iframe id="far" name="far" width="600" height="100"></iframe>
+<script>
+const origins = { near: "", far: "http://127.0.0.1:" + location.port };
+const submit = (name, method, action, field) => {
+  const f = document.createElement("form");
+  f.target = name; f.method = method; f.action = origins[name] + "/nav-form-echo" + action;
+  const i = document.createElement("input");
+  i.type = "hidden"; i.name = field[0]; i.value = field[1];
+  f.appendChild(i);
+  document.body.appendChild(f);
+  f.submit();
+};
+window.addEventListener("message", e => {
+  const name = ["near", "far"].find(n => document.getElementById(n).contentWindow === e.source);
+  document.getElementById("state").append(name + " " + e.data + "; ");
+  if (e.data.startsWith("GET")) submit(name, "post", "?p=2", ["b", "x y"]);
+});
+for (const name in origins) submit(name, "get", "", ["a", "1"]);
+</script>

@@ -2195,6 +2195,13 @@ STOP_GRACE_S = 5
 
 
 # the driver's ops between the runtimes of a page's frames, answered empty however they end
+def frame_submission(req, headers=()):
+    """The method, body and headers of a frame's document request: a form's submission into the frame
+    (frameOpen's or frameContext's `method`, `body` and `headers`; GAPS B462), else a GET."""
+    return {"method": "POST" if req.get("method") == "POST" else "GET", "body": req.get("body"),
+            "headers": [*headers, *(req.get("headers") or [])], **({"initiator": req["initiator"]} if req.get("initiator") else {})}
+
+
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate")
 
 
@@ -2509,8 +2516,8 @@ class Frames:
         # foreign-ancestor bit, as its requests will (bridge.js foreignAncestor)
         top_site = self.page.site or (self.site(self.page_url) if self.page_url else None)
         ancestor = (bool(req.get("ancestor")) or parent is not self.page) and top_site is not None and self.site(req["url"]) == top_site
-        doc = document_bytes(self.doc_fetch({"op": "fetch", "url": req["url"], "method": "GET", "cache": "reload", "bytes": True,
-                          "headers": [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]], "body": None,
+        doc = document_bytes(self.doc_fetch({"op": "fetch", "url": req["url"], "cache": "reload", "bytes": True,
+                          **frame_submission(req, [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]]),
                           **({"ancestor": True} if ancestor else {})}))
         if "err" in doc:
             return {"err": "frame document: " + doc["err"]}
@@ -2590,8 +2597,8 @@ class Frames:
         if not self.frame_navigated(FRAME_WAIT):
             return {"ok": {"loaded": False}}
         self.context_loaded.add(cid)
-        doc = document_bytes(self.doc_fetch({"op": "fetch", "url": req["url"], "method": "GET", "cache": "reload", "bytes": True,
-                          "headers": [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]], "body": None}))
+        doc = document_bytes(self.doc_fetch({"op": "fetch", "url": req["url"], "cache": "reload", "bytes": True,
+                          **frame_submission(req, [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]])}))
         if "err" in doc:
             return {"ok": {"loaded": False, "error": doc["err"]}}
         origin, secure, isolated = self.m.execute_script("return [window.origin, window.isSecureContext, window.crossOriginIsolated];", sandbox="bridge")
@@ -3513,7 +3520,9 @@ class Frames:
           - a message to a frame, a resize or location change of one, must come from the runtime
             that embeds it; a message or location change for "parent" goes to the embedder the
             driver recorded, if any;
-          - frameContext opens a window of the requesting window's own site only.
+          - frameContext opens a window of the requesting window's own site only;
+          - the window a frame's navigation comes from (`initiator`) must be one of `rt`'s, and the
+            request is rewritten to carry that window's origin.
         frameClose and framePort check their frame and port ownership themselves."""
         ctx = req.get("ctx")
         origin = self.window_origin(rt, ctx)
@@ -3525,6 +3534,15 @@ class Frames:
         if "origin" in req or req["op"] in ("frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
+        # (GAPS B462) the window whose link or form navigates a frame, when it is not the frame's
+        # parent: one of `rt`'s windows too, whose origin the frame's document request then carries
+        initiator = req.pop("initiator", None)
+        if initiator is not None:
+            by = self.window_origin(rt, initiator.get("ctx")) if isinstance(initiator, dict) else None
+            if by is None or not (op_ in ("frameOpen", "frameContext") or (op_ == "fetch" and req.get("navigate") and req.get("frame"))):
+                return "the request's initiator is not a window of this runtime"
+            req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
+                                **{k: str(initiator.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
         if op_ in ("frameMessage", "frameLoaded", "frameNavigate"):
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
@@ -4439,18 +4457,20 @@ def run(name, url, app=None):
             # document there (its origin and URL), in the frame site's partition under the page's
             def frame_doc(req):
                 origin, url = m.execute_script("return [window.origin, document.URL];", sandbox="bridge")
-                return fetch_reply(api.call(frames.site(req["url"]) or origin, doc_site, dict(req, origin=origin, referrer=url)))
+                # (GAPS B462) a link's or form's: a navigation from the window it was made in
+                submission = {"navigate": True, "frame": True, **req["initiator"]} if req.get("initiator") else {}
+                return fetch_reply(api.call(frames.site(req["url"]) or origin, doc_site, {**req, "origin": origin, "referrer": url, **submission}))
             frames.doc_fetch = frame_doc
 
         def standalone_doc(rt, req, frame_site, ancestor):
             """A frame's document without Firefox (B201, task d0ea9): a navigation of the frame
             (destination iframe), from the embedding window `rt`, in the frame site's partition
             under the page's top-level site; `frame_site` None for a window of `rt`'s own site."""
-            fetch_req = {"op": "fetch", "navigate": True, "frame": True, "url": req["url"], "method": "GET", "headers": [], "body": None, "bytes": True,
+            fetch_req = {"op": "fetch", "navigate": True, "frame": True, "url": req["url"], **frame_submission(req), "bytes": True,
                          "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or rt.url or "",
                          "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
-                         "initiatorSite": api_site(rt), "cache": "default",
-                         **({"ancestor": True} if ancestor else {})}
+                         "initiatorSite": api_site(rt), "cache": "default", "user": bool(req.get("user")),
+                         **({"ancestor": True} if ancestor else {}), **(req.get("initiator") or {})}
             if rt.doc:
                 fetch_req["doc"] = rt.doc
             # (a job, B367: a sync frame's redirects can take seconds, and the site's other runtimes,
@@ -4667,6 +4687,9 @@ def run(name, url, app=None):
                 if (req["op"] in ("fetch", "image", "webgl") or (req["op"] == "ws" and req.get("call") == "open")) and rt.doc and not req.get("docless"):
                     req = dict(req, doc=rt.doc)
                 req = with_ancestor(rt, req)
+                if req.get("initiator"):
+                    # (GAPS B462) a frame's document asked for by a link or form of another window
+                    req = dict(req, **req["initiator"])
                 reply = serve_env(rt, req) if req["op"] == "env" else api_of(rt).call(api_site(rt), top_of(rt), req)
                 reply["gen"] = frames.gen
                 if req["op"] == "fetch":

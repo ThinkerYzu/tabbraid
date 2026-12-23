@@ -251,6 +251,22 @@ class Authorization(unittest.TestCase):
         self.assertIsNone(f.authorize(self.page, {"op": "frameResize", "to": 1, "width": 5, "height": 5}))
         self.assertIsNone(f.authorize(self.page, {"op": "frameContext", "url": "http://y.a.test/", "origin": "http://a.test"}))
 
+    def test_frame_navigation_initiator(self):
+        # (GAPS B462) the window a frame's navigation comes from is one of the runtime's, and the
+        # request carries that window's own origin; no other request names one
+        f = self.frames
+        def req(ctx, op="fetch", **more):
+            return {"op": op, "url": "http://a.test/", "navigate": True, "frame": True, "initiator": {"ctx": ctx, "origin": None, "referrer": "http://x.a.test/p", "x": 1}, **more}
+        good = req("mrt-ctx-0")
+        self.assertIsNone(f.authorize(self.page, good))
+        self.assertEqual(good["initiator"], {"origin": "http://x.a.test", "referrer": "http://x.a.test/p", "referrerPolicy": "", "metaReferrer": ""})
+        lying = req(None)
+        lying["initiator"]["origin"] = "http://b.test"
+        self.assertIsNone(f.authorize(self.page, lying))
+        self.assertEqual(lying["initiator"]["origin"], "http://a.test")
+        for bad in (req("mrt-frame-1"), req("mrt-ctx-9"), req(None, frame=False), req(None, op="cookie")):
+            self.assertIsNotNone(f.authorize(self.page, bad), bad)
+
     def test_restored_contexts(self):
         # a checkpoint's manifest names each context's runtime; a restore gives each its own again,
         # and one of a runtime that is not restored to no one

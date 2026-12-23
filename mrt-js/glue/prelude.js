@@ -3335,14 +3335,21 @@
   // document at its document's URL, which fires the frame's load. Otherwise the document stays and,
   // at the frame's insertion (`initial`), its about:blank's load fires, once, now. The parent's load
   // waits for it.
+  //
+  // Another navigation of the frame made meanwhile, a form's submitted into it, ends this one
+  // (GAPS B462): bridge.js counts them (frameLoadCount).
   function runFrameJavascriptURL(el, src, initial) {
     let href;
     try { href = global.__mrt.javascriptURLChecked(new URL(src.trim()).href); } catch (e) { href = null; }
     const unblock = global.__mrt.blockOnload("frame " + src);
+    const count = () => global.__mrt.frameLoadCount(el), before = count();
     global.__mrt.queueTask(() => {
+      if (count() !== before) { unblock(); return; }
       const win = el.contentWindow;
       const doc = el.contentDocument;
       const html = href !== null && win && doc && win.__mrt ? win.__mrt.evaluateJavascriptURL(href) : null;
+      // (the script may have submitted a form into the frame: that navigation stands)
+      if (count() !== before) { unblock(); return; }
       if (html !== null && el.contentDocument === doc) {
         global.__mrt.loadFrame(el, html, doc.URL, unblock, "", win.origin === global.origin);
         return;
@@ -4416,6 +4423,7 @@
     frameDetached,
     frameWindowNavigates,
     loadFrame,
+    frameLoadCount: () => 0,
     // a frame's window, after its document changed: its URL (bridge.js knows URLs)
     frameNavigated(url) {},
     // the resize steps reached this window (__mrtRefresh): Gecko's resize event, at the window

@@ -265,6 +265,7 @@ bench/http-viewer/canvas2d.js
 bench/http-viewer/demo.css
 bench/http-viewer/demo.html
 bench/http-viewer/editable.html
+bench/http-viewer/form-target.html
 bench/http-viewer/fragment-scroll.html
 bench/http-viewer/frame-churn-child.html
 bench/http-viewer/frame-churn.html
@@ -1614,6 +1615,7 @@ bench/bridge-cases/form-in-table.html
 bench/bridge-cases/form-owner-child.html
 bench/bridge-cases/form-owner.html
 bench/bridge-cases/form-states.html
+bench/bridge-cases/form-target.html
 mrt-dom/src/forms.rs
 bench/wpt/tests/dom-final-fixes.html
 bench/wpt/tests/beforeunload-coercion-event.html

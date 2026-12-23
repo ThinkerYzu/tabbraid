@@ -241,6 +241,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 (submit(), a submit button, requestSubmit, Facebook's 1 x 1 inner frame whose onload submits
                 to another site), a link clicked in it, its own location to this origin, another site and
                 about:blank: the frame element's load and the frame's new document
+  form-target   links and forms whose target names a frame (GAPS B462): GET and POST and its encodings, a submit
+                button's formtarget, <base target>, renamed, nested, sibling and still loading frames, frames
+                of the site and of another site, redirects, referrers, and a frame's own POST
   frame-identity  a frame's WindowProxy across navigations (GAPS B260): a contentWindow saved before a frame
                 moves between a same-origin document and a cross-origin one (its own runtime) is still its
                 contentWindow and frames[i], reaches its current document and has that origin's access rules
@@ -272,6 +275,8 @@ PORT = 8766
 SECOND_PORT = 8771
 # bench/ws_echo.py, for the websocket case
 WS_PORT = 8772
+# a second one: another origin of the site that takes POSTs (form-target)
+SECOND_WS_PORT = 8773
 CASES = os.path.join(HERE, "bridge-cases")
 
 
@@ -284,11 +289,11 @@ def lines(text, tag):
 
 # what some cases are loaded with after their path: a fragment, which the document keeps (location,
 # GAPS D71); the port of the second server (sframes)
-URL_SUFFIXES = {"character-sets": f"?other={SECOND_PORT}", "location": "#inbox", "sframes": f"?other={SECOND_PORT}", "frame-self-navigation": f"?other={SECOND_PORT}", "xsite": f"?other={SECOND_PORT}", "rejection-frames": f"?other={SECOND_PORT}", "frame-top-walk": f"?other={SECOND_PORT}", "websocket": f"?ws={WS_PORT}", "worker-apis": f"?ws={WS_PORT}", "bridge-recovery": f"?ws={WS_PORT}", "cookie": f"?ws={WS_PORT}", "fetch": f"?ws={WS_PORT}", "fetch-bytes": f"?ws={WS_PORT}", "images-api": f"?ws={WS_PORT}", "images-formats": f"?ws={WS_PORT}", "storage-edges": f"?other={SECOND_PORT}", "fetch-xframe": f"?ws={WS_PORT}", "webgl-native": f"?other={SECOND_PORT}", "cross-compartment-events": f"?other={SECOND_PORT}"}
+URL_SUFFIXES = {"form-target": f"?ws2={SECOND_WS_PORT}", "character-sets": f"?other={SECOND_PORT}", "location": "#inbox", "sframes": f"?other={SECOND_PORT}", "frame-self-navigation": f"?other={SECOND_PORT}", "xsite": f"?other={SECOND_PORT}", "rejection-frames": f"?other={SECOND_PORT}", "frame-top-walk": f"?other={SECOND_PORT}", "websocket": f"?ws={WS_PORT}", "worker-apis": f"?ws={WS_PORT}", "bridge-recovery": f"?ws={WS_PORT}", "cookie": f"?ws={WS_PORT}", "fetch": f"?ws={WS_PORT}", "fetch-bytes": f"?ws={WS_PORT}", "images-api": f"?ws={WS_PORT}", "images-formats": f"?ws={WS_PORT}", "storage-edges": f"?other={SECOND_PORT}", "fetch-xframe": f"?ws={WS_PORT}", "webgl-native": f"?other={SECOND_PORT}", "cross-compartment-events": f"?other={SECOND_PORT}"}
 
 
 # a case whose document needs response headers: served by ws_echo.py's /doc/ with <case>.html.headers
-DOC_CASES = ("fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
+DOC_CASES = ("form-target", "fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
 
 
 # a case loaded from another host than localhost (permissions-profile: a subdomain of a subdomain,
@@ -333,8 +338,8 @@ def make_profile(spec, path):
 CASE_PROFILES = {"permissions-profile": PERMISSIONS_PROFILE}
 
 # environment for the runtime's side of a case (class-strings: no missing-API log, whose proxies sit
-# in the prototype chains the case walks)
-CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}}
+# in the prototype chains the case walks; form-target: requests as navigations, which a tab's fetch is not)
+CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}}
 
 # a case whose profile Firefox makes by running a page (<case>-seed.html) on a fresh one: what that page
 # stores (idb-profile: IndexedDB databases) is then in each side's copy
@@ -353,7 +358,7 @@ def seed_profile(case, path):
 # how long a case with input runs in the runtime (INTERACTIVE_S), when 8 s is not enough
 INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
 # when Firefox's tab is read (firefox_probe.py's EVERY, twice), for a case that runs longer than 12 s
-PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20"}
+PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30"}
 
 
 def run(case, tmp):
@@ -417,6 +422,8 @@ def main():
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ws = subprocess.Popen([sys.executable, os.path.join(HERE, "ws_echo.py"), str(WS_PORT)],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ws2 = subprocess.Popen([sys.executable, os.path.join(HERE, "ws_echo.py"), str(SECOND_WS_PORT)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     failed = 0
     try:
         for case in cases:
@@ -438,6 +445,7 @@ def main():
         server.kill()
         second.kill()
         ws.kill()
+        ws2.kill()
     return 1 if failed else 0
 
 

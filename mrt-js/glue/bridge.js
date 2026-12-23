@@ -8741,20 +8741,26 @@
   // ignored, not thrown; location: a Location member's, whose caller had user activation if
   // `activated`, this window's own when it is not given; form: a form's submission)
   function navigateTo(u, opts) {
-    // (a frame's window makes a navigation within its document, and a GET of another document that
-    // its frame element loads (B427); no reload, traversal or POST: GAPS B52)
+    // (a frame's window makes a navigation within its document, one to another document that its
+    // frame element loads (B427), and those of a frame its target names (B462); no reload or
+    // traversal, no _parent, _top or new window: GAPS B52)
     const refuse = () => { report("console", "warn", ["navigation is not supported:", u]); };
-    if (!navigable && (isWorker || (opts.target && opts.target !== "_self"))) return refuse();
+    if (isWorker) return refuse();
     let url;
     try { url = new URL(resolve(u, opts.base || documentBase())); }
     catch (e) {
       if (opts.link) return;
       throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError");
     }
-    if (!navigable && url.protocol !== "javascript:" && (opts.reload || opts.traverse !== undefined || (opts.method || "GET") !== "GET")) return refuse();
+    if (!navigable && url.protocol !== "javascript:" && (opts.reload || opts.traverse !== undefined)) return refuse();
     const rawTarget = opts.target || "";
     const target = rawTarget.toLowerCase();
-    const newWindow = target && target !== "_self" && target !== "_top" && target !== "_parent" && rawTarget !== contextNames.byWindow.get(global);
+    const named = target && target !== "_self" && target !== "_top" && target !== "_parent" && rawTarget !== contextNames.byWindow.get(global);
+    // a frame of that name (GAPS B462), before a new window
+    const frame = named && target !== "_blank" ? frameTarget(rawTarget, opts.sourceNode) : null;
+    if (frame) return navigateFrameTarget(frame, url, opts);
+    const newWindow = named;
+    if (!navigable && (newWindow || target === "_top" || target === "_parent")) return refuse();
     // a frame's window navigating itself (not a reload) cancels its element's pending lazy
     // navigation (prelude.js's frameWindowNavigates)
     // (a parent this window cannot reach has no frameElement here, or throws: nothing to cancel)
@@ -8798,9 +8804,13 @@
       return navigateFragment(url, !!opts.replace || url.href === pageURL.href);
     }
     // another document in a frame's window: its frame element loads it, as a change of its src
-    // would (B427: a form submitted in the frame, the frame's location set), in a task
+    // would (B427: a form submitted in the frame, the frame's location set), in a task. A link's or
+    // form's request says which window it comes from: this one, or one whose target names this frame
+    // (`opts.initiator`, with the frame element, `opts.frame`; B462)
     if (isFrameWindow) {
-      navigation.pending = { frame: url.href };
+      if (opts.frame) opts.frame.mrt.frameReplaced(opts.frame.el);
+      navigation.pending = { frame: url.href, target: opts.frame,
+        request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts)) : undefined };
       if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
       return;
     }
@@ -8817,6 +8827,67 @@
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}) };
     if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
   }
+  // ---- links and forms whose target names a frame (GAPS B462) ----
+  //
+  // The window a navigation comes from, as its request needs it: the driver checks `ctx` and
+  // `origin` against its records, the rest is the document's referrer and policies.
+  const navigationInitiator = opts => ({ ctx: bridgeContext, origin: global.origin, referrer: opts.noReferrer ? "" : referrerURL(),
+    referrerPolicy: opts.referrerPolicy || "", metaReferrer: docMetaReferrer() });
+  // what a frame's document request carries besides its URL (loadFrame's `request`)
+  const frameRequest = (opts, initiator) => ({ method: opts.method || "GET", body: opts.body ?? null,
+    headers: opts.contentType ? [["content-type", opts.contentType]] : [], user: !!opts.user || navigation.input > 0, initiator });
+  // The frame a target name means for this window, or null: Gecko's
+  // WindowGlobalChild::FindBrowsingContextWithName, first below this window, then each ancestor and
+  // what is below it. As { el, mrt, window }: the frame element, its window's __mrt, and the frame's
+  // window (null when its document runs in another runtime); an ancestor itself has only `window`.
+  //
+  // Only windows of this runtime are searched. A frame counts only if this window may navigate it
+  // (nsContentUtils::CanNavigate): it is below this window, or it or an ancestor of it is of this
+  // origin.
+  function frameTarget(name, sourceNode) {
+    const origin = global.origin;
+    const found = global.__mrt.findFrameNamed(name, origin, true, sourceNode && reflectApply(nodeGetRootNode, sourceNode, []));
+    if (found) return found;
+    const ancestors = [];
+    for (let win = global; ;) {
+      const up = __mrtWindows(11, win, false), parent = up && (viewTargets.get(up) || up);
+      let mrt = null;
+      // (the embedder in another runtime throws; the top is its own parent)
+      try { mrt = parent && parent !== win && parent.__mrt; } catch (e) {}
+      if (!mrt || ancestors.length > 64) break;
+      ancestors.push({ window: parent, mrt });
+      win = parent;
+    }
+    for (let i = 0; i < ancestors.length; i++) {
+      const { window, mrt } = ancestors[i];
+      const allowed = origin !== "null" && ancestors.slice(i).some(a => a.window.origin === origin);
+      if (allowed && contextNames.byWindow.get(window) === name) return { el: null, mrt: null, window };
+      const below = mrt.findFrameNamed(name, origin, allowed, null);
+      if (below) return below;
+    }
+    return null;
+  }
+  // Navigates that frame to `url`: through its own window, which makes a fragment navigation, runs a
+  // javascript: URL of this origin and fires beforeunload; one of another runtime by its element.
+  function navigateFrameTarget({ el, mrt, window }, url, opts) {
+    const initiator = navigationInitiator(opts), script = url.protocol === "javascript:";
+    if (script && (!window || window.origin !== global.origin)) return;
+    if (el) mrt.frameWindowNavigates(el);
+    // the parent's load waits from now on, as for the docshell's load (the load itself starts in a task)
+    const unblock = el ? mrt.blockOnload("frame " + url.href) : null;
+    if (window) {
+      window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, contentType: opts.contentType, user: !!opts.user || navigation.input > 0,
+        initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
+      if (unblock) global.__mrt.queueTask(unblock);
+    } else {
+      mrt.frameReplaced(el);
+      global.__mrt.queueTask(() => {
+        if (!el.isConnected) { unblock(); return; }
+        mrt.loadFrame(el, null, url.href, unblock, frameRequest(opts, initiator));
+      });
+    }
+  }
+  if (!isWorker) global.__mrt.navigateByName = (url, opts) => navigateTo(url, objectAssign({}, opts));
   // A navigation of this window that a script of another origin asked for, through its cross-origin
   // Location (a frame setting top.location, GAPS B443): `url` resolved by that script's window, whose
   // document's URL is the referrer. A javascript: URL is not run: its origin is not this document's
@@ -8900,7 +8971,8 @@
     if (!nav) return;
     if (nav.javascript !== undefined) {
       const html = evaluateJavascriptURL(nav.javascript);
-      if (html === null) return;
+      // (a navigation its script made, a submitted form's, stands: the string is not loaded)
+      if (html === null || navigation.pending) return;
       // a frame of this runtime: its parent loads the string as the frame's new document
       if (isFrameWindow) {
         const el = global.frameElement;
@@ -8926,15 +8998,19 @@
     // parent's load event until the frame's (nsFrameLoader's load of the frame's docshell). A parent
     // of another origin hides the element (frameElement is null): not loaded (GAPS B52).
     if (nav.frame !== undefined) {
-      let el = null;
-      try { el = __mrtWindows(3); } catch (e) {}
-      const parentMrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
+      // (a navigation by name brings the element: its window found it)
+      let el = null, parentMrt = null;
+      if (nav.target) ({ el, mrt: parentMrt } = nav.target);
+      else {
+        try { el = __mrtWindows(3); } catch (e) {}
+        parentMrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
+      }
       // (about:blank is a new empty document of the parent's origin, as its src would make it;
       // HTTP(S) and data: URLs are fetched or opened as a src's; other schemes are not loaded)
       const blank = /^about:blank([?#]|$)/i.test(nav.frame);
       if (!parentMrt || !parentMrt.loadFrame || !(blank || /^(https?|data):/i.test(nav.frame)))
         return report("console", "warn", ["navigation is not supported:", nav.frame]);
-      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame));
+      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request);
       return;
     }
     // the copy gets the document as it is now, before this runtime waits for the new one: the
@@ -9003,7 +9079,7 @@
     const rel = (link.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
     // (a modified click opens the link from the browser's side, with no opener; target=_blank implies
     // noopener unless rel=opener, Gecko's dom.targetBlankNoOpener.enabled)
-    navigateTo(href, { target: newWindow ? "_blank" : target, noReferrer: rel.includes("noreferrer"),
+    navigateTo(href, { target: newWindow ? "_blank" : target, sourceNode: link, noReferrer: rel.includes("noreferrer"),
       noopener: newWindow || noOpener(target, rel), referrerPolicy: link.getAttribute("referrerpolicy") || "", user, link: true });
   }
   // Whether a link's or form's new window gets no opener: rel noopener or noreferrer, or a _blank
@@ -9341,6 +9417,8 @@
       const novalidate = form.hasAttribute("novalidate") || (submitter && submitter.hasAttribute("formnovalidate"));
       if (!novalidate && invalidControls(form).length) return;
       if (!form.dispatchEvent(trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter })))) return;
+      // (its listeners may have taken the form out of the document)
+      if (!form.isConnected) return;
     }
     // (a frame's window submits too: navigateTo has its frame element load the result, B427)
     if (isWorker) return;
@@ -9357,13 +9435,19 @@
     try { url = new URL(resolve(action, documentBase())); } catch (e) { return; }
     if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
     const rel = (form.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
-    const common = { target, user, form: true, noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
+    const common = { target, sourceNode: form, user, form: true, noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
     // (a javascript: action runs its script, with no entries: HTML's "navigate to the action URL")
     if (url.protocol === "javascript:") return navigateTo(url.href, common);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return refuseNavigation(url.href, "form action scheme " + url.protocol);
+    // (a data: action in a frame: a GET puts the entries in its query, a POST loads it as it is; the
+    // top does not load one)
+    const dataInFrame = url.protocol === "data:" && (isFrameWindow || (target && frameTarget(target, form) !== null));
+    if (dataInFrame && method === "post") return navigateTo(url.href, common);
+    if (!dataInFrame && url.protocol !== "http:" && url.protocol !== "https:") return refuseNavigation(url.href, "form action scheme " + url.protocol);
     const entries = entryList(form, submitter);
+    // (a file's name, with a value's line breaks, where its bytes are not sent)
+    const valueText = v => (typeof v === "string" ? v : v.file.replace(/\r\n?|\n/g, "\r\n"));
     if (method !== "post") {
-      const query = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(typeof v === "string" ? v : v.file)).join("&");
+      const query = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(valueText(v))).join("&");
       return navigateTo(url.href.replace(/[?#].*$/s, "") + "?" + query + url.hash, common);
     }
     let body, contentType = enctype;
@@ -9373,8 +9457,8 @@
       body = entries.map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${quote(k)}"` +
         (typeof v === "string" ? `\r\n\r\n${v}\r\n` : `; filename="${quote(v.file)}"\r\nContent-Type: ${v.type || "application/octet-stream"}\r\n\r\n${v.text || ""}\r\n`)).join("") + `--${boundary}--\r\n`;
       contentType += "; boundary=" + boundary;
-    } else if (enctype === "text/plain") body = entries.map(([k, v]) => `${k}=${typeof v === "string" ? v : v.file}\r\n`).join("");
-    else body = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(typeof v === "string" ? v : v.file)).join("&");
+    } else if (enctype === "text/plain") body = entries.map(([k, v]) => `${k}=${valueText(v)}\r\n`).join("");
+    else body = entries.map(([k, v]) => formEncode(k) + "=" + formEncode(valueText(v))).join("&");
     navigateTo(url.href, objectAssign(common, { method: "POST", body, contentType }));
   }
   // Resetting a form (HTML #concept-form-reset; Gecko's HTMLFormElement::Reset and DoReset): a
@@ -15037,7 +15121,9 @@
   }
   const framePolicy = el => ({ referrerPolicy: (el.getAttribute("referrerpolicy") || "").toLowerCase(), metaReferrer: docMetaReferrer() });
   const loadFrameDocument = global.__mrt.loadFrame;
-  global.__mrt.loadFrame = (el, html, url, unblock = () => {}) => {
+  // `request`: what a link's or form's navigation of the frame sends (navigateTo's frameRequest):
+  // method, body, headers, and the window it comes from; none for the frame element's own src
+  global.__mrt.loadFrame = (el, html, url, unblock = () => {}, request) => {
     // a new document for the element: its document in another runtime, and any not yet opened, are
     // gone, as Firefox's frame navigation replaces the browsing context's document (B253)
     replaceCrossOriginFrame(el);
@@ -15047,11 +15133,13 @@
       // a data: URL: a window of an opaque origin in this runtime (Firefox loads a data: frame in its
       // creator's process)
       if (/^data:/i.test(abs)) { openDataFrame(el, abs, unblock); return; }
+      // (a submission's or link's own referrer policy, not the frame element's)
+      const sent = request ? { ...request, referrerPolicy: request.initiator.referrerPolicy } : {};
       if (new URL(abs).origin !== global.origin) {
         // of this runtime's site: a window in this runtime, as Firefox keeps a site's frames in one
         // process (SPEC decision 19); of another site: a runtime of its own
         const site = siteOf(abs);
-        if (site !== null && site === siteOf(shared.rootURL)) openSameSiteFrame(el, abs, unblock);
+        if (site !== null && site === siteOf(shared.rootURL)) openSameSiteFrame(el, abs, unblock, sent);
         else {
           // its size comes from this window's next layout, in the refresh tick (nsSubDocumentFrame's
           // reflow sends a remote frame its dimensions, BrowserParent::UpdateDimensions); its load
@@ -15065,16 +15153,20 @@
             // prelude.js's scheduler instead, and the parent's load no longer waits for it)
             // (the scripted policy, task 85de4, decides here too, with the frame's geometry)
             if ((global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) && global.__mrt.frameHiddenHold(el, abs)) { unblock(); return; }
-            openCrossOriginFrame(el, abs, unblock, time);
+            openCrossOriginFrame(el, abs, unblock, time, sent);
           });
         }
         return;
       }
+      const load = crossFrameLoads.get(el);
       let r;
       try {
         // as bytes: the runtime decodes them as the document's type and encoding say (B282)
-        r = bridge("fetch", { url: abs, method: "GET", navigate: true, frame: true, ...framePolicy(el), bytes: true, headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]] });
+        r = bridge("fetch", { url: abs, method: "GET", navigate: true, frame: true, ...framePolicy(el), bytes: true, ...sent,
+          headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"], ...arrayFrom(sent.headers || [])] });
       } catch (e) { unblock(); return; }
+      // (no content: the frame's document stays)
+      if (request && (r.status === 204 || r.status === 205)) { unblock(); return; }
       // the document keeps the fragment it was asked for, which Response.url never has (Gecko's
       // HttpBaseChannel::PropagateReferenceIfNeeded, across redirects too; GAPS D71)
       let docURL = r.url || abs;
@@ -15086,11 +15178,38 @@
       // the parent's encoding is the fallback of a same-origin response's (TryParentCharset)
       let sameOrigin = false;
       try { sameOrigin = new URL(docURL).origin === global.origin; } catch (e) {}
-      afterNetwork(r, () => loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer));
+      afterNetwork(r, () => {
+        // (the element took another document before this answer came: a navigation ends the one
+        // before it, nsDocShell::InternalLoad's Stop)
+        if (crossFrameLoads.get(el) !== load) { unblock(); return; }
+        if (holdsOtherOrigin(el)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock);
+        else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer);
+      });
       return;
     }
-    loadFrameDocument(el, html, url, unblock);
+    if (holdsOtherOrigin(el)) openFrameWindow(el, html, global.origin, "", url, "", unblock);
+    else loadFrameDocument(el, html, url, unblock);
   };
+  // Whether a frame's window here is of another origin (a same-site or data: document's): this
+  // origin's next document then needs a window of its own (openFrameWindow), as that one's global
+  // keeps its origin.
+  function holdsOtherOrigin(el) {
+    const win = frameWindowOf(el);
+    return !!win && !crossOriginWindowsHeld.has(win) && __mrtWindows(12, win) !== win;
+  }
+  // A frame's document in a new window of `origin` in this runtime, which takes the place of the
+  // window the frame had; the browsing context keeps its name
+  function openFrameWindow(el, body, origin, type, url, referrer, unblock) {
+    const before = frameWindowOf(el);
+    const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url);
+    if (!win) { unblock(); return; }
+    if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
+    win.__mrt.frameNavigated(url, referrer);
+    win.__mrt.runDocument(() => {
+      el.dispatchEvent(trustEvent(new Event("load")));
+      unblock();
+    });
+  }
 
   // ---- cross-origin frames, each in a mini runtime of its own (SPEC decisions 15 and 16) ----
   //
@@ -15407,11 +15526,11 @@
     const v = __mrtViewport(el);
     return v ? { width: v[0], height: v[1] } : { width: 0, height: 0 };
   }
-  function openSameSiteFrame(el, url, unblock) {
+  function openSameSiteFrame(el, url, unblock, sent) {
     // (the size of its context's <iframe> in the bridge tab; the window's own comes from the layout)
     const width = parseInt(el.getAttribute("width"), 10) || 300, height = parseInt(el.getAttribute("height"), 10) || 150;
     let r;
-    try { r = bridge("frameContext", { url, width, height, ...framePolicy(el), origin: global.origin, referrer: document.URL }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameContext", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL }); } catch (e) { unblock(); return; }
     if (!r || r.loaded === false) { unblock(); return; }
     const before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
@@ -15437,15 +15556,7 @@
       if (!r || r.status === undefined) { unblock(); return; }
       const type = ((r.headers || []).find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
       const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body || "";
-      const before = frameWindowOf(el);
-      const win = __mrtWindows(10, el, bytes, "null", global.isSecureContext, global.crossOriginIsolated, type, url);
-      if (!win) { unblock(); return; }
-      if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
-      win.__mrt.frameNavigated(url);
-      win.__mrt.runDocument(() => {
-        el.dispatchEvent(trustEvent(new Event("load")));
-        unblock();
-      });
+      openFrameWindow(el, bytes, "null", type, url, "", unblock);
     });
   }
   // Another window of this runtime, of another origin, as this window sees it (ViewOfWindow in the
@@ -15679,6 +15790,25 @@
         const win = hasFrames ? framesByName().get(String(name)) : undefined;
         return win === undefined || crossOriginWindowsHeld.has(win) ? undefined : win;
       },
+      // The first frame named `name` below this window, for a link's or form's target (navigateTo's
+      // frameTarget, which has the result's form): depth first, in tree order, then those of the
+      // shadow tree `root`. Only one the window of origin `origin` may navigate: any when `allowed`,
+      // else one of that origin or below one.
+      findFrameNamed(name, origin, allowed, root) {
+        const list = arrayFrom(reflectApply(qsaOwn, document, ["iframe, frame"]));
+        if (root && root !== document && root.nodeType === 11) list.push(...arrayFrom(root.querySelectorAll("iframe, frame")));
+        const can = allowed || (origin !== "null" && global.origin === origin);
+        for (const el of list) {
+          const win = frameWindowOf(el);
+          if (!win) continue;
+          const remote = crossOriginWindowsHeld.has(win);
+          const own = remote ? reflectApply(attrOwn, el, ["name"]) ?? "" : contextNames.byWindow.get(win) ?? "";
+          if (own === name && (can || (!remote && origin !== "null" && win.origin === origin))) return { el, mrt: global.__mrt, window: remote ? null : win };
+          const below = remote ? null : win.__mrt.findFrameNamed(name, origin, can, null);
+          if (below) return below;
+        }
+        return null;
+      },
       // the C++ layer's: a frame element's name attribute was set or removed
       frameNameChanged(el) {
         const win = frameWindowOf(el);
@@ -15741,14 +15871,16 @@
   const frameContent = { __proto__: null, window: undefined, document: undefined };
   // the unblocking of this window's load for each cross-origin frame still loading, by the driver's id
   const crossFrameUnblocks = new Map();
-  // each frame element's count of document loads, so that an open queued for the refresh tick is
-  // dropped when the element loaded another document meanwhile
+  // each frame element's count of document loads and of navigations by its name (GAPS B462), so that
+  // an open queued for the refresh tick, or a document still fetched, is dropped when the element
+  // took another meanwhile
   const crossFrameLoads = new WeakMap();
+  const frameReplaced = el => { crossFrameLoads.set(el, (crossFrameLoads.get(el) || 0) + 1); };
   // A frame element takes a new document (its src or srcdoc changed): the frame runtime it had ends.
   // The driver ends that runtime and the frames it opened and drops it from the viewer and runtime
   // control (frameClose); this window forgets its id, and its load no longer waits for it.
   function replaceCrossOriginFrame(el) {
-    crossFrameLoads.set(el, (crossFrameLoads.get(el) || 0) + 1);
+    frameReplaced(el);
     const id = crossFrameOf.get(el);
     if (id === undefined) return;
     crossFrameOf.delete(el);
@@ -15795,6 +15927,8 @@
   objectAssign(global.__mrt, {
     rootWindowState,
     restoreRootWindow,
+    frameReplaced,
+    frameLoadCount: el => crossFrameLoads.get(el) || 0,
     remoteFrameState,
     restoreRemoteFrame,
     remoteWindowTargets: () => Array.from(crossOriginWindows.keys()),
@@ -15820,7 +15954,7 @@
       for (const el of [...crossFrames.values()]) replaceCrossOriginFrame(el);
     },
   });
-  function openCrossOriginFrame(el, url, unblock, time) {
+  function openCrossOriginFrame(el, url, unblock, time, sent) {
     const { width, height } = frameSize(el);
     // the driver could not fetch its document (Firefox would show an error page; GAPS B57), or
     // Firefox did not load it (tracking protection refused it): the frame keeps its initial
@@ -15835,7 +15969,7 @@
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
-    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
     if (r.loaded === false) { unblock(); return; }
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);
