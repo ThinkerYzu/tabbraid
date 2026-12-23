@@ -1616,6 +1616,7 @@ bench/bridge-cases/face-features.html
 bench/bridge-cases/form-data.html
 bench/bridge-cases/form-in-table-child.html
 bench/bridge-cases/form-in-table.html
+bench/bridge-cases/input-type-change.html
 bench/bridge-cases/form-owner-child.html
 bench/bridge-cases/form-owner.html
 bench/bridge-cases/form-states.html

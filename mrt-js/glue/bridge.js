@@ -6176,7 +6176,7 @@
   const textSelections = new WeakMap(), selectionChangePending = new WeakSet();
   const INPUT_TYPES = new Set(["hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time",
     "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button"]);
-  const inputType = el => (INPUT_TYPES.has(typeOf(el)) ? typeOf(el) : "text");
+  const knownType = t => (INPUT_TYPES.has(t) ? t : "text"), inputType = el => knownType(typeOf(el));
   // HTMLInputElement::SupportsTextSelection; select() works on the wider IsSingleLineTextControl
   const SELECTION_TYPES = new Set(["text", "search", "url", "tel", "password"]);
   const SINGLE_LINE_TYPES = new Set([...SELECTION_TYPES, "email", "number", "month", "week"]);
@@ -6283,14 +6283,40 @@
     // the value-mode types whose sanitization is not the text types' (not done here; an unknown
     // type is text)
     const OTHER_SANITIZED = new Set(["number", "range", "color", "date", "time", "datetime-local", "month", "week"]);
-    const valueMode = el => {
-      const t = typeOf(el);
-      return t === "checkbox" || t === "radio" ? "default/on" : DEFAULT_MODE.has(t) ? "default" : t === "file" ? "filename" : "value";
-    };
-    const sanitize = (el, v) => {
-      const t = typeOf(el);
+    const modeOfType = t => (t === "checkbox" || t === "radio" ? "default/on" : DEFAULT_MODE.has(t) ? "default" : t === "file" ? "filename" : "value");
+    const valueMode = el => modeOfType(typeOf(el));
+    const sanitizeFor = (t, v) => {
       if (!OTHER_SANITIZED.has(t)) v = v.replace(/[\r\n]/g, "");
       return t === "url" || t === "email" ? v.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "") : v;
+    };
+    const sanitize = (el, v) => sanitizeFor(typeOf(el), v);
+    // HTML's input type change steps (HTMLInputElement::HandleTypeChange), for the C++ layer's
+    // InputTypeChange: the type attribute of input `el` went from `oldType` to `newType` (lowercased, ""
+    // for none), its value attribute is `attr` ("" for none). Returns the string the value attribute is
+    // to be set to, or undefined.
+    //
+    // A value leaves the value mode as the attribute (or, for a file input, is dropped) and the dirty
+    // flag goes with it, so an input that comes back to the mode has the attribute's value. Within the
+    // mode a dirty value is sanitized again for the new type.
+    global.__mrt.inputTypeChanged = (el, oldType, newType, attr) => {
+      if (modeOfType(oldType) !== "value") return undefined;
+      const dirty = listLengthHas(inputValues, el), value = dirty ? listLengthOf(inputValues, el) : sanitizeFor(oldType, attr);
+      const to = modeOfType(newType);
+      if (to !== "value") {
+        textSelections.delete(el);
+        inputValues.delete(el);
+        setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, 0);
+        return to !== "filename" && value !== "" ? value : undefined;
+      }
+      if (dirty) {
+        const sanitized = sanitizeFor(newType, value);
+        inputValues.set(el, sanitized);
+        setDirtyValue(el, sanitized);
+      }
+      const was = knownType(oldType), is = knownType(newType);
+      if (!SINGLE_LINE_TYPES.has(is)) textSelections.delete(el);
+      else if (SINGLE_LINE_TYPES.has(was) && !SELECTION_TYPES.has(was)) setTextSelection(el, 0, 0, "forward");
+      return undefined;
     };
     LZ(HTMLInputElement.prototype, "defaultValue", "accessor");
     LZ(HTMLInputElement.prototype, "value", "accessor");

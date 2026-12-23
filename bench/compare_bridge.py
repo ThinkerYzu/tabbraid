@@ -65,6 +65,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 controls in the rows; submission, validity, radio groups, and the owner after the form, a
                 control or the table moves, a form attribute, cloning, DOMParser and document.write; the images
                 it has by name (B466, task f1cb1)
+  input-type-change  an input's value, value attribute, dirty flag, validity and selection when its type changes
+                (GAPS B467, task 55d61), by each way to change the attribute, and what observers are told
   legacy-factories  new Image(), new Audio() and new Option() with the page's createElement, createTextNode,
                 setAttribute, appendChild and media src setter replaced (GAPS B447, task 4ff7c: Fidelity's
                 Ensighten watched the runtime's beacon images): none is called, and the elements' state

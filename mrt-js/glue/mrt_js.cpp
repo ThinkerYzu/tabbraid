@@ -205,6 +205,7 @@ struct CustomElementDefinition {
 };
 static const uint32_t ALREADY_CONSTRUCTED_MARKER = UINT32_MAX;
 // (mrt-dom's forms.rs)
+static const uint32_t FORM_VALUE_DIRTY = 1 << 0;
 static const uint32_t FORM_CUSTOM_CONTROL = 1 << 10;
 
 // One entry of an element's reaction queue: an upgrade, or a lifecycle callback with its arguments.
@@ -4465,6 +4466,69 @@ static void AttrChangedHooks(uint32_t self, const std::string& name) {
   if (name == "src") MediaSrcChanged(self);
 }
 
+// HTML's input type change steps (Gecko's HTMLInputElement::HandleTypeChange, from AfterSetAttr) for a
+// change of attribute `aName` on `aElement`: made before the change, finished after it and after its
+// attributeChangedCallback is queued. Nothing for another attribute or element.
+//
+// __mrt.inputTypeChanged (bridge.js) has the value script set, so it does the steps and returns what
+// the value attribute becomes, if anything. The attribute is set here, not there: a setAttribute called
+// from script would run the element's queued callbacks before this change is complete.
+static bool SetAttrNS(JSContext* cx, uint32_t self, const std::string& ns, const std::optional<std::string>& prefix,
+                      const std::string& local, const std::string& value);
+class InputTypeChange {
+ public:
+  InputTypeChange(uint32_t aElement, const std::string& aNamespace, const std::string& aName) {
+    if (aName != "type" || !aNamespace.empty() || mrt_dom_kind(tJs->host, aElement) != KIND_ELEMENT) return;
+    const char* s;
+    size_t len;
+    if (mrt_dom_name(tJs->host, aElement, &s, &len) != NS_HTML || std::string_view(s, len) != "input") return;
+    mInput = aElement;
+    mOldType = Type();
+  }
+  void Finish(JSContext* cx) {
+    if (!mInput) return;
+    std::string type = Type();
+    if (type == mOldType) return;
+    const char* s;
+    size_t len;
+    std::string value;
+    if (mrt_dom_get_attr_ns(tJs->host, mInput, "", 0, "value", 5, &s, &len)) value.assign(s, len);
+    // (an input with no value at all, as most are when script sets their type)
+    if (value.empty() && !(mrt_dom_form_state(tJs->host, mInput) & FORM_VALUE_DIRTY)) return;
+    JS::RootedValueArray<4> args(cx);
+    JS::RootedValue rval(cx);
+    if (!Wrap(cx, mInput, args[0]) || !NewString(cx, mOldType.data(), mOldType.size(), args[1]) ||
+        !NewString(cx, type.data(), type.size(), args[2]) || !NewString(cx, value.data(), value.size(), args[3])) {
+      JS_ClearPendingException(cx);
+      return;
+    }
+    {
+      // the window whose `value` accessor the element has keeps its value, whatever document it is in now
+      JSAutoRealm realm(cx, &args[0].toObject());
+      if (!CallMrtHook(cx, "inputTypeChanged", args, &rval)) {
+        JS_ClearPendingException(cx);
+        return;
+      }
+    }
+    if (!rval.isString()) return;
+    if (!ArgDOMString(cx, rval, value) || !SetAttrNS(cx, mInput, "", std::nullopt, "value", value)) JS_ClearPendingException(cx);
+  }
+
+ private:
+  // the type attribute, ASCII-lowercased; "" for none, which is the text type too
+  std::string Type() const {
+    const char* s;
+    size_t len;
+    if (!mrt_dom_get_attr_ns(tJs->host, mInput, "", 0, "type", 4, &s, &len)) return "";
+    std::string type(s, len);
+    for (char& c : type)
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return type;
+  }
+  uint32_t mInput = 0;
+  std::string mOldType;
+};
+
 // DOM #concept-element-attributes-change and -append for setAttribute: the attribute is found by
 // qualified name, so a namespaced one (xlink:href) can be the one that changes.
 static void SetAttr(uint32_t self, const std::string& name, const std::string& value) {
@@ -4472,11 +4536,13 @@ static void SetAttr(uint32_t self, const std::string& name, const std::string& v
   std::optional<std::string> old = OldAttr(self, name);
   SlotChangeWatch slotWatch;
   if (ns.empty()) WatchAttrSlots(slotWatch, self, local);
+  InputTypeChange typeChange(self, ns, local);
   NotifyAttributeWillChange(self, ns, local);
   mrt_dom_set_attr(tJs->host, self, name.data(), name.size(), value.data(), value.size());
   slotWatch.Finish(tJs->cx);
   EnqueueAttributeChanged(self, ns, local, std::move(old), value);
   if (ns.empty()) AttrChangedHooks(self, local);
+  typeChange.Finish(tJs->cx);
   EventAttrChanged(tJs->cx, self, ns, local, value);
 }
 
@@ -4490,6 +4556,7 @@ static bool SetAttrNS(JSContext* cx, uint32_t self, const std::string& ns, const
   if (mrt_dom_get_attr_ns(tJs->host, self, ns.data(), ns.size(), local.data(), local.size(), &s, &len)) old = std::string(s, len);
   SlotChangeWatch slotWatch;
   if (ns.empty()) WatchAttrSlots(slotWatch, self, local);
+  InputTypeChange typeChange(self, ns, local);
   NotifyAttributeWillChange(self, ns, local);
   if (!mrt_dom_set_attr_ns(tJs->host, self, ns.data(), ns.size(), prefix.has_value(), prefix ? prefix->data() : "", prefix ? prefix->size() : 0,
                            local.data(), local.size(), value.data(), value.size())) {
@@ -4498,6 +4565,7 @@ static bool SetAttrNS(JSContext* cx, uint32_t self, const std::string& ns, const
   slotWatch.Finish(cx);
   EnqueueAttributeChanged(self, ns, local, std::move(old), value);
   if (ns.empty()) AttrChangedHooks(self, local);
+  typeChange.Finish(cx);
   EventAttrChanged(cx, self, ns, local, value);
   return true;
 }
@@ -4595,11 +4663,13 @@ static void RemoveAttrNS(JSContext* cx, uint32_t self, const std::string& ns, co
     DetachAttrNode(self, ns, local);
     SlotChangeWatch slotWatch;
     if (ns.empty()) WatchAttrSlots(slotWatch, self, local);
+    InputTypeChange typeChange(self, ns, local);
     NotifyAttributeWillChange(self, ns, local);
     mrt_dom_remove_attr_ns(tJs->host, self, ns.data(), ns.size(), local.data(), local.size());
     slotWatch.Finish(cx);
     EnqueueAttributeChanged(self, ns, local, std::move(old), std::nullopt);
     if (ns.empty()) AttrChangedHooks(self, local);
+    typeChange.Finish(cx);
     EventAttrChanged(cx, self, ns, local, std::nullopt);
   }
 }
@@ -4842,10 +4912,12 @@ static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   if (ns.empty()) WatchAttrSlots(slotWatch, self, local);
   // Element::UnsetAttr: nothing to notify when the element has no such attribute
   if (old) DetachAttrNode(self, ns, local);
+  InputTypeChange typeChange(self, ns, local);
   if (old) NotifyAttributeWillChange(self, ns, local);
   mrt_dom_remove_attr(tJs->host, self, name.data(), name.size());
   slotWatch.Finish(cx);
   if (old) EnqueueAttributeChanged(self, ns, local, std::move(old), std::nullopt);
+  typeChange.Finish(cx);
   if (old && ns.empty() && local == "src") ImageSrcChanged(self);
   // (a removed srcdoc loads the frame's src: HTMLIFrameElement::AfterMaybeChangeAttr's LoadSrc)
   if (old && ns.empty() && (local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);

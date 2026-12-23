@@ -1,0 +1,218 @@
+<!doctype html>
+<!-- What a change of an <input>'s type does to its value, against release Firefox:
+     bench/compare_bridge.py input-type-change (GAPS B467; HTML's input type change steps, Gecko's
+     HTMLInputElement::HandleTypeChange). -->
+<html><head><meta charset="utf-8"><title>input-type-change</title>
+<style>#v input:valid { color: rgb(0, 128, 0) } #v input:invalid { color: rgb(255, 0, 0) }</style></head><body><p>input type change</p>
+<div id="here"></div><div id="v"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const A = async (title, f) => { try { L(title, JSON.stringify(await f())); } catch (e) { L(title, "rejects", e.name, e.message); } };
+  const make = (type, attr, value) => {
+    const i = document.createElement("input");
+    if (type !== null) i.setAttribute("type", type);
+    if (attr !== null) i.setAttribute("value", attr);
+    if (value !== null) i.value = value;
+    return i;
+  };
+  const show = i => [i.type, i.value, i.getAttribute("value")];
+  // whether the value is the attribute's: it follows a later change of the attribute
+  const follows = i => { i.setAttribute("value", "later"); return i.value === "later"; };
+
+  // the reported case
+  T("reported", () => { const i = document.createElement("input"); i.value = "x"; i.type = "hidden"; return show(i); });
+  T("reported, submitted", () => {
+    const f = document.createElement("form");
+    for (const n of ["a", "b"]) { const i = document.createElement("input"); i.name = n; i.value = n + "1"; i.type = "hidden"; f.append(i); }
+    return [...new FormData(f)];
+  });
+
+  // from the text type to each other type, and back
+  const types = ["hidden", "submit", "image", "reset", "button", "checkbox", "radio", "file", "search", "tel", "url", "email", "password", "nonsense", ""];
+  for (const [attr, value] of [[null, "x"], ["d", "x"], ["d", ""], ["d", null], [null, null], [null, " p q "], ["a\nb", null], [" a\n ", null], ["", "x"]]) {
+    for (const type of types) {
+      T(`text ${JSON.stringify([attr, value])} to ${type}`, () => {
+        const i = make(null, attr, value), out = [];
+        i.setAttribute("type", type);
+        out.push(show(i));
+        i.setAttribute("type", "text");
+        out.push(show(i), follows(i));
+        return out;
+      });
+    }
+  }
+  // between types that all keep a value in the attribute, and from them to one that does not
+  for (const from of ["hidden", "button", "checkbox", "radio", "file"]) for (const to of ["hidden", "checkbox", "file", "text", "url"]) {
+    T(`${from} to ${to}`, () => {
+      const i = make(from, null, null), out = [];
+      if (from !== "file") i.value = " v ";
+      i.type = to; out.push(show(i));
+      i.type = from; out.push(show(i));
+      return out;
+    });
+  }
+  // values set in several types in turn
+  T("in turn", () => {
+    const i = make(null, null, "one"), out = [];
+    i.type = "hidden"; out.push(show(i));
+    i.value = "two"; out.push(show(i));
+    i.type = "text"; out.push(show(i));
+    i.value = "three"; out.push(show(i));
+    i.type = "checkbox"; out.push(show(i));
+    i.type = "file"; out.push(show(i));
+    i.type = "text"; out.push(show(i));
+    return out;
+  });
+  T("text to text types keeps a dirty value", () => {
+    const i = make(null, "d", " v "), out = [];
+    for (const t of ["search", "url", "text", "password", "email", "tel"]) { i.type = t; out.push(show(i)); }
+    return [out, follows(i)];
+  });
+  T("not dirty through text types", () => { const i = make(null, " d ", null), out = []; for (const t of ["url", "text"]) { i.type = t; out.push(show(i)); } return [out, follows(i)]; });
+  T("reset after", () => {
+    const f = document.createElement("form"), i = make(null, "d", "x"), j = make(null, "d", "x");
+    f.append(i, j); i.type = "hidden"; j.type = "search"; f.reset();
+    i.type = "text";
+    return [show(i), show(j)];
+  });
+  T("page's own value property", () => {
+    const i = make(null, null, "x"); let reads = 0;
+    Object.defineProperty(i, "value", { configurable: true, get() { reads++; return "page"; }, set() { reads++; } });
+    i.type = "hidden";
+    const out = [reads, i.getAttribute("value")];
+    delete i.value;
+    return [...out, i.value];
+  });
+  T("page's setAttribute", () => {
+    const i = make(null, null, "x"); let calls = 0;
+    const real = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (...a) { calls++; return real.apply(this, a); };
+    try { i.type = "hidden"; } finally { Element.prototype.setAttribute = real; }
+    return [calls, show(i)];
+  });
+
+  // each way to change the attribute
+  const ways = {
+    type: i => { i.type = "hidden"; },
+    setAttribute: i => i.setAttribute("TYPE", "HIDDEN"),
+    setAttributeNS: i => i.setAttributeNS(null, "type", "hidden"),
+    toggleAttribute: i => i.toggleAttribute("type"),
+    setAttributeNode: i => { const a = document.createAttribute("type"); a.value = "hidden"; i.setAttributeNode(a); },
+    "attr.value": i => { i.setAttribute("type", "text"); i.getAttributeNode("type").value = "hidden"; },
+    "attributes[0].nodeValue": i => { i.setAttribute("type", "tel"); i.attributes.type.nodeValue = "submit"; },
+    "the same type": i => { i.setAttribute("type", "text"); i.setAttribute("type", "TEXT"); i.removeAttribute("type"); },
+  };
+  for (const [name, way] of Object.entries(ways)) T(name, () => { const i = make(null, null, "x"); way(i); return show(i); });
+  const removals = {
+    removeAttribute: i => i.removeAttribute("type"),
+    removeAttributeNS: i => i.removeAttributeNS(null, "type"),
+    removeAttributeNode: i => i.removeAttributeNode(i.getAttributeNode("type")),
+    removeNamedItem: i => i.attributes.removeNamedItem("type"),
+    toggleAttribute: i => i.toggleAttribute("type"),
+  };
+  for (const [name, way] of Object.entries(removals)) {
+    T(name + " of hidden", () => { const i = make("hidden", null, "a\nb"); way(i); return [show(i), follows(i)]; });
+    T(name + " of url", () => { const i = make("url", null, " v "); way(i); return [show(i), follows(i)]; });
+  }
+  T("not an input", () => {
+    const b = document.createElement("button"), s = document.createElementNS("http://www.w3.org/2000/svg", "input");
+    b.value = "x"; b.type = "reset"; s.setAttribute("type", "hidden");
+    return [b.value, s.hasAttribute("value")];
+  });
+
+  // what the page is told
+  T("mutation records", () => {
+    const i = make(null, "d", "x"), m = new MutationObserver(() => {});
+    m.observe(i, { attributes: true, attributeOldValue: true });
+    i.type = "hidden"; i.type = "text"; i.value = "y"; i.type = "search"; i.type = "radio"; i.type = "radio";
+    return m.takeRecords().map(r => [r.attributeName, r.oldValue]);
+  });
+  T("mutation records, not dirty", () => {
+    const i = make(null, "d", null), m = new MutationObserver(() => {});
+    m.observe(i, { attributes: true, attributeOldValue: true });
+    i.type = "hidden"; i.type = "text"; i.type = "file"; i.type = "url"; i.type = "button";
+    return m.takeRecords().map(r => [r.attributeName, r.oldValue]);
+  });
+  T("attributeChangedCallback", () => {
+    const seen = [];
+    customElements.define("x-input", class extends HTMLInputElement {
+      static observedAttributes = ["type", "value"];
+      attributeChangedCallback(name, old, now) { seen.push([name, old, now, this.type, this.value]); }
+    }, { extends: "input" });
+    const i = document.createElement("input", { is: "x-input" });
+    i.value = "x"; i.type = "hidden"; i.type = "text";
+    return seen;
+  });
+
+  T("attributeChangedCallback, setAttributeNode", () => {
+    const seen = [];
+    let a;
+    customElements.define("x-input2", class extends HTMLInputElement {
+      static observedAttributes = ["type", "value"];
+      attributeChangedCallback(name, old, now) { seen.push([name, old, now, this.getAttribute("value"), a.ownerElement === this]); }
+    }, { extends: "input" });
+    const i = document.createElement("input", { is: "x-input2" });
+    a = document.createAttribute("type"); a.value = "hidden";
+    i.value = "x"; i.setAttributeNode(a);
+    return seen;
+  });
+
+  // validity
+  const v = document.getElementById("v");
+  T("required", () => {
+    v.innerHTML = "<input required>";
+    const i = v.firstChild, out = [], state = () => out.push([i.type, i.validity.valueMissing, i.willValidate, i.matches(":invalid"), getComputedStyle(i).color]);
+    state(); i.value = "x"; state(); i.type = "hidden"; state(); i.removeAttribute("value"); i.type = "text"; state();
+    i.value = "\t \t"; state(); i.type = "url"; state(); i.type = "text"; state();
+    return out;
+  });
+  T("placeholder", () => {
+    v.innerHTML = "<input placeholder=p>";
+    const i = v.firstChild, out = [], state = () => out.push([i.type, i.matches(":placeholder-shown")]);
+    state(); i.value = " "; state(); i.type = "email"; state(); i.type = "text"; state(); i.value = "x"; i.type = "hidden"; state(); i.type = "text"; state(); i.value = ""; state();
+    return out;
+  });
+
+  // the selection
+  const sel = i => [i.type, i.value, i.selectionStart, i.selectionEnd, i.selectionDirection];
+  const here = document.getElementById("here");
+  const ticks = () => new Promise(r => setTimeout(r, 50));
+  for (const [from, to] of [["text", "hidden"], ["text", "email"], ["text", "number"], ["text", "search"], ["text", "url"], ["text", "checkbox"], ["email", "text"], ["text", "password"]]) {
+    for (const inDocument of [false, true]) await A(`selection ${from} to ${to} ${inDocument ? "in" : "out"}`, async () => {
+      const i = make(from, null, "12345"), events = [], out = [];
+      if (inDocument) here.append(i);
+      if (from === "text") i.setSelectionRange(1, 3, "backward");
+      await ticks();
+      for (const t of ["select", "selectionchange"]) i.addEventListener(t, () => events.push(t));
+      out.push(sel(i));
+      i.type = to; out.push(sel(i)); await ticks();
+      i.type = "text"; out.push(sel(i)); await ticks();
+      i.remove();
+      return [out, events];
+    });
+  }
+  T("url trims a selection's text", () => { const i = make(null, null, "  abcd  "); i.setSelectionRange(3, 7); i.type = "url"; return sel(i); });
+
+  // another window's input, and one of a document with no window
+  T("in a frame", () => {
+    const f = document.createElement("iframe"); here.append(f);
+    const i = f.contentDocument.createElement("input"); i.value = "x"; f.contentDocument.body.append(i);
+    i.type = "hidden"; const out = [show(i)];
+    const j = f.contentDocument.createElement("input"); j.value = "y"; Element.prototype.setAttribute.call(j, "type", "hidden"); out.push(show(j));
+    const k = f.contentDocument.createElement("input"); k.value = "z"; document.body.append(k); k.type = "hidden"; out.push(show(k)); k.remove();
+    f.remove();
+    return out;
+  });
+  T("in a document with no window", () => {
+    const d = document.implementation.createHTMLDocument(""), i = d.createElement("input");
+    i.value = "x"; d.body.append(i); i.type = "hidden";
+    const p = new DOMParser().parseFromString("<input value=d>", "text/html").querySelector("input");
+    p.value = "y"; p.type = "hidden";
+    return [show(i), show(p)];
+  });
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>
