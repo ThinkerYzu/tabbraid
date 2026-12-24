@@ -745,11 +745,22 @@ class Service(unittest.TestCase):
                     self.send_header("Cache-Control", "no-store")
                 super().end_headers()
 
+            def do_GET(handler):
+                if not handler.path.startswith("/slow?"):
+                    return super().do_GET()
+                slow.append(handler.path.partition("?")[2])
+                time.sleep(0.5)
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/html")
+                handler.end_headers()
+                handler.wfile.write(b"<!doctype html><title>slow</title><p>slow</p>")
+
             def do_POST(handler):
                 posted.append((handler.path, handler.headers["Content-Type"], handler.rfile.read(int(handler.headers["Content-Length"]))))
                 handler.do_GET()
 
         self.posted = posted = []   # (path, content type, body) of each form posted
+        self.slow = slow = []       # the queries of /slow, which answers after half a second
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(site)))
         for name, text in FIXTURES.items():
             (site / name).write_text(text.replace("@PORT@", str(self.server.server_port)))
@@ -2604,6 +2615,39 @@ class Injected(Actions):
         step("owner", False, lambda name: self.click_element("link"), ["owner", None, False, False, False])
         step("driver", False, driver("#press"), ["driver", None, False, False, False, True])
         step("press", False, lambda name: self.click_element("press"), ["press", None, False, False, False, True, True])
+
+    def test_form_submitted_again(self):
+        """A form's submission in a later task, while its last one loads in a frame, is dropped, as in
+        Firefox (GAPS B481): a frame of this origin, and one of another site, whose document runs in a
+        runtime of its own. One made after the load goes, and so does one after the target was changed
+        and set back. (A frame of this site at another origin: the page waits for its document, so
+        nothing is submitted meanwhile.)"""
+        info = self.open("form.html")
+        for name, action in (("near", "/slow"), ("far", self.base.replace("localhost", "127.0.0.1") + "slow")):
+            self.value(info, """([name, action]) => {
+                document.body.insertAdjacentHTML('beforeend', `<iframe id="${name}" name="${name}"></iframe><form id="f-${name}" action="${action}" target="${name}"><input name="n"></form>`);
+                const f = document.getElementById('f-' + name);
+                let loaded;
+                document.getElementById(name).addEventListener('load', () => { if (loaded) loaded(); });
+                const submit = v => { f.elements.n.value = name + v; f.submit(); };
+                const sleep = ms => new Promise(r => setTimeout(r, ms));
+                window.done = false;
+                (async () => {
+                    let load = new Promise(r => { loaded = r; });
+                    submit(1); await sleep(150); submit(2); await load; await sleep(50);
+                    load = new Promise(r => { loaded = r; });
+                    submit(3); await sleep(150); f.target = 'x'; f.target = name; submit(4); await load; await sleep(50);
+                    // (in the load event itself)
+                    load = new Promise(r => { loaded = () => { loaded = r; submit(6); }; });
+                    submit(5); await load;
+                    window.done = true;
+                })();
+            }""", "start-" + name, [name, action])
+            for i in range(150):
+                if self.value(info, "() => done", f"done-{name}-{i}")["value"]:
+                    break
+                time.sleep(0.1)
+            self.assertEqual([q for q in self.slow if q.startswith("n=" + name)], [f"n={name}{k}" for k in (1, 3, 4, 5, 6)], name)
 
     def test_image_button_point(self):
         """An image button submits where it was clicked, from its content box: a driver's click, the

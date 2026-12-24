@@ -1,0 +1,159 @@
+<!doctype html>
+<!-- A form submitted again after its last submission, against release Firefox:
+     bench/compare_bridge.py form-resubmit (GAPS B481). The last submission of a task wins; one made in
+     a later task, while the last one loads in its target, is dropped. Each case has a form and two
+     frames, a and b; the form targets a. The log says which documents loaded, and with what. Up to 14
+     cases run at once. Loaded from ws_echo.py, whose /frame answers (DOC_CASES). -->
+<html><head><meta charset="utf-8"><title>form-resubmit</title></head><body><p>form resubmit</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.body.appendChild(document.createElement("div"));
+  const cases = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // `controls`: the form's HTML beside its field n; `run(c)`: submits. In c: form, n (the field), first
+  // (the form's first other control), box (the case's element), frames, submit(value), to(target) sets
+  // the form's target, loaded(n) waits for n documents, note(text)
+  const add = (title, controls, run, action = "/frame") => {
+    const id = "c" + cases.length, box = document.createElement("div");
+    box.innerHTML = `<iframe name="${id}a"></iframe><iframe name="${id}b"></iframe><form action="${action}" target="${id}a"><input name="n" value="0">${controls}</form>`;
+    here.appendChild(box);
+    const form = box.querySelector("form"), notes = [];
+    const c = { title, box, form, notes, id, n: form.elements[0], first: form.querySelectorAll("input, button")[1], frames: [...box.querySelectorAll("iframe")], got: { a: [], b: [] },
+                to(target) { form.target = id + target; },
+                submit(value) { c.n.value = value; form.submit(); },
+                async loaded(n) { while (c.got.a.length + c.got.b.length < n) await sleep(20); await sleep(100); },
+                note(text) { notes.push(text); } };
+    cases.push(c);
+    c.run = async () => { try { await run(c); } catch (e) { c.note("threw " + e.name); } };
+  };
+  const on = (el, type, f, o) => el.addEventListener(type, f, o);
+  const BUTTON = '<button name="s" value="B">go</button>', SLOW = '<input type="hidden" name="slow" value="500">';
+  const post = c => { c.form.method = "post"; };
+
+  // `change(c)` runs 150 ms after the first submission, the second one follows at once
+  const later = (title, controls, change, action) => add("later: " + title, SLOW + controls, async c => {
+    if (title === "ancestor removed") { c.wrap = c.box.appendChild(document.createElement("div")); c.wrap.appendChild(document.createElement("p")).appendChild(c.form); }
+    if (title === "host removed") { c.host = c.box.appendChild(document.createElement("div")); c.host.attachShadow({ mode: "open" }).appendChild(c.form); }
+    if (title.endsWith("post")) c.form.method = "post";
+    c.submit("1"); await sleep(150); await change(c); c.submit("2"); }, action);
+
+  // one submission in the other
+  for (const [name, set] of [["get", () => {}], ["post", post]]) {
+    add(name + ": submit() in requestSubmit(button)", BUTTON, c => { set(c); on(c.form, "submit", () => c.submit("1")); on(c.form, "formdata", () => c.note("formdata")); c.form.requestSubmit(c.first); });
+    add(name + ": submit() in requestSubmit(button), canceled", BUTTON, c => { set(c); on(c.form, "submit", e => { c.submit("1"); e.preventDefault(); }); c.form.requestSubmit(c.first); });
+    add(name + ": submit() twice", "", c => { set(c); c.submit("1"); c.submit("2"); });
+  }
+  add("submit() in requestSubmit(), other value after", BUTTON, c => { on(c.form, "submit", () => { c.submit("1"); c.n.value = "2"; }); c.form.requestSubmit(); });
+  add("submit() in requestSubmit(), other target after", BUTTON, c => { on(c.form, "submit", () => { c.submit("1"); c.to("b"); }); c.form.requestSubmit(c.first); });
+  add("submit() in a click", BUTTON, c => { on(c.first, "click", () => c.submit("1")); c.first.click(); });
+  add("submit() in a click's submit event", BUTTON, c => { on(c.form, "submit", () => c.submit("1")); c.first.click(); });
+  add("submit() in a dispatched submit event", "", c => { on(c.form, "submit", () => c.submit("1")); c.form.dispatchEvent(new Event("submit", { cancelable: true })); });
+  add("submit() in formdata", "", c => { on(c.form, "formdata", () => { c.note("formdata"); c.submit("1"); }); c.submit("0"); });
+
+  // one after the other
+  add("submit(), requestSubmit(button)", BUTTON, c => { on(c.form, "submit", () => c.note("submit")); on(c.form, "formdata", () => c.note("formdata")); c.submit("1"); c.form.requestSubmit(c.first); });
+  add("requestSubmit(button), submit()", BUTTON, c => { c.form.requestSubmit(c.first); c.submit("1"); });
+  add("two clicks", BUTTON, c => { c.first.click(); c.n.value = "2"; c.first.click(); });
+  add("submit(), a click", BUTTON, c => { c.submit("1"); c.n.value = "2"; c.first.click(); });
+  add("submit(), a click whose listener submits, canceled", BUTTON, c => { c.submit("1"); on(c.first, "click", e => { c.submit("2"); e.preventDefault(); }); c.first.click(); });
+  add("two dispatched events", "", c => { c.form.dispatchEvent(new Event("submit")); c.n.value = "2"; c.form.dispatchEvent(new Event("submit")); });
+  add("two buttons", BUTTON + '<button name="t" value="T">t</button>', c => { c.form.requestSubmit(c.first); c.form.requestSubmit(c.form.elements[2]); });
+  add("formtarget of the second", BUTTON, c => { c.first.setAttribute("formtarget", c.id + "b"); c.submit("1"); c.form.requestSubmit(c.first); });
+  add("formtarget of the first", BUTTON, c => { c.first.setAttribute("formtarget", c.id + "b"); c.form.requestSubmit(c.first); c.submit("2"); });
+  add("three, the third to b", "", c => { c.submit("1"); c.submit("2"); c.to("b"); c.submit("3"); });
+
+  // while the answer is awaited, and after it
+  add("in a microtask", SLOW, async c => { c.submit("1"); await null; c.submit("2"); });
+  add("in a task", SLOW, async c => { c.submit("1"); await sleep(0); c.submit("2"); });
+  add("200 ms later", SLOW, async c => { c.submit("1"); await sleep(200); c.submit("2"); });
+  add("200 ms later, post", "", async c => { post(c); c.submit("1"); await sleep(200); c.submit("2"); }, "/frame?slow=500");
+  add("after the load", "", async c => { c.submit("1"); await c.loaded(1); c.submit("2"); });
+  add("after the load, twice", "", async c => { c.submit("1"); await c.loaded(1); c.submit("2"); c.submit("3"); });
+  add("after the load, post", "", async c => { post(c); c.submit("1"); await c.loaded(1); c.submit("2"); });
+  add("in the load event", "", c => { let n = 0; on(c.frames[0], "load", () => { if (++n < 3) c.submit("in " + n); }); c.submit("1"); });
+  add("after a 204", '<input type="hidden" name="status" value="204">', async c => { c.submit("1"); await sleep(1500); c.first.remove(); c.submit("2"); });
+
+  // what makes Firefox forget the first one, which then ends: in a task while the answer is awaited.
+  later("nothing", "", () => {});
+  later("target set to the same", "", c => { c.form.target = c.form.target; });
+  later("action set to the same", "", c => { c.form.setAttribute("action", c.form.getAttribute("action")); });
+  later("target there and back", "", c => { c.to("b"); c.to("a"); });
+  later("target set, 100 ms before", "", async c => { c.to("a"); await sleep(100); });
+  later("target attribute node", "", c => { c.form.getAttributeNode("target").value = c.id + "a"; });
+  later("action removed and set", "", c => { c.form.removeAttribute("action"); c.form.setAttribute("action", "/frame"); });
+  later("target in a namespace", "", c => { c.form.setAttributeNS("urn:x", "x:target", "t"); });
+  later("method set", "", c => { c.form.method = "post"; });
+  later("class set, reset()", "", c => { c.form.className = "x"; const v = c.first.value; c.form.reset(); c.first.value = v; });
+  later("to b", "", c => { c.to("b"); });
+  later("form removed", "", c => { c.form.remove(); c.box.appendChild(c.form); });
+  later("form moved", "", c => { c.box.prepend(c.form); });
+  later("ancestor removed", "", c => { const d = c.wrap; d.remove(); c.box.appendChild(d); });
+  later("siblings removed", "<b></b>", c => { c.box.appendChild(document.createElement("i")).remove(); c.form.querySelector("b").remove(); });
+  later("host removed", "", c => { const h = c.host; h.remove(); c.box.appendChild(h); });
+  later("requestSubmit()", "", async c => { on(c.form, "submit", () => c.note("submit")); on(c.form, "formdata", () => c.note("formdata")); c.form.requestSubmit(); await null; });
+  later("a click", BUTTON, c => { c.form.querySelector("button").click(); });
+  later("submit() in a canceled click", BUTTON, c => { const b = c.form.querySelector("button"); on(b, "click", e => { c.submit("in"); e.preventDefault(); }); b.click(); });
+  later("a dispatched submit event", "", c => { c.form.dispatchEvent(new Event("submit")); });
+  later("formtarget", BUTTON, c => { const b = c.form.querySelector("button"); b.setAttribute("formtarget", c.id + "b"); c.form.requestSubmit(b); });
+  add("target set at once, the second later", SLOW, async c => { c.submit("1"); c.form.target = c.form.target; await sleep(150); c.submit("2"); });
+  add("target there and back at once, the second later", SLOW, async c => { c.submit("1"); c.to("b"); c.to("a"); await sleep(150); c.submit("2"); });
+  add("form removed at once, the second later", SLOW, async c => { c.submit("1"); c.form.remove(); c.box.appendChild(c.form); await sleep(150); c.submit("2"); });
+
+  // the target's own navigations, in a task while the answer is awaited
+  const another = (c, value) => { const f = c.form.cloneNode(true); c.box.appendChild(f); f.elements[0].value = value; f.submit(); };
+  later("another form", "", c => another(c, "other"));
+  later("another form, 100 ms before", "", async c => { another(c, "other"); await sleep(100); });
+  later("src set, 100 ms before", "", async c => { c.frames[0].src = "/frame?src&slow=300"; await sleep(100); });
+  later("src set", "", c => { c.frames[0].src = "/frame?src"; });
+  later("a link", '<a href="/frame?link">x</a>', c => { const a = c.form.querySelector("a"); a.target = c.form.target; a.click(); });
+  later("location set", "", c => { c.frames[0].contentWindow.location.href = "/frame?location"; });
+  later("location set, 100 ms before", "", async c => { c.frames[0].contentWindow.location.href = "/frame?location&slow=300"; await sleep(100); });
+  later("the fragment set", "", c => { c.frames[0].contentWindow.location.hash = "x"; });
+  later("the frame's stop(), 100 ms before", "", async c => { c.frames[0].contentWindow.stop(); await sleep(100); });
+  later("frame removed, another of its name", "", c => { c.frames[0].remove(); c.frames[1].contentWindow.name = c.id + "a"; c.frames[1].name = c.id + "a"; });
+  later("frame moved", "", async c => { c.box.appendChild(c.frames[0]); await sleep(50); });
+  add("another form, in one task", "", c => { c.submit("1"); another(c, "2"); c.submit("3"); });
+
+  // other targets and actions
+  const data = "data:text/html,<script>top.postMessage({ request: { method: 'data', query: location.search || new URL(location).search, body: '' }, name: window.name }, '*')<" + "/script>";
+  add("data: twice", "", c => { c.form.action = data; c.submit("1"); c.submit("2"); });
+  add("data: later", "", async c => { c.form.action = data; c.submit("1"); await c.loaded(1); c.submit("2"); });
+  add("javascript: twice", "", async c => { window.ran = 0; c.form.removeAttribute("target"); c.form.action = "javascript:void(top.ran++)"; c.submit("1"); await sleep(100); c.submit("2"); await sleep(400); c.note("ran " + window.ran); });
+  // (the form of the frame it submits)
+  const own = (title, submits) => add("own window: " + title, "", async c => {
+    const d = c.frames[0].contentDocument;
+    d.body.innerHTML = '<form action="/frame"><input name="n"><input name="slow" value="500"></form>';
+    const f = d.querySelector("form");
+    await submits(c, v => { f.elements[0].value = v; f.submit(); });
+  });
+  own("twice", (c, submit) => { submit("1"); submit("2"); });
+  own("later", async (c, submit) => { submit("1"); await sleep(150); submit("2"); });
+  own("later, _self", async (c, submit) => { c.frames[0].contentDocument.querySelector("form").target = "_self"; submit("1"); await sleep(150); submit("2"); });
+  own("later, by its name", async (c, submit) => { c.frames[0].contentDocument.querySelector("form").target = c.id + "a"; submit("1"); await sleep(150); submit("2"); });
+  own("later, a base target", async (c, submit) => { c.frames[0].contentDocument.head.innerHTML = '<base target="_self">'; submit("1"); await sleep(150); submit("2"); });
+  own("later, to b", async (c, submit) => { const f = c.frames[0].contentDocument.querySelector("form"); f.target = c.id + "b"; submit("1"); await sleep(150); submit("2"); });
+  own("location set, later", async (c, submit) => { submit("1"); await sleep(150); c.frames[0].contentWindow.location.href = "/frame?location"; submit("2"); });
+
+  await new Promise(r => (document.readyState === "complete" ? r() : addEventListener("load", r)));
+  // (idle: polls since the last document, as the runtime's tasks wait while it fetches one)
+  let idle = 0;
+  addEventListener("message", e => {
+    if (!e.data || !e.data.request) return;
+    idle = 0;
+    for (const c of cases) if (e.data.name.startsWith(c.id) && e.data.name.length === c.id.length + 1)
+      c.got[e.data.name.at(-1)].push(`${e.data.request.method} ?${e.data.request.query} ${e.data.request.body}`.trim());
+  });
+  for (let i = 0; i < cases.length; i += 14) {
+    const batch = cases.slice(i, i + 14), runs = Promise.all(batch.map(c => c.run()));
+    const loading = () => batch.some(c => !c.title.startsWith("javascript:") && !c.got.a.length && !c.got.b.length);
+    for (let k = 0; loading() && k < 100; k++) await sleep(100);
+    await Promise.race([runs, sleep(5000)]);
+    for (idle = 0; idle < 9; idle++) await sleep(100);
+  }
+  for (const c of cases)
+    log.push(`${c.title}: a: ${c.got.a.join(" | ") || "-"}; b: ${c.got.b.join(" | ") || "-"}${c.notes.length ? "; " + c.notes.join(", ") : ""}`);
+  log.push("page " + location.pathname);
+  log.push("done");
+})();
+</script></body></html>

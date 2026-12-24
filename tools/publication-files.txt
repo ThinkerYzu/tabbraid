@@ -1625,6 +1625,7 @@ bench/bridge-cases/text-reuse.firefox.json
 bench/bridge-cases/form-data.html
 bench/bridge-cases/form-double-submit.html
 bench/bridge-cases/submit-event.html
+bench/bridge-cases/form-resubmit.html
 bench/bridge-cases/form-encoding.html
 bench/bridge-cases/form-in-table-child.html
 bench/bridge-cases/form-in-table.html

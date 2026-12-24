@@ -9345,9 +9345,13 @@
     // (`opts.initiator`, with the frame element, `opts.frame`; B462)
     if (isFrameWindow) {
       if (opts.frame) opts.frame.mrt.frameReplaced(opts.frame.el);
+      // (the window's Location ends a submission that loads here at once, a link or form when its load starts)
+      if (opts.location || opts.replace || opts.reload) endOwnSubmission();
+      const submission = opts.submission && opts.submission();
       navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload,
-        request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts)) : undefined };
+        request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
       if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
+      if (submission) global.__mrt.queueTask(submission.settle);
       return;
     }
     // another document: only the HTTP viewer's driver loads one; elsewhere (the bridge tab, a
@@ -9370,7 +9374,8 @@
   const navigationInitiator = opts => ({ ctx: bridgeContext, origin: global.origin, referrer: opts.noReferrer ? "" : referrerURL(),
     referrerPolicy: opts.referrerPolicy || "", metaReferrer: docMetaReferrer() });
   // what a frame's document request carries besides its URL (loadFrame's `request`)
-  const frameRequest = (opts, initiator) => ({ method: opts.method || "GET", body: opts.body ?? null, bodyBase64: opts.bodyBase64,
+  // (`submission`: the form's record of it, beginSubmission, for this runtime only)
+  const frameRequest = (opts, initiator, submission) => ({ submission, method: opts.method || "GET", body: opts.body ?? null, bodyBase64: opts.bodyBase64,
     headers: opts.contentType ? [["content-type", opts.contentType]] : [], user: !!opts.user || navigation.input > 0, initiator });
   // The frame a target name means for this window, or null: Gecko's
   // WindowGlobalChild::FindBrowsingContextWithName, first below this window, then each ancestor and
@@ -9413,15 +9418,24 @@
     const unblock = el ? mrt.blockOnload("frame " + url.href) : null;
     if (window) {
       window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, user: !!opts.user || navigation.input > 0,
-        initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
+        submission: opts.submission, initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
       if (unblock) global.__mrt.queueTask(unblock);
     } else {
       mrt.frameReplaced(el);
+      const submission = opts.submission && opts.submission();
       global.__mrt.queueTask(() => {
         if (!el.isConnected) { unblock(); return; }
-        mrt.loadFrame(el, null, url.href, unblock, frameRequest(opts, initiator));
+        mrt.loadFrame(el, null, url.href, unblock, frameRequest(opts, initiator, submission));
       });
+      if (submission) global.__mrt.queueTask(submission.settle);
     }
+  }
+  // Ends the submission this frame's window is loading, if its element is of this runtime
+  function endOwnSubmission() {
+    try {
+      const el = __mrtWindows(3), mrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
+      if (mrt) mrt.frameSubmission(el);
+    } catch (e) {}
   }
   if (!isWorker) global.__mrt.navigateByName = (url, opts) => navigateTo(url, objectAssign({}, opts));
   // A navigation of this window that a script of another origin asked for, through its cross-origin
@@ -10134,6 +10148,53 @@
     for (const c of bad) c.dispatchEvent(trustEvent(new Event("invalid", { cancelable: true })));
     return bad;
   }
+  // The last submission of each form that a frame loads, until its answer comes (Gecko's mTargetContext
+  // and mCurrentLoadId; GAPS B481): while it loads (from the task that starts the load), the form
+  // submits nothing else, to any target. So the last submission of one task wins, and one of a later
+  // task is dropped. The frame's window ends it when another navigation takes its place (frameSubmission).
+  // The form forgets it when its action or target gets another value or it leaves its tree
+  // (HTMLFormElement::BeforeSetAttr and UnbindFromTree's ForgetCurrentSubmission), which an observer
+  // of this file's own sees; it is disconnected when the submission ends.
+  const formSubmissions = new WeakMap();
+  const OwnMutationObserver = isWorker ? null : global.MutationObserver;
+  const { observe: observeNode, disconnect: disconnectObserver, takeRecords: takeObserved } = isWorker ? {} : OwnMutationObserver.prototype;
+  const nodeParent = isWorker ? null : objectGetOwnPropertyDescriptor(Node.prototype, "parentNode").get;
+  function beginSubmission(form) {
+    const before = formSubmissions.get(form);
+    if (before) before.end();
+    const values = { __proto__: null, action: readAttribute(form, "action"), target: readAttribute(form, "target") };
+    const path = [];
+    for (let node = form; node; node = reflectApply(nodeParent, node, []) || (node.nodeType === 11 ? node.host : null)) path.push(node);
+    // (a value set to what it was is no change, as in Element::SetAttr)
+    const forgets = m => (m.type === "attributes" ? m.oldValue !== values[m.attributeName] || readAttribute(form, m.attributeName) !== values[m.attributeName]
+      : arrayFrom(m.removedNodes).some(n => path.includes(n)));
+    const look = records => { if (records.some(forgets)) submission.end(); };
+    const observer = new OwnMutationObserver(look);
+    let ended = false;
+    const submission = {
+      loading: false,
+      start() { submission.loading = !ended; },
+      end() {
+        ended = true;
+        submission.loading = false;
+        reflectApply(disconnectObserver, observer, []);
+        if (formSubmissions.get(form) === submission) formSubmissions.delete(form);
+      },
+      // (after the task that would have started it: canceled, or another took its place)
+      settle() { if (!submission.loading) submission.end(); },
+      look() { look(reflectApply(takeObserved, observer, [])); },
+    };
+    reflectApply(observeNode, observer, [form, { attributes: true, attributeOldValue: true, attributeFilter: ["action", "target"] }]);
+    for (const node of path.slice(1)) reflectApply(observeNode, observer, [node, { childList: true }]);
+    formSubmissions.set(form, submission);
+    return submission;
+  }
+  // Whether the form's last submission still loads (HTMLFormElement::IsSubmitting)
+  function isSubmitting(form) {
+    const submission = formSubmissions.get(form);
+    if (submission) submission.look();
+    return !!submission && submission.loading;
+  }
   // Form submission (HTMLFormElement::SubmitSubmission): `request` is requestSubmit's path (validity,
   // then the submit event, trusted however the submission started: HTMLFormElement::MaybeSubmit),
   // else form.submit()'s or a submit event that was not canceled
@@ -10157,7 +10218,7 @@
       if (!form.isConnected) return;
     }
     // (a frame's window submits too: navigateTo has its frame element load the result, B427)
-    if (isWorker) return;
+    if (isWorker || isSubmitting(form)) return;
     // (before the action is looked at, whatever its scheme and the method: BuildSubmission)
     const encoding = submitEncoding(form), entries = entryList(form, submitter, encoding);
     if (!form.isConnected) return;
@@ -10180,7 +10241,9 @@
     const held = heldForms.get(form);
     const submit = go => { if (held) held.submission = go; else go(); };
     const rel = (readAttribute(form, "rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
-    const common = { target, sourceNode: form, user, form: true, noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
+    // (with no target, Gecko does not know the browsing context at the end of SubmitSubmission, so nothing is dropped)
+    const common = { target, sourceNode: form, user, form: true, submission: target === "" ? undefined : () => beginSubmission(form),
+      noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
     // (a javascript: action runs its script, with no entries: HTML's "navigate to the action URL")
     if (url.protocol === "javascript:") return submit(() => navigateTo(url.href, common));
     // (a data: action in a frame: a GET puts the entries in its query, a POST loads it as it is; the
@@ -12376,7 +12439,9 @@
   });
 
   // HTMLDivElement and the others are native interfaces since session 38 (glue/html_interfaces.h)
-  for (const m of ["blur", "print", "alert", "stop", "moveTo", "resizeTo"]) define(global, m, () => {});
+  for (const m of ["blur", "print", "alert", "moveTo", "resizeTo"]) define(global, m, () => {});
+  // (a frame's load goes on, but a submission it loads no longer holds back its form's next one: GAPS B481)
+  define(global, "stop", () => { if (isFrameWindow) endOwnSubmission(); });
   // window.status: Gecko keeps the string and shows nothing (nsGlobalWindowInner::SetStatus);
   // guardGlobal makes it an accessor over windowValues
   define(global, "status", "");
@@ -15968,9 +16033,26 @@
   }
   const framePolicy = el => ({ referrerPolicy: (readAttribute(el, "referrerpolicy") || "").toLowerCase(), metaReferrer: docMetaReferrer() });
   const loadFrameDocument = global.__mrt.loadFrame;
+  // The submission each frame element loads (beginSubmission's record). A new one, or none for
+  // another navigation, ends the one before
+  const frameSubmissions = new WeakMap();
+  const frameSubmission = global.__mrt.frameSubmission = (el, submission) => {
+    const before = frameSubmissions.get(el);
+    if (before && before !== submission) before.end();
+    if (!submission) { frameSubmissions.delete(el); return; }
+    frameSubmissions.set(el, submission);
+    submission.start();
+  };
   // `request`: what a link's or form's navigation of the frame sends (navigateTo's frameRequest):
-  // method, body, headers, and the window it comes from; none for the frame element's own src
-  global.__mrt.loadFrame = (el, html, url, unblock = () => {}, request) => {
+  // method, body, headers, the window it comes from, and a form's record of it; none for the frame
+  // element's own src
+  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request) => {
+    let submission, unblock = loaded;
+    if (request) ({ submission, ...request } = request);
+    frameSubmission(el, submission);
+    // (at the answer; at the latest when the load ends)
+    const answered = () => { if (submission) submission.end(); };
+    if (submission) unblock = () => { answered(); loaded(); };
     // a new document for the element: its document in another runtime, and any not yet opened, are
     // gone, as Firefox's frame navigation replaces the browsing context's document (B253)
     replaceCrossOriginFrame(el);
@@ -15979,7 +16061,7 @@
       try { abs = resolve(url, pageURL.href); } catch (e) { unblock(); return; }
       // a data: URL: a window of an opaque origin in this runtime (Firefox loads a data: frame in its
       // creator's process)
-      if (/^data:/i.test(abs)) { openDataFrame(el, abs, unblock); return; }
+      if (/^data:/i.test(abs)) { answered(); openDataFrame(el, abs, unblock); return; }
       // (a submission's or link's own referrer policy, not the frame element's)
       // (a reload asks the server, with the frame element's policy)
       const sent = !request ? {} : request.reload ? { cache: "reload" } : { ...request, referrerPolicy: request.initiator.referrerPolicy };
@@ -15987,7 +16069,7 @@
         // of this runtime's site: a window in this runtime, as Firefox keeps a site's frames in one
         // process (SPEC decision 19); of another site: a runtime of its own
         const site = siteOf(abs);
-        if (site !== null && site === siteOf(shared.rootURL)) openSameSiteFrame(el, abs, unblock, sent);
+        if (site !== null && site === siteOf(shared.rootURL)) openSameSiteFrame(el, abs, unblock, sent, answered);
         else {
           // its size comes from this window's next layout, in the refresh tick (nsSubDocumentFrame's
           // reflow sends a remote frame its dimensions, BrowserParent::UpdateDimensions); its load
@@ -16001,7 +16083,7 @@
             // prelude.js's scheduler instead, and the parent's load no longer waits for it)
             // (the scripted policy, task 85de4, decides here too, with the frame's geometry)
             if ((global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) && global.__mrt.frameHiddenHold(el, abs)) { unblock(); return; }
-            openCrossOriginFrame(el, abs, unblock, time, sent);
+            openCrossOriginFrame(el, abs, unblock, time, sent, answered);
           });
         }
         return;
@@ -16013,8 +16095,9 @@
         r = bridge("fetch", { url: abs, method: "GET", navigate: true, frame: true, ...framePolicy(el), bytes: true, ...sent,
           headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"], ...arrayFrom(sent.headers || [])] });
       } catch (e) { unblock(); return; }
+      if (submission) afterNetwork(r, answered);
       // (no content: the frame's document stays)
-      if (request && (r.status === 204 || r.status === 205)) { unblock(); return; }
+      if (request && (r.status === 204 || r.status === 205)) { loaded(); return; }
       // the document keeps the fragment it was asked for, which Response.url never has (Gecko's
       // HttpBaseChannel::PropagateReferenceIfNeeded, across redirects too; GAPS D71)
       let docURL = r.url || abs;
@@ -16374,12 +16457,14 @@
     const v = __mrtViewport(el);
     return v ? { width: v[0], height: v[1] } : { width: 0, height: 0 };
   }
-  function openSameSiteFrame(el, url, unblock, sent) {
+  function openSameSiteFrame(el, url, unblock, sent, answered) {
     // (the size of its context's <iframe> in the bridge tab; the window's own comes from the layout)
     const width = parseInt(readAttribute(el, "width"), 10) || 300, height = parseInt(readAttribute(el, "height"), 10) || 150;
     let r;
     try { r = bridge("frameContext", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL }); } catch (e) { unblock(); return; }
     if (!r || r.loaded === false) { unblock(); return; }
+    // (the page's clock stood still meanwhile: to its scripts the answer took no time)
+    answered();
     const before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
     const body = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body;
@@ -16719,6 +16804,9 @@
   const frameContent = { __proto__: null, window: undefined, document: undefined };
   // the unblocking of this window's load for each cross-origin frame still loading, by the driver's id
   const crossFrameUnblocks = new Map();
+  // the end of the form submission each of them loads (loadFrame's `answered`): at the frame's first
+  // message or its load, which say that its document runs
+  const crossFrameAnswers = new Map();
   // each frame element's count of document loads and of navigations by its name (GAPS B462), so that
   // an open queued for the refresh tick, or a document still fetched, is dropped when the element
   // took another meanwhile
@@ -16741,6 +16829,7 @@
     try { bridge("frameClose", { to: id }); } catch (e) {}
     const unblock = crossFrameUnblocks.get(id);
     crossFrameUnblocks.delete(id);
+    crossFrameAnswers.delete(id);
     if (unblock) unblock();
   }
   // (task 64af4) for the checkpoint writer: this window's frames whose documents run in other
@@ -16788,7 +16877,7 @@
     // context is discarded (nsFrameLoader::Destroy from UnbindFromTree), so the runtime of its
     // cross-origin document ends as a replaced one does, an open still queued is dropped, and a
     // deferred navigation (prelude.js's frameDetached) is discarded
-    frameRemoved(el) { global.__mrt.frameDetached(el); replaceCrossOriginFrame(el); },
+    frameRemoved(el) { global.__mrt.frameDetached(el); global.__mrt.frameSubmission(el); replaceCrossOriginFrame(el); },
     // (the C++ layer's CloseWindow) this window is gone, a removed frame's or a navigated one's: the
     // cross-origin frames it opened go with it
     windowClosed() {
@@ -16802,7 +16891,7 @@
       for (const el of [...crossFrames.values()]) replaceCrossOriginFrame(el);
     },
   });
-  function openCrossOriginFrame(el, url, unblock, time, sent) {
+  function openCrossOriginFrame(el, url, unblock, time, sent, answered) {
     const { width, height } = frameSize(el);
     // the driver could not fetch its document (Firefox would show an error page; GAPS B57), or
     // Firefox did not load it (tracking protection refused it): the frame keeps its initial
@@ -16822,6 +16911,7 @@
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);
     crossFrameUnblocks.set(r.id, unblock);
+    crossFrameAnswers.set(r.id, answered);
     crossFrameOf.set(el, r.id);
     // its WindowProxy forwards to the frame's runtime (B260)
     if (__mrtWindows(16, el, crossOriginWindow(r.id))) crossOriginFaces.set(r.id, __mrtWindows(0, el));
@@ -16848,6 +16938,9 @@
   function deliverFrameMessage(m) {
     // (a frame of another runtime set this window's location: its frame's top, GAPS B443)
     if (m.kind === "navigate") { global.__mrt.navigateFromElsewhere(m.url, m.referrer, m.replace, m.activated); return; }
+    const answered = crossFrameAnswers.get(m.from);
+    crossFrameAnswers.delete(m.from);
+    if (answered) answered();
     if (m.kind === "load" || m.kind === "gone") {
       const el = crossFrames.get(m.from);
       if (el && m.kind === "load") el.dispatchEvent(trustEvent(new Event("load")));

@@ -3539,6 +3539,8 @@
   // frame's docshell blocks it when its load starts, nsDocShell); loadFrame is handed the unblocking.
   function startFrameNavigation(el, nav, trigger, base) {
     const initial = trigger === "insert";
+    // (bridge.js) a form's submission still loading in it ends now, not when this load starts
+    if (!initial && nav.kind !== "none") global.__mrt.frameSubmission(el);
     if (nav.kind === "srcdoc" || nav.kind === "url") {
       const unblock = global.__mrt.blockOnload(nav.label);
       const html = nav.kind === "srcdoc" ? nav.html : null;
