@@ -2567,6 +2567,44 @@ class Injected(Actions):
         self.value(info, "() => { const f = document.getElementById('twice'); f.target = 'a'; f.elements.n.value = 'plain'; f.submit(); }", "plain")
         step("plain", False, lambda name: None, ["plain", "enter-click"])
 
+    def test_dispatched_submit_event(self):
+        """A submit event the page dispatches at a form submits it, once, unless it is canceled; a
+        driver's click and the owner's, whose submit events are trusted, still submit once (task 66033)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', `<iframe name="a"></iframe><iframe name="b"></iframe>
+                <form id="sent" action="/second.html"><input name="n"><button id="press">go</button></form><div id="link">send</div>`);
+            const f = document.getElementById('sent');
+            window.events = [];
+            window.start = (step, cancel) => { window.cancel = cancel; f.target = 'a'; f.elements.n.value = step; };
+            f.addEventListener('submit', e => {
+                events.push(e.isTrusted);
+                if (window.cancel) e.preventDefault();
+            });
+            // (the listener after it points the form at b: a second submission would load there)
+            document.getElementById('link').addEventListener('click', () => {
+                f.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                f.target = 'b';
+            });
+            window.shown = () => ['a', 'b'].map(n => new URLSearchParams(frames[n].location.search).get('n')).concat(events);
+        }""", "form")
+        def step(name, cancel, act, expected):
+            self.value(info, "([name, cancel]) => start(name, cancel)", "start-" + name, [name, cancel])
+            act(name)
+            for i in range(100):
+                shown = self.value(info, "() => shown()", f"shown-{name}-{i}")["value"]
+                if shown == expected:
+                    break
+                time.sleep(0.1)
+            time.sleep(0.5)     # (a second submission would come now)
+            self.assertEqual(self.value(info, "() => shown()", f"end-{name}")["value"], expected, name)
+        driver = lambda target: lambda name: self.done(info, "page.click", name, target={"selector": target})
+        step("event", False, driver("#link"), ["event", None, False])
+        step("canceled", True, driver("#link"), ["event", None, False, False])
+        step("owner", False, lambda name: self.click_element("link"), ["owner", None, False, False, False])
+        step("driver", False, driver("#press"), ["driver", None, False, False, False, True])
+        step("press", False, lambda name: self.click_element("press"), ["press", None, False, False, False, True, True])
+
     def test_image_button_point(self):
         """An image button submits where it was clicked, from its content box: a driver's click, the
         owner's, and Enter, which keeps the last click's point (task 3149d; Firefox 162 gives these

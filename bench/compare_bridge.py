@@ -274,6 +274,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   form-double-submit  form.submit() in a listener of a click that submits the form too (GAPS B468): one submission
                 is made, the click's, or the listener's last one when the click or its submit event is canceled;
                 which controls' clicks do this, clicks in clicks, and forms and buttons that move
+  submit-event  a submit event the page dispatches at a form (GAPS B480): it submits the form unless it is canceled;
+                which events do, the submitter, form.submit() in its listeners, and submit events and clicks
+                in one another
   frame-identity  a frame's WindowProxy across navigations (GAPS B260): a contentWindow saved before a frame
                 moves between a same-origin document and a cross-origin one (its own runtime) is still its
                 contentWindow and frames[i], reaches its current document and has that origin's access rules
@@ -327,7 +330,7 @@ URL_SUFFIXES = {"form-target": "?ws2={ws2}", "character-sets": "?other={other}",
 
 
 # a case whose document needs response headers: served by ws_echo.py's /doc/ with <case>.html.headers
-DOC_CASES = ("beacon-body", "form-target", "form-double-submit", "form-data", "form-encoding", "fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
+DOC_CASES = ("beacon-body", "form-target", "form-double-submit", "submit-event", "form-data", "form-encoding", "fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
 
 
 # a case loaded from another host than localhost (permissions-profile: a subdomain of a subdomain,
@@ -374,7 +377,7 @@ CASE_PROFILES = {"permissions-profile": PERMISSIONS_PROFILE}
 
 # environment for the runtime's side of a case (class-strings: no missing-API log, whose proxies sit
 # in the prototype chains the case walks; form-target: requests as navigations, which a tab's fetch is not)
-CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}, "form-double-submit": {"API_PROCESS": "all"}, "form-data": {"API_PROCESS": "all"}, "beacon-body": {"API_PROCESS": "all"}, "form-encoding": {"API_PROCESS": "all"}}
+CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}, "form-double-submit": {"API_PROCESS": "all"}, "submit-event": {"API_PROCESS": "all"}, "form-data": {"API_PROCESS": "all"}, "beacon-body": {"API_PROCESS": "all"}, "form-encoding": {"API_PROCESS": "all"}}
 
 # a case whose profile Firefox makes by running a page (<case>-seed.html) on a fresh one: what that page
 # stores (idb-profile: IndexedDB databases) is then in each side's copy

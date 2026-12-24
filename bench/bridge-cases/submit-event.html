@@ -1,0 +1,151 @@
+<!doctype html>
+<!-- A form that a submit event the page dispatches submits, against release Firefox:
+     bench/compare_bridge.py submit-event (GAPS B480). Each case has a form and two frames, a and b;
+     the form targets a. The log says which frames loaded, and with what. All cases run at once.
+     Loaded from ws_echo.py, whose /frame answers (DOC_CASES). -->
+<html><head><meta charset="utf-8"><title>submit-event</title></head><body><p>submit event</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const cases = [];
+  // `controls`: the form's HTML beside its field n; `run(c)`: sets the listeners and clicks. In c: form,
+  // n (the field), first (the form's first other control), box (the case's element), to(target, value),
+  // submit(target, value) and note(text)
+  const add = (title, controls, run) => {
+    const id = "c" + cases.length, box = document.createElement("div");
+    box.innerHTML = `<iframe name="${id}a"></iframe><iframe name="${id}b"></iframe><form action="/frame" target="${id}a"><input name="n" value="0">${controls}</form>`;
+    here.appendChild(box);
+    const form = box.querySelector("form"), notes = [];
+    const c = { title, box, form, notes, n: form.elements[0], first: form.querySelectorAll("input, button")[1], frames: [...box.querySelectorAll("iframe")],
+                to(target, value) { form.target = id + target; c.n.value = value; },
+                submit(target, value) { c.to(target, value); form.submit(); },
+                note(text) { notes.push(text); } };
+    cases.push(c);
+    c.run = () => { try { run(c); } catch (e) { c.note("threw " + e.name); } };
+  };
+  const on = (el, type, f) => el.addEventListener(type, f);
+  const event = (init = {}) => new Event("submit", { bubbles: true, cancelable: true, ...init });
+  const send = (c, e = event(), target = c.form) => { const r = target.dispatchEvent(e); c.note(`returned ${r}`); return r; };
+  // a listener's submission to b, then the form as the event's own finds it: to a
+  const twice = c => { c.submit("b", "1"); c.to("a", "2"); };
+  const BUTTON = '<button name="s" value="B">go</button>';
+
+  // the event
+  add("Event", "", c => send(c));
+  add("not bubbling", "", c => send(c, event({ bubbles: false })));
+  add("not cancelable, preventDefault", "", c => { on(c.form, "submit", e => e.preventDefault()); send(c, event({ cancelable: false })); });
+  add("canceled", "", c => { on(c.form, "submit", e => e.preventDefault()); send(c); });
+  add("canceled above", "", c => { on(c.box, "submit", e => e.preventDefault()); send(c); });
+  add("onsubmit returns false", "", c => { c.form.onsubmit = () => false; send(c); });
+  add("returnValue false", "", c => { on(c.form, "submit", e => { e.returnValue = false; }); send(c); });
+  add("canceled before", "", c => { const e = event(); e.preventDefault(); send(c, e); });
+  add("propagation stopped", "", c => { on(c.form, "submit", e => e.stopImmediatePropagation()); send(c); });
+  add("propagation stopped above", "", c => { c.box.addEventListener("submit", e => e.stopPropagation(), true); send(c); });
+  add("listener throws", "", c => { addEventListener("error", e => e.preventDefault(), { once: true }); on(c.form, "submit", () => { throw new Error("x"); }); send(c); });
+  add("CustomEvent", "", c => send(c, new CustomEvent("submit", { bubbles: true, cancelable: true })));
+  add("subclass", "", c => send(c, new (class extends Event {})("submit", { cancelable: true })));
+  add("createEvent", "", c => { const e = document.createEvent("Event"); e.initEvent("submit", true, true); send(c, e); });
+  add("createEvent HTMLEvents", "", c => { const e = document.createEvent("HTMLEvents"); e.initEvent("submit", true, true); send(c, e); });
+  add("createEvent UIEvents", "", c => { const e = document.createEvent("UIEvents"); e.initUIEvent("submit", true, true, window, 0); send(c, e); });
+  for (const name of ["SubmitEvent", "MessageEvent", "ProgressEvent", "FormDataEvent", "ToggleEvent", "UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "InputEvent", "CompositionEvent", "WheelEvent", "AnimationEvent", "TransitionEvent", "DragEvent"])
+    add(name, "", c => send(c, new window[name]("submit", { bubbles: true, cancelable: true, formData: new FormData() })));
+  add("initEvent again", "", c => { const e = new Event("x"); e.initEvent("submit", true, true); send(c, e); });
+  add("type Submit", "", c => send(c, new Event("Submit", { bubbles: true, cancelable: true })));
+  add("isTrusted", "", c => { on(c.form, "submit", e => c.note(`${e.isTrusted} ${e.eventPhase} ${e.target === c.form}`)); send(c); });
+  add("a trusted event again", BUTTON, c => { let kept; on(c.form, "submit", e => { if (!kept) { kept = e; e.preventDefault(); } }); c.form.requestSubmit(); c.note("" + kept.isTrusted); send(c, kept); });
+  add("a trusted event again, not canceled", BUTTON, c => { let kept; on(c.form, "submit", e => { kept = e; }); c.form.requestSubmit(); c.to("b", "2"); send(c, kept); c.note("" + kept.isTrusted); });
+  add("one event twice", "", c => { const e = event(); send(c, e); c.to("b", "2"); send(c, e); });
+  add("two events", "", c => { send(c); c.to("a", "2"); send(c); });
+
+  // the submitter
+  const by = submitter => new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter });
+  add("submitter", BUTTON, c => send(c, by(c.first)));
+  add("submitter with formtarget", BUTTON, c => { c.first.setAttribute("formtarget", c.form.target.slice(0, -1) + "b"); c.first.setAttribute("formaction", "/frame?x"); c.first.setAttribute("formmethod", "post"); send(c, by(c.first)); });
+  add("submitter of another form", BUTTON, c => { const b = document.createElement("button"); b.name = "o"; b.value = "O"; send(c, by(b)); });
+  add("plain button as submitter", '<button type="button" name="p" value="P">p</button>', c => send(c, by(c.first)));
+  add("submitter property on an Event", BUTTON, c => { const e = event(); e.submitter = c.first; send(c, e); });
+
+  // the target
+  add("at a control", BUTTON, c => send(c, event(), c.first));
+  add("at the box", BUTTON, c => send(c, event(), c.box));
+  add("not a form", "<div id='d'></div>", c => send(c, event(), c.form.querySelector("div")));
+  add("a form in no document", "", c => { c.form.remove(); on(c.form, "submit", () => c.note("listener")); send(c); });
+  add("removed by the listener", "", c => { on(c.form, "submit", () => c.form.remove()); send(c); });
+  add("removed after submit()", "", c => { on(c.form, "submit", () => { twice(c); c.form.remove(); }); send(c); });
+  add("in a shadow tree", "", c => { const host = c.box.appendChild(document.createElement("div")); host.attachShadow({ mode: "open" }).appendChild(c.form); on(host, "submit", () => c.note("host")); send(c); });
+  add("named dispatchEvent", '<input name="dispatchEvent" value="d">', c => { c.note("returned " + EventTarget.prototype.dispatchEvent.call(c.form, event())); });
+  add("an SVG form", "", c => { const f = document.createElementNS("http://www.w3.org/2000/svg", "form"); f.setAttribute("action", "/frame"); f.setAttribute("target", c.form.target); c.box.appendChild(f); send(c, event(), f); });
+
+  // the submission: no validity check, no second event
+  add("not valid", '<input name="r" required>', c => { on(c.form, "invalid", () => c.note("invalid")); c.form.addEventListener("invalid", () => c.note("invalid"), true); send(c); });
+  add("events", "", c => { on(c.form, "submit", () => c.note("submit")); on(c.form, "formdata", () => c.note("formdata")); send(c); });
+  add("post", "", c => { c.form.method = "post"; send(c); });
+  add("listener changes the value", "", c => { on(c.form, "submit", () => c.to("b", "7")); send(c); });
+  add("changed after", "", c => { send(c); c.to("b", "7"); });
+  add("dialog", "", c => { const d = document.createElement("dialog"); c.box.appendChild(d); d.appendChild(c.form); c.form.method = "dialog"; d.show(); send(c); });
+  add("in formdata", "", c => { on(c.form, "formdata", () => { on(c.form, "submit", () => c.note("submit")); send(c); }); c.form.submit(); });
+
+  // form.submit() in a listener is held, as in a click's
+  add("submit()", "", c => { on(c.form, "submit", () => twice(c)); send(c); });
+  add("submit(), canceled", "", c => { on(c.form, "submit", e => { twice(c); e.preventDefault(); }); send(c); });
+  add("submit() twice, canceled", "", c => { on(c.form, "submit", e => { c.submit("a", "1"); c.submit("b", "2"); c.to("a", "3"); e.preventDefault(); }); send(c); });
+  add("submit() above", "", c => { on(c.box, "submit", () => twice(c)); send(c); });
+  add("submit() then the page's", "", c => { send(c); c.submit("b", "3"); });
+  add("canceled, then submit()", "", c => { on(c.form, "submit", e => e.preventDefault()); if (!send(c)) c.submit("b", "3"); });
+  add("not canceled, then submit()", "", c => { if (send(c)) c.submit("b", "3"); });
+  add("bad action after submit()", "", c => { on(c.form, "submit", () => { c.submit("b", "1"); c.form.action = "http://["; }); send(c); });
+  add("another form's submit()", "", c => { const f = c.form.cloneNode(true); c.box.appendChild(f); on(c.form, "submit", () => { f.target = f.target.slice(0, -1) + "b"; f.submit(); }); send(c); });
+
+  // submit events and clicks in one another
+  add("an event in the event", "", c => { let n = 0; on(c.form, "submit", () => { c.note("submit " + ++n); if (n < 3) { c.to("b", "in"); send(c); c.to("a", "out"); } }); send(c); });
+  add("the same event in the event", "", c => { on(c.form, "submit", e => { try { c.form.dispatchEvent(e); } catch (x) { c.note(x.name); } }); send(c); });
+  add("a canceled event in the event", "", c => { let n = 0; on(c.form, "submit", () => { if (n++) return; const e = event(); e.preventDefault(); send(c, e); }); send(c); });
+  add("requestSubmit() in the event", "", c => { let n = 0; on(c.form, "submit", () => { c.note("submit"); if (n++) return; c.to("b", "in"); c.form.requestSubmit(); c.to("a", "out"); }); send(c); });
+  add("requestSubmit() in the event, canceled", "", c => { let n = 0; on(c.form, "submit", e => { c.note("submit"); if (n++) return; c.form.requestSubmit(); e.preventDefault(); }); send(c); });
+  add("requestSubmit() in the event, not valid", '<input name="r" required>', c => { let n = 0; c.form.addEventListener("invalid", () => c.note("invalid"), true); on(c.form, "submit", e => { if (n++) return; c.form.requestSubmit(); e.preventDefault(); }); send(c); });
+  add("an event in requestSubmit()", "", c => { let n = 0; on(c.form, "submit", () => { c.note("submit"); if (n++) return; c.to("b", "in"); send(c); c.to("a", "out"); }); c.form.requestSubmit(); });
+  add("requestSubmit() in requestSubmit()", "", c => { let n = 0; on(c.form, "submit", () => { c.note("submit"); if (n++) return; c.to("b", "in"); c.form.requestSubmit(); c.to("a", "out"); }); c.form.requestSubmit(); });
+  add("requestSubmit() in requestSubmit(), canceled", "", c => { let n = 0; on(c.form, "submit", e => { c.note("submit"); if (n++) return; c.form.requestSubmit(); e.preventDefault(); }); c.form.requestSubmit(); });
+  add("another form's event in the event", "", c => { const f = c.form.cloneNode(true); c.box.appendChild(f); f.target = f.target.slice(0, -1) + "b"; on(c.form, "submit", () => send(c, event(), f)); send(c); });
+  add("a click in the event", BUTTON, c => { let n = 0; on(c.form, "submit", () => { c.note("submit"); if (n++) return; c.to("b", "in"); c.first.click(); c.to("a", "out"); }); send(c); });
+  add("submit() and a click in the event", BUTTON, c => { on(c.first, "click", e => e.preventDefault()); on(c.form, "submit", () => { c.submit("b", "1"); c.first.click(); c.to("a", "2"); }); send(c); });
+  add("the event in a click", BUTTON, c => { let n = 0; on(c.form, "submit", () => c.note("submit " + ++n)); on(c.first, "click", () => { c.to("b", "in"); send(c); c.to("a", "out"); }); c.first.click(); });
+  add("the event in a canceled click", BUTTON, c => { on(c.first, "click", e => { e.preventDefault(); c.to("b", "in"); send(c); c.to("a", "out"); }); c.first.click(); });
+  add("submit(), then the canceled event, in a click", BUTTON, c => { on(c.form, "submit", e => { if (!e.isTrusted) e.preventDefault(); }); on(c.first, "click", () => { c.submit("b", "1"); send(c); c.to("a", "2"); }); c.first.click(); });
+  add("an event after the event", "", c => { let n = 0; on(c.form, "submit", e => { if (!n++) e.preventDefault(); }); send(c); c.to("b", "2"); send(c); });
+
+  // a script's way: Event at a form whose own listener cancels it and submits later
+  add("ajax", "", c => { on(c.form, "submit", e => { e.preventDefault(); setTimeout(() => c.submit("b", "later")); }); send(c); });
+  add("javascript: action", "", c => { window.ran = 0; c.form.removeAttribute("target"); c.form.action = "javascript:void(top.ran++)"; send(c); setTimeout(() => c.note("ran " + window.ran), 500); });
+
+  // the form of a frame's window
+  const inner = document.createElement("iframe");
+  here.appendChild(inner);
+  add("a frame's form, the frame's event", "", c => { inner.contentDocument.body.appendChild(c.form); send(c, new inner.contentWindow.Event("submit", { bubbles: true, cancelable: true })); });
+  add("a frame's form, this window's event", "", c => { inner.contentDocument.body.appendChild(c.form); send(c); });
+  add("this window's form, a frame's event", "", c => { send(c, new inner.contentWindow.Event("submit", { bubbles: true, cancelable: true })); });
+
+  await new Promise(r => (document.readyState === "complete" ? r() : addEventListener("load", r)));
+  let last = 0;
+  addEventListener("message", () => { last = performance.now(); });
+  // (a frame's load by its message: Firefox and the runtime differ in nothing else that is logged)
+  const got = new Map();
+  addEventListener("message", e => {
+    if (!e.data || !e.data.request) return;
+    for (const c of cases) c.frames.forEach((f, i) => {
+      if (f.name === e.data.name) (got.get(f) || got.set(f, []).get(f)).push(`${e.data.request.method} ?${e.data.request.query} ${e.data.request.body}`.trim());
+    });
+  });
+  last = performance.now();
+  for (const c of cases) c.run();
+  while (performance.now() - last < 2000) await new Promise(r => setTimeout(r, 100));
+  for (const c of cases) {
+    const shown = c.frames.map((f, i) => "ab"[i] + ": " + (got.has(f) ? got.get(f).join(" | ") : "-"));
+    log.push(`${c.title}: ${shown.join("; ")}${c.notes.length ? "; " + c.notes.join(", ") : ""}`);
+  }
+  log.push("page " + location.pathname);
+  log.push("done");
+})();
+</script></body></html>

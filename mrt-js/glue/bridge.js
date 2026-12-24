@@ -9678,7 +9678,8 @@
   // From the click's dispatch until its activation is over, a submission of the form is built at once
   // but not navigated: the form keeps the last one, which is made when the click ends. So a listener's
   // form.submit() is dropped when the click then submits the form, and is made when the click or its
-  // submit event is canceled. As in Gecko, the controls are a submit <button> and an <input> of any
+  // submit event is canceled. A submit event the page dispatches at the form holds them too
+  // (dispatchSubmit). As in Gecko, the controls are a submit <button> and an <input> of any
   // type but radio, and the end of a click inside the click ends the hold for both.
   const heldForms = new WeakMap();  // form -> { submission }: the navigation it keeps, or null
   const submitClicks = new WeakMap();  // click event -> the form it holds
@@ -9715,6 +9716,10 @@
     const form = submitClicks.get(e);
     if (!form) return;
     submitClicks.delete(e);
+    releaseForm(form);
+  }
+  // Ends the hold of `form`'s submissions, and makes the one it keeps
+  function releaseForm(form) {
     const held = heldForms.get(form);
     heldForms.delete(form);
     // (a form taken out of the document since submits nothing: SubmitSubmission)
@@ -9973,10 +9978,39 @@
     if (!activatesForm(activation)) endSubmitClick(event);
     return result;
   }
+  // The forms a submit event is being dispatched at (Gecko's mGeneratingSubmit), and whether it is trusted
+  const submitEvents = new WeakMap();
+  // Whether Gecko takes `event` for a submit event (eFormSubmit): by its type, but not when its class has
+  // an event struct of its own, as a UIEvent's
+  const isSubmitEvent = event => event !== null && typeof event === "object" && event.type === "submit" && implementsInterface(event, "Event") &&
+    !["UIEvent", "AnimationEvent", "TransitionEvent", "ClipboardEvent"].some(name => implementsInterface(event, name));
+  // A submit event dispatched at a form (HTMLFormElement::GetEventTargetParent and PostHandleEvent;
+  // GAPS B480). One the page dispatched submits the form unless it is canceled, with no validity check
+  // and no second event, as Gecko's dom.forms.submit.trusted_event_only is false (bug 1370630; not in
+  // HTML). The form's submissions are held meanwhile, as in a click. A trusted one (the owner's, from
+  // the tab) is submitted by the code that fired it. In a listener of a form's submit event, another
+  // one at that form reaches no listener and submits nothing.
+  function dispatchSubmit(form, event) {
+    // (an event that is being dispatched throws)
+    if (event.eventPhase !== 0) return ownDispatch.call(form, event);
+    if (submitEvents.has(form)) return !event.defaultPrevented;
+    const trusted = events.trustedDispatch(event);
+    submitEvents.set(form, trusted);
+    if (!trusted && !heldForms.has(form)) heldForms.set(form, { submission: null });
+    try {
+      const result = ownDispatch.call(form, event);
+      if (!trusted && !event.defaultPrevented) submitForm(form, implementsInterface(event, "SubmitEvent") ? event.submitter : null, { request: false, user: false });
+      return result;
+    } finally {
+      submitEvents.delete(form);
+      if (!trusted) releaseForm(form);
+    }
+  }
   // A click the page dispatched (untrusted) is activated after its dispatch, as Gecko's PostHandleEvent
   // follows a link or submits a form for it (WPT Event-dispatch-click); trusted ones are activated by
   // the code that fired them.
   if (!isWorker) define(EventTarget.prototype, "dispatchEvent", { dispatchEvent(event) {
+    if (isSubmitEvent(event) && implementsInterface(this, "HTMLFormElement")) return dispatchSubmit(this, event);
     const result = clickDispatch.call(this, event);
     if (clickOutcome.has(event) && event.isTrusted !== true) activate(this == null ? global : this, event, false, true);
     return result;
@@ -10109,9 +10143,16 @@
     if (!form.isConnected || constructingForms.has(form)) return;
     const attr = (name, formName) => (submitter && hasAttribute(submitter, formName) ? readAttribute(submitter, formName) : readAttribute(form, name));
     if (request) {
+      // (requestSubmit() or a click in a listener of the submit event it fired: nothing, not even invalid events)
+      if (submitEvents.get(form) === true) return;
       const novalidate = hasAttribute(form, "novalidate") || (submitter && hasAttribute(submitter, "formnovalidate"));
       if (!novalidate && invalidControls(form).length) return;
-      if (!form.dispatchEvent(trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter })))) return;
+      // (in a listener of a submit event the page dispatched, this one is not fired)
+      if (submitEvents.has(form)) return;
+      submitEvents.set(form, true);
+      try {
+        if (!reflectApply(ownDispatch, form, [trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))])) return;
+      } finally { submitEvents.delete(form); }
       // (its listeners may have taken the form out of the document)
       if (!form.isConnected) return;
     }
