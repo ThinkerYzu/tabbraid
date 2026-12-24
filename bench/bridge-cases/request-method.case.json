@@ -1,0 +1,6 @@
+{
+  "about": "a Request's method and the body a GET or HEAD cannot have (GAPS B513), in the page and in a worker: methods kept, normalized and refused, no-cors, what a refusal leaves of the given Request, fetch",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

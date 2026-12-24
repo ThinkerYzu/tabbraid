@@ -1679,6 +1679,62 @@
   function requestBaseURL() {
     return isWorker ? pageURL.href : documentBase();
   }
+  const invalidMethod = (member, method) => new TypeError(`${member}: Invalid request method ${method}.`);
+  // The method a Request gets for init's `method` (FetchUtil::GetValidRequestMethod), or a TypeError in
+  // `member`'s name: six methods are put in upper case, any other HTTP token stays as the page wrote it
+  // ("patch"), and CONNECT, TRACE, TRACK and what is no token are refused.
+  function requestMethod(value, member) {
+    const method = `${value}`, upper = method.toUpperCase();
+    // (Web IDL's ByteString)
+    for (let i = 0; i < method.length; i++) {
+      const code = method.charCodeAt(i);
+      if (code > 255) throw new TypeError(`${member}: Cannot convert 'method' member of RequestInit to ByteString because the character at index ${i} has value ${code} which is greater than 255.`);
+    }
+    // (the message takes the bytes as a C string of UTF-8)
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method) || ["CONNECT", "TRACE", "TRACK"].includes(upper))
+      throw invalidMethod(member, utf8OfByteString(method.replace(/\0[^]*$/, "")));
+    return ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper) ? upper : method;
+  }
+  // The internal request that `new Request(input, init)` or `fetch(input, init)` makes, with the checks
+  // of Gecko's Request::Constructor in its order. `member` names the caller in the errors. A given
+  // Request whose body is taken is then used; a call that throws leaves it as it was.
+  function newRequestState(input, init, member) {
+    const inputReq = requestStateOf(input);
+    const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
+    // init's body, or else (also for null) the input Request's, which this one then takes
+    const initBody = init.body == null ? null : bufferChecks(init.body, `${member}: 'body' member of RequestInit`);
+    const taken = initBody === null ? inputReq : null;
+    if (taken && taken.bodyUsed) throw bodyConsumed(member);
+    const url = inputReq ? inputReq.url : resolve(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL());
+    const mode = from("mode", "cors"), cache = from("cache", "default");
+    // (MSG_ONLY_IF_CACHED_WITHOUT_SAME_ORIGIN)
+    if (cache === "only-if-cached" && mode !== "same-origin")
+      throw new TypeError(`${member}: Request mode '${mode}' was used, but request cache mode 'only-if-cached' can only be used with request mode 'same-origin'.`);
+    const given = init.method, method = given !== undefined ? requestMethod(given, member) : inputReq ? inputReq.method : "GET";
+    if (mode === "no-cors" && !["GET", "HEAD", "POST"].includes(method)) throw invalidMethod(member, method);
+    const headers = new Headers(init.headers || (inputReq ? inputReq.headers : undefined));
+    let body = taken ? taken.body : initBody;
+    if (body !== null && (method === "GET" || method === "HEAD")) throw new TypeError(`${member}: HEAD or GET Request cannot have a body.`);
+    const form = formDataBody(body);
+    if (form) {
+      body = form.bytes;
+      if (!headers.has("content-type")) headers.set("content-type", form.contentType);
+    }
+    // (a taken body had its type set when its own Request was made, and the page may have deleted it)
+    if (!taken) setBlobContentType(headers, body);
+    const request = {
+      url, method, headers, body, bodyUsed: false,
+      credentials: from("credentials", "same-origin"),
+      mode, cache,
+      redirect: from("redirect", "follow"),
+      referrerPolicy: from("referrerPolicy", ""),
+      keepalive: !!from("keepalive", false),
+    };
+    // a blob: URL's revoked flag, taken when it is parsed (BlobURLProtocolHandler::CreateNewURI)
+    if (isBlobURL(url)) request.blobLive = inputReq ? inputReq.blobLive : __mrtBlobURL(3, url);
+    if (taken && taken.body !== null) { taken.body = null; taken.bodyUsed = true; }
+    return request;
+  }
   // The request lives in a private field, as Gecko's Request holds an InternalRequest; the
   // attributes are getters on the prototype over it. Request::Constructor and FetchRequest take
   // an input Request's internal request, never its JS properties: YouTube's ad-blocker check
@@ -1695,38 +1751,7 @@
     }
     constructor(input, init = {}) {
       brand(this, Request);
-      const inputReq = input instanceof Request ? input.#request : null;
-      const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
-      // init's body, or else (also for null) the input Request's, which this one then takes
-      const initBody = init.body == null ? null : bufferChecks(init.body, "Request constructor: 'body' member of RequestInit");
-      const taken = initBody === null ? inputReq : null;
-      if (taken && taken.bodyUsed) throw bodyConsumed("Request constructor");
-      this.#request = {
-        url: inputReq ? inputReq.url : resolve(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL()),
-        method: (init.method || (inputReq ? inputReq.method : "GET")).toUpperCase(),
-        headers: new Headers(init.headers || (inputReq ? inputReq.headers : undefined)),
-        body: taken ? taken.body : initBody,
-        bodyUsed: false,
-        credentials: from("credentials", "same-origin"),
-        mode: from("mode", "cors"),
-        cache: from("cache", "default"),
-        redirect: from("redirect", "follow"),
-        referrerPolicy: from("referrerPolicy", ""),
-        keepalive: !!from("keepalive", false),
-      };
-      // Request's constructor (MSG_ONLY_IF_CACHED_WITHOUT_SAME_ORIGIN)
-      if (this.#request.cache === "only-if-cached" && this.#request.mode !== "same-origin")
-        throw new TypeError(`Request constructor: Request mode '${this.#request.mode}' was used, but request cache mode 'only-if-cached' can only be used with request mode 'same-origin'.`);
-      const form = formDataBody(this.#request.body);
-      if (form) {
-        this.#request.body = form.bytes;
-        if (!this.#request.headers.has("content-type")) this.#request.headers.set("content-type", form.contentType);
-      }
-      // (a taken body had its type set when its own Request was made, and the page may have deleted it)
-      if (!taken) setBlobContentType(this.#request.headers, this.#request.body);
-      // a blob: URL's revoked flag, taken when it is parsed (BlobURLProtocolHandler::CreateNewURI)
-      if (isBlobURL(this.#request.url)) this.#request.blobLive = inputReq ? inputReq.blobLive : __mrtBlobURL(3, this.#request.url);
-      if (taken && taken.body !== null) { taken.body = null; taken.bodyUsed = true; }
+      this.#request = newRequestState(input, init, "Request constructor");
     }
     get url() { return this.#request.url; }
     get method() { return this.#request.method; }
@@ -1841,10 +1866,7 @@
   }
   function fetch(input, init = {}) {
     try {
-      // (the Request below would refuse it too, in its own name)
-      const given = requestStateOf(input);
-      if (given && given.bodyUsed && init?.body == null) throw bodyConsumed(`${isWorker ? "WorkerGlobalScope" : "Window"}.fetch`);
-      const req = internalRequest(new Request(input, init));
+      const req = newRequestState(input, init, `${isWorker ? "WorkerGlobalScope" : "Window"}.fetch`);
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
         if (!r) throw new TypeError("NetworkError when attempting to fetch resource.");
