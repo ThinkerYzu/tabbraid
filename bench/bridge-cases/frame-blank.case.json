@@ -1,0 +1,3 @@
+{
+  "about": "a frame navigated to about:blank (GAPS B258): a cross-origin, a same-origin and an initial about:blank one get a new about:blank document of the page's origin and a load event"
+}

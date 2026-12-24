@@ -1,0 +1,7 @@
+{
+  "about": "form.submit() in a listener of a click that submits the form too (GAPS B468): one submission is made, the click's, or the listener's last one when the click or its submit event is canceled; which controls' clicks do this, clicks in clicks, and forms and buttons that move",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

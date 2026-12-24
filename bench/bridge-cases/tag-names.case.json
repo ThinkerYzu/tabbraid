@@ -1,0 +1,3 @@
+{
+  "about": "getElementsByTagName by qualified name (GAPS B233, task 90edc): names that are not CSS type selectors ('yt:player', YouTube's iframe API) never throw, HTML names lowercased, others exact"
+}

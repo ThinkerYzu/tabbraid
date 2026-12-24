@@ -105,7 +105,7 @@ DONE_IFACES |= {"Selection"}
 # 8c: the receiver checks and names find native members by the function's flags
 # (__mrtIsNativeFunction), not a per-window WeakSet of them; dispatchEvent checks its receiver natively.
 # 8d: the WebDriver input block (bridge.js, made only with env.testDriver) is the piece `webdriver`.
-# 8e: prelude.js has pieces too (glue/prelude_pieces.txt); the streams group's maker is the piece `streams`.
+# 8e: prelude.js has pieces too; the streams group's maker is the piece `streams`.
 # 8f: the animations and Trusted Types groups' makers are the pieces `animations` and `trusted-types`.
 # 8g: the scheduler's interfaces are a lazy group whose maker is the piece `scheduler`.
 # 8h: SubtleCrypto and CryptoKey (secure contexts) are a lazy group, the piece `subtle-crypto`; crypto.subtle makes it.
@@ -653,7 +653,7 @@ def main():
         summary[w][str(dest)][impl] = n
 
     sources = {f: hashlib.sha256((GLUE / f).read_bytes()).hexdigest() for f in
-               ["prelude.js", "bridge.js", "mrt_js.cpp", "pieces.txt"] + list(GENERATED)}
+               ["prelude.js", "bridge.js", "mrt_js.cpp"] + list(GENERATED)}
     result = {
         "stages": STAGES, "core_groups": CORE, "generated_inputs": GENERATED, "source_sha256": sources,
         "assembled_lines": {f: t.count("\n") + 1 for f, (t, _) in files.items()},

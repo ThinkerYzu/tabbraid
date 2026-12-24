@@ -1,0 +1,3 @@
+{
+  "about": "innerText and outerText (Gecko's GetInnerText over the frames, GAPS B15): whitespace, visibility, blocks and <p>, <br>, tables, form controls, not rendered, the setters"
+}

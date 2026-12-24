@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds realsite for a phone (aarch64 Android, task 6da8): target/aarch64-linux-android/release/realsite,
 # which runs next to obj-js-android's libmozjs. Needs SpiderMonkey built for Android first
-# (a SpiderMonkey Android build) and the NDK mach bootstraps (r29).
+# (a SpiderMonkey Android build) and the NDK mach bootstraps (r29), and in $JS the object directory of a
+# SpiderMonkey for this machine, on which the build finds the parameters of bridge.js's pieces.
 set -e
 export MRT_ENGINE_SOURCE=1
 cd "$(dirname "$0")/.."

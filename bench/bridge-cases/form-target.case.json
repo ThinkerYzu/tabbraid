@@ -1,0 +1,9 @@
+{
+  "about": "links and forms whose target names a frame (GAPS B462): GET and POST and its encodings, a submit button's formtarget, <base target>, renamed, nested, sibling and still loading frames, frames of the site and of another site, redirects, referrers, and a frame's own POST",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 30
+}

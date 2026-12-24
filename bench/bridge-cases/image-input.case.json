@@ -1,0 +1,4 @@
+{
+  "about": "image buttons (GAPS B486): their size while loading, loaded, broken and without a src, with sizes and attributes; width and height; when a load starts and which event ends it, for src, type and insertion; a copy, a shadow tree, a frame, a click's coordinates",
+  "probe_every": 12
+}

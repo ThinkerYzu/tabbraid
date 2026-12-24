@@ -1,0 +1,3 @@
+{
+  "about": "getComputedStyle outside the flat tree (GAPS B499): a host's child in no slot, a slot's unused fallback content, what is in them, as slots come and go, animated, and the children of elements Firefox gives a shadow tree of its own (video, textarea, text and date inputs)"
+}

@@ -36,12 +36,13 @@ pub fn engine(root: &Path) -> Engine {
             "set MRT_SDK_DIR to the pinned SDK (see docs/build.md); maintainers may explicitly select MRT_ENGINE_SOURCE=1 and MRT_JS_OBJDIR");
     let obj = PathBuf::from(std::env::var_os("MRT_JS_OBJDIR").or_else(|| std::env::var_os("JS"))
         .expect("MRT_ENGINE_SOURCE=1 requires MRT_JS_OBJDIR (or JS)"));
+    objdir(&obj, std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos"))
+}
+
+/// The engine built in the object directory `obj`, for macOS or for a system with .so libraries.
+pub fn objdir(obj: &Path, macos: bool) -> Engine {
     let lib = obj.join("dist/bin");
-    let suffix = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        ".dylib"
-    } else {
-        ".so"
-    };
+    let suffix = if macos { ".dylib" } else { ".so" };
     let names: Vec<_> = std::fs::read_dir(&lib).expect("read engine dist/bin").filter_map(|e| {
         let name = e.ok()?.file_name().into_string().ok()?;
         (name.starts_with("libmozjs-") && name.ends_with(suffix)).then_some(name)

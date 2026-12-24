@@ -1,0 +1,3 @@
+{
+  "about": "with require-trusted-types-for and trusted-types in a <meta> CSP: every sink, eval and Function, the default policy, violations, a frame made by script"
+}

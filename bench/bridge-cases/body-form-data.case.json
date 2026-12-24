@@ -1,0 +1,3 @@
+{
+  "about": "Response.formData() and Request.formData() (GAPS B470), in the page and in a worker: content types, the headers, boundaries and line breaks of multipart parts, URL-encoded bodies, streams"
+}

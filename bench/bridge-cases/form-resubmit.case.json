@@ -1,0 +1,8 @@
+{
+  "about": "a form submitted again (GAPS B481): the last submission of a task wins, one made while the last one loads in its target is dropped; what makes the form forget it, and other navigations of the target",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 16
+}

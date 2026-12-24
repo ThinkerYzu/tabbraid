@@ -1,0 +1,3 @@
+{
+  "about": "document.all (Gecko's HTMLAllCollection, GAPS B92): emulating undefined, also in hot loops, the sites' tests, indexed and named lookup, item(), the legacy caller, own keys"
+}

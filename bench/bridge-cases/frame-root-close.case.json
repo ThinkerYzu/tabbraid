@@ -1,0 +1,3 @@
+{
+  "about": "a navigated frame that the runtime runs as a root window of its site's runtime (GAPS B254, DESIGN G3): its timers stop with its document, as Firefox discards it"
+}

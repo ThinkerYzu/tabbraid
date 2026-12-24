@@ -1,0 +1,3 @@
+{
+  "about": "touch support as the bridge's Firefox has it: TouchEvent and the ontouch* handlers (none without a touchscreen), X's isTouchSupported, the pointer and hover queries"
+}

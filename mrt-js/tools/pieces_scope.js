@@ -1,5 +1,5 @@
-// The names each piece of bridge.js reads from the scopes around it (tools/gen_pieces.py runs this
-// on SpiderMonkey's shell: js pieces_scope.js ASSEMBLED_BRIDGE).
+// The names each piece of bridge.js or prelude.js reads from the scopes around it. The build runs this
+// (mrt-js/pieces: build.rs, scope.cpp) with the file's text, its parts in place, as the global `source`.
 //
 // A piece is the text between a "// @PIECE name" line and its "// @END name" line, inside a
 // function (its maker) somewhere in bridge.js's IIFE. The build compiles it as a function of its
@@ -11,7 +11,7 @@
 // parameter it does not use, never a wrong binding; a binding the piece names is never missed.
 // (Names in positions that are no reference, as `o.name` or `{ name: v }`, are left out.)
 //
-// What a parameter cannot carry is reported, and the generator fails on it: an assignment to one
+// What a parameter cannot carry is reported, and the build fails on it: an assignment to one
 // (the piece would change its copy, not the binding), and a `let` or `var` binding of the scopes
 // around, whose later changes the piece would not see.
 //
@@ -19,11 +19,10 @@
 // there was not passed, and the piece threw a ReferenceError). Declare what a piece shares with its
 // maker at the file's top level.
 //
-// Prints one JSON object: {pieces: [{name, line, params, errors}]}.
+// The script's value is the table: a line "name parameter..." for each piece.
 "use strict";
-const src = os.file.readFile(scriptArgs[0]);
-const lines = src.split("\n");
-const ast = Reflect.parse(src, { loc: true });
+const lines = source.split("\n");
+const ast = Reflect.parse(source, { loc: true });
 
 const markers = [];
 for (let i = 0; i < lines.length; i++) {
@@ -76,7 +75,7 @@ const children = node => {
   return out;
 };
 
-const result = [];
+const result = [], failures = [];
 for (const p of markers) {
   // the scopes from the program down to the piece's maker: each one's bindings
   const around = new Map();
@@ -105,6 +104,8 @@ for (const p of markers) {
   })({ type: "List", body: piece.filter(st => within(st, p)) });
   const params = [...named].sort();
   for (const n of params) if (around.get(n) === "let" || around.get(n) === "var") errors.push(`reads ${n}, a ${around.get(n)} binding`);
-  result.push({ name: p.name, line: p.start, params, errors });
+  result.push([p.name, ...params].join(" ") + "\n");
+  for (const e of errors) failures.push(`piece ${p.name}: ${e}`);
 }
-print(JSON.stringify({ pieces: result }));
+if (failures.length) throw new Error(failures.join("\n"));
+result.join("");

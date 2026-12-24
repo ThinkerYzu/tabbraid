@@ -1,0 +1,4 @@
+{
+  "about": "fetch and XHR (the tab's, or the API process's with API_PROCESS=all), against ws_echo.py's /h: modes, credentials, CORS and preflights, exposed headers, redirects, no-cors, CORP, referrer policies, the request headers the server saw, cookies from responses, bodies, a cross-site script",
+  "url_suffix": "?ws={ws}"
+}

@@ -1,0 +1,3 @@
+{
+  "about": "IndexedDB forwarded to Firefox (SPEC decision 12): an upgrade, values of each structured-clone type, cursors, aborts, an explicit commit, key ranges, a versionchange"
+}

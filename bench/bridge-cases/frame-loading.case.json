@@ -1,0 +1,3 @@
+{
+  "about": "when frames load (task 9bf5c, the lazy-loading baseline): parser-created frames of this origin, the site and another site, srcdoc, about:blank, a hidden frame the page calls, loading=lazy near and far; script-inserted frames; src and srcdoc changes; WindowProxy identity; frame and page load order"
+}

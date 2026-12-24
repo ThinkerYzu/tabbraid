@@ -1,0 +1,3 @@
+{
+  "about": "scrollIntoView of slotted elements (GAPS B500): the scroll containers around the slot, in open and closed shadow roots, named, manual and nested slots, fallback content, and an element in no slot"
+}

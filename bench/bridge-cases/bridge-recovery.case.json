@@ -1,0 +1,4 @@
+{
+  "about": "the bridge tab dropped and made again (SPEC decision 14): fetch and XHR with the profile's cookies, both storages, an IndexedDB database reopened, a Web Crypto key re-imported, an open WebSocket closed as by a network loss, against ws_echo.py",
+  "url_suffix": "?ws={ws}"
+}

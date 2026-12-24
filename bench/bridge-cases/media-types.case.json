@@ -1,0 +1,3 @@
+{
+  "about": "MIME/codec capability answers from the real Firefox bridge backend; standalone returns an empty support set because its HTTP viewer has no media transport"
+}

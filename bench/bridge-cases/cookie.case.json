@@ -1,0 +1,4 @@
+{
+  "about": "document.cookie (the tab's, or the API process's with API_PROCESS=cookie): attributes, paths, expiry, domains, Secure and the prefixes, HttpOnly, SameSite, Partitioned, limits, a response's cookies (ws_echo.py), eviction, a cross-site frame's partitioned cookies",
+  "url_suffix": "?ws={ws}"
+}

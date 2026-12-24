@@ -1,0 +1,3 @@
+{
+  "about": "a navigated frame whose runtime also runs other frames of its site as root windows (GAPS B257): its timers stop with its document, the other frames keep running"
+}

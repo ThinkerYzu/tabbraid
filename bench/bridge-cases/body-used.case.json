@@ -1,0 +1,6 @@
+{
+  "about": "a body is read once (GAPS B483), in the page and in a worker: bodyUsed, a second read, clone(), new Request and fetch with a used Request, Response.body, Cache Storage, compileStreaming",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

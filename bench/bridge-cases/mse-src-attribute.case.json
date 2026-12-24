@@ -1,0 +1,3 @@
+{
+  "about": "a MediaSource URL given by the src property, setAttribute and a <source> child with load(), then the attribute removed and load() (GAPS B428, task 44b3a: Facebook's Reels): sourceopen, the source's readyState and networkState, sourceclose"
+}

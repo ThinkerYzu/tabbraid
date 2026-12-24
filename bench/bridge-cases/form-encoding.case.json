@@ -1,0 +1,8 @@
+{
+  "about": "the encoding a form is submitted in (GAPS B469): accept-charset, the document's, _charset_, characters outside it, file names, the action's query",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 15
+}

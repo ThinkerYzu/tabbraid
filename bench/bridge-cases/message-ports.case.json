@@ -1,0 +1,3 @@
+{
+  "about": "MessagePorts from Gecko's dom/messagechannel (GAPS D97): holding, the clone, transfers and their errors, close(), and ports to, from and between workers and a shared worker"
+}

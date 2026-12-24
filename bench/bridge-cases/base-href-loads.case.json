@@ -1,0 +1,3 @@
+{
+  "about": "where a document with a <base href> to another directory fetches from (GAPS B440, task c6e96, Fidelity's empty portfolio page): scripts before and after the <base>, modules, import(), stylesheets, a preload, images, script-inserted ones, fetch() and a changed <base>"
+}

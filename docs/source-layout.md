@@ -11,6 +11,7 @@ The repository contains several Rust crates and a Python driver, rather than one
 | `mrt-layout/` | Frame tree, geometry, layout and display-list data translated from Firefox. | `src/layout/`, `src/driver.rs`, `layoutcount` and `layoutprof` binaries. |
 | `mrt-text/` | Font selection and text shaping, including vendored HarfBuzz. | `src/gfx/thebes/`, `shim/`, `vendor/harfbuzz/`. |
 | `mrt-js/` | SpiderMonkey embedding, DOM bindings, script loading, events, timers and runtime mirroring. | `src/bin/realsite.rs`, `src/host.rs`, `glue/`. |
+| `mrt-js/pieces/` | `bridge.js` and `prelude.js` with their parts in place, and the build step that finds the parameters of their pieces. | `build.rs`, `scope.cpp`, `src/glue.rs`. |
 | `mrt-api/` | Native network, storage, crypto, recorded environment, permissions, image and graphics services. | `src/main.rs`, `fetch.rs`, `fetch_jobs.rs`, `idb*.rs`, `webgl.rs`. |
 
 `mrt-js/glue/mrt_js.cpp` and its header form the C++ boundary to SpiderMonkey. `glue/xpath/` is Firefox's XPath and XSLT engines (`dom/xslt`), vendored with a small shim of the XPCOM types they use; see its [provenance](../mrt-js/glue/xpath/PROVENANCE.md). `prelude.js` supplies JavaScript-side interfaces and event machinery. `bridge.js` builds snapshots and updates, dispatches input, and transports calls through the driver. JavaScript DOM reflectors keep node ids; their wrapper cache is weak unless script attaches state that requires retention.

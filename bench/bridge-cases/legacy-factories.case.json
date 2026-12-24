@@ -1,0 +1,3 @@
+{
+  "about": "new Image(), new Audio() and new Option() with the page's createElement, createTextNode, setAttribute, appendChild and media src setter replaced (GAPS B447, task 4ff7c: Fidelity's Ensighten watched the runtime's beacon images): none is called, and the elements' state"
+}

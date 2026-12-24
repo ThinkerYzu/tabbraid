@@ -1,0 +1,3 @@
+{
+  "about": "-webkit-line-clamp and the legacy -webkit-box (task 1e33a, B356): clamped blocks and an inline clamp (heights, scroll heights, baselines), fixed and max heights, a nested block, and a -webkit-box's orient, flex, pack, direction, ordinal group and inline children"
+}

@@ -1,0 +1,3 @@
+{
+  "about": "custom element reactions when innerHTML and its neighbours (outerHTML, insertAdjacentHTML, setHTMLUnsafe, replaceChildren, textContent) replace custom elements (GAPS B465): the callbacks' order, the tree each one sees, and the mutation records"
+}

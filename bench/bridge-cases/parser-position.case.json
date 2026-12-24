@@ -1,0 +1,3 @@
+{
+  "about": "scripts run where the parser is (GAPS B8): what each sees of the document, in the head, the body, a table and SVG; microtasks between scripts; a linked sheet; the parser's mutation records; a custom element; deferred and external scripts"
+}

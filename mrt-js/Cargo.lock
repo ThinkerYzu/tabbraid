@@ -588,6 +588,7 @@ dependencies = [
  "libc",
  "libz-rs-sys",
  "mrt-layout",
+ "mrt-pieces",
  "mrt-style",
  "serde",
  "serde_json",
@@ -607,6 +608,10 @@ dependencies = [
  "mrt-text",
  "unicode-bidi",
 ]
+
+[[package]]
+name = "mrt-pieces"
+version = "0.1.0"
 
 [[package]]
 name = "mrt-style"

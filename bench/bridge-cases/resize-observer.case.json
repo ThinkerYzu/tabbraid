@@ -1,0 +1,3 @@
+{
+  "about": "ResizeObserver (Gecko's dom/base/ResizeObserver.cpp, GAPS B15): the first observation, the three boxes and contentRect, changes, observing again, the depth loop and its error"
+}

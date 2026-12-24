@@ -1,0 +1,4 @@
+{
+  "about": "a frame's window navigating itself to another document (GAPS B427): a form submitted in it (submit(), a submit button, requestSubmit, Facebook's 1 x 1 inner frame whose onload submits to another site), a link clicked in it, its own location to this origin, another site and about:blank: the frame element's load and the frame's new document",
+  "probe_every": 20
+}

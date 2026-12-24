@@ -1,0 +1,3 @@
+{
+  "about": "elementFromPoint and elementsFromPoint (Gecko's QueryNodesFromPoint over a display list built for event delivery, GAPS B15): painting order, clips, visibility, pointer-events, tables, generated content, frames, shadow trees"
+}

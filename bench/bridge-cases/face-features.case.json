@@ -1,0 +1,3 @@
+{
+  "about": "form-associated custom elements (GAPS B464): :state() and what it restyles, a label's click, focus(), blur() and activeElement with a shadow root that delegates focus, ElementInternals.shadowRoot"
+}

@@ -1,0 +1,8 @@
+{
+  "about": "navigator.sendBeacon's data (GAPS B472): the content type and bytes the server gets of strings, buffers, Blobs, URLSearchParams and FormData, the preflight a Blob's type needs at another origin, and the errors",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 12
+}

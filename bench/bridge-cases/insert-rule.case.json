@@ -1,0 +1,3 @@
+{
+  "about": "style sheets' CSSOM (Stylo's rules, GAPS B15): a sheet's own rules, insertRule and its errors, deleteRule, addRule, disabled, a new sheet when the owner changes, a link's and a constructed sheet, the computed style after each change"
+}

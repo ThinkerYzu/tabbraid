@@ -1,0 +1,4 @@
+{
+  "about": "localStorage and document.cookie edges (GAPS B161): lone surrogates, and storage events between the page and a same-origin frame (none to another origin of the site)",
+  "url_suffix": "?other={other}"
+}

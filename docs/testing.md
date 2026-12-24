@@ -384,6 +384,8 @@ API_PROCESS=all FIREFOX_BIN=/path/to/firefox xvfb-run -a .venv/bin/python \
   bench/compare_bridge.py history fetch-bytes compression
 ```
 
+To add a case, add `NAME.html` to `bench/bridge-cases/`, and `NAME.case.json` beside it with what the case covers (`about`) and the settings it needs, such as a URL suffix or a longer wait. The comment at the top of the script lists the settings, and `--list` prints what every case covers. Nothing in the script changes for a new case.
+
 Runtime tests require compatible binaries; they do not rebuild them automatically. Browser tests use Firefox only as the test driver and viewer. The standalone service itself still starts no Firefox or privileged bridge. A successful process exit is not sufficient for acceptance of a site flow; check its visible outcome as well.
 
 ## Automatic source setup acceptance

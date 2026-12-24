@@ -1,0 +1,6 @@
+{
+  "about": "Object.prototype.toString of the window, documents and nodes (GAPS B141, task e57cb): each interface prototype's @@toStringTag, the window's chain to Object.prototype, HTMLDocument",
+  "env": {
+    "MISSING_LOG": "0"
+  }
+}

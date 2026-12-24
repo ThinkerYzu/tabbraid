@@ -1,0 +1,8 @@
+{
+  "about": "the encoding of a URL's query (GAPS B482): what links, reflected attributes, location, history and new URL give, and what the server gets of loads, requests, workers and navigations, in documents of five encodings",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 20
+}

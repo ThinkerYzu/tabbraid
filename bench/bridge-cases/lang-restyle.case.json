@@ -1,0 +1,3 @@
+{
+  "about": ":lang() rules when lang or xml:lang changes (GAPS B501): what is under the element, at any depth and in shadow trees, up to a nearer language, and the siblings a rule reaches from it"
+}

@@ -1,0 +1,4 @@
+{
+  "about": "scrolling (Phase 5.4, task 846d): the owner's wheel turns in the tab (scroll.actions.json) and the page's scrollTo, scrollBy, scrollTop, scrollIntoView: the scroll and scrollend events, the offsets, client rectangles of a static and a fixed box, elementFromPoint, IntersectionObserver entries",
+  "interactive_seconds": 16
+}

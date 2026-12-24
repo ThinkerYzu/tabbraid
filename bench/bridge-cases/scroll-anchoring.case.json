@@ -1,0 +1,3 @@
+{
+  "about": "CSS scroll anchoring (GAPS B429, task f8bfa; Facebook's feed trims, task 247ec): removals, growth and insertions above the viewport of the document and of an element scroll container, overflow-anchor: none, an absolutely positioned anchor, a suppression trigger, a sticky box, scrollY and scrollTop right after a change, the scroll events"
+}

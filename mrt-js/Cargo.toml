@@ -10,6 +10,7 @@ build = "build.rs"
 [dependencies]
 mrt-layout = { path = "../mrt-layout" }
 mrt-style = { path = "../mrt-style" }
+mrt-pieces = { path = "pieces" }
 # Public Rust compression crates, pinned and checked against Firefox's compression fixtures.
 # custom-prefix exports the existing MOZ_Z_ C ABI configured in .cargo/config.toml.
 libz-rs-sys = { version = "=0.6.8", features = ["custom-prefix"] }

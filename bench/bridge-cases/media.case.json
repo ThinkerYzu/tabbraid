@@ -1,0 +1,5 @@
+{
+  "about": "media in the bridge tab (Phase 5.7, task 753cc): a plain src video and a MediaSource with two SourceBuffers, their metadata, appends, ranges, durations; after a click, play, pause, a seek, muting, a remove, endOfStream, playing to the end, replay, loop, a move into a new container while playing, and taking it out of the document",
+  "interactive_seconds": 36,
+  "probe_every": 16
+}

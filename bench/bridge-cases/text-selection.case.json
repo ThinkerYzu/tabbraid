@@ -1,0 +1,3 @@
+{
+  "about": "a text control's selection (GAPS B214, task 36009): selectionStart, selectionEnd and selectionDirection, setSelectionRange, select() and its focus, the caret after a value is set, the types with no text selection, the select and selectionchange events"
+}

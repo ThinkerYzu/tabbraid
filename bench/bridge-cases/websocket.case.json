@@ -1,0 +1,4 @@
+{
+  "about": "WebSocket forwarded to Firefox (GAPS B70), or the API process's with API_PROCESS=all, against ws_echo.py: states, events, checks, a refused handshake",
+  "url_suffix": "?ws={ws}"
+}

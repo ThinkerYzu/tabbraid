@@ -1,0 +1,3 @@
+{
+  "about": "Element.attributes as a live NamedNodeMap (B237, task 35b90: BotGuard types it; it was a new Array): indexed and named access, visibility, own keys, iteration, methods and errors"
+}

@@ -1,0 +1,3 @@
+{
+  "about": "an about:blank or srcdoc frame's base URL (GAPS B383, B439): its parent's, for baseURI, links and URL attributes, written, with its own <base>, nested, and in another site's frame"
+}

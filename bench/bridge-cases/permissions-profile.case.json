@@ -1,0 +1,23 @@
+{
+  "about": "navigator.permissions from a profile's permission manager (GAPS B166), from b.a.localhost with the profile below: the parent domain's entries, ports and schemes, expiry, \"Always Ask\" camera and microphone, permissions.default.* preferences, a worker",
+  "host": "b.a.localhost",
+  "profile": {
+    "perms": [
+      {"origin": "http://b.a.localhost:{page}", "type": "microphone", "action": 3, "expireType": 0, "expireTime": 0, "why": "\"Always Ask\": granted"},
+      {"origin": "http://b.a.localhost:{page}", "type": "camera", "action": 2, "expireType": 1, "expireTime": 1000, "why": "expired: the parent's"},
+      {"origin": "http://a.localhost:{page}", "type": "camera", "action": 3, "expireType": 0, "expireTime": 0},
+      {"origin": "http://a.localhost:{page}", "type": "desktop-notification", "action": 1, "expireType": 0, "expireTime": 0},
+      {"origin": "http://a.localhost:{page}", "type": "persistent-storage", "action": 1, "expireType": 0, "expireTime": 0},
+      {"origin": "http://a.localhost:{page}", "type": "midi", "action": 1, "expireType": 0, "expireTime": 0},
+      {"origin": "http://b.a.localhost:{page}", "type": "midi-sysex", "action": 2, "expireType": 0, "expireTime": 0},
+      {"origin": "http://a.localhost:1", "type": "loopback-network", "action": 2, "expireType": 0, "expireTime": 0, "why": "another port"},
+      {"origin": "https://a.localhost:{page}", "type": "local-network", "action": 2, "expireType": 0, "expireTime": 0, "why": "another scheme"}
+    ],
+    "prefs": {
+      "permissions.default.geo": 2,
+      "permissions.default.screen-wake-lock": 2,
+      "permissions.default.microphone": 2,
+      "permissions.default.local-network": 2
+    }
+  }
+}

@@ -1,0 +1,3 @@
+{
+  "about": "offsetParent and offsetLeft/Top/Width/Height (Gecko's Element::GetOffsetRect, GAPS D109): positioned ancestors, tables, transforms, wrapped inlines, shadow trees"
+}

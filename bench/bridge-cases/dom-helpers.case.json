@@ -1,0 +1,3 @@
+{
+  "about": "the runtime's table, select, cue, setHTML and title helpers with the page's createElement, createTextNode, createDocumentFragment, querySelector, setAttribute, appendChild, insertBefore, innerHTML, textContent and head replaced (GAPS B449, task c0249): none is called"
+}

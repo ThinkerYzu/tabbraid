@@ -1,0 +1,3 @@
+{
+  "about": "<select> and <option> (Gecko's HTMLSelectElement and HTMLOptionsCollection, GAPS B211): the options list, each option's text, value, label and selectedness, selectedIndex and value set by script, add, remove, length, the Option factory, valueMissing, React-DOM's updateOptions"
+}

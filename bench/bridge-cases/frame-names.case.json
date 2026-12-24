@@ -1,0 +1,3 @@
+{
+  "about": "browsing-context names: a frame's window.name from its name attribute, renames, navigation, and window[name] / frames[name] lookup, including reCAPTCHA's sibling lookup through its parent"
+}

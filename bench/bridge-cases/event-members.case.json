@@ -1,0 +1,3 @@
+{
+  "about": "Event, UIEvent, MouseEvent and KeyboardEvent members beyond the basics (B237, task 35b90: BotGuard types createEvent's MouseEvent.pageY): legacy flags, constants, page/offset/layer points"
+}

@@ -1,0 +1,7 @@
+{
+  "about": "the type of a body's blob() and of XMLHttpRequest's blobs (GAPS B484), in the page and in a worker: parameters, quotes and lists of types, the charset of a list, blob: and data: URLs, overrideMimeType",
+  "url_suffix": "?ws={ws}",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

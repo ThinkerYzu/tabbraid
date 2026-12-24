@@ -1,0 +1,5 @@
+{
+  "about": "WebSocket beyond the protocol (GAPS B163): the document's connect-src, permessage-deflate both ways and its parameters, one handshake at a time per host, delayed reconnects after a refusal",
+  "doc": true,
+  "probe_every": 14
+}

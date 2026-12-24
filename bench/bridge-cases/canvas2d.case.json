@@ -1,0 +1,3 @@
+{
+  "about": "the 2d context's API without pixels (GAPS B242: drawn by the HTTP viewer): interfaces, attribute defaults and ignored values, save/restore, the transform, the line dash, ImageData, Path2D, gradients, patterns, drawImage's and the other argument errors"
+}

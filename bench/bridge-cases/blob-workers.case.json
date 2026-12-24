@@ -1,0 +1,3 @@
+{
+  "about": "blob: URLs (Gecko's BlobURLProtocolHandler, GAPS D98): fetch and XHR of them, and classic, module and shared workers from blob: and data: URLs"
+}

@@ -1,0 +1,3 @@
+{
+  "about": "addEventListener's passive option (GAPS B145): the options' reads, primitives as capture, preventDefault in a passive listener, the default on the window, the document, the root element and the body"
+}

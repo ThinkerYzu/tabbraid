@@ -1,0 +1,3 @@
+{
+  "about": "document.createEvent over Gecko's table, initEvent, initCustomEvent, initUIEvent, initMouseEvent, the events' hierarchy, a UIEvent's view, defaultView, and the image's reflected attributes (longDesc and the others; GAPS B38, task 135a)"
+}

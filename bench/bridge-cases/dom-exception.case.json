@@ -1,0 +1,3 @@
+{
+  "about": "DOMException and QuotaExceededError, native since task 8cf71: receivers and exceptions of a frame's realm, what each window throws, a deleted or redefined window.DOMException, the constructors' errors, the structured clone and postMessage"
+}

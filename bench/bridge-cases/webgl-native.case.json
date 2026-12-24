@@ -1,0 +1,4 @@
+{
+  "about": "WebGL run in the API process (API_PROCESS=all, GAPS B169): limits, extensions, drawing, framebuffers, textures from arrays, ImageData, a WebGL canvas and images (a cross-origin one tainted), WebGL 2's vertex arrays, instancing, uniform blocks, transform feedback, integer targets, samplers, queries and syncs",
+  "url_suffix": "?other={other}"
+}

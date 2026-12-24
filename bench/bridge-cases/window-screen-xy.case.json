@@ -1,0 +1,3 @@
+{
+  "about": "window.screenX, screenY, screenLeft, screenTop (Gecko's GetScreenXY): values, aliases, getters and setters, a frame's (its top's), [Replaceable]"
+}

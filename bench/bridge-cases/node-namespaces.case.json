@@ -1,0 +1,3 @@
+{
+  "about": "Node.lookupNamespaceURI, lookupPrefix and isDefaultNamespace, Node's constants on its prototype and Node.baseURI (B237, task 35b90: BotGuard keys on typeof img.lookupNamespaceURI)"
+}

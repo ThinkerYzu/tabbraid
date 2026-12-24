@@ -1,0 +1,4 @@
+{
+  "about": "the layout of a frame's new document when the frame navigates itself and the page around it does not change (task ad430): location, a link, nested, another origin, hidden, resized",
+  "url_suffix": "?other={other}"
+}

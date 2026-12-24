@@ -1,0 +1,3 @@
+{
+  "about": "CompressionStream and DecompressionStream (Gecko's dom/compression): each format's bytes and chunks, the errors, a Response over a stream (the sites' log pings), a worker"
+}

@@ -1,0 +1,3 @@
+{
+  "about": "a frame's WindowProxy across navigations (GAPS B260): a contentWindow saved before a frame moves between a same-origin document and a cross-origin one (its own runtime) is still its contentWindow and frames[i], reaches its current document and has that origin's access rules"
+}

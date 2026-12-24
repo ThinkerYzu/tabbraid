@@ -1,0 +1,9 @@
+[package]
+name = "mrt-pieces"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+# bridge.js and prelude.js with their parts in place, and the parameters of each of their pieces, which
+# build.rs finds. A crate of its own, so that a change of those files does not compile mrt-js's C++ again.
+[dependencies]

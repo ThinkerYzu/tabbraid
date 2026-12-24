@@ -1,0 +1,4 @@
+{
+  "about": "parent walks from a frame of another origin and from an about:blank and a srcdoc frame in it up to top (GAPS B376, task ff3fd: Open Measurement's walkUpWindows), the frame of the page's site and of another site: the top a window sees and its parent's parent are one object",
+  "url_suffix": "?other={other}"
+}

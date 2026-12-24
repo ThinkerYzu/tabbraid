@@ -1,0 +1,4 @@
+{
+  "about": "unhandledrejection and rejectionhandled at the promise's own window (GAPS B335): a same-origin frame, another origin of the site, another site (with FRAMES_IN_PAGE=1, in the page's runtime)",
+  "url_suffix": "?other={other}"
+}

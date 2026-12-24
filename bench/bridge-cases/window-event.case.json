@@ -1,0 +1,3 @@
+{
+  "about": "window.event (Gecko's nsPIDOMWindowInner::SetEvent around each listener, GAPS D108): the listener's window, nested dispatch, shadow trees, frames, [Replaceable]"
+}

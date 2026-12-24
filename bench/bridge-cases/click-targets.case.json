@@ -1,0 +1,3 @@
+{
+  "about": "which element a click activates when several on its path have activation behavior (GAPS B290): every pair of WPT Event-dispatch-single-activation-behavior.html's elements, links in and around buttons and labels, a shadow tree in a submit button"
+}

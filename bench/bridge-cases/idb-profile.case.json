@@ -1,0 +1,4 @@
+{
+  "about": "IndexedDB databases already in the profile (GAPS B168): idb-profile-seed.html writes them in Firefox first; then their schemas, every stored clone type and key type, a value over the data threshold, Blobs and Files, index order, the key generators continued, an upgrade (API_PROCESS=all: with a bridge tab the page runs in that tab first and changes the databases)",
+  "seed": true
+}

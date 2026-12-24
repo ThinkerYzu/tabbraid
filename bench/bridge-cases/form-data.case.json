@@ -1,0 +1,8 @@
+{
+  "about": "a form's data (GAPS B463): fieldset.elements, new FormData(form) and the formdata event, the bytes the server gets of a binary File from a form, fetch and XMLHttpRequest, an <output> and its form's reset",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 20
+}

@@ -11,7 +11,7 @@
   window.__log = [];
   const log = (...a) => window.__log.push(a.join(" "));
   const port = location.port;
-  // the second server's port (compare_bridge.py's SECOND_PORT)
+  // the second server's port (sframes.case.json)
   const other = new URLSearchParams(location.search).get("other");
   localStorage.clear();
   localStorage.setItem("who", "page");

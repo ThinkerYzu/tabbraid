@@ -1,0 +1,3 @@
+{
+  "about": "the setters that keep an element's text node and change its data, and those that replace it (GAPS B477): of <style>, <script>, <title>, <textarea> and <output>, over several kinds of children; the mutation records, ranges, the style sheet, a script that gets its text late (GAPS B503): the getters over the same children, and document.title in HTML, SVG and XML documents"
+}

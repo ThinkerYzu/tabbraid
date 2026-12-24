@@ -1,0 +1,3 @@
+{
+  "about": "Web Locks from Gecko's dom/locks: grants, shared and exclusive, ifAvailable, steal, signal, the errors, query(), a worker's lock dropped when it is terminated, a data: worker"
+}

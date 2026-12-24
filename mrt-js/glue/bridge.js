@@ -115,7 +115,7 @@
   const { brand, implementsInterface, guardInterface, nameMembers, nameGlobal, forwardToReceiverRealm, realmMember, supersedeInterface, lazyGlobals, onHTMLInterface, nativeNodeMember, nativeReflect, lazyMember, lazyInterfaceName } = global.__mrt.brands;
   // A piece of this file made on first use (task 4c904; DESIGN "Bindings made on first use"): the
   // text between a "// @PIECE name" line and its "// @END name" line is compiled once as a function
-  // of the names of this scope it uses (glue/pieces.txt, tools/gen_pieces.py), and
+  // of the names of this scope it uses (the build finds them: mrt-js/pieces), and
   // loadPiece(name) gives this window's instance of it; the build puts the call in its place.
   const loadPiece = global.__mrtPiece;
   delete global.__mrtPiece;

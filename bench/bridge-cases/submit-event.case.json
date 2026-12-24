@@ -1,0 +1,7 @@
+{
+  "about": "a submit event the page dispatches at a form (GAPS B480): it submits the form unless it is canceled; which events do, the submitter, form.submit() in its listeners, and submit events and clicks in one another",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

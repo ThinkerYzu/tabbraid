@@ -1,0 +1,3 @@
+{
+  "about": "HTML's HTMLOrSVGElement mixin (task ff330, Outlook's Keyborg and boot): focus, blur, dataset, tabIndex, autofocus and nonce owned by HTMLElement and SVGElement, not Element; dataset on SVG and MathML elements, focus() of SVG elements, wrong-interface calls"
+}

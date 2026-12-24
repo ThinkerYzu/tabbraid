@@ -1,0 +1,4 @@
+{
+  "about": "the bridge's APIs inside a worker (W2): fetch, XHR, Blob, FileReader, FileReaderSync, crypto, IndexedDB, WebSocket, nested workers",
+  "url_suffix": "?ws={ws}"
+}

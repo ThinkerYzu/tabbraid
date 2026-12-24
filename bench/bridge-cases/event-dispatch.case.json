@@ -1,0 +1,3 @@
+{
+  "about": "dispatch as Gecko's EventDispatcher (DOM/Web IDL stage 6, task 8e05e): the dispatch and initialized flags, stop flags cleared after dispatch, relatedTarget retargeting and clearing across shadow trees, window.event for a node moved out of a shadow tree, the legacy webkit event types, initKeyboardEvent, a disconnected form, onbeforeunload's result"
+}

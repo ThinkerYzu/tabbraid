@@ -1,0 +1,3 @@
+{
+  "about": "::part() rules (GAPS B476): names, states and pseudo-elements, :host::part(), exportparts through nested trees, the cascade's order, and restyles when a part, an export, a host or a sheet changes"
+}

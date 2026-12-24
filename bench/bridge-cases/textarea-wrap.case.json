@@ -1,0 +1,3 @@
+{
+  "about": "the text a textarea with wrap=hard submits (GAPS B489): which wrap and cols values count, and where its lines break in spaces, long words, wide and combining characters, emoji and other scripts"
+}

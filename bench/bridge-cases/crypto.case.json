@@ -1,0 +1,3 @@
+{
+  "about": "Web Crypto forwarded to Firefox, keys kept in the runtime (SPEC decision 21): the bindings, the sites' algorithms, keys' attributes, export, wrap, and keys used after the bridge tab forgot them"
+}

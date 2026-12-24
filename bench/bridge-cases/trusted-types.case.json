@@ -1,0 +1,3 @@
+{
+  "about": "Trusted Types without a CSP (Gecko's dom/security/trusted-types, GAPS D110): the API, policies, the type tables, the sinks taking Trusted objects, eval, a worker"
+}

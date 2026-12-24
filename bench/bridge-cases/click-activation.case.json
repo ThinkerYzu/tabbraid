@@ -1,0 +1,3 @@
+{
+  "about": "a script's click at a checkbox, a radio or a label (GAPS B251): click() and dispatchEvent, the toggle before listeners, its undoing when cancelled, input and change, indeterminate, disabled boxes, radio groups, a label's click and focus of its control"
+}

@@ -1,0 +1,3 @@
+{
+  "about": "addEventListener's signal option (GAPS B109): its read, bad signals' errors, an aborted signal, an abort removing only its own listener, once, capture, an abort and a removal during a dispatch, AbortSignal.any, Reddit's pagehide/visibilitychange"
+}

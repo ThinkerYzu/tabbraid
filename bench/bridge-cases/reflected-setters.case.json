@@ -1,0 +1,3 @@
+{
+  "about": "the reflected-attribute setters written in JS (tabIndex, input and option defaults, URL parts, canvas and img sizes, contentEditable, SVG animated strings) and the dialog, details and setHTML attribute changes, with the page's setAttribute, setAttributeNS and removeAttribute replaced (GAPS B452, task d9c55): none is called"
+}

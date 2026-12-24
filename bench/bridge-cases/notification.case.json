@@ -1,0 +1,3 @@
+{
+  "about": "Notification (Gecko's dom/notification): the interface, the permission and requestPermission answered by Firefox, the constructor's options, the `error` event, a worker"
+}

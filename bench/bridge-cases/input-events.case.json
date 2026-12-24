@@ -1,0 +1,3 @@
+{
+  "about": "the owner's input (Phase 5.3): clicks, typing, a checkbox, a wheel turn and a link done with WebDriver actions (input-events.actions.json), in Firefox's tab and in the bridge tab, from which the runtime gets them (realsite --interactive): each event's order, interface, phase, target, fields, isTrusted, the focused element, values"
+}
