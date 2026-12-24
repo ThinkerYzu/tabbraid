@@ -2484,6 +2484,47 @@ class Injected(Actions):
             self.assertEqual(body, b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\nContent-Type: a/b\r\n\r\n' +
                              bytes((i * 7 >> (i & 3)) & 255 for i in range(200000)) + b"\r\n--" + boundary + b"--\r\n")
 
+    def test_click_submits_once(self):
+        """form.submit() in a click's listener is dropped when the click submits the form too, and made
+        when the listener cancels the click: a driver's click, the owner's, and Enter (task 6dd07)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', `<iframe name="a"></iframe><iframe name="b"></iframe>
+                <form id="twice" action="/second.html"><input id="count" name="n"><button id="press">go</button></form><input type="checkbox" id="tick" form="twice">`);
+            const f = document.getElementById('twice');
+            const submit = (target, n) => { f.target = target; f.elements.n.value = n; f.submit(); };
+            window.cancel = false;
+            document.getElementById('press').addEventListener('click', e => {
+                submit('a', window.step + '-listener');
+                f.target = 'b'; f.elements.n.value = window.step + '-click';
+                if (window.cancel) e.preventDefault();
+            });
+            document.getElementById('tick').addEventListener('click', () => { submit('a', window.step + '-first'); submit('b', window.step + '-last'); });
+            window.start = (step, cancel) => { window.step = step; window.cancel = cancel; };
+            window.shown = () => ['a', 'b'].map(n => new URLSearchParams(frames[n].location.search).get('n'));
+        }""", "form")
+        def step(name, cancel, act, expected):
+            self.value(info, "([name, cancel]) => start(name, cancel)", "start-" + name, [name, cancel])
+            act(name)
+            for i in range(100):
+                shown = self.value(info, "() => shown()", f"shown-{name}-{i}")["value"]
+                if shown == expected:
+                    break
+                time.sleep(0.1)
+            time.sleep(0.5)     # (a second submission would come now)
+            self.assertEqual(self.value(info, "() => shown()", f"end-{name}")["value"], expected, name)
+        driver = lambda target: lambda name: self.done(info, "page.click", name, target={"selector": target})
+        step("driver", False, driver("#press"), [None, "driver-click"])
+        step("driver2", True, driver("#press"), ["driver2-listener", "driver-click"])
+        step("owner", False, lambda name: self.click_element("press"), ["driver2-listener", "owner-click"])
+        step("owner2", True, lambda name: self.click_element("press"), ["owner2-listener", "owner-click"])
+        step("box", False, driver("#tick"), ["owner2-listener", "box-last"])
+        step("box2", False, lambda name: self.click_element("tick"), ["owner2-listener", "box2-last"])
+        step("enter", False, lambda name: self.done(info, "page.key", name, key="Enter", target={"selector": "#count"}), ["owner2-listener", "enter-click"])
+        # (nothing is left held)
+        self.value(info, "() => { const f = document.getElementById('twice'); f.target = 'a'; f.elements.n.value = 'plain'; f.submit(); }", "plain")
+        step("plain", False, lambda name: None, ["plain", "enter-click"])
+
     def up(self, *hosts):
         """form.html on localhost opens up.html at the first of `hosts`, which opens it at the second if
         there is one: the page's info. A host may have a port of its own. The page keeps what it hears in
@@ -2630,8 +2671,12 @@ class Injected(Actions):
 
     def click_keep(self):
         """A person's click on #keep (page.click gives no user activation)."""
+        self.click_element("keep")
+
+    def click_element(self, name):
+        """A person's click on the element whose id is `name`."""
         session, batches = self.snapshot()
-        keep, seq = self.element(batches, "keep"), batches[-1]["seq"]
+        keep, seq = self.element(batches, name), batches[-1]["seq"]
         self.api("input", {"session": session, "ack": seq, "events": []})
         self.api("input", {"session": session, "ack": seq, "events": [
             {"type": "click", "iface": "MouseEvent", "target": keep, "active": keep, "task": 1, "bubbles": True,

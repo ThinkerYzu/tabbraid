@@ -1,0 +1,133 @@
+<!doctype html>
+<!-- A form submitted by a listener of a click that submits it too, against release Firefox:
+     bench/compare_bridge.py form-double-submit (GAPS B468). Each case has a form and two frames, a and b:
+     the listener submits to a, then points the form at b. The log says which frames loaded, and with
+     what. All cases run at once. Loaded from ws_echo.py, whose /frame answers (DOC_CASES). -->
+<html><head><meta charset="utf-8"><title>form-double-submit</title></head><body><p>form double submit</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const cases = [];
+  // `controls`: the form's HTML beside its field n; `run(c)`: sets the listeners and clicks. In c: form,
+  // n (the field), first (the form's first other control), box (the case's element), to(target, value),
+  // submit(target, value) and note(text)
+  const add = (title, controls, run) => {
+    const id = "c" + cases.length, box = document.createElement("div");
+    box.innerHTML = `<iframe name="${id}a"></iframe><iframe name="${id}b"></iframe><form action="/frame" target="${id}a"><input name="n" value="0">${controls}</form>`;
+    here.appendChild(box);
+    const form = box.querySelector("form"), notes = [];
+    const c = { title, box, form, notes, n: form.elements[0], first: form.querySelectorAll("input, button")[1], frames: [...box.querySelectorAll("iframe")],
+                to(target, value) { form.target = id + target; c.n.value = value; },
+                submit(target, value) { c.to(target, value); form.submit(); },
+                note(text) { notes.push(text); } };
+    cases.push(c);
+    c.run = () => { try { run(c); } catch (e) { c.note("threw " + e.name); } };
+  };
+  // the listener's submission to a, then the form as the click finds it: to b
+  const twice = c => { c.submit("a", "1"); c.to("b", "2"); };
+  const on = (el, type, f) => el.addEventListener(type, f);
+  const SUBMIT = '<input type="submit" name="s" value="S">', BUTTON = '<button name="s" value="B">go</button>';
+
+  for (const [name, html] of [["input", SUBMIT], ["button", BUTTON], ["image", '<input type="image" name="i">']]) {
+    add(name, html, c => { on(c.first, "click", () => twice(c)); c.first.click(); });
+    add(name + " on the form", html, c => { on(c.form, "click", () => twice(c)); c.first.click(); });
+    add(name + " click canceled", html, c => { on(c.first, "click", e => { twice(c); e.preventDefault(); }); c.first.click(); });
+    add(name + " canceled above", html, c => { on(c.first, "click", () => twice(c)); on(c.box, "click", e => e.preventDefault()); c.first.click(); });
+    add(name + " return false", html, c => { c.first.onclick = () => { twice(c); return false; }; c.first.click(); });
+    add(name + " submit canceled", html, c => { on(c.first, "click", () => twice(c)); on(c.form, "submit", e => e.preventDefault()); c.first.click(); });
+    add(name + " in submit", html, c => { on(c.form, "submit", () => twice(c)); c.first.click(); });
+    add(name + " in submit, canceled", html, c => { on(c.form, "submit", e => { twice(c); e.preventDefault(); }); c.first.click(); });
+    add(name + " dispatched", html, c => { on(c.first, "click", () => twice(c)); c.first.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    add(name + " dispatched, canceled", html, c => {
+      on(c.first, "click", e => { twice(c); e.preventDefault(); });
+      c.first.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+  }
+  add("three submissions, canceled", BUTTON, c => { on(c.first, "click", e => { c.submit("a", "1"); c.submit("a", "2"); c.submit("b", "3"); c.to("a", "4"); e.preventDefault(); }); c.first.click(); });
+  add("click and submit listeners", BUTTON, c => {
+    on(c.first, "click", () => twice(c));
+    on(c.form, "submit", e => { c.submit("a", "3"); c.to("b", "4"); e.preventDefault(); });
+    c.first.click();
+  });
+  add("not valid", '<button>go</button><input name="r" required>', c => { on(c.first, "click", () => twice(c)); c.first.click(); });
+  add("formtarget", BUTTON, c => { c.first.setAttribute("formtarget", c.form.target.slice(0, -1) + "b"); on(c.first, "click", () => c.submit("a", "1")); c.first.click(); });
+  add("post", BUTTON, c => { c.form.method = "post"; on(c.first, "click", () => twice(c)); c.first.click(); });
+  add("post, canceled", BUTTON, c => { c.form.method = "post"; on(c.first, "click", e => { twice(c); c.form.method = "get"; e.preventDefault(); }); c.first.click(); });
+  add("action changed, canceled", BUTTON, c => { on(c.first, "click", e => { c.submit("a", "1"); c.form.action = "/frame?other"; e.preventDefault(); }); c.first.click(); });
+  add("requestSubmit", BUTTON, c => { on(c.first, "click", () => { c.to("a", "1"); c.form.requestSubmit(); c.to("b", "2"); }); c.first.click(); });
+  add("requestSubmit, canceled", BUTTON, c => { on(c.first, "click", e => { c.to("a", "1"); c.form.requestSubmit(); c.to("b", "2"); e.preventDefault(); }); c.first.click(); });
+  add("formdata events", BUTTON, c => { on(c.form, "formdata", e => c.note("formdata " + e.formData.get("n"))); on(c.first, "click", () => { twice(c); c.note("after"); }); c.first.click(); });
+  add("bad action after", BUTTON, c => { on(c.first, "click", () => { c.submit("a", "1"); c.form.action = "http://["; }); c.first.click(); });
+
+  // what else holds a form: an input of any type but radio, not a plain or reset button
+  for (const type of ["text", "checkbox", "radio", "button", "reset", "file", "hidden", "range"]) {
+    add("input type " + type, `<input type="${type}">`, c => { on(c.first, "click", () => { c.submit("a", "1"); c.submit("b", "2"); }); c.first.click(); });
+  }
+  for (const type of ["button", "reset"]) add("button type " + type, `<button type="${type}">x</button>`, c => { on(c.first, "click", () => { c.submit("a", "1"); c.submit("b", "2"); }); c.first.click(); });
+  add("checkbox change", '<input type="checkbox">', c => { on(c.first, "change", () => { c.submit("a", "1"); c.submit("b", "2"); }); c.first.click(); });
+  add("text to submit", '<input type="text" name="s">', c => { on(c.first, "click", () => { c.first.type = "submit"; twice(c); }); c.first.click(); });
+  add("submit to text", SUBMIT, c => { on(c.first, "click", () => { c.first.type = "text"; twice(c); }); c.first.click(); });
+  add("disabled by the listener", BUTTON, c => { on(c.first, "click", () => { twice(c); c.first.disabled = true; }); c.first.click(); });
+  add("label", '<label><b>go</b><input type="submit" name="s" value="S"></label>', c => { on(c.first, "click", () => twice(c)); c.box.querySelector("b").click(); });
+  add("child of a button", '<button name="s" value="B"><b>go</b></button>', c => { on(c.first, "click", () => twice(c)); c.box.querySelector("b").click(); });
+  add("link in the form", '<a href="#x"><b>x</b></a>', c => { const b = c.box.querySelector("b"); on(b, "click", e => { c.submit("a", "1"); c.submit("b", "2"); e.preventDefault(); }); b.click(); });
+
+  // clicks in the click, other forms, and forms and buttons that move
+  add("click in the click", BUTTON + '<button type="submit" name="t" value="T">t</button>', c => {
+    on(c.first, "click", () => { c.submit("a", "1"); c.to("b", "2"); c.form.elements.t.click(); c.to("a", "3"); });
+    c.first.click();
+  });
+  add("canceled click in the click", BUTTON + '<button type="submit" name="t" value="T">t</button>', c => {
+    on(c.form.elements.t, "click", e => e.preventDefault());
+    on(c.first, "click", () => { c.submit("a", "1"); c.form.elements.t.click(); c.to("b", "2"); });
+    c.first.click();
+  });
+  add("another form's button", BUTTON + '</form>', c => {
+    const button = document.createElement("form").appendChild(document.createElement("button"));
+    c.box.appendChild(button.parentNode).onsubmit = () => false;
+    on(button, "click", () => { c.submit("a", "1"); c.submit("b", "2"); });
+    button.click();
+  });
+  add("removed, canceled", BUTTON, c => { on(c.first, "click", e => { twice(c); c.form.remove(); e.preventDefault(); }); c.first.click(); });
+  add("removed and back", BUTTON, c => { on(c.first, "click", e => { twice(c); c.form.remove(); c.box.appendChild(c.form); e.preventDefault(); }); c.first.click(); });
+  add("button leaves the form", BUTTON, c => { on(c.first, "click", () => { twice(c); c.box.appendChild(c.first); }); c.first.click(); });
+  add("propagation stopped", BUTTON, c => { on(c.first, "click", e => { twice(c); e.stopImmediatePropagation(); }); c.first.click(); });
+  add("listener throws", BUTTON, c => { addEventListener("error", e => e.preventDefault(), { once: true }); on(c.first, "click", () => { twice(c); throw new Error("x"); }); c.first.click(); });
+  add("dispatched again inside", BUTTON, c => {
+    on(c.first, "click", e => { try { c.first.dispatchEvent(e); } catch (x) { c.note(x.name); } twice(c); });
+    c.first.click();
+  });
+  add("after the click", BUTTON, c => { on(c.first, "click", e => { e.preventDefault(); twice(c); }); c.first.click(); c.submit("b", "3"); });
+  add("in a timer", BUTTON, c => { on(c.first, "click", () => { c.to("b", "2"); setTimeout(() => c.submit("a", "1")); }); c.first.click(); });
+  add("javascript: action", BUTTON, c => {
+    window.ran = 0;
+    c.form.action = "javascript:void(top.ran++)";
+    on(c.first, "click", () => { c.form.submit(); c.form.action = "/frame"; c.to("b", "2"); });
+    c.first.click();
+    setTimeout(() => c.note("ran " + window.ran), 500);
+  });
+
+  await new Promise(r => (document.readyState === "complete" ? r() : addEventListener("load", r)));
+  let last = 0;
+  addEventListener("message", () => { last = performance.now(); });
+  // (a frame's load by its message: Firefox and the runtime differ in nothing else that is logged)
+  const got = new Map();
+  addEventListener("message", e => {
+    if (!e.data || !e.data.request) return;
+    for (const c of cases) c.frames.forEach((f, i) => {
+      if (f.name === e.data.name) (got.get(f) || got.set(f, []).get(f)).push(`${e.data.request.method} ?${e.data.request.query} ${e.data.request.body}`.trim());
+    });
+  });
+  last = performance.now();
+  for (const c of cases) c.run();
+  while (performance.now() - last < 2000) await new Promise(r => setTimeout(r, 100));
+  for (const c of cases) {
+    const shown = c.frames.map((f, i) => "ab"[i] + ": " + (got.has(f) ? got.get(f).join(" | ") : "-"));
+    log.push(`${c.title}: ${shown.join("; ")}${c.notes.length ? "; " + c.notes.join(", ") : ""}`);
+  }
+  log.push("page " + location.pathname);
+  log.push("done");
+})();
+</script></body></html>

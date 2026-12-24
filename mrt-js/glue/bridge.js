@@ -9283,7 +9283,11 @@
   // its caller's own activate, el.click()'s or the driver's, is then not a second one)
   const activatedClicks = new WeakSet();
   function activate(target, e, user, buttons) {
-    if (isWorker || e.defaultPrevented || e.button !== 0 || activatedClicks.has(e)) return;
+    if (isWorker) return;
+    try { runActivation(target, e, user, buttons); } finally { endSubmitClick(e); }
+  }
+  function runActivation(target, e, user, buttons) {
+    if (e.defaultPrevented || e.button !== 0 || activatedClicks.has(e)) return;
     activatedClicks.add(e);
     const el = clickOutcome.has(e) ? clickOutcome.get(e) : firefoxClickOutcome(clickPath(target, e), e);
     if (!el) return;
@@ -9296,6 +9300,32 @@
     if (!form) return;
     if (isResetButton(el)) resetForm(form);
     else submitForm(form, el, { request: true, user });
+  }
+  // A form's submissions while one of its controls is clicked (GAPS B468), as Gecko's
+  // HTMLFormElement::OnSubmitClickBegin, OnSubmitClickEnd and FlushPendingSubmission.
+  //
+  // From the click's dispatch until its activation is over, a submission of the form is built at once
+  // but not navigated: the form keeps the last one, which is made when the click ends. So a listener's
+  // form.submit() is dropped when the click then submits the form, and is made when the click or its
+  // submit event is canceled. As in Gecko, the controls are a submit <button> and an <input> of any
+  // type but radio, and the end of a click inside the click ends the hold for both.
+  const heldForms = new WeakMap();  // form -> { submission }: the navigation it keeps, or null
+  const submitClicks = new WeakMap();  // click event -> the form it holds
+  function beginSubmitClick(e, control) {
+    if (!control || !(control.localName === "button" ? isSubmitButton(control) : control.localName === "input" && typeOf(control) !== "radio")) return;
+    const form = formOwner(control);
+    if (!form) return;
+    if (!heldForms.has(form)) heldForms.set(form, { submission: null });
+    submitClicks.set(e, form);
+  }
+  function endSubmitClick(e) {
+    const form = submitClicks.get(e);
+    if (!form) return;
+    submitClicks.delete(e);
+    const held = heldForms.get(form);
+    heldForms.delete(form);
+    // (a form taken out of the document since submits nothing: SubmitSubmission)
+    if (held && held.submission && form.isConnected) held.submission();
   }
   // Implicit submission (HTMLInputElement's Enter keypress, nsIFormControl::MaybeSubmitForm): the
   // form's default button is clicked, or with none and at most one field that blocks it, submitted.
@@ -9509,15 +9539,32 @@
   // (a label's control is a labelable HTML element; focus() is HTMLElement's own member, not
   // Element's, since task ff330: GAPS B454)
   const ownFocus = isWorker ? null : HTMLElement.prototype.focus;
+  const activatesForm = el => el !== null && (isSubmitButton(el) || isResetButton(el));
   function clickDispatch(event) {
     const target = this == null ? global : this;
-    if (!(event instanceof Event) || !clickActivates(target, event)) return ownDispatch.call(target, event);
+    if (!(event instanceof Event)) return ownDispatch.call(target, event);
+    if (!clickActivates(target, event)) {
+      // (the owner's click: the tab has toggled and forwarded it, but its form's submissions are held here)
+      // (not when the page dispatches that event again: nothing is activated then)
+      if (!replayedInput.has(event) || event.type !== "click" || event.button !== 0 || !events.trustedDispatch(event) || submitClicks.has(event))
+        return ownDispatch.call(target, event);
+      const control = activationTarget(clickPath(target, event), true);
+      beginSubmitClick(event, control);
+      try { return ownDispatch.call(target, event); }
+      finally { if (event.defaultPrevented || !activatesForm(control)) endSubmitClick(event); }
+    }
+    // (an event that is being dispatched already throws below, and its hold is the first dispatch's)
+    if (submitClicks.has(event)) return ownDispatch.call(target, event);
     // (whether this dispatch will be trusted: a page redispatching a trusted event makes it untrusted)
     const path = clickPath(target, event), activation = activationTarget(path, events.trustedDispatch(event));
     const box = activation && isBox(activation) ? activation : null;
     const undo = box ? preActivate(box) : null;
-    const result = ownDispatch.call(target, event);
-    const canceled = event.defaultPrevented;
+    beginSubmitClick(event, activation);
+    let result, canceled = true;
+    try {
+      result = ownDispatch.call(target, event);
+      canceled = event.defaultPrevented;
+    } finally { if (canceled) endSubmitClick(event); }
     clickOutcome.set(event, canceled ? null : activation);
     if (box) {
       if (canceled) { if (undo) undo(); }
@@ -9529,6 +9576,8 @@
       if (activation.localName === "label") activateLabel(activation, path, event);
       else if (activation.localName === "summary") activateSummary(activation, path);
     }
+    // (a submit or reset button's click ends in activate, which its caller runs next)
+    if (!activatesForm(activation)) endSubmitClick(event);
     return result;
   }
   // A click the page dispatched (untrusted) is activated after its dispatch, as Gecko's PostHandleEvent
@@ -9659,25 +9708,31 @@
     let url;
     try { url = new URL(resolve(action, documentBase())); } catch (e) { return; }
     if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
+    // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
+    const held = heldForms.get(form);
+    const submit = go => { if (held) held.submission = go; else go(); };
     const rel = (form.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
     const common = { target, sourceNode: form, user, form: true, noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
     // (a javascript: action runs its script, with no entries: HTML's "navigate to the action URL")
-    if (url.protocol === "javascript:") return navigateTo(url.href, common);
+    if (url.protocol === "javascript:") return submit(() => navigateTo(url.href, common));
     // (a data: action in a frame: a GET puts the entries in its query, a POST loads it as it is; the
     // top does not load one)
     const dataInFrame = url.protocol === "data:" && (isFrameWindow || (target && frameTarget(target, form) !== null));
-    if (dataInFrame && method === "post") return navigateTo(url.href, common);
-    if (!dataInFrame && url.protocol !== "http:" && url.protocol !== "https:") return refuseNavigation(url.href, "form action scheme " + url.protocol);
+    if (dataInFrame && method === "post") return submit(() => navigateTo(url.href, common));
+    if (!dataInFrame && url.protocol !== "http:" && url.protocol !== "https:") return submit(() => refuseNavigation(url.href, "form action scheme " + url.protocol));
     // (a file's name where its bytes are not sent)
     const text = v => crlfLines(typeof v === "string" ? v : blobImplOf(v).name);
     const urlencoded = () => entries.map(([k, v]) => formEncode(text(k)) + "=" + formEncode(text(v))).join("&");
-    if (method !== "post") return navigateTo(url.href.replace(/[?#].*$/s, "") + "?" + urlencoded() + url.hash, common);
+    if (method !== "post") {
+      const href = url.href.replace(/[?#].*$/s, "") + "?" + urlencoded() + url.hash;
+      return submit(() => navigateTo(href, common));
+    }
     let sent;
     if (enctype === "multipart/form-data") {
       const { bytes, contentType } = multipartBody(entries);
       sent = { bodyBase64: toBase64(bytes), contentType };
     } else sent = { body: enctype === "text/plain" ? entries.map(([k, v]) => `${text(k)}=${text(v)}\r\n`).join("") : urlencoded(), contentType: enctype };
-    navigateTo(url.href, objectAssign(common, { method: "POST" }, sent));
+    submit(() => navigateTo(url.href, objectAssign(common, { method: "POST" }, sent)));
   }
   // Resetting a form (HTML #concept-form-reset; Gecko's HTMLFormElement::Reset and DoReset): a
   // trusted, bubbling, cancelable reset event at the form, then, unless it was canceled, each
@@ -15183,7 +15238,7 @@
     // for event `e` a driver helper dispatched at `target` as basic input
     // (bench/runtime_control.js). Not the owner's input: its navigation is not a user one.
     controlDefault(target, e) {
-      if (!env.httpViewer) return;
+      if (!env.httpViewer) return endSubmitClick(e);
       // (task ded77) a click on a frame the ad pilot holds asks for it, whatever the page did
       if (e.type === "click") frameLoadByInput(target);
       if (e.defaultPrevented) return;
