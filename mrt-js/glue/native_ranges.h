@@ -299,7 +299,7 @@ static bool CloneOf(JSContext* cx, uint32_t node, bool deep, uint32_t* out) {
   if (mrt_dom_kind(tJs->host, node) == KIND_SHADOW_ROOT) {
     return ThrowNamedDOMException(cx, "NotSupportedError", "ShadowRoot nodes are not clonable.");
   }
-  *out = mrt_dom_clone(tJs->host, node, deep);
+  *out = CloneWithValues(cx, node, deep);
   EnqueueUpgradesForNewSubtree(*out);
   return true;
 }

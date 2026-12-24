@@ -1,0 +1,235 @@
+<!doctype html>
+<!-- The state a copy of an <input> or <textarea> has, against release Firefox:
+     bench/compare_bridge.py clone-controls (GAPS B478; HTML's cloning steps, Gecko's
+     HTMLInputElement::Clone and HTMLTextAreaElement::CopyInnerTo). -->
+<html><head><meta charset="utf-8"><title>clone-controls</title>
+<style>#v input:checked { color: rgb(0, 128, 0) }
+#v :invalid { color: rgb(255, 0, 0) }</style></head><body><p>clone controls</p>
+<div id="here"></div><div id="v"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const here = document.getElementById("here"), v = document.getElementById("v");
+  const make = (type, attrs = {}) => {
+    const i = document.createElement(type === "textarea" ? "textarea" : "input");
+    if (type !== "textarea" && type) i.setAttribute("type", type);
+    for (const n in attrs) if (n === "text") i.textContent = attrs[n]; else i.setAttribute(n, attrs[n]);
+    return i;
+  };
+  const caret = i => { try { return [i.selectionStart, i.selectionEnd, i.selectionDirection]; } catch (e) { return e.name; } };
+  // (no caret of a month or week input: Firefox makes them text inputs. A radio's validity needs its group)
+  const show = i => [i.value, i.defaultValue, i.checked, i.indeterminate, /^(month|week)$/.test(i.getAttribute("type")) ? "" : caret(i), i.type === "radio" ? "" : i.validity.valueMissing, i.validity.customError];
+  // whether the value and the checkedness still follow the default ones
+  const follows = i => {
+    if (i.localName === "textarea") { i.textContent = "later"; return i.value; }
+    i.setAttribute("value", { number: "9", range: "9", color: "#070809", date: "2026-03-04", time: "05:06", month: "2026-03", week: "2026-W04", "datetime-local": "2026-03-04T05:06" }[i.getAttribute("type")] || "later");
+    i.toggleAttribute("checked");
+    return [i.value, i.checked];
+  };
+
+  // the reported case
+  T("reported value", () => { const i = document.createElement("input"); i.value = "x"; return i.cloneNode().value; });
+  T("reported checked", () => { const k = make("checkbox"); k.checked = true; return k.cloneNode().checked; });
+  T("reported textarea", () => { const t = document.createElement("textarea"); t.value = "x"; return [t.cloneNode().value, t.cloneNode(true).value]; });
+
+  // each type, with a value set or not
+  const types = ["", "text", "search", "tel", "url", "email", "password", "number", "range", "color", "date", "time", "month", "week",
+    "datetime-local", "hidden", "button", "submit", "reset", "image", "checkbox", "radio", "file", "nonsense", "textarea"];
+  const valid = { number: "7", range: "7", color: "#010203", date: "2026-01-02", time: "03:04", month: "2026-01", week: "2026-W02", "datetime-local": "2026-01-02T03:04" };
+  const defaults = { number: "8", range: "8", color: "#040506", date: "2026-02-03", time: "04:05", month: "2026-02", week: "2026-W03", "datetime-local": "2026-02-03T04:05" };
+  for (const type of types) for (const set of [false, true, "empty"]) {
+    T(`${type || "none"} ${set}`, () => {
+      const i = make(type, type === "textarea" ? { text: "d", required: "" } : { value: valid[type] ? defaults[type] : "d", required: "" });
+      if (set) i.value = set === "empty" || type === "file" ? "" : valid[type] || "x y";
+      const copy = i.cloneNode(true);
+      return [show(i), show(copy), copy.outerHTML, follows(copy), i.value];
+    });
+  }
+  // checkedness: set the same as the attribute, or another, or not set
+  for (const type of ["checkbox", "radio", "text"]) for (const attr of [false, true]) for (const set of [null, false, true]) {
+    T(`checked ${type} ${attr} ${set}`, () => {
+      const i = make(type, attr ? { checked: "" } : {});
+      if (set !== null) i.checked = set;
+      const copy = i.cloneNode();
+      return [i.checked, copy.checked, copy.defaultChecked, follows(copy), i.checked];
+    });
+  }
+  T("indeterminate", () => {
+    const i = make("checkbox"); i.indeterminate = true;
+    const copy = i.cloneNode(), was = copy.indeterminate;
+    copy.indeterminate = false;
+    return [was, i.indeterminate, copy.indeterminate, make("checkbox").cloneNode().indeterminate];
+  });
+  // the copy is one of its own, and the copy of a copy
+  for (const type of ["text", "textarea"]) T(`apart ${type}`, () => {
+    const i = make(type); i.value = "one";
+    const copy = i.cloneNode(true), second = copy.cloneNode(true);
+    i.value = "two"; copy.value = "three";
+    return [i.value, copy.value, second.value];
+  });
+  T("textarea shallow", () => {
+    const t = make("textarea", { text: "d" }), out = [t.cloneNode().value];
+    t.value = "a\r\nb";
+    const copy = t.cloneNode();
+    return [...out, copy.value, copy.defaultValue, copy.textLength, copy.childNodes.length];
+  });
+  T("selection", () => {
+    const out = [];
+    for (const type of ["text", "textarea"]) { const i = make(type); i.value = "abcdef"; i.setSelectionRange(1, 3, "backward"); out.push(caret(i), caret(i.cloneNode(true))); }
+    return out;
+  });
+  T("custom validity", () => { const i = make("text"); i.setCustomValidity("no"); i.value = "x"; const c = i.cloneNode(); return [i.validity.customError, c.validity.customError, c.validationMessage, c.value]; });
+  T("after a type change", () => {
+    const i = make("text"), k = make("checkbox"), out = [];
+    i.value = "x"; i.type = "hidden"; i.type = "text"; out.push(show(i.cloneNode()), follows(i.cloneNode()));
+    k.checked = true; k.indeterminate = true; k.type = "text"; const c = k.cloneNode(); out.push(c.checked, c.indeterminate); c.type = "checkbox"; out.push(c.checked, c.indeterminate);
+    return out;
+  });
+  T("range after its limits change", () => {
+    const i = make("range", { value: "50" }); i.max = "10"; i.max = "100";
+    const j = make("range"); j.value = "50"; j.max = "10"; j.max = "100";
+    return [i.value, i.cloneNode().value, j.value, j.cloneNode().value];
+  });
+  // a reset gives the copy its own defaults
+  T("reset", () => {
+    const f = document.createElement("form");
+    f.innerHTML = "<input value=d><input type=checkbox checked><textarea>d</textarea>";
+    f[0].value = "x"; f[1].checked = false; f[2].value = "x";
+    const copy = f.cloneNode(true), state = g => [g[0].value, g[1].checked, g[2].value], out = [state(copy)];
+    copy.reset(); out.push(state(copy), state(f), follows(copy[0]), follows(copy[2]));
+    f.reset(); out.push(state(f.cloneNode(true)), follows(f.cloneNode(true)[0]));
+    return out;
+  });
+  T("submitted", () => {
+    const f = document.createElement("form");
+    f.innerHTML = "<input name=a><input name=b type=checkbox><textarea name=c></textarea><input name=d type=radio value=1><input name=d type=radio value=2>";
+    f[0].value = "x"; f[1].checked = true; f[2].value = "y"; f[4].checked = true;
+    return [...new FormData(f.cloneNode(true))];
+  });
+
+  // the other ways to copy
+  const tree = () => {
+    const d = document.createElement("div");
+    d.innerHTML = "<p>a<input><b><input type=checkbox></b></p><p><textarea>d</textarea>b</p>";
+    d.querySelector("input").value = "x"; d.querySelector("b input").checked = true; d.querySelector("textarea").value = "y";
+    return d;
+  };
+  const states = n => [...n.querySelectorAll("input, textarea")].map(i => [i.value, i.checked]);
+  T("cloneNode deep", () => states(tree().cloneNode(true)));
+  T("importNode deep", () => states(document.importNode(tree(), true)));
+  T("importNode alone", () => { const d = tree(); return [document.importNode(d.querySelector("input")).value, document.importNode(d.querySelector("b input")).checked, document.importNode(d.querySelector("textarea")).value]; });
+  T("cloneContents", () => { const r = new Range(), d = tree(); r.selectNodeContents(d); return [states(r.cloneContents()), states(d)]; });
+  T("cloneContents in part", () => {
+    const r = new Range(), d = tree();
+    r.setStart(d.firstChild.firstChild, 1); r.setEnd(d.lastChild, 1);
+    return [states(r.cloneContents()), states(d)];
+  });
+  T("cloneContents from inside a textarea", () => {
+    const r = new Range(), d = tree(), t = d.querySelector("textarea");
+    r.setStart(t.firstChild, 0); r.setEnd(d.lastChild, 2);
+    const f = r.cloneContents();
+    return [states(f), f.textContent];
+  });
+  T("extractContents", () => {
+    const r = new Range(), d = tree(), first = d.querySelector("input");
+    r.setStart(d.firstChild.firstChild, 1); r.setEnd(d.lastChild, 1);
+    const f = r.extractContents();
+    return [states(f), states(d), f.querySelector("input") === first];
+  });
+  T("template contents", () => {
+    const t = document.createElement("template");
+    t.content.append(tree());
+    return [states(t.cloneNode(true).content), states(t.content.cloneNode(true)), states(document.importNode(t.content, true)), t.cloneNode().content.childNodes.length];
+  });
+  T("shadow tree", () => {
+    const h = document.createElement("div");
+    h.attachShadow({ mode: "open", clonable: true }).append(tree());
+    return [states(h.cloneNode().shadowRoot), states(h.cloneNode(true).shadowRoot)];
+  });
+  T("document", () => {
+    const d = document.implementation.createHTMLDocument("");
+    d.body.innerHTML = "<input><input type=checkbox><textarea></textarea>";
+    d.body.children[0].value = "x"; d.body.children[1].checked = true; d.body.children[2].value = "y";
+    return [states(d.cloneNode(true)), states(document.importNode(d.body, true))];
+  });
+  T("fragment", () => { const f = document.createDocumentFragment(); f.append(tree()); return states(f.cloneNode(true)); });
+  T("markup has no state", () => { const d = tree(), e = document.createElement("div"); e.innerHTML = d.innerHTML; return states(e); });
+  // another window's document, both ways, and an element adopted from it
+  const frame = document.createElement("iframe");
+  here.append(frame);
+  const other = frame.contentDocument, otherWindow = frame.contentWindow;
+  T("into a frame", () => { const c = other.importNode(tree(), true); return [states(c), c.querySelector("input") instanceof otherWindow.HTMLInputElement, c.ownerDocument === other]; });
+  T("from a frame", () => {
+    const i = other.createElement("input"), t = other.createElement("textarea"), k = other.createElement("input");
+    i.value = "x"; t.value = "y"; k.type = "checkbox"; k.checked = true;
+    const c = document.importNode(i), out = [c.value, document.importNode(t).value, document.importNode(k).checked, c instanceof HTMLInputElement, i.cloneNode().value];
+    c.value = "z";
+    return [...out, i.value, c.value];
+  });
+  T("adopted", () => {
+    const i = other.createElement("input"), t = document.createElement("textarea");
+    i.value = "x"; t.value = "y";
+    document.adoptNode(i); other.adoptNode(t);
+    const a = i.cloneNode(), b = t.cloneNode(), out = [i.value, a.value, t.value, b.value];
+    a.value = "p"; b.value = "q";
+    return [...out, i.value, a.value, t.value, b.value, a.cloneNode().value, b.cloneNode().value];
+  });
+
+  // a page's own accessors and methods are not called
+  T("accessors replaced", () => {
+    const calls = [], P = HTMLInputElement.prototype, d = Object.getOwnPropertyDescriptor(P, "value"), c = Object.getOwnPropertyDescriptor(P, "checked");
+    const i = make("text"), k = make("checkbox");
+    i.value = "x"; k.checked = true;
+    Object.defineProperty(P, "value", { configurable: true, get() { calls.push("get value"); return d.get.call(this); }, set(x) { calls.push("set value"); d.set.call(this, x); } });
+    Object.defineProperty(P, "checked", { configurable: true, get() { calls.push("get checked"); return c.get.call(this); }, set(x) { calls.push("set checked"); c.set.call(this, x); } });
+    const a = i.cloneNode(), b = k.cloneNode();
+    Object.defineProperty(P, "value", d); Object.defineProperty(P, "checked", c);
+    return [calls, a.value, b.checked];
+  });
+  // a customized input's constructor and callbacks see the copied state
+  T("customized", () => {
+    const seen = [];
+    customElements.define("clone-input", class extends HTMLInputElement {
+      constructor() { super(); seen.push(["constructor", this.value]); }
+      connectedCallback() { seen.push(["connected", this.value, this.checked]); }
+    }, { extends: "input" });
+    const i = document.createElement("input", { is: "clone-input" });
+    i.value = "x"; i.checked = true;
+    here.append(i.cloneNode());
+    here.lastChild.remove();
+    return [seen, i.cloneNode().value, document.importNode(i).value];
+  });
+
+  // styles that follow the state (not :indeterminate: Gecko's Clone copies the flag and leaves the copy's
+  // ElementState::INDETERMINATE unset, so its copy is indeterminate and does not match; ours matches)
+  T("selectors", () => {
+    const k = make("checkbox"), r = make("text", { required: "" }), e = make("textarea", { required: "", text: "d" });
+    k.checked = true; r.value = "x"; e.value = "";
+    v.append(k.cloneNode(), r.cloneNode(), e.cloneNode(true));
+    const color = i => getComputedStyle(i).color;
+    return [...v.children].map(i => [color(i), i.matches(":checked"), i.matches(":valid")]);
+  });
+
+  // radio groups: a copied group (what a checked radio put into a group does to it is a gap of its own,
+  // so nothing here adds one)
+  const radios = f => [...f.querySelectorAll("input")].map(i => i.checked);
+  for (const where of ["form", "div"]) for (const attr of [false, true]) {
+    T(`radio group copied, ${where} ${attr}`, () => {
+      const f = document.createElement(where);
+      f.innerHTML = `<input type=radio name=r><input type=radio name=r${attr ? " checked" : ""}><input type=radio name=r>`;
+      f.children[2].checked = true;
+      const copy = f.cloneNode(true), out = [radios(copy)];
+      copy.children[0].checked = true; out.push(radios(copy), radios(f), radios(copy.cloneNode(true)));
+      return out;
+    });
+  }
+  // the value lives as long as the copy, which only the tree holds
+  here.replaceChildren(tree().cloneNode(true));
+  for (let i = 0; i < 40; i++) { const waste = []; for (let j = 0; j < 20000; j++) waste.push({ j }); await new Promise(r => setTimeout(r, 0)); }
+  T("held by the tree only", () => states(here));
+  frame.remove();
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

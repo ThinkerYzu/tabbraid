@@ -33,6 +33,7 @@ bench/bridge-cases/botguard-reads.html
 bench/bridge-cases/bridge-recovery.html
 bench/bridge-cases/canvas2d.html
 bench/bridge-cases/class-strings.html
+bench/bridge-cases/clone-controls.html
 bench/bridge-cases/compression-worker.js
 bench/bridge-cases/compression.html
 bench/bridge-cases/computed-style.html

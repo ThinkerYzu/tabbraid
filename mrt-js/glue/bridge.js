@@ -6225,6 +6225,15 @@
   //   frame(el)            the driver's id of the frame runtime with `el`'s document, else undefined
   //   url()                the window's document's URL
   global.__mrt.controlRead = { __proto__: null };
+  // The dirty value of `el`, an input or textarea of this window: undefined for none, or set to `value`
+  // (a string), with no event. For the C++ layer's copies of nodes (CloneWithValues).
+  global.__mrt.controlValue = (el, value) => {
+    const values = el.localName === "textarea" ? "area" : "input";
+    if (value === undefined) return global.__mrt.controlRead[values](el);
+    controlCopies[values](el, value);
+    setDirtyValue(el, value);
+  };
+  const controlCopies = { __proto__: null };
   const customValidity = share("customValidity", () => new WeakMap());
   const typeOf = el => (el.getAttribute("type") || "").toLowerCase();
   // each resettable control's reset algorithm (HTML #concept-form-reset-control; Gecko's Reset() of
@@ -6249,6 +6258,7 @@
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_TEXTAREA);
     const textareaValues = new WeakMap();
     global.__mrt.controlRead.area = el => listLengthOf(textareaValues, el);
+    controlCopies.area = (el, value) => listLengthSet(textareaValues, el, value);
     const normalizeLines = v => v.replace(/\r\n?/g, "\n");
     LZ(HTMLTextAreaElement.prototype, "defaultValue", "accessor");
     LZ(HTMLTextAreaElement.prototype, "value", "accessor");
@@ -6424,8 +6434,9 @@
   if (!isWorker) {
     // (native stand-ins over the piece "forms-input": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_INPUT);
-    const inputValues = new WeakMap(), inputChecked = new WeakMap();
+    const inputValues = new WeakMap();
     global.__mrt.controlRead.input = el => listLengthOf(inputValues, el);
+    controlCopies.input = (el, value) => listLengthSet(inputValues, el, value);
     const DEFAULT_MODE = new Set(["hidden", "submit", "image", "reset", "button"]);
     // the value-mode types whose sanitization is not the text types' (done here for range and color
     // only; an unknown type is text)
@@ -6553,34 +6564,35 @@
     // the indeterminate IDL attribute (HTMLInputElement::SetIndeterminate), kept in the arena alone
     LZ(HTMLInputElement.prototype, "indeterminate", "accessor");
     LZ(HTMLInputElement.prototype, "defaultChecked", "accessor");
-    const setChecked = (el, v) => { inputChecked.set(el, v); setFormState(el, FORM_CHECKED_SET | FORM_CHECKED, FORM_CHECKED_SET | (v ? FORM_CHECKED : 0)); };
+    // (the checkedness is kept in the arena alone)
+    const checkedSet = el => (formStateOf(el) & FORM_CHECKED_SET) !== 0;
+    const setChecked = (el, v) => { setFormState(el, FORM_CHECKED_SET | FORM_CHECKED, FORM_CHECKED_SET | (v ? FORM_CHECKED : 0)); };
     controlResets.input = el => {
       const old = el.value;
       inputValues.delete(el);
       rangeValues.delete(el);
-      inputChecked.delete(el);
       setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CHECKED_SET | FORM_CHECKED, 0);
       textValueSet(el, old);
     };
     LZ(HTMLInputElement.prototype, "checked", "accessor");
-    const isChecked = el => (inputChecked.has(el) ? inputChecked.get(el) : el.hasAttribute("checked"));
+    const isChecked = el => (checkedSet(el) ? (formStateOf(el) & FORM_CHECKED) !== 0 : el.hasAttribute("checked"));
     // HTMLInputElement::DoSetChecked: a radio that becomes checked unchecks the others of its group. The
     // first one of a group to be set to unchecked marks the others as set too, to what they are
     // (DoSetCheckedChanged); not when a kept state is given back (`restored`), which the others have too.
     const checkInput = (el, v, restored = false) => {
-      const first = !v && !restored && !inputChecked.has(el);
+      const first = !v && !restored && !checkedSet(el);
       setChecked(el, v);
       const name = el.getAttribute("name");
       if (!(v || first) || typeOf(el) !== "radio" || !name) return;
       for (const other of radioGroupOthers(el, name)) {
         if (v) setChecked(other, false);
-        else if (!inputChecked.has(other)) setChecked(other, isChecked(other));
+        else if (!checkedSet(other)) setChecked(other, isChecked(other));
       }
     };
     controlKeeps.input = [
       (el, flags) => {
         const mode = valueMode(el);
-        if (mode === "default/on") return inputChecked.has(el) ? { checked: inputChecked.get(el) } : null;
+        if (mode === "default/on") return checkedSet(el) ? { checked: isChecked(el) } : null;
         if (flags & KEYED_WAS_PASSWORD) return null;
         if (mode === "value") return inputValues.has(el) ? { value: inputValues.get(el) } : null;
         return typeOf(el) === "hidden" && flags & KEYED_HIDDEN_SET ? { value: el.getAttribute("value") ?? "" } : null;

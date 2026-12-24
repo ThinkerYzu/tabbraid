@@ -450,7 +450,8 @@ enum Owned {
     /// HTMLTemplateElement clones them).
     /// `shadow`: a clonable shadow root's options and children, copied with its host whether the
     /// copy is deep or not (the DOM's "clone a node", step 7).
-    Element { namespace: String, prefix: Option<String>, tag: String, attrs: Vec<OwnedAttr>, children: Vec<Owned>, contents: Vec<Owned>, shadow: Option<(u8, Vec<Owned>)>, started: bool },
+    /// `controls`: the node copied and its form state bits that a copy keeps (`FORM_CLONED`), if any.
+    Element { namespace: String, prefix: Option<String>, tag: String, attrs: Vec<OwnedAttr>, children: Vec<Owned>, contents: Vec<Owned>, shadow: Option<(u8, Vec<Owned>)>, started: bool, controls: Option<(NodeId, u32)> },
     Text(String),
     Comment(String),
     CData(String),
@@ -1295,7 +1296,7 @@ impl Dom {
                 self.create_doctype(tmp.names.get(tmp.node(c).name), public_id, system_id)
             } else {
                 let owned = tmp.snapshot_with(c, true, true);
-                let id = self.build(&owned);
+                let id = self.build(&owned, &mut Vec::new());
                 self.copy_script_positions(&tmp, c, id);
                 id
             };
@@ -1831,12 +1832,19 @@ impl Dom {
 
     /// `node.cloneNode(deep)`: a copy with no parent; a deep copy of a `<template>` copies its contents.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        self.clone_node_with_values(id, deep).0
+    }
+
+    /// `clone_node`, and each control in it with a dirty value, as (original, copy): the arena knows
+    /// only that there is a value, so whoever keeps the values (bridge.js) copies them.
+    pub fn clone_node_with_values(&mut self, id: NodeId, deep: bool) -> (NodeId, Vec<(NodeId, NodeId)>) {
         let owned = self.snapshot(id, deep);
-        let copy = self.build(&owned);
+        let mut values = Vec::new();
+        let copy = self.build(&owned, &mut values);
         // the copy belongs to the original's document (nsNodeUtils::CloneNodeImpl)
         let doc = self.node_document(id);
         self.place_in(copy, doc);
-        copy
+        (copy, values)
     }
 
     /// `innerHTML`, `outerHTML` and `insertAdjacentHTML`: `html` parsed in the context of `context`
@@ -1860,7 +1868,7 @@ impl Dom {
         if let Some(root) = root {
             for c in tmp.children(root).collect::<Vec<_>>() {
                 let owned = tmp.snapshot(c, true);
-                let id = self.build(&owned);
+                let id = self.build(&owned, &mut Vec::new());
                 self.insert_child(frag, id, NONE);
             }
         }
@@ -1909,6 +1917,7 @@ impl Dom {
                     _ => None,
                 },
                 started: n.flags & EL_SCRIPT_STARTED != 0,
+                controls: Some((id, self.form_state(id) & forms::FORM_CLONED)).filter(|&(_, bits)| bits != 0),
             },
             Kind::Text if n.flags & TEXT_CDATA != 0 => Owned::CData(self.text_of(id).to_string()),
             Kind::Text => Owned::Text(self.text_of(id).to_string()),
@@ -1925,9 +1934,11 @@ impl Dom {
         }
     }
 
-    fn build(&mut self, o: &Owned) -> NodeId {
+    /// The nodes of `o` made in this arena. `values` gets the controls whose value is still to be
+    /// copied (`clone_node_with_values`).
+    fn build(&mut self, o: &Owned, values: &mut Vec<(NodeId, NodeId)>) -> NodeId {
         match o {
-            Owned::Element { namespace, prefix, tag, attrs, children, contents, shadow, started } => {
+            Owned::Element { namespace, prefix, tag, attrs, children, contents, shadow, started, controls } => {
                 let id = self.create_element(tag);
                 let ns = self.namespace_number(namespace).unwrap_or(0);
                 self.nodes[id as usize].ns = ns;
@@ -1941,7 +1952,7 @@ impl Dom {
                 }
                 if let Some(&frag) = self.template_contents.get(&id) {
                     for c in contents {
-                        let cid = self.build(c);
+                        let cid = self.build(c, values);
                         self.insert_child(frag, cid, NONE);
                     }
                 }
@@ -1961,15 +1972,21 @@ impl Dom {
                 }
                 // (after the attributes: an `is` attribute is the copy's is value)
                 self.init_ce_state(id);
+                if let Some((original, bits)) = *controls {
+                    self.set_form_state(id, bits, bits);
+                    if bits & forms::FORM_VALUE_DIRTY != 0 {
+                        values.push((original, id));
+                    }
+                }
                 if let Some((flags, shadow_children)) = shadow {
                     let root = self.new_shadow_root(id, *flags);
                     for c in shadow_children {
-                        let cid = self.build(c);
+                        let cid = self.build(c, values);
                         self.insert_child(root, cid, NONE);
                     }
                 }
                 for c in children {
-                    let cid = self.build(c);
+                    let cid = self.build(c, values);
                     self.insert_child(id, cid, NONE);
                 }
                 id
@@ -1987,7 +2004,7 @@ impl Dom {
                     self.document_modes.insert(doc, *mode);
                 }
                 for c in children {
-                    let cid = self.build(c);
+                    let cid = self.build(c, values);
                     self.insert_child(doc, cid, NONE);
                 }
                 doc
@@ -1995,7 +2012,7 @@ impl Dom {
             Owned::Fragment(children) => {
                 let id = self.create_fragment();
                 for c in children {
-                    let cid = self.build(c);
+                    let cid = self.build(c, values);
                     self.insert_child(id, cid, NONE);
                 }
                 id
@@ -3763,7 +3780,7 @@ mod tests {
         assert_eq!(d.get_attribute(p, "e:x"), Some("3"));
         d.set_target_element(DOCUMENT, p);
         let mut other = Dom::new();
-        let copy = other.build(&d.snapshot(p, false));
+        let copy = other.build(&d.snapshot(p, false), &mut Vec::new());
         assert_eq!(other.attribute_at(copy, 0), Some(("http://example.org/", Some("e"), "x", "3")));
         let back = Dom::from_bytes(&d.to_bytes()).expect("restores");
         assert_eq!(back.attribute_names(p), ["e:x", "x"]);
@@ -3793,7 +3810,7 @@ mod tests {
         let copy = d.clone_node(x, true);
         assert_eq!((&*d.qualified_name(copy), d.node(copy).ns), ("e:Abc", d.node(x).ns));
         let mut other = Dom::new();
-        let moved = other.build(&d.snapshot(x, true));
+        let moved = other.build(&d.snapshot(x, true), &mut Vec::new());
         assert_eq!((other.namespace_uri(other.node(moved).ns), &*other.qualified_name(moved)), ("http://example.org/", "e:Abc"));
         let back = Dom::from_bytes(&d.to_bytes()).expect("restores");
         assert_eq!((back.namespace_uri(back.node(x).ns), &*back.qualified_name(x)), ("http://example.org/", "e:Abc"));
@@ -3863,6 +3880,27 @@ mod tests {
         assert_eq!(d.custom_states(e).len(), 1);
         d.set_custom_state(e, "Größe", false);
         assert!(d.custom_states.is_empty());
+    }
+
+    #[test]
+    fn a_control_s_state_is_cloned() {
+        let mut d = Dom::parse("<template><input></template><p><input><input type=checkbox><option></option></p>");
+        let find = |d: &Dom, tag: &str| (0..d.nodes.len() as NodeId).filter(|&n| d.node(n).kind == Kind::Element && d.tag(n) == tag).collect::<Vec<_>>();
+        let (inputs, p, template, option) = (find(&d, "input"), find(&d, "p")[0], find(&d, "template")[0], find(&d, "option")[0]);
+        d.set_form_state(inputs[0], FORM_VALUE_DIRTY, FORM_VALUE_DIRTY);
+        d.set_form_state(inputs[1], FORM_STATE_ALL, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CUSTOM_ERROR);
+        d.set_form_state(inputs[2], FORM_STATE_ALL, FORM_CHECKED_SET | FORM_CHECKED | FORM_INDETERMINATE);
+        d.set_form_state(option, FORM_STATE_ALL, FORM_SELECTED_SET | FORM_SELECTED);
+        let (copy, values) = d.clone_node_with_values(p, true);
+        let copies: Vec<_> = d.children(copy).collect();
+        assert_eq!(values, [(inputs[1], copies[0])]);
+        assert_eq!(copies.iter().map(|&c| d.form_state(c)).collect::<Vec<_>>(),
+            [FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, FORM_CHECKED_SET | FORM_CHECKED | FORM_INDETERMINATE, 0]);
+        // a template's contents with it, only in a deep copy
+        let (copy, values) = d.clone_node_with_values(template, true);
+        let inside = d.children(d.template_contents[&copy]).next().unwrap();
+        assert_eq!(values, [(inputs[0], inside)]);
+        assert!(d.clone_node_with_values(template, false).1.is_empty());
     }
 
     #[test]

@@ -4585,6 +4585,7 @@ static std::pair<std::string, std::string> AttrKeyOf(uint32_t self, const std::s
 }
 
 static bool CallMrtHook(JSContext* cx, const char* aName, const JS::HandleValueArray& aArgs, JS::MutableHandleValue aRval);
+static uint32_t CloneWithValues(JSContext* cx, uint32_t aNode, bool aDeep, uint32_t aDocument = 0);
 // An event handler content attribute set (its value) or removed (nullopt): the window's
 // __mrt.eventAttrChanged keeps the handler uncompiled, or removes it (Gecko's AfterSetAttr calling
 // Element::SetEventHandler, and EventListenerManager::RemoveEventHandler). prelude.js decides
@@ -6001,6 +6002,38 @@ static void CopyIsValues(uint32_t aOriginal, uint32_t aCopy, bool aDeep) {
   }
 }
 
+// The copy of node `aNode` (mrt_dom_clone), made for document `aDocument` if that is not 0, with the
+// values of its inputs and textareas (HTML's cloning steps).
+//
+// The arena copies all of their state but a dirty value itself. __mrt.controlValue (bridge.js) has it,
+// in a table of the window whose `value` accessor the element has: the original's and the copy's can be
+// two windows. The copy's document is set first, since its reflector is made here.
+static uint32_t CloneWithValues(JSContext* cx, uint32_t aNode, bool aDeep, uint32_t aDocument) {
+  size_t count = 0;
+  uint32_t clone = mrt_dom_clone(tJs->host, aNode, aDeep, &count);
+  if (aDocument) mrt_dom_place_in(tJs->host, clone, aDocument);
+  // (the ids first, as in Query)
+  std::vector<uint32_t> ids(count * 2);
+  for (size_t i = 0; i < ids.size(); i++) ids[i] = mrt_dom_result(tJs->host, i);
+  JS::RootedValueArray<2> args(cx);
+  JS::RootedValue value(cx), ignored(cx);
+  // an element's value read (`args[1]` undefined) or set, in its own window
+  auto controlValue = [&](uint32_t aControl, JS::MutableHandleValue aRval) {
+    if (!Wrap(cx, aControl, args[0])) return false;
+    JSAutoRealm realm(cx, &args[0].toObject());
+    return JS_WrapValue(cx, args[1]) && CallMrtHook(cx, "controlValue", args, aRval);
+  };
+  for (size_t i = 0; i < count; i++) {
+    args[1].setUndefined();
+    if (controlValue(ids[2 * i], &value) && value.isString()) {
+      args[1].set(value);
+      if (controlValue(ids[2 * i + 1], &ignored)) continue;
+    }
+    JS_ClearPendingException(cx);
+  }
+  return clone;
+}
+
 NATIVE(Node_cloneNode) {
   THIS_NODE;
   AutoCEReaction ceReaction(cx);
@@ -6008,7 +6041,7 @@ NATIVE(Node_cloneNode) {
     ThrowNamedDOMException(cx, "NotSupportedError", "ShadowRoot nodes are not clonable.");
     return false;
   }
-  uint32_t clone = mrt_dom_clone(tJs->host, self, JS::ToBoolean(args.get(0)));
+  uint32_t clone = CloneWithValues(cx, self, JS::ToBoolean(args.get(0)));
   CopyIsValues(self, clone, JS::ToBoolean(args.get(0)));
   EnqueueUpgradesForNewSubtree(clone);
   return Wrap(cx, clone, args.rval());
@@ -6036,11 +6069,10 @@ NATIVE(Document_importNode) {
     ThrowNamedDOMException(cx, "NotSupportedError", "Operation is not supported");
     return false;
   }
-  uint32_t clone = mrt_dom_clone(tJs->host, node, JS::ToBoolean(args.get(1)));
-  CopyIsValues(node, clone, JS::ToBoolean(args.get(1)));
   // the copy belongs to the importing document, its templates' contents to that document's contents
   // owner (Document::ImportNode, nsINode::CloneAndAdopt)
-  if (uint32_t doc = NodeOf(args.thisv())) mrt_dom_place_in(tJs->host, clone, doc);
+  uint32_t clone = CloneWithValues(cx, node, JS::ToBoolean(args.get(1)), NodeOf(args.thisv()));
+  CopyIsValues(node, clone, JS::ToBoolean(args.get(1)));
   EnqueueUpgradesForNewSubtree(clone);
   return Wrap(cx, clone, args.rval());
 }

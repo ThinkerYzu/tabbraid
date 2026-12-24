@@ -50,6 +50,10 @@ pub const FORM_SET_VALUE_MISSING: u32 = 1 << 18;
 pub const FORM_SET_OTHER_ERRORS: u32 = 0xff << 19;
 pub const FORM_STATE_ALL: u32 = ((1 << 11) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
 
+/// What a copy of an input or textarea keeps (HTML's cloning steps; Gecko's HTMLInputElement::Clone and
+/// HTMLTextAreaElement::CopyInnerTo): not a custom error, nor an option's selectedness.
+pub const FORM_CLONED: u32 = FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CHECKED_SET | FORM_CHECKED | FORM_INDETERMINATE;
+
 /// The selector state of a form-related element (`Dom::form_selector_state`), as Gecko's
 /// `ElementState` bits would have them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -3993,12 +3993,14 @@ extern "C" fn mrt_dom_doctype_id(h: *mut c_void, id: u32, which: i32, out: *mut 
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn mrt_dom_clone(h: *mut c_void, id: u32, deep: i32) -> u32 {
+extern "C" fn mrt_dom_clone(h: *mut c_void, id: u32, deep: i32, nvalues: *mut usize) -> u32 {
     let h = unsafe { host(h) };
-    if !valid(h, id) {
-        return NONE;
+    let (copy, values) = if valid(h, id) { h.dom.clone_node_with_values(id, deep != 0) } else { (NONE, Vec::new()) };
+    unsafe { *nvalues = values.len() };
+    if !values.is_empty() {
+        h.results = values.into_iter().flat_map(|(original, copy)| [original, copy]).collect();
     }
-    h.dom.clone_node(id, deep != 0)
+    copy
 }
 
 /// Markup parsed into a new fragment in the context of element `context` (0: a `<body>`).

@@ -264,7 +264,7 @@ void mrt_dom_encode_text(uint32_t op, const char* label, size_t label_len, const
 void mrt_dom_document_content_type(void* host, uint32_t doc, const char** out, size_t* len);
 // XSLT's result document: its content type (unless ct is null) and the encoding of a charset label
 void mrt_dom_set_document_info(void* host, uint32_t doc, const char* ct, size_t ct_len, const char* charset, size_t charset_len);
-uint32_t mrt_dom_clone(void* host, uint32_t id, int32_t deep);
+uint32_t mrt_dom_clone(void* host, uint32_t id, int32_t deep, size_t* nvalues);
 // innerHTML: the markup parsed as body content into a new fragment; returns the fragment.
 // markup parsed into a new fragment in the context of element `context` (0: a <body>)
 uint32_t mrt_dom_parse_fragment(void* host, const char* s, size_t len, uint32_t context);
