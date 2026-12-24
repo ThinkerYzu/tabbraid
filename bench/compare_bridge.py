@@ -260,6 +260,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 direction, an image button's click point, range and color inputs' values
   body-form-data  Response.formData() and Request.formData() (GAPS B470), in the page and in a worker: content types,
                 the headers, boundaries and line breaks of multipart parts, URL-encoded bodies, streams
+  beacon-body   navigator.sendBeacon's data (GAPS B472): the content type and bytes the server gets of strings, buffers,
+                Blobs, URLSearchParams and FormData, the preflight a Blob's type needs at another origin, and the errors
   form-double-submit  form.submit() in a listener of a click that submits the form too (GAPS B468): one submission
                 is made, the click's, or the listener's last one when the click or its submit event is canceled;
                 which controls' clicks do this, clicks in clicks, and forms and buttons that move
@@ -312,7 +314,7 @@ URL_SUFFIXES = {"form-target": f"?ws2={SECOND_WS_PORT}", "character-sets": f"?ot
 
 
 # a case whose document needs response headers: served by ws_echo.py's /doc/ with <case>.html.headers
-DOC_CASES = ("form-target", "form-double-submit", "form-data", "form-encoding", "fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
+DOC_CASES = ("beacon-body", "form-target", "form-double-submit", "form-data", "form-encoding", "fetch-policy", "fetch-coep", "fetch-coep-cl", "websocket-policy")
 
 
 # a case loaded from another host than localhost (permissions-profile: a subdomain of a subdomain,
@@ -358,7 +360,7 @@ CASE_PROFILES = {"permissions-profile": PERMISSIONS_PROFILE}
 
 # environment for the runtime's side of a case (class-strings: no missing-API log, whose proxies sit
 # in the prototype chains the case walks; form-target: requests as navigations, which a tab's fetch is not)
-CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}, "form-double-submit": {"API_PROCESS": "all"}, "form-data": {"API_PROCESS": "all"}, "form-encoding": {"API_PROCESS": "all"}}
+CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}, "form-double-submit": {"API_PROCESS": "all"}, "form-data": {"API_PROCESS": "all"}, "beacon-body": {"API_PROCESS": "all"}, "form-encoding": {"API_PROCESS": "all"}}
 
 # a case whose profile Firefox makes by running a page (<case>-seed.html) on a fresh one: what that page
 # stores (idb-profile: IndexedDB databases) is then in each side's copy
@@ -377,7 +379,7 @@ def seed_profile(case, path):
 # how long a case with input runs in the runtime (INTERACTIVE_S), when 8 s is not enough
 INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
 # when Firefox's tab is read (firefox_probe.py's EVERY, twice), for a case that runs longer than 12 s
-PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20", "form-encoding": "15", "form-values": "12"}
+PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20", "beacon-body": "12", "form-encoding": "15", "form-values": "12"}
 
 
 def run(case, tmp):

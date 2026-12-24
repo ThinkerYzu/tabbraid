@@ -22,6 +22,7 @@ standard library, enough for the case.
              for a preflight, pacao and pstatus for the preflight only, corp, setcookie: Set-Cookie lines,
              type, body, enc: gzip or deflate); without `body`, the request as the server saw it (JSON)
              rc=1: Cache-Control and Pragma reported too (the fetch-policy case's cache modes)
+             rb=1: its /log entry has its body too, a character per byte (the beacon-body case)
   /frame?... HTTP, for the form-target case: a document that posts the request it answers (method,
              query, body, some headers) to the top window; slow=MS waits first, status=204 has no
              content, status=30x&to=URL redirects
@@ -94,7 +95,7 @@ class Handler(socketserver.StreamRequestHandler):
             self.answer(200, [("Content-Type", "application/json"), ("Access-Control-Allow-Origin", origin or "*")], out)
             return
         seen = {k: headers[k] for k in REPORTED + (REPORTED_CACHE if "rc" in q else []) if k in headers}
-        SEEN.append({"method": method, "id": q.get("id", ""), "h": seen})
+        SEEN.append({"method": method, "id": q.get("id", ""), "h": seen, **({"body": body.decode("latin-1")} if "rb" in q else {})})
         if method == "OPTIONS":
             out = cors(q.get("pacao", q.get("acao")))
             for key, name in (("acac", "Access-Control-Allow-Credentials"), ("acam", "Access-Control-Allow-Methods"),

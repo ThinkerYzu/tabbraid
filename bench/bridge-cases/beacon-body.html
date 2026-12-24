@@ -1,0 +1,83 @@
+<!doctype html>
+<!-- What navigator.sendBeacon sends, against release Firefox: bench/compare_bridge.py beacon-body
+     (GAPS B472). The method, content type and body bytes the server gets for each kind of data, the
+     preflight a type of its own needs at another origin, and the data it refuses. Loaded from
+     ws_echo.py, whose /log keeps each beacon's body, a character per byte (DOC_CASES). -->
+<html><head><meta charset="utf-8"><title>beacon-body</title></head><body><p>beacon body</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const ascii = s => String(s).replace(/[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const L = (...a) => log.push(ascii(a.join(" ")).replaceAll(location.port, "PORT"));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const A = async (title, f) => { try { L(title, JSON.stringify(await f())); } catch (e) { L(title, "rejects", e.name, e.message); } };
+  const other = `http://127.0.0.1:${location.port}`;
+  let n = 0;
+  // the requests the server saw for one beacon, up to its POST: [method, content type, body]
+  const beacon = async (args, base = "", query = "", last = "POST") => {
+    const id = "b" + n++, sent = navigator.sendBeacon(`${base}/h?rb=1&id=${id}${query}`, ...args);
+    for (let i = 0; i < 50; i++) {
+      const seen = (await (await fetch("/log")).json()).filter(e => e.id === id);
+      if (seen.some(e => e.method === last)) return [sent, ...seen.map(e => {
+        const type = e.h["content-type"] ?? null, b = /boundary=(\S+)/.exec(type ?? "");
+        return [e.method, type, e.body].map(s => (b && s ? s.replaceAll(b[1], "BOUNDARY") : s));
+      })];
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return [sent, "not seen"];
+  };
+  await fetch("/log?clear=1");
+
+  const all = Uint8Array.from({ length: 256 }, (_, i) => i);
+  await A("no data", () => beacon([]));
+  await A("undefined", () => beacon([undefined]));
+  await A("null", () => beacon([null]));
+  await A("string", () => beacon(["hi \u00e9 \u{1f600}"]));
+  await A("lone surrogate", () => beacon(["a\ud800b"]));
+  await A("empty string", () => beacon([""]));
+  await A("number", () => beacon([12]));
+  await A("object", () => beacon([{ a: 1 }]));
+  await A("toString", () => beacon([{ toString() { return "mine"; } }]));
+  await A("String object", () => beacon([new String("boxed")]));
+  await A("array", () => beacon([[1, 2]]));
+
+  await A("ArrayBuffer", () => beacon([all.buffer]));
+  await A("empty ArrayBuffer", () => beacon([new ArrayBuffer(0)]));
+  await A("Uint8Array", () => beacon([all]));
+  await A("part of a buffer", () => beacon([all.subarray(250, 254)]));
+  await A("Uint16Array", () => beacon([Uint16Array.of(0x3132, 0xff00)]));
+  await A("DataView", () => beacon([new DataView(all.buffer, 1, 3)]));
+  await A("changed after", () => { const b = Uint8Array.of(1, 2), p = beacon([b]); b.fill(9); return p; });
+
+  await A("Blob", () => beacon([new Blob([all])]));
+  await A("text Blob", () => beacon([new Blob(["123"], { type: "text/plain" })]));
+  await A("json Blob", () => beacon([new Blob(['{"a":"\u00e9"}'], { type: "application/json; charset=UTF-8" })]));
+  await A("upper case type", () => beacon([new Blob(["x"], { type: "Application/X-B" })]));
+  await A("type that is no MIME type", () => beacon([new Blob(["x"], { type: "nonsense" })]));
+  await A("empty Blob", () => beacon([new Blob([])]));
+  await A("empty typed Blob", () => beacon([new Blob([], { type: "a/b" })]));
+  await A("slice", () => beacon([new Blob([all], { type: "a/b" }).slice(3, 6, "c/d")]));
+  await A("File", () => beacon([new File([all], "f.bin", { type: "image/x-f" })]));
+
+  await A("URLSearchParams", () => beacon([new URLSearchParams("a=1&b= \u00e9&a=%zz")]));
+  await A("empty URLSearchParams", () => beacon([new URLSearchParams()]));
+  await A("FormData", () => { const d = new FormData(); d.append("t", "x\u00e9"); d.append("f", new Blob([all], { type: "a/b" })); return beacon([d]); });
+
+  // another origin: a type that is not safelisted asks first
+  const allow = "&acao=echo&acac=true&acam=POST&acah=content-type";
+  await A("other origin, text Blob", () => beacon([new Blob(["1"], { type: "text/plain" })], other, allow));
+  await A("other origin, buffer", () => beacon([all.subarray(65, 70)], other, allow));
+  await A("other origin, json Blob", () => beacon([new Blob(["{}"], { type: "application/json" })], other, allow));
+  // (not what the call returned: the runtime's is false when it learns of the refusal in the call)
+  await A("other origin, json Blob refused", async () => (await beacon([new Blob(["{}"], { type: "application/json" })], other, "", "OPTIONS")).slice(1));
+
+  // data it cannot take
+  T("shared buffer", () => navigator.sendBeacon("/h", new Uint8Array(new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer)));
+  T("resizable buffer", () => navigator.sendBeacon("/h", new ArrayBuffer(4, { maxByteLength: 8 })));
+  T("view of a resizable buffer", () => navigator.sendBeacon("/h", new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }))));
+  T("stream", () => navigator.sendBeacon("/h", new Blob(["x"]).stream()));
+  T("symbol", () => navigator.sendBeacon("/h", Symbol("s")));
+  T("toString that throws", () => navigator.sendBeacon("/h", { toString() { throw new RangeError("mine"); } }));
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

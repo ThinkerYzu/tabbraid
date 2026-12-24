@@ -804,13 +804,19 @@
   // A beacon is queued and the call returns (B222): in the HTTP viewer it is a live fetch job of
   // the API process, polled to its end in timer tasks and never answered to the page, so the task
   // that sent it (Google's click handlers send several) does not wait for the transfer.
+  // The data is sent as fetch sends it (Gecko's BodyExtractor): bytes and Blobs as they are, with
+  // the type of a Blob, FormData or URLSearchParams (B472). Data that cannot be converted throws,
+  // as in Web IDL.
   navigator.sendBeacon = (url, data) => {
+    if (implementsInterface(data, "ReadableStream")) throw new TypeError("Navigator.sendBeacon: sendBeacon cannot send a ReadableStream body");
+    const headers = new Headers(), form = formDataBody(data);
+    const branch = ArrayBuffer.isView(data) ? "ArrayBufferView" : "ArrayBuffer";
+    const bytes = form ? form.bytes : bytesOf(data, `Navigator.sendBeacon: ${branch} branch of (ReadableStream or (Blob or (ArrayBufferView or ArrayBuffer) or FormData or URLSearchParams or USVString))`);
+    const body = bytes || (data == null || data instanceof URLSearchParams ? bodyText(data) : `${data}`);
+    if (form) headers.set("content-type", form.contentType);
+    else setBlobContentType(headers, data);
     try {
-      const form = formDataBody(data);
-      const request = { url: resolve(url, pageURL.href), method: "POST", body: data == null || form ? null : String(data), noBody: true,
-        ...(form ? { bodyBase64: toBase64(form.bytes), headers: [["content-type", form.contentType]] } : {}) };
-      if (env.fetchAsync) request.call = "start";
-      const r = bridge("fetch", request);
+      const r = forward(resolve(url, pageURL.href), "POST", headers, body, undefined, { async: true, noBody: true });
       if (r && r.job) receiveResponse(r).catch(() => {});
       return true;
     } catch (e) { return false; }
