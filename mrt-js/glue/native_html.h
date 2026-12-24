@@ -205,13 +205,14 @@ static bool ReflectedString(JSContext* cx, const std::optional<std::string>& v, 
   }
   return NewString(cx, v->data(), v->size(), rval);
 }
+// (as Gecko's SetAttr and UnsetAttr of kNameSpaceID_None: an attribute of that name in another namespace stays)
 static void ReflectWrite(JSContext* cx, uint32_t el, const std::string& attr, const std::string& value) {
   AutoCEReaction ceReaction(cx);
-  SetAttr(el, attr, value);
+  SetAttrNS(cx, el, "", std::nullopt, attr, value);
 }
 static void ReflectRemove(JSContext* cx, uint32_t el, const std::string& attr) {
   AutoCEReaction ceReaction(cx);
-  RemoveAttr(cx, el, attr);
+  RemoveAttrNS(cx, el, "", attr);
 }
 
 enum { RF_SPEC, RF_CHECK };

@@ -292,7 +292,9 @@
   const rawHandlers = share("rawHandlers", () => new WeakSet());
   const nativeCompileEventHandler = isWorker ? null : global.__mrtCompileEventHandler;
   delete global.__mrtCompileEventHandler;
-  const getAttributeNative = isWorker ? null : Element.prototype.getAttribute;
+  const getAttributeNSNative = isWorker ? null : Element.prototype.getAttributeNS;
+  // (the attribute in no namespace, the only one that means anything to an element)
+  const readAttribute = (el, name) => reflectApply(getAttributeNSNative, el, [null, name]);
   const SVG_NS = "http://www.w3.org/2000/svg", MATHML_NS = "http://www.w3.org/1998/Math/MathML";
   // The HTML elements whose form owner is on a handler's scope chain (GetScopeChainParent:
   // nsGenericHTMLFormControlElement, HTMLImageElement, and HTMLLegendElement with its fieldset's)
@@ -342,7 +344,7 @@
     } else if (!nativeImplements(target, "Element")) {
       return undefined;
     }
-    const body = reflectApply(getAttributeNative, el, [name]);
+    const body = readAttribute(el, name);
     if (body === null || eventAttributeTarget(el, name) !== target) return undefined;
     return rawHandler(body, el);
   }
@@ -3247,7 +3249,7 @@
   function runModuleScript(el) {
     if (alreadyStarted.has(el)) return -1;
     alreadyStarted.add(el);
-    const src = el.getAttribute("src");
+    const src = readAttribute(el, "src");
     let result;
     // the module's evaluation is page code (ScriptLoader::EvaluateScript's nsAutoMicroTask)
     if (src === null) {
@@ -3265,7 +3267,7 @@
   // children changed steps, and appendChild, insertBefore and the textContent setter around them are
   // the C++ layer's (native_nodes.h's WithInsertionSteps); they call __mrt.insertedLink and
   // __mrt.insertedScript below.
-  const isModuleScript = el => (el.getAttribute("type") || "").trim().toLowerCase() === "module";
+  const isModuleScript = el => (readAttribute(el, "type") || "").trim().toLowerCase() === "module";
 
   // ---- windows and frames (DESIGN, "Same-origin frames: the build plan") ----
   //
@@ -3378,9 +3380,9 @@
   // `label` names the parent's load blocker.
   function resolveFrameNavigation(el) {
     // (srcdoc is an iframe's: a legacy frame has none, HTMLFrameElement)
-    const srcdoc = el.localName === "iframe" ? el.getAttribute("srcdoc") : null;
+    const srcdoc = el.localName === "iframe" ? readAttribute(el, "srcdoc") : null;
     if (srcdoc !== null) return { kind: "srcdoc", html: srcdoc, url: "about:srcdoc", label: "frame srcdoc" };
-    const src = el.getAttribute("src");
+    const src = readAttribute(el, "src");
     if (src === null || src.trim() === "") return { kind: "none" };
     if (!isInitialBlank(src)) return { kind: "url", url: src, label: "frame " + src };
     if (isJavascriptURL(src)) return { kind: "javascript", url: src };
@@ -3399,7 +3401,7 @@
   // attribute is eager is left out. Everything else loads now. With the pilot on, a decision also
   // carries the rule (`rule`) or why none applied (`fallback`), for the frame-policy log lines.
   const isLazyFrame = el => el.localName === "iframe" && el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
-    (el.getAttribute("loading") || "").trim().toLowerCase() === "lazy" && !scriptingDisabled();
+    (readAttribute(el, "loading") || "").trim().toLowerCase() === "lazy" && !scriptingDisabled();
   // Whether this window's document has scripting disabled (Document::IsScriptEnabled): a frame
   // sandboxed without allow-scripts, or inside one, as the sandboxing flags are inherited. The
   // runtime does not enforce sandboxing (its scripts still run); this is only the lazy-loading
@@ -3410,7 +3412,7 @@
       for (let w = global, depth = 0; w && depth < 64; depth++) {
         const frame = w.frameElement;
         if (!frame) return false;
-        const sandbox = frame.getAttribute("sandbox");
+        const sandbox = readAttribute(frame, "sandbox");
         if (sandbox !== null && !/(^|[\t\n\f\r ])allow-scripts([\t\n\f\r ]|$)/i.test(sandbox)) return true;
         w = frame.ownerDocument.defaultView;
       }
@@ -3427,11 +3429,11 @@
   // "defer" holds the frame as "script" (released as an ad is), its "load" starts it now and keeps
   // it from the geometry check (`scriptLoad`); for "pass" and every failure the built-in decision
   // stands, with `script` saying why, for the log.
-  const isEagerFrame = el => el.localName === "iframe" && (el.getAttribute("loading") || "").trim().toLowerCase() === "eager";
+  const isEagerFrame = el => el.localName === "iframe" && (readAttribute(el, "loading") || "").trim().toLowerCase() === "eager";
   // the author's loading mode of a frame, as the script's facts give it
   const loadingMode = el => {
     if (el.localName !== "iframe") return "auto";
-    const v = (el.getAttribute("loading") || "").trim().toLowerCase();
+    const v = (readAttribute(el, "loading") || "").trim().toLowerCase();
     return v === "lazy" || v === "eager" ? v : "auto";
   };
   function decideFrameNavigation(el, nav, trigger) {

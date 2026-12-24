@@ -3015,7 +3015,7 @@ extern "C" fn mrt_dom_get_element_by_id(h: *mut c_void, root: u32, s: *const c_c
     let dom = &h.dom;
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        if dom.node(id).kind == Kind::Element && dom.get_attribute(id, "id") == Some(want) {
+        if dom.node(id).kind == Kind::Element && dom.get_attribute_ns(id, "", "id") == Some(want) {
             return id;
         }
         let first = stack.len();

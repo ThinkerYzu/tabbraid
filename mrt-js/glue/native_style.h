@@ -70,7 +70,7 @@ static std::string InlineCss(uint32_t el) {
 static void WriteInlineCss(JSContext* cx, uint32_t el, const std::optional<std::string>& next) {
   if (!next) return;
   AutoCEReaction ceReaction(cx);
-  SetAttr(el, "style", *next);
+  SetAttrNS(cx, el, "", std::nullopt, "style", *next);
 }
 static std::string ComputedOp(int op, uint32_t el, const std::string& pseudo, const std::string& name) {
   const char* out = nullptr;

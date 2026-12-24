@@ -141,12 +141,7 @@ static void QueryIds(uint32_t root, const std::string& sel, std::vector<uint32_t
   int32_t n = mrt_dom_query(tJs->host, root, sel.data(), sel.size(), 0);
   for (int32_t i = 0; i < n; i++) out.push_back(mrt_dom_result(tJs->host, i));
 }
-static std::optional<std::string> NodeAttr(uint32_t el, const char* name) {
-  const char* s;
-  size_t len;
-  if (!mrt_dom_get_attr(tJs->host, el, name, strlen(name), &s, &len)) return std::nullopt;
-  return std::string(s, len);
-}
+static std::optional<std::string> NodeAttr(uint32_t el, const char* name) { return AttrOf(el, name); }
 // Whether a tag name is one a type selector names as it is (prelude.js's isPlainTagName had it):
 // an ASCII letter or `_`, then letters, digits, `_` and `-`.
 static bool IsPlainTagName(const std::string& s) {
@@ -1343,7 +1338,7 @@ class DOMStringMapHandler : public js::ForwardingProxyHandler {
     if (!attr) return true;
     const char* s;
     size_t len;
-    if (!mrt_dom_get_attr(tJs->host, Element(proxy), attr->data(), attr->size(), &s, &len)) return true;
+    if (!mrt_dom_get_attr_ns(tJs->host, Element(proxy), "", 0, attr->data(), attr->size(), &s, &len)) return true;
     return NewString(cx, s, len, v);
   }
   bool getOwnPropertyDescriptor(JSContext* cx, JS::HandleObject proxy, JS::HandleId id,
@@ -1365,8 +1360,7 @@ class DOMStringMapHandler : public js::ForwardingProxyHandler {
     // (Element::SetAttribute's checks: a name that is not a valid attribute name throws)
     if (!IsValidAttributeLocalName(*attr)) return ThrowNamedDOMException(cx, "InvalidCharacterError", "String contains an invalid character");
     AutoCEReaction ceReaction(cx);
-    SetAttr(Element(proxy), *attr, text);
-    return true;
+    return SetAttrNS(cx, Element(proxy), "", std::nullopt, *attr, text);
   }
   bool defineProperty(JSContext* cx, JS::HandleObject proxy, JS::HandleId id, JS::Handle<JS::PropertyDescriptor> desc,
                       JS::ObjectOpResult& result) const override {
@@ -1403,9 +1397,9 @@ class DOMStringMapHandler : public js::ForwardingProxyHandler {
     uint32_t el = Element(proxy);
     const char* s;
     size_t len;
-    if (attr && mrt_dom_get_attr(tJs->host, el, attr->data(), attr->size(), &s, &len)) {
+    if (attr && mrt_dom_get_attr_ns(tJs->host, el, "", 0, attr->data(), attr->size(), &s, &len)) {
       AutoCEReaction ceReaction(cx);
-      RemoveAttr(cx, el, *attr);
+      RemoveAttrNS(cx, el, "", *attr);
     }
     return result.succeed();
   }
@@ -1416,6 +1410,7 @@ class DOMStringMapHandler : public js::ForwardingProxyHandler {
     for (uint32_t i = 0;; i++) {
       std::optional<std::string> name = AttrPart(el, i, 2);
       if (!name) break;
+      if (AttrPart(el, i, 0).value_or("").size()) continue;
       if (std::optional<std::string> prop = AttrToDataProp(*name)) names.push_back(*prop);
     }
     JS::RootedValue v(cx);
@@ -1858,7 +1853,7 @@ static void WriteTokens(JSContext* cx, JSObject* list, const std::vector<std::st
   std::string value;
   for (size_t i = 0; i < tokens.size(); i++) value += (i ? " " : "") + tokens[i];
   AutoCEReaction ceReaction(cx);
-  SetAttr(TokenElement(list), ListState(list)->a, value);
+  SetAttrNS(cx, TokenElement(list), "", std::nullopt, ListState(list)->a, value);
 }
 static bool HasHTMLWhitespace(const std::string& t) {
   for (char c : t) {
@@ -2030,7 +2025,7 @@ static bool TokenList_set_value(JSContext* cx, unsigned argc, JS::Value* vp) {
   std::string value;
   if (!ArgDOMString(cx, args.get(0), value)) return false;
   AutoCEReaction ceReaction(cx);
-  SetAttr(TokenElement(list), ListState(list)->a, value);
+  SetAttrNS(cx, TokenElement(list), "", std::nullopt, ListState(list)->a, value);
   args.rval().setUndefined();
   return true;
 }

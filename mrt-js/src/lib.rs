@@ -777,13 +777,13 @@ impl Page {
         let mut modules = Vec::new();
         for (i, id) in script_elements(&self.host.dom).into_iter().enumerate() {
             let dom = &self.host.dom;
-            let kind = dom.get_attribute(id, "type").unwrap_or("").trim().to_ascii_lowercase();
+            let kind = dom.get_attribute_ns(id, "", "type").unwrap_or("").trim().to_ascii_lowercase();
             if kind == "module" {
                 modules.push(id);
                 continue;
             }
             let classic = matches!(kind.as_str(), "" | "text/javascript" | "application/javascript");
-            if dom.get_attribute(id, "src").is_some() || !classic {
+            if dom.get_attribute_ns(id, "", "src").is_some() || !classic {
                 run.skipped += 1;
                 continue;
             }

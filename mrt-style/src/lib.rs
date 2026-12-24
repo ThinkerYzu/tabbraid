@@ -522,7 +522,7 @@ impl Tree {
             if slot == u32::MAX {
                 continue;
             }
-            for a in dom.attrs_of(id) {
+            for a in dom.attrs_of(id).iter().filter(|a| a.ns == 0) {
                 match dom.names.get(a.name) {
                     "id" => self.id_atoms.push((slot, Atom::from(dom.attr_value(a)))),
                     "style" => {

@@ -63,7 +63,7 @@
   const brand2d = (iface, member) => new TypeError(`'${member}' called on an object that does not implement interface ${iface}.`);
   const num2d = v => (numberIsFinite(v) && !objectIs(v, -0) ? v : { $n: objectIs(v, -0) ? "-0" : String(v) });
   const canvasDim = (canvas, name) => {
-    const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(canvas.getAttribute(name) || "");
+    const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(readAttribute(canvas, name) || "");
     const v = m ? Number(m[1]) : NaN;
     return numberIsFinite(v) && v <= 0x7fffffff ? v : (name === "width" ? 300 : 150);
   };
@@ -215,7 +215,7 @@
       if (!entry) return null;
       def = { url, b64: entry[0].toBase64(), type: entry[1] };
     } else {
-      def = { url, cors: img.getAttribute("crossorigin") };
+      def = { url, cors: readAttribute(img, "crossorigin") };
       // (task 6ba8a) with the proxy-resources option, the viewer loads it from its service
       const via = viewerImageVia(url, img);
       if (via !== undefined) def.via = via;

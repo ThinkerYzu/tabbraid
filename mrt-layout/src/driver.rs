@@ -1413,7 +1413,7 @@ pub fn ClientAreaAndScrollSize(aFrame: nsIFrame) -> (f64, f64, f64, f64) {
 /// The id attribute of an element.
 pub fn IdOf(aStyleDom: &StyleDom, aNode: NodeId) -> String {
     let dom = &aStyleDom.tree.dom;
-    dom.attrs_of(aNode).iter().find(|a| dom.names.get(a.name) == "id").map(|a| dom.attr_value(a).to_string()).unwrap_or_default()
+    dom.attrs_of(aNode).iter().find(|a| a.ns == 0 && dom.names.get(a.name) == "id").map(|a| dom.attr_value(a).to_string()).unwrap_or_default()
 }
 
 /// One element of the page for the per-element comparison with Firefox (`layoutcount --boxes`).
@@ -1432,7 +1432,7 @@ pub struct ElementBox {
 /// as an element.
 fn IsShadowRootTemplate(aStyleDom: &StyleDom, aNode: NodeId) -> bool {
     let dom = &aStyleDom.tree.dom;
-    dom.tag(aNode) == "template" && dom.attrs_of(aNode).iter().any(|a| dom.names.get(a.name) == "shadowrootmode")
+    dom.tag(aNode) == "template" && dom.attrs_of(aNode).iter().any(|a| a.ns == 0 && dom.names.get(a.name) == "shadowrootmode")
 }
 
 /// The border box of an element that has the primary frame `aPrimary`, in document CSS px: the union

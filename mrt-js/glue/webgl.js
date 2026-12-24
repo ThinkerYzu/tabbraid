@@ -65,7 +65,7 @@
     // the canvas size, as HTMLCanvasElement::GetWidthHeight: the attribute as a non-negative integer,
     // else 300 by 150
     const canvasSize = (canvas, name) => {
-      const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(canvas.getAttribute(name) || "");
+      const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(readAttribute(canvas, name) || "");
       const v = m ? Number(m[1]) : NaN;
       return numberIsFinite(v) && v <= 0x7fffffff ? v : (name === "width" ? 300 : 150);
     };
@@ -90,7 +90,7 @@
         }
         // (task 6ba8a) `via`: the service URL the viewer loads it from with the proxy-resources option
         const via = viewerImageVia(url, v);
-        return via === undefined ? { $img: url, cors: v.getAttribute("crossorigin") } : { $img: url, cors: v.getAttribute("crossorigin"), via };
+        return via === undefined ? { $img: url, cors: readAttribute(v, "crossorigin") } : { $img: url, cors: readAttribute(v, "crossorigin"), via };
       }
       if (typeof HTMLCanvasElement === "function" && v instanceof HTMLCanvasElement) {
         const other = contexts.get(v);

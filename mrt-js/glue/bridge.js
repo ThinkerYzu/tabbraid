@@ -220,16 +220,24 @@
     domCreateTextNode = isWorker ? null : Document.prototype.createTextNode,
     domCreateDocumentFragment = isWorker ? null : Document.prototype.createDocumentFragment,
     domSetAttribute = isWorker ? null : Element.prototype.setAttribute,
+    domGetAttributeNS = isWorker ? null : Element.prototype.getAttributeNS,
+    domHasAttributeNS = isWorker ? null : Element.prototype.hasAttributeNS,
     domSetAttributeNS = isWorker ? null : Element.prototype.setAttributeNS,
     domRemoveAttribute = isWorker ? null : Element.prototype.removeAttribute,
+    domRemoveAttributeNS = isWorker ? null : Element.prototype.removeAttributeNS,
     domAppendChild = isWorker ? null : Node.prototype.appendChild,
     domInsertBefore = isWorker ? null : Node.prototype.insertBefore,
     domQuerySelector = isWorker ? null : Document.prototype.querySelector,
     domTextContent = isWorker ? null : reflectGetOwnPropertyDescriptor(Node.prototype, "textContent"),
     domHead = isWorker ? null : reflectGetOwnPropertyDescriptor(Document.prototype, "head").get;
-  const writeAttribute = (el, name, value) => reflectApply(domSetAttribute, el, [name, value]),
+  // An attribute the runtime reads, sets or removes by its name is the one in no namespace, as in Gecko's
+  // GetAttr and SetAttr: one that setAttributeNS put in another namespace means nothing to an element,
+  // though getAttribute(name) finds it (GAPS B479).
+  const readAttribute = (el, name) => reflectApply(domGetAttributeNS, el, [null, name]),
+    hasAttribute = (el, name) => reflectApply(domHasAttributeNS, el, [null, name]),
+    writeAttribute = (el, name, value) => writeAttributeNS(el, null, name, value),
     writeAttributeNS = (el, ns, name, value) => reflectApply(domSetAttributeNS, el, [ns, name, value]),
-    deleteAttribute = (el, name) => reflectApply(domRemoveAttribute, el, [name]);
+    deleteAttribute = (el, name) => reflectApply(domRemoveAttributeNS, el, [null, name]);
 
   // ---- the bridge ----
 
@@ -631,9 +639,9 @@
       if (isWorker || !global.document) return "";
       const metas = global.document.getElementsByTagName("meta");
       for (let i = 0; i < metas.length; i++) {
-        const m = metas[i], name = m.getAttribute("name");
+        const m = metas[i], name = readAttribute(m, "name");
         if (name === null || name.toLowerCase() !== "referrer") continue;
-        const content = m.getAttribute("content");
+        const content = readAttribute(m, "content");
         if (seen.has(m) && seen.get(m) === content) continue;
         seen.set(m, content);
         const v = (content || "").replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
@@ -1227,7 +1235,7 @@
     if (isFrameWindow) {
       // (the initial about:blank is of its parent's origin, so its frame element is visible here)
       const frame = __mrtWindows(3);
-      if (frame) setContextName(global, Element.prototype.getAttribute.call(frame, "name") ?? "");
+      if (frame) setContextName(global, readAttribute(frame, "name") ?? "");
     } else if (env.navigation && typeof env.navigation.name === "string") {
       // A frame of another site runs as this runtime's main window: its name is the one its
       // embedder's runtime gave with frameOpen (B390). Google's SafeFrame reads its ad from it.
@@ -2628,11 +2636,11 @@
   // A script element's source fetched ahead of running it (an inserted script: SPEC decision 20)
   const prefetched = new WeakMap();
   // (with the element's referrerpolicy: ScriptLoader takes an invalid one as the document's)
-  const scriptRequest = (el, name) =>
-    ({ url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: el.getAttribute("referrerpolicy") || "" });
+  const scriptRequest = (el, name, read = readAttribute) =>
+    ({ url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: read(el, "referrerpolicy") || "" });
   // (`parsed`: a script the parser reached, whose fetch the preload scan may have started)
   function fetchScriptSource(el, parsed = false) {
-    const src = el.getAttribute("src");
+    const src = readAttribute(el, "src");
     if (src === null) return null;
     const name = resolve(src, documentBase());
     const request = scriptRequest(el, name);
@@ -2653,7 +2661,7 @@
   // and ad scripts held the page's thread 100-450 ms while the viewer's owner scrolled (B366).
   function startScriptJob(el, settle) {
     if (!env.fetchAsync) return false;
-    const src = el.getAttribute("src");
+    const src = readAttribute(el, "src");
     if (src === null) return false;
     const name = resolve(src, documentBase());
     let job = null;
@@ -2677,7 +2685,7 @@
     // runs (ScriptLoader::EvaluateScriptElement step 5): a document.write it makes with no insertion
     // point is ignored (prelude.js)
     const doc = el.ownerDocument;
-    const ignore = el.hasAttribute("src") || isModule(el);
+    const ignore = hasAttribute(el, "src") || isModule(el);
     if (ignore) global.__mrt.ignoreWrites(doc, 1);
     try { runScriptElementNow(el, dynamic); } finally { if (ignore) global.__mrt.ignoreWrites(doc, -1); }
   }
@@ -2685,9 +2693,9 @@
     // an inline script with no text is not started (HTML #prepare-the-script-element, step 5,
     // before "already started" is set): it runs once it gets children (its children changed
     // steps, prelude.js's scriptChildrenChanged)
-    if (!el.hasAttribute("src") && childText(el) === "") return;
+    if (!hasAttribute(el, "src") && childText(el) === "") return;
     ran.add(el);
-    const type = (el.getAttribute("type") || "").trim().toLowerCase();
+    const type = (readAttribute(el, "type") || "").trim().toLowerCase();
     if (!CLASSIC.has(type)) { scripts.not_js++; return; }
     // a window whose script was stopped runs no other, and fetches none (ScriptLoader's
     // ProcessScriptElement asks IsScriptEnabled first; GAPS B460)
@@ -2700,8 +2708,8 @@
       return;
     }
     // Firefox runs module scripts, so it skips the fallbacks marked nomodule
-    if (el.hasAttribute("nomodule")) { scripts.nomodule++; return; }
-    const src = el.getAttribute("src");
+    if (hasAttribute(el, "nomodule")) { scripts.nomodule++; return; }
+    const src = readAttribute(el, "src");
     let text = null, name = null;
     if (src !== null) {
       const f = prefetched.get(el) || fetchScriptSource(el, !dynamic);
@@ -2773,20 +2781,20 @@
   };
   global.__mrt.insertedScript = node => {
     if (ran.has(node)) return;
-    const ordered = !node.hasAttribute("async") && nonAsync.has(node);
+    const ordered = !hasAttribute(node, "async") && nonAsync.has(node);
     if (isModule(node)) {
       const run = insertedModuleTask(node, blockOnload("script module"));
       // The module loader fetches during execution. Reserve its position before
       // yielding so neither it nor a later classic script can overtake a dependency.
-      if (ordered && node.hasAttribute("src")) {
+      if (ordered && hasAttribute(node, "src")) {
         orderedScripts.push({ node, ready: clockNow(), run });
         if (orderedScripts.length === 1) global.__mrt.queueTask(runOrderedScripts);
       } else global.__mrt.queueTask(run);
-    } else if (node.hasAttribute("src")) {
+    } else if (hasAttribute(node, "src")) {
       // fetched now, run when its answer arrives (SPEC decision 20); a script whose async was set to
       // false by script keeps its place among the others like it (Gecko's ordered async list:
       // ScriptLoader::mNonAsyncExternalScriptInsertedRequests)
-      const unblock = blockOnload("script " + node.getAttribute("src"));
+      const unblock = blockOnload("script " + readAttribute(node, "src"));
       const run = () => { try { runScriptElement(node, true); } finally { unblock(); } };
       // with live jobs: run in the task that sees the answer, an ordered one once those before it ran
       const entry = ordered ? { node, ready: Infinity, run } : null;
@@ -2913,8 +2921,6 @@
   // converted number back (SetHTMLIntAttr, SetUnsignedIntAttr: above 2^31 - 1 the default,
   // SetDoubleAttr), with the IndexSizeErrors of Gecko's limited setters.
   if (!isWorker) {
-    // (taken now: the piece below reads and writes attributes through these, never the page's)
-    const getAttribute = Element.prototype.getAttribute, setAttribute = Element.prototype.setAttribute;
     // long: parse, default; setter ToInt32, with the limited length check against `limited`
     // ([other attribute, min first]); native (native_html.h)
     const longAttr = (C, prop, attr, parse, dflt, limited) =>
@@ -2984,8 +2990,8 @@
         return numberIsFinite(n) ? n : null;
       };
       const dimension = v => { const m = v === null ? null : /^[\t\n\f\r ]*(\d+)/.exec(v); return m && Number(m[1]) <= 2147483647 ? Number(m[1]) : null; };
-      const attrOf = (el, name) => reflectApply(getAttribute, el, [name]);
-      const writeAttr = (el, name, v) => reflectApply(setAttribute, el, [name, `${v}`]);
+      const attrOf = readAttribute;
+      const writeAttr = (el, name, v) => writeAttribute(el, name, `${v}`);
       const toInt32 = v => Number(v) | 0, toUint32 = v => Number(v) >>> 0;
       const toDouble = (v, what) => { const n = Number(v); if (!numberIsFinite(n)) throw new TypeError(`${what} is not a finite floating-point value.`); return n; };
       // HTMLInputElement::Width and Height: the image's size for an image input, else 0 (no layout
@@ -3201,7 +3207,7 @@
         el.parentElement.querySelector(":scope > summary") === el;
       const TAB_ZERO = new Set(["a", "area", "button", "input", "select", "textarea", "object", "iframe", "frame", "dialog"]);
       const tabIndexAttr = el => {
-        const v = el.getAttribute("tabindex");
+        const v = readAttribute(el, "tabindex");
         const m = v === null ? null : /^[\t\n\f\r ]*([+-]?[0-9]+)/.exec(v);
         if (m) { const n = Number(m[1]); if (n >= -2147483648 && n <= 2147483647) return n; }
         return null;
@@ -3213,13 +3219,13 @@
       def("SVGElement", "tabIndex", function () { return tabIndexAttr(this) ?? (this.localName === "a" ? 0 : -1); }, setTabIndex);
       for (const [iface, type] of objectEntries(FIXED_TYPES)) def(iface, "type", function () { return type; });
       def("HTMLElement", "draggable", function () {
-        const v = (this.getAttribute("draggable") || "").toLowerCase();
-        if (this.localName === "img" || (this.localName === "a" && this.hasAttribute("href"))) return v !== "false";
+        const v = (readAttribute(this, "draggable") || "").toLowerCase();
+        if (this.localName === "img" || (this.localName === "a" && hasAttribute(this, "href"))) return v !== "false";
         return v === "true";
       }, function (v) { writeAttribute(this, "draggable", v ? "true" : "false"); });
       const inherited = (el, attr, on, off) => {
         for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
-          const v = e.getAttribute(attr);
+          const v = readAttribute(e, attr);
           if (v === null) continue;
           const l = v.toLowerCase();
           if (on.includes(l)) return true;
@@ -3231,18 +3237,18 @@
         function (v) { writeAttribute(this, "translate", v ? "yes" : "no"); });
       def("HTMLElement", "spellcheck", function () { return inherited(this, "spellcheck", ["true", ""], ["false"]) ?? false; },
         function (v) { writeAttribute(this, "spellcheck", v ? "true" : "false"); });
-      def("HTMLElement", "autocorrect", function () { return (this.getAttribute("autocorrect") || "").toLowerCase() !== "off"; },
+      def("HTMLElement", "autocorrect", function () { return (readAttribute(this, "autocorrect") || "").toLowerCase() !== "off"; },
         function (v) { writeAttribute(this, "autocorrect", v ? "on" : "off"); });
-      def("HTMLElement", "accessKeyLabel", function () { const k = this.getAttribute("accesskey"); return k ? "Alt+Shift+" + k : ""; });
+      def("HTMLElement", "accessKeyLabel", function () { const k = readAttribute(this, "accesskey"); return k ? "Alt+Shift+" + k : ""; });
       const enumAttr = (prop, attr, map, missing, nullable) => def("HTMLElement", prop, function () {
-        const v = this.getAttribute(attr);
+        const v = readAttribute(this, attr);
         if (v === null) return nullable ? null : missing;
         const k = map[v.toLowerCase()];
         return k === undefined ? (nullable ? "manual" : missing) : k;
       }, function (v) { if (v === null && nullable) deleteAttribute(this, attr); else writeAttribute(this, attr, String(v)); });
       // (an invalid autocapitalize keyword is "sentences": Gecko's default for a present attribute)
       def("HTMLElement", "autocapitalize", function () {
-        const v = this.getAttribute("autocapitalize");
+        const v = readAttribute(this, "autocapitalize");
         if (v === null) return "";
         return { off: "none", none: "none", on: "sentences", sentences: "sentences", words: "words", characters: "characters" }[v.toLowerCase()] ?? "sentences";
       }, function (v) { writeAttribute(this, "autocapitalize", String(v)); });
@@ -3250,7 +3256,7 @@
       const openPopovers = new WeakSet();
       // (HTMLElement::CheckPopoverValidity: a popover attribute, then a connected element)
       const popoverCheck = (el, name) => {
-        if (!el.hasAttribute("popover")) throw notSupported(`HTMLElement.${name}: Element is not a popover`);
+        if (!hasAttribute(el, "popover")) throw notSupported(`HTMLElement.${name}: Element is not a popover`);
         if (!el.isConnected) throw new DOMException(`HTMLElement.${name}: Element is not connected`, "InvalidStateError");
       };
       defM("HTMLElement", "showPopover", function () { popoverCheck(this, "showPopover"); openPopovers.add(this); }, 0);
@@ -3273,14 +3279,14 @@
       def("HTMLDialogElement", "returnValue", function () { return dialogReturn.get(this) ?? ""; },
         function (v) { dialogReturn.set(this, String(v)); });
       defM("HTMLDialogElement", "show", function () {
-        if (this.hasAttribute("open")) {
+        if (hasAttribute(this, "open")) {
           if (isModal(this)) throw dialogInvalid("show", "Cannot call show() on an open modal dialog.");
           return;
         }
         writeAttribute(this, "open", "");
       }, 0);
       defM("HTMLDialogElement", "showModal", function () {
-        if (this.hasAttribute("open")) {
+        if (hasAttribute(this, "open")) {
           if (isModal(this)) return;
           throw dialogInvalid("showModal", "Cannot call showModal() on an open non-modal dialog.");
         }
@@ -3290,7 +3296,7 @@
       }, 0);
       // (close the dialog: the return value when one is given, and `close` queued, not bubbling)
       const dialogClose = (dialog, returnValue) => {
-        if (!dialog.hasAttribute("open")) return;
+        if (!hasAttribute(dialog, "open")) return;
         deleteAttribute(dialog, "open");
         const i = modalDialogs.indexOf(dialog);
         if (i >= 0) modalDialogs.splice(i, 1);
@@ -3300,7 +3306,7 @@
       defM("HTMLDialogElement", "close", function (returnValue) { dialogClose(this, returnValue); }, 0);
       // (the close watcher's request to close: a cancelable `cancel`, then close unless it was canceled)
       defM("HTMLDialogElement", "requestClose", function (returnValue) {
-        if (!this.hasAttribute("open")) return;
+        if (!hasAttribute(this, "open")) return;
         if (this.dispatchEvent(trustEvent(new Event("cancel", { cancelable: true })))) dialogClose(this, returnValue);
       }, 0);
       // SVGAElement's target and href: an SVGAnimatedString each, the same object on every read (as
@@ -3309,7 +3315,7 @@
       // base value (Gecko's write of xlink:href also drops its prefix; setAttributeNS here keeps it). animVal is baseVal (no SMIL animation here). The
       // SVGAnimatedString interface itself is not a global (GAPS B281).
       const XLINK_NS = "http://www.w3.org/1999/xlink";
-      const hrefAttr = el => (el.hasAttribute("href") || !el.hasAttributeNS(XLINK_NS, "href") ? null : XLINK_NS);
+      const hrefAttr = el => (hasAttribute(el, "href") || !el.hasAttributeNS(XLINK_NS, "href") ? null : XLINK_NS);
       const animatedTargets = new WeakMap();
       const animatedState = (a, member) => {
         const s = animatedTargets.get(a);
@@ -3333,7 +3339,7 @@
       const svgTargets = new WeakMap(), svgHrefs = new WeakMap();
       def("SVGAElement", "target", function () {
         const el = this;
-        return animatedOf(svgTargets, el, () => el.getAttribute("target") ?? "", v => writeAttribute(el, "target", v));
+        return animatedOf(svgTargets, el, () => readAttribute(el, "target") ?? "", v => writeAttribute(el, "target", v));
       });
       def("SVGAElement", "href", function () {
         const el = this;
@@ -3414,7 +3420,7 @@
         for (const el of [...box.querySelectorAll("*")]) {
           if (["script", "iframe", "object", "embed", "frame", "frameset", "noscript", "template", "style", "link", "meta", "base"].includes(el.localName)) { el.remove(); continue; }
           for (const name of el.getAttributeNames()) {
-            if (name.startsWith("on") || (/^(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*javascript:/i.test(el.getAttribute(name)))) deleteAttribute(el, name);
+            if (name.startsWith("on") || (/^(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*javascript:/i.test(el.getAttribute(name)))) reflectApply(domRemoveAttribute, el, [name]);
           }
         }
         this.replaceChildren(...[...box.childNodes].map(n => document.importNode(n, true)));
@@ -3629,11 +3635,13 @@
       // (nodeBase: <base href> applies)
       for (const part of HYPERLINK_PARTS) for (const name of HTML_ATTRIBUTE_OWNERS[part] || ["Element"]) {
         def(name, part, function () {
-          const href = this.getAttribute("href");
+          const href = readAttribute(this, "href");
           if (href === null) return "";
           try { return new URL(href, nodeBase(this))[part]; } catch (e) { return ""; }
         }, function (v) {
-          try { const u = new URL(this.getAttribute("href") || "", nodeBase(this)); u[part] = v; writeAttribute(this, "href", u.href); } catch (e) {}
+          const href = readAttribute(this, "href");
+          if (href === null) return;
+          try { const u = new URL(href, nodeBase(this)); u[part] = v; writeAttribute(this, "href", u.href); } catch (e) {}
         });
       }
       // @END html-text
@@ -3918,7 +3926,7 @@
     }
   };
   // A sheet owner's title or media: an element's attribute, a PI's pseudo-attribute.
-  const ownerAttribute = (o, name) => (nodeTypeOf(o) === 7 ? piPseudoAttribute(o.data, name) : o.getAttribute(name));
+  const ownerAttribute = (o, name) => (nodeTypeOf(o) === 7 ? piPseudoAttribute(o.data, name) : readAttribute(o, name));
   // The sheet URL of an <?xml-stylesheet?> PI, its href pseudo-attribute against the document's
   // base URL (XMLStylesheetProcessingInstruction::GetStyleSheetInfo); null when it has none.
   const piSheetURL = pi => {
@@ -4118,15 +4126,15 @@
   // the style system takes it at the link's tree position. Which links load is
   // HTMLLinkElement::GetStyleSheetInfo; a failure is SheetLoadData::VerifySheetReadyToParse.
   // YouTube's ytd-player waits for its player-css link's load before it adopts the player.
-  const linkLoadsSheet = el => {
+  const linkLoadsSheet = (el, read = readAttribute) => {
     if (nodeTypeOf(el) === 7) return piLoadsSheet(el);
-    const rel = (el.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
+    const rel = (read(el, "rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
     if (!rel.includes("stylesheet")) return false;
-    const type = (el.getAttribute("type") || "").split(";")[0].trim().toLowerCase();
+    const type = (read(el, "type") || "").split(";")[0].trim().toLowerCase();
     if (type !== "" && type !== "text/css") return false;
-    if (el.hasAttribute("disabled")) return false;
-    if (rel.includes("alternate") && !el.getAttribute("title")) return false;
-    return !!el.getAttribute("href");
+    if (read(el, "disabled") !== null) return false;
+    if (rel.includes("alternate") && !read(el, "title")) return false;
+    return !!read(el, "href");
   };
   // XMLStylesheetProcessingInstruction::GetStyleSheetInfo: an xml-stylesheet PI in the document's
   // prolog (nsContentUtils::InProlog: a child of the document before its root element) with an
@@ -4158,23 +4166,23 @@
     return !(sameOrigin && document.compatMode === "BackCompat");
   };
   // The request for the link's sheet: {url, request}, request null when the URL does not parse.
-  // (`base`: the preload scan's, whose document is not parsed yet)
-  const linkSheetRequest = (el, base = documentBase()) => {
+  // (`base` and `read`: the preload scan's, whose document is not parsed yet)
+  const linkSheetRequest = (el, base = documentBase(), read = readAttribute) => {
     let url;
     // (a PI's sheet loads without CORS and with the document's referrer policy: CORS_NONE)
     const pi = nodeTypeOf(el) === 7;
     if (pi) url = piSheetURL(el);
-    else try { url = new URL(el.getAttribute("href"), base).href; } catch (e) { url = null; }
+    else try { url = new URL(read(el, "href"), base).href; } catch (e) { url = null; }
     if (url === null) return { url, request: null };
     if (pi) return { url, request: { url, script: true, dest: "style", referrerPolicy: "" } };
     // without CORS, as browsers load stylesheets (Loader::LoadSheet: no-cors unless the link has a
     // crossorigin attribute): from the chrome side, as script sources (the `script` fetch); with
     // crossorigin, through the page's fetch in CORS mode
-    const cors = el.hasAttribute("crossorigin");
-    const credentials = cors && (el.getAttribute("crossorigin") || "").toLowerCase() === "use-credentials" ? "include" : "same-origin";
+    const cors = read(el, "crossorigin") !== null;
+    const credentials = cors && (read(el, "crossorigin") || "").toLowerCase() === "use-credentials" ? "include" : "same-origin";
     return { url, request: cors ? { url, method: "GET", headers: [["accept", "text/css,*/*;q=0.1"]], body: null, mode: "cors", credentials,
-      referrerPolicy: el.getAttribute("referrerpolicy") || "" }
-      : { url, script: true, dest: "style", referrerPolicy: el.getAttribute("referrerpolicy") || "" } };
+      referrerPolicy: read(el, "referrerpolicy") || "" }
+      : { url, script: true, dest: "style", referrerPolicy: read(el, "referrerpolicy") || "" } };
   };
   // The link's sheet: fetched, then kept or removed; the event type its load ends with.
   // (`parsed`: a link the parser inserted, whose fetch the preload scan may have started)
@@ -4212,20 +4220,20 @@
     fetch: () => true,
   };
   const preloadDestination = el => {
-    const rel = (el.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
-    if (!rel.includes("preload") || !el.getAttribute("href")) return null;
-    const as = (el.getAttribute("as") || "").toLowerCase();
+    const rel = (readAttribute(el, "rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
+    if (!rel.includes("preload") || !readAttribute(el, "href")) return null;
+    const as = (readAttribute(el, "as") || "").toLowerCase();
     if (!Object.prototype.hasOwnProperty.call(PRELOAD_TYPES, as)) return null;
-    const media = el.getAttribute("media");
+    const media = readAttribute(el, "media");
     if (media && media.trim() !== "" && !matchMedia(media).matches) return null;
-    const type = (el.getAttribute("type") || "").trim().toLowerCase();
+    const type = (readAttribute(el, "type") || "").trim().toLowerCase();
     return type === "" || PRELOAD_TYPES[as](type) ? as : null;
   };
   // The answer to the preload's request and whether it failed: {r, failed}; r.pending when Firefox
   // would still be loading it
   const fetchPreload = (el, as, url) => {
-    const crossOrigin = el.getAttribute("crossorigin");
-    const referrerPolicy = el.getAttribute("referrerpolicy") || "";
+    const crossOrigin = readAttribute(el, "crossorigin");
+    const referrerPolicy = readAttribute(el, "referrerpolicy") || "";
     const credentials = (crossOrigin || "").toLowerCase() === "use-credentials" ? "include" : "same-origin";
     let r = null;
     try {
@@ -4252,7 +4260,7 @@
     const as = preloadDestination(el);
     if (as === null) return;
     let url;
-    try { url = new URL(el.getAttribute("href"), documentBase()).href; } catch (e) { return; }
+    try { url = new URL(readAttribute(el, "href"), documentBase()).href; } catch (e) { return; }
     const unblock = blockOnload("preload " + url);
     const { r, failed } = fetchPreload(el, as, url);
     if (r && r.pending) { unblock(); return; }
@@ -4265,7 +4273,7 @@
   global.__mrt.insertedLink = el => {
     if (nodeTypeOf(el) !== 7) startPreload(el);
     if (!linkLoadsSheet(el)) return;
-    const unblock = blockOnload("sheet " + (nodeTypeOf(el) === 7 ? piSheetURL(el) : el.getAttribute("href")));
+    const unblock = blockOnload("sheet " + (nodeTypeOf(el) === 7 ? piSheetURL(el) : readAttribute(el, "href")));
     const finish = f => { try { el.dispatchEvent(trustEvent(new Event(applyLinkSheet(el, f)))); } finally { unblock(); } };
     // With live jobs (the HTTP viewer), the fetch starts now and the sheet applies and its event
     // fires in the task that sees its answer: a script that inserts many links (SvelteKit's route
@@ -4297,8 +4305,8 @@
   let parsedLinkEvents = [], deferredLinkEvents = [];
   // the deferred scripts the parser reached, in tree order (__mrt.parserScript)
   let parserDeferred = [];
-  const deferredScript = el => (isModule(el) ? !el.hasAttribute("async")
-    : el.hasAttribute("defer") && el.hasAttribute("src") && !el.hasAttribute("async"));
+  const deferredScript = el => (isModule(el) ? !hasAttribute(el, "async")
+    : hasAttribute(el, "defer") && hasAttribute(el, "src") && !hasAttribute(el, "async"));
   // The fetches of the scripts and stylesheets the document's source asks for, started together
   // before it is parsed, as Firefox's speculative parser starts them (realsite.rs's preload scan,
   // preload_scan.rs, B415): request JSON -> its job ids, oldest first. The parser takes an element's
@@ -4306,10 +4314,8 @@
   // is the one started; otherwise it fetches as before. Fetched only when the parser got there, one
   // after another, Discord's 597 took 21 s. Only with live jobs (env.fetchAsync, the HTTP viewer).
   const parsedPrefetches = new Map();
-  const attributeReader = attrs => ({
-    getAttribute: n => (bridgeOwn(attrs, n) ? attrs[n] : null),
-    hasAttribute: n => bridgeOwn(attrs, n),
-  });
+  // (reads what the scan found, a record of a tag's attributes, as readAttribute does an element)
+  const readScanned = (attrs, name) => (bridgeOwn(attrs, name) ? attrs[name] : null);
   global.__mrt.prefetchParsed = list => {
     if (!env.fetchAsync) return;
     // the document's base URL at each load: the first <base href>'s once the scan has passed it
@@ -4317,22 +4323,21 @@
     const fallback = fallbackBase();
     let base = null;
     for (const { tag, attrs } of list) {
-      const el = attributeReader(attrs);
       let request = null;
       if (tag === "base") {
-        if (base === null) try { base = new URL(resolve(el.getAttribute("href"), fallback)).href; } catch (e) { base = fallback; }
+        if (base === null) try { base = new URL(resolve(readScanned(attrs, "href"), fallback)).href; } catch (e) { base = fallback; }
         continue;
       }
       if (tag === "script") {
         // a classic script Firefox runs (runScriptElementNow's checks)
-        const type = (el.getAttribute("type") || "").trim().toLowerCase();
-        if (type === "module" || !CLASSIC.has(type) || el.hasAttribute("nomodule")) continue;
+        const type = (readScanned(attrs, "type") || "").trim().toLowerCase();
+        if (type === "module" || !CLASSIC.has(type) || readScanned(attrs, "nomodule") !== null) continue;
         let name;
-        try { name = resolve(el.getAttribute("src"), base ?? fallback); } catch (e) { continue; }
-        request = scriptRequest(el, name);
+        try { name = resolve(readScanned(attrs, "src"), base ?? fallback); } catch (e) { continue; }
+        request = scriptRequest(attrs, name, readScanned);
       } else {
-        if (!linkLoadsSheet(el)) continue;
-        request = linkSheetRequest(el, base ?? fallback).request;
+        if (!linkLoadsSheet(attrs, readScanned)) continue;
+        request = linkSheetRequest(attrs, base ?? fallback, readScanned).request;
       }
       if (request === null) continue;
       let job = null;
@@ -4652,7 +4657,7 @@
   void WeakRef;
   const domGeneration = typeof __mrtRefresh === "function" ? __mrtRefresh : () => NaN; // (none in a worker)
   const listIndex = k => typeof k === "string" && String(Number(k) >>> 0) === k && Number(k) < 0xffffffff ? Number(k) : -1;
-  const getAttr = isWorker ? null : Element.prototype.getAttribute, HTML_NS_URI = "http://www.w3.org/1999/xhtml";
+  const HTML_NS_URI = "http://www.w3.org/1999/xhtml";
   const nodeNamespace = isWorker ? null : (() => { for (let o = Element.prototype; o; o = objectGetPrototypeOf(o)) { const d = objectGetOwnPropertyDescriptor(o, "namespaceURI"); if (d) return d.get; } })();
   const isHTMLNamespace = el => (nodeNamespace ? reflectApply(nodeNamespace, el, []) : el.namespaceURI) === HTML_NS_URI;
   // (a query's result as an array)
@@ -4716,7 +4721,7 @@
       const found = [];
       for (let i = 0; i < items.length; i++) {
         const el = items[i];
-        if (reflectApply(getAttr, el, ["id"]) === name || reflectApply(getAttr, el, ["name"]) === name) found[found.length] = el;
+        if (readAttribute(el, "id") === name || readAttribute(el, "name") === name) found[found.length] = el;
       }
       return found;
     };
@@ -4816,9 +4821,9 @@
         if (!list) map.set(n, (list = []));
         if (!list.includes(el)) list.push(el);
       };
-      for (const el of formControls(form)) { add(table.controls, el.getAttribute("id"), el); add(table.controls, el.getAttribute("name"), el); }
+      for (const el of formControls(form)) { add(table.controls, readAttribute(el, "id"), el); add(table.controls, readAttribute(el, "name"), el); }
       for (const el of listNative(6, form)) {
-        if (isHTMLImg(el)) { add(table.images, el.getAttribute("id"), el); add(table.images, el.getAttribute("name"), el); }
+        if (isHTMLImg(el)) { add(table.images, readAttribute(el, "id"), el); add(table.images, readAttribute(el, "name"), el); }
       }
       return table;
     };
@@ -4872,7 +4877,7 @@
     lazyPieces[LAZY_LABELS] = () => {
       // @PIECE forms-labels
       const labels = function () {
-        if (this.localName === "input" && (this.getAttribute("type") || "").toLowerCase() === "hidden") return null;
+        if (this.localName === "input" && (readAttribute(this, "type") || "").toLowerCase() === "hidden") return null;
         return labelsOf(this);
       };
       for (const iface of ["HTMLButtonElement", "HTMLInputElement", "HTMLMeterElement", "HTMLOutputElement", "HTMLProgressElement", "HTMLSelectElement",
@@ -5222,8 +5227,8 @@
   // nsGenericHTMLElement::GetContentEditable, SetContentEditable and IsContentEditable (the
   // attribute's state, inherited from the nearest ancestor that sets it)
   const editableState = el => {
-    if (!el.hasAttribute("contenteditable")) return "inherit";
-    const v = el.getAttribute("contenteditable").toLowerCase();
+    if (!hasAttribute(el, "contenteditable")) return "inherit";
+    const v = readAttribute(el, "contenteditable").toLowerCase();
     return v === "" || v === "true" ? "true" : v === "false" ? "false" : v === "plaintext-only" ? "plaintext-only" : "inherit";
   };
   // (native stand-ins over the piece "html-misc")
@@ -5286,23 +5291,23 @@
     if (!el.isConnected || !hasFrame(el)) return false;
     if (el.ownerDocument.defaultView?.getComputedStyle(el).visibility !== "visible") return false;
     if (formControlNative(8, el) || (isCustomControl(el) && isDisabledControl(el))) return false;
-    if (/^\s*[+-]?\d/.test(el.getAttribute("tabindex") ?? "")) return true;
-    if (el.namespaceURI === "http://www.w3.org/2000/svg") return el.localName === "a" && (el.hasAttribute("href") || el.hasAttribute("xlink:href"));
+    if (/^\s*[+-]?\d/.test(readAttribute(el, "tabindex") ?? "")) return true;
+    if (el.namespaceURI === "http://www.w3.org/2000/svg") return el.localName === "a" && (hasAttribute(el, "href") || el.hasAttributeNS("http://www.w3.org/1999/xlink", "href"));
     if (el.namespaceURI !== XHTML_NS) return false;
     if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return true;
     // (not disabled, by itself or by a disabled fieldset outside its first legend)
     const enabled = () => {
-      if (el.hasAttribute("disabled")) return false;
+      if (hasAttribute(el, "disabled")) return false;
       const set = el.parentElement?.closest("fieldset[disabled]");
       return !set || !!set.querySelector(":scope > legend")?.contains(el);
     };
     switch (el.localName) {
-      case "a": case "area": return el.hasAttribute("href");
-      case "input": return (el.getAttribute("type") || "").toLowerCase() !== "hidden" && enabled();
+      case "a": case "area": return hasAttribute(el, "href");
+      case "input": return (readAttribute(el, "type") || "").toLowerCase() !== "hidden" && enabled();
       case "button": case "select": case "textarea": return enabled();
       case "iframe": case "frame": return true;
       case "summary": return el.parentElement?.localName === "details" && el.parentElement.querySelector(":scope > summary") === el;
-      case "audio": case "video": return el.hasAttribute("controls");
+      case "audio": case "video": return hasAttribute(el, "controls");
     }
     return false;
   };
@@ -5311,7 +5316,7 @@
   const focusDelegate = root => {
     let first = null;
     for (const el of reflectApply(rootQueryAll, root, ["*"])) {
-      const autofocus = el.namespaceURI === XHTML_NS && el.hasAttribute("autofocus");
+      const autofocus = el.namespaceURI === XHTML_NS && hasAttribute(el, "autofocus");
       if (first && !autofocus) continue;
       const inner = formControlNative(8, el);
       const found = isFocusable(el) ? el : inner && focusDelegate(inner);
@@ -6235,7 +6240,7 @@
   };
   const controlCopies = { __proto__: null };
   const customValidity = share("customValidity", () => new WeakMap());
-  const typeOf = el => (el.getAttribute("type") || "").toLowerCase();
+  const typeOf = el => (readAttribute(el, "type") || "").toLowerCase();
   // each resettable control's reset algorithm (HTML #concept-form-reset-control; Gecko's Reset() of
   // HTMLInputElement, HTMLTextAreaElement and HTMLSelectElement), by local name, filled in where
   // the control's state is kept: its dirty value and checkedness dropped, so its value, checkedness
@@ -6476,7 +6481,7 @@
     // HTMLInputElement::SanitizeValue for a range: the middle of the range for no number, else the
     // nearest step in the range; a valid value keeps its text
     const sanitizeRange = (el, v) => {
-      const attr = name => decimalOf(el.getAttribute(name));
+      const attr = name => decimalOf(readAttribute(el, name));
       const given = decimalOf(v), min = attr("min"), step = attr("step");
       const all = [given, min, attr("max") || { c: 100n, e: 0 }, step && step.c > 0n ? step : { c: 1n, e: 0 }, min || attr("value")];
       // (one more digit than any of them has, for the halves)
@@ -6485,7 +6490,7 @@
       let value = given ? given.c * 10n ** bigInt(given.e - e) : high <= low ? low : low + (high - low) / 2n, changed = !given;
       if (given && (value < low || high < low)) { value = low; changed = true; }
       else if (given && value > high) { value = high; changed = true; }
-      if (!/^any$/i.test(el.getAttribute("step") || "")) {
+      if (!/^any$/i.test(readAttribute(el, "step") || "")) {
         const past = (((value - base) % unit) + unit) % unit;
         if (past !== 0n) {
           const below = value - past, above = below + unit, aboveIsClosest = (above - value) * 2n <= unit;
@@ -6502,7 +6507,7 @@
     };
     const styleNative = global.__mrtStyle;
     const sanitizeColor = (el, v) => {
-      const flags = (el.hasAttribute("alpha") ? "a" : "") + (/^display-p3$/i.test(el.getAttribute("colorspace") || "") ? "p" : "");
+      const flags = (hasAttribute(el, "alpha") ? "a" : "") + (/^display-p3$/i.test(readAttribute(el, "colorspace") || "") ? "p" : "");
       if (!flags && (v === "" || /^#[0-9a-f]{6}$/i.test(v))) return v.toLowerCase() || "#000000";
       return styleNative(11, "", flags, v, false);
     };
@@ -6524,7 +6529,7 @@
         if (!before && !dirty) rangeValues.delete(el);
       } else if (before) {
         if (!dirty && typeOf(el) === "range") {
-          rangeValues.set(el, cleanValue(el, "range", el.getAttribute("value") ?? ""));
+          rangeValues.set(el, cleanValue(el, "range", readAttribute(el, "value") ?? ""));
           formControlNative(5, el);
         }
       } else if (dirty) inputValues.set(el, sanitize(el, listLengthOf(inputValues, el)));
@@ -6575,14 +6580,14 @@
       textValueSet(el, old);
     };
     LZ(HTMLInputElement.prototype, "checked", "accessor");
-    const isChecked = el => (checkedSet(el) ? (formStateOf(el) & FORM_CHECKED) !== 0 : el.hasAttribute("checked"));
+    const isChecked = el => (checkedSet(el) ? (formStateOf(el) & FORM_CHECKED) !== 0 : hasAttribute(el, "checked"));
     // HTMLInputElement::DoSetChecked: a radio that becomes checked unchecks the others of its group. The
     // first one of a group to be set to unchecked marks the others as set too, to what they are
     // (DoSetCheckedChanged); not when a kept state is given back (`restored`), which the others have too.
     const checkInput = (el, v, restored = false) => {
       const first = !v && !restored && !checkedSet(el);
       setChecked(el, v);
-      const name = el.getAttribute("name");
+      const name = readAttribute(el, "name");
       if (!(v || first) || typeOf(el) !== "radio" || !name) return;
       for (const other of radioGroupOthers(el, name)) {
         if (v) setChecked(other, false);
@@ -6595,7 +6600,7 @@
         if (mode === "default/on") return checkedSet(el) ? { checked: isChecked(el) } : null;
         if (flags & KEYED_WAS_PASSWORD) return null;
         if (mode === "value") return inputValues.has(el) ? { value: inputValues.get(el) } : null;
-        return typeOf(el) === "hidden" && flags & KEYED_HIDDEN_SET ? { value: el.getAttribute("value") ?? "" } : null;
+        return typeOf(el) === "hidden" && flags & KEYED_HIDDEN_SET ? { value: readAttribute(el, "value") ?? "" } : null;
       },
       (el, kept) => {
         const mode = valueMode(el);
@@ -6614,12 +6619,12 @@
     lazyPieces[LAZY_INPUT] = () => {
       // @PIECE forms-input
       const def = lazyDef, defM = lazyDefM;
-      def("HTMLInputElement", "defaultValue", function () { return this.getAttribute("value") ?? ""; }, function (v) { writeAttribute(this, "value", String(v)); });
+      def("HTMLInputElement", "defaultValue", function () { return readAttribute(this, "value") ?? ""; }, function (v) { writeAttribute(this, "value", String(v)); });
       def("HTMLInputElement", "value", function () {
             const mode = valueMode(this);
-            if (mode === "value") return inputValues.has(this) ? inputValues.get(this) : cleanValue(this, typeOf(this), this.getAttribute("value") ?? "");
-            if (mode === "default/on") return this.getAttribute("value") ?? "on";
-            return mode === "filename" ? "" : this.getAttribute("value") ?? "";
+            if (mode === "value") return inputValues.has(this) ? inputValues.get(this) : cleanValue(this, typeOf(this), readAttribute(this, "value") ?? "");
+            if (mode === "default/on") return readAttribute(this, "value") ?? "on";
+            return mode === "filename" ? "" : readAttribute(this, "value") ?? "";
           }, function (v) {
             v = v === null ? "" : String(v);
             const mode = valueMode(this);
@@ -6631,7 +6636,7 @@
             }
           });
       def("HTMLInputElement", "indeterminate", function () { return (formStateOf(this) & FORM_INDETERMINATE) !== 0; }, function (v) { setFormState(this, FORM_INDETERMINATE, v ? FORM_INDETERMINATE : 0); });
-      def("HTMLInputElement", "defaultChecked", function () { return this.hasAttribute("checked"); }, function (v) { if (v) writeAttribute(this, "checked", ""); else deleteAttribute(this, "checked"); });
+      def("HTMLInputElement", "defaultChecked", function () { return hasAttribute(this, "checked"); }, function (v) { if (v) writeAttribute(this, "checked", ""); else deleteAttribute(this, "checked"); });
       def("HTMLInputElement", "checked", function () {
             return isChecked(this);
           }, function (v) { checkInput(this, !!v); });
@@ -6671,10 +6676,10 @@
   const optionIndex = option => optionsNative(option, -3), optionStaysSelected = option => optionsNative(option, -4);
   // IsOptionDisabled: its own disabled attribute, or that of the optgroup it is in
   const optionDisabled = option => {
-    if (option.hasAttribute("disabled")) return true;
+    if (hasAttribute(option, "disabled")) return true;
     for (let n = option.parentNode; n && n.nodeType === 1; n = n.parentNode) {
       if (isOptionListBoundary(n)) return false;
-      if (isHTMLTag(n, "optgroup")) return n.hasAttribute("disabled");
+      if (isHTMLTag(n, "optgroup")) return hasAttribute(n, "disabled");
     }
     return false;
   };
@@ -6689,7 +6694,7 @@
   // of all but `option` (null: of all). It holds while the tree and the attributes are those of
   // `generation` (__mrtRefresh(5)). Shared, as another window's setter may be called on the select.
   const onlySelected = share("selectOnlySelected", () => new WeakMap());
-  const rawSelected = o => (optionSelectedSet.has(o) ? optionSelectedSet.get(o) : o.hasAttribute("selected"));
+  const rawSelected = o => (optionSelectedSet.has(o) ? optionSelectedSet.get(o) : hasAttribute(o, "selected"));
   // (each also written to the arena's form state)
   const setRawSelected = (o, v) => { optionSelectedSet.set(o, v); setFormState(o, FORM_SELECTED_SET | FORM_SELECTED, FORM_SELECTED_SET | (v ? FORM_SELECTED : 0)); };
   const setSelectNone = (select, none) => {
@@ -6711,13 +6716,13 @@
     setFormState(option, FORM_DEFAULT_PICK, FORM_DEFAULT_PICK);
   };
   const displaySize = select => {
-    const size = parseInt(select.getAttribute("size"), 10);
-    return size > 0 ? size : select.hasAttribute("multiple") ? 4 : 1;
+    const size = parseInt(readAttribute(select, "size"), 10);
+    return size > 0 ? size : hasAttribute(select, "multiple") ? 4 : 1;
   };
   // each option's selectedness, in the order of the select's options
   const selectedness = (select, options = selectOptions(select)) => {
     const raw = options.map(rawSelected);
-    if (select.hasAttribute("multiple")) return raw;
+    if (hasAttribute(select, "multiple")) return raw;
     const last = raw.lastIndexOf(true);
     if (last >= 0) lastSelected.set(select, options[last]);
     const out = raw.map((_, i) => i === last);
@@ -6737,7 +6742,7 @@
     if (pick && nearestSelect(pick) === select && !optionDisabled(pick)) return;
     const last = lastSelected.get(select);
     if (last && rawSelected(last) && nearestSelect(last) === select) return;
-    if (select.hasAttribute("multiple") || selectNone.has(select) || displaySize(select) !== 1) return;
+    if (hasAttribute(select, "multiple") || selectNone.has(select) || displaySize(select) !== 1) return;
     if (noDefaultPick.get(select) === domGeneration(1)) return;
     if (!selectedness(select).includes(true)) noDefaultPick.set(select, domGeneration(1));
   };
@@ -6746,7 +6751,7 @@
   // looked at only for an option selected itself and for the default pick.
   const optionSelected = option => {
     const select = nearestSelect(option), raw = rawSelected(option);
-    if (!select || select.hasAttribute("multiple")) return raw;
+    if (!select || hasAttribute(select, "multiple")) return raw;
     if (raw) return optionStaysSelected(option);
     keepDefaultPick(select);
     if (defaultPicks.get(select) !== option) return false;
@@ -6787,7 +6792,7 @@
       if (!kept.indices) return;
       const options = selectOptions(select), values = new Set(kept.values), indices = new Set(kept.indices);
       const byValue = options.map(o => values.has(o.value));
-      if (select.hasAttribute("multiple")) {
+      if (hasAttribute(select, "multiple")) {
         options.forEach((o, i) => setRawSelected(o, byValue[i] || indices.has(i)));
         onlySelected.delete(select);
       } else {
@@ -6877,13 +6882,13 @@
       // @PIECE forms-options
       const def = lazyDef, defM = lazyDefM;
       def("HTMLOptionElement", "text", function () { return optionText(this); }, function (v) { this.textContent = String(v); });
-      def("HTMLOptionElement", "value", function () { return this.getAttribute("value") ?? optionText(this); }, function (v) { writeAttribute(this, "value", String(v)); });
-      def("HTMLOptionElement", "label", function () { return this.getAttribute("label") ?? optionText(this); }, function (v) { writeAttribute(this, "label", String(v)); });
-      def("HTMLOptionElement", "defaultSelected", function () { return this.hasAttribute("selected"); }, function (v) { if (v) writeAttribute(this, "selected", ""); else deleteAttribute(this, "selected"); });
+      def("HTMLOptionElement", "value", function () { return readAttribute(this, "value") ?? optionText(this); }, function (v) { writeAttribute(this, "value", String(v)); });
+      def("HTMLOptionElement", "label", function () { return readAttribute(this, "label") ?? optionText(this); }, function (v) { writeAttribute(this, "label", String(v)); });
+      def("HTMLOptionElement", "defaultSelected", function () { return hasAttribute(this, "selected"); }, function (v) { if (v) writeAttribute(this, "selected", ""); else deleteAttribute(this, "selected"); });
       def("HTMLOptionElement", "selected", function () { return optionSelected(this); }, function (v) {
             v = !!v;
             const select = nearestSelect(this);
-            if (select && v && !select.hasAttribute("multiple")) selectOnly(select, this);
+            if (select && v && !hasAttribute(select, "multiple")) selectOnly(select, this);
             else {
               setRawSelected(this, v);
               // (another option of a multiple select, which selectedIndex may have left with one)
@@ -6907,7 +6912,7 @@
             for (let i = options.length; i < length; i++) reflectApply(domAppendChild, this, [reflectApply(domCreateElement, this.ownerDocument, ["option"])]);
           }));
       def("HTMLSelectElement", "form", function () { return formOwner(this); });
-      def("HTMLSelectElement", "type", function () { return this.hasAttribute("multiple") ? "select-multiple" : "select-one"; });
+      def("HTMLSelectElement", "type", function () { return hasAttribute(this, "multiple") ? "select-multiple" : "select-one"; });
       def("HTMLSelectElement", "selectedIndex", function () { return selectedness(this).indexOf(true); }, function (v) { setSelectedIndex(this, Number(v) | 0); });
       def("HTMLSelectElement", "value", function () {
             const options = selectOptions(this), i = selectedness(this, options).indexOf(true);
@@ -6927,7 +6932,7 @@
       defM("HTMLSelectElement", "item", function (index) { return optionAtIndex(this, Number(index) >>> 0); });
       defM("HTMLSelectElement", "namedItem", function (name) {
             name = String(name);
-            return selectOptions(this).find(o => o.id === name || o.getAttribute("name") === name) || null;
+            return selectOptions(this).find(o => o.id === name || readAttribute(o, "name") === name) || null;
           });
       defM("HTMLSelectElement", "add", ceReactions(function (element, before = null) {
             if (!(element instanceof HTMLOptionElement || element instanceof HTMLOptGroupElement)) {
@@ -7194,7 +7199,7 @@
         if (state && !objectKeys(state.controls).length) state = null;
       } else {
         if (controlKeeps[tag]) state = controlKeeps[tag][0](el, flags);
-        if (flags & KEYED_DISABLED_CHANGED) state = objectAssign(state || {}, { disabled: el.hasAttribute("disabled") });
+        if (flags & KEYED_DISABLED_CHANGED) state = objectAssign(state || {}, { disabled: hasAttribute(el, "disabled") });
       }
       if (state) out[keyed[i + 1]] = state;
     }
@@ -7515,7 +7520,7 @@
         });
       for (const [name, fallback] of [["width", 300], ["height", 150]]) {
           def("HTMLCanvasElement", name, function () {
-            const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(this.getAttribute(name) || "");
+            const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(readAttribute(this, name) || "");
             const v = m ? Number(m[1]) : NaN;
             return numberIsFinite(v) && v <= 0x7fffffff ? v : fallback;
           }, function (v) {
@@ -8724,10 +8729,10 @@
     if (loadOp && link) mediaLink.send(el, detached ? { o: "load", detach: detached } : { o: "load" });
     if (!link && el._networkState) { el._networkState = 0; queueEvent(el, "emptied"); }
     el._mediaBlob = null;
-    let holder = el, url = el.getAttribute("src");
+    let holder = el, url = readAttribute(el, "src");
     if (url === null) {
       for (const child of arrayFrom(el.children)) {
-        if (child.localName === "source" && child.hasAttribute("src")) { holder = child; url = child.getAttribute("src"); break; }
+        if (child.localName === "source" && hasAttribute(child, "src")) { holder = child; url = readAttribute(child, "src"); break; }
       }
     }
     el._mediaSelected = url !== null;
@@ -8749,13 +8754,13 @@
   }
   if (!isWorker) {
     // (AfterSetAttr runs DoLoad only when a value is set: a removed src waits for load())
-    global.__mrt.mediaSrcChanged = el => { if (el.getAttribute("src") !== null) mediaLoad(el, !!el._mediaSelected); };
+    global.__mrt.mediaSrcChanged = el => { if (readAttribute(el, "src") !== null) mediaLoad(el, !!el._mediaSelected); };
     // a media element the parser or innerHTML made with its source, or a <source> inserted into a
     // media element without one: the load, unless the element already has a source
     global.__mrt.mediaInserted = node => {
       const el = node.localName === "source" ? node.parentNode : node;
       if (!el || !isMedia(el) || el._mediaSelected || el._mediaSource) return;
-      if (node === el ? el.hasAttribute("src") || arrayFrom(el.children).some(c => c.localName === "source") : !el.hasAttribute("src")) mediaLoad(el, false);
+      if (node === el ? hasAttribute(el, "src") || arrayFrom(el.children).some(c => c.localName === "source") : !hasAttribute(el, "src")) mediaLoad(el, false);
     };
   }
   // (with the bridge tab as the screen, the state is the tab's element's as of its last media event,
@@ -8795,7 +8800,7 @@
         // (the tab's element runs its own load: the `load` op)
         load() {
           if (!isMedia(this)) return;
-          mediaLoad(this, this._mediaSelected || !!this.getAttribute("src"), true);
+          mediaLoad(this, this._mediaSelected || !!readAttribute(this, "src"), true);
         },
         canPlayType(type) { return mediaTypeAnswer(type)[1]; },
       };
@@ -8804,7 +8809,7 @@
         const state = {
           get: function () {
             if (!isMedia(this)) return undefined;
-            if (name === "muted") return mediaLink.on() && "_muted" in this ? this._muted : this.hasAttribute("muted") || !!this._muted;
+            if (name === "muted") return mediaLink.on() && "_muted" in this ? this._muted : hasAttribute(this, "muted") || !!this._muted;
             if (name === "buffered" || name === "seekable" || name === "played") return new TimeRanges(this["_" + name] || []);
             if (name === "currentTime" && mediaLink.on()) return mediaLink.currentTime(this);
             return "_" + name in this ? this["_" + name] : value;
@@ -9212,7 +9217,7 @@
     if (documentBaseKept && documentBaseKept.generation === generation && documentBaseKept.page === page) return documentBaseKept.href;
     let href = page;
     const base = global.document && global.document.querySelector("base[href]");
-    if (base) { try { href = new URL(resolve(base.getAttribute("href"), page)).href; } catch (e) {} }
+    if (base) { try { href = new URL(resolve(readAttribute(base, "href"), page)).href; } catch (e) {} }
     documentBaseKept = { generation, page, href };
     return href;
   }
@@ -9451,7 +9456,7 @@
       new TextDecoder().decode(new Uint8Array(part.slice(1).split("%").map(v => parseInt(v, 16)))));
     if (raw) for (const name of raw === decoded ? [raw] : [raw, decoded]) {
       target = document.getElementById(name) || [...document.getElementsByTagName("a")].find(el =>
-        el.namespaceURI === "http://www.w3.org/1999/xhtml" && el.getAttribute("name") === name) || null;
+        el.namespaceURI === "http://www.w3.org/1999/xhtml" && readAttribute(el, "name") === name) || null;
       if (target) break;
     }
     __mrtSetTarget(document, target);
@@ -9544,7 +9549,7 @@
         return report("console", "warn", ["navigation is not supported:", nav.frame]);
       if (nav.reload) {
         parentMrt.keepFrameStates(el, global.__mrt.windowStates());
-        parentMrt.loadFrame(el, blank ? "" : srcdoc ? el.getAttribute("srcdoc") ?? "" : null, nav.frame,
+        parentMrt.loadFrame(el, blank ? "" : srcdoc ? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
           parentMrt.blockOnload("frame " + nav.frame), { reload: true });
         return;
       }
@@ -9583,7 +9588,7 @@
   }
   // ---- hyperlinks and form submission (HTMLAnchorElement's and HTMLFormElement's activation) ----
   const isHTMLElement = n => n && n.nodeType === 1 && n.namespaceURI === "http://www.w3.org/1999/xhtml";
-  const isLink = n => isHTMLElement(n) && (n.localName === "a" || n.localName === "area") && n.hasAttribute("href");
+  const isLink = n => isHTMLElement(n) && (n.localName === "a" || n.localName === "area") && hasAttribute(n, "href");
   const isSubmitButton = n => isHTMLElement(n) && ((n.localName === "button" && !["reset", "button"].includes(typeOf(n))) ||
     (n.localName === "input" && ["submit", "image"].includes(typeOf(n))));
   const isResetButton = n => isHTMLElement(n) && (n.localName === "button" || n.localName === "input") && typeOf(n) === "reset";
@@ -9595,9 +9600,9 @@
   // The other radio buttons of `radio`'s group: those of its tree with its name (not empty) and its form
   // owner. (Two with the same form attribute have the same owner; finding it walks the tree.)
   function radioGroupOthers(radio, name) {
-    const id = radio.getAttribute("form"), form = formOwner(radio);
+    const id = readAttribute(radio, "form"), form = formOwner(radio);
     return arrayFrom(radio.getRootNode().querySelectorAll("input")).filter(o => o !== radio && typeOf(o) === "radio" &&
-      o.getAttribute("name") === name && ((id !== null && o.getAttribute("form") === id) || formOwner(o) === form));
+      readAttribute(o, "name") === name && ((id !== null && readAttribute(o, "form") === id) || formOwner(o) === form));
   }
   const nodeGetRootNode = isWorker ? null : Node.prototype.getRootNode, elementQueryAll = isWorker ? null : Element.prototype.querySelectorAll;
   // The controls `form` owns that match `selector`, and the form-associated custom elements it owns,
@@ -9618,18 +9623,18 @@
   }
   // The anchor's activation (HTMLAnchorElement::PostHandleEvent, nsContentUtils::TriggerLink)
   function followHyperlink(link, user, newWindow) {
-    const href = link.getAttribute("href");
-    if (link.hasAttribute("download")) return refuseNavigation(href, "download not supported");
-    let target = link.getAttribute("target");
+    const href = readAttribute(link, "href");
+    if (hasAttribute(link, "download")) return refuseNavigation(href, "download not supported");
+    let target = readAttribute(link, "target");
     if (target === null) {
       const base = global.document.querySelector("base[target]");
-      target = base ? base.getAttribute("target") : "";
+      target = base ? readAttribute(base, "target") : "";
     }
-    const rel = (link.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
+    const rel = (readAttribute(link, "rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
     // (a modified click opens the link from the browser's side, with no opener; target=_blank implies
     // noopener unless rel=opener, Gecko's dom.targetBlankNoOpener.enabled)
     navigateTo(href, { target: newWindow ? "_blank" : target, sourceNode: link, noReferrer: rel.includes("noreferrer"),
-      noopener: newWindow || noOpener(target, rel), referrerPolicy: link.getAttribute("referrerpolicy") || "", user, link: true });
+      noopener: newWindow || noOpener(target, rel), referrerPolicy: readAttribute(link, "referrerpolicy") || "", user, link: true });
   }
   // Whether a link's or form's new window gets no opener: rel noopener or noreferrer, or a _blank
   // target without rel=opener (HTMLLinkElement's and HTMLFormElement's rel, Gecko's implicit noopener)
@@ -9685,7 +9690,7 @@
   const imageClickPoints = new WeakMap();
   function keepClickPoint(e, button) {
     const trusted = events.trustedDispatch(e);
-    if (!(e instanceof MouseEvent) || !button.getAttribute("src") || (e.pointerId === -1 && e.pointerType === "") || (trusted && e.detail === 0)) return;
+    if (!(e instanceof MouseEvent) || !readAttribute(button, "src") || (e.pointerId === -1 && e.pointerType === "") || (trusted && e.detail === 0)) return;
     const box = button.getBoundingClientRect(), style = global.getComputedStyle(button);
     if (!box.width && !box.height && !box.x && !box.y) {
       imageClickPoints.delete(button);
@@ -9729,7 +9734,7 @@
     const controls = arrayFrom(global.document.querySelectorAll("input, button")).filter(c => formOwner(c) === form);
     const button = controls.find(isSubmitButton);
     if (button) {
-      if (tabClicks || button.hasAttribute("disabled")) return;
+      if (tabClicks || hasAttribute(button, "disabled")) return;
       const click = trustEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: global }));
       button.dispatchEvent(click);
       activate(button, click, user, true);
@@ -9741,7 +9746,7 @@
   // fieldset it is in, outside that fieldset's first legend
   function isDisabledControl(el) {
     if (!["button", "input", "select", "textarea", "optgroup", "option", "fieldset"].includes(el.localName) && !isCustomControl(el)) return false;
-    if (el.hasAttribute("disabled")) return true;
+    if (hasAttribute(el, "disabled")) return true;
     const set = el.parentElement && el.parentElement.closest("fieldset[disabled]");
     if (!set) return false;
     const legend = set.querySelector(":scope > legend");
@@ -9784,14 +9789,14 @@
   const INTERACTIVE = new Set(["button", "details", "embed", "iframe", "label", "select", "textarea"]);
   // Gecko's IsInteractiveHTMLContent (HTML's interactive content)
   const isInteractive = el => isHTMLElement(el) && (INTERACTIVE.has(el.localName) ||
-    (el.localName === "a" && el.hasAttribute("href")) || (el.localName === "input" && typeOf(el) !== "hidden") ||
-    ((el.localName === "audio" || el.localName === "video") && el.hasAttribute("controls")) ||
-    ((el.localName === "img" || el.localName === "object") && el.hasAttribute("usemap")));
+    (el.localName === "a" && hasAttribute(el, "href")) || (el.localName === "input" && typeOf(el) !== "hidden") ||
+    ((el.localName === "audio" || el.localName === "video") && hasAttribute(el, "controls")) ||
+    ((el.localName === "img" || el.localName === "object") && hasAttribute(el, "usemap")));
   const LABELABLE_CONTROLS = "button,input,meter,output,progress,select,textarea";
   // HTMLLabelElement::GetLabeledElementInternal: its for's labelable element, else its first
   // labelable descendant
   function labelControl(label) {
-    const f = label.getAttribute("for");
+    const f = readAttribute(label, "for");
     if (f === null) {
       if (!hasCustomControls()) return label.querySelector(LABELABLE_CONTROLS);
       return arrayFrom(label.querySelectorAll("*")).find(isLabelable) || null;
@@ -9821,7 +9826,7 @@
       return () => { if (indeterminate) box.indeterminate = true; domCall(DOM_OWN.setInputChecked, box, checked); };
     }
     if (checked) return null;
-    const name = box.getAttribute("name");
+    const name = readAttribute(box, "name");
     const was = name ? radioGroupOthers(box, name).find(o => domCall(DOM_OWN.inputChecked, o)) : null;
     domCall(DOM_OWN.setInputChecked, box, true);
     return () => { if (was) domCall(DOM_OWN.setInputChecked, was, true); else domCall(DOM_OWN.setInputChecked, box, false); };
@@ -9841,7 +9846,7 @@
     if (!isHTMLElement(el)) return false;
     switch (el.localName) {
       case "input": case "button": return !(trusted && isDisabledControl(el));
-      case "a": case "area": return el.hasAttribute("href");
+      case "a": case "area": return hasAttribute(el, "href");
       case "label": case "summary": return true;
     }
     return false;
@@ -9896,7 +9901,7 @@
     if (!details || !isHTMLElement(details) || details.localName !== "details") return;
     if (arrayFrom(details.children).find(c => isHTMLElement(c) && c.localName === "summary") !== summary) return;
     if (startsInInteractive(path, summary)) return;
-    const wasOpen = details.hasAttribute("open");
+    const wasOpen = hasAttribute(details, "open");
     if (wasOpen) deleteAttribute(details, "open");
     else writeAttribute(details, "open", "");
     queueDetailsToggle(details, wasOpen ? "open" : "closed", wasOpen ? "closed" : "open");
@@ -9984,7 +9989,7 @@
   // HTMLFormElement::GetSubmitEncoding: the first encoding accept-charset names (its labels are parted
   // by spaces alone), else the document's; UTF-8 for UTF-16
   function submitEncoding(form) {
-    for (const label of (form.getAttribute("accept-charset") || "").split(" ")) {
+    for (const label of (readAttribute(form, "accept-charset") || "").split(" ")) {
       const name = encodeNative(0, label);
       if (name) return name;
     }
@@ -10011,7 +10016,7 @@
     const add = (name, value) => { out.push([toUSVString(name), typeof value === "string" ? toUSVString(value) : value]); };
     for (const c of controlsOwnedBy(form, "input, select, textarea, button")) {
       if (isDisabledControl(c)) continue;
-      const name = c.getAttribute("name");
+      const name = readAttribute(c, "name");
       if (isCustomControl(c)) {
         const internals = elementInternals.get(c), value = internals ? internalsStates.get(internals).value : null;
         if (value !== null && typeof value === "object" && implementsInterface(value, "FormData")) for (const [k, v] of value._list) out.push([k, v]);
@@ -10035,10 +10040,10 @@
       } else if (c.localName === "input" && t === "file") add(name, createBlob(new MultipartBlobImpl([], "application/octet-stream", "")));
       else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) { add(name, encoding); continue; }
       // (a submit button with no value attribute submits its default label)
-      else if (c.localName === "input" && t === "submit" && !c.hasAttribute("value")) add(name, "Submit Query");
+      else if (c.localName === "input" && t === "submit" && !hasAttribute(c, "value")) add(name, "Submit Query");
       else add(name, String(c.value));
       // (nsGenericHTMLFormControlElement::SubmitDirnameDir)
-      const dirname = c.localName === "textarea" || (c.localName === "input" && DIRNAME_TYPES.has(knownType(t))) ? c.getAttribute("dirname") : null;
+      const dirname = c.localName === "textarea" || (c.localName === "input" && DIRNAME_TYPES.has(knownType(t))) ? readAttribute(c, "dirname") : null;
       if (dirname) add(dirname, isRTL(c, toUSVString(String(c.value))) ? "rtl" : "ltr");
     }
     return out;
@@ -10102,9 +10107,9 @@
     // (a form in no document submits nothing and fires no submit event: MaybeSubmit's and DoSubmit's
     // GetComposedDoc check), nor one submitted by a listener of its own formdata event
     if (!form.isConnected || constructingForms.has(form)) return;
-    const attr = (name, formName) => (submitter && submitter.hasAttribute(formName) ? submitter.getAttribute(formName) : form.getAttribute(name));
+    const attr = (name, formName) => (submitter && hasAttribute(submitter, formName) ? readAttribute(submitter, formName) : readAttribute(form, name));
     if (request) {
-      const novalidate = form.hasAttribute("novalidate") || (submitter && submitter.hasAttribute("formnovalidate"));
+      const novalidate = hasAttribute(form, "novalidate") || (submitter && hasAttribute(submitter, "formnovalidate"));
       if (!novalidate && invalidControls(form).length) return;
       if (!form.dispatchEvent(trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter })))) return;
       // (its listeners may have taken the form out of the document)
@@ -10122,7 +10127,7 @@
     let target = attr("target", "formtarget");
     if (target === null) {
       const base = global.document.querySelector("base[target]");
-      target = base ? base.getAttribute("target") : "";
+      target = base ? readAttribute(base, "target") : "";
     }
     let url;
     try { url = new URL(resolve(action, documentBase())); } catch (e) { return; }
@@ -10133,7 +10138,7 @@
     // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
     const held = heldForms.get(form);
     const submit = go => { if (held) held.submission = go; else go(); };
-    const rel = (form.getAttribute("rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
+    const rel = (readAttribute(form, "rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
     const common = { target, sourceNode: form, user, form: true, noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
     // (a javascript: action runs its script, with no entries: HTML's "navigate to the action URL")
     if (url.protocol === "javascript:") return submit(() => navigateTo(url.href, common));
@@ -12140,9 +12145,9 @@
     else setImageState(el, st && st.task && !c ? 1 : 0, 0, 0);
   };
   const imageSource = el => {
-    if (el.hasAttribute("srcset") || (el.parentNode && el.parentNode.localName === "picture")) return undefined;
-    if ((el.getAttribute("loading") || "").toLowerCase() === "lazy") return undefined;
-    const src = el.getAttribute("src");
+    if (hasAttribute(el, "srcset") || (el.parentNode && el.parentNode.localName === "picture")) return undefined;
+    if ((readAttribute(el, "loading") || "").toLowerCase() === "lazy") return undefined;
+    const src = readAttribute(el, "src");
     if (src === null || src === "") return src;
     try { return resolve(src, documentBase()); } catch (e) { return ""; }
   };
@@ -12195,7 +12200,7 @@
     const unblock = blockOnload("image " + url);
     let r;
     try {
-      const ask = { url, crossOrigin: el.getAttribute("crossorigin"), referrerPolicy: el.getAttribute("referrerpolicy") };
+      const ask = { url, crossOrigin: readAttribute(el, "crossorigin"), referrerPolicy: readAttribute(el, "referrerpolicy") };
       if (isBlobURL(url)) {
         // a blob: URL of this runtime: Firefox gets its bytes
         const entry = __mrtBlobURL(2, url, global.origin, true, clockNow());
@@ -12260,7 +12265,7 @@
   if (!isWorker) {
     global.__mrt.imageSrcChanged = el => queueImageTask(el, true);
     // inserted with a src the parser or innerHTML set: loads unless it already has that URL
-    global.__mrt.imageInserted = el => { if (el.hasAttribute("src")) queueImageTask(el, false); };
+    global.__mrt.imageInserted = el => { if (hasAttribute(el, "src")) queueImageTask(el, false); };
     // (native stand-ins over the piece "images": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_IMAGES);
     const current = el => { const st = imageStates.get(el); return st && st.current; };
@@ -12283,10 +12288,10 @@
       def("HTMLImageElement", "naturalWidth", function () { const c = current(this); return c && c.status === "loaded" ? c.width : 0; });
       def("HTMLImageElement", "naturalHeight", function () { const c = current(this); return c && c.status === "loaded" ? c.height : 0; });
       def("HTMLImageElement", "complete", function () {
-            if (!this.hasAttribute("srcset") && !this.getAttribute("src")) return true;
+            if (!hasAttribute(this, "srcset") && !readAttribute(this, "src")) return true;
             const st = imageStates.get(this);
             if (st && (st.pending || st.task)) return false;
-            if (!st || !st.current) return (this.getAttribute("loading") || "").toLowerCase() !== "lazy";
+            if (!st || !st.current) return (readAttribute(this, "loading") || "").toLowerCase() !== "lazy";
             return st.current.status !== "loading";
           });
       def("HTMLImageElement", "currentSrc", function () { const c = current(this); return c && c.url || ""; });
@@ -12295,7 +12300,7 @@
               const box = this.isConnected ? __mrtResizeBoxes([this], true) : [0];
               // (an image that shows its alt text is an inline box, which has no content box there)
               if (box[0]) return box[1] === 0 && box[2] === 0 ? this[name === "width" ? "offsetWidth" : "offsetHeight"] : mathRound(box[name === "width" ? 9 : 10]);
-              const v = /^\s*\+?(\d+)/.exec(this.getAttribute(name) || "");
+              const v = /^\s*\+?(\d+)/.exec(readAttribute(this, name) || "");
               return v ? mathMin(+v[1], 0x7fffffff) : this[natural];
             }, function (v) { writeAttribute(this, name, String(Number(v) >>> 0)); });
           }
@@ -13586,7 +13591,7 @@
   // service's
   function proxyAttrs(el, a) {
     const base = document.baseURI, html = el.namespaceURI === XHTML, name = el.localName;
-    const cors = el.getAttribute("crossorigin"), policy = el.getAttribute("referrerpolicy") || "";
+    const cors = readAttribute(el, "crossorigin"), policy = readAttribute(el, "referrerpolicy") || "";
     const image = v => proxyURL(v, base, "image", cors, policy);
     const srcset = v => {
       let out = v;
@@ -13604,7 +13609,7 @@
       try { return /^https?:$/.test(new URL(v.trim(), base).protocol) ? "about:blank#" + v.trim() : v; } catch (e) { return v; }
     };
     let rel = "";
-    if (html && name === "link") rel = (el.getAttribute("rel") || "").toLowerCase();
+    if (html && name === "link") rel = (readAttribute(el, "rel") || "").toLowerCase();
     const sheet = /(^|\s)stylesheet(\s|$)/.test(rel);
     const out = [];
     for (const e of a) {
@@ -13618,13 +13623,13 @@
           if (lower !== "href") continue;
           value = proxyURL(v, base, "style", cors, policy);
         }
-        else if (lower === "src" && (name === "img" || (name === "input" && (el.getAttribute("type") || "").toLowerCase() === "image"))) value = image(v);
+        else if (lower === "src" && (name === "img" || (name === "input" && (readAttribute(el, "type") || "").toLowerCase() === "image"))) value = image(v);
         else if (lower === "srcset" && (name === "img" || name === "source")) value = srcset(v);
         else if (lower === "poster" && name === "video") value = image(v);
         else if (lower === "background" && ["body", "table", "td", "th", "tr", "thead", "tbody", "tfoot"].includes(name)) value = image(v);
         else if (lower === "href" && (name === "a" || name === "area")) value = link(v);
         else if (lower === "src" && name === "track") {
-          const media = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode.getAttribute("crossorigin") : null;
+          const media = el.parentNode && el.parentNode.nodeType === 1 ? readAttribute(el.parentNode, "crossorigin") : null;
           value = proxyURL(v, base, "track", media);
         }
       } else if (el.namespaceURI === "http://www.w3.org/2000/svg" && (lower === "href" || lower === "xlink:href") && ["image", "feimage", "use"].includes(name.toLowerCase())) {
@@ -13639,14 +13644,14 @@
   // (canvas2d.js, webgl.js) the URL the viewer loads an image a canvas draws from: the service's
   // with the option, else none (it loads `url` itself)
   const viewerImageVia = (url, img) => (proxyMode() && !/^\s*(data|blob):/i.test(url)
-    ? proxyURL(url, document.baseURI, "image", img.getAttribute("crossorigin"), img.getAttribute("referrerpolicy") || "") : undefined);
+    ? proxyURL(url, document.baseURI, "image", readAttribute(img, "crossorigin"), readAttribute(img, "referrerpolicy") || "") : undefined);
   const mediaResources = {
     held: new WeakMap(), released: [],
     finalizer: typeof FinalizationRegistry === "undefined" ? null : new FinalizationRegistry(h => mediaResources.released.push(h)),
     url(el, value, image) {
       const media = image || isMedia(el) ? el : el.parentNode;
       if (!/\S/.test(value) || (el._mediaSource && /^\s*blob:/i.test(value))) return value;
-      const crossOrigin = media.getAttribute("crossorigin"), kind = image ? "image" : media.localName;
+      const crossOrigin = readAttribute(media, "crossorigin"), kind = image ? "image" : media.localName;
       const held = this.held.get(el);
       // a data: URL loads in the copy as it is (the /frame policy allows data: media; it needs no
       // origin or cookie jar). Dailymotion's autoplay probe plays a data: MP4 (task 4fee0)
@@ -13655,7 +13660,7 @@
       let url;
       try { url = new URL(value, document.baseURI).href; } catch (e) { return value; }
       const req = { url, crossOrigin, kind, release: this.released.splice(0) };
-      if (image) req.referrerPolicy = el.getAttribute("referrerpolicy") || "";
+      if (image) req.referrerPolicy = readAttribute(el, "referrerpolicy") || "";
       if (held && held.handle) req.release.push(held.handle);
       if (isBlobURL(url)) {
         const taken = el._mediaBlob && el._mediaBlob.url === url ? el._mediaBlob.entry : null;
@@ -13724,7 +13729,7 @@
   // the record of the viewer's failed `url` for `el`, or null when neither its src nor a srcset
   // candidate is that URL (as the copy resolves it, against mirrorBase, or as this document does)
   function imageFailed(el, url) {
-    const src = el.getAttribute("src"), srcset = el.getAttribute("srcset");
+    const src = readAttribute(el, "src"), srcset = readAttribute(el, "srcset");
     const same = value => [document.baseURI, mirrorBase()].some(base => { try { return new URL(value, base).href === url; } catch (e) { return false; } });
     if (src !== null && /\S/.test(src) && same(src.trim())) return { src, srcset, url, at: null };
     const hit = srcsetURLs(srcset).find(([value]) => same(value));
@@ -13733,7 +13738,7 @@
   function imageAttrs(el, a) {
     const r = mirror.images.get(el);
     if (!r) return a;
-    if (r.src !== el.getAttribute("src") || r.srcset !== el.getAttribute("srcset")) {
+    if (r.src !== readAttribute(el, "src") || r.srcset !== readAttribute(el, "srcset")) {
       mirror.images.delete(el);
       mediaResources.drop(el);
       return a;
@@ -13750,7 +13755,7 @@
   // from their own site. A changed href loads directly again.
   // the record of the viewer's failed `url` for `el`, or null when its href is not that URL
   function styleFailed(el, url) {
-    const href = el.getAttribute("href");
+    const href = readAttribute(el, "href");
     if (href === null || !/\S/.test(href)) return null;
     const same = [document.baseURI, mirrorBase()].some(base => { try { return new URL(href.trim(), base).href === url; } catch (e) { return false; } });
     return same ? { href, url, version: "", data: null } : null;
@@ -13801,7 +13806,7 @@
   function styleAttrs(el, a) {
     const r = mirror.styles.get(el);
     if (!r) return a;
-    if (r.href !== el.getAttribute("href")) { mirror.styles.delete(el); return a; }
+    if (r.href !== readAttribute(el, "href")) { mirror.styles.delete(el); return a; }
     if (!inDocument(el)) return a;
     const version = (cssomEdits.get(el) || 0) + "/" + __mrtCssom(CSSOM.generation, el);
     if (r.version !== version || r.data === null) {
@@ -13852,9 +13857,9 @@
     : jsonStringify([domCall(DOM_OWN.textareaValue, el), false]));
   const controlDefault = el => {
     if (el.localName === "textarea") return jsonStringify([el.textContent.replace(/\r\n?/g, "\n"), false]);
-    const t = (el.getAttribute("type") || "").toLowerCase();
-    const v = el.getAttribute("value") ?? (t === "checkbox" || t === "radio" ? "on" : "");
-    return jsonStringify([v, el.hasAttribute("checked")]);
+    const t = (readAttribute(el, "type") || "").toLowerCase();
+    const v = readAttribute(el, "value") ?? (t === "checkbox" || t === "radio" ? "on" : "");
+    return jsonStringify([v, hasAttribute(el, "checked")]);
   };
   function mirrorControl(el, rec, ops) {
     const state = controlState(el);
@@ -15470,7 +15475,7 @@
       // (a control the editor types into: a textarea, or an input of a text or number type; at its
       // selection, or at the end when it has none, as a number input)
       const text = isControl(element) && (element.localName === "textarea" ||
-        /^(|text|search|url|tel|email|password|number)$/.test((element.getAttribute("type") || "").toLowerCase()));
+        /^(|text|search|url|tel|email|password|number)$/.test((readAttribute(element, "type") || "").toLowerCase()));
       for (const ch of String(keys)) {
         const f = keyFields(ch);
         let prevented = false;
@@ -15599,7 +15604,7 @@
       fireParsedLinkEvents();
       // a parser-blocking script raises the parser's script nesting level, which defines the
       // insertion point of its document.write (prelude.js); an async one does not
-      const blocking = !isModule(el) && !(el.hasAttribute("src") && el.hasAttribute("async"));
+      const blocking = !isModule(el) && !(hasAttribute(el, "src") && hasAttribute(el, "async"));
       if (blocking) global.__mrt.scriptNesting(document, 1);
       try { runScriptElement(el, false); } finally { if (blocking) global.__mrt.scriptNesting(document, -1); }
     },
@@ -15920,7 +15925,7 @@
     const win = el.ownerDocument && el.ownerDocument.defaultView;
     if (win && win.__mrt && win.__mrt.frameLoadRequest) win.__mrt.frameLoadRequest(el);
   }
-  const framePolicy = el => ({ referrerPolicy: (el.getAttribute("referrerpolicy") || "").toLowerCase(), metaReferrer: docMetaReferrer() });
+  const framePolicy = el => ({ referrerPolicy: (readAttribute(el, "referrerpolicy") || "").toLowerCase(), metaReferrer: docMetaReferrer() });
   const loadFrameDocument = global.__mrt.loadFrame;
   // `request`: what a link's or form's navigation of the frame sends (navigateTo's frameRequest):
   // method, body, headers, and the window it comes from; none for the frame element's own src
@@ -16330,7 +16335,7 @@
   }
   function openSameSiteFrame(el, url, unblock, sent) {
     // (the size of its context's <iframe> in the bridge tab; the window's own comes from the layout)
-    const width = parseInt(el.getAttribute("width"), 10) || 300, height = parseInt(el.getAttribute("height"), 10) || 150;
+    const width = parseInt(readAttribute(el, "width"), 10) || 300, height = parseInt(readAttribute(el, "height"), 10) || 150;
     let r;
     try { r = bridge("frameContext", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL }); } catch (e) { unblock(); return; }
     if (!r || r.loaded === false) { unblock(); return; }
@@ -16475,7 +16480,7 @@
   // A frame element's window as this window's code has it: the window itself, also when it is of
   // another origin (not the view a page gets), or, for a frame in another runtime, its proxy; null
   // without one.
-  const qsaOwn = isWorker ? null : Document.prototype.querySelectorAll, attrOwn = isWorker ? null : Element.prototype.getAttribute;
+  const qsaOwn = isWorker ? null : Document.prototype.querySelectorAll;
   function frameWindowOf(el) {
     const id = crossFrameOf.get(el);
     if (id !== undefined) return crossOriginWindow(id);
@@ -16496,7 +16501,7 @@
       const win = frameWindowOf(el);
       if (!win) continue;
       const remote = crossOriginWindowsHeld.has(win);
-      const attr = reflectApply(attrOwn, el, ["name"]) ?? "";
+      const attr = readAttribute(el, "name") ?? "";
       const name = remote ? attr : contextNames.byWindow.get(win) ?? "";
       if (name === "" || map.has(name)) continue;
       if (!remote && __mrtWindows(12, win) !== win && name !== attr) continue;
@@ -16523,8 +16528,8 @@
     const namedCache = { generation: -1, byName: new Map() };
     const cssString = s => `"${s.replace(/["\\\x00-\x1f\x7f]/g, c => `\\${c.charCodeAt(0).toString(16)} `)}"`;
     const NAMED_TAGS = ["embed", "form", "img", "object"];
-    const isNamedElement = (el, name) => isHTMLNamespace(el) && (reflectApply(attrOwn, el, ["id"]) === name ||
-      (NAMED_TAGS.indexOf(el.localName) >= 0 && reflectApply(attrOwn, el, ["name"]) === name));
+    const isNamedElement = (el, name) => isHTMLNamespace(el) && (readAttribute(el, "id") === name ||
+      (NAMED_TAGS.indexOf(el.localName) >= 0 && readAttribute(el, "name") === name));
     // the document tree's named elements of `name`, in tree order (an array)
     const namedElements = name => {
       const doc = global.document;
@@ -16604,7 +16609,7 @@
           const win = frameWindowOf(el);
           if (!win) continue;
           const remote = crossOriginWindowsHeld.has(win);
-          const own = remote ? reflectApply(attrOwn, el, ["name"]) ?? "" : contextNames.byWindow.get(win) ?? "";
+          const own = remote ? readAttribute(el, "name") ?? "" : contextNames.byWindow.get(win) ?? "";
           if (own === name && (can || (!remote && origin !== "null" && win.origin === origin))) return { el, mrt: global.__mrt, window: remote ? null : win };
           const below = remote ? null : win.__mrt.findFrameNamed(name, origin, can, null);
           if (below) return below;
@@ -16614,7 +16619,7 @@
       // the C++ layer's: a frame element's name attribute was set or removed
       frameNameChanged(el) {
         const win = frameWindowOf(el);
-        if (win && !crossOriginWindowsHeld.has(win)) setContextName(win, reflectApply(attrOwn, el, ["name"]) ?? "");
+        if (win && !crossOriginWindowsHeld.has(win)) setContextName(win, readAttribute(el, "name") ?? "");
       },
     });
   }
@@ -16766,7 +16771,7 @@
     // Gecko's BrowsingContext keeps the name for the document it loads.
     const view = __mrtWindows(0, el), blank = view ? viewTargets.get(view) || view : null;
     const initial = blank && !crossOriginWindowsHeld.has(blank) ? contextNames.byWindow.get(blank) : undefined;
-    const name = initial ?? reflectApply(attrOwn, el, ["name"]) ?? "";
+    const name = initial ?? readAttribute(el, "name") ?? "";
     // (the expanded ad pilot, task f07c5, and the scripted policy's facts, task 85de4) the ad rule
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;

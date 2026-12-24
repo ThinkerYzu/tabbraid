@@ -1575,7 +1575,7 @@ impl Dom {
     /// empty string for text.
     pub fn slot_name(&self, node: NodeId) -> &str {
         match self.node(node).kind {
-            Kind::Element => self.get_attribute(node, "slot").unwrap_or(""),
+            Kind::Element => self.attr_in(node, 0, "slot").unwrap_or(""),
             _ => "",
         }
     }
@@ -1588,7 +1588,7 @@ impl Dom {
 
     /// A slot's name: its `name` attribute (`HTMLSlotElement::GetName`).
     fn slot_element_name(&self, slot: NodeId) -> &str {
-        self.get_attribute(slot, "name").unwrap_or("")
+        self.attr_in(slot, 0, "name").unwrap_or("")
     }
 
     /// The slots of a shadow tree in tree order, not entering nested shadow trees (Gecko's
@@ -2227,7 +2227,7 @@ impl Dom {
         if self.is_xml_stylesheet_pi(id) {
             return pi_pseudo_attribute(self.text_of(id), "media");
         }
-        self.get_attribute(id, "media").map(str::to_string)
+        self.attr_in(id, 0, "media").map(str::to_string)
     }
 
     /// `element.setAttribute(name, value)`: replaces the value in place, or adds the attribute at the

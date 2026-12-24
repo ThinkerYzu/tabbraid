@@ -1,0 +1,224 @@
+<!doctype html>
+<!-- An attribute in another namespace with the local name of one the element knows, against release
+     Firefox: bench/compare_bridge.py foreign-attributes (GAPS B479). Only an attribute in no
+     namespace means anything to an element (Gecko's GetAttr(nsGkAtoms::type) and
+     SetAttr(kNameSpaceID_None, ...)); the methods that take a qualified name find any. -->
+<html><head><meta charset="utf-8"><title>foreign-attributes</title>
+<style>#byid { color: rgb(1, 2, 3) } .byclass { color: rgb(4, 5, 6) }</style></head><body><p>attribute namespaces</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const A = async (title, f) => { try { L(title, JSON.stringify(await f())); } catch (e) { L(title, "rejects", e.name, e.message); } };
+  const X = "urn:x", here = document.getElementById("here");
+  const attrs = e => [...e.attributes].map(a => [a.namespaceURI, a.name, a.value]);
+  const put = (...nodes) => { here.replaceChildren(...nodes); return nodes[0]; };
+  // an element with each of `foreign` in the other namespace
+  const make = (tag, foreign = {}, own = {}) => {
+    const e = document.createElement(tag);
+    for (const n in foreign) e.setAttributeNS(X, n, foreign[n]);
+    for (const n in own) e.setAttribute(n, own[n]);
+    return e;
+  };
+
+  // (left out: properties the runtime does not have at all, as formAction, wrap and download)
+  // each property that reflects an attribute: read with the foreign one alone, with both, then set and removed
+  const props = {
+    input: { type: "hidden", name: "a", placeholder: "a", maxLength: "3", size: "7", required: "", disabled: "", readOnly: "", multiple: "", defaultValue: ["value", "a"], defaultChecked: ["checked", ""], value: "a", checked: "", src: "a.png", dirName: "a" },
+    button: { type: "reset", name: "a", value: "a", disabled: "" },
+    select: { name: "a", multiple: "", size: "4", type: ["multiple", ""] },
+    option: { value: "a", label: "a", defaultSelected: ["selected", ""], disabled: "" },
+    textarea: { rows: "9", cols: "9", placeholder: "a", maxLength: "5" },
+    form: { action: "a", method: "post", enctype: "text/plain", target: "a", noValidate: "", acceptCharset: ["accept-charset", "latin1"], name: "a", rel: "noopener" },
+    a: { href: "http://a.example/p?q#h", target: "a", rel: "noopener", type: "a", protocol: ["href", "http://a.example/"], hash: ["href", "#h"] },
+    div: { id: "a", className: ["class", "a b"], title: "a", lang: "fr", dir: "rtl", hidden: "", tabIndex: "3", draggable: "true", contentEditable: "true", isContentEditable: ["contenteditable", "true"], accessKey: "a", accessKeyLabel: ["accesskey", "a"], spellcheck: "true", translate: "no", autocapitalize: "words", popover: "auto", inert: "", role: "a", ariaLabel: ["aria-label", "a"], slot: "a", nonce: "a", enterKeyHint: "go", inputMode: "tel" },
+    img: { src: "a.png", alt: "a", width: "9", height: "9", loading: "lazy", srcset: "a.png 2x", crossOrigin: "anonymous", decoding: "sync", referrerPolicy: "origin", useMap: "#a", isMap: "", complete: ["src", "a.png"] },
+    iframe: { name: "a", width: "9", srcdoc: "a", loading: "lazy", referrerPolicy: "origin", allowFullscreen: "" },
+    canvas: { width: "9", height: "9" },
+    video: { controls: "", loop: "", muted: "", defaultMuted: ["muted", ""], preload: "none", autoplay: "", poster: "a", width: "9" },
+    script: { type: "a", src: "a", noModule: "", defer: "", charset: "a", crossOrigin: "anonymous" },
+    link: { rel: "a", href: "a", media: "print", as: "font", type: "a", disabled: "" },
+    style: { media: "print", type: "a" },
+    meta: { name: "a", content: "a" },
+    td: { colSpan: "3", rowSpan: "3" },
+    ol: { start: "5", reversed: "", type: "a" },
+    li: { value: "5" },
+    label: { htmlFor: ["for", "a"] },
+    details: { open: "", name: "a" },
+    dialog: { open: "" },
+    progress: { value: "0.5", max: "4" },
+    meter: { value: "0.5", max: "4" },
+    slot: { name: "a" },
+  };
+  for (const tag in props) for (const prop in props[tag]) {
+    const [attr, value] = Array.isArray(props[tag][prop]) ? props[tag][prop] : [prop.toLowerCase(), props[tag][prop]];
+    T(`${tag}.${prop}`, () => {
+      const e = make(tag, { [attr]: value }), plain = make(tag);
+      const out = [e[prop] === plain[prop] || [e[prop], plain[prop]]];
+      e.setAttributeNS(null, attr, value);
+      out.push(typeof e[prop] === "object" ? "" : e[prop]);
+      e.removeAttributeNS(null, attr);
+      out.push(e[prop] === plain[prop] || [e[prop], plain[prop]]);
+      return out;
+    });
+  }
+
+  // a property set with the foreign attribute there: another attribute is added, and the foreign one stays
+  const sets = [["input", "type", "hidden"], ["input", "defaultValue", "b"], ["input", "defaultChecked", true], ["input", "defaultChecked", false], ["input", "name", "b"], ["input", "required", false], ["input", "maxLength", 4],
+    ["div", "id", "b"], ["div", "className", "b"], ["div", "title", "b"], ["div", "tabIndex", 4], ["div", "draggable", true], ["div", "contentEditable", "inherit"], ["div", "contentEditable", "true"], ["div", "popover", null], ["div", "popover", "manual"], ["div", "ariaLabel", null], ["div", "ariaLabel", "b"], ["div", "hidden", false], ["div", "hidden", true], ["div", "autocapitalize", "none"],
+    ["option", "value", "b"], ["option", "label", "b"], ["option", "defaultSelected", false], ["a", "href", "b"], ["canvas", "width", 5], ["img", "width", 5], ["li", "value", 5], ["details", "open", false], ["details", "open", true], ["label", "htmlFor", "b"]];
+  const attrName = { defaultValue: "value", defaultChecked: "checked", className: "class", ariaLabel: "aria-label", defaultSelected: "selected", htmlFor: "for" };
+  for (const [tag, prop, value] of sets) T(`set ${tag}.${prop} ${value}`, () => {
+    const e = make(tag, { [attrName[prop] || prop.toLowerCase()]: "x" });
+    e[prop] = value;
+    return attrs(e);
+  });
+  T("href parts", () => { const e = make("a", { href: "http://a.example/" }); e.hash = "h"; return attrs(e); });
+
+  // the lists and maps over attributes
+  T("classList", () => {
+    const e = make("div", { class: "a b" }), out = [e.classList.length, e.classList.value, e.classList.contains("a")];
+    e.classList.add("c"); out.push(attrs(e));
+    e.classList.remove("a", "c"); out.push(attrs(e));
+    e.classList.value = "d"; out.push(attrs(e), e.classList.length);
+    return out;
+  });
+  T("relList", () => { const e = make("a", { rel: "noopener" }); const n = e.relList.length; e.relList.add("nofollow"); return [n, attrs(e)]; });
+  T("dataset", () => {
+    const e = make("div", { "data-a": "1", "data-b": "2" }, { "data-c": "3" }), out = [Object.keys(e.dataset), e.dataset.a, "b" in e.dataset];
+    e.dataset.a = "4"; out.push(attrs(e), Object.keys(e.dataset));
+    delete e.dataset.a; delete e.dataset.b; out.push(attrs(e));
+    return out;
+  });
+  T("style", () => {
+    const e = put(make("div", { style: "color: rgb(9, 9, 9)" })), out = [e.style.length, e.style.color, getComputedStyle(e).color];
+    e.style.color = "rgb(8, 8, 8)"; out.push(attrs(e), getComputedStyle(e).color);
+    return out;
+  });
+  T("methods by qualified name", () => {
+    const e = make("input", { type: "hidden" }), out = [e.getAttribute("type"), e.hasAttribute("type"), e.getAttributeNS(null, "type"), e.type];
+    e.setAttribute("type", "checkbox"); out.push(attrs(e), e.type);
+    e.toggleAttribute("type"); out.push(attrs(e), e.type);
+    return out;
+  });
+  T("both, the foreign one first", () => { const e = make("input", { type: "hidden" }); e.setAttributeNS(null, "type", "radio"); return [e.type, e.getAttribute("type")]; });
+  T("both, the foreign one last", () => { const e = make("input", {}, { type: "radio" }); e.setAttributeNS(X, "type", "hidden"); return [e.type, e.getAttribute("type")]; });
+  T("a prefix", () => { const e = make("input"); e.setAttributeNS(X, "p:type", "hidden"); return [e.type, e.getAttribute("type"), e.getAttribute("p:type")]; });
+
+  // finding elements
+  T("by id, class and name", () => {
+    const e = put(make("form", { id: "byid", class: "byclass", name: "byname" }));
+    return [document.getElementById("byid") === e, document.querySelector("#byid") === e, document.querySelector(".byclass") === e, document.getElementsByClassName("byclass").length,
+      document.getElementsByName("byname").length, getComputedStyle(e).color, document.forms.namedItem("byid") === e, typeof document.byname, typeof window.byid];
+  });
+  T("a form's elements by name", () => {
+    const f = put(document.createElement("form")), i = make("input", { name: "one", id: "two" });
+    f.append(i);
+    return [f.elements.namedItem("one") === i, f.elements.namedItem("two") === i, typeof f.one, typeof f.two];
+  });
+  T("the form attribute", () => {
+    const f = make("form", {}, { id: "f1" }), i = make("input", { form: "f1" });
+    put(f, i);
+    return [i.form === f, f.elements.length];
+  });
+  T("a label's for", () => {
+    const l = make("label", { for: "target" }), i = make("input", {}, { id: "target" });
+    put(l, i);
+    return [l.control === i, i.labels.length];
+  });
+
+  // forms
+  T("form data", () => {
+    const f = put(document.createElement("form")), out = [];
+    f.append(make("input", { name: "n1" }, { value: "v" }), make("input", { value: "x" }, { name: "n2" }), make("input", { type: "checkbox" }, { name: "n3", value: "v" }),
+      make("input", { checked: "" }, { type: "checkbox", name: "n4" }), make("input", { disabled: "" }, { name: "n5", value: "v" }), make("input", { dirname: "d" }, { name: "n6" }));
+    const s = make("select", { multiple: "" }, { name: "n7" });
+    s.append(make("option", { value: "x" }), make("option", { selected: "" }, { value: "o2" }));
+    f.append(s);
+    return [...new FormData(f)];
+  });
+  T("disabled and required", () => {
+    const f = put(document.createElement("form"));
+    f.append(make("input", { required: "" }), make("input", { disabled: "" }), make("fieldset", { disabled: "" }));
+    return [...f.children].map(e => [e.checkValidity(), e.matches(":disabled"), e.matches(":required"), e.matches(":invalid")]);
+  });
+  T("radio group", () => {
+    const f = put(document.createElement("form"));
+    const a = make("input", {}, { type: "radio", name: "g" }), b = make("input", { name: "g" }, { type: "radio" }), c = make("input", { type: "radio" }, { name: "g" });
+    f.append(a, b, c);
+    a.checked = true; b.checked = true; c.checked = true;
+    return [a.checked, b.checked, c.checked];
+  });
+  T("clicks", () => {
+    const f = put(document.createElement("form")), out = [];
+    f.addEventListener("submit", e => { out.push("submit"); e.preventDefault(); });
+    f.addEventListener("reset", () => out.push("reset"));
+    for (const type of ["reset", "button"]) { const b = make("button", { type }); f.append(b); b.click(); }
+    const i = make("input", { type: "submit" }), c = make("input", { type: "checkbox" }); f.append(i, c);
+    i.click(); c.click(); out.push(c.checked);
+    const d = make("button", { disabled: "" }); d.type = "button"; d.addEventListener("click", () => out.push("click")); f.append(d); d.click();
+    return out;
+  });
+  T("details", () => {
+    const d = put(make("details", { open: "" })), s = document.createElement("summary");
+    d.append(s); s.click(); const out = [d.open, attrs(d)]; s.click();
+    return [...out, d.open, attrs(d)];
+  });
+  T("dialog", () => { const d = put(make("dialog", { open: "" })), out = []; d.show(); out.push(attrs(d)); d.close(); out.push(attrs(d)); return out; });
+  T("focus", () => {
+    const d = put(make("div", { tabindex: "0" })), a = make("a", { href: "a" }), e = make("div", { contenteditable: "" });
+    here.append(a, e);
+    return [d, a, e].map(n => { n.focus(); return document.activeElement === n; });
+  });
+
+  // slots
+  T("slots", () => {
+    const h = put(document.createElement("div")), r = h.attachShadow({ mode: "open" });
+    const named = make("slot", { name: "s" }), other = make("slot", {}, { name: "s" });
+    r.append(other, named);
+    const c = make("b", { slot: "s" }); h.append(c);
+    const out = [c.assignedSlot === named, named.assignedNodes().length];
+    c.slot = "s"; out.push(c.assignedSlot === other, attrs(c));
+    return out;
+  });
+
+  // what loads and runs
+  await A("scripts", async () => {
+    window.ran = [];
+    const add = (foreign, text) => { const s = make("script", foreign); s.textContent = text; here.append(s); };
+    add({ type: "text/plain" }, "ran.push('type')");
+    add({ type: "module" }, "ran.push(this === window)");
+    add({ src: "missing.js" }, "ran.push('src')");
+    add({ nomodule: "" }, "ran.push('nomodule')");
+    return ran;
+  });
+  T("style and media", () => {
+    const e = document.createElement("p"), s = make("style", { media: "print", type: "a" });
+    s.textContent = "#here p { color: rgb(7, 7, 7) }"; put(s, e);
+    return [getComputedStyle(e).color, s.sheet && s.sheet.media.length];
+  });
+  await A("images and frames", async () => {
+    const i = make("img", { src: "missing.png" }), f = make("iframe", { srcdoc: "<p>foreign", name: "foreignname" }), events = [];
+    i.onerror = () => events.push("error"); i.onload = () => events.push("load");
+    put(i, f);
+    await new Promise(r => setTimeout(r, 300));
+    return [events, i.complete, f.contentDocument.body.textContent, f.contentWindow.name, typeof window.foreignname];
+  });
+  T("event handler", () => {
+    const b = make("button", { onclick: "window.handled = 1" });
+    b.type = "button"; b.click();
+    return [b.onclick === null, typeof window.handled];
+  });
+
+  // a page's own methods are not called
+  T("page's getAttribute", () => {
+    const e = make("input", {}, { type: "radio", value: "v", tabindex: "2" }), calls = [], P = Element.prototype, real = {};
+    for (const n of ["getAttribute", "hasAttribute", "getAttributeNS", "setAttributeNS", "removeAttributeNS"]) { real[n] = P[n]; P[n] = function (...a) { calls.push(n); return real[n].apply(this, a); }; }
+    try { e.type; e.value; e.tabIndex; e.defaultValue; e.checked; e.type = "text"; e.defaultValue = "w"; e.defaultChecked = false; e.draggable; e.contentEditable; } finally { Object.assign(P, real); }
+    return calls;
+  });
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

@@ -2222,10 +2222,12 @@ static void UpdateCustomControl(uint32_t aElement) {
   }
 }
 
+// The value of the element's attribute `aName` in no namespace, the only one that means anything to an
+// element (Gecko's GetAttr(nsAtom*)).
 static std::optional<std::string> AttrOf(uint32_t aElement, const char* aName) {
   const char* s;
   size_t len;
-  if (!mrt_dom_get_attr(tJs->host, aElement, aName, strlen(aName), &s, &len)) return std::nullopt;
+  if (!mrt_dom_get_attr_ns(tJs->host, aElement, "", 0, aName, strlen(aName), &s, &len)) return std::nullopt;
   return std::string(s, len);
 }
 
@@ -4499,20 +4501,6 @@ NATIVE(Element_prefix) {
   return ElementNamePart(cx, args, self, 1);
 }
 
-static bool GetAttr(JSContext* cx, JS::CallArgs& args, uint32_t self, const std::string& name, bool null_if_missing) {
-  const char* s;
-  size_t len;
-  if (!mrt_dom_get_attr(tJs->host, self, name.data(), name.size(), &s, &len)) {
-    if (null_if_missing) {
-      args.rval().setNull();
-      return true;
-    }
-    s = "";
-    len = 0;
-  }
-  return NewString(cx, s, len, args.rval());
-}
-
 static void LowerASCII(std::string& s) {
   for (char& c : s) {
     if (c >= 'A' && c <= 'Z') c += 32;
@@ -4533,7 +4521,13 @@ NATIVE(Element_getAttribute) {
   std::string name;
   if (!ArgUTF8(cx, args[0], name)) return false;
   AttrNameForElement(self, name);
-  return GetAttr(cx, args, self, name, true);
+  const char* s;
+  size_t len;
+  if (!mrt_dom_get_attr(tJs->host, self, name.data(), name.size(), &s, &len)) {
+    args.rval().setNull();
+    return true;
+  }
+  return NewString(cx, s, len, args.rval());
 }
 NATIVE(Element_hasAttribute) {
   THIS_NODE;
@@ -5163,7 +5157,7 @@ NATIVE(Element_setAttribute) {
   return true;
 }
 // Element::RemoveAttribute of qualified name `name` (lowercased for an HTML element here), with its
-// notifications; the caller holds an AutoCEReaction (removeAttribute, a DOMStringMap's deleter).
+// notifications; the caller holds an AutoCEReaction.
 static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   AttrNameForElement(self, name);
   auto [ns, local] = AttrKeyOf(self, name);
@@ -5197,12 +5191,13 @@ NATIVE(Element_removeAttribute) {
 // Reflected string attributes: `id` and `className` (the class attribute).
 static bool Reflect(JSContext* cx, unsigned argc, JS::Value* vp, const char* attr, bool set) {
   THIS_NODE;
-  std::string name(attr);
-  if (!set) return GetAttr(cx, args, self, name, false);
+  if (!set) {
+    std::string value = AttrOf(self, attr).value_or("");
+    return NewString(cx, value.data(), value.size(), args.rval());
+  }
   AutoCEReaction ceReaction(cx);
   std::string value;
-  if (!ArgDOMString(cx, args.get(0), value)) return false;
-  SetAttr(self, name, value);
+  if (!ArgDOMString(cx, args.get(0), value) || !SetAttrNS(cx, self, "", std::nullopt, attr, value)) return false;
   args.rval().setUndefined();
   return true;
 }

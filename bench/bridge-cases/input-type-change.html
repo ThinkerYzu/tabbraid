@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- What a change of an <input>'s type does to its value, against release Firefox:
-     bench/compare_bridge.py input-type-change (GAPS B467; HTML's input type change steps, Gecko's
+     bench/compare_bridge.py input-type-change (GAPS B467, B479; HTML's input type change steps, Gecko's
      HTMLInputElement::HandleTypeChange). -->
 <html><head><meta charset="utf-8"><title>input-type-change</title>
 <style>#v input:valid { color: rgb(0, 128, 0) } #v input:invalid { color: rgb(255, 0, 0) }</style></head><body><p>input type change</p>
@@ -103,6 +103,7 @@
     setAttributeNode: i => { const a = document.createAttribute("type"); a.value = "hidden"; i.setAttributeNode(a); },
     "attr.value": i => { i.setAttribute("type", "text"); i.getAttributeNode("type").value = "hidden"; },
     "attributes[0].nodeValue": i => { i.setAttribute("type", "tel"); i.attributes.type.nodeValue = "submit"; },
+    "setAttributeNS of another namespace": i => i.setAttributeNS("urn:x", "type", "hidden"),
     "the same type": i => { i.setAttribute("type", "text"); i.setAttribute("type", "TEXT"); i.removeAttribute("type"); },
   };
   for (const [name, way] of Object.entries(ways)) T(name, () => { const i = make(null, null, "x"); way(i); return show(i); });
