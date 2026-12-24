@@ -9,13 +9,12 @@ self.bodyFormDataCases = async log => {
     return JSON.stringify(out).replace(/[^ -~]/g, c => "\\u" + c.charCodeAt(0).toString(16));
   };
   const error = e => "rejects " + (e && e.name) + ": " + (e && e.message);
-  // (a Request's bodyUsed is always false in the runtime: another gap, so it is not logged)
   const read = async (title, make) => {
     let r;
     try {
       const o = make();
       r = await o.formData().then(show, error);
-      if (o instanceof Response) r += " used " + o.bodyUsed;
+      r += " used " + o.bodyUsed;
     } catch (e) { r = "throws " + e; }
     log.push(title + ": " + r);
   };

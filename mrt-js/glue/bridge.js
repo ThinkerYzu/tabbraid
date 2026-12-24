@@ -1559,12 +1559,28 @@
     method === "arrayBuffer" ? freshBuffer(bodyAsBytes(b)) : method === "bytes" ? new Uint8Array(freshBuffer(bodyAsBytes(b))) :
     method === "formData" ? bodyFormData(bodyAsBytes(b), response.headers) : bodyBlob(bodyAsBytes(b), response.headers);
   global.__mrt.bodyAs = bodyAs;
+  // ---- a body is read once (task d7bae; Gecko's FetchBody) ----
+  const bodyConsumed = member => new TypeError(`${member}: Body has already been consumed.`);
+  // A Response without a body: reading it gives no bytes, as often as asked, and leaves bodyUsed false.
+  const hasNoBody = r => r._nullBody || r.type === "opaque" || r.type === "opaqueredirect" || r.type === "error" ||
+    [101, 103, 204, 205, 304].includes(r.status);
+  // Whether a Response's body can no longer be read or cloned: it was used, or its stream has a reader
+  const bodyUnusable = r => r.bodyUsed || !!(r._stream && r._stream._reader);
+  // Use up a Response's body and return what it held (nothing for a page's stream, which its reader
+  // empties). A stream the page got from `body` stays locked for good.
+  const takeBody = r => {
+    const held = r._body;
+    r._bodyUsed = true;
+    r._body = "";
+    if (r._stream && !r._fromStream) global.__mrt.lockStream(r._stream);
+    return held;
+  };
   class Response {
     constructor(body = null, init = {}) {
       brand(this, Response);
       // a ReadableStream body (BodyExtractor's stream case): read when the body is consumed
       if (body !== null && typeof body === "object" && global.__mrt.isReadableStream(body)) {
-        if (body._disturbed || body._reader) throw new TypeError("Response constructor: Body has already been consumed.");
+        if (body._disturbed || body._reader) throw bodyConsumed("Response constructor");
         this._stream = body;
         this._fromStream = true;
         body = null;
@@ -1583,25 +1599,24 @@
       this.redirected = !!init.redirected;
       // (B416) a Response the page makes is of type "default", as Gecko's; fetch passes its own
       this.type = init.type || "default";
-      this.bodyUsed = false;
+      this._bodyUsed = false;
     }
+    get bodyUsed() { return this._bodyUsed || !!(this._stream && this._stream._disturbed); }
     get ok() { return this.status >= 200 && this.status < 300; }
-    // the body as a stream of one chunk, its bytes; null for a response without a body (a null
-    // body status)
+    // the body as a stream of one chunk, its bytes (locked when they were read already); null for a
+    // response without a body
     get body() {
-      if (this.type === "opaque" || this.type === "error" || [101, 103, 204, 205, 304].includes(this.status)) return null;
+      if (hasNoBody(this)) return null;
       if (!this._stream) {
-        const bytes = bodyAsBytes(this._body);
-        this._stream = global.__mrt.bytesStream(bytes);
+        this._stream = global.__mrt.bytesStream(bodyAsBytes(this._body));
+        if (this._bodyUsed) global.__mrt.lockStream(this._stream);
       }
       return this._stream;
     }
     _consume(method) {
-      if (this._stream && (this._stream._disturbed || (this._fromStream && this._stream._reader))) {
-        return promiseReject(new TypeError(`Response.${method}: Body has already been consumed.`));
-      }
-      if (!this._nullBody) this.bodyUsed = true;
-      return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, this) : promiseResolve(this._body).then(b => bodyAs(method, b, this));
+      if (bodyUnusable(this)) return promiseReject(bodyConsumed(`Response.${method}`));
+      const held = hasNoBody(this) ? this._body : takeBody(this);
+      return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, this) : promiseResolve(held).then(b => bodyAs(method, b, this));
     }
     text() { return this._consume("text"); }
     json() { return this._consume("json"); }
@@ -1610,7 +1625,8 @@
     blob() { return this._consume("blob"); }
     formData() { return this._consume("formData"); }
     clone() {
-      let body = this._body;
+      if (bodyUnusable(this)) throw bodyConsumed("Response.clone");
+      let body = this._nullBody ? null : this._body;
       if (this._fromStream) [this._stream, body] = this._stream.tee();
       return new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type, redirected: this.redirected });
     }
@@ -1631,10 +1647,10 @@
     if (type !== "application/wasm") return ["mime", type];
     if (r.type !== "basic" && r.type !== "cors" && r.type !== "default") return "cors";
     if (!(r.status >= 200 && r.status < 300)) return "status";
-    if (r.bodyUsed || (r._stream && r._stream._disturbed)) return "used";
-    const bytes = r._fromStream ? global.__mrt.takeQueuedBytes(r._stream) : bodyAsBytes(r._body);
-    if (bytes === null) return "stream";
-    r.bodyUsed = true;
+    if (r.bodyUsed) return "used";
+    const queued = r._fromStream ? global.__mrt.takeQueuedBytes(r._stream) : null;
+    if (r._fromStream && queued === null) return "stream";
+    const held = hasNoBody(r) ? r._body : takeBody(r), bytes = queued || bodyAsBytes(held);
     return [bytes, r.url, r.headers.get("sourcemap")];
   };
   function requestBaseURL() {
@@ -1658,11 +1674,16 @@
       brand(this, Request);
       const inputReq = input instanceof Request ? input.#request : null;
       const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
+      // init's body, or else (also for null) the input Request's, which this one then takes
+      const initBody = init.body == null ? null : bufferChecks(init.body, "Request constructor: 'body' member of RequestInit");
+      const taken = initBody === null ? inputReq : null;
+      if (taken && taken.bodyUsed) throw bodyConsumed("Request constructor");
       this.#request = {
         url: inputReq ? inputReq.url : resolve(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL()),
         method: (init.method || (inputReq ? inputReq.method : "GET")).toUpperCase(),
         headers: new Headers(init.headers || (inputReq ? inputReq.headers : undefined)),
-        body: init.body !== undefined ? bufferChecks(init.body, "Request constructor: 'body' member of RequestInit") : inputReq ? inputReq.body : null,
+        body: taken ? taken.body : initBody,
+        bodyUsed: false,
         credentials: from("credentials", "same-origin"),
         mode: from("mode", "cors"),
         cache: from("cache", "default"),
@@ -1678,9 +1699,11 @@
         this.#request.body = form.bytes;
         if (!this.#request.headers.has("content-type")) this.#request.headers.set("content-type", form.contentType);
       }
-      setBlobContentType(this.#request.headers, this.#request.body);
+      // (a taken body had its type set when its own Request was made, and the page may have deleted it)
+      if (!taken) setBlobContentType(this.#request.headers, this.#request.body);
       // a blob: URL's revoked flag, taken when it is parsed (BlobURLProtocolHandler::CreateNewURI)
       if (isBlobURL(this.#request.url)) this.#request.blobLive = inputReq ? inputReq.blobLive : __mrtBlobURL(3, this.#request.url);
+      if (taken && taken.body !== null) { taken.body = null; taken.bodyUsed = true; }
     }
     get url() { return this.#request.url; }
     get method() { return this.#request.method; }
@@ -1691,16 +1714,30 @@
     get redirect() { return this.#request.redirect; }
     get referrerPolicy() { return this.#request.referrerPolicy; }
     get keepalive() { return this.#request.keepalive; }
-    get bodyUsed() { return false; }
-    clone() { return new Request(this); }
+    get bodyUsed() { return this.#request.bodyUsed; }
+    clone() {
+      const request = this.#request, body = request.body;
+      if (request.bodyUsed) throw bodyConsumed("Request.clone");
+      const copy = new Request(this);
+      // the constructor took the body; a clone leaves it
+      request.body = body;
+      request.bodyUsed = false;
+      return copy;
+    }
     // the body mixin, over the body the request was made with
-    _bodyBytes() { const b = this.#request.body; return b == null ? new Uint8Array(0) : bytesOf(b) || bodyAsBytes(bodyText(b)); }
-    text() { return promiseResolve(bodyAsText(this._bodyBytes())); }
-    json() { return this.text().then(jsonParse); }
-    arrayBuffer() { return promiseResolve(freshBuffer(this._bodyBytes())); }
-    bytes() { return promiseResolve(new Uint8Array(freshBuffer(this._bodyBytes()))); }
-    blob() { return promiseResolve(bodyBlob(this._bodyBytes(), this.#request.headers)); }
-    formData() { return promiseResolve(this._bodyBytes()).then(b => bodyFormData(b, this.#request.headers)); }
+    #consume(method) {
+      const request = this.#request, body = request.body;
+      if (request.bodyUsed) return promiseReject(bodyConsumed(`Request.${method}`));
+      if (body !== null) { request.body = null; request.bodyUsed = true; }
+      const bytes = body === null ? new Uint8Array(0) : bytesOf(body) || bodyAsBytes(bodyText(body));
+      return promiseResolve(bytes).then(b => bodyAs(method, b, request));
+    }
+    text() { return this.#consume("text"); }
+    json() { return this.#consume("json"); }
+    arrayBuffer() { return this.#consume("arrayBuffer"); }
+    bytes() { return this.#consume("bytes"); }
+    blob() { return this.#consume("blob"); }
+    formData() { return this.#consume("formData"); }
   }
   // credentials as the page asked: fetch's default is same-origin, XHR's include only with
   // withCredentials (a credentialed request fails CORS where the server answers "*")
@@ -1780,6 +1817,9 @@
   }
   function fetch(input, init = {}) {
     try {
+      // (the Request below would refuse it too, in its own name)
+      const given = requestStateOf(input);
+      if (given && given.bodyUsed && init?.body == null) throw bodyConsumed(`${isWorker ? "WorkerGlobalScope" : "Window"}.fetch`);
       const req = internalRequest(new Request(input, init));
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
@@ -1937,7 +1977,7 @@
           if (response.status === 206) throw badStatus("Cache.put: ", response);
           const req = toRequest(request);
           checkScheme("Cache.put", req);
-          if (response.bodyUsed || (response._stream && response._stream._disturbed)) throw new TypeError("Cache.put: Body has already been consumed.");
+          if (bodyUnusable(response)) throw bodyConsumed("Cache.put");
           if (hasVaryStar(response)) throw new TypeError("Cache.put: Invalid Response object with a 'Vary: *' header.");
           return putAll(this._cacheId, [[req, response]]);
         });

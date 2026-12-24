@@ -269,6 +269,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 give, and what the server gets of loads, requests, workers and navigations, in documents of five encodings
   form-values   the values of a form's entry list with rules of their own (GAPS B471): dirname and an element's
                 direction, an image button's click point, range and color inputs' values
+  body-used     a body is read once (GAPS B483), in the page and in a worker: bodyUsed, a second read, clone(),
+                new Request and fetch with a used Request, Response.body, Cache Storage, compileStreaming
   body-form-data  Response.formData() and Request.formData() (GAPS B470), in the page and in a worker: content types,
                 the headers, boundaries and line breaks of multipart parts, URL-encoded bodies, streams
   beacon-body   navigator.sendBeacon's data (GAPS B472): the content type and bytes the server gets of strings, buffers,
@@ -382,7 +384,7 @@ CASE_PROFILES = {"permissions-profile": PERMISSIONS_PROFILE}
 
 # environment for the runtime's side of a case (class-strings: no missing-API log, whose proxies sit
 # in the prototype chains the case walks; form-target: requests as navigations, which a tab's fetch is not)
-CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}, "form-double-submit": {"API_PROCESS": "all"}, "submit-event": {"API_PROCESS": "all"}, "form-resubmit": {"API_PROCESS": "all"}, "form-data": {"API_PROCESS": "all"}, "beacon-body": {"API_PROCESS": "all"}, "form-encoding": {"API_PROCESS": "all"}, "url-encoding": {"API_PROCESS": "all"}}
+CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS": "all"}, "form-double-submit": {"API_PROCESS": "all"}, "submit-event": {"API_PROCESS": "all"}, "form-resubmit": {"API_PROCESS": "all"}, "form-data": {"API_PROCESS": "all"}, "beacon-body": {"API_PROCESS": "all"}, "form-encoding": {"API_PROCESS": "all"}, "url-encoding": {"API_PROCESS": "all"}, "body-used": {"API_PROCESS": "all"}}
 
 # a case whose profile Firefox makes by running a page (<case>-seed.html) on a fresh one: what that page
 # stores (idb-profile: IndexedDB databases) is then in each side's copy

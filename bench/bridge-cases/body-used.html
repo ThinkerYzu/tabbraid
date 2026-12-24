@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- A body is read once, against release Firefox: bench/compare_bridge.py body-used (GAPS B483). The cases
+     are in body-used-worker.js, which runs them in the page and in a worker; then Cache Storage and
+     WebAssembly, which use a Response's body too. -->
+<html><head><meta charset="utf-8"><title>body-used</title></head><body><p>body used</p>
+<script src="body-used-worker.js"></script>
+<script>
+(async function () {
+  const log = [], error = e => e.name + ": " + e.message;
+  try {
+    await bodyUsedCases(log);
+    const cache = await caches.open("body-used");
+    const r = new Response("kept"), p = cache.put("/body-used-entry", r);
+    log.push("Cache.put: " + [r.bodyUsed, await p, await r.text().catch(error), await cache.put("/body-used-entry", r).catch(error)].join(" | "));
+    const m = await cache.match("/body-used-entry");
+    log.push("Cache.match: " + [m.bodyUsed, await m.text(), m.bodyUsed, await m.text().catch(error), await (await cache.match("/body-used-entry")).text()].join(" | "));
+    const read = new Response("ab"); await read.body.getReader().read();
+    log.push("Cache.put of a body being read: " + await cache.put("/body-used-entry", read).catch(error));
+    await cache.put("/body-used-null", new Response(null));
+    const n = await cache.match("/body-used-null");
+    log.push("Cache.match without a body: " + [n.body, await n.text(), n.bodyUsed].join(" | "));
+    await caches.delete("body-used");
+    const wasm = new Response(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), { headers: { "content-type": "application/wasm" } });
+    const compiled = WebAssembly.compileStreaming(wasm).then(String, error);
+    log.push("compileStreaming: " + [await compiled, wasm.bodyUsed, await wasm.text().catch(error), (await WebAssembly.compileStreaming(wasm).catch(error)).slice(0, 9)].join(" | "));
+    const worker = new Worker("body-used-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = reject; worker.postMessage(0); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

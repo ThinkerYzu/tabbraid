@@ -2223,6 +2223,8 @@
       stream._controller.close();
       return stream;
     };
+    // (task d7bae) for bridge.js's Response: a stream whose bytes were read another way, locked for good
+    streamHooks.lock = stream => { new ReadableStreamDefaultReader(stream); };
     // (task 11b1a) for bridge.js's Response: a stream body read to its end (BodyConsumer), its bytes
     // as one Uint8Array (its state a plain object its steps share), then as `method` gives them
     // (bridge.js's __mrt.bodyAs, by a step: the response for a Blob's type)
@@ -4318,6 +4320,7 @@
     // its one-chunk body streams (Response.body, Blob.stream()); (task 11b1a) a stream body read to its end
     isStreamObject(v) { return streamHooks.is ? streamHooks.is(v) : false; },
     bytesStream(bytes) { makeStreams(); return streamHooks.bytes(bytes); },
+    lockStream(stream) { makeStreams(); streamHooks.lock(stream); },
     readAllBytes(stream, method, response) { makeStreams(); return streamHooks.readAll(stream, method, response); },
     takeQueuedBytes(stream) { makeStreams(); return streamHooks.takeQueued(stream); },
     // A persistent checkpoint's animations (task 7858b, src/checkpoint/capture.js and restore.js): a

@@ -75,7 +75,9 @@
   if (rq.headers.get("x-req") !== "1" || rq.headers !== rq.headers || rq.cache !== "default") fail("Request headers");
   if (!(cp instanceof Request) || cp.url !== rq.url || cp.method !== "POST" || cp.cache !== "no-store" || cp.headers.get("x-req") !== "1") fail("Request copy");
   if (!(rs instanceof Response) || rs.status !== 201 || !rs.ok || rs.statusText !== "Made" || rs.headers.get("content-type") !== "application/json") fail("Response");
-  if (rs.bodyUsed || rq.bodyUsed) fail("bodies used");
+  if (rs.bodyUsed || !rq.bodyUsed || cp.bodyUsed) fail("bodies used");
+  if (!fx.readResponse.bodyUsed || fx.readResponse.body !== fx.readBody || !fx.readBody.locked) fail("a body that was read");
+  try { fx.readResponse.clone(); fail("clone of a body that was read"); } catch (e) { if (!/already been consumed/.test(e.message)) throw e; }
   if (fx.runtimeLog.length) fail("runtime tasks ran before their time: " + fx.runtimeLog);
   if (!(fx.orphan instanceof Promise) || !(fx.orphanChain instanceof Promise) || fx.orphan === fx.orphanChain) fail("pending then results");
   // (task cdad1) the objects the window makes once, the same objects as the window's
@@ -224,6 +226,6 @@
     performance.mark("c", { startTime: 3 });
     if (performance.getEntriesByType("mark").map(e => e.name).join() !== "b,c,a") fail("a new mark's place");
     // (and the promises nothing settles are still pending)
-    Promise.all([rq.text(), rs.json(), Promise.race([fx.orphan, fx.orphanChain, "pending"])]).then(([t, j, o]) => { fx.bodies = t + " " + j.ok + " " + o; });
+    Promise.all([rq.text().then(() => "read twice", () => cp.text()), rs.json(), Promise.race([fx.orphan, fx.orphanChain, "pending"])]).then(([t, j, o]) => { fx.bodies = t + " " + j.ok + " " + o; });
   }
 }
