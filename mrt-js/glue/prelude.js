@@ -3339,27 +3339,83 @@
   // at the frame's insertion (`initial`), its about:blank's load fires, once, now. The parent's load
   // waits for it.
   //
-  // Another navigation of the frame made meanwhile, a form's submitted into it, ends this one
-  // (GAPS B462): bridge.js counts them (frameLoadCount).
+  // Another navigation of the frame that starts meanwhile ends this one (frameTurn); this one ends
+  // another only when it has a string to load.
   function runFrameJavascriptURL(el, src, initial) {
     let href;
     try { href = global.__mrt.javascriptURLChecked(new URL(src.trim()).href); } catch (e) { href = null; }
     const unblock = global.__mrt.blockOnload("frame " + src);
-    const count = () => global.__mrt.frameLoadCount(el), before = count();
-    global.__mrt.queueTask(() => {
-      if (count() !== before) { unblock(); return; }
+    const turn = frameTurn(el);
+    queueFrameScript(el, () => {
+      if (frameTurn(el) !== turn) { unblock(); return; }
       const win = el.contentWindow;
       const doc = el.contentDocument;
       const html = href !== null && win && doc && win.__mrt ? win.__mrt.evaluateJavascriptURL(href) : null;
       // (the script may have submitted a form into the frame: that navigation stands)
-      if (count() !== before) { unblock(); return; }
+      if (frameTurn(el) !== turn) { unblock(); return; }
       if (html !== null && el.contentDocument === doc) {
-        global.__mrt.loadFrame(el, html, doc.URL, unblock, "", win.origin === global.origin);
+        loadScriptResult(el, html, doc.URL, win.origin === global.origin, unblock, turn);
         return;
       }
       if (initial) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
     });
+  }
+
+  // Loads the string a javascript: URL gave as the frame's document, unless another navigation takes
+  // the turn after the script's, `turn`, first
+  function loadScriptResult(el, html, url, sameOrigin, unblock, turn) {
+    const load = () => {
+      if (frameTurn(el) !== turn) { unblock(); return; }
+      if (frameLinks.has(el)) { queueFrameScript(el, load); return; }
+      takeFrameTurn(el);
+      global.__mrt.loadFrame(el, html, url, unblock, "", sameOrigin);
+    };
+    load();
+  }
+
+  // ---- which of a frame's navigations loads (DESIGN "Several navigations of one frame", GAPS B507) ----
+  //
+  // Each frame element's count of the navigations that started, from its attributes and from its
+  // window (bridge.js's navigateTo). The latest one loads: its queued task has the count it started
+  // with (its turn), and does nothing when the count has moved on, as Gecko's nsDocShell::InternalLoad
+  // stops the load before it.
+  //
+  // A src change, a Location member and a form take their turn when they are made, a link in a task of
+  // its own (nsDocShell's OnLinkClickEvent): so a link wins over what follows it in the same task. A
+  // javascript: URL takes none until its script has given a string, and is dropped when another
+  // navigation starts before it runs.
+  const frameTurns = new WeakMap();
+  const frameTurn = el => frameTurns.get(el) || 0;
+  function takeFrameTurn(el) {
+    const turn = frameTurn(el) + 1;
+    frameTurns.set(el, turn);
+    // (bridge.js) a document still fetched for it is dropped too
+    global.__mrt.frameReplaced(el);
+    return turn;
+  }
+  // How many links clicked for each frame element, and javascript: URLs of it, wait for their task. A
+  // load whose task comes before a link's goes behind it (behindFrameLinks): Gecko's is not finished
+  // when the link's event runs, while a srcdoc's or another window's here would be.
+  const frameLinks = new WeakMap(), frameScripts = new WeakMap();
+  const frameTasksWait = el => frameLinks.has(el) || frameScripts.has(el);
+  // Queues `run` as a task counted in `waiting` until it starts
+  function queueCounted(waiting, el, run) {
+    waiting.set(el, (waiting.get(el) || 0) + 1);
+    global.__mrt.queueTask(() => {
+      const left = waiting.get(el) - 1;
+      if (left > 0) waiting.set(el, left); else waiting.delete(el);
+      run();
+    });
+  }
+  // A link's navigation of the frame, in a task of its own; a javascript: URL's script
+  const queueFrameLink = (el, start) => queueCounted(frameLinks, el, start);
+  const queueFrameScript = (el, run) => queueCounted(frameScripts, el, run);
+  // Queues `task` again when such links wait; returns whether it did
+  function behindFrameLinks(el, task) {
+    if (!frameLinks.has(el)) return false;
+    global.__mrt.queueTask(task);
+    return true;
   }
 
   // ---- frame navigation scheduling (DESIGN "Frame lazy-loading policy") ----
@@ -3547,7 +3603,7 @@
     if (!initial && nav.kind !== "none") global.__mrt.frameSubmission(el);
     // (the page was gone back to: the frame loads the document it had, whatever its attributes say)
     if (initial && nav.kind !== "srcdoc" && nav.kind !== "url" && global.__mrt.hasKeptFrame(el)) {
-      global.__mrt.queueTask(frameLoadTask(el, "", "about:blank", global.__mrt.blockOnload("frame")));
+      global.__mrt.queueTask(frameLoadTask(el, "", "about:blank", global.__mrt.blockOnload("frame"), takeFrameTurn(el)));
       return;
     }
     if (nav.kind === "srcdoc" || nav.kind === "url") {
@@ -3560,20 +3616,24 @@
         const state = frameStates.get(el);
         if (state) state.attrURL = url;
       }
-      global.__mrt.queueTask(frameLoadTask(el, html, url, unblock));
+      global.__mrt.queueTask(frameLoadTask(el, html, url, unblock, takeFrameTurn(el)));
     } else if (nav.kind === "javascript") {
       runFrameJavascriptURL(el, nav.url, initial);
     } else if (initial) {
       el.dispatchEvent(trustEvent(new Event("load")));
     } else if (nav.kind === "blank" && !blankFragmentOnly(el, nav.url.trim())) {
       const unblock = global.__mrt.blockOnload(nav.label);
-      global.__mrt.queueTask(frameLoadTask(el, "", nav.url.trim(), unblock));
+      global.__mrt.queueTask(frameLoadTask(el, "", nav.url.trim(), unblock, takeFrameTurn(el)));
     }
   }
-  // A frame's load, started in a task. (task 9f3f1: a maker whose scope capture.js savedTask knows,
-  // kind "frameLoad"; saved when its parent's load has fired, so its unblocking does nothing)
-  const frameLoadTask = (frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock) => () =>
+  // A frame's load, started in a task, unless another navigation took its turn meanwhile. (task 9f3f1:
+  // a maker whose scope capture.js savedTask knows, kind "frameLoad"; saved when its parent's load has
+  // fired, so its unblocking does nothing)
+  const frameLoadTask = (frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock, frameTaskTurn) => () => {
+    if (frameTurn(frameTaskElement) !== frameTaskTurn) { frameTaskUnblock(); return; }
+    if (behindFrameLinks(frameTaskElement, frameLoadTask(frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock, frameTaskTurn))) return;
     global.__mrt.loadAttributeFrame(frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock);
+  };
 
   // Each frame element's scheduling state in this window, from its insertion until its removal:
   // `started`, whether a navigation started since the insertion (a deferred one then starts as an
@@ -3800,6 +3860,7 @@
     if (state && state.pending && isPolicyReason(state.reason)) logFramePolicy("drop", el, { reason: state.reason, cond: state.cond, rule: state.rule, by: "removed" });
     dropPendingFrame(el, state);
     frameStates.delete(el);
+    takeFrameTurn(el);
   }
   // the page woke (show): the frames still pending are looked at by the next tick, as the viewport
   // or the layout may have changed while the page had no tick
@@ -4444,7 +4505,14 @@
     frameDetached,
     frameWindowNavigates,
     loadFrame,
-    frameLoadCount: () => 0,
+    frameTurn,
+    takeFrameTurn,
+    queueFrameLink,
+    queueFrameScript,
+    frameTasksWait,
+    behindFrameLinks,
+    loadScriptResult,
+    frameReplaced() {},
     // (bridge.js: the documents a page gone back to had in its frames)
     loadAttributeFrame: (el, html, url, unblock) => global.__mrt.loadFrame(el, html, url, unblock),
     hasKeptFrame: () => false,

@@ -1,0 +1,9 @@
+{
+  "about": "several navigations of one frame in one task (GAPS B507), from and to documents of another origin of the site and of another site",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 20
+}

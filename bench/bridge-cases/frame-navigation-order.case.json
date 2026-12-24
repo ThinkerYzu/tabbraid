@@ -1,0 +1,9 @@
+{
+  "about": "several navigations of one frame of this origin in one task (GAPS B507): pairs and triples of its src, its location, a link and a form",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 20
+}

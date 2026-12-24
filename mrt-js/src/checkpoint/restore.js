@@ -1160,7 +1160,7 @@
         // (task 30f05) a written document's load events; an inserted module script's run without the bridge
         saved.kind === "writtenLoad" ? g.__mrt.writtenLoadTask(value(saved.writtenLoad[0])) :
         saved.kind === "moduleRun" ? g.__mrt.moduleRunTask(value(saved.moduleRun[0])) :
-        saved.kind === "frameLoad" ? g.__mrt.savedTask("frameLoad", value(saved.frameLoad[0]), saved.frameLoad[1], saved.frameLoad[2]) :
+        saved.kind === "frameLoad" ? g.__mrt.savedTask("frameLoad", value(saved.frameLoad[0]), saved.frameLoad[1], saved.frameLoad[2], saved.frameLoad[3]) :
         // (task 30f05) a permission or geolocation answer
         saved.kind === "permission" ? g.__mrt.savedTask("permission", saved.permission[0], saved.permission[1], saved.permission[2].map(value)) :
         saved.kind === "navigate" ? g.__mrt.savedTask("navigate", saved.navigate === null ? null :

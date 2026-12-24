@@ -3418,14 +3418,14 @@
         return true;
       }
       if (names.includes("frameTaskElement")) {
-        const el = get("frameTaskElement"), html = get("frameTaskHTML"), url = get("frameTaskURL");
+        const el = get("frameTaskElement"), html = get("frameTaskHTML"), url = get("frameTaskURL"), turn = get("frameTaskTurn");
         if (!(el instanceof Debugger.Object) || !nodeIds.has(el) || !(html === null || (typeof html === "string" && html.length <= limits.string)) ||
-            typeof url !== "string" || url.length > limits.string) {
+            typeof url !== "string" || url.length > limits.string || !Number.isSafeInteger(turn)) {
           throw new Error("frame load task");
         }
         if (!unblocksNothing(get("frameTaskUnblock"))) throw new Error(spec.loading);
         saved.kind = "frameLoad";
-        saved.frameLoad = [value(el), html, url];
+        saved.frameLoad = [value(el), html, url, turn];
         return true;
       }
       // (task 9f3f1) the end of a SourceBuffer's append ("sourceBufferAppend": [SourceBuffer, the

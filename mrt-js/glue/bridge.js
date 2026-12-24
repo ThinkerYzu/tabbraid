@@ -91,8 +91,8 @@
     // (task 9f3f1) an inserted module script's run; a frame's load (its HTML, or null for its URL's);
     // both started after the document's load, which nothing blocks any more
     if (kind === "insertedModule" && a && typeof a === "object" && !isWorker) return insertedModuleTask(a, unblockNothing);
-    if (kind === "frameLoad" && a && typeof a === "object" && (b === null || typeof b === "string") && typeof c === "string" && !isWorker) {
-      return global.__mrt.frameLoadTask(a, b, c, unblockNothing);
+    if (kind === "frameLoad" && a && typeof a === "object" && (b === null || typeof b === "string") && typeof c === "string" && typeof d === "number" && !isWorker) {
+      return global.__mrt.frameLoadTask(a, b, c, unblockNothing, d);
     }
     // (task 9f3f1) the end of a SourceBuffer's append (its token) or remove, with no media link
     if (kind === "sourceBufferAppend" && a && typeof a === "object" && b && typeof b === "object" && !isWorker) return sourceBufferAppendTask(a, b);
@@ -9704,11 +9704,11 @@
   }
   // navigate(): `opts` {replace, reload, traverse, method, body, bodyBase64 (a body of
   // bytes, in place of `body`), contentType, target, noReferrer,
-  // referrerPolicy, user, link, location, activated, form} (link: from a hyperlink, whose bad URL is
+  // referrerPolicy, user, link, location, activated, form, started} (link: from a hyperlink, whose bad URL is
   // ignored, not thrown; location: a Location member's, whose caller had user activation if
-  // `activated`, this window's own when it is not given; form: a form's submission; source: the
-  // navigationSource() of the window whose document `u` is resolved for, when it is not this one;
-  // page: pageNavigation, of a link or form whose methods are the page's window's)
+  // `activated`, this window's own when it is not given; form: a form's submission; started: a link's,
+  // in its own task; source: the navigationSource() of the window whose document `u` is resolved for,
+  // when it is not this one; page: pageNavigation, of a link or form whose methods are the page's window's)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
     // frame element loads (B427), its reload, and those of a frame its target names (B462); no
@@ -9734,6 +9734,17 @@
       if (!page || (target === "_parent" && global.parent !== page.window)) return refuse();
       return page.navigateTo(url.href, objectAssign({}, opts, { page: null }));
     }
+    const noFragment = h => h.replace(/#.*$/s, "");
+    const inDocument = !opts.reload && opts.traverse === undefined && (opts.method || "GET") === "GET" && url.href.includes("#") &&
+      noFragment(url.href) === noFragment(pageURL.href);
+    // a link in a frame's window starts in a task of its own (OnLinkClickEvent; GAPS B507), with the
+    // referrer and activation of the click; one within the document at once
+    if (isFrameWindow && opts.link && !opts.started && !inDocument) {
+      const link = objectAssign({}, opts, { source: undefined, started: true, user: !!opts.user || navigation.input > 0, initiator: navigationInitiator(opts) });
+      const owner = frameOwner(), start = () => navigateTo(url.href, link);
+      if (owner) owner.mrt.queueFrameLink(owner.el, start); else global.__mrt.queueTask(start);
+      return;
+    }
     // a frame's window navigating itself (not a reload) cancels its element's pending lazy
     // navigation (prelude.js's frameWindowNavigates)
     // (a parent this window cannot reach has no frameElement here, or throws: nothing to cancel)
@@ -9749,6 +9760,8 @@
       if (newWindow) return refuseNavigation(url.href, "a new javascript: window is not supported");
       const href = javascriptURLChecked(url.href);
       if (href === null) return;
+      const owner = isFrameWindow ? opts.frame || frameOwner() : null;
+      if (owner) return runOwnJavascriptURL(owner, href, !!opts.started);
       navigation.pending = { javascript: href };
       if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
       return;
@@ -9770,10 +9783,9 @@
       const ownWindow = !rawTarget || target === "_self" || (!isFrameWindow && (target === "_top" || target === "_parent"));
       if ((opts.location && !activated) || (opts.form && ownWindow)) opts = objectAssign({}, opts, { replace: true });
     }
-    const noFragment = h => h.replace(/#.*$/s, "");
-    if (!opts.reload && opts.traverse === undefined && (opts.method || "GET") === "GET" && url.href.includes("#") &&
-        noFragment(url.href) === noFragment(pageURL.href)) {
-      navigation.pending = null;
+    if (inDocument) {
+      // (a frame's other navigation goes on: InternalLoad stops no load for one within the document)
+      if (!isFrameWindow) navigation.pending = null;
       return navigateFragment(url, !!opts.replace || url.href === pageURL.href);
     }
     // another document in a frame's window: its frame element loads it, as a change of its src
@@ -9781,11 +9793,14 @@
     // form's request says which window it comes from: this one, or one whose target names this frame
     // (`opts.initiator`, with the frame element, `opts.frame`; B462)
     if (isFrameWindow) {
-      if (opts.frame) opts.frame.mrt.frameReplaced(opts.frame.el);
+      const owner = opts.frame || frameOwner(), waiting = navigation.pending;
+      // (a reload stops no form that has not started, as in Firefox)
+      if (opts.reload && owner && waiting && waiting.form && waiting.turn === owner.mrt.frameTurn(owner.el)) return;
+      const turn = owner ? owner.mrt.takeFrameTurn(owner.el) : undefined;
       // (the window's Location ends a submission that loads here at once, a link or form when its load starts)
       if (opts.location || opts.replace || opts.reload) endOwnSubmission();
       const submission = opts.submission && opts.submission();
-      navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload,
+      navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, turn, form: !!opts.form,
         request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
       if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
       if (submission) global.__mrt.queueTask(submission.settle);
@@ -9847,32 +9862,69 @@
   }
   // Navigates that frame to `url`: through its own window, which makes a fragment navigation, runs a
   // javascript: URL of this origin and fires beforeunload; one of another runtime by its element.
+  // A link does so in a task of its own (OnLinkClickEvent; GAPS B507), and so does a form when the
+  // frame's document runs in another runtime (OnFormSubmit's event, which nothing cancels then).
   function navigateFrameTarget({ el, mrt, window }, url, opts) {
     const initiator = navigationInitiator(opts), script = url.protocol === "javascript:";
     if (script && (!window || window.origin !== global.origin)) return;
-    if (el) mrt.frameWindowNavigates(el);
     // the parent's load waits from now on, as for the docshell's load (the load itself starts in a task)
     const unblock = el ? mrt.blockOnload("frame " + url.href) : null;
+    opts = objectAssign({}, opts, { user: !!opts.user || navigation.input > 0 });
+    const start = () => startFrameTarget({ el, mrt, window }, url, opts, initiator, unblock);
+    if (!opts.link && (window || !opts.form)) { start(); return; }
+    // (the form's record is of the moment it was submitted)
+    const submission = opts.submission && opts.submission();
+    if (submission) opts.submission = () => submission;
+    if (el) mrt.queueFrameLink(el, start); else global.__mrt.queueTask(start);
+  }
+  function startFrameTarget({ el, mrt, window }, url, opts, initiator, unblock) {
+    if (el && !el.isConnected) { unblock(); return; }
+    if (el) mrt.frameWindowNavigates(el);
     if (window) {
-      window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, user: !!opts.user || navigation.input > 0,
+      window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, user: opts.user, form: !!opts.form, started: !!opts.link,
         submission: opts.submission, initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
       if (unblock) global.__mrt.queueTask(unblock);
     } else {
-      mrt.frameReplaced(el);
+      const turn = mrt.takeFrameTurn(el);
       const submission = opts.submission && opts.submission();
-      global.__mrt.queueTask(() => {
-        if (!el.isConnected) { unblock(); return; }
+      const load = () => {
+        if (!el.isConnected || mrt.frameTurn(el) !== turn) { unblock(); return; }
+        if (mrt.behindFrameLinks(el, load)) return;
         mrt.loadFrame(el, null, url.href, unblock, frameRequest(opts, initiator, submission));
-      });
+      };
+      global.__mrt.queueTask(load);
       if (submission) global.__mrt.queueTask(submission.settle);
     }
   }
-  // Ends the submission this frame's window is loading, if its element is of this runtime
-  function endOwnSubmission() {
+  // This frame window's element and its window's __mrt; null when that window is not reached from
+  // here (of another origin or runtime)
+  function frameOwner() {
     try {
       const el = __mrtWindows(3), mrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
-      if (mrt) mrt.frameSubmission(el);
-    } catch (e) {}
+      return mrt ? { el, mrt } : null;
+    } catch (e) { return null; }
+  }
+  // Ends the submission this frame's window is loading, if its element is of this runtime
+  function endOwnSubmission() {
+    const owner = frameOwner();
+    if (owner) owner.mrt.frameSubmission(owner.el);
+  }
+  // Runs a javascript: URL in this frame's window, in a task, unless another navigation of the frame
+  // starts before (prelude.js's frameTurn); a string is loaded as the frame's new document.
+  //
+  // `started`: in a link's own task. The script then runs at once, unless another link, a form or a
+  // script of the frame waits for its task: that one comes first, as in Firefox.
+  function runOwnJavascriptURL({ el, mrt }, href, started) {
+    const turn = mrt.frameTurn(el);
+    const run = () => {
+      if (mrt.frameTurn(el) !== turn) return;
+      const html = evaluateJavascriptURL(href);
+      // (a navigation its script made, a submitted form's, stands: the string is not loaded)
+      if (html === null) return;
+      mrt.loadScriptResult(el, html, document.URL, el.ownerDocument.defaultView.origin === global.origin, () => {}, turn);
+    };
+    if (started && !mrt.frameTasksWait(el) && !(navigation.pending && navigation.pending.form)) run();
+    else mrt.queueFrameScript(el, run);
   }
   if (!isWorker) global.__mrt.navigateByName = (url, opts) => navigateTo(url, objectAssign({}, opts));
   // A navigation of this window that a script of another origin asked for, through its cross-origin
@@ -9956,18 +10008,23 @@
     let nav = navigation.pending;
     navigation.pending = null;
     if (!nav) return;
+    if (nav.turn !== undefined) {
+      const owner = nav.target || frameOwner();
+      if (owner && owner.mrt.frameTurn(owner.el) !== nav.turn) return;
+      // (a form starts only now, for a javascript: URL that has not run: OnFormSubmit's event)
+      if (owner && nav.form) { nav.turn = owner.mrt.takeFrameTurn(owner.el); nav.form = false; }
+      if (owner && owner.mrt.behindFrameLinks(owner.el, startNavigation)) {
+        navigation.pending = nav;
+        navigation.queued = true;
+        return;
+      }
+    }
     if (nav.javascript !== undefined) {
       const html = evaluateJavascriptURL(nav.javascript);
       // (a navigation its script made, a submitted form's, stands: the string is not loaded)
       if (html === null || navigation.pending) return;
-      // a frame of this runtime: its parent loads the string as the frame's new document
-      if (isFrameWindow) {
-        const el = global.frameElement;
-        if (!el) return report("console", "warn", ["navigation is not supported:", nav.javascript]);
-        const parentOrigin = el.ownerDocument.defaultView ? el.ownerDocument.defaultView.origin : "";
-        global.parent.__mrt.loadFrame(el, html, document.URL, undefined, "", parentOrigin === global.origin);
-        return;
-      }
+      // (a frame whose element is reached from here: runOwnJavascriptURL)
+      if (isFrameWindow) return report("console", "warn", ["navigation is not supported:", nav.javascript]);
       if (!env.httpViewer) {
         report("console", "warn", ["navigation is not supported:", nav.javascript]);
         input.unhandled.push("navigation " + nav.javascript);
@@ -12974,8 +13031,15 @@
 
   // HTMLDivElement and the others are native interfaces since session 38 (glue/html_interfaces.h)
   for (const m of ["blur", "print", "alert", "moveTo", "resizeTo"]) define(global, m, () => {});
-  // (a frame's load goes on, but a submission it loads no longer holds back its form's next one: GAPS B481)
-  define(global, "stop", () => { if (isFrameWindow) endOwnSubmission(); });
+  // stop() in a frame drops its navigation that has no document yet; a link clicked in the same task
+  // starts later and loads (GAPS B507). A submission it loads no longer holds back its form's next
+  // one (B481).
+  define(global, "stop", () => {
+    const owner = isFrameWindow ? frameOwner() : null;
+    if (!owner) return;
+    owner.mrt.frameSubmission(owner.el);
+    owner.mrt.takeFrameTurn(owner.el);
+  });
   // window.status: Gecko keeps the string and shows nothing (nsGlobalWindowInner::SetStatus);
   // guardGlobal makes it an accessor over windowValues
   define(global, "status", "");
@@ -17478,7 +17542,6 @@
     rootWindowState,
     restoreRootWindow,
     frameReplaced,
-    frameLoadCount: el => crossFrameLoads.get(el) || 0,
     remoteFrameState,
     restoreRemoteFrame,
     remoteWindowTargets: () => Array.from(crossOriginWindows.keys()),

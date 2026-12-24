@@ -1825,3 +1825,10 @@ mrt-js/tools/pieces_scope.js
 bench/bridge-cases/request-method-worker.js
 bench/bridge-cases/request-method.case.json
 bench/bridge-cases/request-method.html.in
+bench/bridge-cases/frame-navigation-kinds.html
+bench/bridge-cases/frame-navigation-kinds.case.json
+bench/bridge-cases/frame-navigation-order.html
+bench/bridge-cases/frame-navigation-order.case.json
+bench/bridge-cases/frame-navigation-sites.html
+bench/bridge-cases/frame-navigation-sites.case.json
+bench/bridge-cases/frame-navigation-order.js

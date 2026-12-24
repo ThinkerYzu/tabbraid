@@ -64,7 +64,7 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 35;
+pub const FORMAT_VERSION: u64 = 36;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 44;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -258,6 +258,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js scripts.not_js", "save"),
     ("bridge.js scripts.fetch_failed", "save"),
     ("prelude.js frameStates", "nodes"),
+    ("prelude.js frameTurns", "nodes"),
+    // (a link's or script's task that waits is refused as a runtime task, so a save finds none counted)
+    ("prelude.js frameLinks", "nodes"),
+    ("prelude.js frameScripts", "nodes"),
     ("bridge.js crossFrameLoads", "nodes"),
     // (task 06cc7) the documents a page gone back to still keeps for its frames: of frames this load of
     // it does not have, or of lazy ones not loaded yet, which load their src in a restored page
@@ -396,6 +400,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js frameTaskHTML", "timers"),
     ("prelude.js frameTaskURL", "timers"),
     ("prelude.js frameTaskUnblock", "timers"),
+    ("prelude.js frameTaskTurn", "timers"),
     // (task 9f3f1) what blocks the document's load, not fired yet
     ("bridge.js onloadBlockers", "busy:document still loading (Firefox keeps a loading page out of the bfcache)"),
     // (task 9f3f1) the scopes of bridge.js's sourceBufferAppendTask and sourceBufferRemoveTask
@@ -5394,7 +5399,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 }
             }
             // (task 9f3f1) an inserted module script's run: [element]; a frame's load: [frame element,
-            // its HTML or null, url]
+            // its HTML or null, url, its turn among the frame's navigations]
             // (task 9f3f1) the end of a SourceBuffer's append: [SourceBuffer, token]; of a remove: [SourceBuffer]
             Some("sourceBufferAppend") | Some("sourceBufferRemove") => {
                 let kind = saved["kind"].as_str().unwrap_or_default();
@@ -5417,11 +5422,11 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 }
             }
             Some("frameLoad") => {
-                let t = saved["frameLoad"].as_array().filter(|t| t.len() == 3).ok_or_else(invalid)?;
+                let t = saved["frameLoad"].as_array().filter(|t| t.len() == 4).ok_or_else(invalid)?;
                 let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
                 reference(&r[1], &|t| t == types::NODE)?;
                 let text = |v: &Value| v.as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES);
-                if !(t[1].is_null() || text(&t[1])) || !text(&t[2]) || !no_callback || saved["every"] != 0 {
+                if !(t[1].is_null() || text(&t[1])) || !text(&t[2]) || !t[3].is_u64() || !no_callback || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

@@ -1,0 +1,9 @@
+{
+  "about": "several navigations of one frame in one task (GAPS B507): srcdoc, about:blank, data: and javascript: URLs, fragments, reloads, stop() and the frame's own links and forms, each before and after its src, its location, a link and a form",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 20
+}
