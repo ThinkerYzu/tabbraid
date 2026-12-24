@@ -1369,6 +1369,135 @@
     return null;
   };
   const freshBuffer = b => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+  // ---- a body read as a FormData (task 2cef3; BodyUtil::ConsumeFormData) ----
+  // A MIME type (CMimeType::Parse): { essence, params }, the essence in lower case, or null
+  const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  const parseMimeType = input => {
+    const type = /^[\t\n\r ]*([^\/]+)\/([^;]*?)[\t\n\r ]*(?:;|$)/.exec(input);
+    if (!type || !HTTP_TOKEN.test(type[1]) || !HTTP_TOKEN.test(type[2])) return null;
+    const params = new Map(), s = input.replace(/[\t\n\r ]+$/, "");
+    let at = type[0].length;
+    while (at < s.length) {
+      while (/[\t\n\r ]/.test(s.charAt(at))) at++;
+      let start = at;
+      while (at < s.length && s[at] !== ";" && s[at] !== "=") at++;
+      const name = s.slice(start, at).toLowerCase();
+      // (a parameter without "=", or with nothing after it, is none)
+      if (s[at++] !== "=" || at >= s.length) continue;
+      let value = "";
+      if (s[at] === '"') {
+        for (at++; at < s.length && s[at] !== '"'; at++) {
+          if (s[at] === "\\" && at + 1 < s.length) at++;
+          value += s[at];
+        }
+        while (at < s.length && s[at] !== ";") at++;
+      } else {
+        start = at;
+        while (at < s.length && s[at] !== ";") at++;
+        value = s.slice(start, at).replace(/[\t\n\r ]+$/, "");
+        if (value === "") { at++; continue; }
+      }
+      at++;
+      if (HTTP_TOKEN.test(name) && /^[\t\x20-\x7e\x80-\xff]*$/.test(value) && !params.has(name)) params.set(name, value);
+    }
+    return { essence: `${type[1]}/${type[2]}`.toLowerCase(), params };
+  };
+  // The MIME type of a body's headers (FetchBody::GetMimeType): the last valid one of the
+  // Content-Type's comma-separated values, "*/*" aside. (Which charset goes with it is not kept:
+  // a FormData is always read as UTF-8.)
+  const bodyMimeType = headers => {
+    const value = headers.get("content-type");
+    if (value === null) return null;
+    let found = null, start = 0, quoted = false;
+    for (let i = 0; i <= value.length; i++) {
+      if (value[i] === '"' && value[i - 1] !== "\\") quoted = !quoted;
+      if (i < value.length && (value[i] !== "," || quoted)) continue;
+      const type = parseMimeType(value.slice(start, i));
+      if (type && type.essence !== "*/*") found = type;
+      start = i + 1;
+    }
+    return found;
+  };
+  // (a BOM is kept, as NS_ConvertUTF8toUTF16 does)
+  const utf8Text = bytes => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+  const utf8OfByteString = s => utf8Text(Uint8Array.from(s, c => c.charCodeAt(0)));
+  // The entries of a multipart body, or null when any of it is malformed (FormDataParser). It is as
+  // lenient and as strict as Gecko's: the dashes before a boundary may be missing, a file name's
+  // escapes stay, a ";" ends a name even in quotes, and spaces after a boundary are an error.
+  const multipartEntries = (bytes, boundary) => {
+    if (!boundary) return null;
+    // one character per byte, so that its indexes are the bytes'
+    const data = fromCodeUnits(bytes), list = [];
+    const compress = s => s.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
+    const unquote = s => s.replace(/^[ "]+|[ "]+$/g, "");
+    let at = 0;
+    while (at < data.length) {
+      while (/[\t\n\r ]/.test(data.charAt(at))) at++;
+      if (data.startsWith(boundary, at)) at += boundary.length;
+      else if (data.startsWith("--" + boundary, at) && data.indexOf(boundary, at) === at + 2) at += boundary.length + 2;
+      else return null;
+      if (data[at] === "-") return list;
+      if (!data.startsWith("\r\n", at)) return null;
+      at += 2;
+      let name = null, filename = null, type = "text/plain";
+      for (;;) {
+        const end = data.indexOf("\r\n", at);
+        if (end < 0) return null;
+        const line = data.slice(at, end), colon = line.indexOf(":");
+        at = end + 2;
+        if (line === "") break;
+        const header = compress(line.slice(0, colon < 0 ? 0 : colon)).toLowerCase();
+        if (!HTTP_TOKEN.test(header) || /[\r\n\0]/.test(line.slice(colon + 1))) return null;
+        const value = compress(line.slice(colon + 1));
+        if (header === "content-type") type = value;
+        if (header !== "content-disposition") continue;
+        let formData = false;
+        for (const part of value.split(";")) {
+          const token = compress(part);
+          if (token === "form-data") formData = true;
+          else if (formData && token.startsWith("name=")) name = unquote(token.slice(5));
+          else if (formData && token.startsWith("filename=")) filename = unquote(token.slice(9));
+        }
+        if (name === null) return null;
+      }
+      if (name === null) return null;
+      // the body ends at the line break before the next boundary
+      const next = data.indexOf(boundary, at);
+      if (next < 0) return null;
+      let end = next - 2;
+      if (end >= at && data.startsWith("--", end)) end -= 2;
+      if (end < at || !data.startsWith("\r\n", end)) return null;
+      const body = bytes.slice(at, end);
+      list.push([utf8OfByteString(name), filename === null ? utf8Text(body)
+        : global.__mrt.makeBlob(body, makeValidBlobType(utf8OfByteString(type)), utf8OfByteString(filename), 0)]);
+      at = end + 2;
+    }
+    return null;
+  };
+  // The entries of a URL-encoded body (URLParams::Parse)
+  const urlEncodedEntries = bytes => {
+    const decode = s => utf8OfByteString(s.replace(/\+/g, " ").replace(/%([0-9A-Fa-f]{2})/g, (m, hex) => stringFromCharCode(parseInt(hex, 16))));
+    const list = [];
+    for (const part of fromCodeUnits(bytes).split("&")) {
+      if (part === "") continue;
+      const eq = part.indexOf("=");
+      list.push(eq < 0 ? [decode(part), ""] : [decode(part.slice(0, eq)), decode(part.slice(eq + 1))]);
+    }
+    return list;
+  };
+  const bodyFormData = (bytes, headers) => {
+    const type = bodyMimeType(headers), essence = type && type.essence;
+    // (Gecko looks for a boundary that is not a token in its quoted form, which a body does not
+    // have: GetParameterValue's aWithQuotes)
+    let boundary = type && type.params.get("boundary");
+    if (boundary && !HTTP_TOKEN.test(boundary)) boundary = `"${boundary.replace(/["\\]/g, "\\$&")}"`;
+    const list = essence === "multipart/form-data" ? multipartEntries(bytes, boundary)
+      : essence === "application/x-www-form-urlencoded" ? urlEncodedEntries(bytes) : null;
+    if (list === null) throw new TypeError("Could not parse content as FormData.");
+    const formData = new FormData();
+    formData._list = list;
+    return formData;
+  };
   // a body read from a ReadableStream (Gecko's BodyConsumer over the stream's reader): Uint8Array
   // chunks only; an errored stream gives the consumer's abort
   // A body's bytes as a consuming method gives them (BodyConsumer). (task 11b1a) A stream body is read
@@ -1376,7 +1505,7 @@
   // this (`__mrt.bodyAs`), so a Response being read goes on after a restore.
   const bodyAs = (method, b, response) => method === "text" ? bodyAsText(b) : method === "json" ? jsonParse(bodyAsText(b)) :
     method === "arrayBuffer" ? freshBuffer(bodyAsBytes(b)) : method === "bytes" ? new Uint8Array(freshBuffer(bodyAsBytes(b))) :
-    bodyBlob(bodyAsBytes(b), response.headers);
+    method === "formData" ? bodyFormData(bodyAsBytes(b), response.headers) : bodyBlob(bodyAsBytes(b), response.headers);
   global.__mrt.bodyAs = bodyAs;
   class Response {
     constructor(body = null, init = {}) {
@@ -1427,6 +1556,7 @@
     arrayBuffer() { return this._consume("arrayBuffer"); }
     bytes() { return this._consume("bytes"); }
     blob() { return this._consume("blob"); }
+    formData() { return this._consume("formData"); }
     clone() {
       let body = this._body;
       if (this._fromStream) [this._stream, body] = this._stream.tee();
@@ -1518,6 +1648,7 @@
     arrayBuffer() { return promiseResolve(freshBuffer(this._bodyBytes())); }
     bytes() { return promiseResolve(new Uint8Array(freshBuffer(this._bodyBytes()))); }
     blob() { return promiseResolve(bodyBlob(this._bodyBytes(), this.#request.headers)); }
+    formData() { return promiseResolve(this._bodyBytes()).then(b => bodyFormData(b, this.#request.headers)); }
   }
   // credentials as the page asked: fetch's default is same-origin, XHR's include only with
   // withCredentials (a credentialed request fails CORS where the server answers "*")

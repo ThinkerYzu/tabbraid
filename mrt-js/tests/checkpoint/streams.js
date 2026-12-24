@@ -21,7 +21,7 @@
 //   one with its next() waiting; ReadableStream.from over an array (one chunk read) and over a page
 //   async iterator whose next() is pending
 // - a pipeTo waiting on its sink's write, a pipeThrough waiting on its source; a Response over a
-//   stream being read by text()
+//   stream being read by text(), and one by formData()
 // - a CompressionStream written and closed, its output queued (its codec flushed), and a
 //   DecompressionStream whose writable and readable the page took, with nothing written
 // finish() reads every stream on after the last restore; fx.out gets what it read.
@@ -134,6 +134,9 @@ var streamsFixture = (() => {
 
   fx.bodyText = new Response(new ReadableStream({ start(c) { fx.bodyController = c; c.enqueue(enc("par")); } }))
     .text().then(t => fx.out.push("bodyText:" + t));
+  fx.bodyForm = new Response(new ReadableStream({ start(c) { fx.formController = c; c.enqueue(enc("a=1&")); } }),
+    { headers: { "content-type": "application/x-www-form-urlencoded" } })
+    .formData().then(form => fx.out.push("bodyForm:" + (form instanceof FormData) + ":" + [...form].join("|")));
 
   fx.gzip = new CompressionStream("gzip");
   const gzipWriter = fx.gzip.writable.getWriter();
@@ -187,6 +190,7 @@ var streamsFixture = (() => {
     p = p.then(() => { fx.throughController.enqueue("h2"); fx.throughController.close(); return readAll(fx.throughReader, []); })
       .then(c => out.push("through:" + c.join("|")));
     p = p.then(() => { fx.bodyController.enqueue(enc("t")); fx.bodyController.close(); return fx.bodyText; });
+    p = p.then(() => { fx.formController.enqueue(enc("b=%C3%A9")); fx.formController.close(); return fx.bodyForm; });
     p = p.then(() => readAll(fx.gzipReader, [])).then(chunks => {
       for (const c of chunks) fx.inflateWriter.write(c);
       fx.inflateWriter.close();

@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- Response.formData() and Request.formData(), against release Firefox: bench/compare_bridge.py
+     body-form-data (GAPS B470). The cases are in body-form-data-worker.js, which runs them in the page and
+     in a worker; then answers from the network. -->
+<html><head><meta charset="utf-8"><title>body-form-data</title></head><body><p>body form data</p>
+<script src="body-form-data-worker.js"></script>
+<script>
+(async function () {
+  const log = [];
+  try {
+    await bodyFormDataCases(log);
+    // from a server: this file's own types are not a form's
+    log.push("fetch: " + await fetch("body-form-data-worker.js").then(r => r.formData()).then(() => "read", e => e.name + ": " + e.message));
+    const url = URL.createObjectURL(new Blob(["a=1&b=%C3%A9"], { type: "application/x-www-form-urlencoded" }));
+    log.push("fetch blob: " + await fetch(url).then(r => r.formData()).then(fd => JSON.stringify([...fd]), e => e.name));
+    const worker = new Worker("body-form-data-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = reject; worker.postMessage(0); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

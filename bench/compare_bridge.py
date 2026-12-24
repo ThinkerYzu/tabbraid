@@ -256,6 +256,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 of the site and of another site, redirects, referrers, and a frame's own POST
   form-encoding  the encoding a form is submitted in (GAPS B469): accept-charset, the document's, _charset_, characters
                 outside it, file names, the action's query
+  body-form-data  Response.formData() and Request.formData() (GAPS B470), in the page and in a worker: content types,
+                the headers, boundaries and line breaks of multipart parts, URL-encoded bodies, streams
   form-double-submit  form.submit() in a listener of a click that submits the form too (GAPS B468): one submission
                 is made, the click's, or the listener's last one when the click or its submit event is canceled;
                 which controls' clicks do this, clicks in clicks, and forms and buttons that move
