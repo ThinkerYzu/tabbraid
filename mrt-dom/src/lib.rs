@@ -813,26 +813,28 @@ impl Dom {
         n.kind == Kind::Element && n.ns == NS_HTML && self.tag(id) == tag
     }
 
-    /// An element's language (HTML #language): the `xml:lang` attribute of the nearest inclusive
-    /// ancestor that has one, or its `lang` attribute when it is an HTML or SVG element (Gecko's
-    /// nsIContent::GetLang). None when no ancestor says.
+    /// An element's language (HTML #language): the `lang_attribute` of the nearest inclusive ancestor
+    /// that has one (Gecko's nsIContent::GetLang). None when no ancestor says.
     pub fn language(&self, id: NodeId) -> Option<&str> {
         let mut cur = id;
         while cur != NONE {
-            let n = self.node(cur);
-            if n.kind == Kind::Element {
-                if let Some(v) = self.attr_in(cur, NS_XML, "lang") {
-                    return Some(v);
-                }
-                if matches!(n.ns, NS_HTML | NS_SVG) {
-                    if let Some(v) = self.attr_in(cur, 0, "lang") {
-                        return Some(v);
-                    }
-                }
+            if let Some(v) = self.lang_attribute(cur) {
+                return Some(v);
             }
-            cur = n.parent;
+            cur = self.node(cur).parent;
         }
         None
+    }
+
+    /// The language an element's own attributes give: its `xml:lang`, or its `lang` when it is an
+    /// HTML or SVG element. None for any other node.
+    pub fn lang_attribute(&self, id: NodeId) -> Option<&str> {
+        let n = self.node(id);
+        if n.kind != Kind::Element {
+            return None;
+        }
+        self.attr_in(id, NS_XML, "lang")
+            .or_else(|| if matches!(n.ns, NS_HTML | NS_SVG) { self.attr_in(id, 0, "lang") } else { None })
     }
 
     /// For the elements `:enabled` and `:disabled` apply to (HTML #selector-enabled: button, input,

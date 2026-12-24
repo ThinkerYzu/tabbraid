@@ -1,0 +1,107 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>lang-restyle</title>
+<!-- B501 (task 0f7df): a change of lang or xml:lang restyles what is under the element, which :lang() rules
+     match by the nearest language around it (Gecko's RestyleManager.cpp AttributeChangeRequiresSubtreeRestyle),
+     and the siblings that rules reach from it. -->
+<style>
+  body { color: rgb(7, 7, 7); }
+  b:lang(fr) { color: rgb(8, 8, 8); width: 40px; }
+  b:lang(de) { color: rgb(9, 9, 9); }
+  b { display: inline-block; width: 20px; }
+  b:lang(fr)::before { content: "fr"; color: rgb(10, 10, 10); }
+  i:not(:lang(fr)) { color: rgb(11, 11, 11); }
+  .sib:lang(fr) + u { color: rgb(12, 12, 12); }
+  .sib:lang(fr) ~ s em { color: rgb(13, 13, 13); }
+  text:lang(fr) { fill: rgb(14, 14, 14); }
+</style>
+<div id="top"><b id="child">c</b><p><span><b id="deep">d</b></span></p><p id="near" lang="de"><b id="nearer">n</b></p><i id="not">i</i></div>
+<div><p id="sib" class="sib">s</p><u id="next">u</u><s><em id="later">e</em></s></div>
+<div id="host"><b id="slotted">l</b></div>
+<div id="hidden" style="display: none"><b id="unseen">h</b></div>
+<svg id="svg" width="50" height="20"><text id="text" y="15">t</text></svg>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const XML = "http://www.w3.org/XML/1998/namespace";
+const root = $("host").attachShadow({ mode: "open" });
+root.innerHTML = '<style>b:lang(fr) { color: rgb(20, 20, 20) } ::slotted(b:lang(fr)) { background: rgb(21, 21, 21) } :host(:lang(fr)) em { color: rgb(22, 22, 22) }</style>'
+  + '<div id="in"><b id="inner">x</b><slot></slot></div><em id="em">e</em>';
+const inside = id => root.getElementById(id);
+const show = (what, ...els) => log(`${what}: ` + els.map(el => {
+  const s = getComputedStyle(el);
+  return `${el.id} ${s.color} ${s.backgroundColor} ${s.width} ${s.fill} ${getComputedStyle(el, "::before").content}`;
+}).join(" | "));
+const top_ = what => show(what, $("child"), $("deep"), $("nearer"), $("not"));
+const sibs = what => show(what, $("next"), $("later"));
+const shadow = what => show(what, $("slotted"), inside("inner"), inside("em"));
+
+// ---- lang above, set, changed and removed ----
+top_("start");
+$("top").lang = "fr"; top_("lang=fr");
+$("top").setAttribute("lang", "FR-ca"); top_("lang=FR-ca");
+$("top").lang = "de"; top_("lang=de");
+$("top").lang = "french"; top_("lang=french");
+$("top").lang = "fr"; $("near").removeAttribute("lang"); top_("the nearer one removed");
+$("near").lang = ""; top_("the nearer one empty");
+$("near").lang = "de"; $("top").removeAttribute("lang"); top_("removed");
+document.documentElement.lang = "fr"; top_("on the root element");
+sibs("on the root element"); shadow("on the root element"); show("on the root element", $("unseen"), $("text"));
+document.documentElement.removeAttribute("lang"); top_("off the root element"); shadow("off the root element");
+
+// ---- xml:lang, which comes before lang ----
+$("top").setAttributeNS(XML, "xml:lang", "fr"); top_("xml:lang=fr");
+$("top").lang = "de"; top_("and lang=de");
+$("top").removeAttributeNS(XML, "lang"); top_("only lang=de");
+$("top").setAttributeNS(XML, "xml:lang", ""); top_("an empty xml:lang");
+$("top").removeAttributeNS(XML, "lang"); $("top").removeAttribute("lang"); top_("neither");
+$("top").setAttribute("xml:lang", "fr"); top_("an attribute named xml:lang in no namespace");
+$("top").removeAttribute("xml:lang");
+$("top").setAttributeNS("http://n/", "n:lang", "fr"); top_("a lang in another namespace");
+$("top").removeAttributeNS("http://n/", "lang");
+
+// ---- siblings ----
+sibs("siblings");
+$("sib").lang = "fr"; sibs("lang=fr");
+$("sib").lang = "de"; sibs("lang=de");
+$("sib").lang = "fr"; sibs("lang=fr again");
+$("sib").title = "t"; sibs("another attribute");
+$("sib").removeAttribute("lang"); sibs("removed");
+$("sib").setAttributeNS(XML, "xml:lang", "fr"); sibs("xml:lang=fr");
+$("sib").removeAttributeNS(XML, "lang"); sibs("xml:lang removed");
+$("sib").parentNode.lang = "fr"; sibs("on the parent");
+$("sib").className = ""; sibs("no longer in the rule");
+$("sib").className = "sib"; sibs("in it again");
+$("sib").parentNode.lang = "de"; sibs("de on the parent");
+
+// ---- a shadow tree ----
+shadow("shadow");
+$("host").lang = "fr"; shadow("on the host");
+$("host").removeAttribute("lang"); shadow("off the host");
+inside("in").lang = "fr"; shadow("inside");
+inside("in").lang = "de"; shadow("de inside");
+inside("in").setAttributeNS(XML, "xml:lang", "fr"); shadow("xml:lang inside");
+inside("in").removeAttributeNS(XML, "lang"); shadow("and removed");
+
+// ---- without a box, in SVG, and with other changes before the style is read ----
+$("hidden").lang = "fr"; show("not shown", $("unseen"));
+$("hidden").style.display = ""; show("shown", $("unseen"));
+$("svg").setAttribute("lang", "fr"); show("svg", $("text"));
+$("svg").removeAttribute("lang"); show("svg without", $("text"));
+$("top").lang = "fr"; $("top").lang = "de"; $("top").className = "x"; $("top").lang = "fr"; $("child").title = "t";
+const more = document.createElement("b"); more.id = "more"; $("near").before(more);
+top_("several"); show("an element added", more);
+$("top").removeAttribute("lang"); $("host").append($("deep")); $("host").lang = "fr"; top_("moved"); shadow("moved");
+const width = () => $("child").getBoundingClientRect().width;
+const before = width(); $("top").lang = "fr"; log(`the box: ${before} ${width()}`);
+
+// ---- the rendering without a style read in between ----
+requestAnimationFrame(() => requestAnimationFrame(() => {
+  $("top").lang = "de";
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    top_("after two frames");
+    window.__done = true;
+  }));
+}));
+</script>

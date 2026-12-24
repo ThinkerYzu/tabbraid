@@ -114,6 +114,29 @@ fn a_part_is_restyled() {
     );
 }
 
+// :lang() rules (GAPS B501) follow a change of the language around an element, and reach the siblings
+// of the element that lost it.
+#[test]
+fn a_language_change_restyles_what_is_in_it() {
+    const XML: &str = "http://www.w3.org/XML/1998/namespace";
+    let check = |lang: &str, change: &dyn Fn(&mut Dom, NodeId)| {
+        let html = format!(
+            "<!DOCTYPE html><style>b:lang(fr) {{ color: teal }} div:lang(fr) + p {{ color: navy }}</style><div {lang}><i><b>x</b></i><i lang=de><b>y</b></i></div><p>z</p>"
+        );
+        check_dom(Dom::parse(&html), |dom, r| {
+            let div = elements(dom, "div")[0];
+            r.attribute_will_change(dom, div, "lang");
+            change(dom, div);
+            r.attribute_changed(dom, div, "lang");
+        })
+    };
+    // (none computed again would mean the rules were not applied)
+    assert!(check("", &|dom, div| dom.set_attribute(div, "lang", "fr-CA")) > 0);
+    assert!(check("lang=fr", &|dom, div| dom.set_attribute(div, "lang", "en")) > 0);
+    assert!(check("lang=fr", &|dom, div| dom.remove_attribute(div, "lang")) > 0);
+    assert!(check("lang=en", &|dom, div| assert!(dom.set_attribute_ns(div, XML, Some("xml"), "lang", "fr"))) > 0);
+}
+
 #[test]
 fn an_insertion_before_the_first_child_restyles_it() {
     // p:first-child and p + p: the old first <p> is no longer first, and now follows a <p>

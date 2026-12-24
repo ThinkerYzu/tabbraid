@@ -15,7 +15,7 @@ use style::context::SharedStyleContext;
 use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot};
 use style::properties::{ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock};
 use style::rule_tree::CascadeLevel;
-use style::selector_parser::{NonTSPseudoClass, PseudoElement, SelectorImpl};
+use style::selector_parser::{AttrValue, Lang, NonTSPseudoClass, PseudoElement, SelectorImpl};
 use style::servo::shadow_parts::ShadowParts;
 use style::servo_arc::{Arc, ArcBorrow};
 use style::shared_lock::{Locked, SharedRwLock};
@@ -277,14 +277,7 @@ impl Element for H<'_> {
             NonTSPseudoClass::Defined => self.t().dom.is_defined(self.id),
             NonTSPseudoClass::Disabled => self.t().dom.disabled_state(self.id) == Some(true),
             NonTSPseudoClass::Enabled => self.t().dom.disabled_state(self.id) == Some(false),
-            // Selectors 4 #lang-pseudo as Gecko's nsStyleUtil::LangTagCompare: the range, or the range
-            // and a hyphen, at the start of the language, ASCII case-insensitive
-            NonTSPseudoClass::Lang(ref range) => self.t().dom.language(self.id).is_some_and(|lang| {
-                !range.is_empty()
-                    && lang.len() >= range.len()
-                    && lang.as_bytes()[..range.len()].eq_ignore_ascii_case(range.as_bytes())
-                    && (lang.len() == range.len() || lang.as_bytes()[range.len()] == b'-')
-            }),
+            NonTSPseudoClass::Lang(ref range) => self.match_element_lang(None, range),
             NonTSPseudoClass::Target => {
                 let dom = &self.t().dom;
                 dom.target_element(dom.node_document(self.id)) == self.id
@@ -564,11 +557,17 @@ impl<'a> TElement for H<'a> {
     fn containing_shadow(&self) -> Option<H<'a>> {
         self.with(self.t().dom.containing_shadow(self.id))
     }
-    fn lang_attr(&self) -> Option<style::selector_parser::AttrValue> {
-        None
+    // Gecko: Gecko_LangValue
+    fn lang_attr(&self) -> Option<AttrValue> {
+        self.t().dom.lang_attribute(self.id).map(AttrValue::from)
     }
-    fn match_element_lang(&self, _override_lang: Option<Option<style::selector_parser::AttrValue>>, _value: &style::selector_parser::Lang) -> bool {
-        false
+    // Gecko: Gecko_MatchLang. Stylo's invalidation gives `override_lang`, the language from before a
+    // change of `lang`: without it, a sibling that a :lang() rule no longer reaches keeps the style.
+    fn match_element_lang(&self, override_lang: Option<Option<AttrValue>>, range: &Lang) -> bool {
+        match override_lang {
+            Some(lang) => lang.is_some_and(|lang| lang_matches(&lang, range)),
+            None => self.t().dom.language(self.id).is_some_and(|lang| lang_matches(lang, range)),
+        }
     }
     fn is_html_document_body_element(&self) -> bool {
         self.has_tag(&local_name!("body")) && self.root_element().is_some_and(|r| r.id == self.node().parent)
@@ -842,6 +841,16 @@ impl<'a> TElement for H<'a> {
 
 #[allow(dead_code)]
 fn _unused(_: &ComputedValues, _: VisitedHandlingMode) {}
+
+/// Whether a language is in the range of a `:lang()` (Selectors 4 #lang-pseudo, as Gecko's
+/// nsStyleUtil::LangTagCompare): it is the range, or starts with it and a hyphen, ASCII
+/// case-insensitive.
+fn lang_matches(lang: &str, range: &str) -> bool {
+    !range.is_empty()
+        && lang.len() >= range.len()
+        && lang.as_bytes()[..range.len()].eq_ignore_ascii_case(range.as_bytes())
+        && (lang.len() == range.len() || lang.as_bytes()[range.len()] == b'-')
+}
 
 /// `case_sensitivity.eq_atom` of an attribute's text and an atom, without interning the text (an
 /// atom of the servo build is its string): querySelectorAll tests every element's classes, and an
