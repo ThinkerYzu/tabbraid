@@ -320,15 +320,15 @@ class Run:
 
     def together(self, tests, seconds):
         """The longest first, so that none is left to run by itself at the end. The tests with
-        Firefox have workers of their own: --browser-jobs of the --jobs."""
+        Firefox have workers of their own: --browser-jobs of the --jobs, but one is left for the others."""
         tests = sorted(tests, key=lambda t: -seconds.get(t.id, 5))
         browser = [t for t in tests if t.browser]
         others = [t for t in tests if not t.browser]
-        n = min(self.args.browser_jobs if self.own_network else 1, len(browser), self.args.jobs)
+        n = min(self.args.browser_jobs if self.own_network else 1, len(browser), self.args.jobs - (1 if others else 0))
         if browser and self.args.jobs == 1:
             pools = [(1, tests)]
         else:
-            pools = [(n, browser), (max(1, self.args.jobs - n), others)]
+            pools = [(n, browser), (self.args.jobs - n, others)]
         with concurrent.futures.ThreadPoolExecutor(self.args.jobs + 1) as pool:
             def worker(queue):
                 while not self.stopping:
@@ -427,7 +427,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("tests", nargs="*", metavar="TEST", help="a file, FILE.Class or FILE.Class.test; all when none is named")
     p.add_argument("-k", dest="keywords", action="append", default=[], metavar="TEXT", help="only tests with TEXT in FILE.Class.test (any of several)")
-    p.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="tests at once (%(default)s)")
+    p.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 4), help="tests at once, those with Firefox included (%(default)s)")
     p.add_argument("--browser", action="store_true", help="run the tests that drive Firefox too")
     p.add_argument("--browser-jobs", type=int, default=8, help="how many of the jobs may run Firefox (%(default)s)")
     p.add_argument("--timeout", type=int, default=240, help="seconds one test may take (%(default)s)")
@@ -475,7 +475,7 @@ def main():
             seconds = json.loads(times_file.read_text())
         except (OSError, ValueError):
             seconds = {}
-        say(f"{len(todo) - len(timing)} tests, {args.jobs} at once" + (f" ({args.browser_jobs if run.own_network else 1} with Firefox)" if args.browser else ""))
+        say(f"{len(todo) - len(timing)} tests, {args.jobs} at once" + (f", at most {min(args.browser_jobs, args.jobs) if run.own_network else 1} with Firefox" if args.browser else ""))
         run.together([t for t in todo if not t.timing], seconds)
         say(f"{time.monotonic() - start:.0f} s. {len(timing)} timing checks, one at a time")
         for t in timing:
