@@ -5036,7 +5036,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
     // Custom element definitions (task e39c6): [name, constructor, five callbacks (an object or null),
     // observed attribute names, three flags, and for a form-associated one four form callbacks (task
     // fddfa)], names unique; elements [node ID, definition index, a control's state key if any] by
-    // node, each once.
+    // node, each once; keyed [node ID, state key, flags] by node, each once (task 4b303).
     let ce = graph["customElements"].as_object().ok_or_else(invalid)?;
     let definitions = ce.get("definitions").and_then(Value::as_array).filter(|d| d.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut names = HashSet::new();
@@ -5077,6 +5077,13 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         let node = pair[0].as_u64().filter(|&n| n > last && n <= u64::from(u32::MAX)).ok_or_else(invalid)?;
         last = node;
         pair[1].as_u64().filter(|&i| (i as usize) < definitions.len()).ok_or_else(invalid)?;
+    }
+    let keyed = ce.get("keyed").and_then(Value::as_array).filter(|e| e.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
+    let mut last = 0;
+    for element in keyed {
+        let item = element.as_array().filter(|p| p.len() == 3 && p[1].as_str().is_some_and(|k| !k.is_empty() && k.len() <= MAX_NAME_BYTES * 3)).ok_or_else(invalid)?;
+        last = item[0].as_u64().filter(|&n| n > last && n <= u64::from(u32::MAX)).ok_or_else(invalid)?;
+        item[2].as_u64().filter(|&f| f <= 7).ok_or_else(invalid)?;
     }
 
     // The window's blob: URLs (task e39c6): [url, bytes, type, origin], each URL once.

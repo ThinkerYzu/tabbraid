@@ -1336,6 +1336,12 @@ def trusted_types_policies(m):
     return out
 
 
+def no_store(headers):
+    """Whether a response's Cache-Control has no-store (nsHttpResponseHead::NoStore)."""
+    return any(part.strip().lower() == "no-store"
+               for name, value in headers or [] if name.lower() == "cache-control" for part in value.split(","))
+
+
 def document_url(response_url, requested):
     """The URL a document loaded from `requested` has: the response's URL with the fragment.
 
@@ -2288,6 +2294,7 @@ class Runtime:
         self.api = None
         self.top = None
         self.navigation = None
+        self.no_store = False       # its document came with Cache-Control: no-store
         self.first_request = None
         self.log_path = None        # its stderr's file (its MRT_PID line on the phone)
         # a standalone frame runtime of the top-level site with another site's frame above it (an A
@@ -2430,6 +2437,8 @@ class Frames:
         self.pending_page = None
         self.unloaded = False
         self.on_switch = None
+        # (controls): the old page's form controls' states after its pagehide and unload listeners
+        self.on_left = None
         self.site_of = None         # a URL's site (run(): Firefox's or the public suffix list's)
         # Firefox's cookie jar changed since the API process last copied it (Phase 6.2, until fetch
         # moves): the tab's first load set cookies too
@@ -3745,6 +3754,8 @@ class Frames:
         if req["op"] == "navigateDone":
             # the old page has unloaded: drive() switches to the new one
             self.unloaded = True
+            if isinstance(req.get("controls"), dict) and self.on_left:
+                self.on_left(req["controls"])
             return {"ok": None}
         if self.firefox_quit:
             return self.serve_without_firefox(rt, req)
@@ -4891,10 +4902,12 @@ def run(name, url, app=None):
         # a document URL of the tab's history -> the referrer its load sent: a traversal back to it
         # sends that one again, as Gecko's session history entry keeps its referrer info
         entry_referrer = {}
-        # a history entry's index -> (its URL, the states its document's form-associated custom elements
-        # had when it was left), given back when a reload or a traversal loads that URL there again
+        # a history entry's index -> (its URL, the states its document's form controls had when it was
+        # left), given back when a reload or a traversal loads that URL there again. Not for a document
+        # sent with Cache-Control: no-store (nsDocShell::ShouldDiscardLayoutState)
         entry_controls = {}
         page.url = document_url(doc["ok"]["url"], final)
+        page.no_store = no_store(doc["ok"].get("headers"))
 
         def load_destination(rt, req, new_api, n):
             """The destination of runtime `rt`'s navigation `req`, fetched through `new_api` (a set of
@@ -4994,6 +5007,7 @@ def run(name, url, app=None):
                 new.csp = trusted_types_of(csp_policies(got.get("headers"), got.get("body"), dest))
                 new.doc = doc_policies(got.get("headers"), got.get("body"), dest)
             new.api, new.top, new.url = new_api, site_of(dest) or origin, dest
+            new.no_store = no_store(got.get("headers"))
             entry_referrer[dest] = got.get("referrer") or ""
             new.navigation = {"referrer": got.get("referrer") or "", "history": {"entries": entries, "index": index}, "type": kind,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
@@ -5035,7 +5049,7 @@ def run(name, url, app=None):
             hist = req.get("history") or {}
             current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
             leaving = int(hist.get("index") or 0)
-            entry_controls[leaving] = (current, req.get("controls") or {})
+            entry_controls[leaving] = (current, req.get("controls") or {}) if not rt.no_store else (None, None)
             record = {"from": current, "url": req["url"], "method": req.get("method") or "GET",
                       "how": "traverse" if req.get("traverse") is not None else "reload" if req.get("reload") else "replace" if req.get("replace") else "push"}
             t = time.time()
@@ -5061,6 +5075,11 @@ def run(name, url, app=None):
             if record["how"] in ("push", "replace"):
                 for i in [i for i in entry_controls if i > leaving or (i == leaving and record["how"] == "replace")]:
                     del entry_controls[i]
+            def left(controls):
+                # the states once the old document's pagehide and unload listeners have run
+                if leaving in entry_controls and not rt.no_store:
+                    entry_controls[leaving] = (current, controls)
+            frames.on_left = left
             return {"ok": {"committed": True}}
 
         def switch(old, new):

@@ -875,6 +875,7 @@
     natives.defineElement(name, value(constructor), ...rest.slice(0, 5).map(value), rest[5], rest[6], rest[7], rest[8], ...rest.slice(9).map(value));
   }
   for (const [node, index, key] of graph.customElements.elements) natives.elementDefinition(node, index, key);
+  for (const [node, key, flags] of graph.customElements.keyed) natives.keyedElement(node, key, flags);
 
   // (task ad7a0) Weak references and array and string iterators, now that every object exists: an
   // iterator made by the bootstrap's own method of its kind over its target, then moved to its saved

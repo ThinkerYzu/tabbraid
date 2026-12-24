@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-nostore</title>
+<!-- B473 (task 4b303): a document sent with Cache-Control: no-store gets nothing back. The server
+     sends that header for a path with "nostore". Driven as controls-restore-native.html. -->
+<input id="t" value="d">
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+addEventListener("load", () => setTimeout(() => {
+  const t = document.getElementById("t");
+  lines.push(`${load}: ${t.value}`);
+  sessionStorage.setItem("lines", JSON.stringify(lines));
+  t.value = "new";
+  if (load === 0) location.reload();
+  else if (load === 1) location.href = "controls-restore-away.html";
+  else window.__log = lines;
+}, 50));
+</script>

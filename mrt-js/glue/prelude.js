@@ -3813,7 +3813,7 @@
       imageDocumentSized(doc);
       el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
-    });
+    }, global.__mrt.frameStatesFor ? global.__mrt.frameStatesFor(el, url) : undefined);
   }
   // An image document's title once its image has a size (ImageDocument::UpdateTitleAndCharset with
   // the image's width and height): "t.png (PNG Image, 1 × 1 pixels)"; at the image's load when it

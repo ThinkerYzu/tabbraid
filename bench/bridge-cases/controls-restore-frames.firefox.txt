@@ -1,0 +1,21 @@
+0: a: d,true,false,false,0,restored nothing at its first script d
+0: b: d,0
+0: b in?inner: d,true,false,false,0,restored nothing at its first script d
+0: c: d,0
+0: moved?0: d,true,false,false,0,restored nothing at its first script d
+0: made?made: d,true,false,false,0,restored nothing at its first script d
+0: a reloaded: own reload,false,false,true,1,restored own reload, history 0
+0: c reloaded: own reload,1, history 0
+0: moved by src: d,true,false,false,0,restored nothing
+1: a: d,true,false,false,0,restored nothing at its first script d
+1: b: d,0
+1: b in?inner: d,true,false,false,0,restored nothing at its first script d
+1: c: d,0
+1: moved?0: d,true,false,false,0,restored nothing at its first script d
+1: made?made: d,true,false,false,0,restored nothing at its first script d
+2: a: second a,false,false,true,1,restored second a at its first script second a
+2: b: second b,1
+2: b in?inner: second b in,false,false,true,1,restored second b in at its first script second b in
+2: c: second c,1
+2: moved?0: second moved,false,false,true,1,restored second moved at its first script second moved
+2: made?made: d,true,false,false,0,restored nothing at its first script d

@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>Controls restored</title>
+<style>body{margin:20px;font:16px sans-serif} input,textarea,select{display:block;margin:6px}</style>
+<!-- Task 4b303 (B473): what the owner left in the controls is there after a reload and Back, in the
+     runtime and in the viewer's copy. -->
+<input id="text" value="d"><input id="secret" type="password"><textarea id="area"></textarea>
+<input id="check" type="checkbox"><input id="r1" type="radio" name="r" checked><input id="r2" type="radio" name="r">
+<button id="reload">Reload</button>
+<p id="says"></p>
+<script>
+const $ = id => document.getElementById(id);
+$("reload").onclick = () => location.reload();
+sessionStorage.loads = Number(sessionStorage.loads || 0) + 1;
+$("says").textContent = `load ${sessionStorage.loads}: ${$("text").value} ${$("secret").value} ${$("area").value} ${$("check").checked} ${$("r1").checked} ${$("r2").checked}`;
+</script>

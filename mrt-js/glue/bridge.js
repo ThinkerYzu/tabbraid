@@ -6229,6 +6229,12 @@
   // the control's state is kept: its dirty value and checkedness dropped, so its value, checkedness
   // and selectedness are its defaults again
   const controlResets = { __proto__: null };
+  // What of a control is kept while its document is left and given back when it is loaded again, by
+  // local name: [its state as JSON, or null, given its KEYED_* flags; the giving back] (Gecko's SaveState
+  // and RestoreState of the same classes; mrt_js.cpp's KEYED_*, GAPS B473). A button has only its
+  // disabled attribute, which controlStates and nativeRestored see to.
+  const controlKeeps = { __proto__: null };
+  const KEYED_WAS_PASSWORD = 1, KEYED_DISABLED_CHANGED = 2, KEYED_HIDDEN_SET = 4;
   // IsBarredFromConstraintValidation and willValidate (Dom::will_validate)
   const willValidate = el => (formStateOf(el) & (1 << 16)) !== 0;
   // IsValueMissing (Dom::value_missing)
@@ -6296,6 +6302,17 @@
       setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, 0);
       textValueSet(el, old);
     };
+    controlKeeps.textarea = [
+      el => (textareaValues.has(el) ? { value: textareaValues.get(el) } : null),
+      (el, kept) => {
+        if (kept.value === undefined) return;
+        const old = el.value;
+        textareaValues.set(el, kept.value);
+        setDirtyValue(el, kept.value);
+        // (RestoreState calls SetValue, which puts the caret at the end; an input's does not)
+        textValueSet(el, old);
+      },
+    ];
     controlResets.output = el => {
       const value = outputDefaults.has(el) ? outputDefaults.get(el) : el.textContent;
       outputDefaults.delete(el);
@@ -6552,6 +6569,42 @@
       textValueSet(el, old);
     };
     LZ(HTMLInputElement.prototype, "checked", "accessor");
+    const isChecked = el => (inputChecked.has(el) ? inputChecked.get(el) : el.hasAttribute("checked"));
+    // HTMLInputElement::DoSetChecked: a radio that becomes checked unchecks the others of its group. The
+    // first one of a group to be set to unchecked marks the others as set too, to what they are
+    // (DoSetCheckedChanged); not when a kept state is given back (`restored`), which the others have too.
+    const checkInput = (el, v, restored = false) => {
+      const first = !v && !restored && !inputChecked.has(el);
+      setChecked(el, v);
+      const name = el.getAttribute("name");
+      if (!(v || first) || typeOf(el) !== "radio" || !name) return;
+      for (const other of radioGroupOthers(el, name)) {
+        if (v) setChecked(other, false);
+        else if (!inputChecked.has(other)) setChecked(other, isChecked(other));
+      }
+    };
+    controlKeeps.input = [
+      (el, flags) => {
+        const mode = valueMode(el);
+        if (mode === "default/on") return inputChecked.has(el) ? { checked: inputChecked.get(el) } : null;
+        if (flags & KEYED_WAS_PASSWORD) return null;
+        if (mode === "value") return inputValues.has(el) ? { value: inputValues.get(el) } : null;
+        return typeOf(el) === "hidden" && flags & KEYED_HIDDEN_SET ? { value: el.getAttribute("value") ?? "" } : null;
+      },
+      (el, kept) => {
+        const mode = valueMode(el);
+        if (mode === "default/on") {
+          if (kept.checked !== undefined) checkInput(el, kept.checked, true);
+        } else if (kept.value === undefined) return;
+        else if (mode === "value") {
+          inputValues.set(el, sanitize(el, kept.value));
+          setDirtyValue(el, inputValues.get(el));
+        } else if (typeOf(el) === "hidden") {
+          writeAttribute(el, "value", kept.value);
+          formControlNative(15, el);
+        }
+      },
+    ];
     lazyPieces[LAZY_INPUT] = () => {
       // @PIECE forms-input
       const def = lazyDef, defM = lazyDefM;
@@ -6566,18 +6619,16 @@
             const mode = valueMode(this);
             if (mode === "value") { const old = this.value; inputValues.set(this, sanitize(this, v)); setDirtyValue(this, inputValues.get(this)); textValueSet(this, old); }
             else if (mode === "filename") { if (v !== "") throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError"); }
-            else writeAttribute(this, "value", v);
+            else {
+              writeAttribute(this, "value", v);
+              if (typeOf(this) === "hidden") formControlNative(15, this);
+            }
           });
       def("HTMLInputElement", "indeterminate", function () { return (formStateOf(this) & FORM_INDETERMINATE) !== 0; }, function (v) { setFormState(this, FORM_INDETERMINATE, v ? FORM_INDETERMINATE : 0); });
       def("HTMLInputElement", "defaultChecked", function () { return this.hasAttribute("checked"); }, function (v) { if (v) writeAttribute(this, "checked", ""); else deleteAttribute(this, "checked"); });
       def("HTMLInputElement", "checked", function () {
-            return inputChecked.has(this) ? inputChecked.get(this) : this.hasAttribute("checked");
-          }, function (v) {
-            setChecked(this, !!v);
-            const name = this.getAttribute("name");
-            if (!v || typeOf(this) !== "radio" || !name) return;
-            for (const other of radioGroupOthers(this, name)) setChecked(other, false);
-          });
+            return isChecked(this);
+          }, function (v) { checkInput(this, !!v); });
       // @END forms-input
     };
   }
@@ -6713,6 +6764,33 @@
     selectOnly(select, option);
     setSelectNone(select, !option);
   };
+  // Every select's selected options are kept, set by anyone or not: by value, or by index for an option
+  // whose value is empty (HTMLSelectElement::SaveState and RestoreStateTo). One of a single select with
+  // the value of several options comes back as the last of them. None selected comes back as the default.
+  if (!isWorker) controlKeeps.select = [
+    select => {
+      const indices = [], values = [], options = selectOptions(select), selected = selectedness(select, options);
+      for (let i = 0; i < options.length; i++) {
+        if (!selected[i]) continue;
+        const value = options[i].value;
+        if (value === "") indices.push(i); else values.push(value);
+      }
+      return { indices, values };
+    },
+    (select, kept) => {
+      if (!kept.indices) return;
+      const options = selectOptions(select), values = new Set(kept.values), indices = new Set(kept.indices);
+      const byValue = options.map(o => values.has(o.value));
+      if (select.hasAttribute("multiple")) {
+        options.forEach((o, i) => setRawSelected(o, byValue[i] || indices.has(i)));
+        onlySelected.delete(select);
+      } else {
+        const last = byValue.lastIndexOf(true);
+        selectOnly(select, options[last >= 0 ? last : options.findLastIndex((_, i) => indices.has(i))] || null);
+      }
+      setSelectNone(select, false);
+    },
+  ];
   if (!isWorker) {
     // (native stand-ins over the piece "forms-options": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_OPTIONS);
@@ -7072,8 +7150,13 @@
   // The states of the page's form-associated custom elements, kept while its document is left and
   // given back when it is loaded again by a reload or a history traversal (HTMLElement::SaveState and
   // RestoreFormAssociatedCustomElementState; GAPS B464). The driver keeps them with the history entry,
-  // as [submitted value, state] by the element's key (mrt_js.cpp StateKeyOf). Other form controls'
-  // values are not kept (GAPS B473).
+  // as [submitted value, state] by the element's key (mrt_js.cpp StateKeyOf).
+  //
+  // The browser's own controls' are with them, as controlKeeps makes them, with `disabled` when script
+  // changed that attribute, by keys that start with "=" (AddStateKey; GAPS B473). So are those of each
+  // frame of this runtime, as {url, controls} by its element's key: given to the first document the
+  // element loads, if it has that URL, when the page is gone back to; a reload of the page loads its
+  // frames anew (nsDocShell::MaybeHandleSubframeHistory, IsLoadingFromSessionHistory).
   const packValue = v => {
     if (v === null || typeof v === "string") return v;
     if (implementsInterface(v, "FormData")) return { entries: v._list.map(([name, value]) => [name, packValue(value)]) };
@@ -7095,11 +7178,56 @@
       if (!st || (st.value === null && st.state === null) || !list[i].isConnected || reflectApply(nodeGetRootNode, list[i], []) !== document) continue;
       out[list[i + 1]] = [packValue(st.value), packValue(st.state)];
     }
+    const keyed = formControlNative(13, document);
+    for (let i = 0; i < keyed.length; i += 3) {
+      const el = keyed[i], flags = keyed[i + 2], tag = reflectApply(elementLocalName, el, []);
+      let state = null;
+      if (tag === "iframe" || tag === "frame") {
+        const win = frameWindowOf(el);
+        if (win && !crossOriginWindowsHeld.has(win)) state = jsonParse(win.__mrt.windowStates());
+        if (state && !objectKeys(state.controls).length) state = null;
+      } else {
+        if (controlKeeps[tag]) state = controlKeeps[tag][0](el, flags);
+        if (flags & KEYED_DISABLED_CHANGED) state = objectAssign(state || {}, { disabled: el.hasAttribute("disabled") });
+      }
+      if (state) out[keyed[i + 1]] = state;
+    }
     return out;
   };
-  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.controls) {
+  // this window's document's URL and its states, as JSON: another window's __mrt is asked for them
+  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, controls: controlStates() });
+  // The states for the document that frame element `el` is about to load from `url`, or undefined: those
+  // its document had before a reload of the frame, else those kept with this document. As the JSON of
+  // {controls, traversed: this document was gone back to}.
+  const reloadedFrames = new WeakMap();
+  let keptFrames = null;
+  function frameStatesFor(el, url) {
+    const key = keptFrames && formControlNative(16, el);
+    const reloaded = reloadedFrames.get(el), kept = reloaded || (key ? keptFrames[key] : undefined);
+    reloadedFrames.delete(el);
+    if (key) delete keptFrames[key];
+    return kept && kept.url === url ? jsonStringify({ controls: kept.controls, traversed: !reloaded }) : undefined;
+  }
+  if (!isWorker) {
+    global.__mrt.frameStatesFor = frameStatesFor;
+    global.__mrt.keepFrameStates = (el, states) => { reloadedFrames.set(el, jsonParse(states)); };
+  }
+  // `states`: what controlStates gave for this window's document when it was left. The C++ layer calls
+  // the hooks when an element with a key can be given its state.
+  const keepStates = (states, withFrames) => {
     formControlNative(10);
-    const kept = objectAssign({ __proto__: null }, env.navigation.controls);
+    const kept = objectAssign({ __proto__: null }, states);
+    if (withFrames) {
+      keptFrames = { __proto__: null };
+      for (const key of objectKeys(kept)) if (key.startsWith("=frame>")) keptFrames[key] = kept[key];
+    }
+    global.__mrt.nativeRestored = (el, key) => {
+      const state = kept[key], tag = reflectApply(elementLocalName, el, []);
+      if (!state || tag === "iframe" || tag === "frame") return;
+      delete kept[key];
+      if (controlKeeps[tag]) controlKeeps[tag][1](el, state);
+      if (state.disabled === false) deleteAttribute(el, "disabled");
+    };
     // the C++ layer: an element with that key became custom
     global.__mrt.controlRestored = (el, key) => {
       if (!(key in kept)) return;
@@ -7108,7 +7236,8 @@
       if (internals) objectAssign(internalsStates.get(internals), { value, state });
       if (state !== null) formControlNative(9, el, state);
     };
-  }
+  };
+  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.controls) keepStates(env.navigation.controls, env.navigation.type === 2);
 
   // ---- text tracks: the cue classes and tracks as data (dom/media/webvtt); nothing plays ----
 
@@ -9138,7 +9267,7 @@
   // `activated`, this window's own when it is not given; form: a form's submission)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
-    // frame element loads (B427), and those of a frame its target names (B462); no reload or
+    // frame element loads (B427), its reload, and those of a frame its target names (B462); no
     // traversal, no _parent, _top or new window: GAPS B52)
     const refuse = () => { report("console", "warn", ["navigation is not supported:", u]); };
     if (isWorker) return refuse();
@@ -9148,7 +9277,7 @@
       if (opts.link) return;
       throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError");
     }
-    if (!navigable && url.protocol !== "javascript:" && (opts.reload || opts.traverse !== undefined)) return refuse();
+    if (!navigable && url.protocol !== "javascript:" && opts.traverse !== undefined) return refuse();
     const rawTarget = opts.target || "";
     const target = rawTarget.toLowerCase();
     const named = target && target !== "_self" && target !== "_top" && target !== "_parent" && rawTarget !== contextNames.byWindow.get(global);
@@ -9205,7 +9334,7 @@
     // (`opts.initiator`, with the frame element, `opts.frame`; B462)
     if (isFrameWindow) {
       if (opts.frame) opts.frame.mrt.frameReplaced(opts.frame.el);
-      navigation.pending = { frame: url.href, target: opts.frame,
+      navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload,
         request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts)) : undefined };
       if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
       return;
@@ -9403,9 +9532,16 @@
       }
       // (about:blank is a new empty document of the parent's origin, as its src would make it;
       // HTTP(S) and data: URLs are fetched or opened as a src's; other schemes are not loaded)
-      const blank = /^about:blank([?#]|$)/i.test(nav.frame);
-      if (!parentMrt || !parentMrt.loadFrame || !(blank || /^(https?|data):/i.test(nav.frame)))
+      // A reload loads the document again in a new window, which gets this one's controls' states
+      const blank = /^about:blank([?#]|$)/i.test(nav.frame), srcdoc = nav.reload && /^about:srcdoc([?#]|$)/i.test(nav.frame);
+      if (!parentMrt || !parentMrt.loadFrame || !(blank || srcdoc || /^(https?|data):/i.test(nav.frame)))
         return report("console", "warn", ["navigation is not supported:", nav.frame]);
+      if (nav.reload) {
+        parentMrt.keepFrameStates(el, global.__mrt.windowStates());
+        parentMrt.loadFrame(el, blank ? "" : srcdoc ? el.getAttribute("srcdoc") ?? "" : null, nav.frame,
+          parentMrt.blockOnload("frame " + nav.frame), { reload: true });
+        return;
+      }
       parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request);
       return;
     }
@@ -9415,10 +9551,11 @@
     const entries = historyEntries();
     const items = __mrtSessionStorage(pageURL.origin, "names").map(k => [k, __mrtSessionStorage(pageURL.origin, "getItem", k)]);
     let reply;
+    const controls = controlStates();
     try {
       reply = bridge("navigate", { ...nav, origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
         metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index },
-        sessionStorage: { origin: pageURL.origin, items }, controls: controlStates() });
+        sessionStorage: { origin: pageURL.origin, items }, controls });
     } catch (e) {
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigate: /, "")]);
       return;
@@ -9428,7 +9565,10 @@
     // exception is reported by dispatchEvent
     global.dispatchEvent(trustEvent(new PageTransitionEvent("pagehide", { persisted: false })));
     global.dispatchEvent(trustEvent(new Event("unload")));
-    bridge("navigateDone", {});
+    // (what those listeners changed: Gecko takes the states after them, Document::RemovedFromDocShell.
+    // A reload's new document has run by now, with the states of before)
+    const after = controlStates();
+    bridge("navigateDone", jsonStringify(after) === jsonStringify(controls) ? {} : { controls: after });
   }
   // window.stop() cancels a navigation that has not started
   if (navigable) {
@@ -15367,7 +15507,15 @@
     },
     // a frame's document once it is in its window: as realsite loads the page's (loadScripts,
     // DOMContentLoaded, then load once nothing blocks it); `loaded` after the load event
-    runDocument(loaded) {
+    // (`states`: frameStatesFor's; every control is in the tree by now)
+    runDocument(loaded, states) {
+      formControlNative(12, document);
+      if (states !== undefined) {
+        const { controls, traversed } = jsonParse(states);
+        keepStates(controls, traversed);
+        const keyed = formControlNative(13, document);
+        for (let i = 0; i < keyed.length; i += 3) global.__mrt.nativeRestored(keyed[i], keyed[i + 1]);
+      }
       global.__mrt.loadScripts();
       global.__mrt.domContentLoaded();
       global.__mrt.documentLoaded(loaded);
@@ -15422,6 +15570,7 @@
       for (const el of list) runScriptElement(el, false);
     },
     parsingDone() {
+      formControlNative(14);
       this.setReadyState("interactive");
       const list = parserDeferred;
       parserDeferred = [];
@@ -15744,7 +15893,8 @@
       // creator's process)
       if (/^data:/i.test(abs)) { openDataFrame(el, abs, unblock); return; }
       // (a submission's or link's own referrer policy, not the frame element's)
-      const sent = request ? { ...request, referrerPolicy: request.initiator.referrerPolicy } : {};
+      // (a reload asks the server, with the frame element's policy)
+      const sent = !request ? {} : request.reload ? { cache: "reload" } : { ...request, referrerPolicy: request.initiator.referrerPolicy };
       if (new URL(abs).origin !== global.origin) {
         // of this runtime's site: a window in this runtime, as Firefox keeps a site's frames in one
         // process (SPEC decision 19); of another site: a runtime of its own
@@ -15792,12 +15942,12 @@
         // (the element took another document before this answer came: a navigation ends the one
         // before it, nsDocShell::InternalLoad's Stop)
         if (crossFrameLoads.get(el) !== load) { unblock(); return; }
-        if (holdsOtherOrigin(el)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock);
+        if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock);
         else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer);
       });
       return;
     }
-    if (holdsOtherOrigin(el)) openFrameWindow(el, html, global.origin, "", url, "", unblock);
+    if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock);
     else loadFrameDocument(el, html, url, unblock);
   };
   // Whether a frame's window here is of another origin (a same-site or data: document's): this
@@ -15818,7 +15968,7 @@
     win.__mrt.runDocument(() => {
       el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
-    });
+    }, frameStatesFor(el, url));
   }
 
   // ---- cross-origin frames, each in a mini runtime of its own (SPEC decisions 15 and 16) ----
@@ -16154,7 +16304,7 @@
     win.__mrt.runDocument(() => {
       el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
-    });
+    }, frameStatesFor(el, r.url));
   }
   // A frame's data: URL document (B282): its bytes and type from the data: URL processor, in a new
   // window of an opaque origin, secure and isolated as this window is (an opaque origin's document

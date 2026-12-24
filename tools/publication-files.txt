@@ -1632,3 +1632,12 @@ bench/wpt/tests/dom-final-fixes.html
 bench/wpt/tests/beforeunload-coercion-event.html
 bench/wpt/tests/cloned-script-already-started.html
 bench/http-viewer/label-focus.html
+bench/http-viewer/controls-restore.html
+bench/bridge-cases/controls-restore-frame.html
+bench/bridge-cases/controls-restore-frames.html
+bench/bridge-cases/controls-restore-frames.firefox.txt
+bench/bridge-cases/controls-restore-native.html
+bench/bridge-cases/controls-restore-native.firefox.txt
+bench/bridge-cases/controls-restore-nested.html
+bench/bridge-cases/controls-restore-nostore.html
+bench/bridge-cases/controls-restore-nostore.firefox.txt

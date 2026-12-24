@@ -740,6 +740,11 @@ class Service(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
+            def end_headers(self):
+                if "nostore" in self.path:
+                    self.send_header("Cache-Control", "no-store")
+                super().end_headers()
+
             def do_POST(handler):
                 posted.append((handler.path, handler.headers["Content-Type"], handler.rfile.read(int(handler.headers["Content-Length"]))))
                 handler.do_GET()
@@ -2323,6 +2328,11 @@ CONTROLS_RESTORED = """\
 2: submitted names: t,a,b"""
 
 
+def firefox_log(name):
+    """What release Firefox logged for a page of bridge-cases/."""
+    return (HERE / "bridge-cases" / (name + ".firefox.txt")).read_text().rstrip("\n")
+
+
 class Injected(Actions):
     """page.info's `injected` in the real runtime, what a script leaves for later documents, and
     page.clear_history, which drops what documents leave."""
@@ -2341,13 +2351,12 @@ class Injected(Actions):
             time.sleep(0.05)
         return now
 
-    def test_controls_restored(self):
-        """A reload and Back give form-associated custom elements the state they had, as Firefox does
-        (bridge-cases/controls-restore.html, whose log in Firefox is CONTROLS_RESTORED; GAPS B464)."""
-        for name in ("controls-restore.html", "controls-restore-away.html"):
-            (self.root / "site" / name).write_text((HERE / "bridge-cases" / name).read_text())
+    def restored_log(self, page):
+        """The lines the page of bridge-cases/ logged over its reload and Back (window.__log)."""
+        for path in (HERE / "bridge-cases").glob("controls-restore*.html"):
+            (self.root / "site" / path.name).write_text(path.read_text())
         self.maxDiff = None
-        info = self.open("controls-restore.html")
+        info = self.open(page)
         end = time.monotonic() + 30
         log = None
         while log is None and time.monotonic() < end:
@@ -2355,7 +2364,40 @@ class Injected(Actions):
             out = self.control("page.evaluate", {"operation_id": "log" + str(time.monotonic()), "runtime_id": info["runtime_id"],
                 "document_id": self.info(info)["frames"][0]["document_id"], "script": "() => window.__log || null"})
             log = ((out.get("result") or {}).get("result") or {}).get("value")
-        self.assertEqual("\n".join(log or []), CONTROLS_RESTORED)
+        return "\n".join(log or [])
+
+    def test_controls_restored(self):
+        """A reload and Back give form-associated custom elements the state they had, as Firefox does
+        (bridge-cases/controls-restore.html, whose log in Firefox is CONTROLS_RESTORED; GAPS B464)."""
+        self.assertEqual(self.restored_log("controls-restore.html"), CONTROLS_RESTORED)
+
+    def test_native_controls_restored(self):
+        """The same for inputs, textareas, selects and buttons (GAPS B473)."""
+        self.assertEqual(self.restored_log("controls-restore-native.html"), firefox_log("controls-restore-native"))
+
+    def test_no_store_controls(self):
+        """A document sent with Cache-Control: no-store gets nothing back."""
+        self.assertEqual(self.restored_log("controls-restore-nostore.html"), firefox_log("controls-restore-nostore"))
+
+    def test_typed_value_restored(self):
+        """What a driver typed, checked and chose is there after page.navigate's reload and Back."""
+        info = self.open("form.html")
+        self.done(info, "page.type", "text", target={"selector": "#q"}, text="cd")
+        self.done(info, "page.type", "area", target={"selector": "#ta"}, text="a\nb")
+        self.done(info, "page.click", "check", target={"selector": "#cb"})
+        self.done(info, "page.click", "radio", target={"selector": "#r2"})
+        self.value(info, "() => { window.left = 1; }", "mark")
+        script = "() => [typeof left, q.value, ta.value, cb.checked, r1.checked, r2.checked]"
+        self.assertEqual(self.value(info, script, "before")["value"], ["number", "abcd", "a\nb", True, False, True])
+        info = self.navigate(info, "reload")
+        self.assertEqual(self.value(info, script, "reloaded")["value"], ["undefined", "abcd", "a\nb", True, False, True])
+        self.navigate(info, "away", "goto", url=self.base + "second.html")
+        info = self.navigate(self.info(info), "go-back", "back")
+        self.assertEqual(self.value(info, script, "back")["value"], ["undefined", "abcd", "a\nb", True, False, True])
+
+    def test_frame_controls_restored(self):
+        """The same for the controls of a page's frames, and a frame's own reload (GAPS B473)."""
+        self.assertEqual(self.restored_log("controls-restore-frames.html"), firefox_log("controls-restore-frames"))
 
     def test_new_documents_start_clean(self):
         info = self.open("form.html")

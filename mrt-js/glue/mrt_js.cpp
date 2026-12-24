@@ -207,6 +207,13 @@ static const uint32_t ALREADY_CONSTRUCTED_MARKER = UINT32_MAX;
 // (mrt-dom's forms.rs)
 static const uint32_t FORM_VALUE_DIRTY = 1 << 0;
 static const uint32_t FORM_CUSTOM_CONTROL = 1 << 10;
+// What a control's kept state depends on besides its value (bridge.js KEYED_*): it was a password input
+// (mHasBeenTypePassword), script changed its disabled attribute (mDisabledChanged), script set a hidden
+// input's value (its mValueChanged)
+static const uint32_t KEYED_WAS_PASSWORD = 1;
+static const uint32_t KEYED_DISABLED_CHANGED = 2;
+static const uint32_t KEYED_HIDDEN_SET = 4;
+static const uint32_t KEYED_ALL = 7;
 
 // One entry of an element's reaction queue: an upgrade, or a lifecycle callback with its arguments.
 struct CustomElementReaction {
@@ -248,11 +255,28 @@ struct CustomElements {
     std::string mStateKey;
   };
   std::map<uint32_t, CustomControl> mControls;
-  // The undefined custom elements the parser put into the page's document, each with its number among
+  // The undefined custom elements the parser put into a window's document, each with its number among
   // them: only the parser's elements get a state key (HTML_ELEMENT_INHIBIT_RESTORATION)
   std::unordered_map<uint32_t, uint32_t> mParserElements;
-  // the document came back with its controls' states: bridge.js is asked for each control's
+  // a document came back with its controls' states: bridge.js is asked for each control's
   bool mRestoresStates = false;
+  // The browser's own controls (input, select, textarea, button) and the frame elements the parser put
+  // into a window's document, by node id, with the key their state is kept under (AddStateKey)
+  struct KeyedElement {
+    uint32_t mDocument = 0;
+    std::string mStateKey;
+    uint32_t mFlags = 0;  // KEYED_*
+  };
+  std::map<uint32_t, KeyedElement> mKeyed;
+  // Gecko's Document::GetNextControlNumber and GetNextFormNumber, and each form's controls so far
+  struct StateKeyNumbers {
+    uint32_t mControls = 0;
+    uint32_t mFrames = 0;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> mForms;
+  };
+  StateKeyNumbers mPageNumbers;
+  // the page's keyed elements whose state is to be given back at the parser's next stop
+  std::vector<uint32_t> mToRestore;
   // CustomElementData::mType of the elements createElement(name, {is}) made, which have no `is`
   // attribute: their is value (IsValueOf; task 4881e)
   std::unordered_map<uint32_t, std::string> mIsValue;
@@ -2262,6 +2286,78 @@ static void UpdateCustomControlsForAttr(uint32_t aElement, const std::string& aN
   }
 }
 
+static bool IsAutocompleteOff(uint32_t aElement) {
+  std::string v = AttrOf(aElement, "autocomplete").value_or("");
+  return v.size() == 3 && strcasecmp(v.c_str(), "off") == 0;
+}
+
+// Whether `aNode` is in the tree of a window's document itself, not in a shadow tree or a template
+// (Gecko's GetUncomposedDoc): that document, or 0.
+static uint32_t UncomposedDocument(uint32_t aNode) {
+  uint32_t root = aNode;
+  while (uint32_t p = mrt_dom_link(tJs->host, root, LINK_PARENT)) root = p;
+  return root == mrt_dom_node_document(tJs->host, aNode) && WindowGlobalForDoc(root) ? root : 0;
+}
+
+// Gives an element the parser put into a window's document the key its state is kept under while the
+// document is left (nsContentUtils::GenerateStateKey): true when it has one now. For any but a control
+// or a frame element, nothing.
+//
+// Gecko's parts: a control's type, then the number of its form in the document, its place among the
+// form's controls and the form's name, or without a form its number among the document's controls and
+// its name. Its place counts the parser's controls only, where Gecko's counts script's too. A frame
+// element has its number among the parser's, as a docshell its child offset.
+static bool AddStateKey(uint32_t aElement, uint32_t aDocument, CustomElements::StateKeyNumbers& aNumbers) {
+  auto& ce = tJs->ce;
+  const char* s;
+  size_t len;
+  if (mrt_dom_kind(tJs->host, aElement) != KIND_ELEMENT || mrt_dom_name(tJs->host, aElement, &s, &len) != NS_HTML) return false;
+  std::string_view tag(s, len);
+  bool frame = tag == "iframe" || tag == "frame";
+  if (!frame && tag != "input" && tag != "select" && tag != "textarea" && tag != "button") return false;
+  if (ce.mKeyed.count(aElement) || UncomposedDocument(aElement) != aDocument) return false;
+  if (frame) {
+    ce.mKeyed[aElement] = {aDocument, "=frame>" + std::to_string(aNumbers.mFrames++)};
+    return true;
+  }
+  std::string key = "=" + std::string(tag);
+  uint32_t flags = 0;
+  if (tag == "input") {
+    std::string type = AttrOf(aElement, "type").value_or("");
+    for (char& c : type)
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (type == "password") flags = KEYED_WAS_PASSWORD;
+    key += ":" + type;
+  }
+  uint32_t number = aNumbers.mControls++;
+  if (uint32_t form = mrt_dom_form_owner(tJs->host, aElement)) {
+    auto entry = aNumbers.mForms.try_emplace(form, uint32_t(aNumbers.mForms.size()), 0).first;
+    uint32_t place = entry->second.second++;
+    if (IsAutocompleteOff(form)) return false;
+    key += ">f" + std::to_string(entry->second.first) + ">" + std::to_string(place) + ">" + AttrOf(form, "name").value_or("");
+  } else {
+    key += ">d" + std::to_string(number) + ">" + AttrOf(aElement, "name").value_or("");
+  }
+  if (IsAutocompleteOff(aElement)) return false;
+  ce.mKeyed[aElement] = {aDocument, std::move(key), flags};
+  return true;
+}
+
+// The keys of a frame's document, parsed in one go: its controls, frame elements and custom elements,
+// before its scripts run.
+static void AddStateKeysOfFrame(uint32_t aDocument) {
+  auto& ce = tJs->ce;
+  // (those of documents that no window has any more)
+  std::erase_if(ce.mKeyed, [](auto& e) { return !WindowGlobalForDoc(e.second.mDocument); });
+  if (aDocument == 1) return;
+  decltype(ce.mPageNumbers) numbers;
+  uint32_t custom = 0;
+  for (uint32_t n = aDocument; n; n = NextInTree(n, aDocument)) {
+    if (mrt_dom_ce_state(tJs->host, n) == CE_UNDEFINED) ce.mParserElements.emplace(n, custom++);
+    AddStateKey(n, aDocument, numbers);
+  }
+}
+
 // The key a custom control's state is kept under, "" for none.
 //
 // Gecko's has the control's and its form's numbers in the document; the element's number among the
@@ -2269,19 +2365,42 @@ static void UpdateCustomControlsForAttr(uint32_t aElement, const std::string& aN
 static std::string StateKeyOf(uint32_t aElement) {
   auto number = tJs->ce.mParserElements.find(aElement);
   if (number == tJs->ce.mParserElements.end()) return "";
-  uint32_t root = aElement;
-  while (uint32_t p = mrt_dom_link(tJs->host, root, LINK_PARENT)) root = p;
-  auto autocompleteOff = [](uint32_t n) {
-    std::string v = AttrOf(n, "autocomplete").value_or("");
-    return v.size() == 3 && strcasecmp(v.c_str(), "off") == 0;
-  };
   uint32_t form = mrt_dom_form_owner(tJs->host, aElement);
-  if (root != 1 || autocompleteOff(aElement) || (form && autocompleteOff(form))) return "";
+  if (!UncomposedDocument(aElement) || IsAutocompleteOff(aElement) || (form && IsAutocompleteOff(form))) return "";
   return std::to_string(number->second) + ">" + LocalName(aElement) + ">" + (form ? "f" + AttrOf(form, "name").value_or("") : "d") + ">" +
          AttrOf(aElement, "name").value_or("");
 }
 
 static void CallWindowHook(JSContext* cx, JS::HandleObject global, const char* name, const JS::HandleValueArray& args);
+
+// Tells bridge.js that `aElement`, with the key `aKey`, can be given the state kept under it (its
+// window's __mrt[aHook]; no such function without kept states).
+static void CallRestored(const char* aHook, uint32_t aElement, const std::string& aKey) {
+  JSContext* cx = tJs->cx;
+  JS::RootedObject global(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aElement)));
+  JS::RootedValueArray<2> args(cx);
+  if (global && Wrap(cx, aElement, args[0]) && NewString(cx, aKey.data(), aKey.size(), args[1])) {
+    CallWindowHook(cx, global, aHook, args);
+  }
+}
+
+// Gives the page's controls their states back, those that the parser is done with: a select or a
+// textarea waits for its end tag (DoneAddingChildren), so not one with `aLast`, the node the parser
+// inserted last, in it (0 once the document is parsed).
+static void RestoreParsedControls(uint32_t aLast) {
+  std::vector<uint32_t> list = std::move(tJs->ce.mToRestore);
+  tJs->ce.mToRestore.clear();
+  for (uint32_t n : list) {
+    bool open = false;
+    for (uint32_t p = aLast; p && !open; p = mrt_dom_link(tJs->host, p, LINK_PARENT)) open = p == n && !IsHTMLElementNamed(n, "input") && !IsHTMLElementNamed(n, "button");
+    if (open) {
+      tJs->ce.mToRestore.push_back(n);
+      continue;
+    }
+    auto keyed = tJs->ce.mKeyed.find(n);
+    if (keyed != tJs->ce.mKeyed.end()) CallRestored("nativeRestored", n, std::string(keyed->second.mStateKey));
+  }
+}
 
 // `aElement` became custom: a form control from now on, when its definition says so. In a document
 // that came back with its controls' states, bridge.js then looks for this one's (__mrt.controlRestored).
@@ -2294,12 +2413,7 @@ static void BecomeCustomControl(uint32_t aElement, CustomElementDefinition* aDef
   if (key.empty()) return;
   tJs->ce.mControls[aElement].mStateKey = key;
   if (!tJs->ce.mRestoresStates) return;
-  JSContext* cx = tJs->cx;
-  JS::RootedObject global(cx, WindowGlobalForDoc(1));
-  JS::RootedValueArray<2> args(cx);
-  if (global && Wrap(cx, aElement, args[0]) && NewString(cx, key.data(), key.size(), args[1])) {
-    CallWindowHook(cx, global, "controlRestored", args);
-  }
+  CallRestored("controlRestored", aElement, key);
 }
 
 // Element::SetAttrAndNotify and UnsetAttr's step: attributeChangedCallback for an observed
@@ -2314,7 +2428,16 @@ static void EnqueueAttributeChanged(uint32_t aElement, const std::string& aNames
                                LifecycleCallbackArgs{aName, std::move(aOldValue), std::move(aNewValue), aNamespace}, definition);
     }
   }
-  if (aNamespace.empty()) UpdateCustomControlsForAttr(aElement, aName);
+  if (!aNamespace.empty()) return;
+  UpdateCustomControlsForAttr(aElement, aName);
+  // what its kept state depends on (HTMLInputElement::BeforeSetAttr and HandleTypeChange)
+  bool disabled = aName == "disabled";
+  if (disabled || aName == "type") {
+    auto keyed = tJs->ce.mKeyed.find(aElement);
+    if (keyed == tJs->ce.mKeyed.end()) return;
+    if (disabled) keyed->second.mFlags |= KEYED_DISABLED_CHANGED;
+    else if (strcasecmp(AttrOf(aElement, "type").value_or("").c_str(), "password") == 0) keyed->second.mFlags |= KEYED_WAS_PASSWORD;
+  }
 }
 
 // Elements made by fragment parsing or cloning whose name is defined get an upgrade reaction, as
@@ -4757,7 +4880,12 @@ NATIVE(Global_mrtSetFormState) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   uint32_t mask = 0, bits = 0;
   if (!JS::ToUint32(cx, args.get(1), &mask) || !JS::ToUint32(cx, args.get(2), &bits)) return false;
-  if (uint32_t id = NodeOf(args.get(0))) mrt_dom_set_form_state(tJs->host, id, mask, bits);
+  if (uint32_t id = NodeOf(args.get(0))) {
+    mrt_dom_set_form_state(tJs->host, id, mask, bits);
+    // (bridge.js keeps the value itself in a table keyed by the reflector: it must live as long as the
+    // element, also when the page holds only the element, as after a reload gave it back)
+    if ((mask & bits) && size_t(id) < tJs->preserved.size()) tJs->preserved[id] = 1;
+  }
   args.rval().setUndefined();
   return true;
 }
@@ -4775,7 +4903,12 @@ NATIVE(Global_mrtSetFormState) {
 //   8 its shadow root when that delegates focus, else null
 //   9 (state): its formStateRestoreCallback is due
 //  10, with no element: from now on __mrt.controlRestored is asked for each control's state
-//  11, with no element: the controls whose state is kept, as [element, key, element, key...]
+//  11, with no element: the custom controls whose state is kept, as [element, key, element, key...]
+//  12 (a frame's document): its elements get their state keys (AddStateKeysOfFrame)
+//  13 (document): its controls and frame elements with a state key, as [element, key, KEYED_* flags...]
+//  14, with no element: the page's document is parsed (RestoreParsedControls)
+//  15 script set a hidden input's value
+//  16 its state key, or undefined
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -4802,9 +4935,36 @@ NATIVE(Global_mrtFormControl) {
     args.rval().setObject(*array);
     return true;
   }
+  if (op == 14) {
+    RestoreParsedControls(0);
+    return true;
+  }
   if (!id) return ThrowTypeError(cx, "a form control's member was used on an object that is not an element.");
   switch (op) {
     case 0: return Wrap(cx, mrt_dom_form_owner(tJs->host, id), args.rval());
+    case 12: AddStateKeysOfFrame(id); return true;
+    case 13: {
+      JS::RootedValueVector list(cx);
+      JS::RootedValue v(cx);
+      for (auto& [n, keyed] : tJs->ce.mKeyed) {
+        if (keyed.mDocument != id || UncomposedDocument(n) != id) continue;
+        if (!Wrap(cx, n, &v) || !list.append(v) || !NewString(cx, keyed.mStateKey.data(), keyed.mStateKey.size(), &v) || !list.append(v) ||
+            !list.append(JS::NumberValue(keyed.mFlags)))
+          return false;
+      }
+      JSObject* array = JS::NewArrayObject(cx, list);
+      if (!array) return false;
+      args.rval().setObject(*array);
+      return true;
+    }
+    case 15:
+    case 16: {
+      auto keyed = tJs->ce.mKeyed.find(id);
+      if (keyed == tJs->ce.mKeyed.end()) return true;
+      if (op == 16) return NewString(cx, keyed->second.mStateKey.data(), keyed->second.mStateKey.size(), args.rval());
+      keyed->second.mFlags |= KEYED_HIDDEN_SET;
+      return true;
+    }
     case 1: {
       int which = 0;
       if (tJs->ce.mControls.count(id)) {
@@ -12249,6 +12409,13 @@ static void ParserStopped(MrtJs* js, JS::HandleObject global, bool checkpoint) {
     // shadow-including root is not the runtime's initial document.
     if (!under && WindowDocumentOfTree(n)) roots.push_back(n);
   }
+  // the page's controls get their state keys, and the states kept under them, before any script sees them
+  // (a frame that document.write made is as one script inserted: its docshell is created dynamically)
+  for (uint32_t n : nodes) {
+    if (!checkpoint && IsFrameElement(n)) continue;
+    if (mrt_dom_node_document(js->host, n) == 1 && AddStateKey(n, 1, js->ce.mPageNumbers) && js->ce.mRestoresStates) js->ce.mToRestore.push_back(n);
+  }
+  if (!js->ce.mToRestore.empty()) RestoreParsedControls(nodes.empty() ? 0 : nodes.back());
   {
     AutoCEReaction ceReaction(cx);
     for (uint32_t r : roots) {

@@ -2169,6 +2169,8 @@ class Runtime(unittest.TestCase):
             page = "page-focus.html"
         if self._testMethodName == "test_browser_label_focus":
             page = "label-focus.html"
+        if self._testMethodName == "test_browser_controls_restored":
+            page = "controls-restore.html"
         if self._testMethodName == "test_browser_canceled_scroll":
             page = "canceled-scroll.html"
         if self._testMethodName in ("test_browser_scroll_anchoring", "test_browser_scroll_anchoring_in_flight", "test_scroll_anchoring_event_before_trim",
@@ -7466,6 +7468,46 @@ onmessage = e => {{
         self.proc.wait(timeout=20)
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_controls_restored(self):
+        # Task 4b303 (B473): the owner fills in controls and reloads; the page has the values as it is
+        # parsed, and the copy shows them, except the password's. (A select's choice does not reach
+        # the runtime: GAPS B154.)
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        shown = """const $ = id => document.getElementById(id);
+            return [$("text").value, $("secret").value, $("area").value, $("check").checked, $("r1").checked, $("r2").checked]"""
+
+        def said(text):
+            """Whether the viewer is connected and its copy's page says `text`"""
+            browser.switch_to_frame()
+            if not browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"):
+                return False
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            return browser.execute_script('return window.frameElement.style.pointerEvents === "auto" && document.getElementById("says")?.textContent') == text
+
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: said("load 1: d   false true false"), 20)
+            for name, keys in (("text", "x"), ("secret", "s"), ("area", "a")):
+                browser.find_element("id", name).send_keys(keys)
+            browser.find_element("id", "check").click()
+            browser.find_element("id", "r2").click()
+            left = browser.execute_script(shown)
+            self.assertEqual(left[1:], ["s", "a", True, False, True])
+            self.assertIn(left[0], ("dx", "xd"))
+            time.sleep(0.5)
+            browser.find_element("id", "reload").click()
+            self.until(lambda: said(f"load 2: {left[0]}  a true false true"), 20)
+            self.until(lambda: browser.execute_script(shown) == [left[0], "", *left[2:]])
+        except Exception:
+            print("SHOWN", browser.execute_script(shown), "SAYS", browser.execute_script('return document.getElementById("says")?.textContent')); raise
+        finally:
+            firefox_exit.close(browser)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_page_focus(self):

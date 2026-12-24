@@ -1,0 +1,200 @@
+0: at parse text: "d" attr d
+0: at parse s: [1] 1
+0: text: "d" attr d
+0: untouched: "d" attr d
+0: emptied: "d" attr d
+0: same: "d" attr d
+0: pw: ""
+0: shown: ""
+0: mail: ""
+0: num: "1" attr 1
+0: range: "50"
+0: range2: "50"
+0: color: "#000000"
+0: search: ""
+0: date: ""
+0: hidden: "d" attr d
+0: hiddenattr: "d" attr d
+0: hiddensame: "d" attr d
+0: cb: true
+0: cb2: false
+0: cb3: true
+0: cbvalue: false
+0: r1: true
+0: r2: false
+0: r3: false
+0: q1: true
+0: q2: false
+0: n1: true
+0: n2: false
+0: ta: "one"
+0: ta2: "two"
+0: b: "" disabled
+0: b2: ""
+0: sub: "s" disabled attr s
+0: dis: "d" disabled attr d
+0: ro: "d" attr d
+0: off: "d" attr d
+0: off2: "d" attr d
+0: offform: "d" attr d
+0: offselect: [0] 0
+0: attrform: "d" attr d
+0: noform: "d" attr d
+0: noname: "d" attr d
+0: s: [1] 1
+0: s2: [1] 1
+0: s3: [0] 0
+0: dup: [0] 0
+0: none: [0] 0
+0: none4: [1] 1
+0: multi: [1] 1
+0: disopt: [0] 0
+0: late: [0] 0
+0: within: [0] 0
+0: disselect: [0] 0 disabled
+0: intable: "d" attr d
+0: written: "d" attr d
+0: written2: [0] 0
+0: totext: false attr d
+0: tocheckbox: "d" attr d
+0: inner: "d" attr d
+0: script: "d" attr d
+0: inshadow: "d" attr d
+0: selection 0 0
+0: valid true checked 18 disabled 5
+0: data r=on&q=on&n=on
+0: events 
+1: at parse text: "new text" attr d
+1: at parse s: [2] 2
+1: text: "new text" attr d
+1: untouched: "d" attr d
+1: emptied: "" attr d
+1: same: "d" attr d
+1: pw: ""
+1: shown: ""
+1: mail: "a@b"
+1: num: "7" attr 1
+1: range: "12"
+1: range2: "50"
+1: color: "#123456"
+1: search: "new search"
+1: date: "2020-02-03"
+1: hidden: "new" attr new
+1: hiddenattr: "d" attr d
+1: hiddensame: "d" attr d
+1: cb: false
+1: cb2: true
+1: cb3: true
+1: cbvalue: false
+1: r1: false
+1: r2: false
+1: r3: true
+1: q1: true
+1: q2: false
+1: n1: false
+1: n2: false
+1: ta: "x\ny"
+1: ta2: "two"
+1: b: ""
+1: b2: ""
+1: sub: "s" attr s
+1: dis: "new" attr d
+1: ro: "new ro" attr d
+1: off: "d" attr d
+1: off2: "d" attr d
+1: offform: "d" attr d
+1: offselect: [0] 0
+1: attrform: "new attrform" attr d
+1: noform: "new noform" attr d
+1: noname: "new noname" attr d
+1: s: [2] 2
+1: s2: [1] 1
+1: s3: [1] 1
+1: dup: [1] 1
+1: none: [0] 0
+1: none4: [] -1
+1: multi: [0,2] 0
+1: disopt: [1] 1
+1: late: [0] 0
+1: within: [1] 1
+1: disselect: [1] 1
+1: intable: "new intable" attr d
+1: written: "new written" attr d
+1: written2: [1] 1
+1: totext: false attr d
+1: tocheckbox: "d" attr d
+1: inner: "d" attr d
+1: script: "d" attr d
+1: inshadow: "d" attr d
+1: selection 0 3
+1: valid true checked 17 disabled 1
+1: data r=on&q=on
+1: defaults changed text: "new text" attr e ta: "x\ny" cb: false
+1: events 
+2: at parse text: "second" attr d
+2: at parse s: [0] 0
+2: text: "second" attr d
+2: untouched: "d" attr d
+2: emptied: "" attr d
+2: same: "d" attr d
+2: pw: ""
+2: shown: ""
+2: mail: "a@b"
+2: num: "7" attr 1
+2: range: "12"
+2: range2: "50"
+2: color: "#123456"
+2: search: "at pagehide"
+2: date: "2020-02-03"
+2: hidden: "new" attr new
+2: hiddenattr: "d" attr d
+2: hiddensame: "d" attr d
+2: cb: false
+2: cb2: false
+2: cb3: true
+2: cbvalue: false
+2: r1: false
+2: r2: true
+2: r3: false
+2: q1: true
+2: q2: false
+2: n1: false
+2: n2: false
+2: ta: "x\ny"
+2: ta2: "two"
+2: b: ""
+2: b2: ""
+2: sub: "s" attr s
+2: dis: "new" attr d
+2: ro: "new ro" attr d
+2: off: "d" attr d
+2: off2: "d" attr d
+2: offform: "d" attr d
+2: offselect: [0] 0
+2: attrform: "new attrform" attr d
+2: noform: "new noform" attr d
+2: noname: "new noname" attr d
+2: s: [0] 0
+2: s2: [0] 0
+2: s3: [1] 1
+2: dup: [1] 1
+2: none: [0] 0
+2: none4: [] -1
+2: multi: [0,2] 0
+2: disopt: [1] 1
+2: late: [0] 0
+2: within: [1] 1
+2: disselect: [1] 1
+2: intable: "new intable" attr d
+2: written: "new written" attr d
+2: written2: [1] 1
+2: totext: false attr d
+2: tocheckbox: "d" attr d
+2: inner: "d" attr d
+2: script: "d" attr d
+2: inshadow: "d" attr d
+2: selection 0 3
+2: valid true checked 16 disabled 1
+2: data r=on&q=on
+2: reset text: "d" attr d,ta: "one",cb: true,r1: true,r3: false,hidden: "new" attr new
+2: events 

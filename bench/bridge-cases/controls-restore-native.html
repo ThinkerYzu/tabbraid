@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-native</title>
+<!-- B473 (task 4b303): the browser's own controls get back what they had. The page changes its
+     controls, reloads, changes some again, goes to another document and comes back, and logs what each
+     load has. It needs a driver that reloads and traverses, as controls-restore.html does
+     (test_runtime_control.py Injected.test_native_controls_restored). The unload listener keeps it out
+     of Firefox's back/forward cache. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+const $ = id => document.getElementById(id);
+const events = [];
+for (const type of ["input", "change", "select"]) addEventListener(type, e => events.push(`${type} ${e.target.id}`), true);
+const show = e => {
+  const s = e.localName === "select" ? `[${[...e.options].map((o, i) => o.selected ? i : "").filter(String)}] ${e.selectedIndex}`
+    : e.type === "checkbox" || e.type === "radio" ? `${e.checked}` : JSON.stringify(e.value);
+  return `${e.id}: ${s}${e.disabled ? " disabled" : ""}${e.localName === "input" && e.getAttribute("value") !== null ? ` attr ${e.getAttribute("value")}` : ""}`;
+};
+</script>
+<form id="f" name="ff">
+  <input id="text" value="d"><script>log("at parse " + show($("text")));</script>
+  <input id="untouched" value="d"><input id="emptied" value="d"><input id="same" value="d">
+  <input id="pw" type="password"><input id="shown" type="password">
+  <input id="mail" type="email"><input id="num" type="number" value="1"><input id="range" type="range"><input id="range2" type="range">
+  <input id="color" type="color"><input id="search" type="search"><input id="date" type="date">
+  <input id="hidden" type="hidden" value="d"><input id="hiddenattr" type="hidden" value="d"><input id="hiddensame" type="hidden" value="d">
+  <input id="cb" type="checkbox" checked><input id="cb2" type="checkbox"><input id="cb3" type="checkbox" checked><input id="cbvalue" type="checkbox">
+  <input id="r1" type="radio" name="r" checked><input id="r2" type="radio" name="r"><input id="r3" type="radio" name="r">
+  <input id="q1" type="radio" name="q" checked><input id="q2" type="radio" name="q">
+  <input id="n1" type="radio" name="n" checked><input id="n2" type="radio" name="n">
+  <textarea id="ta">
+one</textarea><textarea id="ta2">two</textarea>
+  <button id="b" disabled>b</button><button id="b2">b</button><input id="sub" type="submit" value="s" disabled>
+  <input id="dis" disabled value="d"><input id="ro" readonly value="d">
+  <input id="off" autocomplete="off" value="d"><input id="off2" autocomplete="OFF" value="d">
+</form>
+<form autocomplete="off"><input id="offform" value="d"><select id="offselect"><option>1<option>2</select></form>
+<input id="attrform" form="f" value="d"><input id="noform" name="x" value="d"><input id="noname" value="d">
+<select id="s"><option>a<option selected>b<option>c</select>
+<script>log("at parse " + show($("s")));</script>
+<select id="s2"><option>a<option selected>b<option>c</select>
+<select id="s3"><option value="">none<option value="">also none<option value="v">v</select>
+<select id="dup"><option value="v">1<option value="v">2<option>3</select>
+<select id="none"><option>1<option>2</select>
+<select id="none4" size="4"><option>1<option selected>2</select>
+<select id="multi" multiple><option>1<option selected>2<option value="">3<option>4</select>
+<select id="disopt"><option>1<option disabled>2<option>3</select>
+<select id="late"></select>
+<select id="within"><option>a<script>const o = document.createElement("option"); o.text = "by script"; document.currentScript.parentNode.append(o);</script><option>c</select>
+<select id="disselect" disabled><option>1<option>2</select>
+<table><form id="tf"><tr><td><input id="intable" value="d"></td></tr></form></table>
+<div id="host"><template shadowrootmode="open"><input id="inshadow" value="d"></template></div>
+<script>document.write('<input id="written" value="d"><select id="written2"><option>1<option>2</select>');</script>
+<input id="totext" type="checkbox" value="d"><input id="tocheckbox" value="d">
+<div id="made"></div>
+<script>
+$("made").innerHTML = "<input id=inner value=d>";
+const byScript = document.createElement("input"); byScript.id = "script"; byScript.value = byScript.defaultValue = "d"; $("made").append(byScript);
+$("late").innerHTML = "<option>1<option>2<option>3";
+const all = () => [...document.querySelectorAll("input, select, textarea, button"), $("host").shadowRoot.firstChild];
+addEventListener("load", () => setTimeout(() => {
+  if (load === 1) $("totext").type = "text", $("totext").type = "checkbox";
+  for (const e of all()) log(show(e));
+  log(`selection ${$("text").selectionStart} ${$("ta").selectionStart}`);
+  log(`valid ${$("f").matches(":valid")} checked ${document.querySelectorAll(":checked").length} disabled ${document.querySelectorAll(":disabled").length}`);
+  log(`data ${new URLSearchParams(new FormData($("f")))}`);
+  // what a control given its state does when its defaults change, and at a reset
+  if (load === 1) {
+    $("text").defaultValue = "e"; $("ta").defaultValue = "e"; $("cb").defaultChecked = true;
+    log(`defaults changed ${show($("text"))} ${show($("ta"))} ${show($("cb"))}`);
+  }
+  if (load === 2) { $("f").reset(); log(`reset ${["text", "ta", "cb", "r1", "r3", "hidden"].map(id => show($(id)))}`); }
+  log(`events ${events}`);
+  if (load === 0) {
+    for (const id of ["text", "pw", "shown", "search", "off", "off2", "offform", "attrform", "noform", "noname", "ro", "intable", "inner", "script", "written"]) $(id).value = `new ${id}`;
+    $("host").shadowRoot.firstChild.value = "new";
+    $("shown").type = "text"; $("shown").value = "seen";
+    $("emptied").value = ""; $("same").value = "d";
+    $("mail").value = "a@b"; $("num").value = "7"; $("range").value = "12"; $("color").value = "#123456"; $("date").value = "2020-02-03";
+    $("hidden").value = "new"; $("hiddenattr").setAttribute("value", "new"); $("hiddensame").value = "d";
+    $("cb").checked = false; $("cb2").checked = true; $("cbvalue").value = "new";
+    $("r3").checked = true; $("n1").checked = false;
+    $("ta").value = "x\r\ny"; $("b").disabled = false; $("b2").disabled = true; $("sub").disabled = false;
+    $("dis").disabled = false; $("dis").value = "new";
+    $("s").selectedIndex = 2; $("s3").selectedIndex = 1; $("dup").selectedIndex = 0; $("none").selectedIndex = -1; $("none4").selectedIndex = -1;
+    $("multi").options[0].selected = $("multi").options[2].selected = true; $("multi").options[1].selected = false;
+    $("disopt").selectedIndex = 1; $("late").selectedIndex = 2; $("within").selectedIndex = 1; $("written2").selectedIndex = 1;
+    $("disselect").disabled = false; $("disselect").selectedIndex = 1; $("offselect").selectedIndex = 1;
+    $("totext").type = "text"; $("totext").value = "new"; $("tocheckbox").value = "new"; $("tocheckbox").type = "checkbox"; $("tocheckbox").checked = true;
+    location.reload();
+  } else if (load === 1) {
+    $("text").value = "second"; $("cb2").checked = false; $("s").selectedIndex = 0;
+    addEventListener("pagehide", () => { $("search").value = "at pagehide"; });
+    addEventListener("unload", () => { $("r2").checked = true; $("s2").selectedIndex = 0; });
+    location.href = "controls-restore-away.html";
+  } else window.__log = lines;
+}, 50));
+addEventListener("unload", () => {});
+</script>

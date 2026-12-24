@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-frame</title>
+<input id="t" value="d"><input type="radio" id="r1" name="r" checked><input type="radio" id="r2" name="r"><input type="radio" id="r3" name="r">
+<select id="s"><option>1<option>2</select><c-e></c-e>
+<script>
+document.atStart = document.getElementById("t").value;
+addEventListener("unload", () => {});
+customElements.define("c-e", class extends HTMLElement {
+  static formAssociated = true;
+  constructor() { super(); this.i = this.attachInternals(); this.given = "nothing"; }
+  formStateRestoreCallback(state) { this.given = state; }
+});
+</script>

@@ -52,6 +52,9 @@
   const fi = fx.face.internals;
   if (!(fi instanceof ElementInternals) || fi.form !== fx.faceForm || fx.faceForm.elements[1] !== fx.face) fail("ElementInternals form");
   if (fi.validationMessage !== "bad" || !fi.validity.badInput || fi.validity !== fx.faceValidity || fi.validity.valid || fi.willValidate) fail("ElementInternals validity");
+  // (task 4b303) what a reload would give the parser's controls back
+  const kept = __mrt.windowStates().replace(/^.*"controls":/, "");
+  if (kept !== '{"=input:>f0>0>kept":{"value":"typed"},"=input:hidden>f0>2>kept":{"value":"set"},"=button>f0>3>kept":{"disabled":false},"=select>d4>":{"indices":[],"values":["2"]}}}') fail("kept states " + kept);
   // (task 74e5d) the arena's copy of the states, and changes of them after the load
   if (!fx.face.matches(":state(on)")) fail(":state()");
   fi.states.add("later");

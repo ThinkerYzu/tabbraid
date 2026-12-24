@@ -10,7 +10,7 @@
 mod linux {
     use mrt_js::Page;
     use mrt_js::checkpoint::{self, Config, Error, Fault};
-    use mrt_js::mrt_style::mrt_dom::Dom;
+    use mrt_js::mrt_style::mrt_dom::{Dom, DocumentParser};
     use serde_json::{Value, json};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -1411,10 +1411,14 @@ mod linux {
     /// The interfaces fixture (task b7da4) on a bridge page (`run_driven`): its document loaded, then
     /// interfaces.js run.
     fn interfaces_fixture() -> Page {
-        let mut page = Page::new(Dom::parse("<!doctype html><body><h1>interfaces</h1></body>"));
+        let mut page = Page::new(Dom::new());
         page.enable_bridge();
         assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
         checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        // (task 4b303: by the page's parser, whose controls have state keys)
+        page.begin_parse(DocumentParser::new("<!doctype html><body><h1>interfaces</h1><div id=kept><form name=kept><input id=kept-text><input id=kept-pw type=password>\
+            <input id=kept-hidden type=hidden><button id=kept-button disabled></button></form><select id=kept-select><option>1<option>2</select></div></body>"));
+        while page.parse_step() {}
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(INTERFACES, "interfaces.js"));
         // (the reader's read and its events)

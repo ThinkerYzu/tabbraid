@@ -3805,9 +3805,10 @@
         if (key.length && key[0].length > limits.name) return [node, index];
         return [node, index, ...key];
       }),
+      keyed: Array.from(ceState.keyed, e => Array.from(e)).filter(e => e[1].length <= limits.name),
       whenDefined,
     };
-    if (customElements.elements.length > limits.entries) throw new Error("too many entries");
+    if (customElements.elements.length > limits.entries || customElements.keyed.length > limits.entries) throw new Error("too many entries");
     // The window's live blob: URLs (task e39c6): the process table's entries this window made.
     const blobURLs = Array.from(blobURLState(), entry => {
       const [url, bytes, type, origin] = Array.from(entry);

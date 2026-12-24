@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-frames</title>
+<!-- B473 (task 4b303): the controls of a page's frames over a reload of the page, a Back to it and a
+     frame's own reload. Firefox gives a frame its states back at the last two only. Driven as controls-restore-native.html. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+</script>
+<iframe id="a" src="controls-restore-frame.html"></iframe>
+<iframe id="b" src="controls-restore-nested.html"></iframe>
+<iframe id="c" srcdoc="<!doctype html><input id=t value=d><select id=s><option>1<option>2</select><script>onunload = () => {}</script>"></iframe>
+<iframe id="moved" src="controls-restore-frame.html?0"></iframe>
+<script>
+const made = document.createElement("iframe"); made.id = "made"; made.src = "controls-restore-frame.html?made"; document.body.append(made);
+const $ = id => document.getElementById(id);
+const docs = () => [["a", $("a").contentDocument], ["b", $("b").contentDocument], ["b in", $("b").contentDocument.getElementById("in").contentDocument],
+  ["c", $("c").contentDocument], ["moved", $("moved").contentDocument], ["made", made.contentDocument]];
+const show = d => [...d.querySelectorAll("input, select, c-e")].map(e => e.localName === "c-e" ? `restored ${e.given}` : e.localName === "select" ? e.selectedIndex : e.type === "radio" ? e.checked : e.value).join();
+const set = (d, v) => {
+  d.getElementById("t").value = v; d.getElementById("s").selectedIndex = 1;
+  if (d.getElementById("r3")) d.getElementById("r3").checked = true;
+  if (d.querySelector("c-e")) d.querySelector("c-e").i.setFormValue(v);
+};
+const loaded = e => new Promise(done => e.addEventListener("load", done, { once: true }));
+addEventListener("load", () => setTimeout(async () => {
+  for (const [name, d] of docs()) log(`${name}${d.URL.replace(/^[^?]*/, "")}: ${show(d)}${d.atStart ? ` at its first script ${d.atStart}` : ""}`);
+  if (load === 0) {
+    // a frame's own reload
+    for (const id of ["a", "c"]) {
+      set($(id).contentDocument, "own reload");
+      const history0 = history.length, done = loaded($(id));
+      $(id).contentWindow.location.reload();
+      await done;
+      log(`${id} reloaded: ${show($(id).contentDocument)}, history ${history.length - history0}`);
+    }
+    const done = loaded($("moved"));
+    $("moved").src = "controls-restore-frame.html?0";
+    await done;
+    log(`moved by src: ${show($("moved").contentDocument)}`);
+    for (const [name, d] of docs()) set(d, `new ${name}`);
+    location.reload();
+  } else if (load === 1) {
+    for (const [name, d] of docs()) set(d, `second ${name}`);
+    location.href = "controls-restore-away.html";
+  } else window.__log = lines;
+}, 50));
+</script>

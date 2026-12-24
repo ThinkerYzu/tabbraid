@@ -93,6 +93,13 @@ var interfacesFixture = (() => {
   // (task 035a0) a form misplaced in a table, which only the parser made its control's and image's owner
   const tableForm = new DOMParser().parseFromString("<table><form><tr><td><input name=cell><img name=pic>", "text/html").querySelector("form");
   document.body.append(tableForm.parentNode);
+  // (task 4b303) controls the parser made, whose states a reload gives back
+  const keptControl = name => document.getElementById("kept-" + name);
+  keptControl("text").value = "typed";
+  keptControl("pw").type = "text"; keptControl("pw").value = "secret";
+  keptControl("hidden").value = "set";
+  keptControl("button").disabled = false;
+  keptControl("select").selectedIndex = 1;
   // a form's past names map: the control a name gave, after the control's name changed
   const pastForm = document.createElement("form");
   pastForm.innerHTML = "<input name=pn>";

@@ -622,7 +622,8 @@ static bool DebuggerGlobal_mutationObservers(JSContext* cx, unsigned argc, JS::V
 // attributeChanged, connected, connectedMove, disconnected, observedAttributes, formAssociated,
 // disableInternals, disableShadow, and when formAssociated: formAssociated, formDisabled, formReset and
 // formStateRestore callbacks]...], elements: [[node, definition index, and a control's state key if it
-// has one]...] (by node), promises:
+// has one]...] (by node), keyed: [[node, state key, KEYED_* flags]...] the page's other controls and frame
+// elements whose state is kept (by node), promises:
 // [[name, promise]...] the whenDefined promises waiting, by name}, values wrapped for the caller. Reads only.
 static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -682,9 +683,22 @@ static bool DebuggerGlobal_customElementState(JSContext* cx, unsigned argc, JS::
     JSObject* array = JS::NewArrayObject(cx, JS::HandleValueArray::subarray(item, 0, keyed ? 3 : 2));
     if (!array || !elements.append(JS::ObjectValue(*array))) return false;
   }
+  JS::RootedValueVector keyedList(cx);
+  for (auto& [node, keyed] : js->ce.mKeyed) {
+    if (keyed.mDocument != 1) continue;
+    JS::RootedValueArray<3> item(cx);
+    item[0].setNumber(node);
+    if (!NewString(cx, keyed.mStateKey.data(), keyed.mStateKey.size(), item[1])) return false;
+    item[2].setNumber(keyed.mFlags);
+    JSObject* array = JS::NewArrayObject(cx, item);
+    if (!array || !keyedList.append(JS::ObjectValue(*array))) return false;
+  }
   JS::RootedObject out(cx, JS_NewPlainObject(cx));
-  JS::RootedObject defsArray(cx, JS::NewArrayObject(cx, definitions)), elementsArray(cx, JS::NewArrayObject(cx, elements));
-  if (!out || !defsArray || !elementsArray) return false;
+  JS::RootedObject defsArray(cx, JS::NewArrayObject(cx, definitions)), elementsArray(cx, JS::NewArrayObject(cx, elements)),
+      keyedArray(cx, JS::NewArrayObject(cx, keyedList));
+  if (!out || !defsArray || !elementsArray || !keyedArray) return false;
+  v.setObject(*keyedArray);
+  if (!JS_DefineProperty(cx, out, "keyed", v, JSPROP_ENUMERATE)) return false;
   v.setObject(*defsArray);
   if (!JS_DefineProperty(cx, out, "definitions", v, JSPROP_ENUMERATE)) return false;
   v.setObject(*elementsArray);
@@ -2630,6 +2644,21 @@ static bool CheckpointNatives_elementDefinition(JSContext* cx, unsigned argc, JS
   return true;
 }
 
+// keyedElement(node, key, flags): the element of node ID `node` in the page's document has the state key
+// `key` (AddStateKey), with the KEYED_* bits `flags`.
+static bool CheckpointNatives_keyedElement(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
+  uint32_t node, flags;
+  std::string key;
+  if (!CheckpointUint(args.get(0), double(UINT32_MAX), &node) || !node || mrt_dom_kind(tJs->host, node) != KIND_ELEMENT ||
+      !args.get(1).isString() || !ArgUTF8(cx, args[1], key) || key.empty() || !CheckpointUint(args.get(2), double(KEYED_ALL), &flags) ||
+      !tJs->ce.mKeyed.try_emplace(node, CustomElements::KeyedElement{1, key, flags}).second) {
+    return CheckpointFail(cx, "state key");
+  }
+  return true;
+}
+
 // blobURL(url, bytes, type, origin): a live entry of the window's in the process's blob: URL table
 // (a "blob:" URL of `origin`, without a fragment; bytes an array of byte values).
 static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -2890,6 +2919,7 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("mutationRecord", CheckpointNatives_mutationRecord, 10, 0),
     JS_FN("defineElement", CheckpointNatives_defineElement, 11, 0),
     JS_FN("elementDefinition", CheckpointNatives_elementDefinition, 3, 0),
+    JS_FN("keyedElement", CheckpointNatives_keyedElement, 3, 0),
     JS_FN("blobURL", CheckpointNatives_blobURL, 4, 0),
     JS_FN("error", CheckpointNatives_error, 1, 0),
     JS_FN("rejected", CheckpointNatives_rejected, 2, 0),
