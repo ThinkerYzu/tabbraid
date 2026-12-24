@@ -273,6 +273,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 new Request and fetch with a used Request, Response.body, Cache Storage, compileStreaming
   body-blob-type  the type of a body's blob() and of XMLHttpRequest's blobs (GAPS B484), in the page and in a worker:
                 parameters, quotes and lists of types, the charset of a list, blob: and data: URLs, overrideMimeType
+  url-search-params  the strings URLSearchParams parses (GAPS B485), in the page and in a worker: malformed escapes,
+                bytes that are not UTF-8, a BOM, lone surrogates, a URL's searchParams
   body-form-data  Response.formData() and Request.formData() (GAPS B470), in the page and in a worker: content types,
                 the headers, boundaries and line breaks of multipart parts, URL-encoded bodies, streams
   beacon-body   navigator.sendBeacon's data (GAPS B472): the content type and bytes the server gets of strings, buffers,

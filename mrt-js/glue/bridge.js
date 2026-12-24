@@ -485,12 +485,7 @@
       // a primitive is the USVString branch
       if (init === null || (typeof init !== "object" && typeof init !== "function")) init = String(init);
       if (typeof init === "string") {
-        for (const part of init.replace(/^\?/, "").split("&")) {
-          if (!part) continue;
-          const i = part.indexOf("=");
-          const dec = s => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch (e) { return s; } };
-          this._list.push(i < 0 ? [dec(part), ""] : [dec(part.slice(0, i)), dec(part.slice(i + 1))]);
-        }
+        this._list = urlEncodedEntries(new TextEncoder().encode(init.startsWith("?") ? init.slice(1) : init));
       } else if (init !== null && (typeof init === "object" || typeof init === "function")) {
         // (sequence<sequence<USVString>> or record<USVString, USVString> or USVString), Web IDL's
         // union conversion: an object with an @@iterator is the sequence (read once, #es-union
@@ -1543,9 +1538,18 @@
     }
     return null;
   };
-  // The entries of a URL-encoded body (URLParams::Parse)
+  // The entries of a URL-encoded body or of URLSearchParams' string, given as bytes (URLParams::Parse):
+  // a "%" without two hex digits stays, and bytes that are not UTF-8 become U+FFFD
   const urlEncodedEntries = bytes => {
-    const decode = s => utf8OfByteString(s.replace(/\+/g, " ").replace(/%([0-9A-Fa-f]{2})/g, (m, hex) => stringFromCharCode(parseInt(hex, 16))));
+    const decode = s => {
+      s = s.replace(/\+/g, " ");
+      if (!NOT_ASCII.test(s)) {
+        // (the usual case, quicker; it throws at a malformed escape)
+        if (!s.includes("%")) return s;
+        try { return decodeURIComponent(s); } catch (e) {}
+      }
+      return utf8OfByteString(s.replace(/%([0-9A-Fa-f]{2})/g, (m, hex) => stringFromCharCode(parseInt(hex, 16))));
+    };
     const list = [];
     for (const part of fromCodeUnits(bytes).split("&")) {
       if (part === "") continue;
