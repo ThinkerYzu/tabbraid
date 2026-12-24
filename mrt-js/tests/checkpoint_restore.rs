@@ -81,7 +81,9 @@ mod linux {
          <form><input name='field' id='text' value='default'><label for='text'>Text</label>\
          <input type='checkbox' id='check'><textarea id='area'>default text</textarea>\
          <select id='pick'><option>one</option><option>two</option><option>three</option></select></form>\
-         <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'><output id='out'>first</output></body></html>";
+         <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'><output id='out'>first</output>\
+         <form id='shop' onsubmit='return false'><input type='range' id='range' name='r'>\
+         <input type='image' id='image' src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' style='width: 30px; height: 20px'></form></body></html>";
     const QUERIES: &str = include_str!("checkpoint/queries.js");
     /// The queries fixture's document: a list of three items with an attribute.
     const QUERIES_HTML: &str = "<!doctype html><body><ul id='list' title='the list'><li id='a'>alpha</li><li id='b'>beta</li>\
@@ -1731,7 +1733,7 @@ mod linux {
                   !(lists.snapshot instanceof NodeList) || lists.snapshot[0] !== list.firstChild) fail("static list");
               li.remove();
               if (lists.childNodes.length !== e.items || lists.byTag.length !== e.li) fail("live lists after removal");
-              if (lists.byName.length !== 1 || lists.byName[0].id !== "text" || lists.forms.length !== 1) fail("byName or forms");
+              if (lists.byName.length !== 1 || lists.byName[0].id !== "text" || lists.forms.length !== 2) fail("byName or forms");
               // token list, dataset, attributes, document.all, declarations
               if (list.classList !== lists.classList || !lists.classList.contains("box") || lists.classList.length !== 2) fail("classList");
               lists.classList.add("added");
@@ -1767,7 +1769,9 @@ mod linux {
                 if (text.validationMessage !== "custom error" || !text.validity.customError || document.querySelector("input:invalid") !== text) fail("custom validity");
                 if (!check.checked || document.querySelector("input:checked") !== check) fail("checkedness");
                 if (document.getElementById("area").value !== "typed\ntext") fail("textarea value");
-                const output = document.getElementById("out");
+                const output = document.getElementById("out"), image = document.getElementById("image");
+                const shop = [...new FormData(document.getElementById("shop"), image)].join();
+                if (shop !== "r,60,x,7,y,9") fail("range value and click point " + shop);
                 if (output.value !== "now" || output.defaultValue !== "first") fail("output value " + output.value + " " + output.defaultValue);
                 if (select.selectedIndex !== 2 || select.value !== "three" || lists.options.selectedIndex !== 2 ||
                     document.querySelector("option:checked").textContent !== "three") fail("selectedness");

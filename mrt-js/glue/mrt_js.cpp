@@ -4475,18 +4475,31 @@ static void AttrChangedHooks(uint32_t self, const std::string& name) {
 // from script would run the element's queued callbacks before this change is complete.
 static bool SetAttrNS(JSContext* cx, uint32_t self, const std::string& ns, const std::optional<std::string>& prefix,
                       const std::string& local, const std::string& value);
+//
+// It also tells bridge.js of the attributes a range's or color's value is sanitized by
+// (__mrt.inputValueAttr, before and after the change): that value depends on what it was before.
 class InputTypeChange {
  public:
   InputTypeChange(uint32_t aElement, const std::string& aNamespace, const std::string& aName) {
-    if (aName != "type" || !aNamespace.empty() || mrt_dom_kind(tJs->host, aElement) != KIND_ELEMENT) return;
+    bool range = aName == "min" || aName == "max" || aName == "step" || aName == "value";
+    bool color = aName == "alpha" || aName == "colorspace";
+    if ((aName != "type" && !range && !color) || !aNamespace.empty() || mrt_dom_kind(tJs->host, aElement) != KIND_ELEMENT) return;
     const char* s;
     size_t len;
     if (mrt_dom_name(tJs->host, aElement, &s, &len) != NS_HTML || std::string_view(s, len) != "input") return;
     mInput = aElement;
     mOldType = Type();
+    if (aName == "type") return;
+    if (mOldType != (range ? "range" : "color")) {
+      mInput = 0;
+      return;
+    }
+    mValueAttr = aName;
+    CallValueAttr(tJs->cx, true);
   }
   void Finish(JSContext* cx) {
     if (!mInput) return;
+    if (!mValueAttr.empty()) return CallValueAttr(cx, false);
     std::string type = Type();
     if (type == mOldType) return;
     const char* s;
@@ -4494,7 +4507,7 @@ class InputTypeChange {
     std::string value;
     if (mrt_dom_get_attr_ns(tJs->host, mInput, "", 0, "value", 5, &s, &len)) value.assign(s, len);
     // (an input with no value at all, as most are when script sets their type)
-    if (value.empty() && !(mrt_dom_form_state(tJs->host, mInput) & FORM_VALUE_DIRTY)) return;
+    if (value.empty() && mOldType != "range" && mOldType != "color" && !(mrt_dom_form_state(tJs->host, mInput) & FORM_VALUE_DIRTY)) return;
     JS::RootedValueArray<4> args(cx);
     JS::RootedValue rval(cx);
     if (!Wrap(cx, mInput, args[0]) || !NewString(cx, mOldType.data(), mOldType.size(), args[1]) ||
@@ -4515,6 +4528,16 @@ class InputTypeChange {
   }
 
  private:
+  void CallValueAttr(JSContext* cx, bool aBefore) const {
+    JS::RootedValueArray<3> args(cx);
+    JS::RootedValue rval(cx);
+    args[2].setBoolean(aBefore);
+    if (Wrap(cx, mInput, args[0]) && NewString(cx, mValueAttr.data(), mValueAttr.size(), args[1])) {
+      JSAutoRealm realm(cx, &args[0].toObject());
+      if (CallMrtHook(cx, "inputValueAttr", args, &rval)) return;
+    }
+    JS_ClearPendingException(cx);
+  }
   // the type attribute, ASCII-lowercased; "" for none, which is the text type too
   std::string Type() const {
     const char* s;
@@ -4527,6 +4550,7 @@ class InputTypeChange {
   }
   uint32_t mInput = 0;
   std::string mOldType;
+  std::string mValueAttr;  // the changed attribute, "" for type
 };
 
 // DOM #concept-element-attributes-change and -append for setAttribute: the attribute is found by
@@ -4866,6 +4890,16 @@ NATIVE(Global_mrtSelectOptions) {
     if (!Wrap(cx, ids[i], &v) || !JS_SetElement(cx, arr, i, v)) return false;
   }
   args.rval().setObject(*arr);
+  return true;
+}
+
+// __mrtIsRTL(element, value): whether an element's directionality is right to left (mrt_dom_is_rtl)
+NATIVE(Global_mrtIsRTL) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t id = NodeOf(args.get(0));
+  std::string value;
+  if (!ArgDOMString(cx, args.get(1), value)) return false;
+  args.rval().setBoolean(id && mrt_dom_is_rtl(tJs->host, id, value.data(), value.size()));
   return true;
 }
 
@@ -8896,6 +8930,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtFormState", Global_mrtFormState, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFormControl", Global_mrtFormControl, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSelectOptions", Global_mrtSelectOptions, 2, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtIsRTL", Global_mrtIsRTL, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetFormState", Global_mrtSetFormState, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetImageState", Global_mrtSetImageState, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtParseFragment", Global_mrtParseFragment, 2, 0) ||

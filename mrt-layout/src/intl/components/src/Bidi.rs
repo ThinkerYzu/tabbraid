@@ -123,3 +123,14 @@ impl Bidi {
         }
     }
 }
+
+/// Whether the first strong character of a text is right to left, None when it has none (Gecko:
+/// dom/base/DirectionalityUtils.cpp GetDirectionFromText).
+pub fn FirstStrongIsRTL(aText: &str) -> Option<bool> {
+    use unicode_bidi::BidiClass;
+    aText.chars().find_map(|c| match unicode_bidi::bidi_class(c) {
+        BidiClass::R | BidiClass::AL => Some(true),
+        BidiClass::L => Some(false),
+        _ => None,
+    })
+}

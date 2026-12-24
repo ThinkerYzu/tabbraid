@@ -2525,6 +2525,43 @@ class Injected(Actions):
         self.value(info, "() => { const f = document.getElementById('twice'); f.target = 'a'; f.elements.n.value = 'plain'; f.submit(); }", "plain")
         step("plain", False, lambda name: None, ["plain", "enter-click"])
 
+    def test_image_button_point(self):
+        """An image button submits where it was clicked, from its content box: a driver's click, the
+        owner's, and Enter, which keeps the last click's point (task 3149d; Firefox 162 gives these
+        numbers for clicks at the buttons' centres)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            const src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+            const style = 'border: 3px solid; padding: 5px 7px; margin: 10px; ';
+            document.body.insertAdjacentHTML('beforeend', `<form id="shop">
+                <input id="big" name="a" type="image" src="${src}" style="${style}width: 61px; height: 41px"><br>
+                <input id="small" type="image" src="${src}" style="${style}box-sizing: border-box; width: 30px; height: 20px"><br><input id="field"></form>`);
+            window.sent = [];
+            document.getElementById('shop').onsubmit = e => {
+                e.preventDefault();
+                sent.push([...new FormData(e.target, e.submitter)].map(p => p.join('=')).join('&'));
+            };
+        }""", "shop")
+        def sent(name, act, expected):
+            act(name)
+            for i in range(100):
+                got = self.value(info, "() => sent.splice(0)", f"sent-{name}-{i}")["value"]
+                if got:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(got, [expected], name)
+        def owner(button):
+            x, y = self.value(info, """id => {
+                const r = document.getElementById(id).getBoundingClientRect();
+                return [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
+            }""", "at-" + button, button)["value"]
+            self.click_element(button, clientX=x, clientY=y, detail=1)
+        for button, expected in (("big", "a.x=30&a.y=20"), ("small", "x=5&y=2")):
+            sent("driver-" + button, lambda name: self.done(info, "page.click", name, target={"selector": "#" + button}), expected)
+        for button, expected in (("small", "x=5&y=2"), ("big", "a.x=30&a.y=20")):
+            sent("owner-" + button, lambda name: owner(button), expected)
+        sent("enter", lambda name: self.done(info, "page.key", name, key="Enter", target={"selector": "#field"}), "a.x=30&a.y=20")
+
     def up(self, *hosts):
         """form.html on localhost opens up.html at the first of `hosts`, which opens it at the second if
         there is one: the page's info. A host may have a port of its own. The page keeps what it hears in
@@ -2673,14 +2710,14 @@ class Injected(Actions):
         """A person's click on #keep (page.click gives no user activation)."""
         self.click_element("keep")
 
-    def click_element(self, name):
-        """A person's click on the element whose id is `name`."""
+    def click_element(self, name, **fields):
+        """A person's click on the element whose id is `name`; `fields`: the event's, such as clientX."""
         session, batches = self.snapshot()
         keep, seq = self.element(batches, name), batches[-1]["seq"]
         self.api("input", {"session": session, "ack": seq, "events": []})
         self.api("input", {"session": session, "ack": seq, "events": [
             {"type": "click", "iface": "MouseEvent", "target": keep, "active": keep, "task": 1, "bubbles": True,
-             "cancelable": True, "composed": True, "fields": {"button": 0}}]})
+             "cancelable": True, "composed": True, "fields": {"button": 0, **fields}}]})
 
     def open_window(self, info, url="/second.html"):
         """The page of form.html opens `url` in a new window, `w`, which is ready."""

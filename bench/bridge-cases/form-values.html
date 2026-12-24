@@ -1,0 +1,170 @@
+<!doctype html>
+<!-- Values of a form's entry list that are not a control's plain value, against release Firefox:
+     bench/compare_bridge.py form-values (GAPS B471). dirname and the direction it submits, where an
+     image button was clicked, and the values of range and color inputs. -->
+<html><head><meta charset="utf-8"><title>form-values</title>
+<style>#at input { position: absolute; left: 40px; top: 30px; width: 60px; height: 40px; border: 3px solid; padding: 5px }</style></head><body><p>form values</p>
+<div id="here"></div><div id="at" style="position: absolute; left: 100px; top: 200px"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const ascii = s => String(s).replace(/[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const L = (...a) => log.push(ascii(a.join(" ")));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const here = document.getElementById("here"), at = document.getElementById("at");
+  const put = html => { here.innerHTML = html; return here.firstElementChild; };
+  const list = (form, by) => [...new FormData(form, by)].map(([k, v]) => k + "=" + (typeof v === "string" ? v : v.constructor.name));
+  const H = "\u05d0\u05d1", A = "\u0627\u0628", E = "ab";
+
+  // dirname: which controls
+  const types = ["", "hidden", "text", "search", "tel", "url", "email", "password", "submit", "reset", "button", "image", "checkbox", "radio", "file",
+    "number", "range", "color", "date", "time", "month", "week", "datetime-local", "nonsense"];
+  for (const type of types) for (const dir of ["", " dir=rtl", " dir=auto", " dir=bad"]) {
+    T(`dirname ${type}${dir}`, () => {
+      const f = put(`<form dir=${dir === " dir=bad" ? "rtl" : "ltr"}><input type="${type}" name=n dirname=d${dir} checked></form>`), i = f.firstChild;
+      if (["", "hidden", "text", "search", "tel", "url", "email", "password", "submit", "nonsense"].includes(type)) i.value = "1 " + H;
+      return list(f, type === "submit" || type === "image" ? i : null);
+    });
+  }
+  T("dirname others", () => list(put(`<form dir=rtl><button name=b dirname=d value=1></button><select name=s dirname=e><option>1</select>
+    <textarea name=t dirname=g></textarea><textarea name=t2 dirname></textarea><textarea dirname=h></textarea><input name=u dirname=""><input dirname=x>
+    <input name=dis dirname=y disabled><input type=hidden name=_charset_ dirname=z><input name=_charset_ dirname=w></form>`)));
+  T("dirname submit, no value", () => { const f = put(`<form dir=rtl><input type=submit name=s dirname=d></form>`); return list(f, f.firstChild); });
+  T("dirname submit, no value, auto", () => { const f = put(`<form dir=rtl><input type=submit name=s dirname=d dir=auto></form>`); return list(f, f.firstChild); });
+  T("dirName", () => ["input", "textarea", "button"].map(t => { const e = document.createElement(t), out = [e.dirName]; e.dirName = "d"; out.push(e.getAttribute("dirname")); e.setAttribute("dirname", " X"); return [...out, e.dirName]; }));
+  T("dirname names", () => list(put(`<form><input name=n dirname="n"><input name=m dirname=" a\u05d0&#10;b "></form>`)));
+
+  // the direction: the first strong character
+  for (const v of ["", " ", "123", E, H, A, "1 " + H, "1 " + E + H, "." + A + E, "\u200f", "\u200e" + H, "\u202b" + E, "\u2067" + H + "\u2069" + E, "\ud83d\ude00" + H, "\ud800" + H,
+    "\u0660\u0661", "\u07ca", "\u0780", "\ud802\udc00", "\ud83a\udd00", "\u4e00" + H, "\u0301" + H, "\u00aa", "\u20ac" + H]) {
+    T(`auto ${JSON.stringify(v)}`, () => {
+      const f = put(`<form dir=rtl><input name=n dirname=d dir=auto><textarea name=t dirname=e dir=AUTO></textarea></form>`);
+      f[0].value = f[1].value = v;
+      return list(f).filter((_, i) => i % 2);
+    });
+  }
+  // and from the ancestors
+  for (const html of [`<div dir=rtl>#</div>`, `<div dir=RTL><p dir=x>#</p></div>`, `<div dir=rtl><p dir=ltr>#</p></div>`, `<div dir=" rtl">#</div>`, `<div dir=auto>${H}#</div>`,
+    `<div dir=auto>#${H}</div>`, `<div dir=auto>#</div>`, `<div dir=auto>1<b>${H}</b>${E}#</div>`, `<div dir=auto><b dir=ltr>${E}</b>${H}#</div>`, `<div dir=auto><bdi>${E}</bdi>${H}#</div>`,
+    `<div dir=auto><style>/*${E}*/</style><script>/*${E}*/<\/script><textarea>${E}</textarea><!--${E}-->${H}#</div>`, `<bdi>${H}#</bdi>`, `<bdi dir=bad>${H}#</bdi>`, `<bdi dir=ltr>${H}#</bdi>`,
+    `<div dir=rtl><bdi>#</bdi></div>`, `<div dir=rtl><bdi><i dir=auto>${E}</i>#</bdi></div>`, `<svg dir=rtl><foreignObject>#</foreignObject></svg>`, `<div dir=auto><b><i>12</i></b><b>${A}</b>#</div>`,
+    `<div dir=auto><svg><text>${H}</text></svg>${E}#</div>`]) {
+    T(`from ${html}`, () => list(put(`<form>${html.replace("#", `<input name=n dirname=d>`)}</form>`)).slice(-1));
+  }
+  T("from the document", () => {
+    const out = [];
+    for (const dir of ["rtl", "auto", "ltr", ""]) { document.documentElement.dir = dir; out.push(list(put(`<form><input name=n dirname=d></form>`))[1]); }
+    document.documentElement.removeAttribute("dir");
+    return out;
+  });
+  T("not in the document", () => {
+    const f = document.createElement("form"), g = document.createElement("div");
+    g.dir = "rtl"; f.innerHTML = `<input name=n dirname=d>`;
+    const out = [list(f)[1]]; g.append(f); out.push(list(f)[1]); f.dir = "ltr"; out.push(list(f)[1]);
+    document.createDocumentFragment().append(f); f.dir = ""; out.push(list(f)[1]);
+    return out;
+  });
+  T("in shadow trees", () => {
+    const out = [];
+    for (const [host, inner, light] of [["rtl", "#", ""], ["rtl", "<div dir=ltr>#</div>", ""], ["ltr", "<div dir=auto><slot></slot>#</div>", H], ["rtl", "<div dir=auto><slot></slot>#</div>", E],
+      ["auto", "#", H], ["ltr", "<slot dir=auto>#</slot>", ""], ["ltr", `<slot dir=auto>${H}#</slot>`, ""], ["rtl", "<slot dir=auto>#</slot>", E], ["ltr", "<slot dir=auto>#</slot>", "1<b dir=ltr>" + E + "</b><i>" + H + "</i>"]]) {
+      const h = put(`<div dir=${host}>${light}</div>`), root = h.attachShadow({ mode: "open" });
+      root.innerHTML = inner.replace("#", `<form><input name=n dirname=d></form>`);
+      out.push(list(root.querySelector("form"))[1]);
+    }
+    return out;
+  });
+  T("slotted", () => {
+    const h = put(`<div><form><input name=n dirname=d></form></div>`);
+    h.attachShadow({ mode: "open" }).innerHTML = `<div dir=rtl><slot dir=rtl></slot></div>`;
+    return list(h.firstChild)[1];
+  });
+
+  // an image button's coordinates
+  const GIF = `src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"`;
+  const image = (attrs = GIF) => {
+    at.innerHTML = `<form><input type=image name=i ${attrs || ""}></form>`;
+    const form = at.firstChild, button = form.firstChild;
+    button.getBoundingClientRect();
+    let made = null;
+    form.onsubmit = e => { e.preventDefault(); made = list(form, e.submitter); };
+    return { form, button, get made() { const m = made; made = null; return m; } };
+  };
+  const click = (init, C = MouseEvent) => new C("click", { bubbles: true, cancelable: true, view: window, ...init });
+  for (const src of ["", GIF, `alt=text`]) {
+    const { left, top } = (image(src), document.querySelector("#at input").getBoundingClientRect());
+    L("box", left, top);
+    T(`image ${src.slice(0, 8)}`, () => {
+      const i = image(src), out = [list(i.form, i.button)];
+      i.button.dispatchEvent(click({ clientX: left + 13, clientY: top + 14 })); out.push(i.made, list(i.form, i.button));
+      i.button.dispatchEvent(click({ clientX: left + 1, clientY: top })); out.push(i.made);
+      i.button.dispatchEvent(click({ clientX: left + 1000, clientY: 0 })); out.push(i.made);
+      i.button.dispatchEvent(click({ clientX: left + 13.7, clientY: top + 14.4 }, PointerEvent)); out.push(i.made);
+      i.button.dispatchEvent(new Event("click", { bubbles: true, cancelable: true })); out.push(i.made);
+      i.button.click(); out.push(i.made);
+      return out;
+    });
+  }
+  const box = (image(), document.querySelector("#at input").getBoundingClientRect()), X = box.left + 3, Y = box.top + 3;
+  T("canceled click", () => { const i = image(); i.button.onclick = e => e.preventDefault(); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); return [i.made, list(i.form, i.button)]; });
+  T("in the listener", () => { const i = image(), out = []; i.button.onclick = () => out.push(list(i.form, i.button)); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); return out; });
+  T("no name", () => { const i = image(); i.button.removeAttribute("name"); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); const a = i.made; i.button.name = ""; return [a, list(i.form, i.button)]; });
+  T("another button", () => { const i = image(); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); i.made; i.form.requestSubmit(i.button); const a = i.made; i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6, button: 1 })); return [a, i.made, list(i.form, i.button)]; });
+  T("disabled", () => { const i = image(); i.button.disabled = true; i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); i.button.disabled = false; return [i.made, list(i.form, i.button)]; });
+  T("no form", () => { const i = image(); i.button.remove(); at.append(i.button); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); i.form.append(i.button); return list(i.form, i.button); });
+  T("not displayed", () => { const i = image(GIF + " style='display:none'"); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); return i.made; });
+  T("not in the document", () => { const i = image(); i.form.remove(); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); return [i.made, list(i.form, i.button)]; });
+  T("type changed", () => { const i = image(); i.button.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); i.button.type = "text"; i.button.type = "image"; return list(i.form, i.button); });
+  T("a label's click", () => { const i = image(GIF + " id=lab"), l = document.createElement("label"); l.htmlFor = "lab"; l.textContent = "l"; i.form.append(l); l.dispatchEvent(click({ clientX: X + 5, clientY: Y + 6 })); const a = i.made; l.click(); return [a, i.made]; });
+
+  // a range's value
+  const range = (attrs, value) => {
+    const f = put(`<form><input type=range name=r ${attrs}></form>`);
+    if (value !== undefined) f[0].value = value;
+    return [f[0].value, f[0].valueAsNumber, list(f)[0]];
+  };
+  for (const attrs of ["", "value", "value=30", "value=abc", "value=' 30'", "value=+30", "value=30.", "value=.5", "value=-1", "value=101", "value=30.4", "value=30.5", "value=1e1", "value=3E1", "value=-0", "value=1e999",
+    "min=10", "max=10", "min=10 max=0", "min=10 max=0 value=5", "min=10 max=10", "min=-10 max=-5", "min=bad max=bad", "max=5", "max=5 value=3.5", "min=0.5", "min=0.1 max=1 step=0.1", "min=0 max=1 step=0.01 value=0.345",
+    "step=7", "step=7 value=50", "step=7 value=bad", "step=0", "step=-3", "step=bad", "step=any", "step=ANY value=30.123", "step=any max=5", "step=any max=1e-6", "step=any max=1e-9", "step=any max=1e21", "step=any max=1e30", "max=1e21",
+    "step=200", "step=200 value=60", "step=60 value=99", "min=5 step=10 value=10", "min=5 step=10 value=12", "min=-3 max=3 step=2 value=0", "max=1 step=3 value=-1", "min=0 max=1e-7 step=1e-8 value=3.4e-8", "step=0.3 value=1", "step=0.3 value=1 min=0",
+    "step=any min=0.1 max=0.4", "step=any min=-1 max=0", "step=any min=1.123456789012345 max=1.123456789012348", "min=-1e300 max=1e300", "min=1 max=2 step=any", "value=50.000"]) T(`range ${attrs}`, () => range(attrs));
+  for (const [attrs, v] of [["", ""], ["", "20"], ["", "20.6"], ["", "x"], ["", "-5"], ["", null], ["", undefined], ["max=10 step=3", 5], ["max=10 step=3 value=1", 5], ["min=1 max=10 step=3", "10"], ["step=any", "33.25"], ["", "7e0"], ["", "007"]]) {
+    T(`range ${attrs} set ${v}`, () => range(attrs, v === undefined ? "undefined" : v));
+  }
+  const turns = (html, steps) => { const i = put(html); return [i.value, ...steps.map(s => { s(i); return i.value; })]; };
+  const set = (k, v) => i => { v === null ? i.removeAttribute(k) : i.setAttribute(k, v); };
+  const val = v => i => { i.value = v; };
+  T("min and back", () => turns("<input type=range>", [set("min", 60), set("min", 0), set("max", 20), set("max", 100), set("min", null)]));
+  T("dirty, min and back", () => { const i = put("<input type=range value=40>"); i.value = 50; return [set("min", 60), set("min", 0), set("value", 70), set("max", 20), set("max", 100), set("step", 7), set("step", 1)].map(s => { s(i); return i.value; }); });
+  T("value after min", () => turns("<input type=range>", [set("min", 60), set("value", 10), set("min", 0), set("value", null), set("step", 40), set("step", null)]));
+  T("step base", () => turns("<input type=range step=7>", [set("value", 3), val(50), set("value", 4), set("value", null), val(50)]));
+  T("properties", () => turns("<input type=range>", [i => { i.min = 70; }, i => { i.max = 80; }, i => { i.step = 4; }, i => { i.defaultValue = 1; }, i => { i.valueAsNumber = 75; }, i => i.toggleAttribute("min"), i => i.setAttributeNS(null, "max", "9"), i => i.removeAttributeNS(null, "max"), i => { i.attributes.step.value = "50"; }]));
+  T("script made", () => { const i = document.createElement("input"), out = [i.value]; for (const [k, v] of [["max", 10], ["type", "range"], ["value", 20], ["max", 30], ["min", 25], ["min", 0]]) { i[k] = v; out.push(i.value); } return out; });
+  T("reset", () => { const f = put("<form><input type=range value=20></form>"); f[0].min = 40; const a = f[0].value; f[0].min = 0; const b = f[0].value; f.reset(); const c = f[0].value; f[0].value = 5; f.reset(); return [a, b, c, f[0].value]; });
+  T("range defaultValue", () => { const i = put("<input type=range value=bad>"); return [i.defaultValue, i.getAttribute("value"), i.hasAttribute("value"), i.validity.valid, i.matches(":valid")]; });
+  T("range required", () => { const i = put("<input type=range required>"), j = put("<input type=color required>"); return [i.checkValidity(), i.willValidate, j.checkValidity(), j.validity.valueMissing]; });
+
+  // a color's value
+  for (const v of ["", "#abcdef", "#ABCDEF", "#abc", "#abcd", "#12345678", "#ab", "abcdef", "red", "RED", " red ", "rgb(1, 2, 3)", "rgb(1.5 2.5 3.4)", "rgba(10, 20, 30, 0.5)", "rgb(300, -5, 0)", "hsl(120 100% 50%)", "hwb(10 20% 30%)", "transparent",
+    "currentcolor", "color(srgb 0.5 0.25 1.2)", "color(display-p3 0 1 0)", "lab(50 20 30)", "oklch(0.7 0.2 120)", "color-mix(in srgb, red, blue)", "color-mix(in srgb, currentcolor, white)", "rgb(from red r g 50)", "bad", "var(--x)", "inherit", "red;", "#gggggg", "\u0661"]) {
+    T(`color ${v}`, () => {
+      const f = put("<form><input type=color name=a><input type=color name=b></form>");
+      f[0].setAttribute("value", v); f[1].value = v;
+      return [f[0].value, f[1].value, f[0].getAttribute("value"), list(f)];
+    });
+  }
+  for (const attrs of ["", "alpha", "colorspace=display-p3", "alpha colorspace=DISPLAY-P3", "colorspace=limited-srgb", "colorspace=bad", "alpha colorspace"]) {
+    T(`color ${attrs}`, () => ["", "red", "#12345680", "rgb(1 2 3 / 50%)", "color(srgb 2 0.5 0)", "color(display-p3 0 1 0)", "color(display-p3 0 1 0 / 0.25)", "bad"].map(v => { const i = put(`<input type=color ${attrs}>`); i.value = v; return i.value; }));
+  }
+  T("color attributes later", () => turns("<input type=color value='#12345680'>", [set("alpha", ""), set("alpha", null), val("#12345680"), set("alpha", ""), set("value", "red"), val("#12345680"), set("alpha", null), set("alpha", ""), set("colorspace", "display-p3"), set("colorspace", null)]));
+
+  // changes of the type
+  for (const [from, attrs] of [["range", ""], ["range", "value=30"], ["range", "value=500"], ["color", ""], ["color", "value=red"], ["text", ""], ["text", "value=500"], ["hidden", "value=red"], ["checkbox", ""]]) for (const to of ["hidden", "checkbox", "text", "range", "color", "file"]) {
+    T(`${from} ${attrs} to ${to}`, () => { const i = put(`<input type=${from} ${attrs}>`); const out = []; for (const t of [to, "text", from]) { i.type = t; out.push(i.value, i.getAttribute("value")); } return out; });
+    T(`${from} ${attrs} set, to ${to}`, () => { const i = put(`<input type=${from} ${attrs}>`); if (from !== "checkbox") i.value = "77"; const out = []; for (const t of [to, "text", from]) { i.type = t; out.push(i.value, i.getAttribute("value")); } return out; });
+  }
+  T("range with min, to hidden", () => { const i = put("<input type=range>"); i.min = 60; i.min = 0; i.type = "hidden"; return [i.value, i.getAttribute("value")]; });
+  T("range with min, to text and back", () => { const i = put("<input type=range>"); i.min = 60; i.min = 0; i.type = "text"; const a = i.value; i.type = "range"; return [a, i.value]; });
+  log.push("done");
+})();
+</script></body></html>

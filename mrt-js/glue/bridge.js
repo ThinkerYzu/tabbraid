@@ -2924,6 +2924,7 @@
     for (const name of ["HTMLInputElement", "HTMLTextAreaElement"]) H(name, C => {
       longAttr(C, "maxLength", "maxlength", "nonneg", -1, ["minlength", false]);
       longAttr(C, "minLength", "minlength", "nonneg", -1, ["maxlength", true]);
+      nativeReflect(C.prototype, "dirName", ["string", "dirname"]);
     });
     H("HTMLInputElement", I => {
       unsignedAttr(I, "size", "size", "positive", 20, { onZero: "throw" });
@@ -2953,7 +2954,10 @@
     H("HTMLTableColElement", C => unsignedAttr(C, "span", "span", "nonneg", 1, { clamp: [1, 1000] }));
     H("HTMLMeterElement", M => { for (const name of ["min", "max", "value", "low", "high", "optimum"]) L(M.prototype, name); });
     H("HTMLProgressElement", P => { for (const name of ["max", "value"]) L(P.prototype, name); });
-    H("HTMLInputElement", I => L(I.prototype, "valueAsNumber"));
+    H("HTMLInputElement", I => {
+      L(I.prototype, "valueAsNumber");
+      for (const name of ["min", "max", "step"]) nativeReflect(I.prototype, name, ["string", name]);
+    });
     // HTMLLabelElement.htmlFor reflects for
     H("HTMLLabelElement", C => nativeReflect(C.prototype, "htmlFor", ["string", "for"]));
     lazyPieces[LAZY_HTML_NUMBERS] = () => {
@@ -3018,12 +3022,7 @@
       const inputType = el => (attrOf(el, "type") || "").toLowerCase();
       def("HTMLInputElement", "valueAsNumber", function () {
         const type = inputType(this), v = this.value;
-        if (type === "number") return parseDouble(v) ?? NaN;
-        if (type === "range") {
-          const lo = parseDouble(attrOf(this, "min")) ?? 0, hi0 = parseDouble(attrOf(this, "max")) ?? 100, hi = hi0 < lo ? lo : hi0;
-          const n = parseDouble(v);
-          return n === null ? lo + (hi - lo) / 2 : mathMin(mathMax(n, lo), hi);
-        }
+        if (type === "number" || type === "range") return parseDouble(v) ?? NaN;
         if (type === "date") { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(v); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : NaN; }
         return NaN;
       }, function (v) {
@@ -6411,16 +6410,98 @@
     const inputValues = new WeakMap(), inputChecked = new WeakMap();
     global.__mrt.controlRead.input = el => listLengthOf(inputValues, el);
     const DEFAULT_MODE = new Set(["hidden", "submit", "image", "reset", "button"]);
-    // the value-mode types whose sanitization is not the text types' (not done here; an unknown
-    // type is text)
+    // the value-mode types whose sanitization is not the text types' (done here for range and color
+    // only; an unknown type is text)
     const OTHER_SANITIZED = new Set(["number", "range", "color", "date", "time", "datetime-local", "month", "week"]);
     const modeOfType = t => (t === "checkbox" || t === "radio" ? "default/on" : DEFAULT_MODE.has(t) ? "default" : t === "file" ? "filename" : "value");
     const valueMode = el => modeOfType(typeOf(el));
-    const sanitizeFor = (t, v) => {
+    // A range's value while it is its own and not script's: made when min, max or step changes, since
+    // each change starts from the value before it (absent: the value attribute, sanitized)
+    const rangeValues = new WeakMap();
+    // HTML's floating-point number as an exact decimal { c, e }, c * 10^e, or null (Gecko's
+    // StringToDecimal: a finite double's shortest digits)
+    const bigInt = BigInt;
+    const decimalOf = v => {
+      if (v === null || !/^-?(\d+(\.\d+)?|\.\d+)([eE][-+]?\d+)?$/.test(v) || !numberIsFinite(Number(v))) return null;
+      const m = /^(-?\d+)(?:\.(\d+))?(?:e([-+]\d+))?$/.exec(String(Number(v)));
+      const fraction = m[2] || "";
+      return { c: bigInt(m[1] + fraction), e: Number(m[3] || 0) - fraction.length };
+    };
+    // Decimal::toString: at most 15 digits when it has a fraction, an exponent below 1e-6 or for a
+    // number that has one itself
+    const decimalText = (c, e) => {
+      const sign = c < 0n ? "-" : "";
+      if (c < 0n) c = -c;
+      if (c === 0n) return "0";
+      let last = 0n;
+      while (e < 0 && c >= 1000000000000000n) { last = c % 10n; c /= 10n; e++; }
+      if (last >= 5n) c++;
+      while (e < 0 && c % 10n === 0n) { c /= 10n; e++; }
+      const digits = `${c}`, top = e + digits.length - 1;
+      if (e <= 0 && top >= -6) {
+        if (e === 0) return sign + digits;
+        return sign + (top >= 0 ? digits.slice(0, top + 1) + "." + digits.slice(top + 1) : "0." + "0".repeat(-top - 1) + digits);
+      }
+      const rest = digits.slice(1).replace(/0+$/, "");
+      return sign + digits[0] + (rest && "." + rest) + (top ? (top < 0 ? "e" : "e+") + top : "");
+    };
+    // HTMLInputElement::SanitizeValue for a range: the middle of the range for no number, else the
+    // nearest step in the range; a valid value keeps its text
+    const sanitizeRange = (el, v) => {
+      const attr = name => decimalOf(el.getAttribute(name));
+      const given = decimalOf(v), min = attr("min"), step = attr("step");
+      const all = [given, min, attr("max") || { c: 100n, e: 0 }, step && step.c > 0n ? step : { c: 1n, e: 0 }, min || attr("value")];
+      // (one more digit than any of them has, for the halves)
+      const e = mathMin(...all.map(d => (d ? d.e : 0))) - 1, top = mathMax(...all.map(d => (d ? d.e : 0)));
+      const [, low, high, unit, base] = all.map(d => (d ? d.c * 10n ** bigInt(d.e - e) : 0n));
+      let value = given ? given.c * 10n ** bigInt(given.e - e) : high <= low ? low : low + (high - low) / 2n, changed = !given;
+      if (given && (value < low || high < low)) { value = low; changed = true; }
+      else if (given && value > high) { value = high; changed = true; }
+      if (!/^any$/i.test(el.getAttribute("step") || "")) {
+        const past = (((value - base) % unit) + unit) % unit;
+        if (past !== 0n) {
+          const below = value - past, above = below + unit, aboveIsClosest = (above - value) * 2n <= unit;
+          const inRange = n => n >= low && n <= high;
+          if ((aboveIsClosest || !inRange(below)) && inRange(above)) { value = above; changed = true; }
+          else if ((!aboveIsClosest || !inRange(above)) && inRange(below)) { value = below; changed = true; }
+        }
+      }
+      if (!changed) return v;
+      // (a number of whole powers of ten keeps its exponent: 1e+21)
+      let exponent = e;
+      while (exponent < mathMax(top, 0) && value !== 0n && value % 10n === 0n) { value /= 10n; exponent++; }
+      return decimalText(value, exponent);
+    };
+    const styleNative = global.__mrtStyle;
+    const sanitizeColor = (el, v) => {
+      const flags = (el.hasAttribute("alpha") ? "a" : "") + (/^display-p3$/i.test(el.getAttribute("colorspace") || "") ? "p" : "");
+      if (!flags && (v === "" || /^#[0-9a-f]{6}$/i.test(v))) return v.toLowerCase() || "#000000";
+      return styleNative(11, "", flags, v, false);
+    };
+    const sanitizeFor = (el, t, v) => {
+      if (t === "range") return sanitizeRange(el, v);
+      if (t === "color") return sanitizeColor(el, v);
       if (!OTHER_SANITIZED.has(t)) v = v.replace(/[\r\n]/g, "");
       return t === "url" || t === "email" ? v.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "") : v;
     };
-    const sanitize = (el, v) => sanitizeFor(typeOf(el), v);
+    const sanitize = (el, v) => sanitizeFor(el, typeOf(el), v);
+    // the value of an input in the value mode that is not dirty; `attr`: its value attribute
+    const cleanValue = (el, t, attr) => (t === "range" && listLengthHas(rangeValues, el) ? listLengthOf(rangeValues, el) : sanitizeFor(el, t, attr));
+    // An attribute that a range's or color's value is sanitized by changes, for the C++ layer's
+    // InputTypeChange: before the change (`before`) and after it (HTMLInputElement::AfterSetAttr's
+    // MinMaxStepAttrChanged, UpdateColor and SetDefaultValueAsValue)
+    global.__mrt.inputValueAttr = (el, attr, before) => {
+      const dirty = listLengthHas(inputValues, el);
+      if (attr === "value") {
+        if (!before && !dirty) rangeValues.delete(el);
+      } else if (before) {
+        if (!dirty && typeOf(el) === "range") {
+          rangeValues.set(el, cleanValue(el, "range", el.getAttribute("value") ?? ""));
+          formControlNative(5, el);
+        }
+      } else if (dirty) inputValues.set(el, sanitize(el, listLengthOf(inputValues, el)));
+      else if (listLengthHas(rangeValues, el)) rangeValues.set(el, sanitize(el, listLengthOf(rangeValues, el)));
+    };
     // HTML's input type change steps (HTMLInputElement::HandleTypeChange), for the C++ layer's
     // InputTypeChange: the type attribute of input `el` went from `oldType` to `newType` (lowercased, ""
     // for none), its value attribute is `attr` ("" for none). Returns the string the value attribute is
@@ -6431,7 +6512,8 @@
     // mode a dirty value is sanitized again for the new type.
     global.__mrt.inputTypeChanged = (el, oldType, newType, attr) => {
       if (modeOfType(oldType) !== "value") return undefined;
-      const dirty = listLengthHas(inputValues, el), value = dirty ? listLengthOf(inputValues, el) : sanitizeFor(oldType, attr);
+      const dirty = listLengthHas(inputValues, el), value = dirty ? listLengthOf(inputValues, el) : cleanValue(el, oldType, attr);
+      rangeValues.delete(el);
       const to = modeOfType(newType);
       if (to !== "value") {
         textSelections.delete(el);
@@ -6440,7 +6522,7 @@
         return to !== "filename" && value !== "" ? value : undefined;
       }
       if (dirty) {
-        const sanitized = sanitizeFor(newType, value);
+        const sanitized = sanitizeFor(el, newType, value);
         inputValues.set(el, sanitized);
         setDirtyValue(el, sanitized);
       }
@@ -6458,6 +6540,7 @@
     controlResets.input = el => {
       const old = el.value;
       inputValues.delete(el);
+      rangeValues.delete(el);
       inputChecked.delete(el);
       setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CHECKED_SET | FORM_CHECKED, 0);
       textValueSet(el, old);
@@ -6469,7 +6552,7 @@
       def("HTMLInputElement", "defaultValue", function () { return this.getAttribute("value") ?? ""; }, function (v) { writeAttribute(this, "value", String(v)); });
       def("HTMLInputElement", "value", function () {
             const mode = valueMode(this);
-            if (mode === "value") return inputValues.has(this) ? inputValues.get(this) : sanitize(this, this.getAttribute("value") ?? "");
+            if (mode === "value") return inputValues.has(this) ? inputValues.get(this) : cleanValue(this, typeOf(this), this.getAttribute("value") ?? "");
             if (mode === "default/on") return this.getAttribute("value") ?? "on";
             return mode === "filename" ? "" : this.getAttribute("value") ?? "";
           }, function (v) {
@@ -9442,10 +9525,32 @@
   // type but radio, and the end of a click inside the click ends the hold for both.
   const heldForms = new WeakMap();  // form -> { submission }: the navigation it keeps, or null
   const submitClicks = new WeakMap();  // click event -> the form it holds
+  // Where each image button was last clicked, { x, y }, which its form submits (Gecko's
+  // imageClickedPoint property). A user's click is measured from the content box
+  // (nsImageControlFrame::HandleEvent), a script's from the padding box
+  // (HTMLInputElement::LegacyPreActivationBehavior), at whole pixels. A click with no position
+  // (click(), a key's) keeps the last point. As in Gecko, a button with no image to load has none.
+  const imageClickPoints = new WeakMap();
+  function keepClickPoint(e, button) {
+    const trusted = events.trustedDispatch(e);
+    if (!(e instanceof MouseEvent) || !button.getAttribute("src") || (e.pointerId === -1 && e.pointerType === "") || (trusted && e.detail === 0)) return;
+    const box = button.getBoundingClientRect(), style = global.getComputedStyle(button);
+    if (!box.width && !box.height && !box.x && !box.y) {
+      imageClickPoints.delete(button);
+      return;
+    }
+    const px = name => parseFloat(style[name]) || 0;
+    // (read from the event: a driver's has its position as own properties)
+    const inside = (at, side, edge) => mathRound(mathFloor(at) - edge - px(`border${side}Width`) - (trusted ? px("padding" + side) : 0)) || 0;
+    const x = inside(e.clientX, "Left", box.x), y = inside(e.clientY, "Top", box.y);
+    imageClickPoints.set(button, { x, y });
+    formControlNative(5, button);
+  }
   function beginSubmitClick(e, control) {
     if (!control || !(control.localName === "button" ? isSubmitButton(control) : control.localName === "input" && typeOf(control) !== "radio")) return;
     const form = formOwner(control);
     if (!form) return;
+    if (control.localName === "input" && typeOf(control) === "image") keepClickPoint(e, control);
     if (!heldForms.has(form)) heldForms.set(form, { submission: null });
     submitClicks.set(e, form);
   }
@@ -9739,9 +9844,14 @@
   const binaryBytes = s => { const b = new Uint8Array(s.length); for (let i = 0; i < b.length; i++) b[i] = s.charCodeAt(i); return b; };
   // the application/x-www-form-urlencoded serializer over such a string (NS_Escape's url_XPAlphas)
   const escapeBytes = s => s.replace(/[^0-9A-Za-z*._ -]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")).replace(/ /g, "+");
+  const isRTL = global.__mrtIsRTL;
+  delete global.__mrtIsRTL;
+  // the types whose value gives a dir=auto input its direction (IsAutoDirectionalityAssociated; month
+  // and week are text inputs in Firefox)
+  const DIRNAME_TYPES = new Set(["hidden", "text", "search", "tel", "url", "email", "password", "submit", "reset", "button", "month", "week"]);
   // The values of the form's controls (Gecko's SubmitNamesValues of each), as [name, a string or a
   // File] in tree order: each enabled control with a name, a checkbox or radio only when checked, the
-  // submitter alone of the buttons, an image button as name.x and name.y (0, 0), a file input as an
+  // submitter alone of the buttons, an image button as name.x and name.y (its last click), a file input as an
   // empty file (no files are picked here); a form-associated custom element's value, if it has one
   // (a FormData's entries, whatever the element's name). `encoding`: what a hidden _charset_ says
   function controlEntries(form, submitter, encoding) {
@@ -9761,8 +9871,9 @@
       if (button && c !== submitter) continue;
       if (c.localName === "input" && t === "image") {
         const prefix = name ? name + "." : "";
-        add(prefix + "x", "0");
-        add(prefix + "y", "0");
+        const point = imageClickPoints.get(c) || { x: 0, y: 0 };
+        add(prefix + "x", `${point.x}`);
+        add(prefix + "y", `${point.y}`);
         continue;
       }
       if (!name) continue;
@@ -9770,10 +9881,13 @@
       if (c.localName === "select") {
         for (const o of selectOptions(c)) if (!optionDisabled(o) && o.selected) add(name, o.value);
       } else if (c.localName === "input" && t === "file") add(name, createBlob(new MultipartBlobImpl([], "application/octet-stream", "")));
-      else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) add(name, encoding);
+      else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) { add(name, encoding); continue; }
       // (a submit button with no value attribute submits its default label)
       else if (c.localName === "input" && t === "submit" && !c.hasAttribute("value")) add(name, "Submit Query");
       else add(name, String(c.value));
+      // (nsGenericHTMLFormControlElement::SubmitDirnameDir)
+      const dirname = c.localName === "textarea" || (c.localName === "input" && DIRNAME_TYPES.has(knownType(t))) ? c.getAttribute("dirname") : null;
+      if (dirname) add(dirname, isRTL(c, toUSVString(String(c.value))) ? "rtl" : "ltr");
     }
     return out;
   }

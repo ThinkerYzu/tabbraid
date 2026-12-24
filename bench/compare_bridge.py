@@ -256,6 +256,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 of the site and of another site, redirects, referrers, and a frame's own POST
   form-encoding  the encoding a form is submitted in (GAPS B469): accept-charset, the document's, _charset_, characters
                 outside it, file names, the action's query
+  form-values   the values of a form's entry list with rules of their own (GAPS B471): dirname and an element's
+                direction, an image button's click point, range and color inputs' values
   body-form-data  Response.formData() and Request.formData() (GAPS B470), in the page and in a worker: content types,
                 the headers, boundaries and line breaks of multipart parts, URL-encoded bodies, streams
   form-double-submit  form.submit() in a listener of a click that submits the form too (GAPS B468): one submission
@@ -375,7 +377,7 @@ def seed_profile(case, path):
 # how long a case with input runs in the runtime (INTERACTIVE_S), when 8 s is not enough
 INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
 # when Firefox's tab is read (firefox_probe.py's EVERY, twice), for a case that runs longer than 12 s
-PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20", "form-encoding": "15"}
+PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20", "form-encoding": "15", "form-values": "12"}
 
 
 def run(case, tmp):

@@ -121,6 +121,43 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     parse_one_declaration_into(&mut declarations, id, value, Origin::Author, &url_data(), None, ParsingMode::DEFAULT, style::context::QuirksMode::NoQuirks, CssRuleType::Style).is_ok()
 }
 
+/// An `<input type=color>`'s value for the string `value` (HTMLInputElement.cpp's
+/// MaybeComputeColorOrBlack and SerializeColor): any CSS color, black when it does not parse, as
+/// `#rrggbb`, or as `color()` when the input has an `alpha` attribute or its `colorspace` is display-p3.
+pub fn color_well_value(value: &str, alpha: bool, display_p3: bool) -> String {
+    use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
+    use style::parser::ParserContext;
+    crate::ensure_prefs();
+    let url_data = url_data();
+    let context = ParserContext::new(
+        Origin::Author,
+        &url_data,
+        Some(CssRuleType::Style),
+        ParsingMode::DEFAULT,
+        style::context::QuirksMode::NoQuirks,
+        /* namespaces = */ Default::default(),
+        None,
+        None,
+        /* attr_taint */ Default::default(),
+    );
+    let parsed = style::values::specified::Color::parse_and_compute(&context, &mut cssparser::Parser::new(value), None);
+    let color = parsed.map_or(AbsoluteColor::BLACK, |c| c.resolve_to_absolute(&AbsoluteColor::BLACK));
+    let mut color = color.to_color_space(if display_p3 { ColorSpace::DisplayP3 } else { ColorSpace::Srgb });
+    if !alpha {
+        color.alpha = 1.0;
+    }
+    if !display_p3 {
+        let c = &mut color.components;
+        (c.0, c.1, c.2) = (c.0.clamp(0.0, 1.0), c.1.clamp(0.0, 1.0), c.2.clamp(0.0, 1.0));
+        if !alpha {
+            let byte = |c: f32| (c * 255.0).round() as u8;
+            return format!("#{:02x}{:02x}{:02x}", byte(c.0), byte(c.1), byte(c.2));
+        }
+        color.flags.remove(ColorFlags::IS_LEGACY_SRGB);
+    }
+    color.to_css_string()
+}
+
 /// `CSS.supports(conditionText)`, as Gecko's CSS::Supports calls Servo_CSSSupports: the text parsed
 /// whole as a supports condition, or as a bare declaration (`parse_condition_or_declaration`), then
 /// evaluated as an author condition in no-quirks mode. False when it does not parse.

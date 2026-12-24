@@ -73,6 +73,11 @@ if (lists.bridged) {
   document.getElementById("check").checked = true;
   document.getElementById("area").value = "typed\ntext";
   document.getElementById("out").value = "now";
+  // (a range's own value, moved by a min that is gone, and where an image button was clicked)
+  const range = document.getElementById("range"), image = document.getElementById("image");
+  range.min = 60;
+  range.min = 0;
+  image.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: image.getBoundingClientRect().x + 7, clientY: image.getBoundingClientRect().y + 9 }));
   select.selectedIndex = 2;
   lists.sheet = document.querySelector("style").sheet;
   lists.sheet.note = "sheet expando";

@@ -3043,6 +3043,14 @@ extern "C" fn mrt_dom_select_options(h: *mut c_void, id: u32, index: i32) -> u32
     }
 }
 
+/// Whether an element's directionality is right to left (`Dom::is_rtl`); `value` is that of a control
+/// whose value gives its automatic direction.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_is_rtl(h: *mut c_void, id: u32, value: *const c_char, len: usize) -> i32 {
+    let h = unsafe { host(h) };
+    (valid(h, id) && h.dom.is_rtl(id, Some(unsafe { text(value, len) }), &mrt_layout::FirstStrongIsRTL)) as i32
+}
+
 /// `matches` (closest 0: `id` or 0) and `closest` (1: the nearest inclusive ancestor matching, or 0);
 /// -1 for a selector that does not parse.
 #[unsafe(no_mangle)]
@@ -3886,6 +3894,8 @@ extern "C" fn mrt_style_op(
             Some(text) => (text, 1),
             None => (String::new(), 0),
         },
+        // (name: "a" for an alpha attribute, "p" for colorspace=display-p3)
+        11 => (cssom::color_well_value(value, name.contains('a'), name.contains('p')), 1),
         _ => (String::new(), 0),
     };
     h.give(result, out, out_len);

@@ -522,6 +522,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js dialogReturn", "nodes"),
     ("bridge.js inputValues", "nodes"),
     ("bridge.js inputChecked", "nodes"),
+    // (task 3149d) a range input's value that is not script's, and where an image button was clicked
+    ("bridge.js rangeValues", "nodes"),
+    ("bridge.js imageClickPoints", "nodes"),
     ("bridge.js textareaValues", "nodes"),
     // (task 4400a) an output's default value, while its value is script's
     ("bridge.js outputDefaults", "nodes"),

@@ -120,6 +120,13 @@ pub struct ParserForms {
     pub(crate) ownerless: HashSet<NodeId>,
 }
 
+/// What an element's `dir` attribute says: a direction (whether right to left), automatic, or nothing.
+enum DirState {
+    Fixed(bool),
+    Auto,
+    Inherit,
+}
+
 impl Dom {
     /// The parser made `control` with `form` as its form element pointer, and just inserted it
     /// (nsHtml5TreeOperation::SetFormElement): the form is its owner, unless it has a `form`
@@ -275,12 +282,111 @@ impl Dom {
         }
         // the value attribute, sanitized as bridge.js does for the text types
         let t = self.input_type(id);
+        if t == "range" || t == "color" {
+            // (never empty: a default stands in for it)
+            return false;
+        }
         let v = self.attr_in(id, 0, "value").unwrap_or("");
         if OTHER_SANITIZED.contains(&t.as_str()) {
             return v.is_empty();
         }
         let trims = t == "url" || t == "email";
         v.chars().all(|c| c == '\r' || c == '\n' || (trims && matches!(c, '\t' | '\x0c' | ' ')))
+    }
+
+    /// Whether an element's directionality is right to left (Gecko's Element::GetDirectionality, worked
+    /// out here at each call by the rules of DirectionalityUtils.cpp). `value` is the element's value
+    /// when it is a control whose value gives its automatic direction (a textarea, a text-like input);
+    /// `strong` says whether the first strong character of a text is right to left, None without one.
+    pub fn is_rtl(&self, id: NodeId, value: Option<&str>, strong: &dyn Fn(&str) -> Option<bool>) -> bool {
+        let mut cur = id;
+        while cur != NONE {
+            match self.node(cur).kind {
+                // (a shadow tree has its host's direction)
+                Kind::ShadowRoot => {
+                    cur = self.host(cur);
+                    continue;
+                }
+                Kind::Element => {}
+                _ => return false,
+            }
+            match self.dir_state(cur) {
+                DirState::Fixed(rtl) => return rtl,
+                DirState::Auto => {
+                    let rtl = match self.html_tag(cur) {
+                        Some("input" | "textarea") => value.filter(|_| cur == id).and_then(strong),
+                        Some("script" | "style") => None,
+                        _ => self.auto_direction(cur, strong),
+                    };
+                    return rtl.unwrap_or(false);
+                }
+                DirState::Inherit => {}
+            }
+            if self.html_tag(cur) == Some("input") && self.input_type(cur) == "tel" {
+                return false;
+            }
+            cur = self.node(cur).parent;
+        }
+        false
+    }
+
+    /// An HTML element's `dir` attribute; a bdi without a valid one is automatic.
+    fn dir_state(&self, id: NodeId) -> DirState {
+        let Some(tag) = self.html_tag(id) else { return DirState::Inherit };
+        match self.attr_in(id, 0, "dir").map(str::to_ascii_lowercase).as_deref() {
+            Some("ltr") => DirState::Fixed(false),
+            Some("rtl") => DirState::Fixed(true),
+            Some("auto") => DirState::Auto,
+            _ if tag == "bdi" => DirState::Auto,
+            _ => DirState::Inherit,
+        }
+    }
+
+    /// Whether an element's text does not count for the direction of an ancestor with dir=auto
+    /// (EstablishesOwnDirection).
+    fn has_own_direction(&self, id: NodeId) -> bool {
+        matches!(self.html_tag(id), Some("script" | "style" | "input" | "textarea")) || !matches!(self.dir_state(id), DirState::Inherit)
+    }
+
+    /// ComputeAutoDirectionality: a slot's direction from its assigned nodes, any other element's from
+    /// its text.
+    fn auto_direction(&self, id: NodeId, strong: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
+        let assigned = if self.is_slot(id) { self.assigned_nodes(id) } else { Vec::new() };
+        if assigned.is_empty() {
+            return self.text_direction(id, strong);
+        }
+        assigned.into_iter().find_map(|n| match self.node(n).kind {
+            Kind::Text => strong(self.text_of(n)),
+            _ if self.has_own_direction(n) => None,
+            _ => self.text_direction(n, strong),
+        })
+    }
+
+    /// ContainedTextAutoDirectionality: the first strong character of `root`'s text, or the host's
+    /// direction at a slot of a shadow tree.
+    fn text_direction(&self, root: NodeId, strong: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
+        let mut stack: Vec<NodeId> = self.children(root).collect();
+        stack.reverse();
+        while let Some(id) = stack.pop() {
+            match self.node(id).kind {
+                Kind::Text => {
+                    if let Some(rtl) = strong(self.text_of(id)) {
+                        return Some(rtl);
+                    }
+                }
+                Kind::Element if !self.has_own_direction(id) => {
+                    let shadow = if self.is_slot(id) { self.containing_shadow(id) } else { NONE };
+                    if shadow != NONE {
+                        return Some(self.is_rtl(self.host(shadow), None, strong));
+                    }
+                    let first = stack.len();
+                    stack.extend(self.children(id));
+                    stack[first..].reverse();
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// A checkbox's or radio's checkedness.
