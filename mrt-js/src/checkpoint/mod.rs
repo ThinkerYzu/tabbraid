@@ -259,6 +259,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js scripts.fetch_failed", "save"),
     ("prelude.js frameStates", "nodes"),
     ("bridge.js crossFrameLoads", "nodes"),
+    // (task 06cc7) the documents a page gone back to still keeps for its frames: of frames this load of
+    // it does not have, or of lazy ones not loaded yet, which load their src in a restored page
+    ("bridge.js keptFrames", "rebuild"),
     // Registries of the windows, which making each window again fills again: their realms and native
     // interfaces, animation event prototypes, histories, storage, screen and report windows,
     // external objects and scheduler globals.
@@ -785,6 +788,8 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     ("bridge.js foreignAncestor", "save"),
     // (task 7b897) whether the document came with Cache-Control: no-store
     ("bridge.js documentNoStore", "save"),
+    // (task 06cc7) an about:srcdoc document's text when its element's attribute has another
+    ("bridge.js documentSource", "save"),
 ];
 
 /// The most frame windows an image may have (task 5da5c).

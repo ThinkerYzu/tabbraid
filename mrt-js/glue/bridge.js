@@ -7516,19 +7516,23 @@
   // as [submitted value, state] by the element's key (mrt_js.cpp StateKeyOf).
   //
   // The browser's own controls' are with them, as controlKeeps makes them, with `disabled` when script
-  // changed that attribute, by keys that start with "=" (AddStateKey; GAPS B473). So are those of each
-  // frame of this runtime, as {url, controls} by its element's key: given to the first document the
-  // element loads, if it has that URL, when the page is gone back to; a reload of the page loads its
-  // frames anew (nsDocShell::MaybeHandleSubframeHistory, IsLoadingFromSessionHistory).
+  // changed that attribute, by keys that start with "=" (AddStateKey; GAPS B473). So is the document
+  // of each frame of this runtime, by its element's key, as {url, referrer, controls} and its text if
+  // it is an about:srcdoc one: when the page is gone back to, the element's first load is that
+  // document, not its src (loadAttributeFrame; GAPS B496); a reload of the page loads its frames anew
+  // (nsDocShell::MaybeHandleSubframeHistory, IsLoadingFromSessionHistory).
   //
   // A frame that runs in another runtime is there as {remote: the driver's id for it} only (GAPS B495):
-  // the driver asks that runtime for its states and keeps them, so that no other site's process has
-  // them, and frameOpen names the id for the runtime that gets them (remoteStatesFor).
+  // the driver keeps its URL and asks that runtime for its states, so that no other site's process has
+  // them, and frameOpen names the id for the document to open again.
   //
   // A frame's document sent with Cache-Control: no-store keeps nothing of its own controls, but those
   // of the frames in it (nsDocShell::ShouldDiscardLayoutState; the driver sees to the runtime's first
   // document).
   let documentNoStore = false;
+  // the text of this frame's about:srcdoc document when its element's attribute has another one or none:
+  // after a Back to a page that had changed it; else null
+  let documentSource = null;
   const packValue = v => {
     if (v === null || typeof v === "string") return v;
     if (implementsInterface(v, "FormData")) return { entries: v._list.map(([name, value]) => [name, packValue(value)]) };
@@ -7557,8 +7561,12 @@
       if (tag === "iframe" || tag === "frame") {
         const win = frameWindowOf(el), remote = crossFrameOf.get(el);
         if (remote !== undefined) state = { remote };
-        else if (win && !crossOriginWindowsHeld.has(win)) state = jsonParse(win.__mrt.windowStates());
-        if (state && state.controls && !objectKeys(state.controls).length) state = null;
+        else if (win && !crossOriginWindowsHeld.has(win) && win.__mrt.holdsDocument()) {
+          state = jsonParse(win.__mrt.windowStates());
+          if (isSrcdocURL(state.url)) state.srcdoc ??= readAttribute(el, "srcdoc") ?? "";
+          // (a blob: URL ends with the page that made it)
+          else if (!/^(https?|data):|^about:blank([?#]|$)/i.test(state.url)) state = null;
+        }
       } else if (!documentNoStore) {
         if (controlKeeps[tag]) state = controlKeeps[tag][0](el, flags);
         if (flags & KEYED_DISABLED_CHANGED) state = objectAssign(state || {}, { disabled: hasAttribute(el, "disabled") });
@@ -7567,40 +7575,52 @@
     }
     return out;
   };
-  // this window's document's URL and its states, as JSON: another window's __mrt is asked for them
-  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, controls: controlStates() });
-  // The states for the document that frame element `el` is about to load from `url`, or undefined: those
-  // its document had before a reload of the frame, else those kept with this document. As the JSON of
-  // {controls, traversed: this document was gone back to}.
-  const reloadedFrames = new WeakMap();
+  // this window's document's URL, referrer and states, as JSON: another window's __mrt is asked for them
+  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, referrer: documentReferrer, controls: controlStates(), srcdoc: documentSource ?? undefined });
+  // whether a document was loaded into this frame's window: false at its initial about:blank, also while
+  // its src loads or waits, or when that failed
+  if (!isWorker) global.__mrt.holdsDocument = () => loadGeneration > 0;
+  const isSrcdocURL = url => /^about:srcdoc([?#]|$)/i.test(url);
+  // the text `html` of the document `el` loads at `url`, as its window's documentSource
+  const frameSource = (el, html, url) => (isSrcdocURL(url) && html !== readAttribute(el, "srcdoc") ? html : null);
+  // The documents this document's frames had when it was left, by their elements' keys, until each
+  // element's first load; null when this document was not gone back to.
   let keptFrames = null;
-  function frameStatesFor(el, url) {
+  function keptFrameOf(el) {
     const key = keptFrames && formControlNative(16, el);
-    const reloaded = reloadedFrames.get(el), kept = reloaded || (key ? keptFrames[key] : undefined);
-    reloadedFrames.delete(el);
-    if (key) delete keptFrames[key];
-    return kept && kept.url === url ? jsonStringify({ controls: kept.controls, traversed: !reloaded }) : undefined;
+    return key ? keptFrames[key] : undefined;
   }
-  // The same for a document that is about to load in another runtime: the driver's id of the frame
-  // whose states it kept, or undefined.
-  function remoteStatesFor(el) {
-    const key = keptFrames && formControlNative(16, el), kept = key ? keptFrames[key] : undefined;
-    reloadedFrames.delete(el);
+  function dropKeptFrame(el) {
+    const key = keptFrames && formControlNative(16, el);
     if (key) delete keptFrames[key];
-    return kept ? kept.remote : undefined;
+  }
+  // The states for the document that frame element `el` is about to load from `url`, or undefined: those
+  // its document had before a reload of the frame, or those of the kept document it loads again. As the
+  // JSON of {controls, traversed: this document was gone back to}.
+  const reloadedFrames = new WeakMap();
+  function frameStatesFor(el, url) {
+    const kept = reloadedFrames.get(el);
+    reloadedFrames.delete(el);
+    return kept && kept.url === url ? jsonStringify({ controls: kept.controls, traversed: !!kept.traversed }) : undefined;
   }
   if (!isWorker) {
     global.__mrt.frameStatesFor = frameStatesFor;
     global.__mrt.keepFrameStates = (el, states) => { reloadedFrames.set(el, jsonParse(states)); };
+    global.__mrt.hasKeptFrame = el => keptFrameOf(el) !== undefined;
+    global.__mrt.dropKeptFrame = dropKeptFrame;
+    global.__mrt.frameSource = frameSource;
   }
   // `states`: what controlStates gave for this window's document when it was left. The C++ layer calls
   // the hooks when an element with a key can be given its state.
   const keepStates = (states, withFrames) => {
     formControlNative(10);
     const kept = objectAssign({ __proto__: null }, states);
-    if (withFrames) {
-      keptFrames = { __proto__: null };
-      for (const key of objectKeys(kept)) if (key.startsWith("=frame>")) keptFrames[key] = kept[key];
+    // (moved, not copied: what stays here for the page's life keeps it from being saved as a checkpoint)
+    if (withFrames) keptFrames = { __proto__: null };
+    for (const key of objectKeys(kept)) {
+      if (!key.startsWith("=frame>")) continue;
+      if (withFrames) keptFrames[key] = kept[key];
+      delete kept[key];
     }
     global.__mrt.nativeRestored = (el, key) => {
       const state = kept[key], tag = reflectApply(elementLocalName, el, []);
@@ -7619,8 +7639,10 @@
     };
   };
   // (`traversed`: a frame runtime's document, whose page was gone back to)
-  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.controls)
+  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.controls) {
     keepStates(env.navigation.controls, env.navigation.type === 2 || !!env.navigation.traversed);
+    delete env.navigation.controls;
+  }
 
   // ---- text tracks: the cue classes and tracks as data (dom/media/webvtt); nothing plays ----
 
@@ -9945,7 +9967,7 @@
         return report("console", "warn", ["navigation is not supported:", nav.frame]);
       if (nav.reload) {
         parentMrt.keepFrameStates(el, global.__mrt.windowStates());
-        parentMrt.loadFrame(el, blank ? "" : srcdoc ? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
+        parentMrt.loadFrame(el, blank ? "" : srcdoc ? documentSource ?? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
           parentMrt.blockOnload("frame " + nav.frame), { reload: true });
         return;
       }
@@ -16070,10 +16092,12 @@
     },
     // a frame's window after its document changed (prelude.js's loadFrame): the document's URL
     // (about:srcdoc, or the src resolved against the parent's), and readyState back to loading
-    // (`noStore`: its response had Cache-Control: no-store)
-    frameNavigated(url, referrer = "", noStore = false) {
+    // (`noStore`: its response had Cache-Control: no-store; `source`: an about:srcdoc document's text
+    // that is not its element's attribute, else null)
+    frameNavigated(url, referrer = "", noStore = false, source = null) {
       documentReferrer = referrer;
       documentNoStore = noStore;
+      documentSource = source;
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
       pageURL = new URL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
@@ -16496,22 +16520,7 @@
         // process (SPEC decision 19); of another site: a runtime of its own
         const site = siteOf(abs);
         if (site !== null && site === siteOf(shared.rootURL)) openSameSiteFrame(el, abs, unblock, sent, answered);
-        else {
-          // its size comes from this window's next layout, in the refresh tick (nsSubDocumentFrame's
-          // reflow sends a remote frame its dimensions, BrowserParent::UpdateDimensions); its load
-          // starts now, as Firefox's does at insertion
-          const time = performance.now(), load = crossFrameLoads.get(el);
-          share("refresh", () => null).opens.push(() => {
-            // the element loaded another document, or left its document, before this one opened: it
-            // never runs (B249)
-            if (crossFrameLoads.get(el) !== load || !el.isConnected) { unblock(); return; }
-            // (the expanded ad pilot, task f07c5: a hidden or 1 x 1 frame out of view waits in
-            // prelude.js's scheduler instead, and the parent's load no longer waits for it)
-            // (the scripted policy, task 85de4, decides here too, with the frame's geometry)
-            if ((global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) && global.__mrt.frameHiddenHold(el, abs)) { unblock(); return; }
-            openCrossOriginFrame(el, abs, unblock, time, sent, answered);
-          });
-        }
+        else queueCrossOriginOpen(el, abs, unblock, sent, answered);
         return;
       }
       const load = crossFrameLoads.get(el);
@@ -16548,6 +16557,59 @@
     if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock);
     else loadFrameDocument(el, html, url, unblock);
   };
+  // The document of a frame of another site, opened in a runtime of its own at the next refresh tick.
+  //
+  // Its size comes from this window's next layout, in the refresh tick (nsSubDocumentFrame's reflow
+  // sends a remote frame its dimensions, BrowserParent::UpdateDimensions); its load starts now, as
+  // Firefox's does at insertion. `kept`: for a document kept by the driver (loadAttributeFrame), what
+  // to do when the frame is held instead, and when the driver has none.
+  function queueCrossOriginOpen(el, abs, unblock, sent, answered, kept) {
+    const time = performance.now(), load = crossFrameLoads.get(el);
+    share("refresh", () => null).opens.push(() => {
+      // the element loaded another document, or left its document, before this one opened: it
+      // never runs (B249)
+      if (crossFrameLoads.get(el) !== load || !el.isConnected) { unblock(); return; }
+      // (the expanded ad pilot, task f07c5: a hidden or 1 x 1 frame out of view waits in
+      // prelude.js's scheduler instead, and the parent's load no longer waits for it)
+      // (the scripted policy, task 85de4, decides here too, with the frame's geometry)
+      if ((global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) && global.__mrt.frameHiddenHold(el, abs)) {
+        if (kept) kept.held();
+        unblock();
+        return;
+      }
+      openCrossOriginFrame(el, abs, unblock, time, sent, answered, kept);
+    });
+  }
+  // A frame element's load from its attributes (prelude.js's startFrameNavigation): the document the
+  // frame had when this document was left, if it was gone back to, else the attributes' `html` or `url`.
+  //
+  // Gecko's child session history entry (nsDocShell::MaybeHandleSubframeHistory, GAPS B496), for the
+  // element's first load only: a src set by a script before it, or another navigation of the frame,
+  // drops the kept document (dropKeptFrame). It is asked for with the referrer it had.
+  global.__mrt.loadAttributeFrame = (el, html, url, unblock) => {
+    const kept = keptFrameOf(el);
+    if (kept === undefined) { global.__mrt.loadFrame(el, html, url, unblock); return; }
+    const key = formControlNative(16, el);
+    dropKeptFrame(el);
+    if (kept.remote !== undefined) {
+      // (this window knows the document only by the driver's id: the URL given is the attribute's, for
+      // the frame policies)
+      frameSubmission(el);
+      replaceCrossOriginFrame(el);
+      let abs = "about:blank";
+      try { if (html === null) abs = resolve(url, pageURL.href); } catch (e) {}
+      queueCrossOriginOpen(el, abs, unblock, { states: kept.remote }, () => {}, {
+        held: () => { keptFrames[key] = kept; },
+        missing: () => { global.__mrt.loadFrame(el, html, url, unblock); },
+      });
+      return;
+    }
+    reloadedFrames.set(el, { url: kept.url, controls: kept.controls, traversed: true });
+    const srcdoc = isSrcdocURL(kept.url), fetched = /^https?:/i.test(kept.url), referrer = kept.referrer || "";
+    global.__mrt.loadFrame(el, srcdoc ? kept.srcdoc : /^about:/i.test(kept.url) ? "" : null, kept.url, unblock,
+      fetched ? { method: "GET", body: null, headers: [], user: false, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
+        referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : undefined);
+  };
   // Whether a response's Cache-Control has no-store (nsHttpResponseHead::NoStore)
   function hasNoStore(headers) {
     return (headers || []).some(([name, value]) => name.toLowerCase() === "cache-control" &&
@@ -16567,7 +16629,7 @@
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
-    win.__mrt.frameNavigated(url, referrer, noStore);
+    win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url));
     win.__mrt.runDocument(() => {
       el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
@@ -17323,7 +17385,7 @@
       for (const el of [...crossFrames.values()]) replaceCrossOriginFrame(el);
     },
   });
-  function openCrossOriginFrame(el, url, unblock, time, sent, answered) {
+  function openCrossOriginFrame(el, url, unblock, time, sent, answered, kept) {
     const { width, height } = frameSize(el);
     // the driver could not fetch its document (Firefox would show an error page; GAPS B57), or
     // Firefox did not load it (tracking protection refused it): the frame keeps its initial
@@ -17338,8 +17400,8 @@
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
-    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined,
-      states: remoteStatesFor(el) }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
+    if (kept && r.missing) { kept.missing(); return; }
     if (r.loaded === false) { unblock(); return; }
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);

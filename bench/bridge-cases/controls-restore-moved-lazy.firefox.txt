@@ -1,0 +1,6 @@
+0: first: moved-frame.html?first, d
+0: lazy: moved-frame.html?lazy1, d
+0: last: moved-frame.html?last, d
+1: first: moved-frame.html?first, set 0 first
+1: lazy: moved-frame.html?lazy1, set 0 lazy
+1: last: moved-frame.html?last, set 0 last

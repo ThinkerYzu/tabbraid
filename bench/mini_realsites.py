@@ -2669,9 +2669,18 @@ class Frames:
             kind = req["op"]
             self.unsupported_ops[kind] = self.unsupported_ops.get(kind, 0) + 1
             return {"err": f"NO_FIREFOX=1: {kind} needs the HTTP viewer (VIEWER_HTTP) or the Firefox bridge"}
+        kept = None
         with self.serving:
             if parent.done:
                 return {"ok": {"loaded": False}}
+            if req.get("states") is not None:
+                # (GAPS B496) the page was gone back to, and names a frame it had then: the document that
+                # frame had is loaded, whose URL the page does not get
+                kept = parent.kept_frames.pop(req["states"], None) if isinstance(req["states"], int) else None
+                if kept is None:
+                    return {"ok": {"missing": True}}
+                req = dict(req, url=kept["url"], initiator={"origin": req.get("origin") or parent.origin, "referrer": kept["referrer"],
+                           "referrerPolicy": "unsafe-url" if kept["referrer"] else "no-referrer", "metaReferrer": ""})
             fid = self.next_frame
             self.next_frame += 1
             self.frame_parent[fid] = parent
@@ -2685,17 +2694,17 @@ class Frames:
         # up to 30 s, and the page's thread waited for each document; the bridge's waits are not
         # page time, so its clock stopped). Its load (or the end of its runtime) unblocks the
         # embedder's load as before; a document that cannot be shown does with "gone".
-        thread = threading.Thread(target=self.start_standalone, args=(parent, req, fid, site, ancestor, w, h), name=f"frame{fid}", daemon=True)
+        thread = threading.Thread(target=self.start_standalone, args=(parent, req, fid, site, ancestor, w, h, kept), name=f"frame{fid}", daemon=True)
         self.threads.append(thread)
         thread.start()
         return {"ok": {"id": fid}}
 
-    def start_standalone(self, parent, req, fid, site, ancestor, w, h):
+    def start_standalone(self, parent, req, fid, site, ancestor, w, h, kept):
         """The frame thread of open_standalone's frame `fid` (_start_standalone). One that runs out
         of descriptors (EMFILE or ENFILE: its request log, the site lookup, an API process) before
         its runtime is registered ends as "gone", so that its embedder's load is not held (B365)."""
         try:
-            self._start_standalone(parent, req, fid, site, ancestor, w, h)
+            self._start_standalone(parent, req, fid, site, ancestor, w, h, kept)
         except OSError as e:
             if e.errno not in (errno.EMFILE, errno.ENFILE):
                 raise
@@ -2707,12 +2716,12 @@ class Frames:
             if self.viewer and not registered:
                 self.viewer.wake()
 
-    def _start_standalone(self, parent, req, fid, site, ancestor, w, h):
+    def _start_standalone(self, parent, req, fid, site, ancestor, w, h, kept):
         """open_standalone's frame `fid` of `parent`, on the frame's thread: its document fetched, its
         realsite started and served (serve_frame). Without a document to show (the fetch failed, or
         a type the runtime does not show in a frame) the embedder gets "gone", which unblocks its
         load; the frame keeps no runtime. A frame closed (frameClose) or a parent ended meanwhile
-        is not started."""
+        is not started. `kept`: what kept_frames has of the document, when the page was gone back to."""
         def gone():
             with self.serving:
                 if not parent.done and self.frame_parent.get(fid) is parent:
@@ -2750,9 +2759,7 @@ class Frames:
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
         rt.no_store = no_store(doc["ok"].get("headers"))
-        # the states of the frame that was here when the page was left, if this is its document again
-        with self.serving:
-            kept = parent.kept_frames.pop(req["states"], None) if isinstance(req.get("states"), int) else None
+        # (a redirect can lead to another document than the one the states are from)
         if kept and kept["url"] == url:
             rt.navigation.update(controls=kept["controls"], traversed=True)
             rt.kept_frames = dict(kept["frames"])
@@ -3329,12 +3336,13 @@ class Frames:
             return {**first[2], **ask[2]}
 
     def kept_frames(self, owner, controls, answers):
-        """The states to keep of the frames that `controls`, the states of runtime `owner`'s document,
-        names by id: {id: {url, controls, frames: the same for the frames in it}}.
+        """What to keep of the frames that `controls`, the states of runtime `owner`'s document, names by
+        id: {id: {url, referrer, controls, frames: the same for the frames in it}}.
 
         A runtime is untrusted: only a frame it embeds counts, and an answer only for a URL of the
-        origin that runtime has. The states stay here: a page's runtime gets ids, never the values of
-        another site's controls (SPEC decision 15)."""
+        origin that runtime has; without one, the frame's document is kept as it was opened, with no
+        states. All this stays here: a page's runtime gets ids, never the URL of another site's frame or
+        the values of its controls (SPEC decision 15)."""
         kept = {}
         for key, state in (controls.items() if isinstance(controls, dict) else ()):
             if not key.startswith("=frame>") or not isinstance(state, dict):
@@ -3347,12 +3355,14 @@ class Frames:
                 continue
             with self.serving:
                 host = self.frame_host.get(fid) if self.frame_parent.get(fid) is owner else None
-            answer = answers.get(fid)
-            if host is None or answer is None or document_global(str(answer.get("url") or ""), [])[0] != host.origin:
+            if host is None:
                 continue
+            answer = answers.get(fid)
+            if answer is None or document_global(str(answer.get("url") or ""), [])[0] != host.origin:
+                answer = {"url": host.url}
             own = kept_controls(answer.get("controls"), host.no_store)
-            if own:
-                kept[fid] = {"url": answer["url"], "controls": own, "frames": self.kept_frames(host, own, answers)}
+            kept[fid] = {"url": answer["url"], "referrer": (host.navigation or {}).get("referrer") or "", "controls": own,
+                         "frames": self.kept_frames(host, own, answers)}
         return kept
 
     def take_messages(self, rt):

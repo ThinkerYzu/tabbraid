@@ -1,0 +1,109 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-moved</title>
+<!-- B496 (task 06cc7): the frames of a page that had other documents than their src when the page was
+     left, over two Backs to it and a reload. Firefox loads the document each frame of the markup had
+     at a Back, and its src at a reload. The page is on localhost. Driven as
+     controls-restore-native.html. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+const F = "controls-restore-moved-frame.html", FAR = "http://127.0.0.1:@PAGE_PORT@/" + F, PORT = "http://localhost:@OTHER_PORT@/" + F;
+const loads = {};
+document.addEventListener("load", e => { if (e.target.localName === "iframe") loads[e.target.id] = (loads[e.target.id] || 0) + 1; }, true);
+</script>
+<iframe id="stays" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="src" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="location" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="replace" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="fragment" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="push" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="named" name="named" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="noStore" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="nosrc"></iframe>
+<iframe id="blank" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="srcdoc" srcdoc="<!doctype html><input id=t value=first>"></iframe>
+<iframe id="toSrcdoc" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="fromSrcdoc" srcdoc="<!doctype html><input id=t value=first>"></iframe>
+<iframe id="script" src="javascript:'<!doctype html><input id=t value=first>'"></iframe>
+<iframe id="toData" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="nearFar" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="farNear" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-moved-frame.html?0"></iframe>
+<iframe id="farFar" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-moved-frame.html?0"></iframe>
+<iframe id="nearPort" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="portFar" src="http://localhost:@OTHER_PORT@/controls-restore-moved-frame.html?0"></iframe>
+<iframe id="outer" src="controls-restore-moved-outer.html?0"></iframe>
+<iframe id="farOuter" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-moved-outer.html?0"></iframe>
+<iframe id="outerMoved" src="controls-restore-moved-frame.html?0"></iframe>
+<iframe id="atParse" src="controls-restore-moved-frame.html?0"></iframe>
+<script>
+// a script that gives a frame its source as the page is parsed, each time
+document.getElementById("atParse").src = F + "?parse" + load;
+</script>
+<iframe id="after" src="controls-restore-moved-frame.html?0"></iframe>
+<a id="link" target="named" href="controls-restore-moved-frame.html?1">x</a>
+<script>
+const $ = id => document.getElementById(id);
+const shortened = url => url.replace(/^http:\/\/([^:/]*):\d+\/(controls-restore-)?/, (all, host) => `${host} `);
+const ask = (win, data) => new Promise(done => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = e => done(e.data);
+  win.postMessage(data, "*", [port2]);
+  setTimeout(() => done(["no answer"]), 3000);
+});
+// a document without the frames' script: read and set here
+const plain = d => d && !d.querySelector("script");
+const all = async (what, value) => {
+  for (const f of document.querySelectorAll("iframe")) {
+    let d = null;
+    try { d = f.contentDocument; } catch (e) {}
+    let got;
+    if (plain(d)) {
+      const t = d.getElementById("t");
+      if (what === "set" && t) t.value = `${value} ${f.id}`;
+      got = [`${shortened(d.URL)}, ${t ? t.value : "no control"}`];
+    } else got = await ask(f.contentWindow, { what, value: `${value} ${f.id}` });
+    if (what === "show") for (const line of got) log(`${f.id}: ${line}, loads ${loads[f.id]}`);
+  }
+};
+const moved = (id, how) => new Promise(done => { $(id).addEventListener("load", done, { once: true }); how($(id)); });
+const dataURL = "data:text/html,<!doctype html><input id=t value=data><script>onmessage = e => { if (e.data.what === 'set') t.value = e.data.value; e.ports[0].postMessage(['data, ' + t.value]); }<\/script>";
+const move = async () => {
+  await moved("src", f => { f.src = F + "?1"; });
+  await moved("location", f => { f.contentWindow.location.href = F + "?1"; });
+  await moved("replace", f => { f.contentWindow.location.replace(F + "?1"); });
+  $("fragment").contentWindow.location.hash = "there";
+  $("push").contentWindow.history.pushState(null, "", F + "?pushed");
+  await moved("named", () => { $("link").click(); });
+  await moved("noStore", f => { f.src = F + "?nostore"; });
+  await moved("nosrc", f => { f.contentWindow.location.href = F + "?1"; });
+  await moved("blank", f => { f.src = "about:blank"; });
+  await moved("srcdoc", f => { f.srcdoc = "<!doctype html><input id=t value=second>"; });
+  await moved("toSrcdoc", f => { f.srcdoc = "<!doctype html><input id=t value=second>"; });
+  await moved("fromSrcdoc", f => { f.contentWindow.location.href = F + "?1"; });
+  await moved("toData", f => { f.src = dataURL; });
+  await moved("nearFar", f => { f.src = FAR + "?1"; });
+  await moved("farNear", f => { f.src = F + "?1"; });
+  await moved("farFar", f => { f.src = FAR + "?1"; });
+  await moved("nearPort", f => { f.src = PORT + "?1"; });
+  await moved("portFar", f => { f.src = FAR + "?1"; });
+  for (const id of ["outer", "farOuter"]) await ask($(id).contentWindow, { what: "move" });
+  await moved("outerMoved", f => { f.src = "controls-restore-moved-outer.html?1"; });
+  await ask($("outerMoved").contentWindow, { what: "move" });
+  await moved("after", f => { f.src = F + "?1"; });
+};
+addEventListener("load", () => setTimeout(async () => {
+  if (load === 0) {
+      await move();
+  }
+  await all("show", "");
+  // (a script that gives a frame its source after the page's load)
+  if (load === 1) await moved("after", f => { f.src = F + "?2"; });
+  await all("set", `set ${load}`);
+  if (load < 2) location.href = "controls-restore-away.html";
+  else if (load === 2) location.reload();
+  else window.__log = lines;
+}, 200));
+</script>

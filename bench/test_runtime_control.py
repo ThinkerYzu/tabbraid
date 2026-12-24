@@ -2441,6 +2441,29 @@ class Injected(Actions):
         """A no-store page's frames get their controls' values back, the page itself does not."""
         self.assertEqual(self.restored_log("controls-restore-nostore-page.html"), firefox_log("controls-restore-nostore-page"))
 
+    def test_moved_frames_restored(self):
+        """After Back a page's frames have the documents they had, not their src: frames moved by script,
+        a link or themselves, to and from srcdoc, data:, other sites and ports, and those in them. A
+        reload loads the src (GAPS B496)."""
+        self.assertEqual(self.restored_log("controls-restore-moved.html"), firefox_log("controls-restore-moved"))
+
+    def test_moved_lazy_frame_restored(self):
+        """The same for a lazy frame, which loads its document when it comes near."""
+        self.assertEqual(self.restored_log("controls-restore-moved-lazy.html"), firefox_log("controls-restore-moved-lazy"))
+
+    def test_moved_frame_beside_a_removed_one(self):
+        """A frame of the markup that script removed is there again after Back, with its src."""
+        self.assertEqual(self.restored_log("controls-restore-moved-removed.html"), firefox_log("controls-restore-moved-removed"))
+
+    def test_moved_frame_before_a_removal(self):
+        self.assertEqual(self.restored_log("controls-restore-moved-removed-late.html"), firefox_log("controls-restore-moved-removed-late"))
+
+    def test_written_frames_after_back(self):
+        """A frame script wrote with document.open() loads its src again. Not as Firefox, which loads the
+        embedding page into it: its history entry has the URL document.open() gave the document."""
+        self.assertEqual(self.restored_log("controls-restore-moved-written.html").splitlines()[-2:],
+                         ["1: written: about:blank, no control", "1: writtenOver: moved-frame.html?0, d"])
+
     def test_busy_frame_does_not_hold_a_navigation(self):
         """A frame of another site whose script runs is not waited for as the page is left: it gets
         nothing back then, and its values again once it answers."""

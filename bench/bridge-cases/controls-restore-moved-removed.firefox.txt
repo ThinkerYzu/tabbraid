@@ -1,0 +1,5 @@
+0: first: moved-frame.html?first, d
+0: last: moved-frame.html?last1, d
+1: first: moved-frame.html?first, set 0 first
+1: removed: moved-frame.html?removed, d
+1: last: moved-frame.html?last1, set 0 last

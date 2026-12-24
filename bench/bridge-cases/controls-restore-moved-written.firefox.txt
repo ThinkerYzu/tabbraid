@@ -1,0 +1,4 @@
+0: written: moved-written.html, written
+0: writtenOver: moved-written.html, written
+1: written: moved-written.html, no control
+1: writtenOver: moved-written.html, no control

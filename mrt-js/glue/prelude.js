@@ -3539,10 +3539,17 @@
   // nor for a removed or empty src.
   // A frame that loads blocks its parent document's load event from now until its own load (the
   // frame's docshell blocks it when its load starts, nsDocShell); loadFrame is handed the unblocking.
+  // The task loads the document a frame had when the page was left, if there is one (bridge.js's
+  // loadAttributeFrame); a later navigation of the attributes or of the frame's window drops that one.
   function startFrameNavigation(el, nav, trigger, base) {
     const initial = trigger === "insert";
     // (bridge.js) a form's submission still loading in it ends now, not when this load starts
     if (!initial && nav.kind !== "none") global.__mrt.frameSubmission(el);
+    // (the page was gone back to: the frame loads the document it had, whatever its attributes say)
+    if (initial && nav.kind !== "srcdoc" && nav.kind !== "url" && global.__mrt.hasKeptFrame(el)) {
+      global.__mrt.queueTask(frameLoadTask(el, "", "about:blank", global.__mrt.blockOnload("frame")));
+      return;
+    }
     if (nav.kind === "srcdoc" || nav.kind === "url") {
       const unblock = global.__mrt.blockOnload(nav.label);
       const html = nav.kind === "srcdoc" ? nav.html : null;
@@ -3566,7 +3573,7 @@
   // A frame's load, started in a task. (task 9f3f1: a maker whose scope capture.js savedTask knows,
   // kind "frameLoad"; saved when its parent's load has fired, so its unblocking does nothing)
   const frameLoadTask = (frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock) => () =>
-    global.__mrt.loadFrame(frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock);
+    global.__mrt.loadAttributeFrame(frameTaskElement, frameTaskHTML, frameTaskURL, frameTaskUnblock);
 
   // Each frame element's scheduling state in this window, from its insertion until its removal:
   // `started`, whether a navigation started since the insertion (a deferred one then starts as an
@@ -3719,6 +3726,7 @@
   const frameURL = (src, base) => new URL(global.__mrt.documentSpec(src, base || frameBaseURL()), base || frameBaseURL()).href;
   // The one scheduling point for a frame element's attribute navigations (see above).
   function scheduleFrameNavigation(el, trigger) {
+    if (trigger === "attribute") global.__mrt.dropKeptFrame(el);
     let state = frameStates.get(el);
     if (trigger === "insert" || !state) {
       if (state) dropPendingFrame(el, state);
@@ -3779,6 +3787,7 @@
   // reload: a pending navigation of its attributes is dropped, not started (nsDocShell::InternalLoad's
   // StopLazyLoading(TriggerLoad::No), before its same-document navigations too)
   function frameWindowNavigates(el) {
+    global.__mrt.dropKeptFrame(el);
     const state = frameStates.get(el);
     if (state && state.pending && isPolicyReason(state.reason)) logFramePolicy("drop", el, { reason: state.reason, cond: state.cond, rule: state.rule, by: "navigated" });
     dropPendingFrame(el, state);
@@ -3786,6 +3795,7 @@
   // (bridge.js's frameRemoved) the frame left this window's document: its pending navigation goes
   // with it (UnbindFromTree's LazyLoadingElementUnbindFromTree); an insertion decides again
   function frameDetached(el) {
+    global.__mrt.dropKeptFrame(el);
     const state = frameStates.get(el);
     if (state && state.pending && isPolicyReason(state.reason)) logFramePolicy("drop", el, { reason: state.reason, cond: state.cond, rule: state.rule, by: "removed" });
     dropPendingFrame(el, state);
@@ -3817,7 +3827,7 @@
     const doc = __mrtWindows(WINDOWS.navigate, el, html, type, url, sameOrigin);
     const win = el.contentWindow;
     if (!doc || !win) { unblock(); return; }
-    win.__mrt.frameNavigated(url, referrer, noStore);
+    win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url));
     win.__mrt.runDocument(() => {
       imageDocumentSized(doc);
       el.dispatchEvent(trustEvent(new Event("load")));
@@ -4435,6 +4445,11 @@
     frameWindowNavigates,
     loadFrame,
     frameLoadCount: () => 0,
+    // (bridge.js: the documents a page gone back to had in its frames)
+    loadAttributeFrame: (el, html, url, unblock) => global.__mrt.loadFrame(el, html, url, unblock),
+    hasKeptFrame: () => false,
+    dropKeptFrame() {},
+    frameSource: () => null,
     // a frame's window, after its document changed: its URL (bridge.js knows URLs)
     frameNavigated(url) {},
     // the resize steps reached this window (__mrtRefresh): Gecko's resize event, at the window

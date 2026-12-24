@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-moved-lazy</title>
+<!-- B496 (task 06cc7): a page with a lazy frame, over a Back to it. Driven as controls-restore-native.html. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+if (self === top) sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+const $ = id => document.getElementById(id), F = "controls-restore-moved-frame.html";
+const moved = (id, how) => new Promise(done => { $(id).addEventListener("load", done, { once: true }); how($(id)); });
+</script>
+<iframe id="first" src="controls-restore-moved-frame.html?first"></iframe>
+<div style="height: 9000px"></div>
+<iframe id="lazy" loading="lazy" src="controls-restore-moved-frame.html?lazy"></iframe>
+<iframe id="last" src="controls-restore-moved-frame.html?last"></iframe>
+<script>
+const show = () => { for (const f of document.querySelectorAll("iframe")) {
+  const d = f.contentDocument, t = d.getElementById("t");
+  log(`${f.id}: ${d.URL.replace(/^http.*\/controls-restore-/, "")}, ${t ? t.value : "no control"}`);
+} };
+if (self === top) addEventListener("load", () => setTimeout(async () => {
+  if (load === 0) { await moved("lazy", f => { f.scrollIntoView(); }); await moved("lazy", f => { f.src = F + "?lazy1"; }); }
+  // (Back scrolls to where the page was: the frame loads then)
+  if (load === 1) { $("lazy").scrollIntoView(); while (!$("lazy").contentDocument.getElementById("t")) await new Promise(r => setTimeout(r, 50)); }
+  show();
+  for (const f of document.querySelectorAll("iframe")) if (f.contentDocument.getElementById("t")) f.contentDocument.getElementById("t").value = `set ${load} ${f.id}`;
+  if (load < 1) location.href = "controls-restore-away.html"; else window.__log = lines;
+}, 100));
+</script>

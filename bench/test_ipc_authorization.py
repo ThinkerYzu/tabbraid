@@ -274,23 +274,49 @@ class Authorization(unittest.TestCase):
         f = self.frames
         answers = {1: {"url": "http://b.test/x", "controls": {"=input:>d0>": {"value": "b"}, "=frame>0": {"remote": 2}}},
                    2: {"url": "http://c.test/x", "controls": {"=input:>d0>": {"value": "c"}}}}
-        b = {"url": "http://b.test/x", "controls": answers[1]["controls"], "frames": {}}
+        self.b.navigation = {"referrer": "http://a.test/"}
+        self.b.url = "http://b.test/opened"
+        b = {"url": "http://b.test/x", "referrer": "http://a.test/", "controls": answers[1]["controls"], "frames": {}}
         kept = lambda owner, *ids: f.kept_frames(owner, {f"=frame>{i}": {"remote": fid} for i, fid in enumerate(ids)}, answers)
         self.assertEqual(kept(self.page, 1), {1: b})            # (frame 2 is the page's, not B's)
         self.assertEqual(kept(self.c, 1, 2), {})
         self.assertEqual(kept(self.page, "1", None, 9, [1]), {})
         self.assertEqual(f.kept_frames(self.page, {"=frame>0": {"url": "http://a.test/", "controls": {"=frame>0": {"remote": 1}}}}, answers), {1: b})
         f.frame_parent[2] = self.b
-        self.assertEqual(kept(self.page, 1)[1]["frames"], {2: {"url": "http://c.test/x", "controls": answers[2]["controls"], "frames": {}}})
+        self.assertEqual(kept(self.page, 1)[1]["frames"], {2: {"url": "http://c.test/x", "referrer": "", "controls": answers[2]["controls"], "frames": {}}})
         self.b.no_store = True
         self.assertEqual(list(kept(self.page, 1)[1]["controls"]), ["=frame>0"])
+        # without a good answer, the document as it was opened, with no states (B496)
+        opened = {1: {"url": "http://b.test/opened", "referrer": "http://a.test/", "controls": {}, "frames": {}}}
         answers[1]["url"] = "http://c.test/x"
-        self.assertEqual(kept(self.page, 1), {})
+        self.assertEqual(kept(self.page, 1), opened)
+        del answers[1]
+        self.assertEqual(kept(self.page, 1), opened)
         # an answer counts for the last question only, and for the runtime that gives it
         f.controls_ask = (7, 0.0, {})
         for ask in (6, 7):
             f.handle(self.b, {"op": "frameControls", "ask": ask, "states": {"url": str(ask)}, "frame": 2})
         self.assertEqual(f.controls_ask[2], {1: {"url": "7"}})
+
+    def test_kept_frame_documents(self):
+        # a page gone back to names a frame it had (B496): the driver opens the URL it kept for it, once,
+        # and only what is the page's own
+        f, opened = self.frames, []
+        f.viewer = object()
+        f.start_standalone = lambda parent, req, fid, site, ancestor, w, h, kept: opened.append((req, kept))
+        kept = {"url": "http://c.test/secret", "referrer": "http://a.test/p", "controls": {}, "frames": {}}
+        self.page.kept_frames = {5: kept}
+        ask = lambda rt, states: f.open_standalone(rt, {"op": "frameOpen", "url": "http://b.test/src", "origin": rt.origin, "states": states})
+        for rt, states in ((self.b, 5), (self.page, 6), (self.page, "5"), (self.page, [5])):
+            self.assertEqual(ask(rt, states), {"ok": {"missing": True}})
+        reply = ask(self.page, 5)
+        self.assertEqual(list(reply["ok"]), ["id"])
+        self.assertEqual(ask(self.page, 5), {"ok": {"missing": True}})
+        for thread in f.threads:
+            thread.join()
+        (req, got), = opened
+        self.assertIs(got, kept)
+        self.assertEqual((req["url"], req["initiator"]["referrer"], req["initiator"]["origin"]), ("http://c.test/secret", "http://a.test/p", "http://a.test"))
 
     def test_restored_contexts(self):
         # a checkpoint's manifest names each context's runtime; a restore gives each its own again,
