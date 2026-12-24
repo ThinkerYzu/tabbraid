@@ -390,8 +390,8 @@ fn NS_OPPOSITE_SIDE(aSide: Side) -> Side {
 
 /// `getComputedStyle(aElement, aPseudo).getPropertyValue(aPropertyName)` once style and layout are
 /// flushed: the value, or "" for a name that is not a property, a node that is not a connected
-/// element, or a pseudo-element the element does not have. `aPseudo` is the parsed pseudo-element
-/// argument (None for the element itself).
+/// element of the flat tree, or a pseudo-element the element does not have. `aPseudo` is the parsed
+/// pseudo-element argument (None for the element itself).
 ///
 /// Gecko: nsComputedDOMStyle::GetPropertyValue(const nsACString&) and UpdateCurrentStyleSources.
 pub fn GetComputedPropertyValue(aStyleDom: &StyleDom, aElement: NodeId, aPseudo: Option<mrt_style::style::selector_parser::PseudoElement>, aPropertyName: &str) -> String {
@@ -413,6 +413,10 @@ impl nsComputedDOMStyle {
         // We don't return styles for disconnected elements anymore, so don't go
         // through the trouble of flushing or what not.
         if dom.node(aElement).kind != mrt_style::mrt_dom::Kind::Element || !aStyleDom.tree.is_connected(aElement) {
+            return None;
+        }
+        // DoGetComputedStyleNoFlush: nor for elements outside the flat tree
+        if !dom.in_flat_tree(aElement) {
             return None;
         }
         if let Some(pseudo) = aPseudo {

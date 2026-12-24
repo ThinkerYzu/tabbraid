@@ -1748,6 +1748,40 @@ impl Dom {
         }
     }
 
+    /// Whether `node` is in a document's flattened tree (Gecko: nsComputedDOMStyle.cpp `IsInFlatTree`):
+    /// not a host's child that no slot takes, a slot's fallback content while the slot has nodes, a
+    /// node in one of these, or a detached node.
+    pub fn in_flat_tree(&self, node: NodeId) -> bool {
+        let mut n = node;
+        while self.node(n).kind != Kind::Document {
+            let parent = self.flattened_parent(n);
+            if parent == NONE || self.has_ua_shadow_tree(parent) {
+                return false;
+            }
+            n = parent;
+        }
+        true
+    }
+
+    /// Whether Gecko gives the element a shadow tree of its own without a slot, which leaves its
+    /// children out of the flattened tree: a video, an audio, a textarea and an input that shows a text
+    /// or date field. The runtime builds no such tree. (Gecko makes a text field's with its first
+    /// frame, so an input never shown keeps its children in the tree there.)
+    fn has_ua_shadow_tree(&self, node: NodeId) -> bool {
+        let n = self.node(node);
+        if n.kind != Kind::Element || n.ns != NS_HTML {
+            return false;
+        }
+        match self.tag(node) {
+            "video" | "audio" | "textarea" => true,
+            "input" => {
+                let kind = self.attr_in(node, 0, "type").unwrap_or("").to_ascii_lowercase();
+                !matches!(kind.as_str(), "button" | "checkbox" | "color" | "file" | "hidden" | "image" | "radio" | "range" | "reset" | "submit")
+            }
+            _ => false,
+        }
+    }
+
     /// `element.getAttributeNames()`, in the element's order.
     pub fn attribute_names(&self, id: NodeId) -> Vec<Cow<'_, str>> {
         if self.node(id).kind != Kind::Element {
@@ -3366,6 +3400,7 @@ mod tests {
         // the fallback content of a slot that has assigned nodes is not in the flattened tree
         let fallback = d.node(sd).first_child;
         assert_eq!(d.flattened_parent(fallback), NONE);
+        assert!(d.in_flat_tree(t) && !d.in_flat_tree(fallback));
         assert_eq!(d.count_in_shadow_trees(Kind::Element), (4, 1));
         assert_eq!(d.count(Kind::Element), 6); // html head body div span b, and nothing inside the root
     }

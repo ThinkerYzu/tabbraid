@@ -7512,7 +7512,7 @@ onmessage = e => {{
               if (el.shadowRoot) visit(el.shadowRoot);
               if (!/^(div|b|p|input)$/.test(el.localName) || !el.id || el.id.startsWith("__mrt")) continue;
               const r = el.getBoundingClientRect();
-              out[el.id] = [r.x, r.y, r.width, r.height, r.width ? getComputedStyle(el).backgroundColor : ""].join();
+              out[el.id] = [r.x, r.y, r.width, r.height, getComputedStyle(el).backgroundColor].join();
             } };
             visit(document); return out;"""
         inside = """const find = (root, id) => root.getElementById(id) || [...root.querySelectorAll("*")].map(el => el.shadowRoot && find(el.shadowRoot, id)).find(el => el);

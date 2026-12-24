@@ -239,7 +239,7 @@ uint32_t mrt_dom_parse_typed_document(void* host, const char* src, size_t len, c
 // The JS half of the bindings, to evaluate in every frame's window: 0 prelude.js, 1 bridge.js.
 void mrt_js_set_window_script(MrtJs* js, int32_t which, const char* src, size_t len);
 // getComputedStyle (src/host.rs mrt_dom_computed_style): op 0 the value of property `name` of element
-// `id` with pseudo-element `pseudo` (flushes style and layout), op 1 the length, op 2 the name at index
+// `id` with pseudo-element `pseudo` (flushes style and layout), op 1 its length, op 10 whether it has one, op 2 the name at index
 // `name`; op 3 drains transition changes, op 4 enables transition observation, op 5 flushes its documents.
 int32_t mrt_dom_computed_style(void* host, uint32_t id, int32_t op, const char* pseudo, size_t pseudo_len, const char* name,
                                size_t name_len, const char** out, size_t* out_len);

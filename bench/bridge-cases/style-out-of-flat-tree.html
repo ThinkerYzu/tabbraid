@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>style-out-of-flat-tree</title>
+<!-- B499 (task 22faa): getComputedStyle of an element outside the flat tree is empty strings, as for a
+     detached one (Gecko's nsComputedDOMStyle.cpp IsInFlatTree): a shadow host's child that no slot takes,
+     what is in one, and a slot's fallback content while the slot has nodes. An element without a box that
+     is in the flat tree keeps its values. -->
+<style>
+  body { margin: 8px; --own: 5px; }
+  b, i, u { background: rgb(200, 0, 0); width: 30px; }
+  b::before, i::before { content: "x"; color: rgb(0, 0, 200); }
+  .none { display: none; } .contents { display: contents; }
+</style>
+<div id="named"><b id="taken" slot="s"><i id="in-taken">t</i></b><b id="untaken"><i id="in-untaken">u</i></b><b id="wrong" slot="nowhere"></b></div>
+<div id="plain"><b id="light">l<i id="in-light"></i></b></div>
+<div id="manual"><b id="m1"></b><b id="m2"></b></div>
+<div id="outer"><b id="through"></b></div>
+<div id="hidden" class="none"><b id="hidden-taken" slot="s"></b><b id="hidden-untaken"></b></div>
+<div id="box-contents" class="contents"><b id="contents-child"></b></div>
+<slot id="no-shadow"><b id="in-slot"></b></slot>
+<div id="closed"><b id="closed-taken" slot="s"></b><b id="closed-untaken"></b></div>
+<div id="nest-host"><div id="inner-host"><b id="inner-light" slot="s"></b></div></div>
+<div id="late"><b id="late-child"><i id="late-in"></i></b></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const attach = (host, html, init) => { const r = host.attachShadow({ mode: "open", ...init }); r.innerHTML = html; return r; };
+const PROPS = ["background-color", "display", "width", "height", "margin", "--own"];
+const show = (what, el) => {
+  const s = getComputedStyle(el), b = getComputedStyle(el, "::before");
+  log(`${what}: ${JSON.stringify(PROPS.map(p => s.getPropertyValue(p)))} before ${JSON.stringify([b.content, b.color])}`
+    + ` ${JSON.stringify([s.backgroundColor, s.cssText])} ${s.length > 200} ${typeof s[0]}`);
+};
+const ids = (...list) => { for (const id of list) show(id, $(id)); };
+const RULES = "<style>b, i { background: rgb(0, 200, 0) }</style>";
+
+const named = attach($("named"), RULES + '<slot name="s"><b id="fallback"><i id="in-fallback"></i></b></slot><slot name="empty"><b id="kept"></b></slot>');
+attach($("plain"), "<p>no slot</p>");
+const manual = attach($("manual"), "<slot></slot>", { slotAssignment: "manual" });
+const outer = attach($("outer"), '<div id="mid"><slot></slot></div>');
+attach($("hidden"), '<slot name="s"></slot>');
+const closed = attach($("closed"), '<slot name="s"><b id="closed-fallback"></b></slot>', { mode: "closed" });
+attach($("nest-host"), "");
+attach($("inner-host"), '<slot name="s"></slot>');
+
+ids("taken", "in-taken", "untaken", "in-untaken", "wrong", "light", "in-light", "m1", "m2", "through",
+  "hidden", "hidden-taken", "hidden-untaken", "box-contents", "contents-child", "in-slot",
+  "closed-taken", "closed-untaken", "nest-host", "inner-host", "inner-light");
+for (const id of ["fallback", "in-fallback", "kept"]) show(id, named.getElementById(id));
+show("closed-fallback", closed.getElementById("closed-fallback"));
+show("the slot", named.querySelector("slot"));
+show("mid", outer.getElementById("mid"));
+
+// ---- the same declaration follows the element in and out of the flat tree ----
+const live = getComputedStyle($("untaken")), under = getComputedStyle($("in-untaken")), fallback = getComputedStyle(named.getElementById("fallback"));
+const now = what => log(`${what}: ${JSON.stringify([live, under, fallback].map(s => s.backgroundColor + " " + s.width))}`);
+now("before");
+$("untaken").slot = "s"; now("takes the slot");
+$("taken").slot = ""; now("alone in it");
+$("untaken").slot = ""; now("the slot is empty");
+$("taken").slot = "s"; now("the other is back");
+$("taken").remove(); now("it is removed");
+const slot = document.createElement("slot"); named.append(slot); now("a default slot");
+slot.remove(); now("and without it");
+$("plain").append($("untaken")); now("in another host");
+document.body.append($("untaken")); now("in the body");
+manual.querySelector("slot").assign($("m2")); ids("m1", "m2");
+manual.querySelector("slot").assign(); ids("m2");
+const wrap = outer.getElementById("mid");
+attach(wrap, ""); ids("through"); show("mid", wrap);
+ids("late-child", "late-in");
+attach($("late"), ""); ids("late-child", "late-in");
+
+// ---- animations give no value there either ----
+const moving = (what, el) => {
+  const a = el.animate([{ opacity: 0.25, color: "rgb(1, 2, 3)" }, { opacity: 0.75, color: "rgb(1, 2, 3)" }], 1000);
+  a.pause(); a.currentTime = 500;
+  const s = getComputedStyle(el); log(`${what}: ${JSON.stringify([s.opacity, s.color])}`);
+  a.cancel(); log(`${what}, canceled: ${JSON.stringify([getComputedStyle(el).opacity])}`);
+};
+moving("animated in the body", $("untaken"));
+moving("animated, no slot", $("light"));
+moving("animated in one", $("in-light"));
+moving("animated, detached", document.createElement("b"));
+
+// ---- elements to which Firefox gives a shadow tree of its own ----
+for (const kind of ["video", "audio", "textarea", "select", "button", "progress", "details", "object", "canvas", "img", "input",
+  ...["text", "search", "password", "email", "tel", "url", "number", "date", "time", "datetime-local", "month", "week", "other",
+    "checkbox", "radio", "button", "submit", "reset", "image", "file", "range", "color", "hidden"].map(t => "input " + t)]) {
+  const [tag, type] = kind.split(" "), e = document.createElement(tag), child = document.createElement("b");
+  if (type) e.type = type;
+  child.append(document.createElement("i")); e.append(child); document.body.append(e);
+  log(`in ${kind}: ${JSON.stringify([getComputedStyle(child).width, getComputedStyle(child.firstChild).width])}`);
+}
+log("done");
+</script>

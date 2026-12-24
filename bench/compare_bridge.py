@@ -255,6 +255,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 focus(), blur() and activeElement with a shadow root that delegates focus, ElementInternals.shadowRoot
   part-rules    ::part() rules (GAPS B476): names, states and pseudo-elements, :host::part(), exportparts through
                 nested trees, the cascade's order, and restyles when a part, an export, a host or a sheet changes
+  style-out-of-flat-tree  getComputedStyle outside the flat tree (GAPS B499): a host's child in no slot, a slot's
+                unused fallback content, what is in them, as slots come and go, animated, and the children of
+                elements Firefox gives a shadow tree of its own (video, textarea, text and date inputs)
   reaction-order  custom element reactions when innerHTML and its neighbours (outerHTML, insertAdjacentHTML,
                 setHTMLUnsafe, replaceChildren, textContent) replace custom elements (GAPS B465): the callbacks'
                 order, the tree each one sees, and the mutation records

@@ -1132,6 +1132,12 @@ impl Host {
         value
     }
 
+    /// Whether `getComputedStyle(node)` has a style to read: an element in the flat tree of a document
+    /// with a layout. Nothing is flushed.
+    fn has_computed_style(&self, node: NodeId) -> bool {
+        valid(self, node) && self.dom.node(node).kind == Kind::Element && self.layout_document(node).is_some() && self.dom.in_flat_tree(node)
+    }
+
     /// An SVG element's geometry for script (`svg_geometry`), style and layout flushed first; "" when its
     /// document has no layout.
     fn svg_geometry(&mut self, node: NodeId, text: Option<(usize, usize)>) -> String {
@@ -4061,7 +4067,7 @@ extern "C" fn mrt_dom_attr_names(h: *mut c_void, id: u32, out: *mut *const c_cha
 /// `getComputedStyle`'s declaration (prelude.js): op 0 the value of the property `name` of element
 /// `id` with pseudo-element `pseudo` ("" for none; Gecko's parse: `::before`, `:before`, `::after`,
 /// `:after`, `::marker`; any other gives an empty style); op 1 `length`; op 2 the name at index
-/// `name` (`item`). Returns 1.
+/// `name` (`item`); op 10 "1" when element `id` has a style to read (`has_computed_style`). Returns 1.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_computed_style(
     h: *mut c_void,
@@ -4150,7 +4156,9 @@ extern "C" fn mrt_dom_computed_style(
             for doc in docs { h.flush_document(doc); }
             String::new()
         }
-        1 => names.len().to_string(),
+        // (Gecko's nsComputedDOMStyle::Length: 0 without a style. The names stay: IndexedGetter)
+        1 => if h.has_computed_style(id) { names.len().to_string() } else { "0".into() },
+        10 => if h.has_computed_style(id) { "1".into() } else { String::new() },
         2 => name.parse::<usize>().ok().and_then(|i| names.get(i)).map(|n| n.to_string()).unwrap_or_default(),
         _ => String::new(),
     };

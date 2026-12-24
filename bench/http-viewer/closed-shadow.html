@@ -20,7 +20,7 @@ document.addEventListener('click',e=>log('CLICK '+e.target.id+' '+(e.composedPat
 // (the page itself must still not reach them)
 const hidden=()=>['made','late','parsed'].every(id=>$(id).shadowRoot===null)&&$('slotted').assignedSlot===null;
 function shown(){
- const out={hidden:hidden()}, box=el=>{const r=el.getBoundingClientRect(), s=el.ownerDocument.defaultView.getComputedStyle(el);out[el.id]=[r.x,r.y,r.width,r.height,r.width?s.backgroundColor:""].join();};
+ const out={hidden:hidden()}, box=el=>{const r=el.getBoundingClientRect(), s=el.ownerDocument.defaultView.getComputedStyle(el);out[el.id]=[r.x,r.y,r.width,r.height,s.backgroundColor].join();};
  for(const root of [document,...roots])for(const el of root.querySelectorAll('div[id],b[id],p[id],input[id]'))box(el);
  document.body.dataset.shown=JSON.stringify(out);
 }

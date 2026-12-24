@@ -61,7 +61,7 @@ static std::optional<std::string> StyleOp(int op, const std::string& css, const 
   return std::string(out, len);
 }
 enum { STYLE_GET, STYLE_PRIORITY, STYLE_SET, STYLE_REMOVE, STYLE_TEXT, STYLE_LENGTH, STYLE_ITEM };
-enum { COMPUTED_VALUE, COMPUTED_LENGTH, COMPUTED_ITEM };
+enum { COMPUTED_VALUE, COMPUTED_LENGTH, COMPUTED_ITEM, COMPUTED_HAS_STYLE = 10 };
 
 static std::string InlineCss(uint32_t el) {
   std::optional<std::string> v = NodeAttr(el, "style");
@@ -120,7 +120,11 @@ static bool DeclGet(JSContext* cx, JS::HandleObject decl, JS::HandleString name,
         if (JS_IsExceptionPending(cx)) return false;
         rval.setNull();
       }
-      if (rval.isString()) return true;
+      if (rval.isString()) {
+        // (an element detached or outside the flat tree has no style, animated or not)
+        if (ComputedOp(COMPUTED_HAS_STYLE, DeclElement(decl), std::string(), std::string()).empty()) rval.set(JS_GetEmptyStringValue(cx));
+        return true;
+      }
       std::string n, pseudo;
       JS::RootedValue p(cx, js::GetProxyReservedSlot(decl, DS_PSEUDO));
       if (!UTF8Of(cx, name, n) || !ArgUTF8(cx, p, pseudo)) return false;
@@ -258,7 +262,7 @@ static bool DeclLength(JSContext* cx, JS::HandleObject decl, uint32_t* n) {
       return true;
     }
     case DK_COMPUTED:
-      s = ComputedOp(COMPUTED_LENGTH, 0, std::string(), std::string());
+      s = ComputedOp(COMPUTED_LENGTH, DeclElement(decl), std::string(), std::string());
       break;
     case DK_INLINE:
       s = StyleOp(STYLE_LENGTH, InlineCss(DeclElement(decl)), std::string()).value_or("0");
@@ -302,6 +306,13 @@ class DeclarationHandler : public js::ForwardingProxyHandler {
   // The supported index `index`'s value, else undefined.
   static bool Indexed(JSContext* cx, JS::HandleObject proxy, uint32_t index, JS::MutableHandleValue v) {
     v.setUndefined();
+    if (DeclKindOf(proxy) == DK_COMPUTED) {
+      // nsComputedDOMStyle::IndexedGetter gives a property's name whatever the length, which is 0
+      // without a style
+      if (!DeclItem(cx, proxy, index, v)) return false;
+      if (v.isString() && JS_GetStringLength(v.toString()) == 0) v.setUndefined();
+      return true;
+    }
     uint32_t n;
     if (!DeclLength(cx, proxy, &n)) return false;
     return index >= n || DeclItem(cx, proxy, index, v);
