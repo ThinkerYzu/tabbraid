@@ -288,22 +288,26 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 inline clamp (heights, scroll heights, baselines), fixed and max heights, a nested block, and
                 a -webkit-box's orient, flex, pack, direction, ordinal group and inline children
 
+Each case has its own servers, ports, profile copies and logs, so --jobs cases run at once, and so can two
+runs of this script. A case file NAME.in is served as NAME with the ports filled in: @PAGE_PORT@,
+@OTHER_PORT@, @WS_PORT@ and @WS2_PORT@ (Ports).
+
 usage (from a Firefox source tree):
-  FIREFOX_BIN=.../firefox xvfb-run -a ./mach python /path/to/bench/compare_bridge.py [CASE ...]
+  FIREFOX_BIN=.../firefox xvfb-run -a ./mach python /path/to/bench/compare_bridge.py [--jobs N] [--logs DIR] [CASE ...]
 Prints each case's diff (a line count when the logs agree) and exits 1 if any differs; with API_PROCESS, a case the
 runtime ran without a bridge tab says so, and one that made a tab names the request that needed it.
 """
-import difflib, json, os, shutil, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures, difflib, json, os, re, shutil, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PORT = 8766
-# another origin of the same site (sframes; 8767 and 8768 are taken on this machine)
-SECOND_PORT = 8771
-# bench/ws_echo.py, for the websocket case
-WS_PORT = 8772
-# a second one: another origin of the site that takes POSTs (form-target)
-SECOND_WS_PORT = 8773
 CASES = os.path.join(HERE, "bridge-cases")
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+import run_tests
+
+# The ports of a case's own servers, which the kernel picks: `page` serves the case, `other` the same
+# files as another origin of the site (sframes), `ws` is bench/ws_echo.py (websocket, DOC_CASES) and
+# `ws2` a second one, another origin of the site that takes POSTs (form-target).
+Ports = collections.namedtuple("Ports", "page other ws ws2")
 
 
 def lines(text, tag):
@@ -314,8 +318,8 @@ def lines(text, tag):
 
 
 # what some cases are loaded with after their path: a fragment, which the document keeps (location,
-# GAPS D71); the port of the second server (sframes)
-URL_SUFFIXES = {"form-target": f"?ws2={SECOND_WS_PORT}", "character-sets": f"?other={SECOND_PORT}", "location": "#inbox", "sframes": f"?other={SECOND_PORT}", "frame-self-navigation": f"?other={SECOND_PORT}", "xsite": f"?other={SECOND_PORT}", "rejection-frames": f"?other={SECOND_PORT}", "frame-top-walk": f"?other={SECOND_PORT}", "websocket": f"?ws={WS_PORT}", "worker-apis": f"?ws={WS_PORT}", "bridge-recovery": f"?ws={WS_PORT}", "cookie": f"?ws={WS_PORT}", "fetch": f"?ws={WS_PORT}", "fetch-bytes": f"?ws={WS_PORT}", "images-api": f"?ws={WS_PORT}", "images-formats": f"?ws={WS_PORT}", "storage-edges": f"?other={SECOND_PORT}", "fetch-xframe": f"?ws={WS_PORT}", "webgl-native": f"?other={SECOND_PORT}", "cross-compartment-events": f"?other={SECOND_PORT}"}
+# GAPS D71); the ports of the other servers, as {other}, {ws} and {ws2}
+URL_SUFFIXES = {"form-target": "?ws2={ws2}", "character-sets": "?other={other}", "location": "#inbox", "sframes": "?other={other}", "frame-self-navigation": "?other={other}", "xsite": "?other={other}", "rejection-frames": "?other={other}", "frame-top-walk": "?other={other}", "websocket": "?ws={ws}", "worker-apis": "?ws={ws}", "bridge-recovery": "?ws={ws}", "cookie": "?ws={ws}", "fetch": "?ws={ws}", "fetch-bytes": "?ws={ws}", "images-api": "?ws={ws}", "images-formats": "?ws={ws}", "storage-edges": "?other={other}", "fetch-xframe": "?ws={ws}", "webgl-native": "?other={other}", "cross-compartment-events": "?other={other}"}
 
 
 # a case whose document needs response headers: served by ws_echo.py's /doc/ with <case>.html.headers
@@ -327,25 +331,25 @@ DOC_CASES = ("beacon-body", "form-target", "form-double-submit", "form-data", "f
 CASE_HOSTS = {"permissions-profile": "b.a.localhost"}
 
 # permissions-profile's profile, for both sides (REALSITES_PROFILE): moz_perms rows (origin, type,
-# action, expireType, expireTime) and user.js preferences. Firefox's schema 13.
+# action, expireType, expireTime; {page} is the port) and user.js preferences. Firefox's schema 13.
 PERMISSIONS_PROFILE = {
     "perms": [
-        (f"http://b.a.localhost:{PORT}", "microphone", 3, 0, 0),            # "Always Ask": granted
-        (f"http://b.a.localhost:{PORT}", "camera", 2, 1, 1000),             # expired: the parent's
-        (f"http://a.localhost:{PORT}", "camera", 3, 0, 0),
-        (f"http://a.localhost:{PORT}", "desktop-notification", 1, 0, 0),
-        (f"http://a.localhost:{PORT}", "persistent-storage", 1, 0, 0),
-        (f"http://a.localhost:{PORT}", "midi", 1, 0, 0),
-        (f"http://b.a.localhost:{PORT}", "midi-sysex", 2, 0, 0),
-        (f"http://a.localhost:{PORT + 1}", "loopback-network", 2, 0, 0),   # another port
-        (f"https://a.localhost:{PORT}", "local-network", 2, 0, 0),         # another scheme
+        ("http://b.a.localhost:{page}", "microphone", 3, 0, 0),            # "Always Ask": granted
+        ("http://b.a.localhost:{page}", "camera", 2, 1, 1000),             # expired: the parent's
+        ("http://a.localhost:{page}", "camera", 3, 0, 0),
+        ("http://a.localhost:{page}", "desktop-notification", 1, 0, 0),
+        ("http://a.localhost:{page}", "persistent-storage", 1, 0, 0),
+        ("http://a.localhost:{page}", "midi", 1, 0, 0),
+        ("http://b.a.localhost:{page}", "midi-sysex", 2, 0, 0),
+        ("http://a.localhost:1", "loopback-network", 2, 0, 0),   # another port
+        ("https://a.localhost:{page}", "local-network", 2, 0, 0),         # another scheme
     ],
     "prefs": {"permissions.default.geo": 2, "permissions.default.screen-wake-lock": 2,
               "permissions.default.microphone": 2, "permissions.default.local-network": 2},
 }
 
 
-def make_profile(spec, path):
+def make_profile(spec, path, ports):
     import sqlite3
     os.makedirs(path)
     db = sqlite3.connect(os.path.join(path, "permissions.sqlite"))
@@ -353,7 +357,8 @@ def make_profile(spec, path):
         CREATE TABLE moz_hosts ( id INTEGER PRIMARY KEY,host TEXT,type TEXT,permission INTEGER,expireType INTEGER,expireTime INTEGER,modificationTime INTEGER,isInBrowserElement INTEGER);
         CREATE TABLE moz_origin_interactions ( origin TEXT PRIMARY KEY,lastInteractionTime INTEGER);
         PRAGMA user_version = 13;""")
-    db.executemany("INSERT INTO moz_perms (origin, type, permission, expireType, expireTime, modificationTime) VALUES (?, ?, ?, ?, ?, 0)", spec["perms"])
+    db.executemany("INSERT INTO moz_perms (origin, type, permission, expireType, expireTime, modificationTime) VALUES (?, ?, ?, ?, ?, 0)",
+                   [(origin.format(**ports._asdict()), *rest) for origin, *rest in spec["perms"]])
     db.commit()
     db.close()
     with open(os.path.join(path, "user.js"), "w") as f:
@@ -372,14 +377,16 @@ CASE_ENVS = {"class-strings": {"MISSING_LOG": "0"}, "form-target": {"API_PROCESS
 CASE_SEEDS = ("idb-profile",)
 
 
-def seed_profile(case, path):
+def seed_profile(case, path, ports, env):
     os.makedirs(path + ".empty")
     probe = path + ".probe.js"
     open(probe, "w").write("return window.wrappedJSObject.__log ? Array.from(window.wrappedJSObject.__log) : null;")
-    out = subprocess.run([sys.executable, os.path.join(HERE, "firefox_probe.py"), case + "-seed", f"http://localhost:{PORT}/{case}-seed.html", probe],
-                         env=dict(os.environ, STEPS="2", EVERY="4", SAVE_PROFILE=path, REALSITES_PROFILE=path + ".empty"), capture_output=True, text=True)
+    out = subprocess.run([*run_tests.NO_FSYNC, sys.executable, os.path.join(HERE, "firefox_probe.py"), case + "-seed", f"http://localhost:{ports.page}/{case}-seed.html", probe],
+                         cwd=os.path.dirname(path),
+                         env=dict(env, STEPS="2", EVERY="4", SAVE_PROFILE=path, REALSITES_PROFILE=path + ".empty"), capture_output=True, text=True)
     if not os.path.isdir(path) or "seeded" not in out.stdout:
-        sys.exit(f"{case}: the seed page did not finish in Firefox:\n{out.stdout}{out.stderr[-2000:]}")
+        raise RuntimeError(f"the seed page did not finish in Firefox:\n{out.stdout}{out.stderr[-2000:]}")
+
 
 # how long a case with input runs in the runtime (INTERACTIVE_S), when 8 s is not enough
 INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
@@ -387,22 +394,65 @@ INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
 PROBE_EVERY = {"media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20", "beacon-body": "12", "form-encoding": "15", "form-values": "12"}
 
 
-def run(case, tmp):
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def site(tmp):
+    """The cases' files, as links; <name>.in is the file <name> with the case's ports to fill in"""
+    root = os.path.join(tmp, "site")
+    shutil.copytree(CASES, root, copy_function=os.symlink)
+    return root
+
+
+def fill_ports(root, ports):
+    for name in os.listdir(root):
+        if name.endswith(".in"):
+            text = open(os.path.join(root, name)).read()
+            for key, port in ports._asdict().items():
+                text = text.replace(f"@{key.upper()}_PORT@", str(port))
+            open(os.path.join(root, name[:-3]), "w").write(text)
+
+
+def start_servers(root, servers):
+    """Start the case's four servers on `root`, adding each process to `servers`; returns their ports"""
+    page = [sys.executable, "-u", "-m", "http.server", "0", "-d", root]
+    echo = [sys.executable, "-u", os.path.join(HERE, "ws_echo.py"), "0", root]
+    for command in (page, page, echo, echo):
+        servers.append(subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True))
+    # (each prints a line with its port once it listens)
+    return Ports(*(int(re.search(r"port (\d+)", s.stdout.readline())[1]) for s in servers))
+
+
+def run(case, tmp, ports):
     """The case's log in Firefox and in the mini runtime (None when one wrote none). A case with
     <case>.actions.json gets that input (input_actions.py): in Firefox's tab after load, and in the
-    bridge tab of an interactive run (INTERACTIVE_S seconds) for the runtime."""
+    bridge tab of an interactive run (INTERACTIVE_S seconds) for the runtime.
+
+    Everything a side writes is in `tmp`: Firefox's copy of the profile (Marionette makes one for each
+    start) through TMPDIR, gecko.log through the current folder, the runtime's logs through MINI_DIR."""
     host = CASE_HOSTS.get(case, "localhost")
-    url = (f"http://localhost:{WS_PORT}/doc/{case}.html" if case in DOC_CASES else f"http://{host}:{PORT}/{case}.html") + URL_SUFFIXES.get(case, "")
+    url = (f"http://localhost:{ports.ws}/doc/{case}.html" if case in DOC_CASES else f"http://{host}:{ports.page}/{case}.html") + URL_SUFFIXES.get(case, "").format(**ports._asdict())
+    work = os.path.join(tmp, "tmp")
+    os.makedirs(work)
+    logs = os.path.join(tmp, "logs")
+    # Marionette's port: firefox_probe.py and mini_realsites.py run one after the other
+    env = dict(os.environ, TMPDIR=work, MARIONETTE_PORT=str(free_port()), **{run_tests.MARK: tmp})
+    for key in ("FIREFOX_BIN", "REALSITES_PROFILE", "REALSITE_BIN", "API_BIN"):  # (paths, and the current folder changes)
+        if env.get(key):
+            env[key] = os.path.abspath(env[key])
     # one copy for each side: Firefox writes to its profile
     profile, mini_profile = {}, {}
     if case in CASE_PROFILES:
         profile = dict(REALSITES_PROFILE=os.path.join(tmp, "profile-firefox"))
         mini_profile = dict(REALSITES_PROFILE=os.path.join(tmp, "profile-mini"))
         for side in (profile, mini_profile):
-            make_profile(CASE_PROFILES[case], side["REALSITES_PROFILE"])
+            make_profile(CASE_PROFILES[case], side["REALSITES_PROFILE"], ports)
     if case in CASE_SEEDS:
         seeded = os.path.join(tmp, "profile-seeded")
-        seed_profile(case, seeded)
+        seed_profile(case, seeded, ports, env)
         profile = dict(REALSITES_PROFILE=os.path.join(tmp, "profile-firefox"))
         mini_profile = dict(REALSITES_PROFILE=os.path.join(tmp, "profile-mini"))
         for side in (profile, mini_profile):
@@ -411,11 +461,13 @@ def run(case, tmp):
     with_input = dict(INPUT_ACTIONS=actions) if os.path.exists(actions) else {}
     probe = os.path.join(tmp, "probe.js")
     open(probe, "w").write("const l = window.wrappedJSObject.__log; return l ? 'CASELOG ' + JSON.stringify(Array.from(l)) : null;")
-    out = subprocess.run([sys.executable, os.path.join(HERE, "firefox_probe.py"), case, url, probe],
-                         env=dict(os.environ, STEPS="2", EVERY=PROBE_EVERY.get(case, "6"), **with_input, **profile), capture_output=True, text=True).stdout
+    probe_log = os.path.join(tmp, "firefox.log")
+    with open(probe_log, "w") as log:
+        subprocess.run([*run_tests.NO_FSYNC, sys.executable, os.path.join(HERE, "firefox_probe.py"), case, url, probe], cwd=tmp,
+                       env=dict(env, STEPS="2", EVERY=PROBE_EVERY.get(case, "6"), **with_input, **profile), stdout=log, stderr=log)
     # firefox_probe.py prints "<seconds> <JSON of what the probe returned>"; the last log wins
     firefox = None
-    for line in out.splitlines():
+    for line in open(probe_log, errors="replace"):
         try:
             value = json.loads(line.split(" ", 1)[1])
         except (IndexError, ValueError):
@@ -423,12 +475,16 @@ def run(case, tmp):
         if isinstance(value, str) and value.startswith("CASELOG "):
             firefox = json.loads(value[len("CASELOG "):])
     after = os.path.join(tmp, "after.js")
-    open(after, "w").write('(function(){ console.log("CASELOG " + JSON.stringify(window.__log)); })();')
-    subprocess.run([sys.executable, os.path.join(HERE, "mini_realsites.py")], capture_output=True,
-                   env=dict(os.environ, **mini_profile, EXTRA_SITES=json.dumps({case: url}), ONLY=case, MINI_OUT=os.path.join(tmp, "mini.json"),
-                            MRT_EVAL_AFTER=after, REALSITE_ARGS="--console", WALL_LIMIT="300", **CASE_ENVS.get(case, {}),
-                            **(dict(with_input, INTERACTIVE="1", INTERACTIVE_S=INTERACTIVE_SECONDS.get(case, "8")) if with_input else {})))
-    mini = lines(open(os.path.join(HERE, "realsites-mini", case + ".log"), errors="replace").read(), "CASELOG ")
+    open(after, "w").write('(function(){ console.log("CASELOG " + JSON.stringify(window.__log || null)); })();')
+    with open(os.path.join(tmp, "mini.log"), "w") as log:
+        subprocess.run([*run_tests.NO_FSYNC, sys.executable, os.path.join(HERE, "mini_realsites.py")], cwd=tmp, stdout=log, stderr=log,
+                       env=dict(env, **mini_profile, EXTRA_SITES=json.dumps({case: url}), ONLY=case, MINI_OUT=os.path.join(tmp, "mini.json"),
+                                MINI_DIR=logs, MRT_CONSOLE_DIR=os.path.join(tmp, "console"), MRT_EVAL_AFTER=after, REALSITE_ARGS="--console", WALL_LIMIT="300", **CASE_ENVS.get(case, {}),
+                                **(dict(with_input, INTERACTIVE="1", INTERACTIVE_S=INTERACTIVE_SECONDS.get(case, "8")) if with_input else {})))
+    try:
+        mini = lines(open(os.path.join(logs, case + ".log"), errors="replace").read(), "CASELOG ")
+    except FileNotFoundError:
+        mini = None
     # whether the runtime's side had a bridge tab (with API_PROCESS, a run may need none)
     try:
         tab = json.load(open(os.path.join(tmp, "mini.json")))[case].get("bridge_tab")
@@ -437,42 +493,80 @@ def run(case, tmp):
     return firefox, mini, tab
 
 
-def main():
-    # a page named *-child.html is loaded by a case (a frame's src), and *-seed.html makes a case's
-    # profile (CASE_SEEDS): not cases; controls-restore needs a driver that reloads (test_runtime_control.py)
-    cases = sys.argv[1:] or sorted(f[:-5] for f in os.listdir(CASES) if f.endswith(".html") and not f.endswith(("-child.html", "-seed.html")) and not f.startswith("controls-restore"))
-    server = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "-d", CASES],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    # the same cases on another port: another origin of the same site (sframes, SPEC decision 19)
-    second = subprocess.Popen([sys.executable, "-m", "http.server", str(SECOND_PORT), "-d", CASES],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    ws = subprocess.Popen([sys.executable, os.path.join(HERE, "ws_echo.py"), str(WS_PORT)],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    ws2 = subprocess.Popen([sys.executable, os.path.join(HERE, "ws_echo.py"), str(SECOND_WS_PORT)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    failed = 0
+def compare(case, keep, folders):
+    """Run a case with servers and a folder of its own: (whether the sides are the same, what to print).
+    The logs of a case that is not the same go to `keep`/<case>."""
+    tmp = tempfile.mkdtemp(prefix="cb-")
+    folders.add(tmp)
+    servers = []
+    same = False
     try:
-        for case in cases:
-            tmp = tempfile.mkdtemp(prefix="compare_bridge")
-            try:
-                firefox, mini, tab = run(case, tmp)
-            finally:
-                shutil.rmtree(tmp, ignore_errors=True)
-            if firefox is None or mini is None:
-                print(f"{case}: no log from", "firefox" if firefox is None else "the mini runtime")
-                failed += 1
-                continue
+        root = site(tmp)
+        ports = start_servers(root, servers)
+        fill_ports(root, ports)
+        firefox, mini, tab = run(case, tmp, ports)
+        if firefox is None or mini is None:
+            text = f"{case}: no log from " + " and ".join(name for name, log in (("firefox", firefox), ("the mini runtime", mini)) if log is None)
+        else:
             diff = list(difflib.unified_diff(firefox, mini, "firefox", "mini", lineterm=""))
             made = (tab or {}).get("made")
             note = "" if made in (None, "at start") else " (no bridge tab)" if made is False else f" (a bridge tab made for {tab['by'].get('op')})"
-            print(f"{case}{note}:", "\n".join(diff) if diff else f"{len(firefox)} lines, the same on both sides")
-            failed += bool(diff)
+            text = f"{case}{note}: " + ("\n".join(diff) if diff else f"{len(firefox)} lines, the same on both sides")
+            same = not diff
+    except Exception as e:
+        text = f"{case}: {type(e).__name__}: {e}"
     finally:
-        server.kill()
-        second.kill()
-        ws.kill()
-        ws2.kill()
+        run_tests.end_processes(tmp, 2)
+        for server in servers:
+            server.kill()
+            server.wait()
+            server.stdout.close()
+        if keep and not same:
+            kept = os.path.join(keep, case)
+            os.makedirs(kept, exist_ok=True)
+            for name in ("firefox.log", "mini.log", "mini.json", "gecko.log", os.path.join("logs", case + ".log")):
+                if os.path.exists(os.path.join(tmp, name)):
+                    shutil.copyfile(os.path.join(tmp, name), os.path.join(kept, "runtime.log" if name.startswith("logs") else name))
+            text += f"\n(logs: {kept})"
+        shutil.rmtree(tmp, ignore_errors=True)
+        folders.discard(tmp)
+    return same, text
+
+
+def main():
+    p = argparse.ArgumentParser(description="Compare the cases of bench/bridge-cases/ in Firefox and in the mini runtime. Two runs can go on at once.")
+    p.add_argument("cases", nargs="*", metavar="CASE")
+    p.add_argument("-j", "--jobs", type=int, default=3, help="cases at once, each with one Firefox (%(default)s)")
+    p.add_argument("--logs", metavar="DIR", help="keep the logs of a case that differs or gives none, in DIR/CASE")
+    args = p.parse_intermixed_args()
+    # a page named *-child.html or *-middle.html is loaded by a case (a frame's src), and *-seed.html makes a case's
+    # profile (CASE_SEEDS): not cases; controls-restore needs a driver that reloads (test_runtime_control.py)
+    names = {f.removesuffix(".in")[:-5] for f in os.listdir(CASES) if f.endswith((".html", ".html.in"))}
+    cases = args.cases or sorted(n for n in names if not n.endswith(("-child", "-middle", "-seed")) and not n.startswith("controls-restore"))
+    unknown = [c for c in cases if c not in names]
+    if unknown:
+        p.error("no such case: " + ", ".join(unknown))
+    run_tests.stop_on_signals()
+    failed = 0
+    folders = set()
+    with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs)) as pool:
+        waiting = [pool.submit(compare, case, args.logs and os.path.abspath(args.logs), folders) for case in cases]
+        try:
+            for future in waiting:
+                same, text = future.result()
+                print(text, flush=True)
+                failed += not same
+        except KeyboardInterrupt:
+            print("interrupted: the cases that follow have no result", flush=True)
+            for future in waiting:
+                future.cancel()
+            while not all(future.done() for future in waiting):
+                for tmp in list(folders):
+                    run_tests.end_processes(tmp, 0)
+                time.sleep(0.1)
+            return 2
     return 1 if failed else 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

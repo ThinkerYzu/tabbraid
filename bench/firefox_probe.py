@@ -12,7 +12,8 @@ usage (from a Firefox source tree, under xvfb-run like the harnesses):
   INPUT_ACTIONS=FILE (WebDriver actions done in the page a second after load, before the probes:
   input_actions.py), MARKS_OUT=FILE (memory and a screenshot at each of the actions' marks),
   SAVE_PROFILE=DIR (a copy of the profile as Firefox left it after an in-app quit: Marionette runs
-  Firefox on a clone of REALSITES_PROFILE, so this is how a page's writes are kept)
+  Firefox on a clone of REALSITES_PROFILE, so this is how a page's writes are kept),
+  MARIONETTE_PORT=N (another port than 2828, for a run beside another Firefox)
 The proxy's log is realsites-replay/SITE/probe-replay.jsonl, apart from the harnesses' logs.
 """
 import json, os, sys, time
@@ -66,7 +67,8 @@ def main():
     site, url, probe = sys.argv[1], sys.argv[2], open(sys.argv[3]).read()
     proxy = replay.start(site, "probe")
     m = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={**PREFS, **(proxy.prefs if proxy else {})},
-                   profile=os.environ.get("REALSITES_PROFILE", os.path.expanduser("~/.cache/mrt-realsites-profile")))
+                   profile=os.environ.get("REALSITES_PROFILE", os.path.expanduser("~/.cache/mrt-realsites-profile")),
+                   port=int(os.environ.get("MARIONETTE_PORT", "2828")))
     m.start_session(proxy.capabilities if proxy else None)
     try:
         m.set_context("content")

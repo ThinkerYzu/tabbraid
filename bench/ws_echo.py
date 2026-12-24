@@ -34,7 +34,7 @@ standard library, enough for the case.
   any other  HTTP 404, as the replay refuses a WebSocket (replay_addon.py); recorded in the
              WebSocket log when the query has a tag
 
-usage: python3 ws_echo.py PORT
+usage: python3 ws_echo.py PORT [DIR]   (PORT 0: a free one, printed as "port N"; DIR: instead of bench/bridge-cases)
 """
 import base64, gzip, hashlib, json, os, socketserver, struct, sys, threading, time, zlib
 from urllib.parse import parse_qs
@@ -261,4 +261,7 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 if __name__ == "__main__":
-    Server(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+    CASES = sys.argv[2] if len(sys.argv) > 2 else CASES
+    server = Server(("127.0.0.1", int(sys.argv[1])), Handler)
+    print("port", server.server_address[1], flush=True)
+    server.serve_forever()

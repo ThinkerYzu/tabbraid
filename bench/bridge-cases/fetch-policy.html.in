@@ -57,11 +57,11 @@
   // connect-src: this origin and 127.0.0.1's /h; the report-only policy refuses nothing
   await F("csp allowed", h(X, { acao: "*" }));
   await F("csp another path", `${X}/log`);
-  await F("csp another port", `http://127.0.0.1:8766/fetch.html`);
+  await F("csp another port", `http://127.0.0.1:@PAGE_PORT@/fetch.html`);
   await F("csp data:", "data:text/plain,hi");
   await F("csp no-cors", `${X}/log`, { mode: "no-cors" });
   await F("csp redirect, path not checked", h(SELF, { status: "302", loc: `${X}/log` }));
-  await F("csp redirect to another port", h(SELF, { status: "302", loc: "http://127.0.0.1:8766/fetch.html" }));
+  await F("csp redirect to another port", h(SELF, { status: "302", loc: "http://127.0.0.1:@PAGE_PORT@/fetch.html" }));
   await new Promise(done => {
     const x = new XMLHttpRequest();
     x.open("GET", `${X}/log`);

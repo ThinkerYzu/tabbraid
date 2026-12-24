@@ -1,2 +1,0 @@
-[["Content-Security-Policy", "connect-src 'self' ws://127.0.0.1:8772/echo; upgrade-insecure-requests"],
- ["Content-Security-Policy-Report-Only", "connect-src 'none'"]]

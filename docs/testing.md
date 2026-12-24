@@ -10,7 +10,16 @@ The Rust image-metadata case that reads binary files from `bench/bridge-cases/` 
 
 The viewer/API integration commands below are explicit fixture-based checks. Keep their checked-in synthetic HTML, JS, action JSON, image and media assets; they use the built-in desktop environment and generate temporary profiles and result files; override tests supply synthetic comparison recordings. Historical benchmark JSON, screenshots and traffic recordings are not inputs to those suites.
 
-Build both release binaries first, then run from this repository's root:
+Build both release binaries first, then run them from this repository's root, all in parallel or by name:
+
+```sh
+python3 tools/run_tests.py
+python3 tools/run_tests.py test_view test_http_viewer.Protocol
+```
+
+`tools/run_tests.py` gives each test a process and a temporary folder of its own, runs the checks that measure time afterwards one at a time, and runs each failed test again alone. It reports tests that failed twice, and apart from them tests that failed and then passed (unreliable, not a pass). `--browser` adds the tests that drive Firefox, `--mcp-python` names the Python for the MCP suite, and `--help` explains the rest. A new test that fails when an answer is slow belongs in its `TIMING` list.
+
+Each file also runs by itself:
 
 ```sh
 python3 tools/test_view.py

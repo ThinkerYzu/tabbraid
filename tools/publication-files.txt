@@ -54,8 +54,8 @@ bench/bridge-cases/fetch-coep-cl.html
 bench/bridge-cases/fetch-coep-cl.html.headers
 bench/bridge-cases/fetch-coep.html
 bench/bridge-cases/fetch-coep.html.headers
-bench/bridge-cases/fetch-policy.html
-bench/bridge-cases/fetch-policy.html.headers
+bench/bridge-cases/fetch-policy.html.in
+bench/bridge-cases/fetch-policy.html.headers.in
 bench/bridge-cases/fetch-xframe-child.html
 bench/bridge-cases/fetch-xframe.html
 bench/bridge-cases/fetch.html
@@ -192,7 +192,7 @@ bench/bridge-cases/web-locks.html
 bench/bridge-cases/webgl-native.html
 bench/bridge-cases/webgl.html
 bench/bridge-cases/websocket-policy.html
-bench/bridge-cases/websocket-policy.html.headers
+bench/bridge-cases/websocket-policy.html.headers.in
 bench/bridge-cases/websocket.html
 bench/bridge-cases/window-event.html
 bench/bridge-cases/window-external.html
@@ -1085,6 +1085,7 @@ tools/heap-image/mozconfig-heap-debug
 tools/heap-image/run-checks.sh
 tools/heap-image/shell_test.js
 tools/release-wheel.sh
+tools/run_tests.py
 tools/smoke-wheel.sh
 tools/wheel-notices.py
 tools/wheel-licenses/alloc-stdlib-0.2.4

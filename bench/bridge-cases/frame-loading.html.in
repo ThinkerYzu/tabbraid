@@ -3,11 +3,11 @@
      the baseline of the frame lazy-loading plan, DESIGN "Frame lazy-loading policy"). Which frame
      documents run, the initial window and document a frame has at insertion, whether a navigation
      keeps the frame's WindowProxy, and when each frame's load fires against the parent's load:
-     parser-created frames of this origin, of another origin of the site (localhost:8771, the
-     second server) and of another site (127.0.0.1:8766), srcdoc, an initial about:blank, a hidden
+     parser-created frames of this origin, of another origin of the site (localhost:@OTHER_PORT@, the
+     second server) and of another site (127.0.0.1:@PAGE_PORT@), srcdoc, an initial about:blank, a hidden
      frame whose function the parent calls at its load, loading="lazy" in and far out of the
      viewport; frames inserted by script; src set as a property and as an attribute, srcdoc set and
-     removed. The ports are compare_bridge.py's PORT and SECOND_PORT, written into the markup so the
+     removed. compare_bridge.py writes its servers' ports into the markup, so the
      parser makes these frames. A document that runs is the case's proxy for its request: each
      child posts "ran <id>".
      Lazy frames (task 07f02): far ones of each kind (URL, another site, no src, srcdoc) never load;
@@ -72,15 +72,15 @@
 })();
 </script></head><body><p>frame loading</p>
 <iframe id="p-same" src="frame-loading-child.html?id=p-same"></iframe>
-<iframe id="p-site" src="http://localhost:8771/frame-loading-child.html?id=p-site"></iframe>
-<iframe id="p-cross" src="http://127.0.0.1:8766/frame-loading-child.html?id=p-cross"></iframe>
+<iframe id="p-site" src="http://localhost:@OTHER_PORT@/frame-loading-child.html?id=p-site"></iframe>
+<iframe id="p-cross" src="http://127.0.0.1:@PAGE_PORT@/frame-loading-child.html?id=p-cross"></iframe>
 <iframe id="p-srcdoc" srcdoc="<script>parent.postMessage('ran p-srcdoc', '*')</script>"></iframe>
 <iframe id="p-blank"></iframe>
 <iframe id="p-hidden" name="hidden" style="display: none" src="frame-loading-child.html?id=p-hidden"></iframe>
 <iframe id="p-lazy-near" loading="lazy" src="frame-loading-child.html?id=p-lazy-near"></iframe>
 <div id="spacer"></div>
 <iframe id="p-lazy-far" loading="lazy" src="frame-loading-child.html?id=p-lazy-far"></iframe>
-<iframe id="p-lazy-far-cross" loading="lazy" src="http://127.0.0.1:8766/frame-loading-child.html?id=p-lazy-far-cross"></iframe>
+<iframe id="p-lazy-far-cross" loading="lazy" src="http://127.0.0.1:@PAGE_PORT@/frame-loading-child.html?id=p-lazy-far-cross"></iframe>
 <iframe id="p-lazy-far-blank" loading="lazy"></iframe>
 <iframe id="p-lazy-far-srcdoc" loading="lazy" srcdoc="<script>parent.postMessage('ran p-lazy-far-srcdoc', '*')</script>"></iframe>
 <div id="far"></div>
@@ -91,8 +91,8 @@
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   await new Promise(resolve => { window.__parsed = resolve; });
   const same = "frame-loading-child.html?id=";
-  const site = "http://localhost:8771/frame-loading-child.html?id=";
-  const cross = "http://127.0.0.1:8766/frame-loading-child.html?id=";
+  const site = "http://localhost:@OTHER_PORT@/frame-loading-child.html?id=";
+  const cross = "http://127.0.0.1:@PAGE_PORT@/frame-loading-child.html?id=";
   const loaded = f => new Promise(resolve => {
     f.addEventListener("load", () => resolve("load"), { once: true });
     sleep(3000).then(() => resolve("no load"));
