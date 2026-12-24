@@ -260,6 +260,7 @@ uint32_t mrt_dom_load_document(void* host, const uint8_t* bytes, size_t len, con
 uint32_t mrt_dom_load_response_document(void* host, const uint8_t* bytes, size_t len, const char* type, size_t type_len,
                                         const char* url, size_t url_len, bool html, bool nullOnError);
 void mrt_dom_document_charset(void* host, uint32_t doc, const char** out, size_t* len);
+void mrt_dom_encode_text(uint32_t op, const char* label, size_t label_len, const char* s, size_t s_len, const char** out, size_t* len);
 void mrt_dom_document_content_type(void* host, uint32_t doc, const char** out, size_t* len);
 // XSLT's result document: its content type (unless ct is null) and the encoding of a charset label
 void mrt_dom_set_document_info(void* host, uint32_t doc, const char* ct, size_t ct_len, const char* charset, size_t charset_len);

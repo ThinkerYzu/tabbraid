@@ -1615,6 +1615,7 @@ bench/bridge-cases/controls-restore.html
 bench/bridge-cases/face-features.html
 bench/bridge-cases/form-data.html
 bench/bridge-cases/form-double-submit.html
+bench/bridge-cases/form-encoding.html
 bench/bridge-cases/form-in-table-child.html
 bench/bridge-cases/form-in-table.html
 bench/bridge-cases/input-type-change.html

@@ -1,0 +1,125 @@
+<!doctype html>
+<!-- The encoding a form is submitted in, against release Firefox: bench/compare_bridge.py form-encoding
+     (GAPS B469). The log says what the server received, one character per byte. Forms of this UTF-8 page
+     with accept-charset, then forms of frames whose documents are in other encodings (ws_echo.py's /h). -->
+<html><head><meta charset="utf-8"><title>form-encoding</title></head><body><p>form encoding</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const body = r => {
+    const b = /boundary=(\S+)/.exec(r["content-type"] || "");
+    const s = JSON.stringify([r.method, r.query, r.body, r["content-type"]]);
+    // (bytes outside ASCII as \xNN)
+    return (b ? s.replaceAll(b[1], "BOUNDARY") : s).replace(/[^ -~]/g, c => "\\x" + c.charCodeAt(0).toString(16));
+  };
+  const answers = new Map();
+  addEventListener("message", e => { if (e.data && e.data.request && answers.has(e.data.name)) answers.get(e.data.name)(e.data.request); });
+  let n = 0;
+  const jobs = [];
+  // a form of `doc` with these attributes and controls ([name, value] or HTML), submitted into a frame of its own
+  const send = (doc, attrs, controls, go = f => f.submit()) => new Promise(resolve => {
+    const name = "out" + n++, frame = doc.createElement("iframe"), f = doc.createElement("form");
+    frame.name = name;
+    for (const [k, v] of Object.entries({ action: "/frame", method: "post", target: name, ...attrs })) if (v !== null) f.setAttribute(k, v);
+    for (const c of controls) {
+      if (typeof c === "string") { f.insertAdjacentHTML("beforeend", c); continue; }
+      const t = doc.createElement("textarea");
+      t.name = c[0]; t.value = c[1];
+      f.append(t);
+    }
+    (doc === document ? here : doc.body).append(frame, f);
+    const timer = setTimeout(() => done("nothing"), 6000);
+    const done = r => { clearTimeout(timer); answers.delete(name); frame.remove(); f.remove(); resolve(typeof r === "string" ? r : body(r)); };
+    answers.set(name, done);
+    try { go(f); } catch (e) { done("throws " + e.name); }
+  });
+  const add = (title, run) => { jobs.push(run().then(r => title + ": " + r, e => title + " failed: " + e)); };
+
+  const TEXT = "a\u00e9\u20ac\u3042\u8868\u{1f600}\n\"'*-._~!()+%& =", CHARSET = '<input type="hidden" name="_charset_" value="x">';
+  const fields = [["n\u00e9\"\n\u3042", TEXT]];
+  const LABELS = ["utf-8", "iso-8859-1", "windows-1252", "ISO-8859-2", "koi8-r", "windows-1251", "shift_jis", "euc-jp", "iso-2022-jp", "gbk", "gb18030", "big5",
+    "euc-kr", "macintosh", "x-user-defined", "utf-16", "utf-16be", "replacement", "iso-2022-kr", "utf-7", "unknown"];
+  for (const label of LABELS) add("accept-charset " + label, () => send(document, { "accept-charset": label }, [CHARSET, ...fields]));
+  for (const label of ["iso-8859-1", "shift_jis", "iso-2022-jp", "gb18030", "utf-8"]) {
+    for (const enctype of ["multipart/form-data", "text/plain"]) add(enctype + " " + label, () => send(document, { "accept-charset": label, enctype }, [CHARSET, ...fields]));
+    add("get " + label, () => send(document, { "accept-charset": label, method: "get" }, [CHARSET, ...fields]));
+  }
+  // how the attribute is read
+  for (const [title, value] of [["empty", ""], ["spaces", "  "], ["two", "koi8-r shift_jis"], ["unknown first", "x-none  latin1 utf-8"], ["comma", "latin1,utf-8"],
+      ["tab", "x\tlatin1"], ["tab around", "\tlatin1\n"], ["case", "LATIN1"], ["utf-16 first", "utf-16 latin1"], ["replacement first", "hz-gb-2312 latin1"], ["not ASCII", "\u00e9 latin1"]]) {
+    add("attribute " + title, () => send(document, { "accept-charset": value }, [CHARSET, ["a", "\u00e9"]]));
+  }
+  // _charset_: which controls, and its name's case
+  add("_charset_ controls", () => send(document, { "accept-charset": "latin1" }, ['<input type="hidden" name="_CharSet_" value="1">', '<input name="_charset_" value="2">',
+    '<input type="hidden" name="_charset_x" value="3">', '<input type="hidden" name="_charset_">', '<textarea name="_charset_">4</textarea>']));
+  add("_charset_ in FormData", async () => {
+    const f = document.createElement("form");
+    f.acceptCharset = "latin1";
+    f.innerHTML = CHARSET;
+    return JSON.stringify([...new FormData(f)]);
+  });
+  // files, lone surrogates, and what a formdata listener does
+  const listen = fill => f => { f.addEventListener("formdata", e => fill(e.formData, f)); f.submit(); };
+  const file = new File([Uint8Array.of(0, 0x82, 0xa0, 0xff), "\u00e9"], "f\u00e9\u3042\n\".bin", { type: "a/b" });
+  for (const enctype of ["multipart/form-data", "text/plain", "application/x-www-form-urlencoded"]) {
+    add("file " + enctype, () => send(document, { "accept-charset": "shift_jis", enctype }, [], listen(d => d.append("\u8868", file))));
+    add("surrogate " + enctype, () => send(document, { "accept-charset": "windows-1252", enctype }, [["\ud800", "\udfff-\ud83d\ude00"]]));
+  }
+  // (in ISO-2022-JP a quote's byte can be half of a character)
+  add("half a quote", () => send(document, { "accept-charset": "iso-2022-jp", enctype: "multipart/form-data" }, [["\u3042\"", "\u3042\n\u00a5\\\u203e~\uff71\u000e"]]));
+  add("changed in formdata", () => send(document, { "accept-charset": "latin1" }, [CHARSET], listen((d, f) => { f.acceptCharset = "utf-8"; d.append("a", "\u00e9"); })));
+  add("submit button", () => send(document, { "accept-charset": "latin1" }, [CHARSET, '<button name="b" value="\u00e9">x</button>'], f => f.elements.b.click()));
+  // the action's query is the document's encoding's, not accept-charset's
+  add("action", () => send(document, { "accept-charset": "latin1", action: "/frame?q=\u00e9" }, [["a", "\u00e9"]]));
+
+  // documents in other encodings
+  const frameOf = (label, html = "<!doctype html><body><p>x</p>") => new Promise(resolve => {
+    const f = document.createElement("iframe");
+    f.onload = () => resolve(f.contentDocument);
+    f.src = "/h?type=" + encodeURIComponent("text/html;charset=" + label) + "&body64=" + encodeURIComponent(btoa(html));
+    here.append(f);
+  });
+  for (const label of ["windows-1252", "shift_jis", "iso-2022-jp", "gb18030", "utf-16le", "x-user-defined"]) add("document " + label, async () => {
+    const doc = await frameOf(label), out = [doc.characterSet];
+    out.push(await send(doc, {}, [CHARSET, ...fields]));
+    out.push(await send(doc, { method: "get", action: "/frame?gone=\u00e9#h\u00e9" }, [["a", "\u00e9\u3042"]]));
+    out.push(await send(doc, { enctype: "multipart/form-data" }, fields));
+    out.push(await send(doc, { "accept-charset": "utf-8" }, [CHARSET, ["a", "\u00e9"]]));
+    out.push(await send(doc, { "accept-charset": "none" }, [CHARSET, ["a", "\u00e9"]]));
+    out.push(await send(doc, { action: "/frame?q=\u00e9\u3042\u8868\u{1f600}'%41&\u00a5a=\\" }, [["a", "1"]]));
+    out.push(await send(doc, { "accept-charset": "utf-8", action: "/frame?q=\u00e9" }, [["a", "\u00e9"]]));
+    out.push(await send(doc, { action: "/frame?q=a&b=%E9" }, [["a", "1"]]));
+    out.push(await send(doc, {}, ['<button name="b" formaction="/frame?f=\u00e9">x</button>'], f => f.elements.b.click()));
+    return "\n  " + out.join("\n  ");
+  });
+  add("form of a document in script", async () => {
+    // moved here from a document in another encoding: this document's
+    const doc = await frameOf("shift_jis", '<!doctype html><form id="f"><input type="hidden" name="_charset_"></form>');
+    const frame = document.createElement("iframe"), f = doc.getElementById("f");
+    frame.name = "out" + n++;
+    here.append(frame, f);
+    f.insertAdjacentHTML("beforeend", '<input name="a" value="\u3042">');
+    Object.assign(f, { action: "/frame", method: "post", target: frame.name });
+    return new Promise(resolve => { answers.set(frame.name, r => resolve(body(r))); f.submit(); });
+  });
+
+  // a FormData as a body is UTF-8, in a worker too
+  add("fetch", async () => {
+    const d = new FormData();
+    d.append("n\u00e9\"", "a\n\u3042\ud800");
+    d.append("f", file);
+    const r = await (await fetch("/h", { method: "POST", body: d })).json();
+    return body({ method: r.method, query: "", body: r.body, "content-type": r["content-type"] });
+  });
+  add("worker", () => new Promise(resolve => {
+    const w = new Worker(URL.createObjectURL(new Blob([`const d = new FormData(); d.append("n\\u00e9", "\\u3042"); d.append("f", new File(["\\u00e9"], "\\u3042"));
+      new Response(d).arrayBuffer().then(b => postMessage(String.fromCharCode(...new Uint8Array(b))), e => postMessage("failed " + e));`])));
+    w.onmessage = e => { w.terminate(); resolve(body({ body: e.data.replace(/-{4}geckoformboundary\w+/g, "BOUNDARY") })); };
+  }));
+
+  for (const j of jobs) for (const line of (await j).split("\n")) log.push(line);
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

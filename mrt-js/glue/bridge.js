@@ -9588,12 +9588,32 @@
     if (clickOutcome.has(event) && event.isTrusted !== true) activate(this == null ? global : this, event, false, true);
     return result;
   } }.dispatchEvent);
+  // The encoding a submission is made in and its strings' bytes (mrt_js.cpp's Global_mrtEncode; GAPS B469)
+  const encodeNative = global.__mrtEncode;
+  delete global.__mrtEncode;
+  const characterSetOf = isWorker ? null : objectGetOwnPropertyDescriptor(Document.prototype, "characterSet").get;
+  const documentEncoding = doc => encodeNative(0, reflectApply(characterSetOf, doc, [])) || "UTF-8";
+  // HTMLFormElement::GetSubmitEncoding: the first encoding accept-charset names (its labels are parted
+  // by spaces alone), else the document's; UTF-8 for UTF-16
+  function submitEncoding(form) {
+    for (const label of (form.getAttribute("accept-charset") || "").split(" ")) {
+      const name = encodeNative(0, label);
+      if (name) return name;
+    }
+    return documentEncoding(form.ownerDocument);
+  }
+  // a string in an encoding, one character per byte, a character outside it as &#N; (EncodeVal)
+  const encodeBytes = (encoding, v) => encodeNative(1, encoding, toUSVString(v));
+  // such a string's bytes
+  const binaryBytes = s => { const b = new Uint8Array(s.length); for (let i = 0; i < b.length; i++) b[i] = s.charCodeAt(i); return b; };
+  // the application/x-www-form-urlencoded serializer over such a string (NS_Escape's url_XPAlphas)
+  const escapeBytes = s => s.replace(/[^0-9A-Za-z*._ -]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")).replace(/ /g, "+");
   // The values of the form's controls (Gecko's SubmitNamesValues of each), as [name, a string or a
   // File] in tree order: each enabled control with a name, a checkbox or radio only when checked, the
   // submitter alone of the buttons, an image button as name.x and name.y (0, 0), a file input as an
   // empty file (no files are picked here); a form-associated custom element's value, if it has one
-  // (a FormData's entries, whatever the element's name)
-  function controlEntries(form, submitter) {
+  // (a FormData's entries, whatever the element's name). `encoding`: what a hidden _charset_ says
+  function controlEntries(form, submitter, encoding) {
     const out = [];
     const add = (name, value) => { out.push([toUSVString(name), typeof value === "string" ? toUSVString(value) : value]); };
     for (const c of controlsOwnedBy(form, "input, select, textarea, button")) {
@@ -9619,8 +9639,7 @@
       if (c.localName === "select") {
         for (const o of selectOptions(c)) if (!optionDisabled(o) && o.selected) add(name, o.value);
       } else if (c.localName === "input" && t === "file") add(name, createBlob(new MultipartBlobImpl([], "application/octet-stream", "")));
-      // (bodies and queries are always encoded as UTF-8 here)
-      else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) add(name, "UTF-8");
+      else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) add(name, encoding);
       // (a submit button with no value attribute submits its default label)
       else if (c.localName === "input" && t === "submit" && !c.hasAttribute("value")) add(name, "Submit Query");
       else add(name, String(c.value));
@@ -9629,14 +9648,15 @@
   }
   // The form's entry list (HTML #constructing-the-form-data-set; HTMLFormElement::ConstructEntryList):
   // its controls' values, then what the listeners of its trusted, bubbling formdata event made of
-  // them. null while the form's entry list is being constructed already.
+  // them. null while the form's entry list is being constructed already. `encoding`: the submission's
+  // (new FormData(form) has UTF-8).
   const constructingForms = new WeakSet();
-  function entryList(form, submitter) {
+  function entryList(form, submitter, encoding = "UTF-8") {
     if (constructingForms.has(form)) return null;
     constructingForms.add(form);
     try {
       const formData = new FormData();
-      formData._list = controlEntries(form, submitter);
+      formData._list = controlEntries(form, submitter, encoding);
       const FormDataEvent = eventInterfaces.FormDataEvent;
       reflectApply(ownDispatch, form, [trustEvent(new FormDataEvent("formdata", { bubbles: true, formData }))]);
       return formData._list.slice();
@@ -9646,20 +9666,22 @@
   const crlfLines = s => s.replace(/\r\n?|\n/g, "\r\n");
   // The multipart/form-data body of an entry list, as bytes, and its content type
   // (FSMultipartFormData): a File's bytes as they are; a file's name keeps its line breaks, escaped.
-  function multipartBody(list) {
+  // Line breaks and quotes are replaced in the encoded bytes, as EncodeVal does (a quote's byte can be
+  // half of a character in ISO-2022-JP).
+  function multipartBody(list, encoding = "UTF-8") {
     const boundary = "----geckoformboundary" + arrayFrom({ length: 16 }, () => mathFloor(mathRandom() * 16).toString(16)).join("");
     const quote = v => v.replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-    const encoder = new TextEncoder(), chunks = [];
+    const encode = v => encodeBytes(encoding, v), chunks = [];
     let text = "";
     for (const [name, value] of list) {
-      text += `--${boundary}\r\nContent-Disposition: form-data; name="${quote(crlfLines(name))}"`;
-      if (typeof value === "string") { text += `\r\n\r\n${crlfLines(value)}\r\n`; continue; }
+      text += `--${boundary}\r\nContent-Disposition: form-data; name="${quote(crlfLines(encode(name)))}"`;
+      if (typeof value === "string") { text += `\r\n\r\n${crlfLines(encode(value))}\r\n`; continue; }
       const impl = blobImplOf(value);
-      text += `; filename="${quote(impl.name)}"\r\nContent-Type: ${impl.contentType || "application/octet-stream"}\r\n\r\n`;
-      chunks.push(encoder.encode(text), readBlobImpl(impl));
+      text += `; filename="${quote(encode(impl.name))}"\r\nContent-Type: ${impl.contentType || "application/octet-stream"}\r\n\r\n`;
+      chunks.push(binaryBytes(text), readBlobImpl(impl));
       text = "\r\n";
     }
-    chunks.push(encoder.encode(text + `--${boundary}--\r\n`));
+    chunks.push(binaryBytes(text + `--${boundary}--\r\n`));
     const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
     let at = 0;
     for (const c of chunks) { bytes.set(c, at); at += c.length; }
@@ -9694,7 +9716,7 @@
     // (a frame's window submits too: navigateTo has its frame element load the result, B427)
     if (isWorker) return;
     // (before the action is looked at, whatever its scheme and the method: BuildSubmission)
-    const entries = entryList(form, submitter);
+    const encoding = submitEncoding(form), entries = entryList(form, submitter, encoding);
     if (!form.isConnected) return;
     const action = attr("action", "formaction") || pageURL.href;
     const method = (attr("method", "formmethod") || "get").toLowerCase();
@@ -9707,6 +9729,9 @@
     }
     let url;
     try { url = new URL(resolve(action, documentBase())); } catch (e) { return; }
+    // (the action's own query is in the document's encoding, whatever accept-charset says: GetActionURL)
+    const ownEncoding = documentEncoding(form.ownerDocument);
+    if (ownEncoding !== "UTF-8" && /^https?:$/.test(url.protocol)) url.search = encodeNative(2, ownEncoding, toUSVString(url.search));
     if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
     // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
     const held = heldForms.get(form);
@@ -9721,17 +9746,20 @@
     if (dataInFrame && method === "post") return submit(() => navigateTo(url.href, common));
     if (!dataInFrame && url.protocol !== "http:" && url.protocol !== "https:") return submit(() => refuseNavigation(url.href, "form action scheme " + url.protocol));
     // (a file's name where its bytes are not sent)
-    const text = v => crlfLines(typeof v === "string" ? v : blobImplOf(v).name);
-    const urlencoded = () => entries.map(([k, v]) => formEncode(text(k)) + "=" + formEncode(text(v))).join("&");
+    const text = v => (typeof v === "string" ? v : blobImplOf(v).name), encode = v => crlfLines(encodeBytes(encoding, v));
+    const urlencoded = () => entries.map(([k, v]) => escapeBytes(encode(k)) + "=" + escapeBytes(encode(text(v)))).join("&");
     if (method !== "post") {
       const href = url.href.replace(/[?#].*$/s, "") + "?" + urlencoded() + url.hash;
       return submit(() => navigateTo(href, common));
     }
     let sent;
     if (enctype === "multipart/form-data") {
-      const { bytes, contentType } = multipartBody(entries);
+      const { bytes, contentType } = multipartBody(entries, encoding);
       sent = { bodyBase64: toBase64(bytes), contentType };
-    } else sent = { body: enctype === "text/plain" ? entries.map(([k, v]) => `${text(k)}=${text(v)}\r\n`).join("") : urlencoded(), contentType: enctype };
+    } else if (enctype === "text/plain") {
+      // (encoded as one string: FSTextPlain::GetEncodedSubmission)
+      sent = { bodyBase64: toBase64(binaryBytes(encode(entries.map(([k, v]) => `${k}=${text(v)}\r\n`).join("")))), contentType: enctype };
+    } else sent = { body: urlencoded(), contentType: enctype };
     submit(() => navigateTo(url.href, objectAssign(common, { method: "POST" }, sent)));
   }
   // Resetting a form (HTML #concept-form-reset; Gecko's HTMLFormElement::Reset and DoReset): a

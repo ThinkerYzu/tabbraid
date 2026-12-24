@@ -5448,6 +5448,19 @@ NATIVE(Document_characterSet) {
   mrt_dom_document_charset(tJs->host, self, &s, &len);
   return NewString(cx, s, len, args.rval());
 }
+// __mrtEncode(op, label, text): text as a form's submission sends it (mrt_dom::encoding):
+//   0 the name of the encoding `label` gives a submission, "" for none
+//   1 text in that encoding, one character per byte, a character outside it as &#N;
+//   2 text, a URL's query, percent-encoded in it
+NATIVE(Global_mrtEncode) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  std::string label, text;
+  if (!ArgDOMString(cx, args.get(1), label) || (args.length() > 2 && !ArgDOMString(cx, args[2], text))) return false;
+  const char* s;
+  size_t len;
+  mrt_dom_encode_text(args.get(0).isInt32() ? args[0].toInt32() : 0, label.data(), label.size(), text.data(), text.size(), &s, &len);
+  return NewString(cx, s, len, args.rval());
+}
 
 NATIVE(Document_getElementById) {
   THIS_NODE;
@@ -8927,6 +8940,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtWorker", Global_mrtWorker, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtBlobURL", Global_mrtBlobURL, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRealmOf", Global_mrtRealmOf, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFunctionName", Global_mrtFunctionName, 1, 0) ||
@@ -11057,6 +11071,7 @@ static bool InitWorkerGlobal(JSContext* cx, JS::HandleObject global, const char*
       !JS_DefineFunction(cx, global, "__mrtDebuggerEval", Global_mrtDebuggerEval, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtBlobURL", Global_mrtBlobURL, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRealmOf", Global_mrtRealmOf, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFunctionName", Global_mrtFunctionName, 1, 0) ||

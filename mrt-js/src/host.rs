@@ -4195,6 +4195,29 @@ extern "C" fn mrt_dom_document_charset(h: *mut c_void, doc: u32, out: *mut *cons
     h.give(s.to_string(), out, len);
 }
 
+/// A string encoded as a form's submission sends it (mrt_dom::encoding), for __mrtEncode. `op` 0: the
+/// name of the encoding `label` gives a submission, "" for none; 1: `s` in that encoding, one
+/// character per byte; 2: `s`, a URL's query, percent-encoded in it. Needs no host: a worker's
+/// multipart bodies use it.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_encode_text(op: u32, label: *const c_char, label_len: usize, s: *const c_char, s_len: usize, out: *mut *const c_char, len: *mut usize) {
+    use mrt_style::mrt_dom::encoding::{encode_form_text, encode_query, submit_encoding, UTF_8};
+    thread_local!(static ENCODED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+    let (encoding, s) = unsafe { (submit_encoding(text(label, label_len)), text(s, s_len)) };
+    let encoded = match (op, encoding) {
+        (0, e) => e.map_or(String::new(), |e| e.name().to_string()),
+        (1, e) => encode_form_text(s, e.unwrap_or(UTF_8)).into_iter().map(char::from).collect(),
+        (_, e) => encode_query(s, e.unwrap_or(UTF_8)),
+    };
+    ENCODED.with_borrow_mut(|kept| {
+        *kept = encoded;
+        unsafe {
+            *out = kept.as_ptr() as *const c_char;
+            *len = kept.len();
+        }
+    });
+}
+
 /// A document's content type and character encoding as XSLT's result document gets them
 /// (txMozillaXMLOutput::createResultDocument): the type unless `ct` is null (an empty one is
 /// kept: the text output's document has none), the encoding of label `charset` when it names one.

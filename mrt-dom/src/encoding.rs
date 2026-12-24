@@ -13,7 +13,8 @@
 //! XML (`XMLDocument::StartDocumentLoad`, expat): BOM, Content-Type charset, the XML declaration's
 //! `encoding`, else UTF-8.
 
-use encoding_rs::{Encoding, REPLACEMENT, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252, X_USER_DEFINED};
+pub use encoding_rs::UTF_8;
+use encoding_rs::{EncoderResult, Encoding, REPLACEMENT, UTF_16BE, UTF_16LE, WINDOWS_1252, X_USER_DEFINED};
 
 /// The `charset` parameter of a Content-Type value (MIME Sniffing's parameters, as Gecko's
 /// `net_ParseContentType` reads them: the first charset wins, quotes removed).
@@ -371,6 +372,47 @@ pub fn by_name(name: &str) -> Option<&'static Encoding> {
     Encoding::for_label(name.as_bytes()).filter(|e| e.name() == name)
 }
 
+/// The encoding a form is submitted in for a label of its accept-charset or its document's encoding
+/// (`HTMLFormElement::GetSubmitEncoding` and `OutputEncoding`: UTF-8 for UTF-16); None for an
+/// unknown label and for the labels of the replacement encoding.
+pub fn submit_encoding(label: &str) -> Option<&'static Encoding> {
+    Encoding::for_label_no_replacement(label.as_bytes()).map(|e| e.output_encoding())
+}
+
+/// `text` in `encoding`, a character outside it as `&#N;` (`EncodingFormSubmission::EncodeVal`).
+pub fn encode_form_text(text: &str, encoding: &'static Encoding) -> Vec<u8> {
+    encoding.encode(text).0.into_owned()
+}
+
+/// A URL's query with its characters in `encoding`, percent-encoded, a character outside it as
+/// `%26%23N%3B` (`nsStandardURL::nsSegmentEncoder::EncodeSegmentCount` with `esc_Query`). An ASCII
+/// query is returned as it is.
+pub fn encode_query(query: &str, encoding: &'static Encoding) -> String {
+    if query.is_ascii() {
+        return query.to_string();
+    }
+    // (the URL parser drops tabs and line breaks)
+    let query: String = query.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let mut encoder = encoding.output_encoding().new_encoder();
+    let (mut out, mut rest, mut buffer) = (String::with_capacity(query.len() * 3), query.as_str(), [0u8; 512]);
+    loop {
+        let (result, read, written) = encoder.encode_from_utf8_without_replacement(rest, &mut buffer, true);
+        rest = &rest[read..];
+        for &b in &buffer[..written] {
+            if b.is_ascii_alphanumeric() || b"!$&()*+,-_~./:;=?@[\\]^`{|}%".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        match result {
+            EncoderResult::InputEmpty => return out,
+            EncoderResult::OutputFull => {}
+            EncoderResult::Unmappable(c) => out.push_str(&format!("%26%23{}%3B", c as u32)),
+        }
+    }
+}
+
 /// MIME Sniffing's JSON MIME type: a `+json` subtype, application/json or text/json.
 pub fn is_json_type(essence: &str) -> bool {
     essence == "application/json" || essence == "text/json" || (essence.ends_with("+json") && essence.contains('/'))
@@ -390,6 +432,19 @@ pub fn is_javascript_type(essence: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submissions() {
+        let name = |label| submit_encoding(label).map(|e| e.name());
+        assert_eq!([name("latin1"), name("utf-16"), name("iso-2022-kr"), name("x")], [Some("windows-1252"), Some("UTF-8"), None, None]);
+        let sjis = encoding_rs::SHIFT_JIS;
+        assert_eq!(encode_form_text("a\u{3042}\u{1f600}", sjis), b"a\x82\xa0&#128512;");
+        assert_eq!(encode_query("?a=\u{3042} '\u{1f600}%41&b\n=\u{8868}", sjis), "?a=%82%A0%20%27%26%23128512%3B%41&b=%95\\");
+        // the escape sequences back to ASCII, and output over the buffer's size
+        assert_eq!(encode_query("\u{3042}a", encoding_rs::ISO_2022_JP), "%1B$B$%22%1B(Ba");
+        assert_eq!(encode_query(&"\u{e9}".repeat(2000), WINDOWS_1252), "%E9".repeat(2000));
+        assert_eq!(encode_query("?a 'b", sjis), "?a 'b");
+    }
 
     #[test]
     fn meta_labels() {
