@@ -50,6 +50,30 @@ self.bodyUsedCases = async log => {
     log.push(`${kind} clone after the type is deleted: ${t.clone().headers.get("content-type")}`);
   }
 
+  // the body is the one at the time the object was made: the page changes its own value afterwards (B514)
+  const changing = {
+    params: () => { const p = new URLSearchParams("a=1"); return [p, () => p.append("b", "2")]; },
+    "Uint8Array": () => { const b = new Uint8Array([49, 50]); return [b, () => { b[0] = 57; }]; },
+    "part of a buffer": () => { const b = new Uint8Array([48, 49, 50, 51]); return [b.subarray(1, 3), () => b.fill(57)]; },
+    "ArrayBuffer": () => { const b = new Uint8Array([49, 50]); return [b.buffer, () => b.fill(57)]; },
+    "DataView": () => { const b = new Uint8Array([49, 50]); return [new DataView(b.buffer), () => b.fill(57)]; },
+    "transferred buffer": () => { const b = new Uint8Array([49, 50]); return [b, () => structuredClone(b.buffer, { transfer: [b.buffer] })]; },
+    form: () => { const f = new FormData(); f.append("a", "1"); return [f, () => f.append("b", "2")]; },
+    object: () => { let n = 0; return [{ toString() { return "call " + ++n; } }, () => { n = 10; }]; },
+  };
+  const ways = {
+    Response: body => new Response(body),
+    Request: body => new Request(URL_, { method: "POST", body }),
+    "Request with a type": body => new Request(URL_, { method: "POST", body, headers: { "content-type": "x/y" } }),
+    "Request from a Request, body:": body => new Request(request("1"), { body }),
+  };
+  for (const [kind, make] of Object.entries(ways)) for (const [name, value] of Object.entries(changing)) {
+    const [body, change] = value(), b = make(body), early = b.clone();
+    change();
+    const late = b.clone(), copy = kind === "Response" ? b : new Request(b), text = async x => (await x.text()).replace(/-{4,}[^\r]*/g, "BOUNDARY");
+    log.push(`${kind} of a changed ${name}: ${[await attempt(() => text(early)), await attempt(() => text(late)), await attempt(() => text(copy)), String(copy.headers.get("content-type")).replace(/-{4,}.*/, "BOUNDARY")].join(" | ")}`);
+  }
+
   // bodyUsed itself
   for (const C of [Response, Request]) {
     const d = Object.getOwnPropertyDescriptor(C.prototype, "bodyUsed"), o = C === Response ? new Response("a") : request("a");

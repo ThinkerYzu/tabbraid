@@ -71,6 +71,12 @@ var interfacesFixture = (() => {
   const request = new Request("/api?x=1", { method: "post", headers: { "X-Req": "1" }, body: "payload", mode: "same-origin" });
   // (task d7bae: which takes the first one's body)
   const copy = new Request(request, { cache: "no-store" });
+  // (B514) two whose bodies the page changes before the save: each keeps the one it was made with
+  const changedBytes = new Uint8Array([49, 50]), changedParams = new URLSearchParams("a=1");
+  const bytesRequest = new Request("/api", { method: "POST", body: changedBytes });
+  const paramsRequest = new Request("/api", { method: "POST", body: changedParams });
+  changedBytes[0] = 57;
+  changedParams.append("b", "2");
   const response = new Response("{\"ok\":true}", { status: 201, statusText: "Made", headers: { "Content-Type": "application/json" } });
   // (task d7bae) one that was read, whose body the page has
   const readResponse = new Response("read"), readBody = readResponse.body;
@@ -321,7 +327,7 @@ var interfacesFixture = (() => {
     navigator.geolocation.clearWatch(navigator.geolocation.watchPosition(() => runtimeLog.push("cleared watch")));
     return runtimeLog.length === 0;
   };
-  return { readResponse, readBody, adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, tableForm, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { readResponse, readBody, bytesRequest, paramsRequest, adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, tableForm, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

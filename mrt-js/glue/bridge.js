@@ -1335,6 +1335,9 @@
   const bytesOf = (v, label = "Value") => (bufferChecks(v, label), v instanceof ArrayBuffer ? new Uint8Array(v.slice(0))
     : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))
     : blobImplOf(v) ? readBlobImpl(blobImplOf(v)) : null);
+  // A BodyInit as Web IDL's union takes it: a value of none of its types becomes a string, once
+  const bodyInit = body => (body == null || body instanceof URLSearchParams || body instanceof ArrayBuffer || ArrayBuffer.isView(body) || blobImplOf(body) ||
+    implementsInterface(body, "FormData") ? body : `${body}`);
   // BodyExtractor's content type for a Blob body: its type, when it has one
   // (task 33941) and a string's or URLSearchParams' type, as Fetch's "extract a body" gives them
   // (`made`: the page made it; fetch's Responses keep the network's headers)
@@ -1608,7 +1611,7 @@
         body = null;
       }
       const form = formDataBody(body);
-      if (form) body = form.bytes;
+      body = form ? form.bytes : bodyInit(body);
       this._body = init.bodyBase64 != null ? fromBase64(init.bodyBase64) : body == null ? "" : bytesOf(body, "Response constructor: Argument 1") || bodyText(body);
       // (task 33941) a null body: reading it leaves bodyUsed false, as Gecko's (no stream to disturb)
       this._nullBody = body == null && !this._fromStream && init.bodyBase64 == null;
@@ -1702,7 +1705,7 @@
     const inputReq = requestStateOf(input);
     const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
     // init's body, or else (also for null) the input Request's, which this one then takes
-    const initBody = init.body == null ? null : bufferChecks(init.body, `${member}: 'body' member of RequestInit`);
+    const initBody = init.body == null ? null : bodyInit(bufferChecks(init.body, `${member}: 'body' member of RequestInit`));
     const taken = initBody === null ? inputReq : null;
     if (taken && taken.bodyUsed) throw bodyConsumed(member);
     const url = inputReq ? inputReq.url : resolve(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL());
@@ -1721,7 +1724,12 @@
       if (!headers.has("content-type")) headers.set("content-type", form.contentType);
     }
     // (a taken body had its type set when its own Request was made, and the page may have deleted it)
-    if (!taken) setBlobContentType(headers, body);
+    if (!taken) {
+      setBlobContentType(headers, body);
+      // The body as it is now (B514): the page may change its buffer or URLSearchParams later. A Blob
+      // cannot change, so it is kept and read when the body is.
+      if (!form && !blobImplOf(body)) body = bytesOf(body) || bodyText(body);
+    }
     const request = {
       url, method, headers, body, bodyUsed: false,
       credentials: from("credentials", "same-origin"),

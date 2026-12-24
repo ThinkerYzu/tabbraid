@@ -226,6 +226,7 @@
     performance.mark("c", { startTime: 3 });
     if (performance.getEntriesByType("mark").map(e => e.name).join() !== "b,c,a") fail("a new mark's place");
     // (and the promises nothing settles are still pending)
-    Promise.all([rq.text().then(() => "read twice", () => cp.text()), rs.json(), Promise.race([fx.orphan, fx.orphanChain, "pending"])]).then(([t, j, o]) => { fx.bodies = t + " " + j.ok + " " + o; });
+    Promise.all([rq.text().then(() => "read twice", () => cp.text()), rs.json(), Promise.race([fx.orphan, fx.orphanChain, "pending"]),
+      fx.bytesRequest.text(), fx.paramsRequest.text()]).then(([t, j, o, b, p]) => { fx.bodies = [t, j.ok, o, b, p].join(" "); });
   }
 }

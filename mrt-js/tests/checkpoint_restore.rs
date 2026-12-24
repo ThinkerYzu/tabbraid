@@ -1453,7 +1453,7 @@ mod linux {
             }
             run_due(page);
         }
-        assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true pending");
+        assert_eq!(page.eval_string("String(interfacesFixture.bodies)", "checkpoint-interfaces-verify"), "payload true pending 12 a=1");
         // (task 9f3f1) the interfaces check's append, once the fixture's own append ended
         assert!(page.eval("if (interfacesFixture.checkAppend) interfacesFixture.checkAppend();", "checkpoint-interfaces-verify"), "SourceBuffer append");
         // (task 9f3f1) the focused element, and the image cache: an image of the loaded URL has its
