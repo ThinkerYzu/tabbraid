@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-site-outer</title>
+<!-- A frame of controls-restore-sites.html.in with frames of the page's site and of the other one in it. -->
+<input id="t" value="d"><input type="checkbox" id="k"><select id="s"><option>1<option>2</select><c-e></c-e>
+<iframe id="local" src="http://localhost:@PAGE_PORT@/controls-restore-site.html?inner"></iframe>
+<iframe id="other" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-site.html?inner"></iframe>
+<script src="controls-restore-site.js"></script>

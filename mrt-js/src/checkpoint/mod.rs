@@ -783,6 +783,8 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     // whether an ancestor is of another site (setBridgeContext)
     ("bridge.js bridgeContext", "save"),
     ("bridge.js foreignAncestor", "save"),
+    // (task 7b897) whether the document came with Cache-Control: no-store
+    ("bridge.js documentNoStore", "save"),
 ];
 
 /// The most frame windows an image may have (task 5da5c).

@@ -1342,6 +1342,14 @@ def no_store(headers):
                for name, value in headers or [] if name.lower() == "cache-control" for part in value.split(","))
 
 
+def kept_controls(controls, dropped):
+    """The states a document's controls had, as the runtime sent them (bridge.js controlStates), as
+    they are kept. Of a document sent with no-store (`dropped`), only its frames': each document's
+    own header decides (nsDocShell::ShouldDiscardLayoutState)."""
+    controls = controls if isinstance(controls, dict) else {}
+    return {k: v for k, v in controls.items() if k.startswith("=frame>")} if dropped else controls
+
+
 def document_url(response_url, requested):
     """The URL a document loaded from `requested` has: the response's URL with the fragment.
 
@@ -2205,6 +2213,11 @@ def run_op(m, req):
 STOP_GRACE_S = 5
 
 
+# (GAPS B495) How long a navigation waits for a frame runtime's control states: a frame whose script is
+# running then keeps the states it gave when the navigation started, or none.
+FRAME_CONTROLS_S = 0.25
+
+
 # the driver's ops between the runtimes of a page's frames, answered empty however they end
 def frame_submission(req, headers=()):
     """The method, body and headers of a frame's document request: a form's submission into the frame
@@ -2213,7 +2226,7 @@ def frame_submission(req, headers=()):
             "headers": [*headers, *(req.get("headers") or [])], **({"initiator": req["initiator"]} if req.get("initiator") else {})}
 
 
-FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate")
+FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls")
 
 
 def is_javascript_url(url):
@@ -2295,6 +2308,9 @@ class Runtime:
         self.top = None
         self.navigation = None
         self.no_store = False       # its document came with Cache-Control: no-store
+        # the control states kept for the frames its document opens in runtimes of their own, by the
+        # id each frame had when its page was left (Frames.kept_frames)
+        self.kept_frames = {}
         self.first_request = None
         self.log_path = None        # its stderr's file (its MRT_PID line on the phone)
         # a standalone frame runtime of the top-level site with another site's frame above it (an A
@@ -2439,6 +2455,10 @@ class Frames:
         self.on_switch = None
         # (controls): the old page's form controls' states after its pagehide and unload listeners
         self.on_left = None
+        # the last question to the frame runtimes for their controls' states (ask_controls): its
+        # number, when it was sent, and the answers by frame id
+        self.controls_ask = (0, 0.0, {})
+        self.controls_cv = threading.Condition()
         self.site_of = None         # a URL's site (run(): Firefox's or the public suffix list's)
         # Firefox's cookie jar changed since the API process last copied it (Phase 6.2, until fetch
         # moves): the tab's first load set cookies too
@@ -2635,6 +2655,7 @@ class Frames:
         self.context_loaded.add(cid)
         self.context_owner[cid] = (rt, origin)
         return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "referrer": doc["ok"].get("referrer") or "", "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
+                       "noStore": no_store(doc["ok"].get("headers")),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
     def open_standalone(self, parent, req):
@@ -2728,6 +2749,13 @@ class Frames:
         rt.frames.append((fid, url))
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
+        rt.no_store = no_store(doc["ok"].get("headers"))
+        # the states of the frame that was here when the page was left, if this is its document again
+        with self.serving:
+            kept = parent.kept_frames.pop(req["states"], None) if isinstance(req.get("states"), int) else None
+        if kept and kept["url"] == url:
+            rt.navigation.update(controls=kept["controls"], traversed=True)
+            rt.kept_frames = dict(kept["frames"])
         # (task f07c5) the frame is an ad's, by its embedder's rule: its own frames are held too
         # (task 85de4: and the scripted policy's facts say so)
         if (FRAME_AD_EXPANDED or FRAME_POLICY_SCRIPT) and isinstance(req.get("adFrame"), str) and req["adFrame"]:
@@ -3125,7 +3153,7 @@ class Frames:
                  "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
-                e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor,
+                e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store,
                          navigation=rt.navigation, csp=rt.csp, doc=rt.doc, loaded=rt.id in self.frame_loaded,
                          openerOrigin=self.frame_opener_origin.get(rt.id))
             return e
@@ -3191,6 +3219,7 @@ class Frames:
             rt.secure, rt.isolated, rt.ckpt_partition = e["secure"], e["isolated"], e["partition"]
             rt.frames = [tuple(f) for f in e["frames"]]
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
+            rt.no_store = bool(e.get("noStore"))
             rt.queue = list(e["queue"])
             rt.time = e.get("time", 0.0)
             rt.loaded = e["loaded"]
@@ -3255,6 +3284,76 @@ class Frames:
                 if host is not None:
                     self.frame_ports[ident] = host, peer
                     host.frame_ports.add(ident)
+
+    def ask_controls(self):
+        """Ask every frame runtime of the page for its controls' states (bridge.js takeStep's
+        "controls"), without waiting. Returns the question, whose answers frame_controls puts in."""
+        with self.controls_cv:
+            ask = self.controls_ask = (self.controls_ask[0] + 1, time.monotonic(), {})
+        with self.serving:
+            for r in self.frames_of(self.page):
+                r.queue.append({"kind": "controls", "ask": ask[0], "time": r.time})
+        self.viewer.wake()
+        return ask
+
+    def frames_of(self, page):
+        """The live frame runtimes of `page`'s document, at any depth (under `serving`)."""
+        def of(rt):
+            while rt.parent is not None:
+                rt = rt.parent
+            return rt is page
+        return [r for r in self.runtimes if r.id is not None and not r.done and of(r)]
+
+    def frame_controls(self, rt, req):
+        """frameControls: a frame runtime's answer to ask_controls."""
+        with self.controls_cv:
+            number, _, answers = self.controls_ask
+            if req.get("ask") == number and rt.id is not None and isinstance(req.get("states"), dict):
+                answers[rt.id] = req["states"]
+                self.controls_cv.notify_all()
+        return {"ok": None}
+
+    def collect_controls(self, first):
+        """The states of the page's frame runtimes as its document is left, by frame id. `first`: the
+        question sent when the navigation started. A frame that has not answered that one by now runs
+        a script and is not waited for; the others are asked again, for what changed meanwhile."""
+        ask = self.ask_controls()
+        with self.serving:
+            live = self.frames_of(self.page)
+        end = ask[1] + FRAME_CONTROLS_S
+        with self.controls_cv:
+            while (now := time.monotonic()) < end:
+                if all(r.done or r.id in ask[2] or (r.id not in first[2] and now > first[1] + FRAME_CONTROLS_S) for r in live):
+                    break
+                self.controls_cv.wait(min(end - now, 0.05))
+            return {**first[2], **ask[2]}
+
+    def kept_frames(self, owner, controls, answers):
+        """The states to keep of the frames that `controls`, the states of runtime `owner`'s document,
+        names by id: {id: {url, controls, frames: the same for the frames in it}}.
+
+        A runtime is untrusted: only a frame it embeds counts, and an answer only for a URL of the
+        origin that runtime has. The states stay here: a page's runtime gets ids, never the values of
+        another site's controls (SPEC decision 15)."""
+        kept = {}
+        for key, state in (controls.items() if isinstance(controls, dict) else ()):
+            if not key.startswith("=frame>") or not isinstance(state, dict):
+                continue
+            fid = state.get("remote")
+            if fid is None:
+                kept.update(self.kept_frames(owner, state.get("controls"), answers))
+                continue
+            if not isinstance(fid, int):
+                continue
+            with self.serving:
+                host = self.frame_host.get(fid) if self.frame_parent.get(fid) is owner else None
+            answer = answers.get(fid)
+            if host is None or answer is None or document_global(str(answer.get("url") or ""), [])[0] != host.origin:
+                continue
+            own = kept_controls(answer.get("controls"), host.no_store)
+            if own:
+                kept[fid] = {"url": answer["url"], "controls": own, "frames": self.kept_frames(host, own, answers)}
+        return kept
 
     def take_messages(self, rt):
         with self.serving:
@@ -3590,7 +3689,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "navigate", "navigateDone",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource")):
             kind = req["op"]
@@ -3611,6 +3710,8 @@ class Frames:
             if self.window_op is None or (rt is not self.page and rt is not self.loading):
                 return {"err": "new windows need the HTTP viewer's page (VIEWER_HTTP; GAPS B188)"}
             return self.window_op(rt, req)
+        if req["op"] == "frameControls":
+            return self.frame_controls(rt, req)
         if req["op"] == "frameOpen":
             return self.open(rt, req)
         if req["op"] == "frameClose":
@@ -4903,8 +5004,8 @@ def run(name, url, app=None):
         # sends that one again, as Gecko's session history entry keeps its referrer info
         entry_referrer = {}
         # a history entry's index -> (its URL, the states its document's form controls had when it was
-        # left), given back when a reload or a traversal loads that URL there again. Not for a document
-        # sent with Cache-Control: no-store (nsDocShell::ShouldDiscardLayoutState)
+        # left (kept_controls), those of its frames of other sites (Frames.kept_frames)), given back
+        # when a reload or a traversal loads that URL there again
         entry_controls = {}
         page.url = document_url(doc["ok"]["url"], final)
         page.no_store = no_store(doc["ok"].get("headers"))
@@ -4973,7 +5074,7 @@ def run(name, url, app=None):
             javascript: URL's result)."""
             url = req["url"]
             dest = document_url(got["url"], url)
-            kept_url, controls = entry_controls.get(index, (None, None))
+            kept_url, controls, kept_frames = entry_controls.get(index, (None, None, {}))
             if kind == 0 or kept_url != entries[index]:
                 controls = None
             entries[index] = dest
@@ -5014,6 +5115,8 @@ def run(name, url, app=None):
             # (a redirect can lead to another origin than the one the states are from)
             if controls and document_global(kept_url, [])[0] == document_global(dest, [])[0]:
                 new.navigation["controls"] = controls
+                # (a reload loads the frames anew: bridge.js names none of these then)
+                new.kept_frames = dict(kept_frames)
             if WINDOW is not None:
                 # (a window keeps its opener across its navigations; its name is not carried)
                 new.navigation.update(auxiliary=True, opener=bool(WINDOW.get("opener")))
@@ -5049,11 +5152,13 @@ def run(name, url, app=None):
             hist = req.get("history") or {}
             current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
             leaving = int(hist.get("index") or 0)
-            entry_controls[leaving] = (current, req.get("controls") or {}) if not rt.no_store else (None, None)
+            entry_controls[leaving] = (current, kept_controls(req.get("controls"), rt.no_store), {})
             record = {"from": current, "url": req["url"], "method": req.get("method") or "GET",
                       "how": "traverse" if req.get("traverse") is not None else "reload" if req.get("reload") else "replace" if req.get("replace") else "push"}
             t = time.time()
             viewer.navigation_started(req["url"])
+            # (asked now too: a frame that is busy when the page is left has then answered once)
+            asked = frames.ask_controls() if record["how"] in ("push", "traverse") else None
             n = len([r for r in navigations if "refused" not in r]) + 1
             new_api = ApiProcesses(name, dict(api.net_env), keep_store=True, logs=f"{name}-nav{n}")
             try:
@@ -5075,10 +5180,13 @@ def run(name, url, app=None):
             if record["how"] in ("push", "replace"):
                 for i in [i for i in entry_controls if i > leaving or (i == leaving and record["how"] == "replace")]:
                     del entry_controls[i]
+            if asked and leaving in entry_controls:
+                own = entry_controls[leaving][1]
+                entry_controls[leaving] = (current, own, frames.kept_frames(rt, own, frames.collect_controls(asked)))
             def left(controls):
                 # the states once the old document's pagehide and unload listeners have run
-                if leaving in entry_controls and not rt.no_store:
-                    entry_controls[leaving] = (current, controls)
+                if leaving in entry_controls:
+                    entry_controls[leaving] = (current, kept_controls(controls, rt.no_store), entry_controls[leaving][2])
             frames.on_left = left
             return {"ok": {"committed": True}}
 
@@ -5187,6 +5295,8 @@ def run(name, url, app=None):
             tab_session.clear()
             entry_referrer.clear()
             entry_controls.clear()
+            for r in list(frames.runtimes):
+                r.kept_frames = {}
 
         if frames.viewer:
             frames.window_op = window_op

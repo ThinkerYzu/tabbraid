@@ -1,0 +1,6 @@
+0: own d
+0: near: d,false,0,restored nothing, at its first script d
+0: far: d,false,0,restored nothing, at its first script d
+1: own d
+1: near: new near,true,1,restored new near, at its first script new near
+1: far: new far,true,1,restored new far, at its first script new far

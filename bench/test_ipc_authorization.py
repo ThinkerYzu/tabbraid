@@ -38,7 +38,8 @@ def load(names, **settings):
     return namespace
 
 
-NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window"))
+NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window",
+           "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
 
 def site(url):
@@ -266,6 +267,30 @@ class Authorization(unittest.TestCase):
         self.assertEqual(lying["initiator"]["origin"], "http://a.test")
         for bad in (req("mrt-frame-1"), req("mrt-ctx-9"), req(None, frame=False), req(None, op="cookie")):
             self.assertIsNotNone(f.authorize(self.page, bad), bad)
+
+    def test_kept_frame_controls(self):
+        # the states of the frames of other sites a page names as it is left (B495): only of a frame
+        # the naming runtime embeds, and only for a URL of the frame's own origin
+        f = self.frames
+        answers = {1: {"url": "http://b.test/x", "controls": {"=input:>d0>": {"value": "b"}, "=frame>0": {"remote": 2}}},
+                   2: {"url": "http://c.test/x", "controls": {"=input:>d0>": {"value": "c"}}}}
+        b = {"url": "http://b.test/x", "controls": answers[1]["controls"], "frames": {}}
+        kept = lambda owner, *ids: f.kept_frames(owner, {f"=frame>{i}": {"remote": fid} for i, fid in enumerate(ids)}, answers)
+        self.assertEqual(kept(self.page, 1), {1: b})            # (frame 2 is the page's, not B's)
+        self.assertEqual(kept(self.c, 1, 2), {})
+        self.assertEqual(kept(self.page, "1", None, 9, [1]), {})
+        self.assertEqual(f.kept_frames(self.page, {"=frame>0": {"url": "http://a.test/", "controls": {"=frame>0": {"remote": 1}}}}, answers), {1: b})
+        f.frame_parent[2] = self.b
+        self.assertEqual(kept(self.page, 1)[1]["frames"], {2: {"url": "http://c.test/x", "controls": answers[2]["controls"], "frames": {}}})
+        self.b.no_store = True
+        self.assertEqual(list(kept(self.page, 1)[1]["controls"]), ["=frame>0"])
+        answers[1]["url"] = "http://c.test/x"
+        self.assertEqual(kept(self.page, 1), {})
+        # an answer counts for the last question only, and for the runtime that gives it
+        f.controls_ask = (7, 0.0, {})
+        for ask in (6, 7):
+            f.handle(self.b, {"op": "frameControls", "ask": ask, "states": {"url": str(ask)}, "frame": 2})
+        self.assertEqual(f.controls_ask[2], {1: {"url": "7"}})
 
     def test_restored_contexts(self):
         # a checkpoint's manifest names each context's runtime; a restore gives each its own again,

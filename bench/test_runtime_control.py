@@ -2381,8 +2381,13 @@ class Injected(Actions):
 
     def restored_log(self, page):
         """The lines the page of bridge-cases/ logged over its reload and Back (window.__log)."""
-        for path in (HERE / "bridge-cases").glob("controls-restore*.html"):
-            (self.root / "site" / path.name).write_text(path.read_text())
+        other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        for path in (HERE / "bridge-cases").glob("controls-restore*"):
+            text = path.read_text().replace("@PAGE_PORT@", str(self.server.server_port)).replace("@OTHER_PORT@", str(other.server_port))
+            (self.root / "site" / path.name.removesuffix(".in")).write_text(text)
         self.maxDiff = None
         info = self.open(page)
         end = time.monotonic() + 30
@@ -2426,6 +2431,43 @@ class Injected(Actions):
     def test_frame_controls_restored(self):
         """The same for the controls of a page's frames, and a frame's own reload (GAPS B473)."""
         self.assertEqual(self.restored_log("controls-restore-frames.html"), firefox_log("controls-restore-frames"))
+
+    def test_other_site_frame_controls_restored(self):
+        """The same for frames of another site and of another port, those in them, and those sent with
+        Cache-Control: no-store, whose own controls get nothing back (GAPS B495)."""
+        self.assertEqual(self.restored_log("controls-restore-sites.html"), firefox_log("controls-restore-sites"))
+
+    def test_frames_of_a_no_store_page(self):
+        """A no-store page's frames get their controls' values back, the page itself does not."""
+        self.assertEqual(self.restored_log("controls-restore-nostore-page.html"), firefox_log("controls-restore-nostore-page"))
+
+    def test_busy_frame_does_not_hold_a_navigation(self):
+        """A frame of another site whose script runs is not waited for as the page is left: it gets
+        nothing back then, and its values again once it answers."""
+        far = self.base.replace("localhost", "127.0.0.1")
+        (self.root / "site" / "far.html").write_text("""<!doctype html><input id=t value=d><script>
+onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while (Date.now() < end); } else if (e.data) t.value = e.data;
+  parent.postMessage(t.value, "*"); };</script>""")
+        (self.root / "site" / "near.html").write_text('<!doctype html><iframe src="' + far + 'far.html"></iframe><script>onmessage = e => { window.got = e.data; };</script>')
+        info = self.open("near.html")
+        def ask(value, name, wait=True):
+            # (posted again until the frame answers: its document may not have loaded yet)
+            script = """async v => { window.got = null;
+                while (window.got === null) { frames[0].postMessage(v, '*'); await new Promise(r => setTimeout(r, 100)); }
+                return window.got; }"""
+            return self.value(info, script if wait else "v => { frames[0].postMessage(v, '*'); }", name, value).get("value")
+        self.assertEqual(ask("typed", "set"), "typed")
+        ask("busy", "busy", wait=False)
+        time.sleep(0.3)
+        start = time.monotonic()
+        info = self.navigate(info, "away", "goto", url=self.base + "second.html")
+        self.assertLess(time.monotonic() - start, 2)
+        info = self.navigate(info, "back", "back")
+        self.assertEqual(ask("", "blocked"), "d")
+        ask("typed", "set2")
+        self.navigate(info, "away2", "goto", url=self.base + "second.html")
+        info = self.navigate(self.info(info), "back2", "back")
+        self.assertEqual(ask("", "restored"), "typed")
 
     def test_new_documents_start_clean(self):
         info = self.open("form.html")

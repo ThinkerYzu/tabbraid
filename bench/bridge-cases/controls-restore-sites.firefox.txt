@@ -1,0 +1,54 @@
+0: far: d,false,0,restored nothing, at its first script d
+0: port: d,false,0,restored nothing, at its first script d
+0: farOuter: d,false,0,restored nothing, at its first script d
+0: farOuter: local: d,false,0,restored nothing, at its first script d
+0: farOuter: other: d,false,0,restored nothing, at its first script d
+0: nearOuter: d,false,0,restored nothing, at its first script d
+0: nearOuter: local: d,false,0,restored nothing, at its first script d
+0: nearOuter: other: d,false,0,restored nothing, at its first script d
+0: nearNoStore: d,false,0,restored nothing, at its first script d
+0: nearNoStore: local: d,false,0,restored nothing, at its first script d
+0: nearNoStore: other: d,false,0,restored nothing, at its first script d
+0: portNoStore: d,false,0,restored nothing, at its first script d
+0: farNoStore: d,false,0,restored nothing, at its first script d
+0: farNoStore: local: d,false,0,restored nothing, at its first script d
+0: farNoStore: other: d,false,0,restored nothing, at its first script d
+0: moved: d,false,0,restored nothing, at its first script d
+0: made: d,false,0,restored nothing, at its first script d
+0: nearNoStore reloaded: d,false,0,restored nothing, at its first script d
+0: nearNoStore reloaded: local: d,false,0,restored nothing, at its first script d
+0: nearNoStore reloaded: other: d,false,0,restored nothing, at its first script d
+1: far: d,false,0,restored nothing, at its first script d
+1: port: d,false,0,restored nothing, at its first script d
+1: farOuter: d,false,0,restored nothing, at its first script d
+1: farOuter: local: d,false,0,restored nothing, at its first script d
+1: farOuter: other: d,false,0,restored nothing, at its first script d
+1: nearOuter: d,false,0,restored nothing, at its first script d
+1: nearOuter: local: d,false,0,restored nothing, at its first script d
+1: nearOuter: other: d,false,0,restored nothing, at its first script d
+1: nearNoStore: d,false,0,restored nothing, at its first script d
+1: nearNoStore: local: d,false,0,restored nothing, at its first script d
+1: nearNoStore: other: d,false,0,restored nothing, at its first script d
+1: portNoStore: d,false,0,restored nothing, at its first script d
+1: farNoStore: d,false,0,restored nothing, at its first script d
+1: farNoStore: local: d,false,0,restored nothing, at its first script d
+1: farNoStore: other: d,false,0,restored nothing, at its first script d
+1: moved: d,false,0,restored nothing, at its first script d
+1: made: d,false,0,restored nothing, at its first script d
+2: far: second far,true,1,restored second far, at its first script second far
+2: port: second port,true,1,restored second port, at its first script second port
+2: farOuter: second farOuter,true,1,restored second farOuter, at its first script second farOuter
+2: farOuter: local: second farOuter local,true,1,restored second farOuter local, at its first script second farOuter local
+2: farOuter: other: second farOuter other,true,1,restored second farOuter other, at its first script second farOuter other
+2: nearOuter: second nearOuter,true,1,restored second nearOuter, at its first script second nearOuter
+2: nearOuter: local: second nearOuter local,true,1,restored second nearOuter local, at its first script second nearOuter local
+2: nearOuter: other: second nearOuter other,true,1,restored second nearOuter other, at its first script second nearOuter other
+2: nearNoStore: d,false,0,restored nothing, at its first script d
+2: nearNoStore: local: second nearNoStore local,true,1,restored second nearNoStore local, at its first script second nearNoStore local
+2: nearNoStore: other: second nearNoStore other,true,1,restored second nearNoStore other, at its first script second nearNoStore other
+2: portNoStore: d,false,0,restored nothing, at its first script d
+2: farNoStore: d,false,0,restored nothing, at its first script d
+2: farNoStore: local: second farNoStore local,true,1,restored second farNoStore local, at its first script second farNoStore local
+2: farNoStore: other: second farNoStore other,true,1,restored second farNoStore other, at its first script second farNoStore other
+2: moved: second moved,true,1,restored second moved, at its first script second moved
+2: made: d,false,0,restored nothing, at its first script d

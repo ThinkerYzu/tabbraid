@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-nostore-page</title>
+<!-- B495 (task 7b897): the frames of a page sent with Cache-Control: no-store, over a Back to it. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+</script>
+<input id="own" value="d">
+<iframe id="near" src="controls-restore-site.html"></iframe>
+<iframe id="far" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-site.html"></iframe>
+<script>
+const ask = (win, data) => new Promise(done => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = e => done(e.data);
+  win.postMessage(data, "*", [port2]);
+});
+const all = async (what, value, print) => {
+  for (const f of document.querySelectorAll("iframe")) {
+    const got = await ask(f.contentWindow, { what, value: `${value} ${f.id}` });
+    if (print) for (const line of got) log(`${f.id}: ${line}`);
+  }
+};
+const loaded = f => new Promise(done => f.addEventListener("load", done, { once: true }));
+addEventListener("load", () => setTimeout(async () => {
+  log(`own ${document.getElementById("own").value}`);
+  await all("show", "", true);
+  if (load === 0) {
+    document.getElementById("own").value = "new";
+    await all("set", "new");
+    location.href = "controls-restore-away.html";
+  } else window.__log = lines;
+}, 50));
+</script>

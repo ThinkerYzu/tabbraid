@@ -7520,6 +7520,15 @@
   // frame of this runtime, as {url, controls} by its element's key: given to the first document the
   // element loads, if it has that URL, when the page is gone back to; a reload of the page loads its
   // frames anew (nsDocShell::MaybeHandleSubframeHistory, IsLoadingFromSessionHistory).
+  //
+  // A frame that runs in another runtime is there as {remote: the driver's id for it} only (GAPS B495):
+  // the driver asks that runtime for its states and keeps them, so that no other site's process has
+  // them, and frameOpen names the id for the runtime that gets them (remoteStatesFor).
+  //
+  // A frame's document sent with Cache-Control: no-store keeps nothing of its own controls, but those
+  // of the frames in it (nsDocShell::ShouldDiscardLayoutState; the driver sees to the runtime's first
+  // document).
+  let documentNoStore = false;
   const packValue = v => {
     if (v === null || typeof v === "string") return v;
     if (implementsInterface(v, "FormData")) return { entries: v._list.map(([name, value]) => [name, packValue(value)]) };
@@ -7535,7 +7544,7 @@
   };
   const controlStates = () => {
     const out = { __proto__: null }, list = formControlNative(11);
-    for (let i = 0; i < list.length; i += 2) {
+    for (let i = 0; i < list.length && !documentNoStore; i += 2) {
       const internals = elementInternals.get(list[i]);
       const st = internals && internalsStates.get(internals);
       if (!st || (st.value === null && st.state === null) || !list[i].isConnected || reflectApply(nodeGetRootNode, list[i], []) !== document) continue;
@@ -7546,10 +7555,11 @@
       const el = keyed[i], flags = keyed[i + 2], tag = reflectApply(elementLocalName, el, []);
       let state = null;
       if (tag === "iframe" || tag === "frame") {
-        const win = frameWindowOf(el);
-        if (win && !crossOriginWindowsHeld.has(win)) state = jsonParse(win.__mrt.windowStates());
-        if (state && !objectKeys(state.controls).length) state = null;
-      } else {
+        const win = frameWindowOf(el), remote = crossFrameOf.get(el);
+        if (remote !== undefined) state = { remote };
+        else if (win && !crossOriginWindowsHeld.has(win)) state = jsonParse(win.__mrt.windowStates());
+        if (state && state.controls && !objectKeys(state.controls).length) state = null;
+      } else if (!documentNoStore) {
         if (controlKeeps[tag]) state = controlKeeps[tag][0](el, flags);
         if (flags & KEYED_DISABLED_CHANGED) state = objectAssign(state || {}, { disabled: hasAttribute(el, "disabled") });
       }
@@ -7570,6 +7580,14 @@
     reloadedFrames.delete(el);
     if (key) delete keptFrames[key];
     return kept && kept.url === url ? jsonStringify({ controls: kept.controls, traversed: !reloaded }) : undefined;
+  }
+  // The same for a document that is about to load in another runtime: the driver's id of the frame
+  // whose states it kept, or undefined.
+  function remoteStatesFor(el) {
+    const key = keptFrames && formControlNative(16, el), kept = key ? keptFrames[key] : undefined;
+    reloadedFrames.delete(el);
+    if (key) delete keptFrames[key];
+    return kept ? kept.remote : undefined;
   }
   if (!isWorker) {
     global.__mrt.frameStatesFor = frameStatesFor;
@@ -7600,7 +7618,9 @@
       if (state !== null) formControlNative(9, el, state);
     };
   };
-  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.controls) keepStates(env.navigation.controls, env.navigation.type === 2);
+  // (`traversed`: a frame runtime's document, whose page was gone back to)
+  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.controls)
+    keepStates(env.navigation.controls, env.navigation.type === 2 || !!env.navigation.traversed);
 
   // ---- text tracks: the cue classes and tracks as data (dom/media/webvtt); nothing plays ----
 
@@ -16050,8 +16070,10 @@
     },
     // a frame's window after its document changed (prelude.js's loadFrame): the document's URL
     // (about:srcdoc, or the src resolved against the parent's), and readyState back to loading
-    frameNavigated(url, referrer = "") {
+    // (`noStore`: its response had Cache-Control: no-store)
+    frameNavigated(url, referrer = "", noStore = false) {
       documentReferrer = referrer;
+      documentNoStore = noStore;
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
       pageURL = new URL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
@@ -16517,14 +16539,20 @@
         // (the element took another document before this answer came: a navigation ends the one
         // before it, nsDocShell::InternalLoad's Stop)
         if (crossFrameLoads.get(el) !== load) { unblock(); return; }
-        if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock);
-        else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer);
+        const noStore = hasNoStore(r.headers);
+        if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore);
+        else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore);
       });
       return;
     }
     if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock);
     else loadFrameDocument(el, html, url, unblock);
   };
+  // Whether a response's Cache-Control has no-store (nsHttpResponseHead::NoStore)
+  function hasNoStore(headers) {
+    return (headers || []).some(([name, value]) => name.toLowerCase() === "cache-control" &&
+      value.split(",").some(part => part.trim().toLowerCase() === "no-store"));
+  }
   // Whether a frame's window here is of another origin (a same-site or data: document's): this
   // origin's next document then needs a window of its own (openFrameWindow), as that one's global
   // keeps its origin.
@@ -16534,12 +16562,12 @@
   }
   // A frame's document in a new window of `origin` in this runtime, which takes the place of the
   // window the frame had; the browsing context keeps its name
-  function openFrameWindow(el, body, origin, type, url, referrer, unblock) {
+  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false) {
     const before = frameWindowOf(el);
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
-    win.__mrt.frameNavigated(url, referrer);
+    win.__mrt.frameNavigated(url, referrer, noStore);
     win.__mrt.runDocument(() => {
       el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
@@ -16877,7 +16905,7 @@
     // the browsing context keeps its name
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
-    win.__mrt.frameNavigated(r.url, r.referrer);
+    win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore);
     win.__mrt.runDocument(() => {
       el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
@@ -17310,7 +17338,8 @@
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
-    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined,
+      states: remoteStatesFor(el) }); } catch (e) { unblock(); return; }
     if (r.loaded === false) { unblock(); return; }
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);
@@ -17402,6 +17431,11 @@
         }
         if (m.kind === "close") {
           global.__mrt.queueRuntimeAt(() => closeRootWindow(m), m.time);
+          continue;
+        }
+        // the driver asks for the controls' states of this runtime's document: the page is being left
+        if (m.kind === "controls") {
+          bridge("frameControls", { ask: m.ask, states: jsonParse(global.__mrt.windowStates()) });
           continue;
         }
         // (another top-level window's message, end or location change: a task of the page's window)

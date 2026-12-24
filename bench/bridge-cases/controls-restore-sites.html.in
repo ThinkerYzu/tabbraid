@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-sites</title>
+<!-- B495 (task 7b897): the controls of frames of another site, of the page's site on another port, of
+     frames in those, and of frames sent with Cache-Control: no-store, over a reload of the page and a
+     Back to it. The server sends no-store for a path with "nostore". The page is on localhost. Driven
+     as controls-restore-native.html. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+</script>
+<iframe id="far" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-site.html"></iframe>
+<iframe id="port" src="http://localhost:@OTHER_PORT@/controls-restore-site.html"></iframe>
+<iframe id="farOuter" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-site-outer.html"></iframe>
+<iframe id="nearOuter" src="controls-restore-site-outer.html"></iframe>
+<iframe id="nearNoStore" src="controls-restore-site-nostore.html"></iframe>
+<iframe id="portNoStore" src="http://localhost:@OTHER_PORT@/controls-restore-site.html?nostore"></iframe>
+<iframe id="farNoStore" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-site-nostore.html"></iframe>
+<iframe id="moved" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-site.html?moved"></iframe>
+<script>
+const ask = (win, data) => new Promise(done => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = e => done(e.data);
+  win.postMessage(data, "*", [port2]);
+});
+const all = async (what, value, print) => {
+  for (const f of document.querySelectorAll("iframe")) {
+    const got = await ask(f.contentWindow, { what, value: `${value} ${f.id}` });
+    if (print) for (const line of got) log(`${f.id}: ${line}`);
+  }
+};
+const loaded = f => new Promise(done => f.addEventListener("load", done, { once: true }));
+const made = document.createElement("iframe"); made.id = "made"; made.src = "http://127.0.0.1:@PAGE_PORT@/controls-restore-site.html?made"; document.body.append(made);
+addEventListener("load", () => setTimeout(async () => {
+  await all("show", "", true);
+  if (load === 0) {
+    // a no-store frame's own reload
+    const f = document.getElementById("nearNoStore");
+    await ask(f.contentWindow, { what: "set", value: "own reload" });
+    const done = loaded(f);
+    f.contentWindow.location.reload();
+    await done;
+    for (const line of await ask(f.contentWindow, { what: "show" })) log(`nearNoStore reloaded: ${line}`);
+    await all("set", "new");
+    location.reload();
+  } else if (load === 1) {
+    await all("set", "second");
+    location.href = "controls-restore-away.html";
+  } else window.__log = lines;
+}, 50));
+</script>
