@@ -3621,8 +3621,9 @@
         if (previous instanceof Text) mergeWithNextTextNode(previous);
       }));
       // `text` is the content of a, script and title
-      for (const name of ["HTMLAnchorElement", "HTMLScriptElement", "HTMLTitleElement"]) {
-        def(name, "text", function () { return this.textContent; }, function (v) { this.textContent = String(v); });
+      def("HTMLAnchorElement", "text", function () { return this.textContent; }, function (v) { this.textContent = String(v); });
+      for (const name of ["HTMLScriptElement", "HTMLTitleElement"]) {
+        def(name, "text", function () { return this.textContent; }, ceReactions(function (v) { setElementText(this, `${v}`); }));
       }
       // the URL parts of a link (HTMLHyperlinkElementUtils), from its href, against its base URL
       // (nodeBase: <base href> applies)
@@ -6204,6 +6205,8 @@
   // has any
   const formControlNative = isWorker ? null : global.__mrtFormControl;
   delete global.__mrtFormControl;
+  // an element's text set, its first text node kept (SetTextContentReusingText); only within ceReactions
+  const setElementText = (el, text) => formControlNative(19, el, text);
   const isCustomControl = el => formControlNative(1, el) === 2, hasCustomControls = () => formControlNative(1) === 2;
   // a dirty value: set, and whether it is empty
   const setDirtyValue = (el, v) => setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, FORM_VALUE_DIRTY | (v === "" ? FORM_VALUE_EMPTY : 0));
@@ -6255,26 +6258,17 @@
     // mValueModeFlag eModeValue and mDefaultValue), so its reflector is kept too: a collected one
     // would take the entry with it.
     const outputDefaults = new WeakMap();
-    // nsContentUtils::SetNodeTextContent with aTryReuse: the first text child is kept and changed
-    const setOutputText = (el, v) => {
-      const isText = n => n.nodeType === 3 || n.nodeType === 4;
-      if (v !== "") {
-        while (el.firstChild && !isText(el.firstChild)) el.removeChild(el.firstChild);
-        const text = el.firstChild;
-        if (text) {
-          text.data = v;
-          while (el.lastChild && el.lastChild !== text) el.removeChild(el.lastChild);
-          return;
-        }
-      }
-      reflectApply(domTextContent.set, el, [v]);
-    };
     LZ(HTMLOutputElement.prototype, "defaultValue", "accessor");
     LZ(HTMLOutputElement.prototype, "value", "accessor");
     lazyPieces[LAZY_TEXTAREA] = () => {
       // @PIECE forms-textarea
       const def = lazyDef, defM = lazyDefM;
-      def("HTMLTextAreaElement", "defaultValue", function () { return this.textContent; }, ceReactions(function (v) { this.textContent = v === null ? "" : String(v); }));
+      def("HTMLTextAreaElement", "defaultValue", function () { return this.textContent; }, ceReactions(function (v) {
+            // (emptied first, so the text node is a new one: HTMLTextAreaElement::SetDefaultValue)
+            v = `${v}`;
+            setElementText(this, "");
+            setElementText(this, v);
+          }));
       def("HTMLTextAreaElement", "value", function () {
             return textareaValues.has(this) ? textareaValues.get(this) : normalizeLines(this.textContent);
           }, function (v) {
@@ -6287,12 +6281,12 @@
       def("HTMLOutputElement", "defaultValue", function () { return outputDefaults.has(this) ? outputDefaults.get(this) : this.textContent; }, ceReactions(function (v) {
             v = `${v}`;
             if (outputDefaults.has(this)) outputDefaults.set(this, v);
-            else setOutputText(this, v);
+            else setElementText(this, v);
           }));
       def("HTMLOutputElement", "value", function () { return this.textContent; }, ceReactions(function (v) {
             v = `${v}`;
             if (!outputDefaults.has(this)) { outputDefaults.set(this, this.textContent); formControlNative(5, this); }
-            setOutputText(this, v);
+            setElementText(this, v);
           }));
       // @END forms-textarea
     };
@@ -6316,7 +6310,7 @@
     controlResets.output = el => {
       const value = outputDefaults.has(el) ? outputDefaults.get(el) : el.textContent;
       outputDefaults.delete(el);
-      setOutputText(el, value);
+      setElementText(el, value);
     };
   }
   // A text control's selection (B214: Instagram's search box calls select() as it opens, and the
@@ -13829,6 +13823,14 @@
     try { href = el.sheet ? el.sheet.href : null; } catch (e) {}
     return rules.map(r => proxyCSS(r, href || document.baseURI, href || undefined));
   };
+  // Which sheet of `el` the copy's rules are from: 0 until script edits its rules, then a new value at
+  // each edit and each new sheet. A <style> whose text is set to what it already was has a new sheet
+  // without the edits (B477), and no other sign of it: its text node and the data are the same.
+  const sheetVersion = el => { const edits = cssomEdits.get(el); return edits ? edits + "/" + __mrtCssom(CSSOM.generation, el) : 0; };
+  const mirrorSheet = (el, rec, ops) => {
+    const e = sheetVersion(el);
+    if (e !== rec.e) { rec.e = e; ops.push(["s", rec.i, sheetRules(el)]); }
+  };
   // a form control's value and checkedness as JSON (null for other elements), read with the DOM's
   // own getters (React puts a value property of its own on each input); and what the tab gives a new
   // one from its attributes and text
@@ -13875,7 +13877,7 @@
     }
     if (env.httpViewer && isMedia(node)) mediaLink.els.set(i, new WeakRef(node));
     const a = mirrorAttrs(node);
-    const rec = { i, a: jsonStringify(a), e: cssomEdits.get(node) || 0, k: "" };
+    const rec = { i, a: jsonStringify(a), e: sheetVersion(node), k: "" };
     mirror.windows.set(node, global);
     mirror.sent.set(node, rec);
     mirror.byId.set(i, node);
@@ -13946,8 +13948,7 @@
     if (node.nodeType === 1) {
       const a = mirrorAttrs(node), text = jsonStringify(a);
       if (text !== rec.a) { rec.a = text; ops.push(["a", rec.i, a]); }
-      const e = cssomEdits.get(node) || 0;
-      if (e !== rec.e) { rec.e = e; ops.push(["s", rec.i, sheetRules(node)]); }
+      mirrorSheet(node, rec, ops);
       if (rec.v !== undefined) { mirrorControl(node, rec, ops); mirror.controls.add(node); }
       if (rec.ce !== undefined) mirrorCustom(node, rec, ops);
       if (rec.f !== undefined) mirror.frames.add(node);
@@ -14006,6 +14007,8 @@
     mirror.byId.set(rec.i, node);
     if (node.nodeType === 3 || rec.leaf) {
       if (node.nodeType !== 1 && rec.d !== node.data) { rec.d = node.data; ops.push(["d", rec.i, node.nodeType === 3 ? mirrorData(node) : node.data]); }
+      const owner = node.nodeType === 3 ? node.parentNode : null, ownerRec = owner && mirror.sent.get(owner);
+      if (ownerRec && ownerRec.e) mirrorSheet(owner, ownerRec, ops);
       return;
     }
     if (node.nodeType === 1) {
@@ -14023,6 +14026,8 @@
       }
     }
     mirrorChildren(node, rec, ops, false);
+    // (new children, a new sheet: the viewer keeps the rules it was last given)
+    if (rec.e) mirrorSheet(node, rec, ops);
   }
   // A node the copy has, and below it, sent again as the runtime has it although its records match:
   // the tab's own editor changed that subtree (droppedEdit). Its children's lists name the ids the
@@ -14049,8 +14054,7 @@
     for (const el of cssomTouched) {
       const rec = mirror.sent.get(el);
       if (!rec || rec.e === undefined || !mine(el)) continue;
-      const e = cssomEdits.get(el) || 0;
-      if (e !== rec.e) { rec.e = e; ops.push(["s", rec.i, sheetRules(el)]); }
+      mirrorSheet(el, rec, ops);
     }
     cssomTouched.clear();
     for (const el of mirror.controls) {

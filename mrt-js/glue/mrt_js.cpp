@@ -2833,6 +2833,7 @@ NATIVE(CharacterData_set_data) {
 }
 // (native_nodes.h: the script children changed steps follow)
 static bool Node_set_textContent(JSContext* cx, unsigned argc, JS::Value* vp);
+static void ScriptChildrenChanged(JSContext* cx, JS::HandleObject global, uint32_t el);
 
 // childNodes and children: live lists (native_lists.h)
 static bool Node_childNodes(JSContext* cx, unsigned argc, JS::Value* vp);
@@ -3949,6 +3950,26 @@ static void SetTextContent(JSContext* cx, uint32_t aNode, const std::string& aVa
   mb.NodesAdded();
 }
 
+// An element's text set with its first text node kept (nsContentUtils::SetNodeTextContent with
+// aTryReuse), for the setters Gecko passes that for; the others replace the node (SetTextContent).
+//
+// The page sees which one it is: the text node stays the same one, a characterData observer hears of
+// it, and every other child goes with a record of its own, because Gecko opens no mutation batch here.
+// Without a text node to keep, or for an empty value, the text is set as by SetTextContent.
+static void SetTextContentReusingText(JSContext* cx, uint32_t aElement, const std::string& aValue) {
+  auto isText = [](uint32_t n) { return mrt_dom_kind(tJs->host, n) == KIND_TEXT; };
+  if (!aValue.empty()) {
+    uint32_t first;
+    while ((first = FirstChild(aElement)) && !isText(first)) RemoveChildInternal(cx, aElement, first);
+    if (first) {
+      SetTextContent(cx, first, aValue);
+      for (uint32_t last; (last = LastChild(aElement)) != first;) RemoveChildInternal(cx, aElement, last);
+      return;
+    }
+  }
+  SetTextContent(cx, aElement, aValue);
+}
+
 // __mrtReplaceChildren(target, node): ParentNode.replaceChildren after the nodes and strings are
 // made into one node (nsINode::ReplaceChildren): the children removed and `node` appended in a
 // batch that allows nested ones. `node` may be null.
@@ -4940,6 +4961,8 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  16 its state key, or undefined
 //  17 what the viewer's copy needs of a custom element (CustomElementForMirror), or undefined
 //  18 its shadow root whatever its mode, or null: for the viewer's copy, never for the page
+//  19 (text): its text is set, its first text node kept (SetTextContentReusingText); the caller has the
+//     reactions scope
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5045,6 +5068,15 @@ NATIVE(Global_mrtFormControl) {
       return true;
     }
     case 17: return CustomElementForMirror(cx, id, args.rval());
+    case 19: {
+      std::string text;
+      if (!ArgDOMString(cx, args.get(2), text)) return false;
+      SetTextContentReusingText(cx, id, text);
+      // (not MemberGlobal: the return value set above took the callee's slot)
+      JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
+      ScriptChildrenChanged(cx, global, id);
+      return true;
+    }
     case 9: {
       LifecycleCallbackArgs restored;
       restored.mState = std::make_shared<JS::PersistentRootedValue>(cx, args.get(2));

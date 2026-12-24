@@ -641,6 +641,18 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertTrue(lines, log[-2000:])
         self.assertEqual(lines[-1], json.loads((HERE / "bridge-cases/reaction-order.firefox.json").read_text()))
 
+    def test_text_reuse(self):
+        """Task 6279b (B477): which setters of <style>, <script>, <title>, <textarea> and <output> keep the
+        text node, and the mutation records of each, as in release Firefox (text-reuse.firefox.json, the log
+        of compare_bridge.py text-reuse)."""
+        self.root.joinpath("text-reuse.html").write_bytes((HERE / "bridge-cases/text-reuse.html").read_bytes())
+        result, data = self.run_page("text-reuse")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "text-reuse.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        self.assertEqual(lines[-1], json.loads((HERE / "bridge-cases/text-reuse.firefox.json").read_text()))
+
     def test_svg_geometry(self):
         """Task 12c1f (B456), Fidelity's empty Balance chart: getBBox, the SVG text lengths, SVG's font
         attributes and font-size rounding, as Firefox 162 gives them (svg-geometry.firefox.json, the log of

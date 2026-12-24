@@ -251,6 +251,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   reaction-order  custom element reactions when innerHTML and its neighbours (outerHTML, insertAdjacentHTML,
                 setHTMLUnsafe, replaceChildren, textContent) replace custom elements (GAPS B465): the callbacks'
                 order, the tree each one sees, and the mutation records
+  text-reuse    the setters that keep an element's text node and change its data, and those that replace it (GAPS
+                B477): of <style>, <script>, <title>, <textarea> and <output>, over several kinds of children;
+                the mutation records, ranges, the style sheet, a script that gets its text late
   form-data     a form's data (GAPS B463): fieldset.elements, new FormData(form) and the formdata event, the bytes
                 the server gets of a binary File from a form, fetch and XMLHttpRequest, an <output> and its form's reset
   form-target   links and forms whose target names a frame (GAPS B462): GET and POST and its encodings, a submit

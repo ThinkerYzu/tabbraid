@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>style-text</title>
+<!-- B477 (task 6279b): the viewer's copy follows a <style> whose text is set, on its same text node,
+     in the page and in a frame: other text, and the same text after script edited the sheet's rules.
+     Each click on "go" does the next step in both; "step" shows it, and the colors the page has. -->
+<style id="sheet">p { color: rgb(1, 0, 0) }</style>
+<button id="go">go</button>
+<p id="box">text</p>
+<div id="step"></div>
+<iframe id="frame" srcdoc="<style id=sheet>p { color: rgb(1, 0, 0) }</style><p id=box>text</p>"></iframe>
+<script>
+const steps = [
+  s => { s.innerHTML = "p { color: rgb(2, 0, 0) }"; },
+  s => { s.sheet.insertRule("p { color: rgb(3, 0, 0) !important }", 0); },
+  s => { s.innerHTML = "p { color: rgb(2, 0, 0) }"; },
+  s => { s.sheet.insertRule("p { color: rgb(4, 0, 0) !important }", 0); },
+  s => { s.textContent = "p { color: rgb(5, 0, 0) }"; },
+  s => { s.innerHTML = "p { color: rgb(6, 0, 0) }"; s.sheet.insertRule("p { color: rgb(7, 0, 0) !important }", 0); },
+  s => { s.textContent = s.textContent; s.sheet.insertRule("p { background-color: rgb(8, 0, 0) }", 0); },
+  s => { s.textContent = ""; },
+];
+let step = 0;
+const show = () => {
+  const colors = [document, document.getElementById("frame").contentDocument].map(d => {
+    const cs = d.defaultView.getComputedStyle(d.getElementById("box"));
+    return cs.color + " " + cs.backgroundColor;
+  });
+  document.getElementById("step").textContent = JSON.stringify([step, ...colors]);
+};
+document.getElementById("go").addEventListener("click", () => {
+  const change = steps[step++];
+  for (const d of [document, document.getElementById("frame").contentDocument]) change(d.getElementById("sheet"));
+  show();
+});
+addEventListener("load", show);
+</script>

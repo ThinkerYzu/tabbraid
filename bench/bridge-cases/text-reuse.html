@@ -1,0 +1,202 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>text-reuse</title>
+<!-- B477 (task 6279b): which setters keep an element's text node and change its data, and which
+     replace it. Each step logs the mutation records (childList and characterData), what became of the
+     first text node, and the children. Logged lines are compared with Firefox. -->
+<body>
+<div id="root"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const root = document.getElementById("root");
+const names = new Map();
+const name = n => n && (names.get(n) || (n.nodeType === 3 ? JSON.stringify(n.data) : n.nodeType === 8 ? "<!---->" : n.nodeType === 4 ? "cdata" : n.localName));
+const record = r => r.type === "characterData" ? `data@${name(r.target)} was ${JSON.stringify(r.oldValue)}` :
+  `list -[${[...r.removedNodes].map(name)}] +[${[...r.addedNodes].map(name)}] prev=${name(r.previousSibling)} next=${name(r.nextSibling)}`;
+const observer = new MutationObserver(() => {});
+const observe = el => observer.observe(el, { childList: true, characterData: true, characterDataOldValue: true, subtree: true });
+
+const text = s => document.createTextNode(s), el = tag => document.createElement(tag), comment = () => document.createComment("c");
+const contents = {
+  "nothing": () => [],
+  "text": () => [text("one")],
+  "empty text": () => [text("")],
+  "two texts": () => [text("one"), text("two")],
+  "element": () => [el("b")],
+  "element, text, element, text": () => [el("b"), text("one"), el("i"), text("two")],
+  "comments and text": () => [comment(), comment(), text("one"), comment()],
+  "text in an element": () => { const b = el("b"); b.append("in"); return [b, text("one")]; },
+  "cdata": () => [document.implementation.createDocument(null, "x").createCDATASection("one"), text("two")],
+};
+const setters = {
+  style: ["innerHTML", "textContent", "innerText"],
+  script: ["innerHTML", "textContent", "text", "innerText"],
+  title: ["innerHTML", "textContent", "text", "innerText"],
+  textarea: ["innerHTML", "textContent", "defaultValue", "value"],
+  output: ["innerHTML", "textContent", "defaultValue", "value"],
+  div: ["innerHTML", "textContent"],
+  a: ["text"],
+};
+const make = (tag, children) => {
+  const e = el(tag);
+  if (tag === "script") e.type = "text/plain";
+  e.append(...children);
+  root.append(e);
+  return e;
+};
+function step(what, e, change) {
+  names.clear();
+  [...e.childNodes].forEach((n, i) => names.set(n, `${n.nodeType === 1 ? n.localName : n.nodeType === 8 ? "comment" : "text"}${i}`));
+  const first = [...e.childNodes].find(n => n.nodeType === 3 || n.nodeType === 4);
+  observer.disconnect();
+  observe(e);
+  let threw = "";
+  try { change(e); } catch (x) { threw = ` threw ${x.name}`; }
+  const records = observer.takeRecords().map(record).join(" | ") || "no record";
+  const kept = !first ? "" : first.parentNode === e ? ` kept=${JSON.stringify(first.data)}` : ` gone=${JSON.stringify(first.data)}`;
+  log(`${what}:${threw} ${records};${kept} now [${[...e.childNodes].map(name)}]`);
+}
+for (const [tag, list] of Object.entries(setters)) for (const setter of list) for (const [content, children] of Object.entries(contents)) {
+  for (const value of ["new", ""]) {
+    const e = make(tag, children());
+    step(`${tag}.${setter} = "${value}", ${content}`, e, e => { e[setter] = value; });
+    e.remove();
+  }
+}
+
+// ---- the same text, null, a detached element, twice, an output's modes and reset ----
+const one = tag => make(tag, [text("one")]);
+for (const [tag, setter] of [["style", "innerHTML"], ["style", "textContent"], ["script", "innerHTML"], ["script", "text"], ["title", "text"], ["output", "value"], ["textarea", "defaultValue"]]) {
+  step(`${tag}.${setter}, the same text`, one(tag), e => { e[setter] = "one"; });
+  step(`${tag}.${setter}, null`, one(tag), e => { e[setter] = null; });
+  step(`${tag}.${setter}, undefined`, one(tag), e => { e[setter] = undefined; });
+  step(`${tag}.${setter}, a number`, one(tag), e => { e[setter] = 5; });
+  step(`${tag}.${setter}, markup`, one(tag), e => { e[setter] = "<b>x</b>&amp;"; });
+  step(`${tag}.${setter}, detached`, (() => { const e = one(tag); e.remove(); return e; })(), e => { e[setter] = "new"; });
+  step(`${tag}.${setter}, twice`, one(tag), e => { e[setter] = "new"; e[setter] = "newer"; });
+}
+root.textContent = "";
+{
+  const form = el("form"), out = el("output");
+  root.append(form);
+  out.append("first");
+  form.append(out);
+  step("output, value then defaultValue", out, e => { e.value = "v"; e.defaultValue = "d"; });
+  step("output, its form's reset", out, () => form.reset());
+  step("output, defaultValue after the reset", out, e => { e.defaultValue = "d2"; });
+  const area = el("textarea");
+  area.append("first");
+  form.append(area);
+  step("textarea, dirty, then defaultValue", area, e => { e.value = "typed"; e.defaultValue = "d"; });
+  log(`value ${area.value}, default ${area.defaultValue}`);
+  step("textarea, its form's reset", area, () => form.reset());
+  log(`value ${area.value}, default ${area.defaultValue}`);
+}
+// (innerHTML of an SVG <style> or <script>, and textContent of the first, are the general setters)
+for (const tag of ["style", "script", "title"]) for (const setter of ["innerHTML", "textContent"]) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  e.append("one");
+  step(`svg ${tag}.${setter}`, e, e => { e[setter] = "new"; });
+}
+step("document.title", document.querySelector("title"), () => { document.title = "t2"; });
+step("title.text, the document's", document.querySelector("title"), e => { e.text = "t3"; });
+log(`document.title ${document.title}`);
+
+// ---- no observer ----
+for (const [tag, list] of Object.entries(setters)) for (const setter of list) {
+  observer.disconnect();
+  const e = one(tag), node = e.firstChild;
+  e[setter] = "new";
+  log(`${tag}.${setter}, unobserved: ${node.parentNode === e ? "kept" : "gone"} ${JSON.stringify(node.data)}`);
+}
+
+// ---- a range and the selection in the text ----
+for (const [tag, setter] of [["style", "innerHTML"], ["title", "text"], ["output", "value"], ["textarea", "defaultValue"], ["div", "textContent"]]) {
+  const e = one(tag), range = document.createRange(), after = document.createRange();
+  range.setStart(e.firstChild, 1);
+  range.setEnd(e.firstChild, 3);
+  after.setStart(e, 1);
+  e[setter] = "newer";
+  const at = r => [r.startContainer, r.startOffset, r.endContainer, r.endOffset].map(v => typeof v === "number" ? v : v.nodeType === 3 ? "text" : v.localName).join(" ");
+  log(`ranges, ${tag}.${setter}: ${at(range)}; ${at(after)}`);
+}
+
+// ---- the sheet follows, once for each change ----
+{
+  root.textContent = "";
+  const box = el("p"), style = el("style");
+  root.append(box, style);
+  const color = () => getComputedStyle(box).color;
+  for (const setter of ["innerHTML", "textContent"]) {
+    style[setter] = "p { color: rgb(1, 0, 0) }";
+    const sheet = style.sheet, node = style.firstChild;
+    log(`sheet, ${setter}: ${color()}`);
+    style[setter] = "p { color: rgb(2, 0, 0) }";
+    log(`changed: ${color()} same sheet ${style.sheet === sheet} same node ${style.firstChild === node} rules ${style.sheet.cssRules.length}`);
+    const second = style.sheet;
+    style[setter] = "p { color: rgb(2, 0, 0) }";
+    log(`the same text: same sheet ${style.sheet === second}`);
+    style.sheet.insertRule("p { color: rgb(3, 0, 0) !important }");
+    log(`a rule added: ${color()}`);
+    style[setter] = "p { color: rgb(2, 0, 0) }";
+    log(`the same text again: ${color()}`);
+    style.prepend(el("b"), "p { color: rgb(4, 0, 0) !important }");
+    log(`more children: ${color()}`);
+    style[setter] = "p { color: rgb(5, 0, 0) }";
+    log(`one text: ${color()} children ${style.childNodes.length}`);
+    style[setter] = "";
+    log(`empty: ${color()} children ${style.childNodes.length} sheet ${!!style.sheet}`);
+    const empty = style.sheet;
+    style[setter] = "";
+    log(`empty again: same sheet ${style.sheet === empty}`);
+  }
+}
+
+// ---- a script that waits for its text runs when it gets it ----
+window.ran = [];
+for (const setter of ["innerHTML", "textContent", "text"]) for (const [content, children] of Object.entries({ nothing: () => [], "empty text": () => [text("")], element: () => [el("b")], "element and empty text": () => [el("b"), text("")] })) {
+  const s = el("script");
+  s.append(...children());
+  root.append(s);
+  s[setter] = `ran.push("${setter}")`;
+  log(`script.${setter} over ${content}: ran ${ran.splice(0)}`);
+  s[setter] = `ran.push("again")`;
+  log(`and again: ran ${ran.splice(0)}`);
+}
+
+// ---- custom elements among the removed children ----
+{
+  const calls = [];
+  customElements.define("x-e", class extends HTMLElement { disconnectedCallback() { calls.push(`out, ${JSON.stringify(this.was.textContent)}`); } });
+  for (const [tag, setter] of [["style", "innerHTML"], ["script", "text"], ["title", "text"], ["output", "value"], ["output", "defaultValue"], ["textarea", "defaultValue"]]) {
+    const x = el("x-e"), y = el("x-e"), e = make(tag, [x, text("one"), y]);
+    x.was = y.was = e;
+    e[setter] = "new";
+    calls.push("set");
+    log(`custom elements in ${tag}.${setter}: ${calls.splice(0).join(", ")}`);
+  }
+}
+
+{
+  const calls = [], form = el("form"), out = el("output");
+  customElements.define("x-r", class extends HTMLElement { disconnectedCallback() { calls.push(`out, ${JSON.stringify(out.textContent)}`); } });
+  root.append(form);
+  form.append(out);
+  out.append("one");
+  out.value = "v";
+  out.append(el("x-r"), el("x-r"));
+  form.reset();
+  calls.push("reset");
+  log(`custom elements in an output that is reset: ${calls.join(", ")}`);
+}
+
+// ---- the page's own textContent is not used ----
+{
+  const d = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+  Object.defineProperty(Node.prototype, "textContent", { configurable: true, get: d.get, set(v) { log("the page's setter ran"); d.set.call(this, v); } });
+  for (const [tag, setter] of [["script", "text"], ["title", "text"], ["output", "value"], ["textarea", "defaultValue"]]) one(tag)[setter] = "new";
+  Object.defineProperty(Node.prototype, "textContent", d);
+}
+log("end");
+</script>

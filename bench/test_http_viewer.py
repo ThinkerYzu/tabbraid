@@ -2173,6 +2173,8 @@ class Runtime(unittest.TestCase):
             page = "label-focus.html?closed"
         if self._testMethodName == "test_browser_closed_shadow":
             page = "closed-shadow.html"
+        if self._testMethodName == "test_browser_style_text":
+            page = "style-text.html"
         if self._testMethodName == "test_browser_custom_states":
             page = "custom-states.html"
         if self._testMethodName == "test_browser_controls_restored":
@@ -7564,6 +7566,46 @@ onmessage = e => {{
         self.proc.wait(timeout=20)
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_style_text(self):
+        # Task 6279b (B477): the copy follows a <style> whose text node keeps its place while its data is
+        # set, in the page and in a frame: other text, and the same text after script edited the rules.
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        plain = "rgba(0, 0, 0, 0)"
+        want = [[f"rgb({n}, 0, 0)", back] for n, back in [(1, plain), (2, plain), (3, plain), (2, plain), (4, plain), (5, plain),
+                                                           (7, plain), (6, "rgb(8, 0, 0)"), (0, plain)]]
+        colors = 'const cs = getComputedStyle(document.getElementById("box")); return [cs.color, cs.backgroundColor];'
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        seen = [None]
+        def page():
+            browser.switch_to_frame()
+            browser.switch_to_frame(browser.find_element("id", "page"))
+        def shown(step):
+            page()
+            said = browser.execute_script('return document.getElementById("step").textContent')
+            top = browser.execute_script(colors)
+            browser.switch_to_frame(browser.find_element("id", "frame"))
+            frame = browser.execute_script(colors)
+            page()
+            seen[0] = (said, top, frame)
+            both = " ".join(want[step])
+            return said == json.dumps([step, both, both], separators=(",", ":")) and top == frame == want[step]
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            for step in range(len(want)):
+                if step:
+                    browser.find_element("id", "go").click()
+                self.until(lambda: shown(step))
+        except Exception:
+            print("STEP", step, "want", want[step], "seen", seen[0]); raise
+        finally:
+            firefox_exit.close(browser)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_custom_states(self):

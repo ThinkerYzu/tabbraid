@@ -1617,6 +1617,8 @@ bench/bridge-cases/body-form-data.html
 bench/bridge-cases/controls-restore.html
 bench/bridge-cases/face-features.html
 bench/bridge-cases/part-rules.html
+bench/bridge-cases/text-reuse.html
+bench/bridge-cases/text-reuse.firefox.json
 bench/bridge-cases/form-data.html
 bench/bridge-cases/form-double-submit.html
 bench/bridge-cases/form-encoding.html
@@ -1647,4 +1649,5 @@ bench/http-viewer/custom-states.html
 bench/http-viewer/custom-states-child.html
 bench/http-viewer/custom-states.js
 bench/http-viewer/closed-shadow.html
+bench/http-viewer/style-text.html
 bench/http-viewer/closed-shadow-child.html

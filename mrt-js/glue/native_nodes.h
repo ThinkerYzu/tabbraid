@@ -1010,7 +1010,9 @@ NATIVE(Node_set_textContent) {
   std::string text;
   // (DOMString?: undefined is null too)
   if (!args.get(0).isNullOrUndefined() && !ArgDOMString(cx, args.get(0), text)) return false;
-  SetTextContent(cx, self, text);
+  // (HTMLStyleElement::SetTextContentInternal keeps its text node; a <script>'s textContent does not)
+  if (IsHTMLNamed(self, "style")) SetTextContentReusingText(cx, self, text);
+  else SetTextContent(cx, self, text);
   JS::RootedObject global(cx, MemberGlobal(args));
   ScriptChildrenChanged(cx, global, self);
   args.rval().setUndefined();
@@ -1730,7 +1732,7 @@ NATIVE(InnerHTML_set) {
   if (!args.get(0).isNull() && !ArgDOMString(cx, args.get(0), html)) return false;
   args.rval().setUndefined();
   if (IsRawTextHTML(self)) {
-    SetTextContent(cx, self, html);
+    SetTextContentReusingText(cx, self, html);
     ScriptChildrenChanged(cx, global, self);
     return true;
   }
