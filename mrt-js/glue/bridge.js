@@ -217,6 +217,7 @@
   // The table, select, cue, setHTML, title, viewer-sync and render helpers use them too (B449), and
   // so do the reflected-attribute setters written here, which in Gecko call SetAttr (B452).
   const domCreateElement = isWorker ? null : Document.prototype.createElement,
+    domCreateElementNS = isWorker ? null : Document.prototype.createElementNS,
     domCreateTextNode = isWorker ? null : Document.prototype.createTextNode,
     domCreateDocumentFragment = isWorker ? null : Document.prototype.createDocumentFragment,
     domSetAttribute = isWorker ? null : Element.prototype.setAttribute,
@@ -227,7 +228,6 @@
     domRemoveAttributeNS = isWorker ? null : Element.prototype.removeAttributeNS,
     domAppendChild = isWorker ? null : Node.prototype.appendChild,
     domInsertBefore = isWorker ? null : Node.prototype.insertBefore,
-    domQuerySelector = isWorker ? null : Document.prototype.querySelector,
     domTextContent = isWorker ? null : reflectGetOwnPropertyDescriptor(Node.prototype, "textContent"),
     domHead = isWorker ? null : reflectGetOwnPropertyDescriptor(Document.prototype, "head").get;
   // An attribute the runtime reads, sets or removes by its name is the one in no namespace, as in Gecko's
@@ -2785,11 +2785,7 @@
   }
   // a script's source: its child text content (HTML #prepare-the-script-element, step 4: the
   // data of its Text children, CDATA sections included, not of a script element nested in it)
-  const childText = el => {
-    let text = "";
-    for (let c = el.firstChild; c !== null; c = c.nextSibling) if (c.nodeType === 3 || c.nodeType === 4) text += c.data;
-    return text;
-  };
+  const childText = el => formControlNative(23, el);
   global.__mrt.scriptText = childText;
   function runScriptElement(el, dynamic) {
     if (ran.has(el)) return;
@@ -3740,10 +3736,10 @@
         if (next && next.previousSibling instanceof Text) mergeWithNextTextNode(next.previousSibling);
         if (previous instanceof Text) mergeWithNextTextNode(previous);
       }));
-      // `text` is the content of a, script and title
+      // `text` is all the text in an a, but only a script's or title's own, not that in its child elements
       def("HTMLAnchorElement", "text", function () { return this.textContent; }, function (v) { this.textContent = String(v); });
       for (const name of ["HTMLScriptElement", "HTMLTitleElement"]) {
-        def(name, "text", function () { return this.textContent; }, ceReactions(function (v) { setElementText(this, `${v}`); }));
+        def(name, "text", function () { return childText(this); }, ceReactions(function (v) { setElementText(this, `${v}`); }));
       }
       // the URL parts of a link (HTMLHyperlinkElementUtils), from its href, against its base URL
       // (nodeBase: <base href> applies)
@@ -6401,14 +6397,14 @@
     lazyPieces[LAZY_TEXTAREA] = () => {
       // @PIECE forms-textarea
       const def = lazyDef, defM = lazyDefM;
-      def("HTMLTextAreaElement", "defaultValue", function () { return this.textContent; }, ceReactions(function (v) {
+      def("HTMLTextAreaElement", "defaultValue", function () { return childText(this); }, ceReactions(function (v) {
             // (emptied first, so the text node is a new one: HTMLTextAreaElement::SetDefaultValue)
             v = `${v}`;
             setElementText(this, "");
             setElementText(this, v);
           }));
       def("HTMLTextAreaElement", "value", function () {
-            return textareaValues.has(this) ? textareaValues.get(this) : normalizeLines(this.textContent);
+            return textareaValues.has(this) ? textareaValues.get(this) : normalizeLines(childText(this));
           }, function (v) {
             const old = this.value;
             textareaValues.set(this, normalizeLines(v === null ? "" : String(v)));
@@ -7164,7 +7160,7 @@
       const parts = [];
       const walk = n => {
         for (let c = n.firstChild; c; c = c.nextSibling) {
-          if (c.nodeType === 3) parts.push(c.data);
+          if (c.nodeType === 3 || c.nodeType === 4) parts.push(c.data);
           else if (c.nodeType === 1 && c.localName !== "script") walk(c);
         }
       };
@@ -14415,7 +14411,7 @@
     ? jsonStringify([domCall(DOM_OWN.inputValue, el), domCall(DOM_OWN.inputChecked, el)])
     : jsonStringify([domCall(DOM_OWN.textareaValue, el), false]));
   const controlDefault = el => {
-    if (el.localName === "textarea") return jsonStringify([el.textContent.replace(/\r\n?/g, "\n"), false]);
+    if (el.localName === "textarea") return jsonStringify([childText(el).replace(/\r\n?/g, "\n"), false]);
     const t = (readAttribute(el, "type") || "").toLowerCase();
     const v = readAttribute(el, "value") ?? (t === "checkbox" || t === "radio" ? "on" : "");
     return jsonStringify([v, hasAttribute(el, "checked")]);
@@ -18391,14 +18387,30 @@
       return false;
     });
     // (the title element found, made and filled without the page's DOM methods, as Gecko does: B449)
-    const titleElement = doc => reflectApply(domQuerySelector, doc, ["title"]);
-    lazyDef("Document", "title", function () { const t = titleElement(this); return t ? reflectApply(domTextContent.get, t, []).trim() : ""; },
-      function (v) {
-        let t = titleElement(this);
+    // Document::GetTitle and SetTitle: its white space is collapsed, and script can set it only in a
+    // document whose root is an HTML element or an SVG <svg>
+    const titleElement = doc => formControlNative(24, doc);
+    lazyDef("Document", "title", function () {
+      const t = titleElement(this);
+      return t ? childText(t).replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "") : "";
+    }, function (v) {
+      v = `${v}`;
+      const root = this.documentElement;
+      if (!root) return;
+      const SVG = "http://www.w3.org/2000/svg", svg = root.namespaceURI === SVG && root.localName === "svg";
+      if (!svg && root.namespaceURI !== "http://www.w3.org/1999/xhtml") return;
+      let t = titleElement(this);
+      if (!t && svg) {
+        t = reflectApply(domCreateElementNS, this, [SVG, "title"]);
+        reflectApply(domInsertBefore, root, [t, root.firstChild]);
+      } else if (!t) {
         const head = reflectApply(domHead, this, []);
-        if (!t && head) { t = reflectApply(domCreateElement, this, ["title"]); reflectApply(domAppendChild, head, [t]); }
-        if (t) reflectApply(domTextContent.set, t, [String(v)]);
-      });
+        if (!head) return;
+        t = reflectApply(domCreateElementNS, this, ["http://www.w3.org/1999/xhtml", "title"]);
+        reflectApply(domAppendChild, head, [t]);
+      }
+      reflectApply(domTextContent.set, t, [v]);
+    });
     const focus_ = function focus(options) {
       const area = this.ownerDocument === global.document ? focusableArea(this) : null;
       if (!area) return;

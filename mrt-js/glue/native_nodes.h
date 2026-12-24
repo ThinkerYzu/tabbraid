@@ -162,6 +162,15 @@ static std::string TextData(uint32_t node) {
   mrt_dom_text_content(tJs->host, node, &s, &len);
   return std::string(s, len);
 }
+// The text of an element's own text and CDATA children, not of what is in its child elements
+// (nsContentUtils::GetNodeTextContent with aDeep false).
+static std::string OwnText(uint32_t element) {
+  std::string out;
+  for (uint32_t c = FirstChild(element); c; c = NextSibling(c)) {
+    if (mrt_dom_kind(tJs->host, c) == KIND_TEXT) out += TextData(c);
+  }
+  return out;
+}
 static std::string NameOf(uint32_t node) {
   const char* s;
   size_t len;
@@ -752,6 +761,22 @@ static bool IsElementNamed(uint32_t node, std::string_view name, int32_t* ns = n
 static bool IsHTMLNamed(uint32_t node, std::string_view name) {
   int32_t ns;
   return IsElementNamed(node, name, &ns) && ns == NS_HTML;
+}
+// The element that gives a document its title, or 0 (Document::GetTitleElement): the first <title>
+// child of an SVG document's root, else the document's first HTML <title>.
+static uint32_t TitleElement(uint32_t document) {
+  for (uint32_t root = FirstChild(document); root; root = NextSibling(root)) {
+    int32_t ns;
+    if (!IsElementNamed(root, "svg", &ns) || ns != NS_SVG) continue;
+    for (uint32_t c = FirstChild(root); c; c = NextSibling(c)) {
+      if (IsElementNamed(c, "title", &ns) && ns == NS_SVG) return c;
+    }
+    return 0;
+  }
+  for (uint32_t n = FirstChild(document); n; n = NextInTree(n, document)) {
+    if (IsHTMLNamed(n, "title")) return n;
+  }
+  return 0;
 }
 static uint32_t FirstElementChild(uint32_t node) {
   for (uint32_t c = FirstChild(node); c; c = NextSibling(c)) {
@@ -1688,9 +1713,7 @@ NATIVE(InnerHTML_get) {
   THIS_NODE;
   std::string out;
   if (IsRawTextHTML(self)) {
-    for (uint32_t c = FirstChild(self); c; c = NextSibling(c)) {
-      if (NodeTypeOf(c) == 3) out += TextData(c);
-    }
+    out = OwnText(self);
   } else {
     uint32_t parent = ContentOf(self);
     for (uint32_t c = FirstChild(parent); c; c = NextSibling(c)) SerializeHTML(c, out, false);

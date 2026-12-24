@@ -657,8 +657,9 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
 
     def test_text_reuse(self):
         """Task 6279b (B477): which setters of <style>, <script>, <title>, <textarea> and <output> keep the
-        text node, and the mutation records of each, as in release Firefox (text-reuse.firefox.json, the log
-        of compare_bridge.py text-reuse)."""
+        text node, and the mutation records of each; task 15475 (B503): which getters leave out the text of
+        child elements, and document.title. As in release Firefox (text-reuse.firefox.json, the log of
+        compare_bridge.py text-reuse)."""
         self.root.joinpath("text-reuse.html").write_bytes((HERE / "bridge-cases/text-reuse.html").read_bytes())
         result, data = self.run_page("text-reuse")
         self.assert_standalone(result, data)

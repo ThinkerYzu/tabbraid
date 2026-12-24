@@ -191,6 +191,94 @@ for (const setter of ["innerHTML", "textContent", "text"]) for (const [content, 
   log(`custom elements in an output that is reset: ${calls.join(", ")}`);
 }
 
+// ---- the getters: which read only the element's own text children, and which its descendants' (B503) ----
+{
+  const nested = {
+    ...contents,
+    "element between texts": () => { const b = el("b"); b.append("in"); return [text("one"), b, comment(), text("two")]; },
+    "only an element": () => { const b = el("b"); b.append("in"); return [b]; },
+    "line breaks and white space": () => [text(" a\r\nb\r"), el("i"), text("\nc \t d\u00a0 ")],
+    "a surrogate pair in two texts": () => [text("\ud83d"), text("\ude00")],
+  };
+  const getters = {
+    script: ["text", "innerHTML", "textContent"], style: ["innerHTML", "textContent"], title: ["text", "textContent"],
+    textarea: ["defaultValue", "value", "textLength", "textContent"], a: ["text"], output: ["value", "defaultValue"], option: ["text"],
+  };
+  for (const [tag, list] of Object.entries(getters)) for (const [content, children] of Object.entries(nested)) {
+    const e = make(tag, children());
+    log(`get ${tag}, ${content}: ${list.map(name => `${name} ${JSON.stringify(e[name])}`).join(", ")}`);
+    e.remove();
+  }
+  // a textarea
+  const inner = () => { const b = el("b"); b.append("in"); return b; };
+  const form = el("form"), area = el("textarea");
+  root.append(form);
+  form.append(area);
+  area.name = "t";
+  area.required = true;
+  area.placeholder = "p";
+  const state = what => log(`textarea, ${what}: value ${JSON.stringify(area.value)} default ${JSON.stringify(area.defaultValue)} length ${area.textLength} sent ${JSON.stringify(new FormData(form).get("t"))} missing ${area.validity.valueMissing} placeholder ${area.matches(":placeholder-shown")} caret ${area.selectionStart}`);
+  const b = inner();
+  area.append(b);
+  state("an element");
+  b.firstChild.data = "changed";
+  state("the element's text changed");
+  area.append("one");
+  state("and a text");
+  const copy = area.cloneNode(true);
+  log(`a copy: ${JSON.stringify(copy.value)} ${JSON.stringify(copy.defaultValue)}`);
+  area.select();
+  log(`selected: ${area.selectionStart} ${area.selectionEnd}`);
+  form.reset();
+  state("reset");
+  area.value = "typed";
+  state("typed");
+  form.reset();
+  state("reset again");
+  area.lastChild.remove();
+  state("the text removed");
+  area.defaultValue = "d";
+  state("defaultValue set");
+  form.remove();
+
+  // document.title, of this document and of others
+  const title = document.querySelector("title"), named = (what, d) => log(`document.title, ${what}: ${JSON.stringify(d.title)}`);
+  title.replaceChildren(inner(), "one");
+  named("an element and a text", document);
+  title.replaceChildren(inner());
+  named("an element", document);
+  title.replaceChildren(" a \n\t b\f", comment(), "\r c\u00a0 \v ");
+  named("white space", document);
+  title.textContent = "text-reuse";
+  const SVG = "http://www.w3.org/2000/svg", XHTML = "http://www.w3.org/1999/xhtml";
+  const parse = (s, type) => new DOMParser().parseFromString(s, type);
+  const children = n => n ? [...n.childNodes].map(c => `${c.nodeName}${c.nodeType === 1 ? `(${c.textContent})` : ""}`).join(" ") : "none";
+  const documents = {
+    "an SVG title in the body": () => parse("<body><svg><title>s</title></svg>", "text/html"),
+    "an SVG title before the HTML one": () => parse("<body><svg><title>s</title></svg><title>h</title>", "text/html"),
+    "two titles": () => parse("<title>1</title><title>2</title>", "text/html"),
+    "no title": () => parse("<p>", "text/html"),
+    "no head": () => { const d = parse("<p>", "text/html"); d.head.remove(); return d; },
+    "a title and no head": () => { const d = parse("<p>", "text/html"), t = d.createElement("title"); d.head.remove(); t.append("b"); d.body.append(t); return d; },
+    "no root": () => { const d = parse("<p>", "text/html"); d.documentElement.remove(); return d; },
+    "an SVG document": () => parse(`<svg xmlns="${SVG}"><g><title>deep</title></g><title>s <a>in</a> t</title><title>2</title></svg>`, "image/svg+xml"),
+    "an SVG document, its title deep": () => parse(`<svg xmlns="${SVG}"><g><title>deep</title></g></svg>`, "image/svg+xml"),
+    "an SVG document with an HTML title": () => parse(`<svg xmlns="${SVG}"><title xmlns="${XHTML}">h</title></svg>`, "image/svg+xml"),
+    "an XML document": () => parse(`<x><title>x</title></x>`, "text/xml"),
+    "an XML document with an HTML title": () => parse(`<x><title xmlns="${XHTML}">h</title></x>`, "text/xml"),
+  };
+  for (const [what, open] of Object.entries(documents)) {
+    const d = open();
+    named(what, d);
+    d.title = "new  title";
+    named(`${what}, set`, d);
+    const t = [...d.querySelectorAll("title")];
+    log(`its titles: ${t.map(t => `${t.namespaceURI === SVG ? "svg" : t.namespaceURI === XHTML ? "html" : "none"} in ${t.parentNode.nodeName} [${children(t)}]`).join(", ")}; root ${children(d.documentElement)}`);
+    d.title = "";
+    log(`emptied: ${JSON.stringify(d.title)} ${t.length ? t[0].childNodes.length : ""}`);
+  }
+}
+
 // ---- the page's own textContent is not used ----
 {
   const d = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");

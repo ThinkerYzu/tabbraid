@@ -2837,6 +2837,8 @@ NATIVE(CharacterData_set_data) {
 // (native_nodes.h: the script children changed steps follow)
 static bool Node_set_textContent(JSContext* cx, unsigned argc, JS::Value* vp);
 static void ScriptChildrenChanged(JSContext* cx, JS::HandleObject global, uint32_t el);
+static std::string OwnText(uint32_t element);
+static uint32_t TitleElement(uint32_t document);
 
 // childNodes and children: live lists (native_lists.h)
 static bool Node_childNodes(JSContext* cx, unsigned argc, JS::Value* vp);
@@ -4968,6 +4970,8 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  20 (type, value): whether the value is valid for that type, one of number, date, time and datetime-local
 //  21 its language, or undefined when nothing says
 //  22 its parent element in the flat tree, or null: a slot in a closed root too, so never for the page
+//  23 the text of its own text children, without its child elements' (OwnText)
+//  24 (document): the element that gives its title, or null (TitleElement)
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5097,6 +5101,11 @@ NATIVE(Global_mrtFormControl) {
       size_t len;
       return !mrt_dom_language(tJs->host, id, &s, &len) || NewString(cx, s, len, args.rval());
     }
+    case 23: {
+      std::string text = OwnText(id);
+      return NewString(cx, text.data(), text.size(), args.rval());
+    }
+    case 24: return Wrap(cx, TitleElement(id), args.rval());
     case 9: {
       LifecycleCallbackArgs restored;
       restored.mState = std::make_shared<JS::PersistentRootedValue>(cx, args.get(2));
