@@ -64,3 +64,26 @@ fn first_line_rules_parse_but_style_nothing_and_has_stays_off_in_sheets() {
     assert_eq!(color("div"), "rgb(4, 5, 6)");
     assert_eq!(color("span"), "rgb(0, 0, 0)");
 }
+
+#[test]
+fn styles_for_queries_of_pseudo_elements_layout_does_not_build() {
+    // B502: getComputedStyle's argument, and the page's and forms.css's rules for them.
+    let parse = PseudoElement::parse_for_computed_style;
+    assert_eq!(parse("::placeholder"), Some(PseudoElement::Placeholder));
+    assert_eq!(parse(":First-Letter"), Some(PseudoElement::FirstLetter));
+    assert_eq!(parse("::-moz-range-thumb"), Some(PseudoElement::MozRangeThumb));
+    for refused in ["", "placeholder", ":placeholder", "::placeholder ", " ::placeholder", ":: placeholder", "::placeholder:hover",
+        "::slider-thumb", "::-servo-anonymous-box", "::nosuch", "::part(p)", ":", "::"] {
+        assert_eq!(parse(refused), None, "{refused:?}");
+    }
+    let sd = styled("<p>x</p><input placeholder=h><button>b</button>",
+        "p::first-letter{color:rgb(1, 2, 3)} ::-moz-range-thumb:hover, p{color:rgb(4, 5, 6)} input::file-selector-button{color:rgb(7, 8, 9)}");
+    let color = |tag, pseudo| sd.pseudo_style_for_query(find(&sd, tag), pseudo).unwrap().get_inherited_text().clone_color().to_css_string();
+    assert_eq!(color("p", PseudoElement::FirstLetter), "rgb(1, 2, 3)");
+    assert_eq!(color("p", PseudoElement::Selection), "rgb(4, 5, 6)");
+    assert_eq!(color("input", PseudoElement::FileSelectorButton), "rgb(7, 8, 9)");
+    let display = |pseudo| sd.pseudo_style_for_query(find(&sd, "input"), pseudo).unwrap().get_box().clone_display().to_css_string();
+    assert_eq!(display(PseudoElement::Placeholder), "inline-block");
+    assert_eq!(display(PseudoElement::FileSelectorButton), "inline-block");
+    assert_eq!(sd.computed(find(&sd, "button")).unwrap().get_box().clone_display().to_css_string(), "inline-block");
+}

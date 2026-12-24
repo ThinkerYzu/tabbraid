@@ -257,6 +257,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 nested trees, the cascade's order, and restyles when a part, an export, a host or a sheet changes
   lang-restyle  :lang() rules when lang or xml:lang changes (GAPS B501): what is under the element, at any depth
                 and in shadow trees, up to a nearer language, and the siblings a rule reaches from it
+  pseudo-computed-style  getComputedStyle of pseudo-elements (GAPS B502): each name Firefox knows, with and without
+                rules and a box, the browser's own rules for those of controls, how the argument may be
+                written, changes, parts and shadow trees, and which names a style rule may use
   style-out-of-flat-tree  getComputedStyle outside the flat tree (GAPS B499): a host's child in no slot, a slot's
                 unused fallback content, what is in them, as slots come and go, animated, and the children of
                 elements Firefox gives a shadow tree of its own (video, textarea, text and date inputs)

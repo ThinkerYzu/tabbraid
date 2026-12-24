@@ -308,9 +308,10 @@ impl RegisteredSpeculativePainters for NoPainters {
 ///   - the pseudo-class `:-moz-select-list-box` becomes the attribute test of a list box: `select:is([multiple], [size]:not([size="0"], [size="1"], [size=""]))`
 ///     (HTMLSelectElement::Size is the `size` attribute as an unsigned integer, 0 when missing or malformed).
 ///     The rules for it had `padding-inline: 0` and the forced `line-height: normal` of the options.
-///   - the selector `::file-selector-button` (unknown here) is removed from the selector lists that
-///     have `button` (a selector list with one bad selector is dropped whole, which dropped the
-///     padding, border and font of every button and button-type input).
+///   - the selectors of a text control's and a select's inner boxes (`::-moz-text-control-editing-root`,
+///     `::-moz-text-control-preview`, `::-moz-select-content`; unknown here) are removed from the
+///     lists that have `::placeholder`, whose style `getComputedStyle` gives (B502). So is
+///     `:not(:-moz-autofill-preview)`: no control here previews an autofill.
 fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     const HEADINGS: &str = r#"@media not (-moz-pref("dom.headingoffset.enabled")) {"#;
     const BORDER: &str = ":-moz-table-border-nonzero";
@@ -322,12 +323,13 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         ("border: 2px groove ThreeDFace;", "border: 2px groove gray;"),
         ("border: 1px solid ThreeDShadow;", "border: 1px solid gray;"),
     ];
-    const FILE_SELECTOR_LINES: [&str; 5] = [
-        "::file-selector-button,\n",
-        "::file-selector-button:hover,\n",
-        "::file-selector-button:active:hover,\n",
-        ":is(:disabled, :disabled:active)::file-selector-button,\n",
-        "  ::file-selector-button,\n",
+    const PLACEHOLDER_LISTS: [(&str, &str); 6] = [
+        ("\n::placeholder,\n::-moz-text-control-editing-root,\n::-moz-text-control-preview {", "\n::placeholder {"),
+        ("\n::placeholder,\n::-moz-text-control-preview {", "\n::placeholder {"),
+        ("\ninput::placeholder,\ninput::-moz-text-control-preview {", "\ninput::placeholder {"),
+        ("\n:placeholder-shown:not(:-moz-autofill-preview)::placeholder,\n:-moz-autofill-preview::-moz-text-control-preview {", "\n:placeholder-shown::placeholder {"),
+        ("\ninput::placeholder,\ninput::-moz-text-control-editing-root,\ninput::-moz-text-control-preview {", "\ninput::placeholder {"),
+        ("\n::placeholder,\n::-moz-text-control-editing-root,\n::-moz-select-content,\noptgroup::before {", "\n::placeholder,\noptgroup::before {"),
     ];
     // A select with `multiple` or a size above 1 is a list box (the pseudo-class :-moz-select-list-box).
     const SELECT_LIST_BOX: &str = ":-moz-select-list-box";
@@ -352,8 +354,7 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         || css.contains(MARKER)
         || SYSTEM_FONTS.iter().any(|f| css.contains(f))
         || SYSTEM_COLOR_BORDERS.iter().any(|(b, _)| css.contains(b))
-        || css.contains("button,\n::file-selector-button {")
-        || FILE_SELECTOR_LINES.iter().any(|l| css.contains(l));
+        || PLACEHOLDER_LISTS.iter().any(|(l, _)| css.contains(l));
     if !needs_patch {
         return std::borrow::Cow::Borrowed(css);
     }
@@ -369,11 +370,9 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     for (from, to) in SYSTEM_COLOR_BORDERS {
         out = out.replace(from, to);
     }
-    for l in FILE_SELECTOR_LINES {
-        out = out.replace(l, "");
+    for (from, to) in PLACEHOLDER_LISTS {
+        out = out.replace(from, to);
     }
-    // the rule that ends the list with it (`button, ::file-selector-button {`: `white-space: unset`, ...)
-    out = out.replace("button,\n::file-selector-button {", "button {");
     out = out.replace(SELECT_LIST_BOX, SELECT_LIST_BOX_SELECTOR);
     std::borrow::Cow::Owned(out)
 }
@@ -1293,7 +1292,8 @@ impl StyleDom {
     /// The style `getComputedStyle(element, pseudo)` reads: the pseudo-element's style when it exists
     /// (`pseudo_style`), else the style it would have, computed and not kept, as Gecko's
     /// `ResolveStyleLazily` gives it for a pseudo-element that generates no box (an `::after` with no
-    /// `content` reads `content: none`).
+    /// `content` reads `content: none`), and for those layout has no style of (`::placeholder`,
+    /// `::first-letter`, `::selection`). One that no rule matches inherits from the element.
     pub fn pseudo_style_for_query(&self, id: NodeId, pseudo: style::selector_parser::PseudoElement) -> Option<ServoArc<ComputedValues>> {
         if let Some(style) = self.pseudo_style(id, pseudo.clone()) {
             return Some(style);

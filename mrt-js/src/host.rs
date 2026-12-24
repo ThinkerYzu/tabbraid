@@ -4065,10 +4065,23 @@ extern "C" fn mrt_dom_attr_names(h: *mut c_void, id: u32, out: *mut *const c_cha
     h.give(names, out, len);
 }
 
+/// The pseudo-element `getComputedStyle`'s second argument names: `None` for the element itself, which
+/// an argument that does not start with a colon gives too, and an error for a name that has no style
+/// at all.
+///
+/// Gecko: layout/style/nsComputedDOMStyle.cpp NS_NewComputedDOMStyle.
+fn computed_style_pseudo(argument: &str) -> Result<Option<mrt_style::style::selector_parser::PseudoElement>, ()> {
+    match mrt_style::style::selector_parser::PseudoElement::parse_for_computed_style(argument) {
+        Some(pseudo) => Ok(Some(pseudo)),
+        None if argument.starts_with(':') => Err(()),
+        None => Ok(None),
+    }
+}
+
 /// `getComputedStyle`'s declaration (prelude.js): op 0 the value of the property `name` of element
-/// `id` with pseudo-element `pseudo` ("" for none; Gecko's parse: `::before`, `:before`, `::after`,
-/// `:after`, `::marker`; any other gives an empty style); op 1 `length`; op 2 the name at index
-/// `name` (`item`); op 10 "1" when element `id` has a style to read (`has_computed_style`). Returns 1.
+/// `id` with pseudo-element argument `pseudo` (`computed_style_pseudo`); op 1 `length`; op 2 the name
+/// at index `name` (`item`); op 10 "1" when element `id` has a style to read (`has_computed_style`).
+/// Returns 1.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_computed_style(
     h: *mut c_void,
@@ -4081,20 +4094,12 @@ extern "C" fn mrt_dom_computed_style(
     out: *mut *const c_char,
     out_len: *mut usize,
 ) -> i32 {
-    use mrt_style::style::selector_parser::PseudoElement;
     let h = unsafe { host(h) };
     let (pseudo, name) = unsafe { (text(pseudo, pseudo_len), text(name, name_len)) };
     let names = mrt_layout::ComputedPropertyNames();
     let result = match op {
         0 => {
-            let pseudo = match pseudo.to_ascii_lowercase().as_str() {
-                "" => Ok(None),
-                "::before" | ":before" => Ok(Some(PseudoElement::Before)),
-                "::after" | ":after" => Ok(Some(PseudoElement::After)),
-                "::marker" => Ok(Some(PseudoElement::Marker)),
-                _ => Err(()),
-            };
-            match pseudo {
+            match computed_style_pseudo(pseudo) {
                 Ok(pseudo) if valid(h, id) => h.computed_value(id, pseudo, name),
                 _ => String::new(),
             }
@@ -4158,7 +4163,7 @@ extern "C" fn mrt_dom_computed_style(
             String::new()
         }
         // (Gecko's nsComputedDOMStyle::Length: 0 without a style. The names stay: IndexedGetter)
-        1 => if h.has_computed_style(id) { names.len().to_string() } else { "0".into() },
+        1 => if computed_style_pseudo(pseudo).is_ok() && h.has_computed_style(id) { names.len().to_string() } else { "0".into() },
         10 => if h.has_computed_style(id) { "1".into() } else { String::new() },
         2 => name.parse::<usize>().ok().and_then(|i| names.get(i)).map(|n| n.to_string()).unwrap_or_default(),
         _ => String::new(),

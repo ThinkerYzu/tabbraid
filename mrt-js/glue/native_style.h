@@ -261,9 +261,13 @@ static bool DeclLength(JSContext* cx, JS::HandleObject decl, uint32_t* n) {
       *n = d > 0 && d < 4294967295.0 ? uint32_t(d) : 0;
       return true;
     }
-    case DK_COMPUTED:
-      s = ComputedOp(COMPUTED_LENGTH, DeclElement(decl), std::string(), std::string());
+    case DK_COMPUTED: {
+      std::string pseudo;
+      JS::RootedValue p(cx, js::GetProxyReservedSlot(decl, DS_PSEUDO));
+      if (!ArgUTF8(cx, p, pseudo)) return false;
+      s = ComputedOp(COMPUTED_LENGTH, DeclElement(decl), pseudo, std::string());
       break;
+    }
     case DK_INLINE:
       s = StyleOp(STYLE_LENGTH, InlineCss(DeclElement(decl)), std::string()).value_or("0");
       break;

@@ -70,6 +70,14 @@ pub enum PseudoElement {
     SliderThumb,
     SliderTrack,
     MozProgressBar,
+    // Firefox's others with no argument, for style rules and getComputedStyle (mini runtime,
+    // tab-hibernation B502). Layout never asks for their style.
+    MozRangeTrack,
+    MozRangeProgress,
+    MozRangeThumb,
+    MozMeterBar,
+    Cue,
+    TargetText,
 
     // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
     ServoTextControlInnerContainer,
@@ -102,13 +110,19 @@ impl ToCss for PseudoElement {
             DetailsContent => "::details-content",
             Marker => "::marker",
             FirstLine => "::first-line",
-            ColorSwatch => "::color-swatch",
+            ColorSwatch => "::-moz-color-swatch",
             FileSelectorButton => "::file-selector-button",
             Placeholder => "::placeholder",
             SliderFill => "::slider-fill",
             SliderTrack => "::slider-track",
             SliderThumb => "::slider-thumb",
             MozProgressBar => "::-moz-progress-bar",
+            MozRangeTrack => "::-moz-range-track",
+            MozRangeProgress => "::-moz-range-progress",
+            MozRangeThumb => "::-moz-range-thumb",
+            MozMeterBar => "::-moz-meter-bar",
+            Cue => "::cue",
+            TargetText => "::target-text",
             ServoTextControlInnerContainer => "::-servo-text-control-inner-container",
             ServoTextControlInnerEditor => "::-servo-text-control-inner-editor",
             ServoAnonymousBox => "::-servo-anonymous-box",
@@ -124,6 +138,98 @@ impl ToCss for PseudoElement {
 impl ::selectors::parser::PseudoElement for PseudoElement {
     fn parses_as_element_backed(&self) -> bool {
         matches!(self, Self::DetailsContent)
+    }
+
+    // The `supports_user_action_state` ones of Gecko's pseudo_elements.toml.
+    fn accepts_state_pseudo_classes(&self) -> bool {
+        matches!(
+            self,
+            Self::DetailsContent
+                | Self::ColorSwatch
+                | Self::FileSelectorButton
+                | Self::Placeholder
+                | Self::SliderFill
+                | Self::SliderThumb
+                | Self::SliderTrack
+                | Self::MozProgressBar
+                | Self::MozRangeTrack
+                | Self::MozRangeProgress
+                | Self::MozRangeThumb
+                | Self::MozMeterBar
+        )
+    }
+}
+
+impl PseudoElement {
+    /// The pseudo-element called `name` (without its colons, in any case), for a page or for the
+    /// browser's own style sheets, which know a few more. Which names a page may use follows
+    /// Gecko's pseudo_elements.toml, with release Firefox's prefs (mini runtime, tab-hibernation
+    /// B502).
+    pub fn from_name(name: &str, in_user_agent_stylesheet: bool) -> Option<Self> {
+        use self::PseudoElement::*;
+        let (pseudo, for_pages) = match_ignore_ascii_case! { name,
+            "before" => (Before, true),
+            "after" => (After, true),
+            "backdrop" => (Backdrop, true),
+            "selection" => (Selection, true),
+            "file-selector-button" => (FileSelectorButton, true),
+            "first-letter" => (FirstLetter, true),
+            "first-line" => (FirstLine, true),
+            "marker" => (Marker, true),
+            "details-content" => (DetailsContent, true),
+            "placeholder" => (Placeholder, true),
+            "cue" => (Cue, true),
+            "target-text" => (TargetText, true),
+            "-moz-color-swatch" => (ColorSwatch, true),
+            "-moz-progress-bar" => (MozProgressBar, true),
+            "-moz-range-track" => (MozRangeTrack, true),
+            "-moz-range-progress" => (MozRangeProgress, true),
+            "-moz-range-thumb" => (MozRangeThumb, true),
+            "-moz-meter-bar" => (MozMeterBar, true),
+            "slider-fill" => (SliderFill, false),
+            "slider-thumb" => (SliderThumb, false),
+            "slider-track" => (SliderTrack, false),
+            "-servo-text-control-inner-container" => (ServoTextControlInnerContainer, false),
+            "-servo-text-control-inner-editor" => (ServoTextControlInnerEditor, false),
+            "-servo-anonymous-box" => (ServoAnonymousBox, false),
+            "-servo-anonymous-table" => (ServoAnonymousTable, false),
+            "-servo-anonymous-table-row" => (ServoAnonymousTableRow, false),
+            "-servo-anonymous-table-cell" => (ServoAnonymousTableCell, false),
+            "-servo-table-grid" => (ServoTableGrid, false),
+            "-servo-table-wrapper" => (ServoTableWrapper, false),
+            _ => return None,
+        };
+        (for_pages || in_user_agent_stylesheet).then_some(pseudo)
+    }
+
+    /// Parses `getComputedStyle`'s pseudo-element argument; `None` for one that names no
+    /// pseudo-element a page may use. White space around it or inside is refused, comments are not.
+    ///
+    /// Gecko: `Servo_ParsePseudoElement` and `PseudoElement::parse_ignore_enabled_state`. Those
+    /// with an argument (`::highlight()`, `::view-transition-group()`) are not in this build.
+    pub fn parse_for_computed_style(text: &str) -> Option<Self> {
+        use cssparser::Token;
+        let mut input = CssParser::new(text);
+        // (`expect_colon` below would skip it)
+        if input.try_parse(|i| i.expect_whitespace().map(|_| ())).is_ok() {
+            return None;
+        }
+        input.expect_colon().ok()?;
+        let mut next = input.next_including_whitespace().ok()?.clone();
+        let one_colon = !matches!(next, Token::Colon);
+        if !one_colon {
+            next = input.next_including_whitespace().ok()?.clone();
+        }
+        let Token::Ident(name) = next else {
+            return None;
+        };
+        if one_colon && !selectors::parser::is_css2_pseudo_element(&name) {
+            return None;
+        }
+        if input.next_including_whitespace().is_ok() {
+            return None;
+        }
+        Self::from_name(&name, false)
     }
 }
 
@@ -269,6 +375,12 @@ impl PseudoElement {
             | PseudoElement::SliderThumb
             | PseudoElement::SliderTrack
             | PseudoElement::MozProgressBar
+            | PseudoElement::MozRangeTrack
+            | PseudoElement::MozRangeProgress
+            | PseudoElement::MozRangeThumb
+            | PseudoElement::MozMeterBar
+            | PseudoElement::Cue
+            | PseudoElement::TargetText
             | PseudoElement::ServoTextControlInnerContainer
             | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
             PseudoElement::ServoAnonymousBox
@@ -301,6 +413,7 @@ impl PseudoElement {
                 PropertyFlags::APPLIES_TO_MARKER
             },
             PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
+            PseudoElement::Cue => PropertyFlags::APPLIES_TO_CUE,
             _ => return None,
         })
     }
@@ -333,7 +446,7 @@ impl PseudoElement {
     /// Whether this pseudo-element is the ::target-text pseudo.
     #[inline]
     pub fn is_target_text(&self) -> bool {
-        false
+        *self == PseudoElement::TargetText
     }
 
     /// Whether this is a highlight pseudo-element that is styled lazily during
@@ -359,6 +472,10 @@ impl PseudoElement {
                     | Self::SliderThumb
                     | Self::SliderTrack
                     | Self::MozProgressBar
+                    | Self::MozRangeTrack
+                    | Self::MozRangeProgress
+                    | Self::MozRangeThumb
+                    | Self::MozMeterBar
                     | Self::ServoTextControlInnerContainer
                     | Self::ServoTextControlInnerEditor,
             )
@@ -694,76 +811,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
     }
 
     fn parse_pseudo_element(&self, name: CowRcStr<'i>) -> Result<PseudoElement, ParseError> {
-        use self::PseudoElement::*;
-        let pseudo_element = match_ignore_ascii_case! { &name,
-            "before" => Before,
-            "after" => After,
-            "backdrop" => Backdrop,
-            "selection" => Selection,
-            "file-selector-button" => FileSelectorButton,
-            "first-letter" => FirstLetter,
-            "first-line" => FirstLine,
-            "marker" => Marker,
-            "details-content" => DetailsContent,
-            "color-swatch" => ColorSwatch,
-            "placeholder" => Placeholder,
-            "-servo-text-control-inner-container" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoTextControlInnerContainer
-            },
-            "-servo-text-control-inner-editor" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoTextControlInnerEditor
-            },
-            "slider-fill" => SliderFill,
-            "slider-thumb" => SliderThumb,
-            "slider-track" => SliderTrack,
-            "-moz-progress-bar" => MozProgressBar,
-            "-servo-anonymous-box" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoAnonymousBox
-            },
-            "-servo-anonymous-table" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoAnonymousTable
-            },
-            "-servo-anonymous-table-row" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoAnonymousTableRow
-            },
-            "-servo-anonymous-table-cell" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoAnonymousTableCell
-            },
-            "-servo-table-grid" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoTableGrid
-            },
-            "-servo-table-wrapper" => {
-                if !self.in_user_agent_stylesheet() {
-                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-                }
-                ServoTableWrapper
-            },
-            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-
-        };
-
-        Ok(pseudo_element)
+        PseudoElement::from_name(&name, self.in_user_agent_stylesheet())
+            .ok_or_else(|| ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
     }
 
     fn default_namespace(&self) -> Option<Namespace> {

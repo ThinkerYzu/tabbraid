@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pseudo-computed-style</title>
+<!-- B502 (task 8f289): getComputedStyle(element, pseudo) for the pseudo-elements Firefox knows, not only
+     ::before, ::after and ::marker: the style is resolved for the call (Gecko's ResolveStyleLazily),
+     whether or not the element has such a box. A name Firefox does not know gives empty strings, and an
+     argument that does not start with a colon gives the element's own style. -->
+<style>
+  body { margin: 8px; color: rgb(1, 1, 1); font: 16px sans-serif; }
+  #p { color: rgb(2, 2, 2); --own: 5px; }
+  .r::first-letter { color: rgb(10, 0, 0); float: left; font-size: 2em; position: absolute; --own: 6px; }
+  .r::first-line { color: rgb(11, 0, 0); float: left; background-color: rgb(11, 1, 1); display: block; }
+  .r::selection { color: rgb(12, 0, 0); background-color: rgb(12, 1, 1); }
+  .r::backdrop { color: rgb(13, 0, 0); opacity: 0.5; }
+  .r::marker { color: rgb(14, 0, 0); }
+  .r::placeholder { color: rgb(15, 0, 0); opacity: 0.25; position: absolute; float: left; }
+  .r::file-selector-button { color: rgb(16, 0, 0); width: 50%; padding: 1em; }
+  .r::details-content { color: rgb(17, 0, 0); display: grid; }
+  .r::-moz-progress-bar { background-color: rgb(18, 0, 0); }
+  .r::-moz-range-track { background-color: rgb(19, 0, 0); height: 7px; }
+  .r::-moz-range-progress { background-color: rgb(20, 0, 0); }
+  .r::-moz-range-thumb { background-color: rgb(21, 0, 0); width: 9px; }
+  .r::-moz-meter-bar { background-color: rgb(22, 0, 0); }
+  .r::-moz-color-swatch { background-color: rgb(23, 0, 0); }
+  .r::cue { color: rgb(24, 0, 0); }
+  .r::target-text { color: rgb(25, 0, 0); }
+  .r::color-swatch { color: rgb(26, 0, 0); }
+  .r::slider-thumb { color: rgb(27, 0, 0); }
+  .r::slider-track { color: rgb(28, 0, 0); }
+  .r::slider-fill { color: rgb(29, 0, 0); }
+  .none { display: none; }
+  .imp::first-letter { color: rgb(30, 0, 0) !important; }
+  p.imp::first-letter { color: rgb(31, 0, 0); }
+  .legacy:first-letter { color: rgb(32, 0, 0); } .legacy:first-line { color: rgb(33, 0, 0); }
+  .late.on::placeholder { color: rgb(34, 0, 0); } .late:disabled::file-selector-button { color: rgb(35, 0, 0); }
+  @media (max-width: 1px) { .r::first-letter { color: rgb(99, 0, 0); } }
+  x-h::part(f)::file-selector-button { color: rgb(36, 0, 0); } x-h::part(f)::placeholder { color: rgb(37, 0, 0); }
+  x-h::part(f)::first-letter { color: rgb(38, 0, 0); }
+</style>
+<p id="p">text</p><p id="r" class="r">text</p><p id="none" class="r none"><i id="under" class="r">x</i></p>
+<p id="imp" class="imp">text</p><p id="legacy" class="legacy">text</p>
+<ul><li id="li" class="r">item</li></ul>
+<input id="text" placeholder="hint"><input id="textr" class="r" placeholder="hint"><textarea id="area" placeholder="hint"></textarea>
+<input id="file" type="file"><input id="filer" class="r" type="file"><input id="fileoff" type="file" disabled>
+<input id="range" type="range"><input id="ranger" class="r" type="range"><input id="color" type="color"><input id="colorr" class="r" type="color">
+<progress id="progress" value="1" max="2"></progress><progress id="progressr" class="r" value="1" max="2"></progress>
+<meter id="meter" value="1" max="2"></meter><meter id="meterr" class="r" value="1" max="2"></meter>
+<details id="closed"><summary>s</summary>x</details><details id="open" open><summary>s</summary>x</details><details id="detailsr" class="r"><summary>s</summary>x</details>
+<dialog id="dialog">d</dialog>
+<input id="late" class="late" placeholder="hint"><input id="latefile" class="late" type="file">
+<x-h id="host"></x-h>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const PROPS = ["color", "background-color", "display", "position", "float", "opacity", "width", "font-size", "--own"];
+const read = (el, pseudo, props = PROPS) => { const s = getComputedStyle(el, pseudo); return JSON.stringify(props.map(p => s.getPropertyValue(p))) + (s.length > 200 ? "" : ` length ${s.length}`); };
+const NAMES = ["first-letter", "first-line", "selection", "backdrop", "marker", "placeholder", "file-selector-button", "details-content",
+  "-moz-progress-bar", "-moz-range-track", "-moz-range-progress", "-moz-range-thumb", "-moz-meter-bar", "-moz-color-swatch", "cue", "target-text",
+  "color-swatch", "slider-thumb", "slider-track", "slider-fill", "before", "after"];
+
+// ---- every name, on an element with rules, without, and without a box ----
+for (const n of NAMES) {
+  log(`${n}: ${read($("r"), "::" + n)}`);
+  log(`${n}, no rule: ${read($("p"), "::" + n)}`);
+  log(`${n}, no box: ${read($("none"), "::" + n, ["color", "background-color", "display"])} ${read($("under"), "::" + n, ["color", "background-color", "display"])}`);
+  log(`${n}, supports: ${CSS.supports(`selector(::${n})`)}`);
+}
+
+// ---- the controls' own ----
+const FORM = ["color", "background-color", "display", "opacity", "width", "height", "white-space", "overflow-x", "padding-left", "margin-left", "border-top-width", "border-top-style", "box-sizing", "font-size", "cursor", "user-select"];
+for (const [id, n] of [["text", "placeholder"], ["textr", "placeholder"], ["area", "placeholder"], ["file", "file-selector-button"], ["filer", "file-selector-button"],
+  ["range", "-moz-range-track"], ["range", "-moz-range-progress"], ["range", "-moz-range-thumb"], ["ranger", "-moz-range-track"],
+  ["ranger", "-moz-range-progress"], ["ranger", "-moz-range-thumb"], ["color", "-moz-color-swatch"], ["colorr", "-moz-color-swatch"], ["progress", "-moz-progress-bar"],
+  ["progressr", "-moz-progress-bar"], ["meter", "-moz-meter-bar"], ["meterr", "-moz-meter-bar"], ["closed", "details-content"], ["open", "details-content"],
+  ["detailsr", "details-content"], ["dialog", "backdrop"]])
+  log(`#${id}::${n}: ${read($(id), "::" + n, FORM)}`);
+// (a button's border color and a disabled one's background are not Firefox's yet, here as on <button>)
+log(`disabled: ${read($("fileoff"), "::file-selector-button", ["color", "border-top-style", "cursor"])}`);
+log(`content-visibility: ${read($("closed"), "::details-content", ["content-visibility"])} ${read($("open"), "::details-content", ["content-visibility"])}`);
+log(`marker: ${read($("li"), "::marker", ["color", "white-space", "font-size"])}`);
+log(`important: ${read($("imp"), "::first-letter", ["color"])}`);
+log(`one colon in the sheet: ${read($("legacy"), "::first-letter", ["color"])} ${read($("legacy"), "::first-line", ["color"])}`);
+
+// ---- how the argument is written ----
+for (const a of [":first-letter", ":first-line", ":before", ":after", ":placeholder", ":selection", ":marker", "::FIRST-LETTER", "::Placeholder", "::first\\-letter", "::first-\\6c etter",
+  "::placeholder ", " ::placeholder", "::placeholder/**/", "/**/::placeholder", ":/**/:first-letter", ": :first-letter", "::/**/first-letter", ":: first-letter", "::placeholder:hover",
+  "::before::marker", "::part(p)", "::slotted(b)", "::nosuch", "::-webkit-nosuch", ":", "::", ":::before", ":hover", "placeholder", "before", "first-letter", " ", "", "#x", "::first-letter()"])
+  log(`${JSON.stringify(a)}: ${read($("r"), a, ["color"])}`);
+log(`null and undefined: ${read($("r"), null, ["color"])} ${read($("r"), undefined, ["color"])}`);
+
+// ---- one declaration follows changes ----
+const hint = getComputedStyle($("late"), "::placeholder"), button = getComputedStyle($("latefile"), "::file-selector-button"), letter = getComputedStyle($("p"), "::first-letter");
+const now = what => log(`${what}: ${JSON.stringify([hint.color, button.color, letter.color, letter.fontSize])}`);
+now("before");
+$("late").className = "late on"; now("a class");
+$("latefile").disabled = true; now("disabled");
+$("p").style.color = "rgb(3, 3, 3)"; now("the element's color");
+const sheet = document.styleSheets[0], at = sheet.cssRules.length;
+sheet.insertRule("#p::first-letter { color: rgb(40, 0, 0); font-size: 150% }", at); now("insertRule");
+sheet.cssRules[at].style.color = "rgb(41, 0, 0)"; now("the rule's style");
+$("p").style.fontSize = "20px"; now("the element's font size");
+sheet.deleteRule(at); now("deleteRule");
+$("p").remove(); now("detached");
+document.body.append($("p")); now("back");
+$("late").className = "late"; $("latefile").disabled = false; now("undone");
+
+// ---- shadow trees ----
+customElements.define("x-h", class extends HTMLElement {});
+const root = $("host").attachShadow({ mode: "open" });
+root.innerHTML = "<style>p::first-letter { color: rgb(50, 0, 0) } :host::first-letter { color: rgb(51, 0, 0) } input::placeholder { color: rgb(52, 0, 0) } ::slotted(b)::before { color: rgb(53, 0, 0) }</style>"
+  + "<input id=f part=f type=file><input id=t part=f placeholder=x><input id=u placeholder=x><p id=q>x</p><p id=w part=f>x</p><slot></slot>";
+$("host").innerHTML = "<b id=slotted>x</b><p id=lp slot=none>y</p>";
+log(`parts: ${read(root.getElementById("f"), "::file-selector-button", ["color"])} ${read(root.getElementById("t"), "::placeholder", ["color"])} ${read(root.getElementById("w"), "::first-letter", ["color"])}`);
+log(`in the tree: ${read(root.getElementById("u"), "::placeholder", ["color"])} ${read(root.getElementById("q"), "::first-letter", ["color"])}`);
+log(`host: ${read($("host"), "::first-letter", ["color"])}`);
+log(`in no slot: ${read($("lp"), "::first-letter", ["color"])}`);
+
+// ---- selectors and rules as text ----
+const style = document.createElement("style"); document.head.append(style);
+for (const s of ["::-moz-range-thumb, u", "::-moz-range-thumb:hover, u", "::file-selector-button:hover, u", "::-moz-color-swatch, u", "::color-swatch, u", "::slider-thumb, u", "::cue, u", "::target-text, u", "::-moz-meter-bar, u",
+  "::placeholder:hover, u", "::first-letter:hover, u"]) {
+  style.textContent = `${s} { color: red }`;
+  log(`${s}: ${style.sheet.cssRules.length ? style.sheet.cssRules[0].selectorText : "dropped"}`);
+}
+document.title = "done";
+</script>
