@@ -632,6 +632,7 @@ impl<'a> TElement for H<'a> {
 
         let tag = self.node().name;
         let tag = self.name_atom(tag);
+        let is_image_input = || *tag == local_name!("input") && self.t().dom.get_attribute(self.id, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
         for a in self.t().dom.attrs_of(self.id) {
             let name = self.name_atom(a.name);
             let value = self.t().dom.attr_value(a);
@@ -704,7 +705,8 @@ impl<'a> TElement for H<'a> {
             // embedded content are the CSS width and height. The aspect ratio the attributes give
             // (`aspect-ratio: auto w / h`) is not applied.
             if (*name == local_name!("width") || *name == local_name!("height"))
-                && [local_name!("img"), local_name!("iframe"), local_name!("embed"), local_name!("object"), local_name!("video"), local_name!("canvas")].contains(tag)
+                && ([local_name!("img"), local_name!("iframe"), local_name!("embed"), local_name!("object"), local_name!("video"), local_name!("canvas")].contains(tag)
+                    || is_image_input())
             {
                 if let Some(d) = size(value, &|v| v >= 0.0) {
                     if *name == local_name!("width") {

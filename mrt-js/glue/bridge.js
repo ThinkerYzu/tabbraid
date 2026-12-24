@@ -3101,16 +3101,13 @@
         const n = Number(v.trim());
         return numberIsFinite(n) ? n : null;
       };
-      const dimension = v => { const m = v === null ? null : /^[\t\n\f\r ]*(\d+)/.exec(v); return m && Number(m[1]) <= 2147483647 ? Number(m[1]) : null; };
       const attrOf = readAttribute;
       const writeAttr = (el, name, v) => writeAttribute(el, name, `${v}`);
       const toInt32 = v => Number(v) | 0, toUint32 = v => Number(v) >>> 0;
       const toDouble = (v, what) => { const n = Number(v); if (!numberIsFinite(n)) throw new TypeError(`${what} is not a finite floating-point value.`); return n; };
-      // HTMLInputElement::Width and Height: the image's size for an image input, else 0 (no layout
-      // here: an image input's attribute)
+      // HTMLInputElement::Width and Height: the image's size for an image input, else 0
       for (const name of ["width", "height"]) def("HTMLInputElement", name, function () {
-        if ((attrOf(this, "type") || "").toLowerCase() !== "image") return 0;
-        const n = dimension(attrOf(this, name)); return n === null ? 0 : n;
+        return (attrOf(this, "type") || "").toLowerCase() === "image" ? imageSize(this, name) : 0;
       }, function (v) { const n = toUint32(v); writeAttr(this, name, n > 2147483647 ? 0 : n); });
       // Loop: 0 or below is -1; the setter takes only -1 and positive values
       def("HTMLMarqueeElement", "loop", function () { const n = parseInteger(attrOf(this, "loop")); return n === null || n <= 0 ? -1 : n; },
@@ -12322,7 +12319,11 @@
   // window's load event block it (the document's load group). Not here: srcset and <picture>
   // (ResponsiveImageSelector) and loading="lazy" load nothing, as before; an image in a tree
   // innerHTML made outside the document loads when the tree is inserted, not at once; a clone does
-  // not load; layout still sizes images from their attributes.
+  // not load.
+  //
+  // An <input type=image> has the same requests (GAPS B486), with HTMLInputElement's rules: its load
+  // starts at once, not in a microtask, also when it is inserted or becomes an image input; srcset,
+  // loading, crossorigin and referrerpolicy mean nothing to it.
   const imageStates = share("imageStates", () => new WeakMap());
   // the images that loaded, by URL, with their sizes: Firefox's image cache, which keeps them for the
   // document's life (nsContentUtils::IsImageAvailable)
@@ -12332,12 +12333,17 @@
     if (!st) imageStates.set(el, st = { current: null, pending: null, task: false, force: false, decodeGeneration: 0, decodes: [] });
     return st;
   };
+  // Fires load or error at an image; a disabled button gets no such event
+  // (nsGenericHTMLFormElement::IsElementDisabledForEvents)
+  const fireImageEvent = (el, type) => {
+    if (el.localName !== "input" || !isDisabledControl(el)) el.dispatchEvent(trustEvent(new Event(type)));
+  };
   // An image's load or error event task: fired only while the request it is for is still current (a
   // newer src replaces it). (task 3c5e4: a maker whose scope capture.js savedTask knows, kind "image";
   // the state is looked up when it runs, as a restore puts the element's state back after the timers)
   const imageEventTask = (imageTaskElement, imageTaskRequest, imageTaskType) => () => {
     const st = imageStates.get(imageTaskElement);
-    if (st && st.current === imageTaskRequest) imageTaskElement.dispatchEvent(trustEvent(new Event(imageTaskType)));
+    if (st && st.current === imageTaskRequest) fireImageEvent(imageTaskElement, imageTaskType);
   };
   // the decode() promises waiting on the current request (RejectDecodePromises, MaybeResolveDecodePromises)
   const settleDecodes = (st, error) => {
@@ -12367,12 +12373,20 @@
     if (c && c.url) setImageState(el, c.status === "loaded" ? 2 : c.status === "broken" ? 3 : 1, c.width, c.height);
     else setImageState(el, st && st.task && !c ? 1 : 0, 0, 0);
   };
+  // (null for an input that is no image input: it has no request)
   const imageSource = el => {
-    if (hasAttribute(el, "srcset") || (el.parentNode && el.parentNode.localName === "picture")) return undefined;
-    if ((readAttribute(el, "loading") || "").toLowerCase() === "lazy") return undefined;
+    if (el.localName === "input") {
+      if ((readAttribute(el, "type") || "").toLowerCase() !== "image") return null;
+    } else if (hasAttribute(el, "srcset") || (el.parentNode && el.parentNode.localName === "picture")) return undefined;
+    else if ((readAttribute(el, "loading") || "").toLowerCase() === "lazy") return undefined;
     const src = readAttribute(el, "src");
     if (src === null || src === "") return src;
-    try { return resolveInDocument(src); } catch (e) { return ""; }
+    try {
+      const url = resolveInDocument(src);
+      // (an invalid URL throws: an input drops the image it has at once)
+      if (el.localName === "input") new URL(url);
+      return url;
+    } catch (e) { return ""; }
   };
   // The image task (ImageLoadTask::Run, LoadSelectedImage). `force`: a src set by script, which loads
   // again even the URL it has (AfterMaybeChangeAttr); without it a src already loading or loaded stays
@@ -12396,7 +12410,9 @@
       makeCurrent(st, null);
       return;
     }
-    const last = st.pending || st.current;
+    // (an input looks at its current request alone, and an empty src fails each time:
+    // nsImageLoadingContent::LoadImage)
+    const button = el.localName === "input", last = button ? url && st.current : st.pending || st.current;
     if (!force && last && last.url === url) return;
     const imageRequest = { url, status: "loading", width: 0, height: 0 };
     const cached = url ? imageCache.get(url) : undefined;
@@ -12423,7 +12439,7 @@
     const unblock = blockOnload("image " + url);
     let r;
     try {
-      const ask = { url, crossOrigin: readAttribute(el, "crossorigin"), referrerPolicy: readAttribute(el, "referrerpolicy") };
+      const ask = { url, crossOrigin: button ? null : readAttribute(el, "crossorigin"), referrerPolicy: button ? null : readAttribute(el, "referrerpolicy") };
       if (isBlobURL(url)) {
         // a blob: URL of this runtime: Firefox gets its bytes
         const entry = __mrtBlobURL(2, url, global.origin, true, clockNow());
@@ -12461,7 +12477,7 @@
       makeCurrent(st, request);
     }
     tellImageLayout(el);
-    el.dispatchEvent(trustEvent(new Event(request.status === "loaded" ? "load" : "error")));
+    fireImageEvent(el, request.status === "loaded" ? "load" : "error");
     if (st.current === request) settleDecodes(st, request.status === "loaded" ? null : "Invalid encoded image data.");
   }
   // QueueImageTask: at once when Firefox would load synchronously, else one microtask per element
@@ -12485,10 +12501,23 @@
       unblock();
     });
   };
+  // The width or height property of an <img> or an image input (nsImageLoadingContent::
+  // GetWidthHeightForImage): the content box of a rendered image, rounded; else the attribute, when it
+  // is a whole number; else the image's size.
+  function imageSize(el, name) {
+    const box = el.isConnected ? __mrtResizeBoxes([el], true) : [0];
+    // (an image that shows its alt text is an inline box, which has no content box there)
+    if (box[0]) return box[1] === 0 && box[2] === 0 ? el[name === "width" ? "offsetWidth" : "offsetHeight"] : mathRound(box[name === "width" ? 9 : 10]);
+    const v = /^[\t\n\f\r ]*(\d+)(?![\d.%])/.exec(readAttribute(el, name) || "");
+    if (v && +v[1] <= 0x7fffffff) return +v[1];
+    const st = imageStates.get(el), c = st && st.current;
+    return c && c.status === "loaded" ? c[name] : 0;
+  }
   if (!isWorker) {
-    global.__mrt.imageSrcChanged = el => queueImageTask(el, true);
+    // (`force` is false for an input whose type changed)
+    global.__mrt.imageSrcChanged = (el, force = true) => { if (el.localName === "input") runImageTask(el, force); else queueImageTask(el, force); };
     // inserted with a src the parser or innerHTML set: loads unless it already has that URL
-    global.__mrt.imageInserted = el => { if (hasAttribute(el, "src")) queueImageTask(el, false); };
+    global.__mrt.imageInserted = el => { if (hasAttribute(el, "src")) global.__mrt.imageSrcChanged(el, false); };
     // (native stand-ins over the piece "images": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_IMAGES);
     const current = el => { const st = imageStates.get(el); return st && st.current; };
@@ -12498,9 +12527,7 @@
     // current one ended; without a current one, true unless the image is lazy
     LZ(HTMLImageElement.prototype, "complete", "getter");
     LZ(HTMLImageElement.prototype, "currentSrc", "getter");
-    // HTMLImageElement::Width and Height (nsImageLoadingContent::GetWidthHeightForImage): the content
-    // box of a rendered image, rounded; else the attribute, else the image's size. The setters set the
-    // attribute.
+    // HTMLImageElement::Width and Height (imageSize); the setters set the attribute
     for (const name of ["width", "height"]) LZ(HTMLImageElement.prototype, name, "accessor");
     // nsImageLoadingContent::QueueDecodeAsync and DecodeAsync: in a microtask, the current request's
     // (a pending one does not count); rejected when the current request changes URL before it ends
@@ -12518,14 +12545,8 @@
             return st.current.status !== "loading";
           });
       def("HTMLImageElement", "currentSrc", function () { const c = current(this); return c && c.url || ""; });
-      for (const [name, natural] of [["width", "naturalWidth"], ["height", "naturalHeight"]]) {
-            def("HTMLImageElement", name, function () {
-              const box = this.isConnected ? __mrtResizeBoxes([this], true) : [0];
-              // (an image that shows its alt text is an inline box, which has no content box there)
-              if (box[0]) return box[1] === 0 && box[2] === 0 ? this[name === "width" ? "offsetWidth" : "offsetHeight"] : mathRound(box[name === "width" ? 9 : 10]);
-              const v = /^\s*\+?(\d+)/.exec(readAttribute(this, name) || "");
-              return v ? mathMin(+v[1], 0x7fffffff) : this[natural];
-            }, function (v) { writeAttribute(this, name, String(Number(v) >>> 0)); });
+      for (const name of ["width", "height"]) {
+            def("HTMLImageElement", name, function () { return imageSize(this, name); }, function (v) { writeAttribute(this, name, String(Number(v) >>> 0)); });
           }
       defM("HTMLImageElement", "decode", function decode() {
             const el = this;

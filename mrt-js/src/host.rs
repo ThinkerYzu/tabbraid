@@ -2797,7 +2797,7 @@ extern "C" fn mrt_dom_custom_state_at(h: *mut c_void, id: u32, index: u32, out: 
     }
 }
 
-/// An `<img>`'s image state for layout (mrt-dom's images.rs): `status` 0 no request, 1 loading, 2 loaded
+/// An `<img>`'s or image input's image state for layout (mrt-dom's images.rs): `status` 0 no request, 1 loading, 2 loaded
 /// with its natural size, 3 broken. bridge.js calls it whenever the element's current request changes;
 /// the element is reframed, as its frame's class and size follow (nsImageFrame's NotifyNewCurrentRequest
 /// and OnSizeAvailable, and the BROKEN state's reframe).

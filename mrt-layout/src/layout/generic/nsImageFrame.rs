@@ -1,6 +1,7 @@
 /* rendering object for replaced elements with image data */
 // Translated from layout/generic/nsImageFrame.h and nsImageFrame.cpp (GECKO_REV): the choice of frame
-// class for an <img> (ImageFrameTypeFor and what it reads) and how its frame is sized.
+// class for an <img> or an <input type=image> (ImageFrameTypeFor and what it reads) and how its frame is
+// sized.
 //
 // ADAPTER: there is no frame class. The frame is the leaf block frame the constructor makes for replaced
 // elements (ConstructReplacedFrameStub), which carries nsImageFrameData as a frame
@@ -50,8 +51,7 @@ fn ImageOk(aBroken: bool) -> bool {
 }
 
 // Gecko: layout/generic/nsImageFrame.cpp HasAltText
-// ADAPTER: the element is an <img> (an <input type=image> is not given alt text by this runtime, see
-// nsCSSFrameConstructor::FindInputData), read through the frame constructor.
+// ADAPTER: read through the frame constructor.
 fn HasAltText(aFrameConstructor: &nsCSSFrameConstructor, aElement: ContentId) -> bool {
     // We always return some alternate text for <input>, see
     // nsCSSFrameConstructor::GetAlternateTextFor.
@@ -133,7 +133,8 @@ impl nsImageFrameData {
             };
         }
         // ShouldShowBrokenImageIcon (<img alt=""> has no icon)
-        let icon = state == Some(ImageState::Broken) && aFrameConstructor.GetAttr(aElement, "alt") != Some("");
+        let emptyAlt = aFrameConstructor.IsHTMLElement(aElement, "img") && aFrameConstructor.GetAttr(aElement, "alt") == Some("");
+        let icon = state == Some(ImageState::Broken) && !emptyAlt;
 
         // ShouldUseMappedAspectRatio is true with a request; without one the image has the size 0x0, but
         // still the ratio, which GetAspectRatio takes from the style in Gecko. ADAPTER: the ratio of the width and height

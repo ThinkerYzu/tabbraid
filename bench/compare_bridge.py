@@ -239,6 +239,9 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   image-layout  the size of images in layout (GAPS B459, task af346, Fidelity's misplaced cards): while loading, loaded
                 and broken, in blocks, flex, grid, tables, floats, with ratios and limits; img.width and height;
                 ResizeObserver; src, alt and attribute changes; shadow trees and frames
+  image-input   image buttons (GAPS B486): their size while loading, loaded, broken and without a src, with sizes and
+                attributes; width and height; when a load starts and which event ends it, for src, type and
+                insertion; a copy, a shadow tree, a frame, a click's coordinates
   svg-geometry  SVG geometry for script (GAPS B456, task 12c1f, Fidelity's empty Balance chart): getBBox of every
                 shape, of text, groups, transforms, <use> and nested <svg>; the text lengths; font sizes and heights
   frame-loading  when frames load (task 9bf5c, the lazy-loading baseline): parser-created frames of this origin,
@@ -409,7 +412,7 @@ def seed_profile(case, path, ports, env):
 # how long a case with input runs in the runtime (INTERACTIVE_S), when 8 s is not enough
 INTERACTIVE_SECONDS = {"scroll": "16", "media": "36"}
 # when Firefox's tab is read (firefox_probe.py's EVERY, twice), for a case that runs longer than 12 s
-PROBE_EVERY = {"form-resubmit": "16", "media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20", "beacon-body": "12", "form-encoding": "15", "url-encoding": "20", "form-values": "12"}
+PROBE_EVERY = {"form-resubmit": "16", "media": "16", "websocket-policy": "14", "frame-form": "20", "form-target": "30", "form-data": "20", "beacon-body": "12", "form-encoding": "15", "url-encoding": "20", "form-values": "12", "image-input": "12"}
 
 
 def free_port():

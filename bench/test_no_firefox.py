@@ -629,6 +629,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertGreater(len(boxes(want)), 7)
         self.assertEqual(boxes(lines[-1]), boxes(want))
 
+    def test_image_input(self):
+        """Task 57fa2 (B486): an image button has the size of its image, and its loads and events, as in Firefox
+        162 (image-input.firefox.json, the log of compare_bridge.py image-input)."""
+        for name in ("image-input.html", "images-size.png", "images-bad.png", "images-b.png"):
+            self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("image-input")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "image-input.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/image-input.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_reaction_order(self):
         """Task e61f1 (B465): the order of custom element reactions, and the mutation records, when innerHTML
         and its neighbours replace custom elements, as in release Firefox (reaction-order.firefox.json, the

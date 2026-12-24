@@ -2305,6 +2305,12 @@ impl nsCSSFrameConstructor {
         Some(&sImgData)
     }
 
+    // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::FindImgControlData
+    // ADAPTER: the same frame as an <img>'s (nsImageControlFrame, an nsImageFrame, adds only events).
+    fn FindImgControlData(&self, aContent: ContentId, aStyle: &ServoArc<ComputedStyle>) -> Option<&'static FrameConstructionData> {
+        self.FindImgData(aContent, aStyle)
+    }
+
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::FindDetailsData
     // NOT PORTED: the details frame; <details> is a block (by its display). What the closed state hides
     // is handled by ShouldCreateItemsForChild.
@@ -2339,8 +2345,9 @@ impl nsCSSFrameConstructor {
 
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::FindInputData
     // The checkbox, radio and the text control types have their frames (reduced, see layout/forms), the
-    // button types are blocks like <button>; NOT PORTED: the other input frame classes (the file, color,
-    // range, date and time, and image types). A hidden input has display:none by the user-agent sheet and never gets here; the
+    // button types are blocks like <button>, an image input is an image; NOT PORTED: the other input frame
+    // classes (the file, color, range, and date and time types). A hidden input has display:none by the
+    // user-agent sheet and never gets here; the
     // others are leaf blocks.
     fn FindInputData(&self, aContent: ContentId, aStyle: &ServoArc<ComputedStyle>) -> Option<&'static FrameConstructionData> {
         // sInputData: SIMPLE_INT_CREATE(FormControlType::..., ...) by the type of the input
@@ -2355,7 +2362,8 @@ impl nsCSSFrameConstructor {
                 static sInputButtonData: FrameConstructionData = FrameConstructionData::new__FrameFullConstructor(nsCSSFrameConstructor::ConstructInputButtonControl, 0);
                 Some(&sInputButtonData)
             }
-            "file" | "image" | "range" | "color" | "hidden" | "date" | "datetime-local" | "month" | "time" | "week" => Some(&sReplacedStubData),
+            "image" => self.FindImgControlData(aContent, aStyle),
+            "file" | "range" | "color" | "hidden" | "date" | "datetime-local" | "month" | "time" | "week" => Some(&sReplacedStubData),
             // text, email, tel, url, password, search, number (and the unknown types)
             _ => Some(&sTextControlData),
         }
@@ -3580,8 +3588,9 @@ impl nsCSSFrameConstructor {
     }
 
     // ADAPTER: the text of `content: -moz-alt-content` (the MozAltContent case of CreateGeneratedContent) for
-    // the ::before of aElement, if it has any here: the "alt" attribute of an <img> that got no image frame
-    // (FindImgData), and the label of an <input> button (its `value`, else the localized default, "Submit
+    // the ::before of aElement, if it has any here: the alternate text of an <img> or image input that got no
+    // image frame (FindImgData, GetAlternateTextFor), and the label of an <input> button (its `value`, else
+    // the localized default, "Submit
     // Query" for a submit button and "Reset" for a reset button: dom/locales' forms.properties). Gecko
     // makes the label of an input button with anonymous content; this runtime makes it the same way as
     // the alt text, a text child of the button's block.
@@ -3595,6 +3604,14 @@ impl nsCSSFrameConstructor {
         }
         if self.IsHTMLElement(aElement, "input") {
             let ty = self.GetAttr(aElement, "type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+            if ty == "image" {
+                if nsImageFrame::ImageFrameTypeFor(self, aElement, aStyle) != nsImageFrame_ImageFrameType::None {
+                    return None;
+                }
+                // the "alt" attribute, else "value", else the localized string for "Submit"
+                let text = self.GetAttr(aElement, "alt").or_else(|| self.GetAttr(aElement, "value"));
+                return Some(text.unwrap_or("Submit Query").to_string());
+            }
             let defaultLabel = match ty.as_str() {
                 "submit" => "Submit Query",
                 "reset" => "Reset",
@@ -7660,6 +7677,32 @@ mod tests {
         assert_eq!(size("contain:size", loaded), (0, 0));
         for state in [None, Some(ImageState::Loading), Some(ImageState::Broken)] {
             assert_eq!(size("", state), (0, 0), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_input_is_sized_and_labelled_as_an_image() {
+        // FindImgControlData: a loaded or loading image input has an image frame; one without a request or
+        // whose image failed is an inline with its alternate text, which an input always has.
+        let frame = |attrs: &str, state: Option<ImageState>| {
+            let html = format!("{BODY}<div style='font:16px sans-serif;line-height:20px'><input type=Image style='display:inline-block' src=x.png {attrs}></div></body></html>");
+            let mut dom = Dom::parse(&html);
+            let input = (0..dom.nodes.len() as NodeId).find(|&n| dom.node(n).kind == Kind::Element && dom.tag(n) == "input").unwrap();
+            dom.set_image_state(input, state);
+            let (result, _) = layout_dom(dom);
+            let frame = find_first(result.mRootElementFrame.unwrap(), "input").unwrap();
+            (frame.IsLeaf(), frame.GetSize().width / PX, frame.GetSize().height / PX)
+        };
+        let loaded = Some(ImageState::Loaded { width: 130, height: 108 });
+        assert_eq!(frame("alt=x", loaded), (true, 130, 108));
+        assert_eq!(frame("width=65", loaded), (true, 65, 54));
+        assert_eq!(frame("", Some(ImageState::Loading)), (true, 0, 0));
+        for state in [None, Some(ImageState::Broken)] {
+            for attrs in ["", "value=v", "alt=x value=v"] {
+                let (leaf, width, _) = frame(attrs, state);
+                assert!(!leaf && width > 0, "{attrs:?} {state:?}");
+            }
+            assert_eq!(frame("alt='' value=v", state).1, 0);
         }
     }
 

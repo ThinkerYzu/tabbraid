@@ -68,6 +68,7 @@
 #include <map>
 #include <mutex>
 #include <condition_variable>
+#include <strings.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -4562,7 +4563,8 @@ static void WatchAttrSlots(SlotChangeWatch& aWatch, uint32_t self, const std::st
 }
 
 static void FrameAttributeChanged(uint32_t aElement, const std::string& aName);
-static void ImageSrcChanged(uint32_t aElement);
+static void ImageSrcChanged(uint32_t aElement, bool aSameValue);
+static void ImageInputTypeChanged(uint32_t aElement);
 static void MediaSrcChanged(uint32_t aElement);
 
 // The namespace ("" for none) and local name of the element's first attribute whose qualified name
@@ -4599,9 +4601,10 @@ static void EventAttrChanged(JSContext* cx, uint32_t self, const std::string& ns
 }
 
 // The hooks of a change of an attribute in no namespace: the frame's, image's and media element's loads.
-static void AttrChangedHooks(uint32_t self, const std::string& name) {
+// `aSameValue`: it was set to the value it had.
+static void AttrChangedHooks(uint32_t self, const std::string& name, bool aSameValue) {
   if ((name == "src" || name == "srcdoc" || name == "name" || name == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, name);
-  if (name == "src") ImageSrcChanged(self);
+  if (name == "src") ImageSrcChanged(self, aSameValue);
   if (name == "src") MediaSrcChanged(self);
 }
 
@@ -4641,6 +4644,7 @@ class InputTypeChange {
     if (!mValueAttr.empty()) return CallValueAttr(cx, false);
     std::string type = Type();
     if (type == mOldType) return;
+    if (type == "image" || mOldType == "image") ImageInputTypeChanged(mInput);
     const char* s;
     size_t len;
     std::string value;
@@ -4703,8 +4707,9 @@ static void SetAttr(uint32_t self, const std::string& name, const std::string& v
   NotifyAttributeWillChange(self, ns, local);
   mrt_dom_set_attr(tJs->host, self, name.data(), name.size(), value.data(), value.size());
   slotWatch.Finish(tJs->cx);
+  bool same = old == value;
   EnqueueAttributeChanged(self, ns, local, std::move(old), value);
-  if (ns.empty()) AttrChangedHooks(self, local);
+  if (ns.empty()) AttrChangedHooks(self, local, same);
   typeChange.Finish(tJs->cx);
   EventAttrChanged(tJs->cx, self, ns, local, value);
 }
@@ -4726,8 +4731,9 @@ static bool SetAttrNS(JSContext* cx, uint32_t self, const std::string& ns, const
     return ThrowNamedDOMException(cx, "NotSupportedError", "Too many attribute namespaces in one page");
   }
   slotWatch.Finish(cx);
+  bool same = old == value;
   EnqueueAttributeChanged(self, ns, local, std::move(old), value);
-  if (ns.empty()) AttrChangedHooks(self, local);
+  if (ns.empty()) AttrChangedHooks(self, local, same);
   typeChange.Finish(cx);
   EventAttrChanged(cx, self, ns, local, value);
   return true;
@@ -4831,7 +4837,7 @@ static void RemoveAttrNS(JSContext* cx, uint32_t self, const std::string& ns, co
     mrt_dom_remove_attr_ns(tJs->host, self, ns.data(), ns.size(), local.data(), local.size());
     slotWatch.Finish(cx);
     EnqueueAttributeChanged(self, ns, local, std::move(old), std::nullopt);
-    if (ns.empty()) AttrChangedHooks(self, local);
+    if (ns.empty()) AttrChangedHooks(self, local, false);
     typeChange.Finish(cx);
     EventAttrChanged(cx, self, ns, local, std::nullopt);
   }
@@ -5172,7 +5178,7 @@ static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   slotWatch.Finish(cx);
   if (old) EnqueueAttributeChanged(self, ns, local, std::move(old), std::nullopt);
   typeChange.Finish(cx);
-  if (old && ns.empty() && local == "src") ImageSrcChanged(self);
+  if (old && ns.empty() && local == "src") ImageSrcChanged(self, false);
   // (a removed srcdoc loads the frame's src: HTMLIFrameElement::AfterMaybeChangeAttr's LoadSrc)
   if (old && ns.empty() && (local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
   if (old) EventAttrChanged(cx, self, ns, local, std::nullopt);
@@ -11594,25 +11600,46 @@ static bool CreateFrameWindow(JSContext* cx, uint32_t aFrame) {
                             true) != nullptr;
 }
 
+static bool IsHTMLInput(uint32_t aNode) {
+  const char* s;
+  size_t len;
+  return mrt_dom_kind(tJs->host, aNode) == KIND_ELEMENT && mrt_dom_name(tJs->host, aNode, &s, &len) == NS_HTML &&
+         std::string_view(s, len) == "input";
+}
+
+// Whether `aNode` loads its src as an image: an <img> or an <input type=image>.
 static bool IsImageElement(uint32_t aNode) {
   if (mrt_dom_kind(tJs->host, aNode) != KIND_ELEMENT) return false;
   const char* s;
   size_t len;
-  return mrt_dom_name(tJs->host, aNode, &s, &len) == NS_HTML && std::string_view(s, len) == "img";
+  if (mrt_dom_name(tJs->host, aNode, &s, &len) != NS_HTML) return false;
+  std::string_view name(s, len);
+  if (name == "img") return true;
+  return name == "input" && mrt_dom_get_attr_ns(tJs->host, aNode, "", 0, "type", 4, &s, &len) && len == 5 &&
+         strncasecmp(s, "image", 5) == 0;
 }
 
-// An <img>'s src was set or removed by script (HTMLImageElement::AfterMaybeChangeAttr and
-// AfterSetAttr queue its image task, in or out of the document): the window of its document gets
-// __mrt.imageSrcChanged (bridge.js). An image in a document without a window loads nothing
-// (Document::ShouldLoadImages).
-static void ImageSrcChanged(uint32_t aElement) {
-  if (!IsImageElement(aElement)) return;
+// Calls __mrt.imageSrcChanged(aElement, aForce) (bridge.js) of the window of the element's document. An
+// image in a document without a window loads nothing (Document::ShouldLoadImages).
+static void CallImageSrcChanged(uint32_t aElement, bool aForce) {
   JSContext* cx = tJs->cx;
   JS::RootedObject global(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aElement)));
-  JS::RootedValue el(cx);
-  if (!global || !Wrap(cx, aElement, &el)) return;
-  CallWindowHook(cx, global, "imageSrcChanged", JS::HandleValueArray(el));
+  JS::RootedValueArray<2> args(cx);
+  if (!global || !Wrap(cx, aElement, args[0])) return;
+  args[1].setBoolean(aForce);
+  CallWindowHook(cx, global, "imageSrcChanged", args);
 }
+
+// An image's src was set or removed by script, in or out of the document (HTMLImageElement::
+// AfterMaybeChangeAttr and AfterSetAttr, HTMLInputElement::AfterSetAttr). An <img> loads again when its
+// src is set to the value it has (OnAttrSetButNotChanged), an input does not.
+static void ImageSrcChanged(uint32_t aElement, bool aSameValue) {
+  if (IsImageElement(aElement) && !(aSameValue && IsHTMLInput(aElement))) CallImageSrcChanged(aElement, true);
+}
+
+// An input became or stopped being an image input (HTMLInputElement::HandleTypeChange): its image loads
+// or its requests are cancelled.
+static void ImageInputTypeChanged(uint32_t aElement) { CallImageSrcChanged(aElement, false); }
 
 // Whether `aNode` is an HTML <video> or <audio> (HTMLMediaElement); with `aSource`, a <source> too.
 static bool IsMediaElement(uint32_t aNode, bool aSource = false) {
@@ -11638,9 +11665,10 @@ static void MediaSrcChanged(uint32_t aElement) {
 
 // After `aRoot` was inserted: every frame element in its subtree (shadow trees included) that is in a
 // document with a window gets one, then its parent window's __mrt.frameInserted (the load event of
-// the initial about:blank, or the frame's src or srcdoc load). Each <img> in it goes to the window's
-// __mrt.imageInserted: the parser's and innerHTML's images load from here, as their src was set
-// without script (Gecko queues their image task when the parser sets src). Each <video>, <audio> and
+// the initial about:blank, or the frame's src or srcdoc load). Each <img> and image input in it goes to the
+// window's __mrt.imageInserted: the parser's and innerHTML's images load from here, as their src was set
+// without script (Gecko queues an <img>'s image task when the parser sets src; an input loads in BindToTree).
+// Each <video>, <audio> and
 // <source> goes to __mrt.mediaInserted, for the same reason (the parser's SetAttr runs DoLoad), and
 // as a <source> inserted into a media element with no source starts its resource selection.
 static void FramesInserted(JSContext* cx, uint32_t aRoot) {

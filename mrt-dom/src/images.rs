@@ -1,5 +1,6 @@
-//! The state of `<img>` elements' current image requests (Gecko: nsImageLoadingContent's mCurrentRequest
-//! and the BROKEN element state): what layout needs to size them (mrt-layout's nsImageFrame.rs).
+//! The state of `<img>` and `<input type=image>` elements' current image requests (Gecko:
+//! nsImageLoadingContent's mCurrentRequest and the BROKEN element state): what layout needs to size them
+//! (mrt-layout's nsImageFrame.rs).
 //!
 //! The requests themselves stay in the JS layer (bridge.js `imageStates`), which writes the state here
 //! whenever it changes (`mrt_dom_set_image_state`). An element without an entry has no request: no `src`,

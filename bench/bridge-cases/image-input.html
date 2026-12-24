@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Image buttons: their size, loads and events (GAPS B486)</title>
+<!-- images-size.png is 130x108, images-b.png another one. Each case has its own query, as a loaded URL is
+     in the image cache. An alt text's size is the machine's font's, so only whether there is one. -->
+<style>body { margin: 0; width: 417px; font: 16px/22px monospace } .f { display: flex } .g { display: grid }</style>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root");
+const r = v => Math.round(v * 2) / 2, size = e => { const b = e.getBoundingClientRect(); return r(b.width) + "x" + r(b.height); };
+const text = e => { const b = e.getBoundingClientRect(); return b.height > 8 && b.height < 30 ? "text" + (b.width > 90 ? " long" : b.width > 0 ? " short" : " empty") : b.width + "x" + b.height; };
+const idl = e => e.width + "x" + e.height;
+const IMG = "images-size.png", BAD = "images-bad.png";
+let n = 0;
+const src = (file = IMG) => `src="${file}?input${++n}"`;
+const I = "<input type=image";
+const cases = {
+  inline: `<div>x${I} ${src()}>y</div>`, block: `<div>${I} style="display:block" ${src()}></div>`, upper: `<div><input type=IMAGE ${src()}></div>`,
+  alt: `<div>${I} alt="Two coins" value=v ${src()}></div>`, flex: `<div class=f>${I} ${src()}></div>`,
+  shrink: `<div class=f style="width:100px">${I} style="min-width:0" ${src()}></div>`, grid: `<div class=g style="grid-template-columns:200px">${I} ${src()}></div>`,
+  widthattr: `<div>${I} width=65 ${src()}></div>`, heightattr: `<div>${I} height=54 ${src()}></div>`, bothattr: `<div>${I} width=30 height=20 ${src()}></div>`,
+  pctattr: `<div>${I} width=50% ${src()}></div>`, maxw: `<div style="width:65px">${I} style="max-width:100%;height:auto" ${src()}></div>`,
+  cssw: `<div>${I} style="width:65px" ${src()}></div>`, border: `<div>${I} style="border:2px solid;padding:3px" ${src()}></div>`,
+  borderbox: `<div>${I} style="box-sizing:border-box;width:60px;padding:5px" ${src()}></div>`,
+  float: `<div style="display:flow-root">${I} style="float:left" ${src()}></div>`, abs: `<div style="position:relative;height:120px">${I} style="position:absolute" ${src()}></div>`,
+  fit: `<div style="width:fit-content">${I} style="display:block" ${src()}></div>`, contain: `<div>${I} style="contain:size" ${src()}></div>`,
+  ratioattr: `<div>${I} width=60 height=30 style="height:auto" ${src()}></div>`, disabled: `<div>${I} disabled ${src()}></div>`,
+  srcset: `<div>${I} srcset="x.png 2x" loading=lazy ${src()}></div>`, picture: `<picture>${I} ${src()}></picture>`,
+  none: `<div>${I} style="display:none" ${src()}></div>`, noneattr: `<div>${I} style="display:none" width=20 height=10% ${src()}></div>`,
+  nonedouble: `<div>${I} style="display:none" width=20.5 height=+7 ${src()}></div>`,
+  text: `<div><input type=text width=20 height=20 style="width:50px;height:20px;border:0;padding:0" ${src()}></div>`,
+  nosrc: `<div>${I}></div>`, nosrcalt: `<div>${I} alt="Two" value="A long value here"></div>`, nosrcvalue: `<div>${I} value="V"></div>`, nosrcempty: `<div>${I} alt=""></div>`,
+  nosrcsize: `<div>${I} width=50 height=20></div>`, emptysrc: `<div>${I} src=""></div>`,
+  bad: `<div>${I} ${src(BAD)}></div>`, badalt: `<div>${I} alt="Two" ${src(BAD)}></div>`, badempty: `<div>${I} alt="" ${src(BAD)}></div>`, badsize: `<div>${I} width=60 height=30 ${src(BAD)}></div>`,
+};
+const TEXT = /^(nosrc|emptysrc|bad)/;
+const within = (p, ms = 1500) => Promise.race([p, new Promise(ok => setTimeout(() => ok("no event"), ms))]);
+const done = [], seen = {};
+for (const k in cases) {
+  const d = document.createElement("div"); d.id = k; d.innerHTML = cases[k]; root.append(d);
+  const el = d.querySelector("input"), wrap = d.firstElementChild, look = TEXT.test(k) ? text : size;
+  L.push(`${k} loading ${/^(nosrc|emptysrc)/.test(k) ? text(el) : size(el) + " idl " + idl(el)}`);
+  if (!el.hasAttribute("src") || k === "text") continue;
+  // (a disabled button gets no event)
+  done.push(within(new Promise(ok => {
+    el.onload = el.onerror = e => { const now = look(el); setTimeout(() => {
+      seen[k] = `${k} ${e.type} ${e.bubbles} ${e.cancelable} ${now} later ${look(el)}` + (TEXT.test(k) ? "" : ` idl ${idl(el)}` + (k === "inline" || k === "alt" || k === "picture" ? "" : ` box ${wrap.getBoundingClientRect().width}`)); ok(); }, 100); };
+  }), k === "disabled" ? 800 : 10000));
+}
+const wait = el => within(new Promise(ok => { el.onload = el.onerror = e => ok(e.type); }));
+const quiet = async (el, ms = 400) => { const got = []; el.onload = el.onerror = e => got.push(e.type); await new Promise(ok => setTimeout(ok, ms)); return got.join() || "nothing"; };
+const make = (attrs = {}) => { const el = document.createElement("input"); for (const k in attrs) el.setAttribute(k, attrs[k]); return el; };
+(async () => {
+  await Promise.all(done);
+  for (const k in cases) L.push(seen[k] || `${k} no event`);
+  const box = document.createElement("div"); root.append(box);
+  // changes of the source
+  const el = make({ type: "image" }); box.append(el);
+  L.push("made " + text(el));
+  el.src = IMG + "?input1"; L.push("cached at once " + size(el)); L.push(await wait(el));
+  el.src = IMG + "?input1"; L.push("same again " + await wait(el) + " " + size(el));
+  el.src = "images-b.png?inputnew"; L.push("next loading " + size(el)); L.push(await wait(el) + " next " + size(el) + " " + idl(el));
+  el.src = BAD + "?inputnew"; L.push("bad loading " + size(el)); L.push(await wait(el) + " " + text(el));
+  el.src = IMG + "?inputgood"; L.push("good loading " + size(el)); L.push(await wait(el) + " good " + size(el));
+  el.src = ""; L.push("emptied " + text(el)); L.push(await wait(el) + " " + text(el));
+  el.src = IMG + "?input2"; await wait(el); el.src = "http://["; L.push("invalid " + text(el)); L.push(await wait(el));
+  el.src = ""; el.src = IMG + "?input2"; L.push("emptied and set " + await quiet(el) + " " + size(el));
+  el.removeAttribute("src"); L.push("removed " + text(el) + " " + await quiet(el, 200));
+  el.src = IMG + "?input3"; await wait(el);
+  el.width = 65; L.push("width set " + size(el) + " " + idl(el)); el.removeAttribute("width");
+  el.alt = "Two coins"; L.push("alt set " + size(el));
+  // moved, removed and inserted: the same image does not load again, an empty one fails again
+  const two = document.createElement("div"); two.className = "f"; root.append(two);
+  two.append(el); L.push("moved " + size(el) + " " + await quiet(el, 200));
+  el.remove(); L.push("out " + idl(el)); box.append(el); L.push("in " + size(el) + " " + await quiet(el, 200));
+  const empty = make({ type: "image", src: "" }); L.push("empty detached " + await quiet(empty)); box.append(empty); L.push("empty inserted " + await quiet(empty)); empty.remove();
+  // the type
+  el.type = "text"; L.push("text " + idl(el)); el.type = "image"; L.push("image again " + size(el) + " " + await wait(el) + " " + idl(el));
+  const late = make({ src: IMG + "?inputlate" }); box.append(late); L.push("no type " + await quiet(late, 300) + " " + idl(late));
+  late.type = "image"; L.push("typed " + size(late)); L.push(await wait(late) + " " + size(late));
+  late.removeAttribute("type"); L.push("untyped " + idl(late)); late.setAttribute("type", "Image"); L.push("typed again " + await wait(late) + " " + size(late)); late.remove();
+  const gone = make({ type: "image", src: IMG + "?inputgone" }); gone.type = "text"; L.push("type gone while loading " + await quiet(gone, 600));
+  const swapped = make({ type: "image", src: IMG + "?inputa" }); swapped.src = "images-b.png?inputb"; L.push("replaced while loading " + await quiet(swapped, 600) + " " + idl(swapped));
+  // outside the document, a copy, hidden
+  const out = make({ type: "image", src: IMG + "?inputout" }); L.push("detached loading " + idl(out)); L.push(await wait(out) + " detached " + idl(out));
+  box.append(out); L.push("inserted " + size(out)); out.style.display = "none"; L.push("hidden " + size(out) + " " + idl(out)); out.style.display = ""; L.push("shown " + size(out));
+  const copy = out.cloneNode(); L.push("copy " + idl(copy) + " " + await quiet(copy, 200)); box.append(copy); L.push("copy inserted " + size(copy) + " " + await wait(copy));
+  const listened = make({ type: "image" }), order = []; listened.addEventListener("load", e => order.push("load " + e.isTrusted + " " + (e.target === listened)));
+  listened.src = IMG + "?input4"; order.push("set"); Promise.resolve().then(() => order.push("microtask")); await quiet(make(), 200); L.push(order.join(", "));
+  // a shadow tree, a frame, whose load waits for the image
+  const host = document.createElement("div"); root.append(host); host.attachShadow({ mode: "open" }).innerHTML = `${I} src="${IMG}?inputshadow">`;
+  const inner = host.shadowRoot.firstChild; await wait(inner); L.push("shadow " + size(inner));
+  const frame = document.createElement("iframe"); frame.srcdoc = `<!DOCTYPE html><body style="margin:0">${I} src="${IMG}?inputframe">`; root.append(frame);
+  await new Promise(ok => frame.onload = ok); L.push("frame " + size(frame.contentDocument.querySelector("input")));
+  // a click's coordinates on a button that only its image sizes
+  const f = document.createElement("form"); f.innerHTML = `${I} name=n style="display:block" src="${IMG}?input5">`; f.onsubmit = e => { e.preventDefault(); L.push("submitted " + [...new FormData(f, e.submitter)].join(" ")); };
+  root.append(f); await wait(f.firstChild); const at = f.firstChild.getBoundingClientRect();
+  f.firstChild.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: at.x + 100, clientY: at.y + 70 }));
+  L.push("end");
+})();
+</script>
