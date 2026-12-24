@@ -131,7 +131,8 @@ static bool Global_mrtEventHandlers(JSContext* cx, unsigned argc, JS::Value* vp)
 // key order), interned once per process; an accessor's reserved slots hold the spec's index and the
 // prototype's slot. The kinds, with the JS rules they replace (bridge.js's reflected attributes):
 //
-//   string    the attribute, "" when absent; the setter sets ToString(v)
+//   string    the attribute, "" when absent; the setter sets ToString(v),
+//             with "usv" a USVString (U+FFFD for a lone surrogate), with "null-empty" "" for null
 //   nullable  the attribute or null; the setter removes it for null (crossOrigin, role, aria-*)
 //   url       "" when absent, else resolved against the page's URL by the adapter __mrt.reflectURL
 //             (with encode: non-ASCII percent-encoded as the URL serializer gives it); the setter sets.
@@ -156,6 +157,7 @@ struct ReflectSpec {
   bool encode = false;                  // (url)
   bool documentURL = false;             // (url: the document's when absent or empty)
   bool nullToEmpty = false;             // (string: [LegacyNullToEmptyString], null sets "")
+  bool usv = false;                     // (string: the setter takes a USVString)
   std::vector<std::string> keywords;    // (enum, lowercase; tokens: the supported tokens)
   bool hasSupported = false;            // (tokens: whether the attribute has supported tokens)
   std::string missing, invalid;         // (enum)
@@ -362,7 +364,7 @@ static bool Reflected_set(JSContext* cx, unsigned argc, JS::Value* vp) {
         ReflectWrite(cx, el, spec->attr, s);
         return true;
       }
-      if (!ArgDOMString(cx, v, s)) return false;
+      if (!(spec->usv ? ArgUTF8(cx, v, s) : ArgDOMString(cx, v, s))) return false;
       ReflectWrite(cx, el, spec->attr, s);
       return true;
     }
@@ -431,7 +433,7 @@ static int InternReflectSpec(JSContext* cx, JS::HandleObject arr) {
   ReflectSpec s;
   const std::string kind = part(0);
   s.attr = part(1);
-  if (kind == "string") s.kind = RK_STRING, s.nullToEmpty = part(2) == "null-empty";
+  if (kind == "string") s.kind = RK_STRING, s.nullToEmpty = part(2) == "null-empty", s.usv = part(2) == "usv";
   else if (kind == "nullable") s.kind = RK_NULLABLE;
   else if (kind == "url") s.kind = RK_URL, s.encode = part(2) == "true", s.documentURL = part(3) == "document";
   else if (kind == "bool") s.kind = RK_BOOL;
@@ -482,9 +484,10 @@ static int InternReflectSpec(JSContext* cx, JS::HandleObject arr) {
   return index;
 }
 
-// __mrtReflect(proto, prop, spec): puts a native reflected attribute `prop` (spec: [kind, attr, ...],
+// __mrtReflect(proto, prop, spec, method): puts a native reflected attribute `prop` (spec: [kind, attr, ...],
 // above) on node interface prototype `proto`, {enumerable, configurable}, and returns its getter and
-// setter, which prelude.js records as native members.
+// setter, which prelude.js records as native members. With `method` true, `prop` is instead a method
+// (writable too) that returns what the getter would: the stringifier of a reflected attribute.
 static bool Global_mrtReflect(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
@@ -496,6 +499,17 @@ static bool Global_mrtReflect(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::RootedObject proto(cx, &args[0].toObject()), spec(cx, &args[2].toObject());
   int index = InternReflectSpec(cx, spec);
   if (index < 0) return false;
+  if (JS::ToBoolean(args.get(3))) {
+    JSFunction* m = js::NewFunctionWithReserved(cx, Reflected_get, 0, 0, prop.c_str());
+    if (!m) return false;
+    JS::RootedObject method(cx, JS_GetFunctionObject(m));
+    js::SetFunctionNativeReserved(method, RF_SPEC, JS::Int32Value(index));
+    js::SetFunctionNativeReserved(method, RF_CHECK, JS::Int32Value(slot));
+    JS::RootedObject made(cx, JS::NewArrayObject(cx, 1));
+    if (!made || !JS_DefineProperty(cx, proto, prop.c_str(), method, JSPROP_ENUMERATE) || !JS_SetElement(cx, made, 0, method)) return false;
+    args.rval().setObject(*made);
+    return true;
+  }
   std::string label = "get " + prop;
   // (each rooted before the next allocation, which may move it)
   JSFunction* g = js::NewFunctionWithReserved(cx, Reflected_get, 0, 0, label.c_str());

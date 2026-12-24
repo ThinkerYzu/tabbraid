@@ -225,7 +225,8 @@
   // [kind, attr, ...]; put on `proto` here, where bridge.js defined its JS accessors, and recorded as native.
   const reflectNative = !isWorker ? global.__mrtReflect : null;
   if (!isWorker) delete global.__mrtReflect;
-  const nativeReflect = (proto, prop, spec) => { for (const f of reflectNative(proto, prop, spec)) nativeMembers.add(f); };
+  // With `method`, `prop` is a method that returns what the getter would (a link's toString).
+  const nativeReflect = (proto, prop, spec, method = false) => { for (const f of reflectNative(proto, prop, spec, method)) nativeMembers.add(f); };
   // A member whose implementation is a bridge.js piece made on first use (native_html.h, task bd9f6):
   // native stand-ins put on `proto` here, recorded as native; `kind` "method" (of length `length`),
   // "getter" or "accessor"; `piece` the index __mrt.pieceMember gets.

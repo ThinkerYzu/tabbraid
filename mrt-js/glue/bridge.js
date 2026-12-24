@@ -3020,6 +3020,12 @@
   };
   if (!isWorker) {
     for (const name of URL_ATTRS) reflectAs(name, name === "action" ? ["url", name, "true", "document"] : ["url", name, "true"]);
+    // A link as a string is its href (HTMLHyperlinkElementUtils' stringifier), also when the page replaced `href`
+    for (const name of ["HTMLAnchorElement", "HTMLAreaElement"]) onHTMLInterface(name, ({ prototype: proto }) => nativeReflect(proto, "toString", ["url", "href", "true"], true));
+    reflectAs("cite", ["url", "cite", "true"]);
+    // ping is the attribute as written (HTMLAnchorElement::GetPing). A click sends none, as in Firefox,
+    // whose browser.send_pings is false.
+    reflectAs("ping", ["string", "ping", "usv"]);
     // A submit button's own values for the form's (nsGenericHTMLFormControlElementWithState::GetFormAction,
     // GetFormEnctype and GetFormMethod: "" without the attribute, the default for a bad one)
     reflectAs("formAction", ["url", "formaction", "true", "document"]);

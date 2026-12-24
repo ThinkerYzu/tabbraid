@@ -114,6 +114,8 @@ bench/bridge-cases/inserted-scripts.html
 bench/bridge-cases/interface-chains.html
 bench/bridge-cases/intersection-observer.html
 bench/bridge-cases/is-equal-node.html
+bench/bridge-cases/link-members.case.json
+bench/bridge-cases/link-members.html
 bench/bridge-cases/link-preload.css
 bench/bridge-cases/link-preload.html
 bench/bridge-cases/link-preload.js

@@ -1,0 +1,109 @@
+<!doctype html>
+<!-- toString of a link, ping and cite, against release Firefox: bench/compare_bridge.py link-members (GAPS B510).
+     What they read in a document of another encoding comes from ws_echo.py's /h; url-encoding compares their
+     queries in more encodings. A click must send no ping: Firefox's browser.send_pings is off.
+     Not here: URLs the parser has to rewrite, as "/x y" (B509), and a relative URL read by a member of
+     another window (B404). -->
+<html><head><meta charset="utf-8"><title>link-members</title></head><body><p>link members</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const ascii = s => String(s).replaceAll(location.origin, "").replace(/[^ -~]/g, c => "\\x" + c.charCodeAt(0).toString(16));
+  const show = v => typeof v === "string" ? JSON.stringify(ascii(v)) : ascii(v);
+  const T = (name, f) => { let r; try { r = [f()].flat().map(show).join(" "); } catch (e) { r = "throws " + e.name; } log.push(ascii(name) + ": " + r); };
+  const members = [["a", "ping"], ["area", "ping"], ["q", "cite"], ["blockquote", "cite"], ["ins", "cite"], ["del", "cite"]];
+  const HTML = "http://www.w3.org/1999/xhtml";
+
+  // where each is, and its shape. Not the message of a wrong receiver: other members differ there too.
+  for (const n of ["Anchor", "Area", "Quote", "Mod", "Link", "Base", "Image"]) {
+    const C = window[`HTML${n}Element`], p = C.prototype;
+    for (const key of ["toString", "ping", "cite"]) T(`${n} ${key}`, () => {
+      const d = Object.getOwnPropertyDescriptor(p, key);
+      if (!d) return "none of its own";
+      const f = d.get || d.value;
+      return [d.get ? "accessor" : "value", d.enumerable, d.configurable, String(d.writable), f.name, f.length, "prototype" in f, d.set ? d.set.name + " " + d.set.length : "", Function.prototype.toString.call(f).replace(/\s+/g, " ")];
+    });
+  }
+  T("for in", () => { const a = document.createElement("a"), all = []; for (const k in a) all.push(k); return ["toString", "ping"].map(k => all.includes(k)); });
+  T("same toString", () => HTMLAnchorElement.prototype.toString === HTMLAreaElement.prototype.toString);
+  for (const [n, other] of [["Anchor", "area"], ["Area", "a"], ["Anchor", "div"], ["Anchor", "link"]])
+    T(`${n}.toString of ${other}`, () => window[`HTML${n}Element`].prototype.toString.call(document.createElement(other)));
+  T("toString of the prototype", () => HTMLAnchorElement.prototype.toString());
+  T("toString of undefined", () => HTMLAnchorElement.prototype.toString.call(undefined));
+
+  // a link as a string
+  for (const tag of ["a", "area"]) {
+    const e = document.createElement(tag);
+    T(`${tag} no href`, () => [String(e), e.toString(), e + "", `${e}`]);
+    for (const v of ["", " ", "x", "/x?z#h", "?\u00e9#\u00e9", "//h.example/\u00e9", "http://a.example/b", "http://[", "mailto:a@b", "javascript:1", "\ud800", "data:,a b"]) {
+      e.setAttribute("href", v);
+      T(`${tag} ${v}`, () => [String(e), String(e) === e.href, e.toString(1, 2) === e.href]);
+    }
+    e.setAttribute("href", "/real");
+    T(`${tag} own href`, () => { Object.defineProperty(e, "href", { value: "/other", configurable: true }); const r = [String(e), e.href]; delete e.href; return r; });
+    T(`${tag} own toString`, () => { e.toString = () => "mine"; const r = String(e); delete e.toString; return [r, String(e)]; });
+    T(`${tag} as a URL`, () => [new URL(e).href, new URL("z", e).href, new Request(e).url, encodeURIComponent(e) === encodeURIComponent(e.href), [e, e].join(), JSON.stringify({ e })]);
+    T(`${tag} Object's`, () => Object.prototype.toString.call(e));
+  }
+  T("prototype's href replaced", () => {
+    const p = HTMLAnchorElement.prototype, d = Object.getOwnPropertyDescriptor(p, "href"), a = document.createElement("a");
+    a.setAttribute("href", "/real");
+    Object.defineProperty(p, "href", { get() { return "/other"; }, configurable: true });
+    try { return [String(a), a.href]; } finally { Object.defineProperty(p, "href", d); }
+  });
+  T("an svg a", () => { const a = document.createElementNS("http://www.w3.org/2000/svg", "a"); a.setAttribute("href", "/x"); return String(a); });
+  T("href in a namespace", () => { const a = document.createElement("a"); a.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "/x"); return String(a); });
+
+  // ping and cite: what each reads, and what setting each writes
+  for (const [tag, prop] of members) {
+    T(`${tag}.${prop} none`, () => document.createElement(tag)[prop]);
+    for (const v of ["", " ", "x", " /a ", "/x?z#h", "?\u00e9\u3042#\u00e9", "http://a.example/b", "http://[", "\ud800x"])
+      T(`${tag}.${prop} ${v}`, () => {
+        const e = document.createElement(tag), f = document.createElement(tag);
+        e.setAttribute(prop, v);
+        f[prop] = v;
+        return [e[prop], f.getAttribute(prop), f[prop]];
+      });
+    T(`${tag}.${prop} set`, () => [null, undefined, 5, { toString: () => "/o" }].map(v => { const e = document.createElement(tag); e[prop] = v; return e.getAttribute(prop); }));
+    T(`${tag}.${prop} set a symbol`, () => { document.createElement(tag)[prop] = Symbol("s"); });
+    T(`${tag}.${prop} set a throwing object`, () => { document.createElement(tag)[prop] = { toString() { throw new RangeError("x"); } }; });
+    T(`${tag}.${prop} parsed`, () => { const d = document.createElement("div"); d.innerHTML = `<${tag} ${prop.toUpperCase()}="/p?a&amp;b">`; return [d.firstChild[prop], d.innerHTML]; });
+    T(`${tag}.${prop} observed`, () => {
+      const e = document.createElement(tag), m = new MutationObserver(() => {});
+      m.observe(e, { attributes: true, attributeOldValue: true });
+      e[prop] = "1"; e[prop] = "1";
+      return m.takeRecords().map(r => r.attributeName + " " + r.oldValue);
+    });
+    T(`${tag}.${prop} of others`, () => ["div", "img"].map(o => String(document.createElement(o)[prop])));
+    T(`${tag}.${prop} getter of a div`, () => Object.getOwnPropertyDescriptor(Object.getPrototypeOf(document.createElement(tag)), prop).get.call(document.createElement("div")));
+  }
+
+  // the same in a frame with another base URL and another encoding
+  const frameOf = src => new Promise(resolve => { const f = document.createElement("iframe"); f.onload = () => { f.onload = null; resolve(f.contentWindow); }; f.src = src; here.append(f); });
+  const win = await frameOf("/h?type=" + encodeURIComponent("text/html;charset=windows-1252") + "&body64=" + encodeURIComponent(btoa("<!doctype html><base href='/dir/'><body><p>x</p>")));
+  for (const [tag, prop] of [["a", "href"], ["area", "href"], ...members]) T(`windows-1252 ${tag}.${prop}`, () => {
+    const e = win.document.createElement(tag);
+    e.setAttribute(prop, "p\u00e9?\u00e9\u3042#\u00e9");
+    return [e[prop], prop === "href" ? String(e) : "", prop === "href" ? win.HTMLAnchorElement === HTMLAnchorElement : ""];
+  });
+  T("the page's toString of a frame's link", () => { const a = win.document.createElement("a"); a.setAttribute("href", "http://h.example/p"); return HTMLAnchorElement.prototype.toString.call(a); });
+
+  // a click with a ping: what the server is asked for
+  const id = "p" + Math.random().toString(36).slice(2);
+  for (const tag of ["a", "area"]) {
+    const f = document.createElement("iframe"), e = document.createElement(tag);
+    f.name = tag + id;
+    here.append(f, e);
+    e.setAttribute("href", `/h?id=${id}${tag}-link&type=text/html&body=x`);
+    e.target = f.name;
+    e.ping = `/h?id=${id}${tag}-ping`;
+    e.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  }
+  await new Promise(r => setTimeout(r, 2000));
+  const seen = (await (await fetch("/log")).json()).filter(s => s.id && s.id.startsWith(id)).map(s => s.id.slice(id.length)).sort();
+  log.push("asked for: " + seen.join(" "));
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

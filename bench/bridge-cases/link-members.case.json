@@ -1,0 +1,7 @@
+{
+  "about": "a link's toString, ping and cite (B510, task 5f03f): their shape, what they read and set, in a windows-1252 document too, and that a click sends no ping",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  }
+}
