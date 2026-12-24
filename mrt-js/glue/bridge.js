@@ -9994,10 +9994,15 @@
     // exception is reported by dispatchEvent
     global.dispatchEvent(trustEvent(new PageTransitionEvent("pagehide", { persisted: false })));
     global.dispatchEvent(trustEvent(new Event("unload")));
-    // (what those listeners changed: Gecko takes the states after them, Document::RemovedFromDocShell.
-    // A reload's new document has run by now, with the states of before)
+    // (what those listeners changed: Gecko takes the states after them, Document::RemovedFromDocShell)
     const after = controlStates();
-    bridge("navigateDone", jsonStringify(after) === jsonStringify(controls) ? {} : { controls: after });
+    // The driver ends this runtime at this request. A reload's new document loads only now, with these
+    // states (GAPS B497): if it does not load after all, this document stays.
+    try {
+      bridge("navigateDone", jsonStringify(after) === jsonStringify(controls) ? {} : { controls: after });
+    } catch (e) {
+      report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigateDone: /, "")]);
+    }
   }
   // window.stop() cancels a navigation that has not started
   if (navigable) {

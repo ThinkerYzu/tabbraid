@@ -270,6 +270,22 @@ class SlowScript(unittest.TestCase):
         self.stop(s)
         self.assertFalse(s.poll_for(LIMIT_S + 1), s.log)
 
+    def test_reload_with_an_endless_unload(self):
+        """An unload listener that never returns holds up a reload until the viewer's user stops it: then the
+        new document loads. The driver told to stop meanwhile ends in time."""
+        s = Session(self, "at=unload")
+        s.attach()
+        self.stop(s)
+        s.replaced()
+        self.assertTrue(s.logged("looping", 10, nth=1), s.log)
+        t = time.monotonic()
+        time.sleep(0.5)
+        pids = s.descendants()
+        s.call("stop", {})
+        s.proc.wait(timeout=12)
+        self.assertLess(time.monotonic() - t, 10)
+        self.assertEqual([p for p in pids if running(p)], [])
+
     def test_stop_is_one_windows(self):
         """A stop blocks the scripts of the script's own window: with a frame, of either site, or a
         worker in the loop, the page beside it goes on. The frame's next document runs its scripts."""

@@ -767,6 +767,7 @@ class Service(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://localhost:{self.server.server_port}/"
         self.proc = None
+        self.driver_env = {}        # what a test adds to the driver's environment
 
     def start(self, url=None):
         env = {k: v for k, v in os.environ.items()
@@ -777,7 +778,7 @@ class Service(unittest.TestCase):
                 env[key] = os.environ[key]
         env.update(VIEWER_HTTP="127.0.0.1:0", VIEWER_CONTROL=str(self.root / "token"), FIREFOX_BIN="/nonexistent/firefox",
                    REALSITES_PROFILE=str(self.root / "profile"), MINI_OUT=str(self.root / "result.json"),
-                   MINI_DIR=str(self.root / "logs"), MRT_CONSOLE_DIR=str(self.root / "console"), REALSITE_ARGS="--console")
+                   MINI_DIR=str(self.root / "logs"), MRT_CONSOLE_DIR=str(self.root / "console"), REALSITE_ARGS="--console", **self.driver_env)
         if url:
             env.update(ONLY="page", EXTRA_SITES=json.dumps({"page": url}))
         # a test may start the driver again (Evaluate.open() does on each call): the old one is
@@ -2407,6 +2408,53 @@ class Injected(Actions):
     def test_native_controls_restored(self):
         """The same for inputs, textareas, selects and buttons (GAPS B473)."""
         self.assertEqual(self.restored_log("controls-restore-native.html"), firefox_log("controls-restore-native"))
+
+    def test_controls_changed_while_unloading(self):
+        """A reload gives the controls what the page's pagehide and unload listeners set, too (GAPS B497)."""
+        self.assertEqual(self.restored_log("controls-restore-unload.html"), firefox_log("controls-restore-unload"))
+
+    UNLOADING = """<!doctype html><title>unloading</title><input id=t value=d><script>
+window.ran = [];
+addEventListener("pagehide", () => { ran.push("pagehide"); t.value += " pagehide"; });
+addEventListener("unload", () => { ran.push("unload"); SLOW });
+</script>"""
+
+    def test_reload_that_fails_after_unloading(self):
+        """A reload whose new runtime cannot take its document: the old page, unloaded by then, stays with
+        what its listeners did, and can be used, reloaded and left."""
+        (self.root / "site" / "unloading.html").write_text(self.UNLOADING.replace("SLOW", ""))
+        self.driver_env = {"MRT_TEST_HELD_DOCUMENT_REFUSED": "refused"}
+        info = self.open("unloading.html")
+        script = "() => [t.value, ran.join(), location.search]"
+        self.value(info, "() => { history.replaceState(null, '', '?refused'); t.value = 'x'; setTimeout(() => location.reload()); }", "reload")
+        end = time.monotonic() + 20
+        n = 0
+        while (got := self.value(info, script, f"poll{n}")["value"])[1] != "pagehide,unload":
+            self.assertLess(time.monotonic(), end, got)
+            time.sleep(0.05)
+            n += 1
+        self.assertEqual(got, ["x pagehide", "pagehide,unload", "?refused"])
+        self.assertEqual(self.info(info)["pid"], info["pid"])
+        self.done(info, "page.type", "type", target={"selector": "#t"}, text="!")
+        # the next reload loads, with the states of now
+        self.value(info, "() => { history.replaceState(null, '', '?'); }", "url")
+        after = self.navigate(info, "again")
+        self.assertNotEqual(after["pid"], info["pid"])
+        self.assertEqual(self.value(after, "() => t.value", "after")["value"], "x pagehide! pagehide")
+
+    def test_page_ends_while_a_reload_unloads_it(self):
+        """The old page's runtime dies in an unload listener: the reload goes on, with the states sent before."""
+        (self.root / "site" / "unloading.html").write_text(self.UNLOADING.replace("SLOW", """
+const x = new XMLHttpRequest(); x.open("GET", "/slow?unloading", false); x.send(); for (;;) ;"""))
+        info = self.open("unloading.html")
+        self.value(info, "() => { t.value = 'x'; setTimeout(() => location.reload()); }", "reload")
+        end = time.monotonic() + 20
+        while "unloading" not in self.slow:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+        os.kill(info["pid"], signal.SIGKILL)
+        after = self.wait_info(info, lambda i: i["pid"] != info["pid"] and i["frames"])
+        self.assertEqual(self.value(after, "() => [t.value, ran.length]", "after")["value"], ["x", 0])
 
     def test_no_store_controls(self):
         """A document sent with Cache-Control: no-store gets nothing back."""

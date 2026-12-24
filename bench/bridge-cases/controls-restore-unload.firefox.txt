@@ -1,0 +1,14 @@
+0: at parse d,d,d,d,d
+0: before=d pagehide=d unload=d both=d beforeunload=d ta=d cb=false r2=false s=0 b=true
+1: at parse script,pagehide,unload,pagehide unload,beforeunload
+1: custom unload restore
+1: before=script pagehide=pagehide unload=unload both=pagehide unload beforeunload=beforeunload ta=pagehide cb=true r2=true s=2 b=false
+2: at parse again,d,d,d,d
+2: custom unload restore
+2: before=again pagehide=d unload=d both=d beforeunload=d ta=d cb=false r2=false s=0 b=false
+3: at parse again,d,d,d,d
+3: custom unload restore
+3: before=again pagehide=d unload=d both=d beforeunload=d ta=d cb=false r2=false s=0 b=false
+4: at parse again,d,d,d,d
+4: custom unload restore
+4: before=again pagehide=d unload=d both=d beforeunload=d ta=d cb=false r2=false s=1 b=false

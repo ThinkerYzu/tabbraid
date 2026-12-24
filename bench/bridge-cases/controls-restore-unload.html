@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-unload</title>
+<!-- B497 (task 64a69): a reload gives the controls what the page's pagehide and unload listeners set. The
+     page reloads three times, then goes away and comes back, and logs what each load has. Its driver is
+     that of controls-restore-native.html (test_runtime_control.py
+     Injected.test_controls_changed_while_unloading). -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+const $ = id => document.getElementById(id);
+customElements.define("x-control", class extends HTMLElement {
+  static formAssociated = true;
+  internals = this.attachInternals();
+  formStateRestoreCallback(state, mode) { log(`custom ${state} ${mode}`); }
+});
+</script>
+<form id="f">
+  <input id="before" value="d"><input id="pagehide" value="d"><input id="unload" value="d"><input id="both" value="d">
+  <input id="beforeunload" value="d">
+  <script>log(`at parse ${[...document.querySelectorAll("input")].map(e => e.value)}`);</script>
+  <input id="cb" type="checkbox"><input id="r1" type="radio" name="r" checked><input id="r2" type="radio" name="r">
+  <textarea id="ta">d</textarea><select id="s"><option>a<option>b<option>c</select><button id="b" disabled>b</button>
+  <x-control id="custom" name="c"></x-control>
+</form>
+<script>
+const show = () => ["before", "pagehide", "unload", "both", "beforeunload", "ta"].map(id => `${id}=${$(id).value}`).join(" ") +
+  ` cb=${$("cb").checked} r2=${$("r2").checked} s=${$("s").selectedIndex} b=${$("b").disabled}`;
+addEventListener("load", () => setTimeout(() => {
+  log(show());
+  if (load === 4) { window.__log = lines; return; }
+  if (load === 0) {
+    $("before").value = "script";
+    addEventListener("beforeunload", () => { $("beforeunload").value = "beforeunload"; });
+    addEventListener("pagehide", () => {
+      $("pagehide").value = $("both").value = $("ta").value = "pagehide";
+      $("cb").checked = $("r2").checked = true;
+      $("custom").internals.setFormValue("pagehide");
+    });
+    addEventListener("unload", () => {
+      $("unload").value = "unload"; $("both").value += " unload"; $("s").selectedIndex = 2; $("b").disabled = false;
+      $("custom").internals.setFormValue("v", "unload");
+    });
+  } else if (load === 1) {
+    // back to the defaults, and a listener that throws
+    addEventListener("pagehide", () => { $("f").reset(); throw new Error("expected"); });
+    addEventListener("unload", () => { $("before").value = "again"; });
+  } else {
+    // (nothing changes on the third reload)
+    addEventListener("unload", () => { if (load === 3) $("s").selectedIndex = 1; });
+  }
+  if (load === 3) location.href = "controls-restore-away.html";
+  else location.reload();
+}, 50));
+</script>

@@ -84,6 +84,7 @@ const runs = {
     setTimeout(() => { f.src = "/plain"; }, 16000);
   },
   long() { const end = performance.now() + Number(params.get("ms")); while (performance.now() < end) ; finished = "yes"; },
+  unload() { addEventListener("unload", () => { log("unloading"); endless(); }); location.reload(); },
   none() {},
 };
 </script>
