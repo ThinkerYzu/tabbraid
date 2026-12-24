@@ -3072,6 +3072,21 @@ extern "C" fn mrt_dom_is_rtl(h: *mut c_void, id: u32, value: *const c_char, len:
     (valid(h, id) && h.dom.is_rtl(id, Some(unsafe { text(value, len) }), &mrt_layout::FirstStrongIsRTL)) as i32
 }
 
+/// The text a textarea with wrap=hard submits for its value `s` when its cols is `cols`
+/// (`HardWrapString`). `out` stays valid until the next call.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_hard_wrap(s: *const c_char, s_len: usize, cols: u32, out: *mut *const c_char, len: *mut usize) {
+    thread_local!(static WRAPPED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+    let wrapped = mrt_layout::HardWrapString(unsafe { text(s, s_len) }, cols);
+    WRAPPED.with_borrow_mut(|kept| {
+        *kept = wrapped;
+        unsafe {
+            *out = kept.as_ptr() as *const c_char;
+            *len = kept.len();
+        }
+    });
+}
+
 /// `matches` (closest 0: `id` or 0) and `closest` (1: the nearest inclusive ancestor matching, or 0);
 /// -1 for a selector that does not parse.
 #[unsafe(no_mangle)]

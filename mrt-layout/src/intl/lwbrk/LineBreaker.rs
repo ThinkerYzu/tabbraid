@@ -86,7 +86,7 @@ thread_local! {
 }
 
 // Gecko: intl/lwbrk/LineBreaker.cpp GetDefaultLineSegmenter
-fn GetDefaultLineSegmenter() -> LineSegmenterBorrowed<'static> {
+pub(crate) fn GetDefaultLineSegmenter() -> LineSegmenterBorrowed<'static> {
     sLineSegmenter.with(|s| {
         let mut s = s.borrow_mut();
         if s.is_none() {

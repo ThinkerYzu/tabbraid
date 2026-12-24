@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- The text a textarea with wrap=hard submits, against release Firefox:
+     bench/compare_bridge.py textarea-wrap (GAPS B489). Its value is broken into lines of its cols. -->
+<html><head><meta charset="utf-8"><title>textarea-wrap</title></head><body><p>textarea wrap</p>
+<div id="here"></div><iframe name="target"></iframe>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const ascii = s => String(s).replace(/[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const L = (...a) => log.push(ascii(a.join(" ")));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const here = document.getElementById("here");
+  const put = html => { here.innerHTML = html; return here.firstElementChild; };
+  const list = (form, by) => [...new FormData(form, by)].map(([k, v]) => k + "=" + v);
+  const wrapped = (value, attrs) => { const f = put(`<form><textarea name=t ${attrs}></textarea></form>`); f[0].value = value; return new FormData(f).get("t"); };
+  const words = "aaa bbb ccc ddd";
+
+  // which wrap and cols
+  for (const wrap of ["", "wrap", "wrap=hard", "wrap=HARD", "wrap=Hard", "wrap=' hard'", "wrap='hard '", "wrap=soft", "wrap=off", "wrap=physical", "wrap=virtual", "wrap=bad", "wrap='har\u0000d'"])
+    T(`attribute ${wrap}`, () => [wrapped(words, `cols=5 ${wrap}`), wrapped(words, `${wrap} cols=5 readonly`)]);
+  for (const cols of ["", "cols", "cols=0", "cols=-5", "cols=+5", "cols=5", "cols=' 5'", "cols=5px", "cols=5.9", "cols=x5", "cols=1", "cols=2", "cols=3", "cols=7", "cols=20", "cols=21", "cols=2147483647", "cols=2147483648", "cols=99999999999", "cols=1e1"])
+    T(`attribute ${cols}`, () => wrapped("aa bbb cccc ddddd eeeeee fffffff gggggggg", `wrap=hard ${cols}`));
+  T("properties", () => {
+    const f = put(`<form><textarea name=t>${words}</textarea></form>`), t = f[0], out = [];
+    for (const [k, v] of [["wrap", "hard"], ["cols", 5], ["cols", 0], ["cols", 8], ["wrap", "soft"], ["wrap", "Hard"], ["value", "x yy zzz wwww"]]) { t[k] = v; out.push(list(f)[0]); }
+    t.setAttributeNS("urn:x", "wrap", "soft"); out.push(list(f)[0]);
+    t.removeAttribute("wrap"); t.setAttributeNS("urn:x", "wrap", "hard"); out.push(list(f)[0]);
+    return out;
+  });
+  T("the page's cols and wrap", () => {
+    const f = put(`<form><textarea name=t wrap=hard cols=5>${words}</textarea></form>`);
+    Object.defineProperty(f[0], "cols", { value: 100 }); Object.defineProperty(f[0], "wrap", { value: "soft" });
+    return list(f);
+  });
+  T("value stays", () => { const f = put(`<form><textarea name=t wrap=hard cols=5>${words}</textarea></form>`); const a = list(f); return [a, f[0].value, f[0].defaultValue, f[0].textLength, list(f)]; });
+  T("which controls", () => list(put(`<form><textarea wrap=hard cols=5>${words}</textarea><textarea name=dis disabled wrap=hard cols=5>${words}</textarea>
+    <input name=i wrap=hard cols=5 value="${words}"><input name=h type=hidden wrap=hard cols=5 value="${words}"><textarea name=_charset_ wrap=hard cols=5>${words}</textarea></form>`)));
+  T("dirname", () => list(put(`<form><textarea name=t dirname=d dir=auto wrap=hard cols=4>12 34 \u05d0\u05d1 cd</textarea></form>`)));
+
+  // where the lines break
+  const texts = {
+    spaces: ["", " ", "     ", "          ", "a     b     c", "  aa  bb  cc  ", "aaaa bbbb ", "aaaaa ", "aaaaa  ", "aaaaa bbbbb", "    aaaaaaaa bb", "aaaaaaaa    bb cc"],
+    long: ["abcdefghijklmnop", "abcdefghijklmnop qr st uv", "ab abcdefghijkl cd ef gh", "http://example.com/a/b/c?d=e&f=g#h i", "ab http://example.com/a-b-c/d_e x"],
+    lines: ["\n", "\n\n", "a\n\nb", "aaa bbb\nccc ddd", "\naaa bbb ccc", "aaa bbb ccc\n", "aaaaa\nbbbbb", "aaa bbb\r\nccc ddd\ree ff gg", "abcdefghijk\naa bb cc dd"],
+    marks: ["a-b-c-d-e-f-g-h", "aa--bb--cc", "aa/bb/cc/dd", "(aa) (bb) (cc)", "aa, bb, cc. dd! ee?", "\"aa\" \"bb\" 'cc'", "1,234,567.89 10%", "$12 $34 \u20ac56", "aa...bb...cc", "a|b|c|d|e|f|g"],
+    controls: ["aa\tbb\tcc\tdd", "\t\t\t\t\t\t\t", "aa \t bb \t cc", "aa\x01\x02\x03bb cc", "aa\x0bbb\x0ccc dd", "aa\x7fbb\x85cc dd", "a\x00b cc dd ee"],
+    joins: ["aa\xa0bb\xa0cc dd", "aa bb\xa0cc\xa0dd", "aa\u2060 bb cc dd", "aa\u200bbb\u200bcc\u200bdd", "aa\xadbb\xadcc\xaddd", "aa\u2011bb-cc", "aa\u202fbb cc", "aa\u2003bb\u2003cc\u3000dd", "aa\u2028bb cc\u2029dd ee", "\ufeffaa bb cc dd"],
+    combining: ["e\u0301e\u0301e\u0301 e\u0301e\u0301e\u0301", "a\u20dda\u20dd aa aa aa", "\u0301\u0301\u0301 aaaa bb", "\u0915\u093f\u0915\u093f \u0915\u094d\u0937 \u0915"],
+    wide: ["\u4e00\u4e8c\u4e09\u56db\u4e94", "\u4e00\u4e8c\u3002\u4e09\u56db\u3001\u4e94", "\u300c\u4e00\u4e8c\u300d\u300c\u4e09\u56db\u300d", "ab\u4e00cd\u4e8cef", "\u3042\u3041\u3044\u30fc\u30a2\u30a1\u30c3\u30c8", "\uff21\uff22\uff23 \uff24\uff25", "\uff71\uff72\uff73\uff74\uff75\uff76\uff77", "\ud55c\uad6d\uc5b4 \ub744\uc5b4\uc4f0\uae30", "\u1100\u1161\u1102\u1161\u1103\u1161 a", "\u4e00 \u4e8c \u4e09 \u56db", "\ud840\udc00\ud840\udc01\ud840\udc02\ud840\udc03"],
+    emoji: ["\ud83d\ude00\ud83d\ude01\ud83d\ude02\ud83d\ude03", "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 aa bb", "\ud83d\udc4d\ud83c\udffd\ud83d\udc4d\ud83c\udffd aa", "\ud83c\uddeb\ud83c\uddf7\ud83c\uddef\ud83c\uddf5\ud83c\uddfa\ud83c\uddf8", "\u2764\ufe0f\u2764\ufe0f\u2764\ufe0f\u2764\ufe0f", "a \ud83d\ude00 b \ud83d\ude00 c"],
+    scripts: ["\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35\u0e04\u0e23\u0e31\u0e1a\u0e02\u0e2d\u0e1a\u0e04\u0e38\u0e13", "\u0e9e\u0eb2\u0eaa\u0eb2\u0ea5\u0eb2\u0ea7", "\u1797\u17b6\u179f\u17b6\u1781\u17d2\u1798\u17c2\u179a", "\u05d0\u05d1\u05d2 \u05d3\u05d4 \u05d5-\u05d6", "\u0627\u0644\u0633\u0644\u0627\u0645 \u0639\u0644\u064a\u0643\u0645", "\u0f56\u0f7c\u0f51\u0f0b\u0f66\u0f90\u0f51\u0f0b", "\u043f\u0440\u0438 \u0432\u0435\u0442 \u043c\u0438\u0440"],
+    surrogates: ["\ud800 aa \udc00 bb cc", "\ud800\ud800\ud800\ud800\ud800\ud800 a", "aa\udc00\ud800bb cc"],
+  };
+  for (const [kind, values] of Object.entries(texts)) for (const v of values) T(`${kind} ${JSON.stringify(v)}`, () => [1, 2, 3, 5, 6, 8, 11].map(c => wrapped(v, `wrap=hard cols=${c}`)));
+  // a paragraph, and one line of many words
+  const text = "The quick (brown) fox can't jump 32.3 feet, right? It's a well-known pangram -- used for fonts/typewriters; see https://example.org/fox?id=1&lang=en for more. ";
+  for (const c of [10, 20, 21, 33, 60, 72, 80]) T(`paragraph ${c}`, () => wrapped(text + "\n" + text + text, `wrap=hard cols=${c}`));
+  T("many words", () => { const s = wrapped("lorem ipsum ".repeat(5000), "wrap=hard cols=40"); return [s.length, s.split("\n").length, Math.max(...s.split("\n").map(l => l.length)), s.slice(-50)]; });
+
+  // what a submission sends: line breaks as CRLF
+  const frame = document.querySelector("iframe");
+  for (const value of [words, "aaa bbb\nccc ddd", "\u4e00\u4e8c\u4e09\u56db"]) {
+    const f = put(`<form action="about:blank" target=target><textarea name=t wrap=hard cols=5></textarea></form>`);
+    f.action = location.pathname.replace(/[^/]*$/, "") + "form-target-child.html";
+    f[0].value = value;
+    const loaded = new Promise(r => frame.addEventListener("load", r, { once: true }));
+    f.submit();
+    await loaded;
+    L("submitted", frame.contentWindow.location.search);
+  }
+  T("formdata event", () => { const f = put(`<form><textarea name=t wrap=hard cols=5>${words}</textarea></form>`); let got; f.addEventListener("formdata", e => { got = e.formData.get("t"); e.formData.set("t", words); }); return [list(f), got]; });
+  log.push("done");
+})();
+</script></body></html>

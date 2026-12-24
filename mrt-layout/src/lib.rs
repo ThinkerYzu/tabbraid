@@ -230,6 +230,9 @@ pub use WordBreaker_rs::*;
 #[path = "dom/base/nsLineBreaker.rs"]
 mod nsLineBreaker_rs;
 pub use nsLineBreaker_rs::*;
+#[path = "dom/serializers/nsPlainTextSerializer.rs"]
+mod nsPlainTextSerializer_rs;
+pub use nsPlainTextSerializer_rs::*;
 #[path = "gfx/thebes/gfxSkipChars.rs"]
 mod gfxSkipChars_rs;
 pub use gfxSkipChars_rs::*;

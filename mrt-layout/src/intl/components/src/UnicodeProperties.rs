@@ -117,6 +117,14 @@ impl UnicodeProperties {
     }
 
     /**
+     * Check if the width of aCh is full width or wide.
+     */
+    // Gecko: intl/components/src/UnicodeProperties.h UnicodeProperties::IsEastAsianWidthFW
+    pub fn IsEastAsianWidthFW(aCh: u32) -> bool {
+        matches!(CodePointMapData::<EastAsianWidth>::new().get32(aCh), EastAsianWidth::Fullwidth | EastAsianWidth::Wide)
+    }
+
+    /**
      * Check if the width of aCh is full width, half width or wide
      * excluding emoji.
      */

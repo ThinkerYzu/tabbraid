@@ -10345,6 +10345,9 @@
   const escapeBytes = s => s.replace(/[^0-9A-Za-z*._ -]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")).replace(/ /g, "+");
   const isRTL = global.__mrtIsRTL;
   delete global.__mrtIsRTL;
+  // the text a textarea submits for its value: with wrap=hard, broken into lines of its cols (GAPS B489)
+  const submitText = global.__mrtSubmitText;
+  delete global.__mrtSubmitText;
   // the types whose value gives a dir=auto input its direction (IsAutoDirectionalityAssociated; month
   // and week are text inputs in Firefox)
   const DIRNAME_TYPES = new Set(["hidden", "text", "search", "tel", "url", "email", "password", "submit", "reset", "button", "month", "week"]);
@@ -10383,6 +10386,7 @@
       else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) { add(name, encoding); continue; }
       // (a submit button with no value attribute submits its default label)
       else if (c.localName === "input" && t === "submit" && !hasAttribute(c, "value")) add(name, "Submit Query");
+      else if (c.localName === "textarea") add(name, submitText(c, toUSVString(String(c.value))));
       else add(name, String(c.value));
       // (nsGenericHTMLFormControlElement::SubmitDirnameDir)
       const dirname = c.localName === "textarea" || (c.localName === "input" && DIRNAME_TYPES.has(knownType(t))) ? readAttribute(c, "dirname") : null;

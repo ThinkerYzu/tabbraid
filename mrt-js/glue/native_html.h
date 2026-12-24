@@ -200,6 +200,26 @@ static std::optional<int32_t> ParseReflectedInt(const std::optional<std::string>
   return r;
 }
 
+// __mrtSubmitText(textarea, value): the text the textarea submits for its value, broken into lines of
+// its cols when wrap=hard (HTMLTextAreaElement::SubmitNamesValues; mrt_dom_hard_wrap)
+NATIVE(Global_mrtSubmitText) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t id = NodeOf(args.get(0));
+  std::optional<std::string> wrap = id ? NodeAttr(id, "wrap") : std::nullopt;
+  if (!wrap || strcasecmp(wrap->c_str(), "hard") != 0 || wrap->size() != 4) {
+    args.rval().set(args.get(1));
+    return true;
+  }
+  std::string value;
+  if (!ArgDOMString(cx, args.get(1), value)) return false;
+  // (GetWrapCols: a cols that is not a positive integer is the default, DEFAULT_COLS)
+  int32_t cols = ParseReflectedInt(NodeAttr(id, "cols"), RP_POSITIVE).value_or(20);
+  const char* s;
+  size_t len;
+  mrt_dom_hard_wrap(value.data(), value.size(), cols, &s, &len);
+  return NewString(cx, s, len, args.rval());
+}
+
 static bool ReflectedString(JSContext* cx, const std::optional<std::string>& v, JS::MutableHandleValue rval) {
   if (!v) {
     rval.set(JS_GetEmptyStringValue(cx));

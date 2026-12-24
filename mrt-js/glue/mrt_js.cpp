@@ -9190,6 +9190,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtFormControl", Global_mrtFormControl, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSelectOptions", Global_mrtSelectOptions, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtIsRTL", Global_mrtIsRTL, 2, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtSubmitText", Global_mrtSubmitText, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetFormState", Global_mrtSetFormState, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSetImageState", Global_mrtSetImageState, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtParseFragment", Global_mrtParseFragment, 2, 0) ||

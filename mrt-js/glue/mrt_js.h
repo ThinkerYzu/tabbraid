@@ -294,6 +294,8 @@ int32_t mrt_dom_has_hidden_form_owner(void* host, uint32_t id);
 int32_t mrt_dom_control_disabled(void* host, uint32_t id);
 uint32_t mrt_dom_select_options(void* host, uint32_t id, int32_t index);
 int32_t mrt_dom_is_rtl(void* host, uint32_t id, const char* value, size_t len);
+// The text a textarea with wrap=hard and `cols` columns submits for its value `s`, valid until the next call.
+void mrt_dom_hard_wrap(const char* s, size_t s_len, uint32_t cols, const char** out, size_t* len);
 // createHTMLDocument: a new document (with a title element if has_title).
 uint32_t mrt_dom_create_html_document(void* host, const char* title, size_t len, int32_t has_title);
 // DOMParser's parseFromString for text/html: a new document (scripting off, no declarative shadow
