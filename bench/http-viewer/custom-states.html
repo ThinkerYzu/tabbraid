@@ -1,0 +1,59 @@
+<!doctype html><meta charset="utf-8"><title>Custom element states</title>
+<link rel="stylesheet" href="custom-states.css">
+<style>body{margin:10px;font:14px sans-serif} button{background:#eee}</style>
+<!-- Task 825be (B474): :defined, :state(), :valid, :invalid, :disabled and :enabled on custom elements
+     must match in the viewer's copy as they do here. matched() lists what each element matches; the
+     test runs it in the page, in the copy and in this page opened in Firefox itself.
+     ?second: the names are never defined, so nothing the first page defined may be left. -->
+<label id="label" for="on">label</label>
+<x-s id="on">on</x-s><x-s id="bad">bad</x-s><x-s id="off" disabled>disabled</x-s>
+<fieldset disabled id="set"><x-s id="inset">in a disabled fieldset</x-s></fieldset>
+<form id="form"><x-s id="inform">in a form</x-s></form>
+<x-p id="plain">not a control</x-p><x-u id="never">never defined</x-u><x-late id="late">defined later</x-late>
+<x-f id="failed">its constructor throws</x-f>
+<button is="x-b" id="builtin">built-in</button><button is="x-bl" id="builtinlate">built-in, later</button>
+<div id="host"></div><div id="more"></div>
+<iframe id="frame" src="custom-states-child.html" width="300" height="60"></iframe>
+<p><button id="go">Change</button> <a id="next" href="custom-states.html?second">Next page</a></p>
+<script src="custom-states.js"></script>
+<script>
+const $=id=>document.getElementById(id), second=location.search==='?second';
+const say=name=>console.log('MATCHED '+name+' '+JSON.stringify(matched(document)));
+$('host').attachShadow({mode:'open'}).innerHTML='<style>x-s:state(on){font-style:italic} x-s:invalid{font-weight:700} :not(:defined){color:rgb(200,0,0)}</style><x-s id="inner">in a shadow root</x-s><x-late id="innerlate">later</x-late>';
+class Control extends HTMLElement{
+ static formAssociated=true;
+ constructor(){super();this.internals=this.attachInternals();}
+ connectedCallback(){this.addEventListener('click',e=>console.log('CLICK '+this.id));}
+}
+class Plain extends HTMLElement{constructor(){super();this.internals=this.attachInternals();this.internals.states.add('on');}}
+if(!second){
+ customElements.define('x-s',Control);
+ customElements.define('x-p',Plain);
+ customElements.define('x-b',class extends HTMLButtonElement{},{extends:'button'});
+ addEventListener('error',e=>e.preventDefault());
+ customElements.define('x-f',class extends HTMLElement{constructor(){super();throw new Error('constructor');}});
+ $('on').internals.states.add('on');
+ $('bad').internals.setValidity({valueMissing:true},'missing');
+ $('inform').internals.setValidity({customError:true},'no');
+ $('host').shadowRoot.getElementById('inner').internals.states.add('on');
+}
+$('go').onclick=()=>{
+ // states and validity change, one at a time and with other changes of the element
+ $('on').internals.states.delete('on');$('on').internals.states.add('off');$('on').setAttribute('data-x','1');
+ $('bad').internals.setValidity({});$('bad').internals.states.add('on');
+ $('inform').internals.setValidity({});
+ $('off').removeAttribute('disabled');$('off').internals.setValidity({tooLong:true},'long');
+ $('host').shadowRoot.getElementById('inner').internals.setValidity({badInput:true},'bad');
+ customElements.define('x-late',class extends HTMLElement{});
+ customElements.define('x-bl',class extends HTMLButtonElement{},{extends:'button'});
+ // new elements: from markup, from script with a state before they are inserted, and a failed one
+ $('more').innerHTML='<x-s id="m1">markup</x-s><x-late id="m2">late</x-late><x-u id="m3">never</x-u><x-f id="m4">fails</x-f>';
+ const made=document.createElement('x-s');made.id='m5';made.textContent='made';made.internals.states.add('on');made.internals.states.add('on2');
+ made.internals.setValidity({patternMismatch:true},'pattern');$('more').append(made);
+ // a moved one keeps its state
+ $('more').append($('plain'));
+ $('frame').contentWindow.change();
+ say('changed');
+};
+addEventListener('load',()=>say(second?'second':'first'));
+</script>

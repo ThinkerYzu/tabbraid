@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="custom-states.css">
+<!-- (a registry of its own: x-s is not defined here) -->
+<x-c id="c1">child</x-c><x-c id="c2">child</x-c><x-s id="c3">not defined here</x-s>
+<script>
+if(parent.location.search!=='?second')customElements.define('x-c',class extends HTMLElement{static formAssociated=true;constructor(){super();this.internals=this.attachInternals();this.internals.states.add('on');}});
+const c=id=>document.getElementById(id);
+if(c('c2').internals)c('c2').internals.setValidity({stepMismatch:true},'step');
+function change(){c('c1').internals.states.clear();c('c2').internals.setValidity({});customElements.define('x-s',class extends HTMLElement{});}
+</script>

@@ -2169,6 +2169,8 @@ class Runtime(unittest.TestCase):
             page = "page-focus.html"
         if self._testMethodName == "test_browser_label_focus":
             page = "label-focus.html"
+        if self._testMethodName == "test_browser_custom_states":
+            page = "custom-states.html"
         if self._testMethodName == "test_browser_controls_restored":
             page = "controls-restore.html"
         if self._testMethodName == "test_browser_canceled_scroll":
@@ -7468,6 +7470,75 @@ onmessage = e => {{
         self.proc.wait(timeout=20)
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_custom_states(self):
+        # Task 825be (B474): the copy matches :defined, :state() and the validity pseudo-classes on
+        # custom elements as the page does, and as the page opened in this Firefox does: at first,
+        # after changes, in a new copy, after a label's click, and on a next page that defines none
+        # of the names.
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        def logged():
+            """The page's log, and the next page's"""
+            return "".join(p.read_text() for p in sorted((self.root / "logs").glob("demo*.log")))
+
+        self.maxDiff = None
+        lister = (HERE / "http-viewer" / "custom-states.js").read_text() + "return matched(document)"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+
+        def page(name):
+            """What the page itself said it matched at `name`, or None"""
+            found = re.findall(r"MATCHED " + name + r" (\{.*?\})", logged())
+            return json.loads(found[-1]) if found else None
+
+        def ready():
+            browser.switch_to_frame()
+            if not browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"):
+                return False
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            return browser.execute_script('return window.frameElement.style.pointerEvents === "auto"')
+
+        def same(name):
+            self.until(lambda: page(name) and ready(), 20)
+            try:
+                self.until(lambda: browser.execute_script(lister) == page(name))
+            except AssertionError:
+                pass
+            self.assertEqual(browser.execute_script(lister), page(name), name)
+
+        try:
+            browser.set_context("content")
+            # (what Firefox itself gives)
+            address = f"http://localhost:{self.server.server_port}/custom-states.html"
+            browser.navigate(address)
+            firefox = {"first": browser.execute_script(lister)}
+            browser.find_element("id", "go").click()
+            firefox["changed"] = browser.execute_script(lister)
+            browser.navigate(address + "?second")
+            firefox["second"] = browser.execute_script(lister)
+
+            browser.navigate(self.viewer_url)
+            same("first")
+            self.assertEqual(page("first"), firefox["first"])
+            browser.find_element("id", "label").click()
+            self.until(lambda: "CLICK on" in logged())
+            time.sleep(0.3)
+            self.assertEqual(logged().count("CLICK on"), 1)
+            browser.find_element("id", "go").click()
+            same("changed")
+            self.assertEqual(page("changed"), firefox["changed"])
+            browser.navigate(self.viewer_url)
+            same("changed")
+            browser.find_element("id", "next").click()
+            same("second")
+            self.assertEqual(page("second"), firefox["second"])
+        except Exception:
+            print("RUNTIME LOG", logged()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_controls_restored(self):

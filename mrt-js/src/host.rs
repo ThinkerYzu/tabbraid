@@ -2758,6 +2758,10 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if h.dom.is_custom_control(id) == was_control {
         h.form_state_changes += 1;
     }
+    // (the viewer's copy is told a custom control's validity)
+    if h.dom.is_custom_control(id) {
+        h.mirror_touch(id);
+    }
 }
 
 /// Adds `name` to the custom states of element `id` (`ElementInternals.states`, which `:state()`
@@ -2772,8 +2776,25 @@ extern "C" fn mrt_dom_set_custom_state(h: *mut c_void, id: u32, name: *const c_c
     h.restyle(id, |r, dom| r.custom_states_will_change(dom, id));
     h.dom.set_custom_state(id, name, on != 0);
     h.changed();
+    h.mirror_touch(id);
     // (no list of nodes follows it)
     h.form_state_changes += 1;
+}
+
+/// The custom state at `index` of element `id`, in the order they were added; 0 past the last.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_custom_state_at(h: *mut c_void, id: u32, index: u32, out: *mut *const c_char, len: *mut usize) -> i32 {
+    let h = unsafe { host(h) };
+    if !valid(h, id) {
+        return 0;
+    }
+    match h.dom.custom_states(id).get(index as usize).map(|s| s.to_string()) {
+        Some(name) => {
+            h.give(name, out, len);
+            1
+        }
+        None => 0,
+    }
 }
 
 /// An `<img>`'s image state for layout (mrt-dom's images.rs): `status` 0 no request, 1 loading, 2 loaded
@@ -3844,6 +3865,7 @@ extern "C" fn mrt_dom_set_ce_state(h: *mut c_void, id: u32, state: i32) {
         h.restyle(id, |r, _| r.state_will_change(id, bits));
         h.dom.set_ce_state(id, state as u8);
         h.changed();
+        h.mirror_touch(id);
     }
 }
 

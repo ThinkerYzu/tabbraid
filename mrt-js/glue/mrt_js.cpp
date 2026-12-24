@@ -4890,6 +4890,35 @@ NATIVE(Global_mrtSetFormState) {
   return true;
 }
 
+// What the viewer's copy needs to match :defined, :state() and the validity pseudo-classes on an
+// element: [custom element state (CustomElementState), whether it is a custom control, whether
+// setValidity gave it an error, its is value or "", its custom states...]. Undefined for an element
+// that can never be custom.
+static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::MutableHandleValue aResult) {
+  // (forms.rs FORM_CUSTOM_ERROR, FORM_SET_VALUE_MISSING, FORM_SET_OTHER_ERRORS)
+  static const uint32_t SET_ERRORS = 1 << 4 | 1 << 18 | 0xff << 19;
+  aResult.setUndefined();
+  int32_t state = mrt_dom_ce_state(tJs->host, aElement);
+  if (state <= CE_UNCUSTOMIZED) return true;
+  JS::RootedValueVector list(cx);
+  JS::RootedValue v(cx);
+  uint32_t form = uint32_t(mrt_dom_form_state(tJs->host, aElement));
+  bool control = (form & FORM_CUSTOM_CONTROL) != 0, error = control && (form & SET_ERRORS) != 0;
+  std::string is = IsValueOf(aElement);
+  if (!list.append(JS::NumberValue(state)) || !list.append(JS::NumberValue(control)) || !list.append(JS::NumberValue(error)) ||
+      !NewString(cx, is.data(), is.size(), &v) || !list.append(v))
+    return false;
+  const char* name;
+  size_t len;
+  for (uint32_t i = 0; mrt_dom_custom_state_at(tJs->host, aElement, i, &name, &len); i++) {
+    if (!NewString(cx, name, len, &v) || !list.append(v)) return false;
+  }
+  JSObject* array = JS::NewArrayObject(cx, list);
+  if (!array) return false;
+  aResult.setObject(*array);
+  return true;
+}
+
 // __mrtFormControl(op, element): what bridge.js and prelude.js ask of a form control.
 //   0 its form owner, or null (mrt_dom_form_owner)
 //   1 whether it is a form-associated custom element: 0 no, 1 one whose constructor has not finished
@@ -4909,6 +4938,7 @@ NATIVE(Global_mrtSetFormState) {
 //  14, with no element: the page's document is parsed (RestoreParsedControls)
 //  15 script set a hidden input's value
 //  16 its state key, or undefined
+//  17 what the viewer's copy needs of a custom element (CustomElementForMirror), or undefined
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5012,6 +5042,7 @@ NATIVE(Global_mrtFormControl) {
       mrt_dom_set_custom_state(tJs->host, id, name.data(), name.size(), op == 6);
       return true;
     }
+    case 17: return CustomElementForMirror(cx, id, args.rval());
     case 9: {
       LifecycleCallbackArgs restored;
       restored.mState = std::make_shared<JS::PersistentRootedValue>(cx, args.get(2));

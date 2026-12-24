@@ -1641,3 +1641,7 @@ bench/bridge-cases/controls-restore-native.firefox.txt
 bench/bridge-cases/controls-restore-nested.html
 bench/bridge-cases/controls-restore-nostore.html
 bench/bridge-cases/controls-restore-nostore.firefox.txt
+bench/http-viewer/custom-states.css
+bench/http-viewer/custom-states.html
+bench/http-viewer/custom-states-child.html
+bench/http-viewer/custom-states.js

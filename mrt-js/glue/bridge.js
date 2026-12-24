@@ -13382,6 +13382,8 @@
   //   ["focus", id, seq]            the element the page focused, or 0 for none (focus)
   //   ["v", id, value, checked]     a form control's value and checkedness, once they are not what
   //                                 its attributes and text give
+  //   ["ce", id, data]              (HTTP viewer) a custom element's state, for the pseudo-classes that
+  //                                 follow it (mirrorCustom), also in a new element's spec
   //   ["f", id, spec or null]       (HTTP viewer) the document of a frame element now, or none
   //   ["fu", id, url]               (HTTP viewer) a frame document's base URL, changed since
   //   ["fadopted", id, text]        (HTTP viewer) a frame document's adopted sheets, as one <style>
@@ -13843,6 +13845,19 @@
     const state = controlState(el);
     if (state !== null && state !== rec.v) { rec.v = state; ops.push(["v", rec.i, ...JSON.parse(state)]); }
   }
+  // What the copy needs to match :defined, :state(), :valid and :invalid on a custom element (B474,
+  // task 825be): its own Firefox runs no page script, so the viewer defines the element's name there
+  // with an inert class and gives it this state. [state (2 failed, 4 custom, else not yet defined),
+  // whether it is a form control, whether setValidity gave it an error, its is value, its custom
+  // states...]; undefined for an element that can never be custom.
+  const CE_FAILED = 2, CE_CUSTOM = 4;
+  const customData = el => (env.httpViewer ? formControlNative(17, el) : undefined);
+  function mirrorCustom(el, rec, ops) {
+    const data = customData(el), text = jsonStringify(data);
+    if (text === rec.ce) return;
+    rec.ce = text;
+    ops.push(["ce", rec.i, data]);
+  }
   // the spec of a node the tab does not have, its subtree's ids given now; a node the tab has (one
   // the page moved into a new parent) is its id, moved there and walked for what changed, so the
   // tab keeps its copy (a <video>'s copy holds what the tab plays, task 753cc)
@@ -13865,6 +13880,12 @@
     mirror.byId.set(i, node);
     const spec = { i, n: node.localName, a };
     if (node.namespaceURI !== XHTML) spec.s = node.namespaceURI;
+    const ce = customData(node);
+    if (ce !== undefined) {
+      rec.ce = jsonStringify(ce);
+      // (one not defined yet is so in the copy too, but for its is value, which it is made with)
+      if (ce[0] === CE_CUSTOM || ce[0] === CE_FAILED || ce[3] !== "") spec.ce = ce;
+    }
     const kids = arrayFrom(mirrorKids(node), k => mirrorSpec(k, ops));
     rec.k = kids.map(k => (typeof k === "number" ? k : k.i)).join(",");
     spec.c = kids;
@@ -13927,6 +13948,7 @@
       const e = cssomEdits.get(node) || 0;
       if (e !== rec.e) { rec.e = e; ops.push(["s", rec.i, sheetRules(node)]); }
       if (rec.v !== undefined) { mirrorControl(node, rec, ops); mirror.controls.add(node); }
+      if (rec.ce !== undefined) mirrorCustom(node, rec, ops);
       if (rec.f !== undefined) mirror.frames.add(node);
       if (rec.f !== undefined) {
         // its document walked; a new one (the frame navigated) replaces the copy's
@@ -13988,6 +14010,7 @@
     if (node.nodeType === 1) {
       const a = mirrorAttrs(node), text = jsonStringify(a);
       if (text !== rec.a) { rec.a = text; ops.push(["a", rec.i, a]); }
+      if (rec.ce !== undefined) mirrorCustom(node, rec, ops);
       // (a <source>'s src for the copy depends on its media element's crossorigin)
       if (env.httpViewer && isMedia(node)) {
         for (const k of mirrorKids(node)) if (k.nodeType === 1 && mirror.sent.has(k) && isMediaSource(k)) mirrorTouch(k, ops);
@@ -15141,8 +15164,9 @@
     if (ev.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: true });
     else if (ev.type === "reset" && target.localName === "form") resetFormControls(target);
     else if (ev.type === "click") {
-      // (the copy has no custom elements, so its Firefox made no click of one a label is for)
-      const path = hasCustomControls() && e.button === 0 ? clickPath(target, e) : [];
+      // (the bridge tab has no custom elements, so its Firefox made no click of one a label is for;
+      // the HTTP viewer's copy has them: mirrorCustom)
+      const path = !env.httpViewer && hasCustomControls() && e.button === 0 ? clickPath(target, e) : [];
       const label = path.find(n => isHTMLElement(n) && n.localName === "label"), control = label && labelControl(label);
       if (control && isCustomControl(control)) activateLabel(label, path, e);
       activate(target, e, true, !!env.httpViewer);

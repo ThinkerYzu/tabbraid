@@ -547,6 +547,7 @@ function moveFrameDocument(state, doc) {
   // (a document's replaceChildren() refuses a second root element before it removes the first)
   doc.replaceChildren();
   doc.append(...moved);
+  for (const {node, data} of customs.values()) if (node.ownerDocument === doc) defineCustom(doc.defaultView, node.localName, data);
   // (shadow roots built in the windowless holder, or in the frame's previous document, get their
   // adopted sheets here: adopted.js)
   remirrorAdoptedSheets(doc);
@@ -692,6 +693,66 @@ function attrs(node, list) {
   }
   if (node.localName === "script") node.setAttribute("type", "application/x-mrt-inert");
 }
+// The page's custom elements in the copy (GAPS B474, task 825be). No page script runs here, so no
+// name would ever be defined and :defined, :state(), :valid, :invalid, :disabled and :enabled would
+// not match as in the runtime. When the first element that is custom there arrives, its name is
+// defined in the window of its document, with a class of this page that only takes over the
+// element's state. An entry is an element's {node, data, internals}; `data` is bridge.js's
+// mirrorCustom: [state, is a form control, setValidity gave an error, is value, custom states...].
+const CE_FAILED = 2, CE_CUSTOM = 4;
+let customs = new Map(), customOf = new WeakMap();
+// the entry of the element that build is creating, whose constructor may run at once
+let making = null;
+// whether the copy's own window has definitions, which only a new document is without
+let copyDefines = false;
+// Define the name of a custom element in its document's window, if the document has one yet
+// (moveFrameDocument defines the names of a frame document built before that).
+function defineCustom(win, name, data) {
+  const is = data[3];
+  if (!win || data[0] !== CE_CUSTOM || win.customElements.get(is || name)) return;
+  const Base = is ? win.document.createElement(name).constructor : win.HTMLElement;
+  try {
+    win.customElements.define(is || name, class extends Base {
+      static formAssociated = !!data[1];
+      constructor() {
+        super();
+        const entry = customOf.get(this) || making;
+        // (its constructor threw in the runtime: so it does here, and :defined does not match it)
+        if (entry?.data[0] === CE_FAILED) throw new Error("The page's constructor of " + (is || name) + " failed");
+        if (entry) takeCustomState(this, entry);
+      }
+    }, is ? {extends: name} : undefined);
+    if (win === frame.contentWindow) copyDefines = true;
+  } catch (_) { failures++; }
+}
+// Give the copy's element its states and validity, once it is custom here.
+function takeCustomState(node, entry) {
+  const [state, control, error, is, ...states] = entry.data;
+  if (state !== CE_CUSTOM || is) return;
+  try { entry.internals ??= node.attachInternals(); }
+  catch (_) { return; }   // (not custom here yet: its constructor comes back)
+  const has = entry.internals.states, want = new Set(states);
+  for (const name of [...has]) if (!want.has(name)) has.delete(name);
+  for (const name of want) has.add(name);
+  // (a message is required with an error; nothing shows it)
+  if (control) entry.internals.setValidity(error ? {customError: true} : {}, error ? "Invalid value" : "");
+}
+function customChanged(id, node, data) {
+  let entry = customOf.get(node);
+  if (!entry) { entry = {node, data, internals: null}; customOf.set(node, entry); customs.set(id, entry); }
+  entry.data = data;
+  defineCustom(node.ownerDocument.defaultView, node.localName, data);
+  takeCustomState(node, entry);
+}
+function createCustom(doc, id, name, data) {
+  const entry = making = {node: null, data, internals: null};
+  try {
+    defineCustom(doc.defaultView, name, data);
+    entry.node = doc.createElementNS(XHTML, name, data[3] ? {is: data[3]} : undefined);
+  } finally { making = null; }
+  customOf.set(entry.node, entry); customs.set(id, entry);
+  return entry.node;
+}
 function build(spec, doc = frame.contentDocument) {
   if (typeof spec === "number") {
     if (!nodes.has(spec)) throw new Error("Missing mirror node " + spec);
@@ -704,7 +765,8 @@ function build(spec, doc = frame.contentDocument) {
     // Plugins cannot become another bridge here; frames show their runtime documents (frameDocument).
     const name = ["object", "embed", "base"].includes(spec.n) ? "mrt-placeholder" : spec.n;
     node = (name === "canvas" && gpu?.canvases.get(spec.i)) ||
-      (["video", "audio"].includes(name) && media?.elements.get(spec.i)) || doc.createElementNS(spec.s || XHTML, name);
+      (["video", "audio"].includes(name) && media?.elements.get(spec.i)) ||
+      (spec.ce ? createCustom(doc, spec.i, name, spec.ce) : doc.createElementNS(spec.s || XHTML, name));
     attrs(node, spec.a);
     if (name === "head" && node.namespaceURI === XHTML) resourceBase(node);
     childrenOf(node).append(...spec.c.map(c => build(c, doc)));
@@ -809,6 +871,7 @@ function apply(batch) {
     elementWanted = new Map();
     frameStates = new WeakMap(); docStates = new Map(); pendingFrames = new Set();
     remoteEls = new Map(); remoteDocs = new Map();
+    customs = new Map();
     newCanvas2D();
   }
   // (the copy's document offset before this batch's changes, for an adjustment: scrollAdjusted)
@@ -863,6 +926,7 @@ function apply(batch) {
       if (node.localName === "canvas" && node.namespaceURI === XHTML && !gpu?.canvases.get(id)) c2d?.show(id, node);
     }
     else if (kind === "d") { if (node.data !== arg) node.data = arg; }
+    else if (kind === "ce") customChanged(id, node, arg);
     else if (kind === "r") shadow(node, arg);
     else if (kind === "adopted-root") mirrorAdoptedSheets(node, arg);
     else if (kind === "v") {
@@ -1038,6 +1102,8 @@ async function attach() {
     const result = await api("attach", {runtime: select.value, viewport: viewport()});
     newGPU(); newMedia(result.mediaEpoch);
     session = result.session; pageURL = result.url; pageBase = "";
+    // (the names the last page defined are not this one's: its first snapshot gets a new document)
+    let oldNames = copyDefines;
     // (one tab per window: the tab says whose page it shows)
     try { document.title = new URL(pageURL).host + " · Runtime viewer"; } catch (e) {}
     connect.disabled = true; disconnect.disabled = false; frame.style.pointerEvents = "none";
@@ -1061,8 +1127,10 @@ async function attach() {
       if (reply.mediaType) await api("media-type", {session: current, id: reply.mediaType.id, reply: media.capabilities(reply.mediaType.type)});
       for (const batch of reply.batches) {
         const mode = batch.ops.find(op => op[0] === "mode");
-        if (mode && copyMode(mode[1]) !== frame.contentDocument.compatMode) {
-          await reloadCopy(mode[1]);
+        const other = mode && copyMode(mode[1]) !== frame.contentDocument.compatMode;
+        if (other || (batch.snapshot && oldNames)) {
+          await reloadCopy(mode ? mode[1] : frame.contentDocument.compatMode === "BackCompat" ? 2 : 0);
+          oldNames = false;
           if (session !== current) break;
           // (the media and WebGL players are the old window's; a snapshot starts them anew, as attach)
           if (!batch.snapshot) { api("detach", {session: current}).catch(() => {}); session = null; ready = false; events = []; attach(); break; }
@@ -1095,6 +1163,7 @@ async function reloadCopy(q) {
     frame.addEventListener("load", resolve, {once: true});
     frame.src = q === 2 ? "/frame?mode=quirks" : "/frame";
   });
+  copyDefines = false;
   const doc = frame.contentDocument;
   for (const child of Array.from(doc.childNodes)) if (child.nodeType !== 10) child.remove();
   doc.append(...Array.from(old.childNodes).filter(n => n.nodeType !== 10));

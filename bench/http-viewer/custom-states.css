@@ -1,0 +1,10 @@
+/* (loaded by the viewer's browser itself, not through the runtime) */
+x-s,x-p,x-u,x-late,x-f,x-c{display:block;margin:4px}
+:not(:defined){color:rgb(200,0,0)}
+x-s:defined,x-p:defined,x-late:defined,x-c:defined,button:defined{color:rgb(0,100,0)}
+:state(on){background-color:rgb(255,255,0)}
+x-s:valid{border-left:5px solid rgb(0,0,255)}
+x-s:invalid{border-left:6px solid rgb(255,0,255)}
+x-s:disabled{opacity:.5}
+x-s:enabled{opacity:.75}
+form:invalid{outline:3px solid rgb(255,0,255)}

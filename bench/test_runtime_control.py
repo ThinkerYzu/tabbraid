@@ -2230,8 +2230,9 @@ class Actions(Evaluate):
 
     def test_label_of_a_delegating_host(self):
         """A click on the label of a form-associated custom element whose shadow root delegates focus
-        focuses inside it: page.click's, and the owner's, for which the copy's browser does nothing, as
-        its element is not custom. The copy then gets the focus (GAPS B464)."""
+        focuses inside it: page.click's (GAPS B464). The owner's does so in the copy, whose browser has
+        the element as a form control too and sends the click and focus it makes (B474,
+        test_http_viewer.py test_browser_label_focus), so the runtime adds none to the label's."""
         info = self.open("form.html")
         self.value(info, """() => {
             customElements.define('x-d', class extends HTMLElement {
@@ -2247,13 +2248,12 @@ class Actions(Evaluate):
         self.value(info, "() => document.getElementById('d').blur()", "blur")
         self.assertEqual(self.value(info, where, "blurred")["value"], ["", None])
         session, batches = self.snapshot()
-        label, inner, seq = self.element(batches, "l"), self.element(batches, "in"), batches[-1]["seq"]
+        label, seq = self.element(batches, "l"), batches[-1]["seq"]
+        self.assertIn('"ce": [4, 1, 0, ""]', json.dumps(batches))
         self.api("input", {"session": session, "ack": seq, "events": [
             {"type": "click", "iface": "PointerEvent", "target": label, "active": None, "task": 1, "bubbles": True, "cancelable": True,
              "composed": True, "fields": {"button": 0, "detail": 1}}]})
-        self.assertEqual(self.value(info, where, "owner")["value"], ["d", "in"])
-        polled = json.dumps(self.api("poll?session=" + session + "&after=" + str(seq)))
-        self.assertIn(f'["focus", {inner}, ', polled)
+        self.assertEqual(self.value(info, where, "owner")["value"], ["", None])
 
     def test_mixed_human_and_mcp_edits(self):
         info = self.open("form.html")
