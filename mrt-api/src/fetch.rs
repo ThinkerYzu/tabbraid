@@ -443,12 +443,18 @@ fn data_url(u: &Url) -> Option<(String, Vec<u8>)> {
     } else {
         decoded
     };
-    let mime = if mime.is_empty() || mime.starts_with(';') {
-        format!("text/plain{}", if mime.is_empty() { ";charset=US-ASCII".to_string() } else { mime })
-    } else {
-        mime
-    };
+    let mime = if mime.starts_with(';') { format!("text/plain{mime}") } else { mime };
+    let mime = if is_mime_type(&mime) { mime } else { "text/plain;charset=US-ASCII".to_string() };
     Some((mime, bytes))
+}
+
+/// Whether a string parses as a MIME type (CMimeType::Parse): two HTTP tokens around a slash, then
+/// parameters, which cannot make it fail
+fn is_mime_type(s: &str) -> bool {
+    let space = |c: char| matches!(c, '\t' | '\n' | '\r' | ' ');
+    let token = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    let essence = s.split(';').next().unwrap_or("").trim_matches(space);
+    essence.split_once('/').is_some_and(|(kind, subtype)| token(kind) && token(subtype))
 }
 
 fn percent_decode_bytes(b: &[u8]) -> Vec<u8> {
@@ -1320,7 +1326,7 @@ fn opaque(no_body: bool, took: f64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_range, Net};
+    use super::{byte_range, data_url, Net};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
@@ -1331,6 +1337,20 @@ mod tests {
         let mut b = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap() == 1 {
             head.push(b[0]);
+        }
+    }
+
+    #[test]
+    fn data_url_type_falls_back_when_it_does_not_parse() {
+        let fallback = "text/plain;charset=US-ASCII";
+        for (head, mime) in [
+            ("", fallback), ("x", fallback), ("x;charset=gbk", fallback), ("/", fallback), ("a/", fallback), ("/b", fallback),
+            ("a/b/c", fallback), ("a@b/c", fallback), ("x;base64", fallback), (";base64", fallback),
+            (";charset=utf-8", "text/plain;charset=utf-8"), ("A/B", "A/B"), ("a/b;c", "a/b;c"), ("a/b;c=d;base64", "a/b;c=d"),
+        ] {
+            let url = url::Url::parse(&format!("data:{head},YWJj")).unwrap();
+            let bytes: &[u8] = if head.ends_with("base64") { b"abc" } else { b"YWJj" };
+            assert_eq!(data_url(&url), Some((mime.to_string(), bytes.to_vec())), "{head}");
         }
     }
 

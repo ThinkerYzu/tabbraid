@@ -70,7 +70,7 @@ self.bodyBlobTypeCases = async (log, base) => {
     const r = await fetch(url(type));
     log.push(`fetch ${show(type)}: ${await r.clone().blob().then(typed, error)}, again ${await r.blob().then(typed, error)}`);
   }
-  for (const u of ["data:,abc", "data:A/B; c=D,abc", 'data:a/b;c="d e",abc', "data:text/html;charset=GBK;base64,YWJj", "data:;charset=utf-8,abc"]) {
+  for (const u of ["data:,abc", "data:x,abc", "data:x;charset=gbk,abc", "data:A/B; c=D,abc", 'data:a/b;c="d e",abc', "data:text/html;charset=GBK;base64,YWJj", "data:;charset=utf-8,abc"]) {
     log.push(`fetch ${u}: ${await fetch(u).then(r => r.blob()).then(typed, error)}`);
   }
   // a blob: URL gives its Blob's own type. (Not here: a File, which Firefox gives back as a File, and the
@@ -98,7 +98,7 @@ self.bodyBlobTypeCases = async (log, base) => {
   for (const override of ["", "x", "A/B; X=Y; z=\"q\"", "a/b", "a/b;c=\"d e\"", "Text/HTML; charset=GBK", "text/html, a/b;c=D", " a/b ", "*/*", "a/b;c=\u00e9", "a/b;c=\u3042"]) {
     await sent("XHR override " + show(override), url("text/plain;charset=utf-8"), override);
   }
-  for (const u of ["data:,abc", "data:A/B; c=D,abc", 'data:a/b;c="d e",abc', "data:text/html;charset=GBK;base64,YWJj"]) await sent("XHR " + u, u);
+  for (const u of ["data:,abc", "data:x,abc", "data:x;charset=gbk,abc", "data:A/B; c=D,abc", 'data:a/b;c="d e",abc', "data:text/html;charset=GBK;base64,YWJj"]) await sent("XHR " + u, u);
   for (const type of ["", "x", 'A/B; X=Y; z="q"', "text/html;charset=gbk"]) {
     for (const [kind, make] of Object.entries(blobs)) {
       const u = URL.createObjectURL(make(type));
