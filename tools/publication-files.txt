@@ -1615,6 +1615,8 @@ mrt-js/glue/xpath/xmltok_bytetypes.h
 mrt-js/tools/gen_dom_arity.py
 bench/bridge-cases/controls-restore-away.html
 bench/bridge-cases/beacon-body.html
+bench/bridge-cases/body-blob-type-worker.js
+bench/bridge-cases/body-blob-type.html
 bench/bridge-cases/body-form-data-worker.js
 bench/bridge-cases/body-form-data.html
 bench/bridge-cases/controls-restore.html

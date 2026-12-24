@@ -2227,9 +2227,9 @@
     streamHooks.lock = stream => { new ReadableStreamDefaultReader(stream); };
     // (task 11b1a) for bridge.js's Response: a stream body read to its end (BodyConsumer), its bytes
     // as one Uint8Array (its state a plain object its steps share), then as `method` gives them
-    // (bridge.js's __mrt.bodyAs, by a step: the response for a Blob's type)
-    streamHooks.readAll = (stream, method, response) =>
-      react(STEPS.bodyRead({ reader: stream.getReader(), chunks: [] }), step("bodyAs", method, response));
+    // (bridge.js's __mrt.bodyAs, by a step: the body's MIME type for a Blob or a FormData)
+    streamHooks.readAll = (stream, method, mimeType) =>
+      react(STEPS.bodyRead({ reader: stream.getReader(), chunks: [] }), step("bodyAs", method, mimeType));
     // (task 33941) for bridge.js's WebAssembly streaming: a stream body's bytes taken at once, or
     // null. Only when the source has closed the stream and every chunk is queued as a Uint8Array
     // (a stream still being filled cannot be waited for there: mrt_js.cpp's ConsumeStream); the
@@ -2370,7 +2370,7 @@
         return STEPS.bodyRead(body);
       },
       bodyAborted() { throw new DOMException("The operation was aborted. ", "AbortError"); },
-      bodyAs(method, response, bytes) { return global.__mrt.bodyAs(method, bytes, response); },
+      bodyAs(method, mimeType, bytes) { return global.__mrt.bodyAs(method, bytes, mimeType); },
     });
     for (const c of [ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream,
       WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController,
@@ -4321,7 +4321,7 @@
     isStreamObject(v) { return streamHooks.is ? streamHooks.is(v) : false; },
     bytesStream(bytes) { makeStreams(); return streamHooks.bytes(bytes); },
     lockStream(stream) { makeStreams(); streamHooks.lock(stream); },
-    readAllBytes(stream, method, response) { makeStreams(); return streamHooks.readAll(stream, method, response); },
+    readAllBytes(stream, method, mimeType) { makeStreams(); return streamHooks.readAll(stream, method, mimeType); },
     takeQueuedBytes(stream) { makeStreams(); return streamHooks.takeQueued(stream); },
     // A persistent checkpoint's animations (task 7858b, src/checkpoint/capture.js and restore.js): a
     // running animation's finish task and the task of its finish or cancel event, made again before

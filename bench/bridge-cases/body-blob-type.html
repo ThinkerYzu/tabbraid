@@ -1,0 +1,19 @@
+<!doctype html>
+<!-- The type of the Blob a body is read as, against release Firefox: bench/compare_bridge.py body-blob-type
+     (GAPS B484). blob() of a Response and a Request, and XMLHttpRequest's response, whose rule is another.
+     The cases are in body-blob-type-worker.js, which runs them in the page and in a worker, with answers of
+     ws_echo.py's /h (?ws=PORT). -->
+<html><head><meta charset="utf-8"><title>body-blob-type</title></head><body><p>body blob type</p>
+<script src="body-blob-type-worker.js"></script>
+<script>
+(async function () {
+  const log = [], base = `http://localhost:${new URLSearchParams(location.search).get("ws")}/h`;
+  try {
+    await bodyBlobTypeCases(log, base);
+    const worker = new Worker("body-blob-type-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = e => reject(e.message); worker.postMessage(base); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

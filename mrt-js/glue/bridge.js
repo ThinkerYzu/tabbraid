@@ -1354,8 +1354,8 @@
   // A FormData as a body (FormData::GetSendInfo): its multipart bytes and their content type; null
   // for anything else
   const formDataBody = body => (body !== null && typeof body === "object" && implementsInterface(body, "FormData") ? multipartBody(body._list) : null);
-  // a body's bytes (a Request's or a Response's), and a Blob of them typed by the content type
-  const bodyBlob = (bytes, headers) => createBlob(new MemoryBlobImpl(bytes, makeValidBlobType(headers.get("content-type") || "")));
+  // a body's bytes (a Request's or a Response's), and a Blob of them with the given type
+  const bodyBlob = (bytes, type) => createBlob(new MemoryBlobImpl(bytes, makeValidBlobType(type || "")));
   const fromBase64 = s => { const bin = atob(s), b = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i); return b; };
   const toBase64 = b => { let bin = ""; for (let i = 0; i < b.length; i += 0x8000) bin += stringFromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(bin); };
   const bodyAsText = b => (typeof b === "string" ? b : new TextDecoder().decode(b));
@@ -1454,21 +1454,38 @@
     }
     return { essence: `${type[1]}/${type[2]}`.toLowerCase(), params };
   };
-  // The MIME type of a body's headers (FetchBody::GetMimeType): the last valid one of the
-  // Content-Type's comma-separated values, "*/*" aside. (Which charset goes with it is not kept:
-  // a FormData is always read as UTF-8.)
-  const bodyMimeType = headers => {
+  // A MIME type as text (CMimeType::Serialize): a value that is empty or no token goes in quotes,
+  // but not a charset taken over from another type (`carried`, set by headersMimeType)
+  const serializeMimeType = type => type.essence + arrayFrom(type.params, ([name, value]) =>
+    `;${name}=${HTTP_TOKEN.test(value) || (type.carried && name === "charset") ? value : `"${value.replace(/["\\]/g, "\\$&")}"`}`).join("");
+  // The MIME type of some headers (FetchBody::GetMimeType): the last valid one of the
+  // Content-Type's comma-separated values, "*/*" aside, or null. One without a charset takes that
+  // of the types before it, as long as they have the same essence.
+  const headersMimeType = headers => {
     const value = headers.get("content-type");
     if (value === null) return null;
-    let found = null, start = 0, quoted = false;
+    let found = null, charset = "", start = 0, quoted = false;
     for (let i = 0; i <= value.length; i++) {
       if (value[i] === '"' && value[i - 1] !== "\\") quoted = !quoted;
       if (i < value.length && (value[i] !== "," || quoted)) continue;
       const type = parseMimeType(value.slice(start, i));
-      if (type && type.essence !== "*/*") found = type;
       start = i + 1;
+      if (!type || type.essence === "*/*") continue;
+      const own = type.params.get("charset");
+      if (!found || type.essence !== found.essence) charset = own || "";
+      else if (own) charset = own;
+      else if (own === undefined && charset) { type.params.set("charset", charset); type.carried = true; }
+      found = type;
     }
     return found;
+  };
+  // The type a body is read with, as text, or null: taken when the read starts, so a header the page
+  // changes later does not count. fetch's answer for a blob: URL gives that Blob's own type
+  // (BodyConsumer's mBodyBlobImpl), which is not parsed.
+  const bodyMimeType = (headers, url = "") => {
+    if (isBlobURL(url)) return headers.get("content-type");
+    const type = headersMimeType(headers);
+    return type && serializeMimeType(type);
   };
   // (a BOM is kept, as NS_ConvertUTF8toUTF16 does)
   const utf8Text = bytes => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
@@ -1537,8 +1554,8 @@
     }
     return list;
   };
-  const bodyFormData = (bytes, headers) => {
-    const type = bodyMimeType(headers), essence = type && type.essence;
+  const bodyFormData = (bytes, mimeType) => {
+    const type = mimeType && parseMimeType(mimeType), essence = type && type.essence;
     // (Gecko looks for a boundary that is not a token in its quoted form, which a body does not
     // have: GetParameterValue's aWithQuotes)
     let boundary = type && type.params.get("boundary");
@@ -1554,10 +1571,11 @@
   // chunks only; an errored stream gives the consumer's abort
   // A body's bytes as a consuming method gives them (BodyConsumer). (task 11b1a) A stream body is read
   // to its end by the streams piece's steps, which a save keeps, and converted by a step that calls
-  // this (`__mrt.bodyAs`), so a Response being read goes on after a restore.
-  const bodyAs = (method, b, response) => method === "text" ? bodyAsText(b) : method === "json" ? jsonParse(bodyAsText(b)) :
+  // this (`__mrt.bodyAs`), so a Response being read goes on after a restore. `mimeType` is
+  // bodyMimeType's, for a Blob and a FormData.
+  const bodyAs = (method, b, mimeType) => method === "text" ? bodyAsText(b) : method === "json" ? jsonParse(bodyAsText(b)) :
     method === "arrayBuffer" ? freshBuffer(bodyAsBytes(b)) : method === "bytes" ? new Uint8Array(freshBuffer(bodyAsBytes(b))) :
-    method === "formData" ? bodyFormData(bodyAsBytes(b), response.headers) : bodyBlob(bodyAsBytes(b), response.headers);
+    method === "formData" ? bodyFormData(bodyAsBytes(b), mimeType) : bodyBlob(bodyAsBytes(b), mimeType);
   global.__mrt.bodyAs = bodyAs;
   // ---- a body is read once (task d7bae; Gecko's FetchBody) ----
   const bodyConsumed = member => new TypeError(`${member}: Body has already been consumed.`);
@@ -1615,8 +1633,9 @@
     }
     _consume(method) {
       if (bodyUnusable(this)) return promiseReject(bodyConsumed(`Response.${method}`));
+      const mimeType = bodyMimeType(this.headers, this.type === "basic" ? this.url : "");
       const held = hasNoBody(this) ? this._body : takeBody(this);
-      return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, this) : promiseResolve(held).then(b => bodyAs(method, b, this));
+      return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, mimeType) : promiseResolve(held).then(b => bodyAs(method, b, mimeType));
     }
     text() { return this._consume("text"); }
     json() { return this._consume("json"); }
@@ -1730,7 +1749,8 @@
       if (request.bodyUsed) return promiseReject(bodyConsumed(`Request.${method}`));
       if (body !== null) { request.body = null; request.bodyUsed = true; }
       const bytes = body === null ? new Uint8Array(0) : bytesOf(body) || bodyAsBytes(bodyText(body));
-      return promiseResolve(bytes).then(b => bodyAs(method, b, request));
+      const mimeType = bodyMimeType(request.headers);
+      return promiseResolve(bytes).then(b => bodyAs(method, b, mimeType));
     }
     text() { return this.#consume("text"); }
     json() { return this.#consume("json"); }
@@ -2084,13 +2104,14 @@
     setRequestHeader(k, v) { this._headers.append(k, v); }
     getResponseHeader(k) { return this._responseHeaders.get(k); }
     getAllResponseHeaders() { return (this._rawHeaders || [...this._responseHeaders]).map(([k, v]) => `${k}: ${v}\r\n`).join(""); }
-    // XMLHttpRequestMainThread::OverrideMimeType: kept for the text's charset (DetectCharset); the
-    // type itself changes nothing here, as responseXML is not made
+    // XMLHttpRequestMainThread::OverrideMimeType: kept parsed, for the text's charset (DetectCharset),
+    // a document and a Blob's type. One that is no MIME type counts as application/octet-stream.
     overrideMimeType(mime) {
       if (arguments.length < 1) throw new TypeError("XMLHttpRequest.overrideMimeType: At least 1 argument required, but only 0 passed");
       if (this.readyState === 3 || this.readyState === 4)
         throw new DOMException("Cannot call 'overrideMimeType()' on XMLHttpRequest after 'send()' (when its state is LOADING or DONE).", "InvalidStateError");
-      this._overrideMimeType = String(mime);
+      const type = parseMimeType(String(mime));
+      this._overrideMimeType = type ? serializeMimeType(type) : "application/octet-stream";
     }
     // DetectCharset: the charset of the final MIME type (the overriding type's when it has one, as
     // HttpBaseChannel::SetContentType keeps the response's otherwise), UTF-8 when there is none or
@@ -2115,6 +2136,13 @@
       }
       if (!(essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml"))) return null;
       return bytes ? __mrtResponseDocument(bytes, mime, url, false, true) : __mrtParseXML(this.responseText, mime, url, true);
+    }
+    // A Blob's type (OnStopRequest): the overriding type with its parameters, else the response's
+    // without them, "text/xml" when it has none. A blob: URL gives its Blob's own.
+    _blobType() {
+      const headers = this._responseHeaders;
+      if (isBlobURL(this._url)) return headers.get("content-type");
+      return this._overrideMimeType || headersMimeType(headers)?.essence || "text/xml";
     }
     abort() { this._aborted = true; }
     send(body = null) {
@@ -2157,7 +2185,7 @@
           this.responseText = bytes ? this._decodeText(bytes) : r.body == null ? "" : r.body;
           if (this.responseType === "json") { try { this.response = jsonParse(this.responseText); } catch (e) { this.response = null; } }
           else if (this.responseType === "arraybuffer") this.response = freshBuffer(bytes || bodyAsBytes(this.responseText));
-          else if (this.responseType === "blob") this.response = bodyBlob(bytes || bodyAsBytes(this.responseText), this._responseHeaders);
+          else if (this.responseType === "blob") this.response = bodyBlob(bytes || bodyAsBytes(this.responseText), this._blobType());
           else if (this.responseType === "document") this.response = this.responseXML = this._documentResponse();
           else this.response = this.responseText;
           if (this.responseType === "") this.responseXML = this._documentResponse();
