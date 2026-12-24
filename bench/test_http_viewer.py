@@ -2169,6 +2169,10 @@ class Runtime(unittest.TestCase):
             page = "page-focus.html"
         if self._testMethodName == "test_browser_label_focus":
             page = "label-focus.html"
+        if self._testMethodName == "test_browser_label_focus_closed":
+            page = "label-focus.html?closed"
+        if self._testMethodName == "test_browser_closed_shadow":
+            page = "closed-shadow.html"
         if self._testMethodName == "test_browser_custom_states":
             page = "custom-states.html"
         if self._testMethodName == "test_browser_controls_restored":
@@ -7462,6 +7466,96 @@ onmessage = e => {{
             browser.execute_script('return document.getElementById("field").shadowRoot.getElementById("text")').click()
             self.until(lambda: log.read_text().count("FOCUS field inner") == 2)
             self.until(lambda: browser.execute_script(active) == ["field", "inner"])
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_label_focus_closed(self):
+        # Task 2f532 (B475): the same with a closed shadow root, which the copy has as an open one.
+        self.test_browser_label_focus()
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_closed_shadow(self):
+        # Task 2f532 (B475): the copy shows closed shadow roots, made by script, by the parser, in
+        # another one, in a frame and after the page loaded: each box is where the page has it, and
+        # where this Firefox has it on the page itself. The owner clicks and types inside one.
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        self.maxDiff = None
+        said = 'return JSON.parse(document.body.dataset.shown ?? "null")'
+        # the boxes the copy has, through its shadow roots
+        boxes = """const out = {};
+            const visit = root => { for (const el of root.querySelectorAll("*")) {
+              if (el.shadowRoot) visit(el.shadowRoot);
+              if (!/^(div|b|p|input)$/.test(el.localName) || !el.id || el.id.startsWith("__mrt")) continue;
+              const r = el.getBoundingClientRect();
+              out[el.id] = [r.x, r.y, r.width, r.height, r.width ? getComputedStyle(el).backgroundColor : ""].join();
+            } };
+            visit(document); return out;"""
+        inside = """const find = (root, id) => root.getElementById(id) || [...root.querySelectorAll("*")].map(el => el.shadowRoot && find(el.shadowRoot, id)).find(el => el);
+            return find(document, arguments[0]) ?? null;"""
+        find = lambda name: browser.execute_script(inside, script_args=(name,))
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+
+        def ready():
+            browser.switch_to_frame()
+            if not browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"):
+                return False
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            return browser.execute_script('return window.frameElement.style.pointerEvents === "auto"')
+
+        def same(firefox):
+            """The copy, the page in the runtime and the page in Firefox have the same boxes"""
+            self.until(lambda: ready() and browser.execute_script(said) is not None and "in-parsed" in browser.execute_script(boxes))
+            page = browser.execute_script(said)
+            self.assertEqual(page.pop("hidden"), True)
+            self.assertEqual(page, firefox)
+            # (the page's script cannot reach the parser's closed root, to say where its box is; the
+            # div in it is 60 by 14 at the top of its host)
+            page["in-parsed"] = ",".join(page["parsed"].split(",")[:2] + ["60", "14", "rgb(0, 120, 0)"])
+            try:
+                self.until(lambda: browser.execute_script(boxes) == page)
+            except AssertionError:
+                pass
+            self.assertEqual(browser.execute_script(boxes), page)
+
+        try:
+            browser.set_context("content")
+            browser.navigate(f"http://localhost:{self.server.server_port}/closed-shadow.html")
+            firefox = [browser.execute_script(said)]
+            browser.find_element("id", "go").click()
+            firefox.append(browser.execute_script(said))
+            for shown in firefox:
+                self.assertEqual(shown.pop("hidden"), True)
+
+            browser.navigate(self.viewer_url)
+            same(firefox[0])
+            # (a frame's document, whose root is closed too)
+            browser.switch_to_frame(browser.find_element("id", "frame"))
+            self.until(lambda: browser.execute_script(boxes).get("in-frame") == "0,0,50,20,rgb(0, 0, 120)")
+            ready()
+            find("in-nested").click()
+            # (the page's listener hears of the host only)
+            self.until(lambda: "CLICK made made" in log.read_text())
+            find("field").click()
+            self.until(lambda: "FOCUS made field" in log.read_text())
+            browser.find_element("css selector", "body").send_keys("ab")
+            self.until(lambda: "INPUT ab" in log.read_text())
+            browser.find_element("id", "go").click()
+            self.until(lambda: "in-late" in (browser.execute_script(said) or {}))
+            same(firefox[1])
+            # a new copy of the changed page
+            browser.navigate(self.viewer_url)
+            same(firefox[1])
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:

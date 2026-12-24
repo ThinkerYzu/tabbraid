@@ -1,0 +1,36 @@
+<!doctype html><meta charset="utf-8"><title>Closed shadow roots</title>
+<style>body{margin:10px;width:400px} iframe{border:0;display:block;width:200px;height:40px} b{display:block;width:30px;height:12px;background:rgb(200,0,0)} input{display:block;width:120px;height:24px;box-sizing:border-box}</style>
+<div id="made"><b id="slotted" slot="s"></b><b id="unslotted"></b></div>
+<div id="parsed"><template shadowrootmode="closed"><style>div{width:60px;height:14px;background:rgb(0,120,0)}</style><div id="in-parsed"></div></template><b id="parsed-child"></b></div>
+<div id="late"><b id="late-child"></b></div>
+<iframe id="frame" src="closed-shadow-child.html"></iframe>
+<button id="go">Change</button>
+<script>
+// Task 2f532 (B475): closed shadow roots attached by script, by the parser, in another closed root, in
+// a frame and later. <body data-shown> says which boxes the page has, for the test to compare with
+// Firefox's own and with the copy's.
+const $=id=>document.getElementById(id), roots=[], log=s=>console.log(s);
+function attach(host,html){const root=host.attachShadow({mode:'closed'});root.innerHTML=html;roots.push(root);return root;}
+const made=attach($('made'),'<style>:host{display:block;border-left:4px solid rgb(0,0,200)} p{margin:0;height:16px;width:80px;background:rgb(200,200,0)}</style><p id="para"></p><slot name="s"></slot><input id="field"><div id="host2"></div>');
+const inner=attach(made.getElementById('host2'),'<style>div{width:70px;height:18px;background:rgb(120,0,120)}</style><div id="in-nested"></div>');
+const field=made.getElementById('field');
+field.addEventListener('focus',()=>log('FOCUS '+document.activeElement.id+' '+made.activeElement.id));
+field.addEventListener('input',()=>log('INPUT '+field.value));
+document.addEventListener('click',e=>log('CLICK '+e.target.id+' '+(e.composedPath()[0].id)));
+// (the page itself must still not reach them)
+const hidden=()=>['made','late','parsed'].every(id=>$(id).shadowRoot===null)&&$('slotted').assignedSlot===null;
+function shown(){
+ const out={hidden:hidden()}, box=el=>{const r=el.getBoundingClientRect(), s=el.ownerDocument.defaultView.getComputedStyle(el);out[el.id]=[r.x,r.y,r.width,r.height,r.width?s.backgroundColor:""].join();};
+ for(const root of [document,...roots])for(const el of root.querySelectorAll('div[id],b[id],p[id],input[id]'))box(el);
+ document.body.dataset.shown=JSON.stringify(out);
+}
+$('go').addEventListener('click',()=>{
+ const late=attach($('late'),'<div id="in-late" style="width:40px;height:22px;background:rgb(0,120,120)"></div>');
+ late.append(Object.assign(document.createElement('p'),{id:'later',textContent:''}));
+ late.lastChild.style.cssText='margin:0;width:44px;height:10px;background:rgb(9,9,9)';
+ made.getElementById('para').style.height='30px';
+ inner.append(Object.assign(document.createElement('div'),{id:'more'}));
+ shown();
+});
+addEventListener('load',shown);
+</script>

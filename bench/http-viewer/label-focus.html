@@ -4,11 +4,12 @@
 <script>
 // Task 74e5d (B464): a label of a form-associated custom element whose shadow root delegates focus.
 // The viewer's copy has the element as a form control too (825be, B474), so its browser clicks it once
-// for the label's click and focuses the input inside. The owner then types into it.
+// for the label's click and focuses the input inside. The owner then types into it. With ?closed the
+// root is a closed one (2f532, B475).
 const log=s=>console.log(s);
 customElements.define('x-d',class extends HTMLElement{
  static formAssociated=true;
- constructor(){super();this.root=this.attachShadow({mode:'open',delegatesFocus:true});this.root.innerHTML='<p id=text>text</p><input id=inner>';}
+ constructor(){super();this.root=this.attachShadow({mode:location.search==='?closed'?'closed':'open',delegatesFocus:true});this.root.innerHTML='<p id=text>text</p><input id=inner>';}
 });
 const field=document.getElementById('field'), inner=field.root.getElementById('inner');
 inner.addEventListener('focus',()=>log('FOCUS '+document.activeElement.id+' '+field.root.activeElement.id));

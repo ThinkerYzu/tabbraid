@@ -13367,13 +13367,13 @@
   // sheet edit count), and a flush walks the document and sends what differs, in order:
   //   ["c", parent, [child, ...]]  the parent's children: an id for a node the tab has, a spec for a
   //                                new one ({i, n: name, s: namespace, a: attributes, c: children,
-  //                                r: open shadow root} for an element, {i, t} text, {i, m} comment)
+  //                                r: shadow root} for an element, {i, t} text, {i, m} comment)
   //   ["a", id, [[name, value], ...]]  an element's attributes ([name, value, namespace] for one in a
   //                                namespace, as SVG's xlink:href: B426)
   //   ["d", id, data]               a text or comment node's data
   //   ["s", id, [rule text, ...]]   the rules of a <style> or <link>'s sheet a script changed
   //   ["adopted-root", id, sheets]  shadow adopted sheets ({text, media, disabled}), also in root specs
-  //   ["r", host, spec]             an open shadow root attached since
+  //   ["r", host, spec]             a shadow root attached since (the copy's are all open)
   //   ["u", href]                   the document's URL, after pushState or replaceState
   //   ["base", href]                (HTTP viewer) the document's base URL, with each snapshot and changed since
   //   ["history", index, count, ack] HTTP toolbar history availability and completed command task
@@ -13417,8 +13417,7 @@
     attributeNames: domOwn(Element.prototype, "getAttributeNames"), attribute: domOwn(Element.prototype, "getAttribute"),
     attributeNode: domOwn(Element.prototype, "getAttributeNode"),
     attrNamespace: typeof Attr === "undefined" ? null : domOwn(Attr.prototype, "namespaceURI"),
-    childNodes: domOwn(Node.prototype, "childNodes"), shadowRoot: domOwn(Element.prototype, "shadowRoot"),
-    parentNode: domOwn(Node.prototype, "parentNode"),
+    childNodes: domOwn(Node.prototype, "childNodes"), parentNode: domOwn(Node.prototype, "parentNode"),
     inputValue: domOwn(HTMLInputElement.prototype, "value"), inputChecked: domOwn(HTMLInputElement.prototype, "checked"),
     textareaValue: domOwn(HTMLTextAreaElement.prototype, "value"),
     setInputValue: objectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set,
@@ -13427,7 +13426,9 @@
   };
   const domCall = (fn, self, ...args) => (fn ? reflectApply(fn, self, args) : undefined);
   const childNodes = node => domCall(DOM_OWN.childNodes, node) || node.childNodes;
-  const shadowOf = el => (DOM_OWN.shadowRoot ? domCall(DOM_OWN.shadowRoot, el) : el.shadowRoot);
+  // (a closed one too, which Element.shadowRoot hides: the copy shows it, B475. For the mirror only,
+  // as the page must never get one from here)
+  const shadowOf = el => formControlNative(18, el);
   const isTemplate = node => node.nodeType === 1 && node.localName === "template" && node.namespaceURI === XHTML;
   const mirrorKids = node => {
     if (!isTemplate(node)) return childNodes(node);
@@ -15485,6 +15486,7 @@
   }
 
   // the document as the tab should have it, one line a node, for the driver to compare with the tab
+  // (whose shadow roots are all open)
   function mirrorDigest() {
     const out = [];
     const visit = (node, depth) => {
@@ -15499,7 +15501,7 @@
           .map(([a, v]) => [a, a === "nonce" ? "" : v]).sort();
         out.push(pad + (node.namespaceURI === XHTML ? "" : node.namespaceURI + " ") + node.localName + " " + jsonStringify(attrs));
         const root = shadowOf(node);
-        if (root) { out.push(pad + " #shadow-root " + root.mode); for (const k of childNodes(root)) visit(k, depth + 2); }
+        if (root) { out.push(pad + " #shadow-root open"); for (const k of childNodes(root)) visit(k, depth + 2); }
         for (const k of mirrorKids(node)) visit(k, depth + 1);
       }
     };

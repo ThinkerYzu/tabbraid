@@ -4939,6 +4939,7 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  15 script set a hidden input's value
 //  16 its state key, or undefined
 //  17 what the viewer's copy needs of a custom element (CustomElementForMirror), or undefined
+//  18 its shadow root whatever its mode, or null: for the viewer's copy, never for the page
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5026,6 +5027,7 @@ NATIVE(Global_mrtFormControl) {
       return true;
     }
     case 3: EnqueueLifecycleCallback(ElementCallbackType::eFormReset, id, {}); return true;
+    case 18: return Wrap(cx, mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT), args.rval());
     case 4:
     case 8: {
       uint32_t root = mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT);

@@ -1645,3 +1645,5 @@ bench/http-viewer/custom-states.css
 bench/http-viewer/custom-states.html
 bench/http-viewer/custom-states-child.html
 bench/http-viewer/custom-states.js
+bench/http-viewer/closed-shadow.html
+bench/http-viewer/closed-shadow-child.html
