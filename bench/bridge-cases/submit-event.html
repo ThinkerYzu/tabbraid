@@ -116,6 +116,28 @@
   add("submit(), then the canceled event, in a click", BUTTON, c => { on(c.form, "submit", e => { if (!e.isTrusted) e.preventDefault(); }); on(c.first, "click", () => { c.submit("b", "1"); send(c); c.to("a", "2"); }); c.first.click(); });
   add("an event after the event", "", c => { let n = 0; on(c.form, "submit", e => { if (!n++) e.preventDefault(); }); send(c); c.to("b", "2"); send(c); });
 
+  // in a listener of the invalid events of a submission (GAPS B506): `f(c, n)` runs at the n-th, up to the 4th
+  const REQUIRED = '<input name="r" required>' + BUTTON;
+  const invalid = (c, f) => { let n = 0; c.form.addEventListener("invalid", e => { c.note("invalid " + e.target.name); if (++n < 5) f(c, n); }, true); on(c.form, "submit", e => c.note("submit " + e.isTrusted)); };
+  const button = c => c.form.querySelector("button");
+  add("requestSubmit() in invalid", REQUIRED, c => { invalid(c, () => c.form.requestSubmit()); c.form.requestSubmit(); });
+  add("requestSubmit(button) in invalid", REQUIRED, c => { invalid(c, () => c.form.requestSubmit(button(c))); c.form.requestSubmit(); });
+  add("requestSubmit() in invalid, from a click", REQUIRED, c => { invalid(c, () => c.form.requestSubmit()); button(c).click(); });
+  add("a click in invalid", REQUIRED, c => { invalid(c, () => button(c).click()); c.form.requestSubmit(); });
+  add("a click in invalid, from a click", REQUIRED, c => { invalid(c, () => button(c).click()); button(c).click(); });
+  add("a formnovalidate button in invalid", REQUIRED, c => { button(c).formNoValidate = true; invalid(c, () => c.form.requestSubmit(button(c))); c.form.requestSubmit(); });
+  add("made valid, requestSubmit() in invalid", REQUIRED, c => { invalid(c, () => { c.first.value = "v"; c.form.requestSubmit(); }); c.form.requestSubmit(); });
+  add("made valid in invalid, requestSubmit() after", REQUIRED, c => { invalid(c, () => { c.first.value = "v"; }); c.form.requestSubmit(); c.note("after"); c.form.requestSubmit(); });
+  add("requestSubmit() in two invalid events", REQUIRED + '<input name="q" required>', c => { invalid(c, () => c.form.requestSubmit()); c.form.requestSubmit(); });
+  add("invalid listener throws, requestSubmit() after", REQUIRED, c => { addEventListener("error", e => e.preventDefault(), { once: true }); invalid(c, () => { c.first.value = "v"; throw new Error("x"); }); c.form.requestSubmit(); c.form.requestSubmit(); });
+  add("submit() in invalid", REQUIRED, c => { invalid(c, () => c.form.submit()); c.form.requestSubmit(); });
+  add("an event in invalid", REQUIRED, c => { invalid(c, () => send(c)); c.form.requestSubmit(); });
+  add("an event in invalid, requestSubmit() in it", REQUIRED, c => { invalid(c, () => send(c)); on(c.form, "submit", () => c.form.requestSubmit()); c.form.requestSubmit(); });
+  add("an event, requestSubmit() in it and in invalid", REQUIRED, c => { invalid(c, () => c.form.requestSubmit()); on(c.form, "submit", () => c.form.requestSubmit()); send(c); });
+  add("an event, requestSubmit() in it, an event in invalid", REQUIRED, c => { invalid(c, () => send(c)); on(c.form, "submit", () => c.form.requestSubmit()); send(c); });
+  add("another form in invalid", REQUIRED, c => { const f = c.form.cloneNode(true); c.box.appendChild(f); f.target = f.target.slice(0, -1) + "b"; f.noValidate = true; invalid(c, () => f.requestSubmit()); c.form.requestSubmit(); });
+  add("requestSubmit() in a field's invalid", REQUIRED, c => { invalid(c, () => c.form.requestSubmit()); c.note("" + c.first.checkValidity()); });
+
   // a script's way: Event at a form whose own listener cancels it and submits later
   add("ajax", "", c => { on(c.form, "submit", e => { e.preventDefault(); setTimeout(() => c.submit("b", "later")); }); send(c); });
   add("javascript: action", "", c => { window.ran = 0; c.form.removeAttribute("target"); c.form.action = "javascript:void(top.ran++)"; send(c); setTimeout(() => c.note("ran " + window.ran), 500); });

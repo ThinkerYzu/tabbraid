@@ -10429,8 +10429,13 @@
     if (!activatesForm(activation)) endSubmitClick(event);
     return result;
   }
-  // The forms a submit event is being dispatched at (Gecko's mGeneratingSubmit), and whether it is trusted
-  const submitEvents = new WeakMap();
+  // The forms a submit event is being dispatched at (Gecko's mGeneratingSubmit)
+  const submitEvents = new WeakSet();
+  // The forms being submitted with events (Gecko's mIsFiringSubmissionEvents): from before the validity
+  // check until the trusted submit event is over. requestSubmit() or a click on a submit button does
+  // nothing meanwhile. A submit event the page dispatches in an invalid listener is still dispatched
+  // (GAPS B506)
+  const firingForms = new WeakSet();
   // Whether Gecko takes `event` for a form's event of `type`, submit or reset (eFormSubmit, eFormReset):
   // by its type, but not when its class has an event struct of its own, as a UIEvent's
   const isFormEvent = (event, type) => event !== null && typeof event === "object" && event.type === type && implementsInterface(event, "Event") &&
@@ -10446,7 +10451,8 @@
     if (event.eventPhase !== 0) return ownDispatch.call(form, event);
     if (submitEvents.has(form)) return !event.defaultPrevented;
     const trusted = events.trustedDispatch(event);
-    submitEvents.set(form, trusted);
+    submitEvents.add(form);
+    if (trusted) firingForms.add(form);
     if (!trusted && !heldForms.has(form)) heldForms.set(form, { submission: null });
     try {
       const result = ownDispatch.call(form, event);
@@ -10454,7 +10460,8 @@
       return result;
     } finally {
       submitEvents.delete(form);
-      if (!trusted) releaseForm(form);
+      if (trusted) firingForms.delete(form);
+      else releaseForm(form);
     }
   }
   // A reset event dispatched at a form (the same Gecko functions; GAPS B505). One the page dispatched
@@ -10661,16 +10668,19 @@
     if (!form.isConnected || constructingForms.has(form)) return;
     const attr = (name, formName) => (submitter && hasAttribute(submitter, formName) ? readAttribute(submitter, formName) : readAttribute(form, name));
     if (request) {
-      // (requestSubmit() or a click in a listener of the submit event it fired: nothing, not even invalid events)
-      if (submitEvents.get(form) === true) return;
-      const novalidate = hasAttribute(form, "novalidate") || (submitter && hasAttribute(submitter, "formnovalidate"));
-      if (!novalidate && invalidControls(form).length) return;
-      // (in a listener of a submit event the page dispatched, this one is not fired)
-      if (submitEvents.has(form)) return;
-      submitEvents.set(form, true);
+      // (requestSubmit() or a click in a listener of an invalid or submit event it fired: nothing, not even invalid events)
+      if (firingForms.has(form)) return;
+      firingForms.add(form);
       try {
-        if (!reflectApply(ownDispatch, form, [trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))])) return;
-      } finally { submitEvents.delete(form); }
+        const novalidate = hasAttribute(form, "novalidate") || (submitter && hasAttribute(submitter, "formnovalidate"));
+        if (!novalidate && invalidControls(form).length) return;
+        // (in a listener of a submit event the page dispatched, this one is not fired)
+        if (submitEvents.has(form)) return;
+        submitEvents.add(form);
+        try {
+          if (!reflectApply(ownDispatch, form, [trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))])) return;
+        } finally { submitEvents.delete(form); }
+      } finally { firingForms.delete(form); }
       // (its listeners may have taken the form out of the document)
       if (!form.isConnected) return;
     }
