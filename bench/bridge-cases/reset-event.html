@@ -1,0 +1,121 @@
+<!doctype html>
+<!-- A form that a reset event the page dispatches resets, against release Firefox:
+     bench/compare_bridge.py reset-event (GAPS B505). Each case has a form of its own, whose controls
+     are changed first. The log says which are reset ("reset", "kept" or each value) and what ran. -->
+<html><head><meta charset="utf-8"><title>reset-event</title></head><body><p>reset event</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const FIELDS = '<input name="n" value="x"><input type="checkbox" name="k"><select name="s"><option>a<option>b</select><textarea name="t">x</textarea><output name="o">x</output>';
+  // the controls' state, and changing it as a person or a script does
+  const state = f => { const e = f.elements; return [e.n.value, e.k.checked, e.s.value, e.t.value, e.o.value].join(); };
+  const change = (f, v = "typed") => { const e = f.elements; e.n.value = v; e.k.checked = true; e.s.value = "b"; e.t.value = v; e.o.value = v; };
+  const shown = f => { const s = state(f); return s === "x,false,a,x,x" ? "reset" : s === "typed,true,b,typed,typed" ? "kept" : s; };
+  const on = (el, type, f, options) => el.addEventListener(type, f, options);
+  const event = (init = {}) => new Event("reset", { bubbles: true, cancelable: true, ...init });
+  const send = (c, e = event(), target = c.form) => { const r = target.dispatchEvent(e); c.note(`returned ${r}`); return r; };
+  const add = (title, controls, run) => {
+    const box = document.createElement("div"), notes = [];
+    box.innerHTML = `<form>${FIELDS}${controls}</form>`;
+    here.appendChild(box);
+    const form = box.querySelector("form");
+    const c = { box, form, n: form.elements[0], button: form.querySelector("button"), note: text => { notes.push(text); }, state: () => c.note(shown(form)) };
+    change(form);
+    try { run(c); } catch (e) { c.note("threw " + e.name); }
+    log.push(`${title}: ${shown(form)}${notes.length ? "; " + notes.join(", ") : ""}`);
+  };
+  const BUTTON = '<button type="reset">reset</button>';
+
+  // the event
+  add("Event", "", c => send(c));
+  add("not bubbling", "", c => send(c, event({ bubbles: false })));
+  add("not cancelable, preventDefault", "", c => { on(c.form, "reset", e => e.preventDefault()); send(c, event({ cancelable: false })); });
+  add("canceled", "", c => { on(c.form, "reset", e => e.preventDefault()); send(c); });
+  add("canceled above", "", c => { on(c.box, "reset", e => e.preventDefault()); send(c); });
+  add("onreset returns false", "", c => { c.form.onreset = () => false; send(c); });
+  add("returnValue false", "", c => { on(c.form, "reset", e => { e.returnValue = false; }); send(c); });
+  add("canceled before", "", c => { const e = event(); e.preventDefault(); send(c, e); });
+  add("propagation stopped", "", c => { on(c.form, "reset", e => e.stopImmediatePropagation()); send(c); });
+  add("propagation stopped above", "", c => { on(c.box, "reset", e => e.stopPropagation(), true); send(c); });
+  add("listener throws", "", c => { on(window, "error", e => e.preventDefault(), { once: true }); on(c.form, "reset", () => { throw new Error("x"); }); send(c); });
+  add("CustomEvent", "", c => send(c, new CustomEvent("reset", { bubbles: true, cancelable: true })));
+  add("subclass", "", c => send(c, new (class extends Event {})("reset", { cancelable: true })));
+  add("createEvent", "", c => { const e = document.createEvent("Event"); e.initEvent("reset", true, true); send(c, e); });
+  add("createEvent HTMLEvents", "", c => { const e = document.createEvent("HTMLEvents"); e.initEvent("reset", true, true); send(c, e); });
+  add("createEvent UIEvents", "", c => { const e = document.createEvent("UIEvents"); e.initUIEvent("reset", true, true, window, 0); send(c, e); });
+  for (const name of ["SubmitEvent", "MessageEvent", "ProgressEvent", "FormDataEvent", "ToggleEvent", "UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "InputEvent", "CompositionEvent", "WheelEvent", "AnimationEvent", "TransitionEvent", "DragEvent"])
+    add(name, "", c => send(c, new window[name]("reset", { bubbles: true, cancelable: true, formData: new FormData() })));
+  add("initEvent again", "", c => { const e = new Event("submit"); e.initEvent("reset", true, true); send(c, e); });
+  add("not initialized", "", c => send(c, document.createEvent("Event")));
+  add("not an event", "", c => c.form.dispatchEvent({ type: "reset" }));
+  add("type Reset", "", c => send(c, new Event("Reset", { bubbles: true, cancelable: true })));
+  add("in the listener", "", c => { on(c.form, "reset", e => { c.note(`${e.isTrusted} ${e.eventPhase} ${e.target === c.form}`); c.state(); }); send(c); });
+  add("listener changes the value", "", c => { on(c.form, "reset", () => change(c.form, "7")); send(c); });
+  add("a trusted event again", "", c => { let kept; on(c.form, "reset", e => { if (!kept) { kept = e; e.preventDefault(); } }); c.form.reset(); c.note("" + kept.isTrusted); send(c, kept); c.note("" + kept.isTrusted); });
+  add("a trusted event again, not canceled", "", c => { let kept; on(c.form, "reset", e => { kept = e; }); c.form.reset(); change(c.form); send(c, kept); c.note("" + kept.isTrusted); });
+  add("one event twice", "", c => { const e = event(); send(c, e); change(c.form); send(c, e); });
+
+  // the target
+  add("at a control", "", c => send(c, event(), c.n));
+  add("at the reset button", BUTTON, c => send(c, event(), c.button));
+  add("at the box", "", c => send(c, event(), c.box));
+  add("a form in no document", "", c => { c.form.remove(); on(c.form, "reset", () => c.note("listener")); send(c); });
+  add("removed by the listener", "", c => { on(c.form, "reset", () => c.form.remove()); send(c); });
+  add("in a shadow tree", "", c => { const host = c.box.appendChild(document.createElement("div")); host.attachShadow({ mode: "open" }).appendChild(c.form); on(host, "reset", () => c.note("host")); send(c); });
+  add("named dispatchEvent", '<input name="dispatchEvent" value="d">', c => { c.note("returned " + EventTarget.prototype.dispatchEvent.call(c.form, event())); });
+  add("named reset", '<input name="reset" value="d">', c => { c.form.elements.reset.value = "e"; send(c); c.note(c.form.elements.reset.value); });
+  add("an SVG form", "", c => { const f = document.createElementNS("http://www.w3.org/2000/svg", "form"); c.box.appendChild(f).appendChild(c.form); send(c, event(), f); });
+  add("a control by its form attribute", "", c => { c.form.id = "owner"; const i = c.box.appendChild(document.createElement("input")); i.setAttribute("form", "owner"); i.value = "typed"; send(c); c.note(`[${i.value}]`); });
+  add("a disabled control", '<input id="off" disabled value="x">', c => { const i = c.form.querySelector("#off"); i.value = "typed"; send(c); c.note(i.value); });
+  add("another form", "", c => { const f = c.form.cloneNode(true); c.box.appendChild(f); change(f); send(c); c.note(shown(f)); });
+
+  // a form in a form's tree (made by script): its event bubbles to the outer one
+  const nested = (c, run) => { const f = c.form.cloneNode(true); change(f); c.form.appendChild(f); for (const [name, el] of [["inner", f], ["outer", c.form], ["box", c.box]]) on(el, "reset", () => c.note(name)); run(f); c.note(shown(f)); };
+  add("a form in a form, the event", "", c => nested(c, f => send(c, event(), f)));
+  add("a form in a form, reset()", "", c => nested(c, f => f.reset()));
+
+  // reset(), clicks and other events in one another
+  const once = (c, f) => { let n = 0; on(c.form, "reset", e => { c.note("reset " + ++n); if (n === 1) f(e); }); };
+  add("an event in the event", "", c => { once(c, () => { send(c); c.state(); }); send(c); });
+  add("an event in the event, canceled", "", c => { once(c, e => { send(c); e.preventDefault(); }); send(c); });
+  add("the same event in the event", "", c => { on(c.form, "reset", e => { try { c.form.dispatchEvent(e); } catch (x) { c.note(x.name); } }); send(c); });
+  add("a canceled event in the event", "", c => { once(c, () => { const e = event(); e.preventDefault(); send(c, e); }); send(c); });
+  add("a UIEvent in the event", "", c => { once(c, () => { send(c, new UIEvent("reset", { bubbles: true, cancelable: true })); c.state(); }); send(c); });
+  add("an event at a control in the event", "", c => { once(c, () => { send(c, event(), c.n); c.state(); }); send(c); });
+  add("reset() in the event", "", c => { once(c, () => { c.form.reset(); c.state(); }); send(c); });
+  add("reset() in the event, canceled", "", c => { once(c, e => { c.form.reset(); e.preventDefault(); }); send(c); });
+  add("an event in reset()", "", c => { once(c, () => { send(c); c.state(); }); c.form.reset(); });
+  add("an event in reset(), canceled", "", c => { once(c, e => { send(c); e.preventDefault(); }); c.form.reset(); });
+  add("a click in the event", BUTTON, c => { once(c, () => { c.button.click(); c.state(); }); send(c); });
+  add("an event in a click's", BUTTON, c => { once(c, () => { send(c); c.state(); }); c.button.click(); });
+  add("the event in a click", BUTTON, c => { on(c.form, "reset", e => c.note("" + e.isTrusted)); on(c.button, "click", e => { e.preventDefault(); send(c); }); c.button.click(); });
+  add("a submit event in the event", "", c => { on(c.form, "submit", e => { c.note("submit"); e.preventDefault(); }); once(c, () => send(c, new Event("submit", { cancelable: true }))); send(c); });
+  add("the event in a submit event", "", c => { on(c.form, "submit", e => { e.preventDefault(); send(c); c.state(); change(c.form); }); send(c, new Event("submit", { cancelable: true })); });
+  add("another form's event in the event", "", c => { const f = c.form.cloneNode(true); c.box.appendChild(f); change(f); once(c, () => { send(c, event(), f); c.note(shown(f)); c.state(); }); send(c); });
+  add("an event after a canceled one", "", c => { once(c, e => e.preventDefault()); send(c); c.state(); send(c); });
+  add("an event after one whose listener threw", "", c => { on(window, "error", e => e.preventDefault(), { once: true }); once(c, () => { throw new Error("x"); }); send(c); change(c.form); send(c); });
+
+  // form-associated custom elements: when their callback runs
+  customElements.define("x-reset", class extends HTMLElement {
+    static formAssociated = true;
+    constructor() { super(); this.attachInternals(); }
+    formResetCallback() { this.told("callback"); }
+  });
+  const custom = c => { c.form.querySelector("x-reset").told = c.note; on(c.form, "reset", () => c.note("listener")); };
+  add("custom element, reset()", "<x-reset></x-reset>", c => { custom(c); c.form.reset(); c.note("after"); });
+  add("custom element, the event", "<x-reset></x-reset>", c => { custom(c); send(c); c.note("after"); Promise.resolve().then(() => log.push("a microtask after the event")); c.form.querySelector("x-reset").told = text => log.push("late " + text); });
+  await new Promise(r => setTimeout(r, 0));
+
+  // the form of a frame's window
+  const inner = document.createElement("iframe");
+  here.appendChild(inner);
+  const Inner = inner.contentWindow.Event;
+  add("a frame's form, the frame's event", "", c => { inner.contentDocument.body.appendChild(c.form); send(c, new Inner("reset", { bubbles: true, cancelable: true })); });
+  add("a frame's form, this window's event", "", c => { inner.contentDocument.body.appendChild(c.form); send(c); });
+  add("this window's form, a frame's event", "", c => send(c, new Inner("reset", { bubbles: true, cancelable: true })));
+
+  log.push("done");
+})();
+</script></body></html>

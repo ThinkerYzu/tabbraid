@@ -2746,6 +2746,46 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         step("driver", False, driver("#press"), ["driver", None, False, False, False, True])
         step("press", False, lambda name: self.click_element("press"), ["press", None, False, False, False, True, True])
 
+    def test_dispatched_reset_event(self):
+        """A reset event the page dispatches at a form resets it unless it is canceled; reset(), a driver's
+        click, and the owner's click and reset event, which are trusted, still reset it, with one event
+        each, also when a listener dispatches another (task bcd004a0)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', `<form id="cleared"><input name="n" value="x"><button type="reset" id="press">reset</button></form><div id="link">reset</div>`);
+            const f = document.getElementById('cleared');
+            window.start = cancel => { window.cancel = cancel; window.events = []; f.elements.n.value = 'typed'; };
+            f.addEventListener('reset', e => {
+                events.push(e.isTrusted);
+                if (events.length < 3) f.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }));
+                events.push(f.elements.n.value);
+                if (window.cancel) e.preventDefault();
+            });
+            document.getElementById('link').addEventListener('click', () => f.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true })));
+            window.shown = () => [f.elements.n.value, ...events];
+        }""", "form")
+        driver = lambda target: lambda name: self.done(info, "page.click", name, target={"selector": target})
+        def owner_reset(name):
+            session, batches = self.snapshot()
+            keep, seq = self.element(batches, "cleared"), batches[-1]["seq"]
+            self.api("input", {"session": session, "ack": seq, "events": [
+                {"type": "reset", "iface": "Event", "target": keep, "task": 1, "bubbles": True, "cancelable": True, "fields": {}}]})
+        acts = [("event", driver("#link"), False), ("owner-event", lambda name: self.click_element("link"), False),
+                ("method", lambda name: self.value(info, "() => document.getElementById('cleared').reset()", name), True),
+                ("driver", driver("#press"), True), ("owner-reset", owner_reset, True)]
+        for name, act, trusted in acts:
+            for cancel in (False, True):
+                step = f"{name}-{cancel}"
+                self.value(info, "cancel => start(cancel)", "start-" + step, cancel)
+                act(step)
+                expected = ["typed" if cancel else "x", trusted, "typed"]
+                for i in range(50):
+                    shown = self.value(info, "() => shown()", f"shown-{step}-{i}")["value"]
+                    if shown == expected:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(shown, expected, step)
+
     def test_form_submitted_again(self):
         """A form's submission in a later task, while its last one loads in a frame, is dropped, as in
         Firefox (GAPS B481): a frame of this origin, and one of another site, whose document runs in a

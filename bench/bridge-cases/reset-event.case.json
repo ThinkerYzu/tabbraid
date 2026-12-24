@@ -1,0 +1,3 @@
+{
+  "about": "a reset event the page dispatches at a form (GAPS B505): it resets the form's controls unless it is canceled; which events do, the target, and reset(), clicks on a reset button and other reset events in its listeners"
+}

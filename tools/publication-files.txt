@@ -1627,6 +1627,7 @@ bench/bridge-cases/text-reuse.firefox.json
 bench/bridge-cases/form-data.html
 bench/bridge-cases/form-double-submit.html
 bench/bridge-cases/submit-event.html
+bench/bridge-cases/reset-event.html
 bench/bridge-cases/form-resubmit.html
 bench/bridge-cases/form-encoding.html
 bench/bridge-cases/url-encoding.html
@@ -1788,6 +1789,7 @@ bench/bridge-cases/storage.case.json
 bench/bridge-cases/style-elements.case.json
 bench/bridge-cases/style-out-of-flat-tree.case.json
 bench/bridge-cases/submit-event.case.json
+bench/bridge-cases/reset-event.case.json
 bench/bridge-cases/svelte-apis.case.json
 bench/bridge-cases/svg-geometry.case.json
 bench/bridge-cases/tag-names.case.json

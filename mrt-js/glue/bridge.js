@@ -10431,9 +10431,9 @@
   }
   // The forms a submit event is being dispatched at (Gecko's mGeneratingSubmit), and whether it is trusted
   const submitEvents = new WeakMap();
-  // Whether Gecko takes `event` for a submit event (eFormSubmit): by its type, but not when its class has
-  // an event struct of its own, as a UIEvent's
-  const isSubmitEvent = event => event !== null && typeof event === "object" && event.type === "submit" && implementsInterface(event, "Event") &&
+  // Whether Gecko takes `event` for a form's event of `type`, submit or reset (eFormSubmit, eFormReset):
+  // by its type, but not when its class has an event struct of its own, as a UIEvent's
+  const isFormEvent = (event, type) => event !== null && typeof event === "object" && event.type === type && implementsInterface(event, "Event") &&
     !["UIEvent", "AnimationEvent", "TransitionEvent", "ClipboardEvent"].some(name => implementsInterface(event, name));
   // A submit event dispatched at a form (HTMLFormElement::GetEventTargetParent and PostHandleEvent;
   // GAPS B480). One the page dispatched submits the form unless it is canceled, with no validity check
@@ -10457,11 +10457,29 @@
       if (!trusted) releaseForm(form);
     }
   }
+  // A reset event dispatched at a form (the same Gecko functions; GAPS B505). One the page dispatched
+  // resets the form's controls unless it is canceled, also for a form in no document. A trusted one (the
+  // owner's, from the tab) is acted on by the code that fired it. In a listener of a form's reset event,
+  // another one at that form reaches no listener and resets nothing. (dispatchEvent is not a [CEReactions]
+  // method: formResetCallbacks run in a microtask, unlike form.reset()'s)
+  function dispatchReset(form, event) {
+    // (an event that is being dispatched throws)
+    if (event.eventPhase !== 0) return ownDispatch.call(form, event);
+    if (resettingForms.has(form)) return !event.defaultPrevented;
+    const trusted = events.trustedDispatch(event);
+    resettingForms.add(form);
+    try {
+      const result = ownDispatch.call(form, event);
+      if (!trusted && !event.defaultPrevented) resetFormControls(form);
+      return result;
+    } finally { resettingForms.delete(form); }
+  }
   // A click the page dispatched (untrusted) is activated after its dispatch, as Gecko's PostHandleEvent
   // follows a link or submits a form for it (WPT Event-dispatch-click); trusted ones are activated by
   // the code that fired them.
   if (!isWorker) define(EventTarget.prototype, "dispatchEvent", { dispatchEvent(event) {
-    if (isSubmitEvent(event) && implementsInterface(this, "HTMLFormElement")) return dispatchSubmit(this, event);
+    if (isFormEvent(event, "submit") && implementsInterface(this, "HTMLFormElement")) return dispatchSubmit(this, event);
+    if (isFormEvent(event, "reset") && implementsInterface(this, "HTMLFormElement")) return dispatchReset(this, event);
     const result = clickDispatch.call(this, event);
     if (clickOutcome.has(event) && event.isTrusted !== true) activate(this == null ? global : this, event, false, true);
     return result;
