@@ -67,7 +67,10 @@
     try { L("name getter", Object.getOwnPropertyDescriptor(PermissionStatus.prototype, "name").get.call(navigator)); } catch (e) { L("name getter", E(e)); }
     L("estimate detached", await settle(navigator.storage.estimate.call(navigator.permissions)));
   }
-  // when query resolves: against a microtask and a 0 ms timeout set after the call
+  // The answers of query() and estimate() come from another process: either one or a 0 ms timeout can be
+  // first, in Firefox too. So the entries from `first` on, which race, are logged in alphabetical order.
+  const settled = (order, first) => J([...order.slice(0, first), ...order.slice(first).sort()]);
+  // when query resolves: after a microtask set after the call
   {
     const order = [];
     const p = navigator.permissions.query({ name: "notifications" }).then(() => order.push("resolved"));
@@ -76,7 +79,7 @@
     setTimeout(() => order.push("timeout 0"), 0);
     await p;
     await tick(20);
-    L("query order", J(order));
+    L("query order", settled(order, 2));
   }
   // a status: new each time, its event handler, its own properties
   {
@@ -97,7 +100,7 @@
     const est = await p;
     await tick(20);
     L("estimate", J([Object.keys(est).sort(), typeof est.usage, typeof est.quota, est.quota > 0, est.usage >= 0,
-                     Object.getPrototypeOf(est) === Object.prototype]), J(order));
+                     Object.getPrototypeOf(est) === Object.prototype]), settled(order, 1));
     L("persisted", await settle(navigator.storage.persisted()));
     // persist(): the persistent-storage permission is "prompt" in a fresh profile, so Firefox asks the
     // user and the promise stays pending
