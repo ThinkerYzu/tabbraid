@@ -124,7 +124,9 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
 /// An `<input type=color>`'s value for the string `value` (HTMLInputElement.cpp's
 /// MaybeComputeColorOrBlack and SerializeColor): any CSS color, black when it does not parse, as
 /// `#rrggbb`, or as `color()` when the input has an `alpha` attribute or its `colorspace` is display-p3.
-pub fn color_well_value(value: &str, alpha: bool, display_p3: bool) -> String {
+/// System colors, `light-dark()` and lengths are those of a document with that `viewport`, whatever the
+/// element's own style says.
+pub fn color_well_value(value: &str, alpha: bool, display_p3: bool, viewport: (f32, f32)) -> String {
     use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
     use style::parser::ParserContext;
     crate::ensure_prefs();
@@ -140,7 +142,8 @@ pub fn color_well_value(value: &str, alpha: bool, display_p3: bool) -> String {
         None,
         /* attr_taint */ Default::default(),
     );
-    let parsed = style::values::specified::Color::parse_and_compute(&context, &mut cssparser::Parser::new(value), None);
+    let device = crate::make_device(style::context::QuirksMode::NoQuirks, viewport);
+    let parsed = style::values::specified::Color::parse_and_compute(&context, &mut cssparser::Parser::new(value), Some(&device));
     let color = parsed.map_or(AbsoluteColor::BLACK, |c| c.resolve_to_absolute(&AbsoluteColor::BLACK));
     let mut color = color.to_color_space(if display_p3 { ColorSpace::DisplayP3 } else { ColorSpace::Srgb });
     if !alpha {

@@ -2064,6 +2064,23 @@ class Actions(Evaluate):
         events = self.log(info, "l9")
         self.assertLess(events.index("timer"), events.index("pointerup:keep"), events)
 
+    def test_typing_in_number_and_email(self):
+        """The text typed into a number or email input is kept while its value is not one yet: "-" and
+        "1," read as "" (task cf461, B490)"""
+        info = self.open("form.html")
+        self.value(info, """() => { document.body.insertAdjacentHTML('beforeend', '<input type=number id=n><input type=email multiple id=e>' +
+            '<div lang=de><input type=number id=g></div>'); window.values = [];
+            for (const id of ['n', 'e', 'g']) document.getElementById(id).addEventListener('input', e => values.push(e.target.value)); }""", "make")
+        for i, (at, text, shown, values) in enumerate((
+                ("#n", "-1.5e2", "-1.5e2", ["", "-1", "-1", "-1.5", "", "-1.5e2"]),
+                ("#e", "a , b", "a , b", ["a", "a", "a,", "a,", "a,b"]),
+                ("#g", "2,5", "2,5", ["2", "2", "2.5"]))):
+            out = self.done(info, "page.type", f"t{i}", target={"selector": at}, text=text)
+            self.assertEqual(out["focused"]["value"], shown)
+            self.assertEqual(self.value(info, "() => values.splice(0)", f"v{i}")["value"], values)
+        self.done(info, "page.key", "k1", key="Backspace")
+        self.assertEqual(self.value(info, "() => values", "v9")["value"], ["2"])
+
     def test_target_ranges_in_editing_host(self):
         """page.type and page.key give an editing host's beforeinput its target range, so an editor that
         cancels it and edits its own model there keeps the text (task 0e329, B423)"""

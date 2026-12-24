@@ -6364,8 +6364,8 @@
   // the control's state is kept: its dirty value and checkedness dropped, so its value, checkedness
   // and selectedness are its defaults again
   const controlResets = { __proto__: null };
-  // the value getters of input and textarea, by local name: not the page's `value`, which React replaces
-  // on its controls
+  // the getters of the text in an input and textarea, by local name: not the page's `value`, which React
+  // replaces on its controls
   const valueGetters = { __proto__: null };
   // What of a control is kept while its document is left and given back when it is loaded again, by
   // local name: [its state as JSON, or null, given its KEYED_* flags; the giving back] (Gecko's SaveState
@@ -6547,7 +6547,7 @@
       defM(iface, "select", function select() {
             if (!keepsTextSelection(this)) return;
             this.focus({ preventScroll: true });
-            setTextSelection(this, 0, this.value.length, "forward");
+            setTextSelection(this, 0, controlText(this).length, "forward");
           });
     }
     // @END forms-selection
@@ -6566,9 +6566,6 @@
     global.__mrt.controlRead.input = el => listLengthOf(inputValues, el);
     controlCopies.input = (el, value) => listLengthSet(inputValues, el, value);
     const DEFAULT_MODE = new Set(["hidden", "submit", "image", "reset", "button"]);
-    // the value-mode types whose sanitization is not the text types' (done here for range and color
-    // only; an unknown type is text)
-    const OTHER_SANITIZED = new Set(["number", "range", "color", "date", "time", "datetime-local", "month", "week"]);
     const modeOfType = t => (t === "checkbox" || t === "radio" ? "default/on" : DEFAULT_MODE.has(t) ? "default" : t === "file" ? "filename" : "value");
     const valueMode = el => modeOfType(typeOf(el));
     // A range's value while it is its own and not script's: made when min, max or step changes, since
@@ -6639,15 +6636,72 @@
       if (!flags && (v === "" || /^#[0-9a-f]{6}$/i.test(v))) return v.toLowerCase() || "#000000";
       return styleNative(11, "", flags, v, false);
     };
-    const sanitizeFor = (el, t, v) => {
-      if (t === "range") return sanitizeRange(el, v);
-      if (t === "color") return sanitizeColor(el, v);
-      if (!OTHER_SANITIZED.has(t)) v = v.replace(/[\r\n]/g, "");
-      return t === "url" || t === "email" ? v.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "") : v;
+    // A number input's value goes through the number format of its language (ICUUtils): `format` as the
+    // input shows a number, `point` its decimal separator. null for a language ICU does not know.
+    const numberFormats = new Map();
+    const numberFormatOf = lang => {
+      if (!numberFormats.has(lang)) {
+        let made = null;
+        try {
+          const f = new Intl.NumberFormat(lang, { useGrouping: false, maximumFractionDigits: 16 });
+          made = { format: n => f.format(n), point: f.format(1.5).replace(/\p{Nd}/gu, "") };
+        } catch (e) { /* not a language tag */ }
+        numberFormats.set(lang, made);
+      }
+      return numberFormats.get(lang);
+    };
+    // the value of a decimal digit of any script: the digits of each are ten characters in a row
+    const digitValue = c => {
+      const at = c.codePointAt(0);
+      let first = at;
+      while (/^\p{Nd}$/u.test(String.fromCodePoint(first - 1))) first--;
+      return (at - first) % 10;
+    };
+    // ICUUtils::ParseNumber: `v` read as a number of the input's language, else of English, as the value
+    // it is ("" for none)
+    const localNumber = (el, v) => {
+      for (const lang of [formControlNative(21, el), "en"]) {
+        const format = lang && numberFormatOf(lang);
+        if (!format) continue;
+        const text = v.replace(/^[\u061c\u200e\u200f]?[-\u2212]/, "-").replace(format.point === "\u066b" ? /[,\u066b]/ : format.point, ".").replace(/\p{Nd}/gu, digitValue);
+        const number = (format.point === "." || !v.includes(".")) && /^-?(\d+\.?\d*|\.\d+)$/.test(text) ? decimalOf(text.replace(/\.$/, "")) : null;
+        if (number) return decimalText(number.c, number.e);
+      }
+      return "";
+    };
+    // HTMLInputElement::SanitizeValue for a number. One that script sets is kept as its language writes it
+    // when that is no HTML number, and so is read back in another form: 1.50 as 1.5 in German, 1.50 in
+    // English. `read`: for the value getter, of the default value or of a text typed
+    const sanitizeNumber = (el, v, read) => {
+      if (v === "") return v;
+      if (!formControlNative(20, el, "number", v)) return read ? localNumber(el, v) : "";
+      const lang = read ? undefined : formControlNative(21, el), format = lang && !/^en\b/i.test(lang) ? numberFormatOf(lang) : null;
+      if (!format || decimalOf(format.format(Number(v)))) return v;
+      const { c, e } = decimalOf(numberFormatOf("en").format(Number(v)));
+      return decimalText(c, e);
+    };
+    const sanitizeFor = (el, t, v, read = false) => {
+      switch (t) {
+        case "range": return sanitizeRange(el, v);
+        case "color": return sanitizeColor(el, v);
+        case "number": return sanitizeNumber(el, v, read);
+        case "date":
+        case "time": return v === "" || formControlNative(20, el, t, v) ? v : "";
+        // (NormalizeDateTimeLocal: a "T", and no seconds or fraction of 0)
+        case "datetime-local": return v === "" || !formControlNative(20, el, t, v) ? "" : v.replace(" ", "T").replace(/(:\d\d)\.0+$/, "$1").replace(/(T\d\d:\d\d):00$/, "$1");
+      }
+      v = v.replace(/[\r\n]/g, "");
+      const trim = s => s.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+      if (t === "email" && hasAttribute(el, "multiple")) return trim(v).split(",").map(trim).join(",");
+      return t === "url" || t === "email" ? trim(v) : v;
     };
     const sanitize = (el, v) => sanitizeFor(el, typeOf(el), v);
+    // SanitizesOnValueGetter: a number or email input keeps the text typed into it, "-" or "1." too, and its
+    // value is what that text is sanitized to
+    const KEEPS_TEXT = new Set(["number", "email"]);
+    const dirtyValue = (el, t) => (KEEPS_TEXT.has(t) ? sanitizeFor(el, t, listLengthOf(inputValues, el), true) : listLengthOf(inputValues, el));
     // the value of an input in the value mode that is not dirty; `attr`: its value attribute
-    const cleanValue = (el, t, attr) => (t === "range" && listLengthHas(rangeValues, el) ? listLengthOf(rangeValues, el) : sanitizeFor(el, t, attr));
+    const cleanValue = (el, t, attr) => (t === "range" && listLengthHas(rangeValues, el) ? listLengthOf(rangeValues, el) : sanitizeFor(el, t, attr, true));
     // An attribute that a range's or color's value is sanitized by changes, for the C++ layer's
     // InputTypeChange: before the change (`before`) and after it (HTMLInputElement::AfterSetAttr's
     // MinMaxStepAttrChanged, UpdateColor and SetDefaultValueAsValue)
@@ -6674,7 +6728,7 @@
     global.__mrt.inputTypeChanged = (el, oldType, newType, attr) => {
       if (oldType === "file") dropFiles(el);
       if (modeOfType(oldType) !== "value") return undefined;
-      const dirty = listLengthHas(inputValues, el), value = dirty ? listLengthOf(inputValues, el) : cleanValue(el, oldType, attr);
+      const dirty = listLengthHas(inputValues, el), value = dirty ? dirtyValue(el, oldType) : cleanValue(el, oldType, attr);
       rangeValues.delete(el);
       const to = modeOfType(newType);
       if (to !== "value") {
@@ -6695,7 +6749,19 @@
     };
     LZ(HTMLInputElement.prototype, "defaultValue", "accessor");
     LZ(HTMLInputElement.prototype, "value", "accessor");
-    valueGetters.input = objectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "value").get;
+    const inputValueOf = objectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "value").get;
+    valueGetters.input = function () { return KEEPS_TEXT.has(typeOf(this)) && inputValues.has(this) ? inputValues.get(this) : reflectApply(inputValueOf, this, []); };
+    // The text in an input, for the MCP and test drivers' typing: read, or, given `text`, typed. `value`
+    // would drop a "-" that starts a number.
+    global.__mrt.inputText = (el, text) => {
+      const old = controlText(el);
+      if (text === undefined) return old;
+      if (!KEEPS_TEXT.has(typeOf(el))) return reflectApply(setInputValue, el, [text]);
+      inputValues.set(el, text.replace(/[\r\n]/g, ""));
+      setDirtyValue(el, dirtyValue(el, typeOf(el)));
+      textValueSet(el, old);
+    };
+    const setInputValue = objectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
     // the indeterminate IDL attribute (HTMLInputElement::SetIndeterminate), kept in the arena alone
     LZ(HTMLInputElement.prototype, "indeterminate", "accessor");
     LZ(HTMLInputElement.prototype, "defaultChecked", "accessor");
@@ -6703,7 +6769,7 @@
     const checkedSet = el => (formStateOf(el) & FORM_CHECKED_SET) !== 0;
     const setChecked = (el, v) => { setFormState(el, FORM_CHECKED_SET | FORM_CHECKED, FORM_CHECKED_SET | (v ? FORM_CHECKED : 0)); };
     controlResets.input = el => {
-      const old = el.value;
+      const old = controlText(el);
       inputValues.delete(el);
       rangeValues.delete(el);
       dropFiles(el);
@@ -6734,7 +6800,7 @@
         const mode = valueMode(el);
         if (mode === "default/on") return checkedSet(el) ? { checked: isChecked(el) } : null;
         if (flags & KEYED_WAS_PASSWORD) return null;
-        if (mode === "value") return inputValues.has(el) ? { value: inputValues.get(el) } : null;
+        if (mode === "value") return inputValues.has(el) ? { value: dirtyValue(el, typeOf(el)) } : null;
         return typeOf(el) === "hidden" && flags & KEYED_HIDDEN_SET ? { value: readAttribute(el, "value") ?? "" } : null;
       },
       (el, kept) => {
@@ -6758,13 +6824,13 @@
       // HTMLInputElement::GetValue and SetValue, not the page's `value`: React replaces that one on its inputs
       const valueOf = el => {
         const mode = valueMode(el);
-        if (mode === "value") return inputValues.has(el) ? inputValues.get(el) : cleanValue(el, typeOf(el), readAttribute(el, "value") ?? "");
+        if (mode === "value") return inputValues.has(el) ? dirtyValue(el, typeOf(el)) : cleanValue(el, typeOf(el), readAttribute(el, "value") ?? "");
         if (mode === "default/on") return readAttribute(el, "value") ?? "on";
         return mode === "filename" ? "" : readAttribute(el, "value") ?? "";
       };
       const setValue = (el, v) => {
         const mode = valueMode(el);
-        if (mode === "value") { const old = valueOf(el); inputValues.set(el, sanitize(el, v)); setDirtyValue(el, inputValues.get(el)); textValueSet(el, old); }
+        if (mode === "value") { const old = controlText(el); inputValues.set(el, sanitize(el, v)); setDirtyValue(el, inputValues.get(el)); textValueSet(el, old); }
         else if (mode === "filename") {
           if (v !== "") throw invalidState();
           dropFiles(el);
@@ -6868,7 +6934,7 @@
       };
       def("HTMLInputElement", "valueAsNumber", function () {
             const type = typeOf(this), d = STEPS[type] ? toDecimal(type, valueOf(this)) : null;
-            return d ? Number(`${d.c}e${d.e}`) : NaN;
+            return d ? Number(decimalText(d.c, d.e)) : NaN;
           }, function (v) {
             const n = Number(v), type = typeOf(this);
             if (n === Infinity || n === -Infinity) throw new TypeError("HTMLInputElement.valueAsNumber setter: Value being assigned is infinite.");
@@ -15930,9 +15996,11 @@
           const edit = { inputType: "insertText", data: f.key, isComposing: false };
           recs.push(record("beforeinput", "InputEvent", element, edit, { skip: () => prevented, after: e => {
             if (e.defaultPrevented) { prevented = true; return; }
-            const v = element.value, ranged = typeof element.selectionStart === "number";
+            const isInput = element.localName === "input", v = isInput ? global.__mrt.inputText(element) : element.value, ranged = typeof element.selectionStart === "number";
             const start = ranged ? element.selectionStart : v.length, end = ranged ? element.selectionEnd : v.length;
-            element.value = v.slice(0, start) + f.key + v.slice(end);
+            const typed = v.slice(0, start) + f.key + v.slice(end);
+            if (isInput) global.__mrt.inputText(element, typed);
+            else element.value = typed;
             if (ranged) element.setSelectionRange(start + 1, start + 1);
           } }));
           recs.push({ ...record("input", "InputEvent", element, edit, { skip: () => prevented }), cancelable: false });

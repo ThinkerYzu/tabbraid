@@ -68,9 +68,83 @@ pub struct FormSelectorState {
 }
 
 /// Input types whose value the text sanitization does not change (bridge.js `OTHER_SANITIZED`).
-const OTHER_SANITIZED: [&str; 8] = ["number", "range", "color", "date", "time", "datetime-local", "month", "week"];
+const OTHER_SANITIZED: [&str; 6] = ["number", "range", "color", "date", "time", "datetime-local"];
 /// Input types in the default value mode (bridge.js `DEFAULT_MODE`).
 const DEFAULT_MODE: [&str; 5] = ["hidden", "submit", "image", "reset", "button"];
+
+/// Whether `v` is a valid value of an input of type `t`: number, date, time or datetime-local (Gecko's
+/// StringToDecimal, IsValidDate, IsValidTime and IsValidDateTimeLocal). An invalid one is sanitized to "".
+pub fn input_value_is_valid(t: &str, v: &str) -> bool {
+    match t {
+        "number" => is_valid_number(v),
+        "date" => is_valid_date(v),
+        "time" => is_valid_time(v),
+        "datetime-local" => v.split_once('T').or_else(|| v.split_once(' ')).is_some_and(|(date, time)| is_valid_date(date) && is_valid_time(time)),
+        _ => true,
+    }
+}
+
+/// HTML's valid floating-point number (nsContentUtils::ParseHTMLFloatingPointNumber), finite as a double.
+fn is_valid_number(v: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (mantissa, exponent) = v.split_once(['e', 'E']).map_or((v, None), |(m, e)| (m, Some(e)));
+    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    let valid = match unsigned.split_once('.') {
+        Some((whole, fraction)) => (whole.is_empty() || digits(whole)) && digits(fraction),
+        None => digits(unsigned),
+    };
+    valid && exponent.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e))) && v.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// yyyy-mm-dd, the year of four digits or more, from 1 (HTMLInputElement::ParseDate).
+fn is_valid_date(v: &str) -> bool {
+    let mut parts = v.split('-');
+    let (Some(year), Some(month), Some(day), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if year.len() < 4 || month.len() != 2 || day.len() != 2 || !v.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (year.parse::<i32>(), month.parse::<u32>(), day.parse::<u32>()) else {
+        return false;
+    };
+    let days = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return false,
+    };
+    year > 0 && (1..=days).contains(&day)
+}
+
+/// hh:mm, hh:mm:ss or hh:mm:ss with one to three digits of a fraction (HTMLInputElement::ParseTime).
+fn is_valid_time(v: &str) -> bool {
+    let b = v.as_bytes();
+    let field = |at: usize, max: u8| b[at].is_ascii_digit() && b[at + 1].is_ascii_digit() && (b[at] - b'0') * 10 + b[at + 1] - b'0' <= max;
+    matches!(b.len(), 5 | 8 | 10..=12)
+        && field(0, 23)
+        && b[2] == b':'
+        && field(3, 59)
+        && (b.len() == 5 || b[5] == b':' && field(6, 59))
+        && (b.len() <= 8 || b[8] == b'.' && b[9..].iter().all(u8::is_ascii_digit))
+}
+
+/// Whether a number input reads its default value `v` as a number of its language (Gecko's
+/// ICUUtils::ParseNumber): any digits, and a comma for the fraction in a language other than English.
+/// The arena has no locale data; bridge.js's `localNumber` has the value itself.
+fn may_be_local_number(v: &str, language: Option<&str>) -> bool {
+    let english = language.is_none_or(|l| l.is_empty() || l.get(..2).is_some_and(|l| l.eq_ignore_ascii_case("en")));
+    let unsigned = v.strip_prefix(['-', '\u{2212}']).unwrap_or(v);
+    let mut points = 0;
+    unsigned.chars().any(char::is_numeric)
+        && unsigned.chars().all(|c| {
+            let point = c == '.' || !english && matches!(c, ',' | '\u{66b}');
+            points += point as u32;
+            point || c.is_numeric()
+        })
+        && points <= 1
+}
 
 /// What a radio button's state needs of its group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -292,7 +366,7 @@ impl Dom {
         }
         let v = self.attr_in(id, 0, "value").unwrap_or("");
         if OTHER_SANITIZED.contains(&t.as_str()) {
-            return v.is_empty();
+            return v.is_empty() || !input_value_is_valid(&t, v);
         }
         let trims = t == "url" || t == "email";
         v.chars().all(|c| c == '\r' || c == '\n' || (trims && matches!(c, '\t' | '\x0c' | ' ')))
@@ -757,6 +831,9 @@ impl Dom {
                     "checkbox" => !self.input_checkedness(id),
                     "file" => true,
                     _ if DEFAULT_MODE.contains(&t.as_str()) => false,
+                    // (a default value such as "1." or "1,5": Gecko's input counts as empty for the
+                    // placeholder, but its value is the number)
+                    "number" if self.form_state(id) & FORM_VALUE_DIRTY == 0 && may_be_local_number(self.attr_in(id, 0, "value").unwrap_or(""), self.language(id)) => false,
                     _ => mutable(id) && self.value_is_empty(id),
                 }
             }
@@ -812,8 +889,9 @@ impl Dom {
                         "radio" => !self.radio_group(id).checked,
                         _ => false,
                     };
-                    // PlaceholderApplies: the single-line text controls and number
-                    let applies = matches!(t.as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number") || !is_known_input_type(&t);
+                    // PlaceholderApplies: the single-line text controls (month and week are text here,
+                    // as in Firefox) and number
+                    let applies = matches!(t.as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number" | "month" | "week") || !is_known_input_type(&t);
                     s.placeholder_shown = applies && self.attr_in(id, 0, "placeholder").is_some() && self.value_is_empty(id);
                 } else if tag == "textarea" {
                     s.placeholder_shown = self.attr_in(id, 0, "placeholder").is_some() && self.value_is_empty(id);

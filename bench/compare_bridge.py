@@ -289,6 +289,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 its lines break in spaces, long words, wide and combining characters, emoji and other scripts
   input-members  the members of the form controls' interfaces (GAPS B488, B277): an input's list, files, valueAsDate,
                 valueAsNumber, stepUp and stepDown, and the properties that reflect attributes
+  input-sanitize  what is kept of a value given to a number, date, time, datetime-local, email or color input (GAPS
+                B490): from script, the attribute, a reset and a change of type, by the page's language, and what is missing
   click-position  the coordinates of the event of element.click(), all 0 (GAPS B487), beside those of a label's
                 click and of events the page makes;
   submit-event  a submit event the page dispatches at a form (GAPS B480): it submits the form unless it is canceled;

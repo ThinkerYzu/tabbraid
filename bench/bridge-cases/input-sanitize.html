@@ -1,0 +1,140 @@
+<!doctype html>
+<!-- The value sanitization of number, date, time, datetime-local, email and color inputs, against release
+     Firefox: bench/compare_bridge.py input-sanitize (GAPS B490; Gecko's HTMLInputElement::SanitizeValue). -->
+<html><head><meta charset="utf-8"><title>input-sanitize</title>
+<style>input:invalid { color: rgb(255, 0, 0) } input:valid { color: rgb(0, 128, 0) } input:placeholder-shown { top: 1px }</style></head><body><p>input sanitize</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const ascii = s => String(s).replace(/[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const L = (...a) => log.push(ascii(a.join(" ")));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const here = document.getElementById("here");
+  const put = html => { here.innerHTML = html; return here.firstElementChild; };
+  const make = (type, attrs = {}) => { const i = document.createElement("input"); i.type = type; for (const k in attrs) i.setAttribute(k, attrs[k]); return i; };
+
+  const VALUES = {
+    number: ["", "bad", "1", "-1", "+1", "01", "1.", ".5", "-.5", "1.50", "1e3", "1E+3", "1e", "1e-", "e1", " 1", "1 ", "1\n", "1,5", "1,000", "-", "--1", "-0", "0x10", "1e400", "-1e400", "1e-400", "Infinity",
+      "NaN", "12345678901234567890", "0.1234567890123456789", "\u0661", "\uff11", "1\u0000", "1-"],
+    date: ["", "bad", "2024-02-29", "2023-02-29", "2024-2-9", "2024-02-30", "2024-13-01", "2024-00-10", "2024-01-00", "2024-01-32", "0000-01-01", "0001-01-01", "999-01-01", "12024-01-01", "275760-09-13",
+      "275760-09-14", "2147483647-01-01", "2147483648-01-01", "99999999999-01-01", "1900-02-29", "2000-02-29", "2100-02-29", " 2024-01-01", "2024-01-01 ", "2024-01-01T00:00", "2024/01/01", "-2024-01-01",
+      "+2024-01-01", "2024-04-31", "2024-01-01\n", "\uff12024-01-01"],
+    time: ["", "bad", "00:00", "23:59", "24:00", "1:00", "12:60", "12:30:00", "12:30:45", "12:30:60", "12:30:45.", "12:30:45.1", "12:30:45.12", "12:30:45.123", "12:30:45.1234", "12:30:00.000", " 12:30", "12:30 ",
+      "12:30:4", "12-30", "12:30Z", "12:3", "123:00"],
+    "datetime-local": ["", "bad", "2024-02-29T12:30", "2024-02-29 12:30", "2024-02-29t12:30", "2024-02-29T12:30:00", "2024-02-29T12:30:00.000", "2024-02-29T12:30:00.0", "2024-02-29T12:30:00.100", "2024-02-29T12:30:45.000",
+      "2024-02-29T12:30:45", "2024-02-29T12:30:45.5", "2024-02-29 12:30:00.00", "2023-02-29T12:30", "2024-02-29T24:00", "2024-02-29", "12:30", "2024-02-29  12:30", "2024-02-29T12:30Z", "2024-02-29T 12:30",
+      "275760-09-13T00:00", "275760-09-13T00:01", "275761-01-01T00:00", "12024-01-01T00:00:00", "2024-02-29T12:30 "],
+    month: ["", "bad", "2024-02", "2024-13", " x\ny "],
+    week: ["", "bad", "2024-W02", "2024-W54", " x\ny "],
+    email: ["", "a@b", " a@b ", " a@b , c@d ", "a@b,c@d", ",", " , ", "a@b,", ",a@b", "a@b,,c@d", "a b , c d", "a@b\n,\tc@d", "\u00a0a@b\u00a0,c", "\u000ba,b", "x\ud800 , y", "bad"],
+  };
+  for (const type in VALUES) for (const v of VALUES[type]) for (const more of type === "email" ? [{}, { multiple: "" }] : [{}]) {
+    T(`${type} ${JSON.stringify(v)}${"multiple" in more ? " multiple" : ""}`, () => {
+      const set = make(type, more), attr = make(type, { ...more, value: v });
+      set.value = v;
+      // (as the value, the default, by reset, to and from text)
+      const out = [set.value, attr.value, attr.getAttribute("value"), attr.defaultValue, set.textLength, set.valueAsNumber];
+      const copy = set.cloneNode();
+      out.push(copy.value === set.value);
+      set.type = "text"; out.push(set.value);
+      attr.type = "text"; out.push(attr.value);
+      const text = make("text", more); text.value = v; text.type = type; out.push(text.value);
+      const hidden = make(type, { ...more, value: v }); hidden.type = "hidden"; out.push(hidden.value, hidden.getAttribute("value"));
+      return out;
+    });
+  }
+
+  // an empty value: what is missing, what a form submits and where the placeholder shows
+  for (const type of ["number", "date", "time", "datetime-local", "month", "color", "range", "text"]) for (const v of ["bad", "", " ", "1."]) {
+    T(`required ${type} ${JSON.stringify(v)}`, () => {
+      const f = put(`<form><input type=${type} required placeholder=p name=a value="${v}"><input type=${type} required placeholder=p name=b></form>`), out = [];
+      f[1].value = v;
+      for (const i of f.elements) out.push(i.validity.valueMissing, i.checkValidity(), getComputedStyle(i).color, i.matches(":placeholder-shown"), i.matches(":invalid"));
+      return [...out, ...[...new FormData(f)].map(e => e.join("="))];
+    });
+  }
+  T("changes of the attribute", () => {
+    const i = put(`<input type=date required value=bad>`), out = [];
+    const show = () => out.push(i.value, i.matches(":invalid"));
+    show(); i.setAttribute("value", "2024-01-01"); show(); i.setAttribute("value", "2024-02-30"); show();
+    i.value = "2024-01-02"; show(); i.setAttribute("value", "2024-01-03"); show(); i.value = "bad"; show();
+    return out;
+  });
+  T("reset", () => {
+    const f = put(`<form><input type=number value=bad><input type=number value=5><input type=time value=9:00></form>`);
+    for (const i of f.elements) i.value = "7";
+    const out = [...f.elements].map(i => i.value);
+    f.reset();
+    return [...out, ...[...f.elements].map(i => i.value)];
+  });
+  T("multiple added and removed", () => {
+    const i = make("email"), out = [];
+    i.value = " a@b , c@d "; out.push(i.value);
+    i.multiple = true; out.push(i.value);
+    i.multiple = false; out.push(i.value);
+    return out;
+  });
+  T("types in turn", () => {
+    const i = make("text"), out = [];
+    i.value = "2024-02-29 12:30:00";
+    for (const t of ["datetime-local", "text", "date", "text"]) { i.type = t; out.push(i.value); }
+    i.value = "12"; for (const t of ["number", "color", "number", "range", "time", "text"]) { i.type = t; out.push(i.value); }
+    return out;
+  });
+  T("steps from a bad value", () => {
+    const out = [];
+    for (const [t, v] of [["number", "bad"], ["date", "2024-02-30"], ["time", "25:00"]]) { const i = make(t, { value: v }); i.stepUp(); out.push(i.value); }
+    return out;
+  });
+  T("values that are not strings", () => {
+    const i = make("number"), out = [];
+    for (const v of [1.5, 1e21, 1e-7, null, undefined, NaN, true, -0]) { i.value = v; out.push(i.value); }
+    return out;
+  });
+
+  // numbers in a page's language: a value goes through the language's own number format (not -0 in
+  // Swedish, whose minus sign is not "-": Firefox keeps the sign, the runtime gives 0)
+  for (const lang of ["de", "fr", "en-GB", "de-CH", "ar-EG", "fa", "hi", "bn", "sv", "nonsense-tag", "x", ""]) {
+    T(`lang ${lang}`, () => {
+      const i = put(`<div lang="${lang}"><input type=number></div>`).firstChild;
+      return ["1.50", "1.5e0", "1e3", "15e2", "1000000.250", "0.1234567890123456789", "-2.50", "-0", "007", "1e21", "1.5e-7", "1,5", "1.000,5", "bad", "12345678901234567890"].filter(v => v !== "-0" || lang !== "sv").map(v => { i.value = v; return i.value; });
+    });
+    T(`lang ${lang}, attribute`, () => ["1.50", "1e3", "1,5"].map(v => put(`<div lang="${lang}"><input type=number value="${v}"></div>`).firstChild.value));
+  }
+
+  // colors
+  const SYSTEM = ["AccentColor", "AccentColorText", "ActiveText", "ButtonBorder", "ButtonFace", "ButtonText", "Canvas", "CanvasText", "Field", "FieldText", "GrayText", "Highlight", "HighlightText", "LinkText",
+    "Mark", "MarkText", "SelectedItem", "SelectedItemText", "VisitedText", "ActiveBorder", "ActiveCaption", "AppWorkspace", "Background", "ButtonHighlight", "ButtonShadow", "CaptionText", "InactiveBorder", "InactiveCaption",
+    "InactiveCaptionText", "InfoBackground", "InfoText", "Menu", "MenuText", "Scrollbar", "ThreeDDarkShadow", "ThreeDFace", "ThreeDHighlight", "ThreeDLightShadow", "ThreeDShadow", "Window", "WindowFrame", "WindowText"];
+  const COLORS = [...SYSTEM, "light-dark(red, blue)", "light-dark(red)", "light-dark(canvas, blue)", "color-mix(in srgb, canvas, black)", "rgb(from buttonface r g b / 50%)", "currentcolor", "transparent", "inherit", "var(--x)",
+    "rgb(calc(1vw * 0 + 5px) 0 0)", "rgb(calc(sign(1em) * 200) 0 0)", "rgb(calc(sign(1vw) * 100) 0 0)", "red", " red ", "RED;", "#f00", "#ff000080", "hsl(120 100% 25%)", "bad", ""];
+  for (const v of COLORS) T(`color ${v}`, () => {
+    const out = [];
+    for (const attrs of [{}, { alpha: "" }, { colorspace: "display-p3" }]) { const i = make("color", attrs); i.value = v; out.push(i.value, make("color", { ...attrs, value: v }).value); }
+    return out;
+  });
+  // (the same colors as a style's)
+  for (const scheme of ["light", "dark"]) T(`system colors ${scheme}`, () => {
+    const d = put(`<div style="color-scheme: ${scheme}"></div>`);
+    return SYSTEM.map(v => { d.style.backgroundColor = v; return v + " " + getComputedStyle(d).backgroundColor; });
+  });
+  T("color in a dark element", () => {
+    const i = put(`<div style="color-scheme: dark; color: lime"><input type=color value=canvas></div>`).firstChild, out = [i.value];
+    for (const v of ["light-dark(red, blue)", "currentcolor", "canvastext"]) { i.value = v; out.push(i.value); }
+    return out;
+  });
+  T("color in a dark page", () => {
+    const out = [], meta = document.createElement("meta"), i = make("color");
+    const show = () => { for (const v of ["canvas", "buttonface", "light-dark(red, blue)"]) { i.value = v; out.push(i.value); } };
+    document.documentElement.style.colorScheme = "dark"; show();
+    document.documentElement.style.colorScheme = "";
+    // (not a <meta name=color-scheme> of "dark", which the runtime does not read)
+    meta.name = "color-scheme"; meta.content = "light dark"; document.head.append(meta); show();
+    meta.remove();
+    return out;
+  });
+  T("color after a change of type", () => { const i = make("text"); i.value = "buttonface"; i.type = "color"; return i.value; });
+  log.push("done");
+})();
+</script></body></html>

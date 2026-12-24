@@ -4965,6 +4965,8 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  18 its shadow root whatever its mode, or null: for the viewer's copy, never for the page
 //  19 (text): its text is set, its first text node kept (SetTextContentReusingText); the caller has the
 //     reactions scope
+//  20 (type, value): whether the value is valid for that type, one of number, date, time and datetime-local
+//  21 its language, or undefined when nothing says
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5078,6 +5080,17 @@ NATIVE(Global_mrtFormControl) {
       JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
       ScriptChildrenChanged(cx, global, id);
       return true;
+    }
+    case 20: {
+      std::string type, value;
+      if (!ArgUTF8(cx, args.get(2), type) || !ArgUTF8(cx, args.get(3), value)) return false;
+      args.rval().setBoolean(mrt_dom_input_value_is_valid(type.data(), type.size(), value.data(), value.size()) != 0);
+      return true;
+    }
+    case 21: {
+      const char* s;
+      size_t len;
+      return !mrt_dom_language(tJs->host, id, &s, &len) || NewString(cx, s, len, args.rval());
     }
     case 9: {
       LifecycleCallbackArgs restored;

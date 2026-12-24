@@ -3087,6 +3087,24 @@ extern "C" fn mrt_dom_hard_wrap(s: *const c_char, s_len: usize, cols: u32, out: 
     });
 }
 
+/// Whether `v` is a valid value of an input of type `t` (mrt_dom's `input_value_is_valid`).
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_input_value_is_valid(t: *const c_char, t_len: usize, v: *const c_char, v_len: usize) -> i32 {
+    unsafe { mrt_style::mrt_dom::input_value_is_valid(text(t, t_len), text(v, v_len)) as i32 }
+}
+
+/// An element's language (`Dom::language`): 0 when nothing says. `out` stays valid until the DOM changes.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_language(h: *mut c_void, id: u32, out: *mut *const c_char, len: *mut usize) -> i32 {
+    let h = unsafe { host(h) };
+    let Some(language) = valid(h, id).then(|| h.dom.language(id)).flatten() else { return 0 };
+    unsafe {
+        *out = language.as_ptr() as *const c_char;
+        *len = language.len();
+    }
+    1
+}
+
 /// `matches` (closest 0: `id` or 0) and `closest` (1: the nearest inclusive ancestor matching, or 0);
 /// -1 for a selector that does not parse.
 #[unsafe(no_mangle)]
@@ -3910,6 +3928,8 @@ extern "C" fn mrt_style_op(
     let h = unsafe { host(h) };
     let (css, name, value) = unsafe { (text(css, css_len), text(name, name_len), text(value, value_len)) };
     let mode = h.dom.mode;
+    let (width, height) = crate::viewport();
+    let viewport = (width as f32, height as f32);
     let (result, ret) = match op {
         0 => (cssom::property_value(css, name, mode), 1),
         1 => (cssom::property_priority(css, name, mode).to_string(), 1),
@@ -3932,7 +3952,7 @@ extern "C" fn mrt_style_op(
             None => (String::new(), 0),
         },
         // (name: "a" for an alpha attribute, "p" for colorspace=display-p3)
-        11 => (cssom::color_well_value(value, name.contains('a'), name.contains('p')), 1),
+        11 => (cssom::color_well_value(value, name.contains('a'), name.contains('p'), viewport), 1),
         _ => (String::new(), 0),
     };
     h.give(result, out, out_len);

@@ -510,6 +510,7 @@
     input.controlDefault = own && own.controlDefault;
     input.nativeInterface = own && own.nativeInterface;
     input.focusState = own && own.focusState;
+    input.inputText = own && own.inputText;
     input.StaticRange = null;
     input.ctors = { __proto__: null, Event: win.Event, MouseEvent: win.MouseEvent, PointerEvent: win.PointerEvent || win.MouseEvent,
                     KeyboardEvent: win.KeyboardEvent, InputEvent: win.InputEvent || win.Event };
@@ -923,8 +924,9 @@
 
   // ---- keys and editing ----
 
-  const textValue = el => call(tag(el) === "textarea" ? on.prim.areaValue : on.prim.inputValue, el);
-  const setTextValue = (el, v) => call(tag(el) === "textarea" ? on.prim.setAreaValue : on.prim.setInputValue, el, v);
+  // (an input's text and not its value: that of a number input with "-" in it is "")
+  const textValue = el => tag(el) === "textarea" ? call(on.prim.areaValue, el) : on.inputText(el);
+  const setTextValue = (el, v) => tag(el) === "textarea" ? call(on.prim.setAreaValue, el, v) : on.inputText(el, v);
   // (an email or number input has a caret its members do not show: selectionStart is null and
   // setSelectionRange throws, so it stays where setting the value puts it, at the end)
   const hidesSelection = el => tag(el) === "input" && inList(["email", "number"], typeOf(el));
