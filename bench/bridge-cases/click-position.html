@@ -1,0 +1,98 @@
+<!doctype html>
+<!-- The coordinates of the event of element.click(), against release Firefox:
+     bench/compare_bridge.py click-position (GAPS B487). Such a click has no position, so every
+     coordinate is 0 wherever the element is and however far the page is scrolled. The event a label
+     sends to its control and the events a script makes do have one. -->
+<html><head><meta charset="utf-8"><title>click-position</title>
+<style>
+  body { margin: 0; height: 5000px; width: 3000px; position: relative; }
+  body > * { position: absolute; margin: 0; box-sizing: border-box; width: 100px; height: 40px; }
+  #button { left: 10px; top: 180px; border: 3px solid; padding: 5px; }
+  #border { left: 40px; top: 260px; border: 7px solid; }
+  #turned { left: 200px; top: 180px; transform: scale(2) translate(5px, 6px); }
+  #scroller { left: 200px; top: 300px; overflow: scroll; }
+  #inner { margin-top: 90px; height: 200px; }
+  #link { left: 400px; top: 180px; }
+  #box { left: 400px; top: 260px; width: 20px; height: 20px; }
+  #label { left: 400px; top: 300px; }
+  #labeled { left: 520px; top: 300px; width: 20px; height: 20px; }
+  #host { left: 400px; top: 360px; }
+  #none { display: none; }
+  #svg { left: 600px; top: 180px; }
+  #frame { left: 600px; top: 260px; width: 200px; height: 100px; border: 4px solid; }
+  #other { left: 30px; top: 500px; }
+</style></head><body>
+<button id="button" type="button">b</button>
+<div id="border"></div>
+<div id="turned"></div>
+<div id="scroller"><div id="inner"></div></div>
+<a id="link" href="#target"><span id="span">link</span></a>
+<input id="box" type="checkbox">
+<label id="label" for="labeled">label</label><input id="labeled" type="checkbox">
+<div id="host"></div>
+<div id="none"></div>
+<div id="other"></div>
+<iframe id="frame" srcdoc="<!doctype html><style>body{margin:0;height:2000px}div{position:absolute;left:15px;top:25px;width:50px;height:20px}</style><div id=in></div>"></iframe>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  let label = false;
+  const KEYS = ["client", "page", "offset", "layer", "screen", "movement"];
+  const position = e => KEYS.filter(k => k !== "layer" || e.target !== $("labeled") || !label).map(k => `${k} ${e[k + "X"]},${e[k + "Y"]}`).join(" ") + ` x,y ${e.x},${e.y}` + ` own ${Object.keys(e)}`;
+  const kind = e => `${e.constructor.name} trusted ${e.isTrusted} detail ${e.detail} button ${e.button} which ${e.which} source ${e.mozInputSource} pressure ${e.mozPressure}`;
+  // Runs `act` and logs each click that reaches the window, in the listener and after the dispatch
+  function step(title, act, win = window) {
+    const seen = [];
+    const listen = e => { seen.push(e); log.push(`${title}: at ${e.target.id || e.target.localName}: ${position(e)}`); };
+    win.addEventListener("click", listen);
+    try { act(); } catch (e) { log.push(`${title}: threw ${e.name}`); }
+    win.removeEventListener("click", listen);
+    for (const e of seen) log.push(`${title}: afterwards: ${position(e)}; ${kind(e)}`);
+    return seen;
+  }
+  const at = (x, y, C = MouseEvent) => new C("click", { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x + 1, screenY: y + 2 });
+  $("link").addEventListener("click", e => e.preventDefault());
+  $("host").attachShadow({ mode: "open" }).innerHTML = `<p id="deep" style="margin:12px 0 0 8px">deep</p>`;
+  const detached = document.createElement("div");
+  await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
+
+  for (const [x, y] of [[0, 0], [70, 130]]) {
+    scrollTo(x, y);
+    log.push(`scrolled to ${scrollX},${scrollY}`);
+    for (const id of ["button", "border", "turned", "inner", "span", "link", "box", "none", "labeled"]) step(`${id}.click()`, () => $(id).click());
+    step("click() in a shadow tree", () => $("host").shadowRoot.getElementById("deep").click());
+    step("body.click()", () => document.body.click());
+    {
+      const seen = [];
+      detached.onclick = e => seen.push(position(e));
+      detached.click();
+      log.push(`click() of a detached element: ${seen}`);
+      detached.onclick = null;
+    }
+    {
+      const child = $("frame").contentWindow;
+      child.scrollTo(0, 45);
+      step("click() in a frame", () => child.document.getElementById("in").click(), child);
+    }
+    // the control: an event of the page has the position it was given
+    step("a MouseEvent", () => $("border").dispatchEvent(at(60, 70)));
+    step("a PointerEvent", () => $("border").dispatchEvent(at(60, 70, PointerEvent)));
+    step("a MouseEvent at 0,0", () => $("border").dispatchEvent(at(0, 0)));
+    // the click() event sent on, and made anew by the page
+    const [e] = step("before the second dispatch", () => $("border").click());
+    step("dispatched again", () => $("other").dispatchEvent(e));
+    e.initMouseEvent("click", true, true, window, 3, 11, 12, 13, 14, false, false, false, false, 0, null);
+    log.push(`after initMouseEvent: ${position(e)}`);
+    step("dispatched after initMouseEvent", () => $("other").dispatchEvent(e));
+    const m = at(60, 70);
+    step("a MouseEvent, dispatched", () => $("border").dispatchEvent(m));
+    // a label passes its click on (its event's layerX is not the same from run to run in Firefox)
+    label = true;
+    step("label.click()", () => $("label").click());
+    step("a MouseEvent on a label", () => $("label").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 410, clientY: 310 })));
+    label = false;
+  }
+  log.push("end");
+})();
+</script></body></html>

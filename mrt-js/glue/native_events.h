@@ -927,13 +927,21 @@ static bool UIEvent_initUIEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
   return dispatching || InitUIEventSteps(cx, record, args, args.get(4));
 }
 
+// Whether the event is a click with no position (Gecko's mIsPositionless: element.click()'s, set by
+// bridge.js's click()), whose coordinates are all 0, also once a script has initialized it anew.
+static bool Positionless(JSContext* cx, JS::HandleObject record, bool* yes) { return RecordTruthy(cx, record, "_positionless", yes); }
+
 // MouseEvent::InitMouseEvent (button a short)
 static bool InitMouseEventSteps(JSContext* cx, JS::HandleObject record, const JS::CallArgs& args) {
   if (!InitUIEventSteps(cx, record, args, args.get(4))) return false;
   JS::RootedValue v(cx);
   const char* coords[] = {"screenX", "screenY", "clientX", "clientY"};
+  bool positionless;
+  if (!Positionless(cx, record, &positionless)) return false;
   for (int k = 0; k < 4; k++) {
-    if (!Int32Arg(cx, args.get(5 + k), 0, &v) || !RecordSet(cx, record, coords[k], v)) return false;
+    if (!Int32Arg(cx, args.get(5 + k), 0, &v)) return false;
+    if (positionless) v.setInt32(0);
+    if (!RecordSet(cx, record, coords[k], v)) return false;
   }
   const char* keys[] = {"ctrlKey", "altKey", "shiftKey", "metaKey"};
   for (int k = 0; k < 4; k++) {
@@ -1141,8 +1149,16 @@ static bool GetMember(JSContext* cx, JS::HandleValue obj, const char* key, JS::M
   return JS_GetProperty(cx, o, key, rval);
 }
 
-// page(e, axis): e.clientX + the view's scrollX (the view when it has one, else the member's window)
+// page(e, axis): e.clientX + the view's scrollX (the view when it has one, else the member's window);
+// 0 for a click with no position
 static bool PagePoint(JSContext* cx, const JS::CallArgs& args, bool x, JS::MutableHandleValue rval) {
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  bool positionless;
+  if (!Positionless(cx, record, &positionless)) return false;
+  if (positionless) {
+    rval.setInt32(0);
+    return true;
+  }
   JS::RootedValue client(cx), view(cx), scroll(cx);
   if (!GetMember(cx, args.thisv(), x ? "clientX" : "clientY", &client) || !GetMember(cx, args.thisv(), "view", &view)) return false;
   bool useView = false;
@@ -1225,7 +1241,7 @@ static bool ParseFloatOrZero(JSContext* cx, JS::HandleValue v, double* d) {
 }
 
 // Event::GetOffsetCoords: from the target's padding box when it is a connected element, else the
-// page point
+// page point; 0 for a click with no position
 template <bool X>
 static bool MouseEvent_getOffset(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -1233,6 +1249,13 @@ static bool MouseEvent_getOffset(JSContext* cx, unsigned argc, JS::Value* vp) {
   bool found;
   if (!FixedValue(cx, args, X ? "offsetX" : "offsetY", &found)) return false;
   if (found) return true;
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  bool positionless;
+  if (!Positionless(cx, record, &positionless)) return false;
+  if (positionless) {
+    args.rval().setInt32(0);
+    return true;
+  }
   JS::RootedValue target(cx), nodeType(cx), connected(cx);
   if (!GetMember(cx, args.thisv(), "target", &target)) return false;
   bool element = JS::ToBoolean(target);

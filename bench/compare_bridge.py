@@ -285,6 +285,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   form-double-submit  form.submit() in a listener of a click that submits the form too (GAPS B468): one submission
                 is made, the click's, or the listener's last one when the click or its submit event is canceled;
                 which controls' clicks do this, clicks in clicks, and forms and buttons that move
+  click-position  the coordinates of the event of element.click(), all 0 (GAPS B487), beside those of a label's
+                click and of events the page makes;
   submit-event  a submit event the page dispatches at a form (GAPS B480): it submits the form unless it is canceled;
                 which events do, the submitter, form.submit() in its listeners, and submit events and clicks
                 in one another

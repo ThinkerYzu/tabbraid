@@ -18004,6 +18004,10 @@
     lazyDefM("HTMLElement", "click", function click() {
       if (handlingClick.has(this) || (isHTMLElement(this) && this.localName !== "fieldset" && isDisabledControl(this))) return;
       const e = newClick();
+      // (no position, so all its coordinates are 0: Gecko's mIsPositionless, read in native_events.h.
+      // The click a label passes on and that of an implicit submission are not marked in Gecko: their
+      // offset is measured from the page's corner)
+      events.recordOf(e)._positionless = true;
       handlingClick.add(this);
       try { this.dispatchEvent(e); } finally { handlingClick.delete(this); }
       activate(this, e, false, true);
