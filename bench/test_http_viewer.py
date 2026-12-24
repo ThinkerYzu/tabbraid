@@ -1724,6 +1724,16 @@ class Runtime(unittest.TestCase):
                         script += "setTimeout(()=>{document.write(" + json.dumps(document).replace("</script>", "<\\/script>") + ");document.close();},2500);"
                     script += "},{once:true});"
                     send(200, ("<!doctype html><script>" + script + "</script>").encode())
+                elif url.path == "/nav-encoded":
+                    # (task dd4fa) a page in windows-1252, whose URLs have a character in their query
+                    send(200, """<!doctype html><title>Encoded</title><p id="state">encoded</p>
+                    <link id="sheet" rel="stylesheet" href="/nav-encoded-res?sheet=\u00e9"><img id="img" src="/nav-encoded-res?img=\u00e9">
+                    <img id="set" srcset="/nav-encoded-res?one=\u00e9 1x, /nav-encoded-res?two=%E9 2x">
+                    <a id="link" href="/nav-win-child?step=link&q=\u00e9">Link</a> <button id="open">Open</button>
+                    <script>document.getElementById("open").onclick = () => { window.open("/nav-win-child?step=open&q=\u00e9", "_blank"); };</script>
+                    """.encode("cp1252"), "text/html; charset=windows-1252")
+                elif url.path == "/nav-encoded-res":
+                    send(200, b"", "text/css")
                 elif url.path in ("/nav-win-start", "/nav-win-child"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
@@ -2192,6 +2202,8 @@ class Runtime(unittest.TestCase):
             page = "nav-post-start"
         if self._testMethodName in ("test_windows", "test_browser_windows"):
             page = "nav-win-start"
+        if self._testMethodName == "test_encoded_urls":
+            page = "nav-encoded"
         if self._testMethodName == "test_first_document_failures":
             page = "nav-start"
         if self._testMethodName == "test_first_document_large":
@@ -2327,7 +2339,7 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
         # (task 6ba8a) the proxy-resources fixture: its resources also on a second origin
         proxy_case = "proxy_resources" in self._testMethodName
         if proxy_case:
-            page = "proxy-resources.html"
+            page = "nav-encoded" if self._testMethodName.endswith("_encoded_urls") else "proxy-resources.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
             # (GAPS B437) the fixture's link targets: a listener that counts each connection, the
@@ -8224,6 +8236,35 @@ onmessage = e => {{
             if done(log) or time.monotonic() > end:
                 return log
             time.sleep(0.2)
+
+    def encoded_attributes(self):
+        """nav-encoded's copy: (session, sequence number, elements), and the URLs it loads"""
+        a, seq, el = self.document()
+        attrs = {k: dict(el[k]["a"]) for k in ("sheet", "img", "set", "link")}
+        return (a, seq, el), attrs
+
+    def test_encoded_urls(self):
+        """Task dd4fa (GAPS B482): a page in windows-1252 has its URLs' queries sent in that encoding, by
+        its copy in the viewer (a UTF-8 document), by a link and by window.open"""
+        (a, seq, el), attrs = self.encoded_attributes()
+        self.assertEqual((attrs["sheet"]["href"], attrs["img"]["src"], attrs["set"]["srcset"]),
+                         ("/nav-encoded-res?sheet=%E9", "/nav-encoded-res?img=%E9", "/nav-encoded-res?one=%E9 1x, /nav-encoded-res?two=%E9 2x"))
+        self.send_input(a, seq, el["open"])
+        self.window_states(a, seq, lambda ws: any(w["state"] == "ready" for w in ws.values()))
+        self.assertEqual(self.requests_for("open")[-1]["path"], "/nav-win-child?step=open&q=%E9")
+        a, seq, el = self.document()
+        self.send_input(a, seq, el["link"], task=2)
+        self.navigated(a)
+        self.assertEqual(self.requests_for("link")[-1]["path"], "/nav-win-child?step=link&q=%E9")
+        self.assertIn("/nav-encoded-res?sheet=%E9", [r["path"] for r in self.nav_requests])
+
+    def test_proxy_resources_encoded_urls(self):
+        """Task dd4fa (GAPS B482), with VIEWER_PROXY_RESOURCES=1: the service is asked for the same URLs"""
+        _, attrs = self.encoded_attributes()
+        page = f"http://localhost:{self.server.server_port}/nav-encoded-res?"
+        one, two = [c.strip().split(" ")[0] for c in attrs["set"]["srcset"].split(",")]
+        self.assertEqual([self.proxied(u)["u"] for u in (attrs["sheet"]["href"], attrs["img"]["src"], one, two)],
+                         [page + "sheet=%E9", page + "img=%E9", page + "one=%E9", page + "two=%E9"])
 
     def test_windows(self):
         port = self.server.server_port

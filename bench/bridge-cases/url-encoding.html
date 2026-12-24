@@ -1,0 +1,167 @@
+<!doctype html>
+<!-- The encoding of the query of a URL a document resolves, against release Firefox: bench/compare_bridge.py
+     url-encoding (GAPS B482). Frames whose documents are in other encodings (ws_echo.py's /h) read URLs back
+     and load them; the server says what it was asked for, as raw bytes (rq=1). Not here: window.open, which only
+     the viewer's top window has, and the CSS @import that Firefox asks for as UTF-8 and the runtime does not load (B117). -->
+<html><head><meta charset="utf-8"><title>url-encoding</title></head><body><p>url encoding</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const ascii = s => String(s).replaceAll(location.origin, "").replace(/[^ -~]/g, c => "\\x" + c.charCodeAt(0).toString(16));
+  const answers = new Map();
+  addEventListener("message", e => { if (e.data && e.data.request && answers.has(e.data.name)) answers.get(e.data.name)(e.data.request.query); });
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  // a frame with a document in `label` of these bytes
+  const frameOf = (label, html = "<!doctype html><body><p>x</p>") => new Promise(resolve => {
+    const f = document.createElement("iframe");
+    f.onload = () => { f.onload = null; resolve(f.contentWindow); };
+    f.src = "/h?type=" + encodeURIComponent("text/html;charset=" + label) + "&body64=" + encodeURIComponent(btoa(html));
+    here.append(f);
+  });
+  // (the server's log has the other browser's requests too)
+  const run = "u" + Math.random().toString(36).slice(2) + "-";
+  let n = 0;
+  const Q = "\u00e9\u3042\u{1f600}'%41";
+  const tried = f => { try { return ascii(f()); } catch (e) { return "throws " + e.name; } };
+
+  // what a document's URLs read as
+  function reads(win, label) {
+    const doc = win.document, out = [["characterSet", doc.characterSet]];
+    const add = (name, f) => out.push([name, tried(f)]);
+    for (const [tag, attr, prop] of [["a", "href"], ["area", "href"], ["link", "href"], ["img", "src"], ["script", "src"], ["iframe", "src"], ["embed", "src"],
+      ["object", "data"], ["input", "src"], ["form", "action"], ["source", "src"], ["track", "src"], ["video", "src"],
+      ["video", "poster"], ["base", "href"]]) add(tag + "." + (prop || attr), () => {
+      const e = doc.createElement(tag);
+      e.setAttribute(attr, "/p\u00e9?" + Q + "#\u00e9");
+      return e[prop || attr];
+    });
+    const a = doc.createElement("a");
+    for (const url of ["?\u00e9", "?\ud800", "/x?a=b&c=%E9", "?q=\u00a5\\\u203e~", "#\u00e9?\u00e9", "//h.example/?\u00e9", "https://h.example/?\u00e9#?\u00e9", "ftp://h.example/?\u00e9", "ws://h.example/?\u00e9",
+      "wss://h.example/?\u00e9", "mailto:a@b?x=\u00e9", "data:text/plain,?\u00e9", "javascript:'?\u00e9'", "foo://h/?\u00e9", " \n?\u00e9\n\u00e9 "]) {
+      a.setAttribute("href", url);
+      add("a.href " + ascii(url), () => a.href);
+    }
+    a.setAttribute("href", "/p?\u00e9#h");
+    add("a.search", () => a.search);
+    a.search = "?\u00e9\u3042";
+    add("a.search set", () => a.getAttribute("href"));
+    a.setAttribute("href", "/p?\u00e9");
+    a.hash = "z";
+    add("a.hash set", () => a.getAttribute("href"));
+    add("new URL", () => new win.URL("http://h.example/?" + Q).href);
+    add("new URL base", () => new win.URL("", "http://h.example/?\u00e9").search);
+    add("URL.search", () => { const u = new win.URL("http://h.example/"); u.search = "\u00e9"; return u.href + " " + [...u.searchParams]; });
+    add("Request", () => new win.Request("/r?\u00e9").url);
+    add("history", () => { win.history.replaceState(null, "", "/h?\u00e9"); return win.location.search + " " + doc.URL; });
+    add("history utf-8", () => { win.history.pushState(null, "", new win.URL("/h?\u00e9", win.location.href)); return win.location.href; });
+    add("baseURI", () => { doc.head.insertAdjacentHTML("beforeend", "<base href='/dir/?\u00e9'>"); a.setAttribute("href", ""); return doc.baseURI + " " + a.href; });
+    doc.querySelector("base").remove();
+    add("createHTMLDocument", () => {
+      const d = doc.implementation.createHTMLDocument(""), e = d.createElement("a");
+      e.setAttribute("href", "http://h.example/?\u00e9");
+      return d.characterSet + " " + e.search;
+    });
+    add("DOMParser", () => {
+      const e = new win.DOMParser().parseFromString("<a href='http://h.example/?\u00e9'>", "text/html").querySelector("a");
+      return e.ownerDocument.characterSet + " " + e.search;
+    });
+    return out.map(([k, v]) => label + " " + k + ": " + v);
+  }
+
+  // what the server is asked for: each way to load `url`, whose id says which
+  async function loads(win, label) {
+    const doc = win.document, ids = [];
+    const url = (what, more = "") => { const id = run + n++; ids.push([what, id]); return "/h?rq=1&id=" + id + more + "&q=" + Q; };
+    const add = (tag, attrs) => { const e = doc.createElement(tag); for (const k in attrs) e.setAttribute(k, attrs[k]); (tag === "link" ? doc.head : doc.body).append(e); return e; };
+    const js = "&type=text/javascript&body=1", css = "&type=text/css&body=p%7B%7D", html = "&type=text/html&body=x";
+    add("img", { src: url("img") });
+    add("script", { src: url("script", js) });
+    add("script", { src: url("module script", js), type: "module" });
+    add("link", { rel: "stylesheet", href: url("link", css) });
+    add("link", { rel: "preload", as: "style", href: url("preload", css) });
+    add("iframe", { src: url("iframe", html) });
+    const x = new win.XMLHttpRequest();
+    x.open("GET", url("XMLHttpRequest"));
+    x.send();
+    win.fetch(url("fetch"));
+    win.fetch(new win.Request(url("fetch Request")));
+    win.navigator.sendBeacon(url("sendBeacon"));
+    new win.Worker(url("Worker", "&type=text/javascript&body=" + encodeURIComponent(`importScripts("${url("importScripts", js)}"); fetch("${url("fetch in a worker")}");
+      const x = new XMLHttpRequest(); x.open("GET", "${url("XMLHttpRequest in a worker")}"); x.send();`)));
+    new win.Image().src = url("Image");
+    await wait(2500);
+    const seen = await (await fetch("/log")).json();
+    return ids.map(([what, id]) => label + " " + what + ": " + (seen.filter(s => s.id === id).map(s => ascii(s.query.replace(/^.*&q=/, "")))[0] ?? "not asked"));
+  }
+
+  // navigations of a frame of the document: what the frame's new document was asked for
+  async function navigations(win, label) {
+    const doc = win.document, out = [];
+    const into = async (what, go) => {
+      const f = doc.createElement("iframe");
+      f.name = "nav" + n++;
+      doc.body.append(f);
+      const got = new Promise(r => { answers.set(f.name, r); setTimeout(() => r("nothing"), 4000); });
+      go(f, "/frame?q=" + Q + "#\u00e9");
+      out.push(label + " " + what + ": " + ascii(await got));
+      f.remove();
+    };
+    const link = (tag, f, url) => {
+      const e = tag === "svg" ? doc.createElementNS("http://www.w3.org/2000/svg", "a") : doc.createElement(tag);
+      e.setAttribute("href", url);
+      e.setAttribute("target", f.name);
+      doc.body.append(e);
+      e.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, view: win }));
+    };
+    await into("a click", (f, url) => link("a", f, url));
+    await into("area click", (f, url) => link("area", f, url));
+    await into("frame src", (f, url) => { f.src = url; });
+    const own = async (what, go) => {
+      const w = await frameOf(label);
+      w.name = "own" + n++;
+      const got = new Promise(r => { answers.set(w.name, r); setTimeout(() => r("nothing"), 4000); });
+      const s = w.document.createElement("script");
+      s.textContent = go;
+      w.document.body.append(s);
+      out.push(label + " " + what + ": " + ascii(await got));
+    };
+    // a frame's location set by the document around it: its base URL and encoding, not the frame's
+    for (const [what, set] of [["href", ".href = u"], ["location", " = u"], ["assign", ".assign(u)"], ["replace", ".replace(u)"]])
+      await own("a frame's location, " + what, `const u = ${JSON.stringify("frame?q=" + Q)}, f = document.createElement("iframe");
+        f.name = name; f.src = "/doc/character-sets-bom-child.html";
+        f.onload = () => { f.onload = null; f.contentWindow.location${set}; }; document.body.append(f);`);
+    const url = JSON.stringify("/frame?q=" + Q);
+    await own("location.href", `location.href = ${url}`);
+    await own("location", `location = ${url}`);
+    await own("location.assign", `location.assign(${url})`);
+    await own("location.replace", `location.replace(${url})`);
+    await own("location.search", `history.replaceState(null, "", "/frame"); location.search = ${JSON.stringify("q=" + Q)}`);
+    return out;
+  }
+
+  // a document whose own markup has the bytes: what its parser loads
+  async function parsed(label, bytes) {
+    const ids = ["script", "link", "img", "iframe", "module"].map(k => [k, run + n++]), u = Object.fromEntries(ids);
+    const at = (k, more) => `/h?rq=1&id=${u[k]}${more}&q=${bytes}`;
+    await frameOf(label, `<!doctype html><link rel=stylesheet href="${at("link", "&type=text/css&body=p%7B%7D")}"><script src="${at("script", "&type=text/javascript&body=1")}"><\/script>` +
+      `<script type=module src="${at("module", "&type=text/javascript&body=1")}"><\/script><img src="${at("img", "")}"><iframe src="${at("iframe", "&type=text/html&body=x")}"></iframe>`);
+    await wait(500);
+    const seen = await (await fetch("/log")).json();
+    return ids.map(([k, id]) => label + " parsed " + k + ": " + (seen.filter(s => s.id === id).map(s => ascii(s.query.replace(/^.*&q=/, "")))[0] ?? "not asked"));
+  }
+
+  const jobs = [];
+  for (const label of ["utf-8", "windows-1252", "windows-1251", "shift_jis", "utf-16le"]) jobs.push((async () => {
+    const blank = label === "utf-16le" ? "<\0p\0>\0x\0" : undefined;
+    const got = reads(await frameOf(label, blank), label);
+    got.push(...await loads(await frameOf(label, blank), label));
+    if (label !== "utf-16le") got.push(...await navigations(await frameOf(label, blank), label));
+    return got;
+  })());
+  jobs.push(parsed("windows-1252", "\xe9\x80"), parsed("shift_jis", "\x82\xa0"), parsed("utf-8", "\xc3\xa9"));
+  for (const j of jobs) log.push(...await j.catch(e => ["FAILED " + e + " " + e.stack]));
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

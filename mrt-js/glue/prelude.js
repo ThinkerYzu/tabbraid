@@ -3256,7 +3256,7 @@
       result = callPage(__mrtModuleScript, undefined, [global.__mrt.baseURL(), global.__mrt.scriptText ? global.__mrt.scriptText(el) : el.textContent]);
     } else {
       // an empty or unparsable src: the error event, nothing fetched
-      const url = src.trim() === "" ? null : global.__mrt.resolveURL(src, global.__mrt.baseURL());
+      const url = src.trim() === "" ? null : global.__mrt.resolveURL(global.__mrt.documentSpec(src), global.__mrt.baseURL());
       result = url === null ? 1 : callPage(__mrtModuleScript, undefined, [url, null]);
     }
     if (result === 1) el.dispatchEvent(trustEvent(new Event("error")));
@@ -3445,7 +3445,7 @@
     if (nav.kind !== "url") return { load: "now", reason: "eager", fallback: nav.kind };
     const eager = isEagerFrame(el);
     let url;
-    try { url = new URL(nav.url, frameStates.get(el)?.base || frameBaseURL()).href; } catch (e) { return { load: "now", reason: "eager", fallback: eager ? "loading-eager" : "bad-url" }; }
+    try { url = frameURL(nav.url, frameStates.get(el)?.base); } catch (e) { return { load: "now", reason: "eager", fallback: eager ? "loading-eager" : "bad-url" }; }
     const match = adRule(url);
     const http = /^https?:/i.test(url);
     const inherited = !match.rule && global.__mrt.frameAdProvenance && http ? inheritedAdRule() : null;
@@ -3546,7 +3546,7 @@
       const html = nav.kind === "srcdoc" ? nav.html : null;
       let url = nav.url;
       if (nav.kind === "url") {
-        try { url = new URL(url, base || frameBaseURL()).href; } catch (e) {}
+        try { url = frameURL(url, base); } catch (e) {}
         // (what frameHiddenHold may hold: this navigation of the attributes, no other of the frame)
         const state = frameStates.get(el);
         if (state) state.attrURL = url;
@@ -3713,6 +3713,8 @@
   // the base URL of this window's document, which its frames' src resolve against (bridge.js's
   // documentBase: its first <base href>, else its URL)
   const frameBaseURL = () => (global.__mrt.documentBase ? global.__mrt.documentBase() : global.document.URL);
+  // a frame's src against `base`, else that URL, its query in the document's encoding
+  const frameURL = (src, base) => new URL(global.__mrt.documentSpec(src, base || frameBaseURL()), base || frameBaseURL()).href;
   // The one scheduling point for a frame element's attribute navigations (see above).
   function scheduleFrameNavigation(el, trigger) {
     let state = frameStates.get(el);
@@ -4194,6 +4196,8 @@
       try { return normalize(resolve(spec, base)); } catch (e) { return null; }
     },
     baseURL: () => documentBaseURL,
+    // a URL string with its query in the document's encoding (bridge.js's)
+    documentSpec: spec => spec,
     // a module's source: {url, text} or null (a data: URL only; bridge.js fetches the others)
     fetchModule(url, moduleType) {
       const d = url.startsWith("data:") ? readDataURL(url) : null;

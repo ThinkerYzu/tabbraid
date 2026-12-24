@@ -532,6 +532,29 @@
   const USERINFO_SET = /[\u0000-\u0020"#<>?`{}\/:;=@[\\\]^|\u007f-\uffff]/;
   const encodeUserinfo = v => arrayFrom(v, c => (USERINFO_SET.test(c) ? encodeURIComponent(c.isWellFormed() ? c : "\ufffd") : c)).join("");
   const SPECIAL_DEFAULT_PORTS = { "http:": 80, "https:": 443, "ws:": 80, "wss:": 443, "ftp:": 21 };
+  // Strings in an encoding (mrt_js.cpp's Global_mrtEncode)
+  const encodeNative = global.__mrtEncode;
+  delete global.__mrtEncode;
+  // `query`, a "?" and what follows it in a URL of `scheme`, percent-encoded in the encoding named
+  // `charset`: UTF-8 whatever it is for ws: and wss:, as in NS_NewURI. An ASCII query and a scheme
+  // that is not special: as written.
+  const NOT_ASCII = /[^\u0000-\u007f]/;
+  const encodeQuery = (query, scheme, charset) => (!NOT_ASCII.test(query) || !(scheme === "file:" || scheme in SPECIAL_DEFAULT_PORTS) ? query
+    : encodeNative(2, scheme === "ws:" || scheme === "wss:" ? "UTF-8" : charset, query.toWellFormed()));
+  // The URL string `spec`, to be resolved against `base`, with its query percent-encoded in the
+  // encoding `charset()` names (GAPS B482). The rest is as written.
+  const SCHEME = /^[\u0000-\u0020]*([a-zA-Z][a-zA-Z0-9+.-]*:)/;
+  function encodeSpec(spec, base, charset) {
+    spec = String(spec);
+    if (!NOT_ASCII.test(spec)) return spec;
+    const hash = spec.indexOf("#"), end = hash < 0 ? spec.length : hash, start = spec.indexOf("?");
+    if (start < 0 || start > end) return spec;
+    const scheme = SCHEME.exec(spec) || SCHEME.exec(base);
+    if (scheme === null) return spec;
+    // (the URL parser drops the spaces at a URL's end)
+    const query = hash < 0 ? spec.slice(start).replace(/[\u0000-\u0020]+$/, "") : spec.slice(start, end);
+    return spec.slice(0, start) + encodeQuery(query, scheme[1].toLowerCase(), charset()) + spec.slice(end);
+  }
   class URL {
     constructor(input, base = undefined) {
       brand(this, URL);
@@ -556,7 +579,7 @@
       this.port = this.port || "";
       this._user = this._user || "";
       this._path = this.hostname ? removeDots(this._path || "/") : this._path;
-      this._search = this._search && this._search !== "?" ? this._search : "";
+      this._search = this._search && this._search !== "?" ? encodeQuery(this._search, this.protocol, "UTF-8") : "";
       this.hash = this._hash || "";
     }
     get host() { return this.hostname + (this.port ? ":" + this.port : ""); }
@@ -579,7 +602,7 @@
       this._hash = "#" + arrayFrom(fragment, c => /[\u0000-\u0020"<>`\u007f-\uffff]/.test(c) || c.codePointAt(0) > 0xffff ? encodeURIComponent(c) : c).join("");
     }
     get search() { return this._search; }
-    set search(s) { s = String(s); this._search = s && s !== "?" ? (s.startsWith("?") ? s : "?" + s) : ""; delete this._params; }
+    set search(s) { s = String(s); this._search = s && s !== "?" ? encodeQuery(s.startsWith("?") ? s : "?" + s, this.protocol, "UTF-8") : ""; delete this._params; }
     get searchParams() {
       if (!this._params) { this._params = new URLSearchParams(this._search); this._params._url = this; }
       return this._params;
@@ -661,13 +684,21 @@
   // The object is a Location (an illegal constructor whose prototype holds nothing else) and its
   // members are its own, as Location.webidl's [LegacyUnforgeable] makes them (made non-configurable
   // at the end of this file, once named; GAPS B289).
+  //
+  // A URL given to href, assign() or replace() is resolved for the calling window's document, with its
+  // base URL and encoding (LocationBase::SetHref's source and entry documents), so these members are
+  // native functions that know their caller (__mrtWithIncumbent).
+  const locationNavigate = (caller, u, opts) => {
+    let source = null;
+    try { if (caller && caller !== global && caller.__mrt) source = caller.__mrt.navigationSource(); } catch (e) {}
+    navigateTo(String(u), source ? { ...opts, source } : opts);
+  };
   const withPart = (part, v) => { const u = new URL(pageURL.href); u[part] = String(v); return u.href; };
   const Location = { Location: function () { throw new TypeError("Illegal constructor."); } }.Location;
   defineOwn(Location.prototype, Symbol.toStringTag, { value: "Location", configurable: true });
   if (!isWorker) define(global, "Location", Location);
   const location = brand(objectSetPrototypeOf({
     get href() { return pageURL.href; },
-    set href(v) { navigateTo(String(v), { location: true }); },
     get origin() { return pageURL.origin; },
     get protocol() { return pageURL.protocol; },
     set protocol(v) { navigateTo(withPart("protocol", v), { location: true }); },
@@ -684,17 +715,24 @@
     get hash() { return pageURL.hash; },
     // (Location::SetHash: a fragment navigation, also to the same fragment)
     set hash(h) { h = String(h); navigateTo(pageURL.href.replace(/#.*$/s, "") + "#" + (h.startsWith("#") ? h.slice(1) : h), { location: true }); },
-    assign(u) { navigateTo(String(u), { location: true }); },
-    replace(u) { navigateTo(String(u), { replace: true }); },
+    assign: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { location: true }), "assign", 1),
+    replace: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { replace: true }), "replace", 1),
     reload() { navigateTo(pageURL.href, { replace: true, reload: true }); },
     toString() { return pageURL.href; },
   }, Location.prototype));
+  if (!isWorker) defineOwn(location, "href", { ...objectGetOwnPropertyDescriptor(location, "href"),
+    set: __mrtWithIncumbent((caller, v) => locationNavigate(caller, v, { location: true }), "set href", 1) });
   defineOwn(location, "valueOf", { value: Object.prototype.valueOf, writable: true, enumerable: false, configurable: true });
   defineOwn(location, Symbol.toPrimitive, { value: undefined, writable: false, enumerable: false, configurable: false });
-  getter(global, "location", () => location, v => location.assign(v));
+  // (`caller`: from guardGlobal's setter)
+  getter(global, "location", () => location, (v, caller) => locationNavigate(caller, v, { location: true }));
   // a document without a browsing context (createHTMLDocument's, DOMParser's) has no location
   if (!isWorker) getter(Document.prototype, "location", function () { return this === global.document ? location : null; },
-    function (v) { if (this === global.document) location.assign(v); });
+    __mrtWithIncumbent(function (caller, v) {
+      // (guardInterface leaves a native function as it is, so the receiver is checked here)
+      if (!implementsInterface(this, "Document")) throw new TypeError("'set location' called on an object that does not implement interface Document.");
+      if (this === global.document) locationNavigate(caller, v, { location: true });
+    }, "set location", 1));
   // a document createHTMLDocument, createDocument or new Document() made is at about:blank
   // (DOC_ABOUT_BLANK, 32), one made from the page (DOMParser's, XHR's) at the page's URL
   const documentURL = doc => (__mrtNodeFlags(doc) & 32 ? "about:blank" : pageURL.href);
@@ -824,7 +862,7 @@
     if (form) headers.set("content-type", form.contentType);
     else setBlobContentType(headers, data);
     try {
-      const r = forward(resolve(url, pageURL.href), "POST", headers, body, undefined, { async: true, noBody: true });
+      const r = forward(resolveInDocument(url, pageURL.href), "POST", headers, body, undefined, { async: true, noBody: true });
       if (r && r.job) receiveResponse(r).catch(() => {});
       return true;
     } catch (e) { return false; }
@@ -1621,7 +1659,7 @@
       const inputReq = input instanceof Request ? input.#request : null;
       const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
       this.#request = {
-        url: inputReq ? inputReq.url : resolve(input, requestBaseURL()),
+        url: inputReq ? inputReq.url : resolve(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL()),
         method: (init.method || (inputReq ? inputReq.method : "GET")).toUpperCase(),
         headers: new Headers(init.headers || (inputReq ? inputReq.headers : undefined)),
         body: init.body !== undefined ? bufferChecks(init.body, "Request constructor: 'body' member of RequestInit") : inputReq ? inputReq.body : null,
@@ -1998,7 +2036,7 @@
     open(method, url, async = true) {
       this._fetchGeneration = null;
       this._method = String(method).toUpperCase();
-      this._url = resolve(url, requestBaseURL());
+      this._url = resolveInDocument(url, requestBaseURL());
       this._blobLive = isBlobURL(this._url) && __mrtBlobURL(3, this._url);
       this._async = async !== false;
       this.readyState = 1;
@@ -2638,11 +2676,13 @@
   // (with the element's referrerpolicy: ScriptLoader takes an invalid one as the document's)
   const scriptRequest = (el, name, read = readAttribute) =>
     ({ url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: read(el, "referrerpolicy") || "" });
+  // (SVGScriptElement::FreezeExecutionAttrs gives no encoding)
+  const scriptURLOf = (el, src) => (isHTMLElement(el) ? resolveInDocument(src) : resolve(encodeSpec(src, documentBase(), () => "UTF-8"), documentBase()));
   // (`parsed`: a script the parser reached, whose fetch the preload scan may have started)
   function fetchScriptSource(el, parsed = false) {
     const src = readAttribute(el, "src");
     if (src === null) return null;
-    const name = resolve(src, documentBase());
+    const name = scriptURLOf(el, src);
     const request = scriptRequest(el, name);
     let r = parsed ? takeParsedPrefetch(request) : undefined;
     if (r === undefined) {
@@ -2663,7 +2703,7 @@
     if (!env.fetchAsync) return false;
     const src = readAttribute(el, "src");
     if (src === null) return false;
-    const name = resolve(src, documentBase());
+    const name = scriptURLOf(el, src);
     let job = null;
     try { job = bridge("fetch", { ...scriptRequest(el, name), call: "start" }); } catch (e) { job = null; }
     if (!(job && job.job)) return false;
@@ -2862,8 +2902,8 @@
 
   const URL_ATTRS = ["src", "href", "action", "poster", "data"];
   // A resolved URL's path, query and fragment with every non-ASCII code point percent-encoded as
-  // UTF-8, as the URL Standard's serializer gives them (the document's encoding is UTF-8 for every
-  // document here, so the query's too): "http://example.org/?ä" is "http://example.org/?%C3%A4"
+  // UTF-8, as the URL Standard's serializer gives them: "http://example.org/ä" is
+  // "http://example.org/%C3%A4". (The query of a special scheme's URL is encoded before: documentSpec.)
   const URL_PREFIX = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?:\/\/[^\/?#]*)?/;
   const encodeNonASCII = url => {
     if (!/[^\u0000-\u007f]/.test(url)) return url;
@@ -2876,7 +2916,7 @@
   // given the element: one in another document, createHTMLDocument's or DOMParser's, resolves
   // against the window's document's base too, where Firefox uses that document's URL: GAPS B404.)
   global.__mrt.reflectURL = (v, encode) => {
-    try { const r = resolve(v, documentBase()); return encode ? encodeNonASCII(r) : r; } catch (e) { return v; }
+    try { const r = resolveInDocument(v); return encode ? encodeNonASCII(r) : r; } catch (e) { return v; }
   };
   if (!isWorker) for (const name of URL_ATTRS) reflectAs(name, ["url", name, "true"]);
   const STRING_ATTRS = { type: "type", rel: "rel", charset: "charset", crossOrigin: "crossorigin", integrity: "integrity",
@@ -3637,11 +3677,11 @@
         def(name, part, function () {
           const href = readAttribute(this, "href");
           if (href === null) return "";
-          try { return new URL(href, nodeBase(this))[part]; } catch (e) { return ""; }
+          try { const base = nodeBase(this); return new URL(documentSpec(href, base, this.ownerDocument), base)[part]; } catch (e) { return ""; }
         }, function (v) {
           const href = readAttribute(this, "href");
           if (href === null) return;
-          try { const u = new URL(href, nodeBase(this)); u[part] = v; writeAttribute(this, "href", u.href); } catch (e) {}
+          try { const base = nodeBase(this), u = new URL(documentSpec(href, base, this.ownerDocument), base); u[part] = v; writeAttribute(this, "href", u.href); } catch (e) {}
         });
       }
       // @END html-text
@@ -3932,7 +3972,8 @@
   const piSheetURL = pi => {
     const href = piPseudoAttribute(pi.data, "href");
     if (href === null) return null;
-    try { return new URL(href, pi.ownerDocument.baseURI || pageURL.href).href; } catch (e) { return null; }
+    const base = pi.ownerDocument.baseURI || pageURL.href;
+    try { return new URL(documentSpec(href, base, pi.ownerDocument), base).href; } catch (e) { return null; }
   };
   class StyleSheet {
     constructor(token) { brand(this, StyleSheet); if (token !== internal) illegal(); }
@@ -4172,7 +4213,7 @@
     // (a PI's sheet loads without CORS and with the document's referrer policy: CORS_NONE)
     const pi = nodeTypeOf(el) === 7;
     if (pi) url = piSheetURL(el);
-    else try { url = new URL(read(el, "href"), base).href; } catch (e) { url = null; }
+    else try { url = new URL(resolveInDocument(read(el, "href"), base)).href; } catch (e) { url = null; }
     if (url === null) return { url, request: null };
     if (pi) return { url, request: { url, script: true, dest: "style", referrerPolicy: "" } };
     // without CORS, as browsers load stylesheets (Loader::LoadSheet: no-cors unless the link has a
@@ -4260,7 +4301,7 @@
     const as = preloadDestination(el);
     if (as === null) return;
     let url;
-    try { url = new URL(readAttribute(el, "href"), documentBase()).href; } catch (e) { return; }
+    try { url = new URL(resolveInDocument(readAttribute(el, "href"))).href; } catch (e) { return; }
     const unblock = blockOnload("preload " + url);
     const { r, failed } = fetchPreload(el, as, url);
     if (r && r.pending) { unblock(); return; }
@@ -4325,7 +4366,7 @@
     for (const { tag, attrs } of list) {
       let request = null;
       if (tag === "base") {
-        if (base === null) try { base = new URL(resolve(readScanned(attrs, "href"), fallback)).href; } catch (e) { base = fallback; }
+        if (base === null) try { base = new URL(resolveInDocument(readScanned(attrs, "href"), fallback)).href; } catch (e) { base = fallback; }
         continue;
       }
       if (tag === "script") {
@@ -4333,7 +4374,7 @@
         const type = (readScanned(attrs, "type") || "").trim().toLowerCase();
         if (type === "module" || !CLASSIC.has(type) || readScanned(attrs, "nomodule") !== null) continue;
         let name;
-        try { name = resolve(readScanned(attrs, "src"), base ?? fallback); } catch (e) { continue; }
+        try { name = resolveInDocument(readScanned(attrs, "src"), base ?? fallback); } catch (e) { continue; }
         request = scriptRequest(attrs, name, readScanned);
       } else {
         if (!linkLoadsSheet(attrs, readScanned)) continue;
@@ -9079,7 +9120,7 @@
   const cloneState = state => (state === undefined || state === null ? null : global.structuredClone(state));
   const setEntry = (entry, state, u) => {
     const clone = cloneState(state);
-    const url = u != null ? new URL(resolve(u, pageURL.href)) : pageURL;
+    const url = u != null ? new URL(resolveInDocument(u, pageURL.href)) : pageURL;
     // Gecko's nsDocShell::UpdateURLAndHistory refuses another origin's URL
     if (url.origin !== pageURL.origin) throw new DOMException(`Cannot use '${url.href}' as a URL from '${pageURL.href}'.`, "SecurityError");
     entry.state = clone;
@@ -9217,7 +9258,7 @@
     if (documentBaseKept && documentBaseKept.generation === generation && documentBaseKept.page === page) return documentBaseKept.href;
     let href = page;
     const base = global.document && global.document.querySelector("base[href]");
-    if (base) { try { href = new URL(resolve(readAttribute(base, "href"), page)).href; } catch (e) {} }
+    if (base) { try { href = new URL(resolveInDocument(readAttribute(base, "href"), page)).href; } catch (e) {} }
     documentBaseKept = { generation, page, href };
     return href;
   }
@@ -9230,6 +9271,15 @@
   };
   // (prelude.js resolves a frame's src against it)
   global.__mrt.documentBase = documentBase;
+  // A URL string of the document `doc`, or resolved for it, with its query in the document's encoding
+  // (NS_NewURI with GetDocumentCharacterSet, as nsContentUtils::NewURIWithDocumentCharset; GAPS B482):
+  // for elements' URLs, navigations, history, XMLHttpRequest, beacons and workers. fetch, new URL,
+  // CSS, imports, an SVG script and everything in a worker use UTF-8, as in Firefox.
+  function documentSpec(spec, base = documentBase(), doc = global.document) {
+    return encodeSpec(spec, base, () => (isWorker || !doc ? "UTF-8" : documentEncoding(doc)));
+  }
+  const resolveInDocument = (spec, base = documentBase(), doc = global.document) => resolve(documentSpec(spec, base, doc), base);
+  global.__mrt.documentSpec = documentSpec;
   // Trusted Types' pre-navigation check of a javascript: URL in the window that starts the navigation
   // (nsDocShell::PerformTrustedTypesPreNavigationCheck, sink "Location href"): the URL, its script
   // converted by the default policy where the document requires Trusted objects, or null when an
@@ -9275,7 +9325,8 @@
   // bytes, in place of `body`), contentType, target, noReferrer,
   // referrerPolicy, user, link, location, activated, form} (link: from a hyperlink, whose bad URL is
   // ignored, not thrown; location: a Location member's, whose caller had user activation if
-  // `activated`, this window's own when it is not given; form: a form's submission)
+  // `activated`, this window's own when it is not given; form: a form's submission; source: the
+  // navigationSource() of the window whose document `u` is resolved for, when it is not this one)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
     // frame element loads (B427), its reload, and those of a frame its target names (B462); no
@@ -9283,7 +9334,7 @@
     const refuse = () => { report("console", "warn", ["navigation is not supported:", u]); };
     if (isWorker) return refuse();
     let url;
-    try { url = new URL(resolve(u, opts.base || documentBase())); }
+    try { url = new URL(opts.source ? resolve(opts.source.spec(u), opts.source.base) : resolveInDocument(u, opts.base)); }
     catch (e) {
       if (opts.link) return;
       throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError");
@@ -9449,7 +9500,7 @@
       if (/^\s*javascript:/i.test(url)) return;
       navigateTo(url, { referrer: String(referrer ?? ""), replace: !!replace, location: true, activated: !!activated });
     };
-    global.__mrt.navigationSource = () => ({ base: documentBase(), referrer: referrerURL(), origin: global.origin,
+    global.__mrt.navigationSource = () => ({ base: documentBase(), spec: documentSpec, referrer: referrerURL(), origin: global.origin,
       activated: navigation.input > 0 || clockNow() - navigation.activatedAt < 5000 });
     // (whether this window is its tab's top: not a frame's, here or as the root of a frame runtime)
     global.__mrt.isTopWindow = () => !isFrameWindow && !isFrameRuntime && rootFrameId === null;
@@ -10029,9 +10080,7 @@
     if (clickOutcome.has(event) && event.isTrusted !== true) activate(this == null ? global : this, event, false, true);
     return result;
   } }.dispatchEvent);
-  // The encoding a submission is made in and its strings' bytes (mrt_js.cpp's Global_mrtEncode; GAPS B469)
-  const encodeNative = global.__mrtEncode;
-  delete global.__mrtEncode;
+  // The encoding a submission is made in and its strings' bytes (encodeNative; GAPS B469)
   const characterSetOf = isWorker ? null : objectGetOwnPropertyDescriptor(Document.prototype, "characterSet").get;
   const documentEncoding = doc => encodeNative(0, reflectApply(characterSetOf, doc, [])) || "UTF-8";
   // HTMLFormElement::GetSubmitEncoding: the first encoding accept-charset names (its labels are parted
@@ -10232,10 +10281,8 @@
       target = base ? readAttribute(base, "target") : "";
     }
     let url;
-    try { url = new URL(resolve(action, documentBase())); } catch (e) { return; }
     // (the action's own query is in the document's encoding, whatever accept-charset says: GetActionURL)
-    const ownEncoding = documentEncoding(form.ownerDocument);
-    if (ownEncoding !== "UTF-8" && /^https?:$/.test(url.protocol)) url.search = encodeNative(2, ownEncoding, toUSVString(url.search));
+    try { url = new URL(resolveInDocument(action, documentBase(), form.ownerDocument)); } catch (e) { return; }
     if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
     // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
     const held = heldForms.get(form);
@@ -12253,7 +12300,7 @@
     if ((readAttribute(el, "loading") || "").toLowerCase() === "lazy") return undefined;
     const src = readAttribute(el, "src");
     if (src === null || src === "") return src;
-    try { return resolve(src, documentBase()); } catch (e) { return ""; }
+    try { return resolveInDocument(src); } catch (e) { return ""; }
   };
   // The image task (ImageLoadTask::Run, LoadSelectedImage). `force`: a src set by script, which loads
   // again even the URL it has (AfterMaybeChangeAttr); without it a src already loading or loaded stays
@@ -13764,7 +13811,7 @@
       if (/^\s*data:/i.test(value)) { if (held) this.drop(el); return value; }
       if (held && held.value === value && held.crossOrigin === crossOrigin && held.kind === kind) return held.url;
       let url;
-      try { url = new URL(value, document.baseURI).href; } catch (e) { return value; }
+      try { url = new URL(resolveInDocument(value)).href; } catch (e) { return value; }
       const req = { url, crossOrigin, kind, release: this.released.splice(0) };
       if (image) req.referrerPolicy = readAttribute(el, "referrerpolicy") || "";
       if (held && held.handle) req.release.push(held.handle);
@@ -13836,7 +13883,7 @@
   // candidate is that URL (as the copy resolves it, against mirrorBase, or as this document does)
   function imageFailed(el, url) {
     const src = readAttribute(el, "src"), srcset = readAttribute(el, "srcset");
-    const same = value => [document.baseURI, mirrorBase()].some(base => { try { return new URL(value, base).href === url; } catch (e) { return false; } });
+    const same = value => [document.baseURI, mirrorBase()].some(base => { try { return new URL(documentSpec(value, base), base).href === url; } catch (e) { return false; } });
     if (src !== null && /\S/.test(src) && same(src.trim())) return { src, srcset, url, at: null };
     const hit = srcsetURLs(srcset).find(([value]) => same(value));
     return hit ? { src, srcset, url, at: [hit[1], hit[2]] } : null;
@@ -13863,7 +13910,7 @@
   function styleFailed(el, url) {
     const href = readAttribute(el, "href");
     if (href === null || !/\S/.test(href)) return null;
-    const same = [document.baseURI, mirrorBase()].some(base => { try { return new URL(href.trim(), base).href === url; } catch (e) { return false; } });
+    const same = [document.baseURI, mirrorBase()].some(base => { try { return new URL(documentSpec(href.trim(), base), base).href === url; } catch (e) { return false; } });
     return same ? { href, url, version: "", data: null } : null;
   }
   // `text` (a sheet's CSS, as the site wrote it or as Stylo serializes it) with each relative URL
@@ -13923,9 +13970,25 @@
     }
     return r.data === null ? a : a.map(e => (e[0] === "href" ? [e[0], r.data] : e));
   }
+  // `a` with the queries of the URLs the copy loads in this document's encoding: the copy is a UTF-8
+  // document, whose browser would send them as UTF-8 (GAPS B482). A link's stays as written; this
+  // runtime follows it.
+  const LOADED_URL_ATTRS = new Set(["src", "srcset", "poster", "background", "data", "href", "xlink:href", "imagesrcset"]);
+  const encodedAttrs = (el, a) => {
+    if (!a.some(e => NOT_ASCII.test(e[1]) && LOADED_URL_ATTRS.has(e[0].toLowerCase())) || documentEncoding(document) === "UTF-8") return a;
+    if (el.localName === "a" || el.localName === "area") return a;
+    return a.map(e => {
+      const name = e[0].toLowerCase();
+      if (!LOADED_URL_ATTRS.has(name)) return e;
+      let value = e[1];
+      if (!name.endsWith("srcset")) value = documentSpec(value);
+      else for (const [u, start, end] of srcsetURLs(value).reverse()) value = value.slice(0, start) + documentSpec(u) + value.slice(end);
+      return [e[0], value, ...e.slice(2)];
+    });
+  };
   // an element's attributes as the copy has them
   const mirrorAttrs = el => {
-    const a = mirrorOwnAttrs(el);
+    const a = encodedAttrs(el, mirrorOwnAttrs(el));
     return env.httpViewer && proxyMode() ? proxyAttrs(el, a) : a;
   };
   const mirrorOwnAttrs = el => {
@@ -16210,7 +16273,7 @@
     const mrt = caller && caller !== global && caller.__mrt && typeof caller.__mrt.navigationSource === "function" ? caller.__mrt : global.__mrt;
     const source = mrt.navigationSource();
     let url;
-    try { url = new URL(resolve(u, source.base)).href; }
+    try { url = new URL(resolve(source.spec(u), source.base)).href; }
     catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
     if (/^javascript:/i.test(url)) return null;
     if (toTop !== false && !source.activated && !sameSiteTopNavigation(toTop, source.origin, url)) {
@@ -16304,7 +16367,7 @@
     const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
     const navigate = u => {
       let url;
-      try { url = new URL(resolve(String(u), documentBase())).href; }
+      try { url = new URL(resolveInDocument(u)).href; }
       catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
       const reply = w.closed ? null : bridge("windowNavigate", { to: id, url, referrer: referrerURL() });
       if (reply && reply.refused) throw new DOMException("Property access denied.", "SecurityError");
@@ -16393,7 +16456,7 @@
     const on = k => tokens.has(k) && (["", "yes", "true"].includes(tokens.get(k)) || (parseInt(tokens.get(k), 10) || 0) !== 0);
     const noReferrer = on("noreferrer"), noopener = on("noopener") || noReferrer;
     let resolved;
-    try { resolved = new URL(resolve(href === "" ? "about:blank" : href, documentBase())); }
+    try { resolved = new URL(resolveInDocument(href === "" ? "about:blank" : href)); }
     catch (e) { throw new DOMException(`Window.open: '${href}' is not a valid URL.`, "SyntaxError"); }
     const t = rawTarget.toLowerCase();
     if (t === "_self" || t === "_top" || t === "_parent" || rawTarget === contextNames.byWindow.get(global)) {
@@ -17104,7 +17167,7 @@
       if (t !== undefined) type = ENUM(what, t, ["classic", "module"], "type", "WorkerType");
     }
     let resolved;
-    try { resolved = new URL(url, base).href; } catch (e) {
+    try { resolved = new URL(documentSpec(url, base), base).href; } catch (e) {
       throw new DOMException(`${what}: Failed to load worker script at "${url}"`, "SyntaxError");
     }
     return { resolved, name, type, credentials };
@@ -17396,7 +17459,7 @@
       // the URL against the document's base (WorkerPrivate::GetLoadInfo); a script of another origin
       // fails at load, not here
       let resolved;
-      try { resolved = new URL(url, document.baseURI).href; } catch (e) {
+      try { resolved = new URL(documentSpec(url, document.baseURI), document.baseURI).href; } catch (e) {
         throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
       }
       // SharedWorker.port and the worker's end of it, a MessageChannel's two ports (as Gecko's)
@@ -17970,7 +18033,7 @@
         __proto__: null,
         get: { [label]() { return reflectApply(unforgeable[key].get, self(this, label), []); } }[label],
         set: unforgeable[key].set === undefined ? undefined
-          : { [setLabel](v) { return reflectApply(unforgeable[key].set, self(this, setLabel), [v]); } }[setLabel],
+          : __mrtWithIncumbent(function (caller, v) { return reflectApply(unforgeable[key].set, self(this, setLabel), [v, caller]); }, setLabel, 1),
         enumerable: true,
         configurable: false,
       });
