@@ -1661,3 +1661,6 @@ bench/http-viewer/custom-states.js
 bench/http-viewer/closed-shadow.html
 bench/http-viewer/style-text.html
 bench/http-viewer/closed-shadow-child.html
+bench/http-viewer/custom-validity.html
+bench/http-viewer/custom-validity-child.html
+bench/http-viewer/custom-validity.js

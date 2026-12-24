@@ -927,6 +927,8 @@ function apply(batch) {
     }
     else if (kind === "d") { if (node.data !== arg) node.data = arg; }
     else if (kind === "ce") customChanged(id, node, arg);
+    // (an <object> is a placeholder here, without the method; it never matches :valid or :invalid)
+    else if (kind === "cv") node.setCustomValidity?.(arg);
     else if (kind === "r") shadow(node, arg);
     else if (kind === "adopted-root") mirrorAdoptedSheets(node, arg);
     else if (kind === "v") {

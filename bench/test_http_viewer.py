@@ -2187,6 +2187,8 @@ class Runtime(unittest.TestCase):
             page = "style-text.html"
         if self._testMethodName == "test_browser_custom_states":
             page = "custom-states.html"
+        if self._testMethodName == "test_browser_custom_validity":
+            page = "custom-validity.html"
         if self._testMethodName == "test_browser_controls_restored":
             page = "controls-restore.html"
         if self._testMethodName == "test_browser_canceled_scroll":
@@ -7616,6 +7618,94 @@ onmessage = e => {{
                 self.until(lambda: shown(step))
         except Exception:
             print("STEP", step, "want", want[step], "seen", seen[0]); raise
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_custom_validity(self):
+        # Task 28298 (B498): the errors a page gives native controls with setCustomValidity() match
+        # :invalid in the copy, with their messages, as in the page and as in the page opened in this
+        # Firefox: at first, after changes and in a new copy. The copy's own Firefox knows the error
+        # too, and must leave the submission, its invalid event included, to the page.
+        from marionette_driver.marionette import Marionette
+        from marionette_driver.keys import Keys
+        import firefox_exit
+
+        def logged():
+            return "".join(p.read_text() for p in sorted((self.root / "logs").glob("demo*.log")))
+
+        self.maxDiff = None
+        lister = (HERE / "http-viewer" / "custom-validity.js").read_text() + "return matched(document)"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+
+        def click(name):
+            browser.find_element("id", name).click()
+
+        def page(name):
+            """What the page itself said it matched at `name`, or None"""
+            found = re.findall(r"MATCHED " + name + r" (\{.*\})", logged())
+            return json.loads(found[-1]) if found else None
+
+        def ready():
+            browser.switch_to_frame()
+            if not browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"):
+                return False
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            return browser.execute_script('return window.frameElement.style.pointerEvents === "auto"')
+
+        def same(name):
+            self.until(lambda: page(name) and ready(), 20)
+            try:
+                self.until(lambda: browser.execute_script(lister) == page(name))
+            except AssertionError:
+                pass
+            self.assertEqual(browser.execute_script(lister), page(name), name)
+
+        def events():
+            return browser.execute_script('return document.getElementById("log").textContent').split()
+
+        def submits(settled):
+            """The events of a click at the submit button and of Enter, with an error and without"""
+            seen = []
+            for state in ("error", "clear"):
+                click(state)
+                for act in (lambda: click("submit"), lambda: browser.find_element("id", "field").send_keys(Keys.ENTER)):
+                    before = len(events())
+                    act()
+                    settled(before)
+                    seen.append(events()[before:])
+            return seen
+
+        def settled(before):
+            self.until(lambda: len(events()) > before)
+            time.sleep(0.3)  # (a second event would be one too many)
+
+        try:
+            browser.set_context("content")
+            # (what Firefox itself gives)
+            browser.navigate(f"http://localhost:{self.server.server_port}/custom-validity.html")
+            firefox = {"first": browser.execute_script(lister)}
+            for name, step in (("go", "changed"), ("message", "message")):
+                click(name)
+                firefox[step] = browser.execute_script(lister)
+            firefox["submits"] = submits(settled)
+            self.assertIn(":invalid", firefox["first"]["input"])
+            self.assertEqual(firefox["submits"], [["invalid"], ["invalid"], ["submit"], ["submit"]])
+
+            browser.navigate(self.viewer_url)
+            same("first")
+            self.assertEqual(page("first"), firefox["first"])
+            for name, step in (("go", "changed"), ("message", "message")):
+                click(name)
+                same(step)
+                self.assertEqual(page(step), firefox[step])
+            browser.navigate(self.viewer_url)
+            same("message")
+            self.assertEqual(submits(settled), firefox["submits"])
+        except Exception:
+            print("RUNTIME LOG", logged()[-4000:]); raise
         finally:
             firefox_exit.close(browser)
 

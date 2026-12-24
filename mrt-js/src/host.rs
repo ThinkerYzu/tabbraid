@@ -2747,6 +2747,10 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
         return;
     }
+    // (the viewer's copy is given a custom error's message, which can change while the bits do not)
+    if (h.dom.form_state(id) | bits) & mask & mrt_style::mrt_dom::FORM_CUSTOM_ERROR != 0 {
+        h.mirror_touch(id);
+    }
     if h.dom.form_state(id) & mask == bits & mask {
         return;
     }

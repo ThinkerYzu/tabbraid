@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><title>Errors of native controls</title>
+<style>body{margin:10px;font:14px sans-serif} :invalid{outline:3px solid red} :valid{color:rgb(0,100,0)} p button:focus{outline:none}</style>
+<!-- Task 28298 (B498): an error a page gives a native control with setCustomValidity() must show in the
+     viewer's copy. matched() lists what each element matches; the test runs it in the page, in the copy
+     and in this page opened in Firefox itself. #log has the invalid and submit events the page got. -->
+<form id="form"><fieldset id="set"><input id="input"><select id="select"><option>a<option>b</select>
+<textarea id="textarea"></textarea><input type="checkbox" id="check"></fieldset></form>
+<form id="fine"><input id="untouched"><button type="button" id="barred">barred</button><output id="output">output</output></form>
+<button id="button">button</button><input id="off" disabled><input id="required" required><input id="late">
+<div id="host"></div><div id="more"></div>
+<iframe id="frame" src="custom-validity-child.html" width="300" height="60"></iframe>
+<form id="sent"><input id="field" name="field"><input type="submit" id="submit" value="Send"></form>
+<p><button id="go">Change</button> <button id="message">Another message</button> <button id="error">Error</button> <button id="clear">No error</button></p>
+<pre id="log"></pre>
+<script src="custom-validity.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const say=name=>console.log('MATCHED '+name+' '+JSON.stringify(matched(document)));
+const log=text=>{$('log').textContent+=text+'\n';};
+$('host').attachShadow({mode:'open'}).innerHTML='<style>:invalid{outline:3px solid red}</style><input id="inner">';
+for(const id of ['input','select','textarea','check','button','barred','output','set','off'])$(id).setCustomValidity('error of '+id);
+$('required').setCustomValidity('both');
+$('host').shadowRoot.getElementById('inner').setCustomValidity('inner');
+$('go').onclick=()=>{
+ // set, cleared, and with other changes of the element
+ for(const id of ['input','select','textarea','check'])$(id).setCustomValidity('');
+ $('button').setCustomValidity('');$('required').setCustomValidity('');
+ $('untouched').setCustomValidity('now "wrong" <b>\né');$('untouched').setAttribute('data-x','1');
+ $('off').disabled=false;
+ $('host').shadowRoot.getElementById('inner').setCustomValidity('');
+ // new controls: one with an error before it is inserted, a copy of one, which has none, and one moved
+ const made=document.createElement('input');made.id='made';made.setCustomValidity('made');
+ const cloned=made.cloneNode();cloned.id='cloned';
+ $('late').setCustomValidity('moved');
+ $('more').append(made,cloned,$('late'));
+ $('frame').contentWindow.change();
+ say('changed');
+};
+// (only the message changes: no pseudo-class does)
+$('message').onclick=()=>{$('off').setCustomValidity('another message');say('message');};
+$('error').onclick=()=>$('field').setCustomValidity('not sent');
+$('clear').onclick=()=>$('field').setCustomValidity('');
+$('field').oninvalid=()=>log('invalid');
+$('sent').onsubmit=e=>{e.preventDefault();log('submit');};
+addEventListener('load',()=>say('first'));
+</script>

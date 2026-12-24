@@ -7334,8 +7334,9 @@
     };
     for (const iface of VALIDATION_IFACES) {
       lazyDefM(iface, "setCustomValidity", function (message) {
-        customValidity.set(this, String(message));
-        setFormState(this, FORM_CUSTOM_ERROR, String(message) !== "" ? FORM_CUSTOM_ERROR : 0);
+        const text = String(message);
+        customValidity.set(this, text);
+        setFormState(this, FORM_CUSTOM_ERROR, text !== "" ? FORM_CUSTOM_ERROR : 0);
       });
       lazyDef(iface, "validity", function () { return nativeValidity(this); });
       lazyDef(iface, "willValidate", function () { return willValidate(this); });
@@ -13934,6 +13935,8 @@
   //                                 its attributes and text give
   //   ["ce", id, data]              (HTTP viewer) a custom element's state, for the pseudo-classes that
   //                                 follow it (mirrorCustom), also in a new element's spec
+  //   ["cv", id, message]           (HTTP viewer) the error setCustomValidity() gave a form control, or
+  //                                 "" for none any more (mirrorValidity)
   //   ["f", id, spec or null]       (HTTP viewer) the document of a frame element now, or none
   //   ["fu", id, url]               (HTTP viewer) a frame document's base URL, changed since
   //   ["fadopted", id, text]        (HTTP viewer) a frame document's adopted sheets, as one <style>
@@ -14433,6 +14436,16 @@
     rec.ce = text;
     ops.push(["ce", rec.i, data]);
   }
+  // The error the page gave a native control with setCustomValidity(), so that :valid and :invalid
+  // match in the copy, on the control and on its form and fieldsets (B498, task 28298). The message
+  // goes too: Firefox shows it as the control's tooltip.
+  function mirrorValidity(el, rec, ops) {
+    if (!env.httpViewer) return;
+    const message = customValidity.get(el) || "";
+    if (message === (rec.cv || "")) return;
+    rec.cv = message;
+    ops.push(["cv", rec.i, message]);
+  }
   // the spec of a node the tab does not have, its subtree's ids given now; a node the tab has (one
   // the page moved into a new parent) is its id, moved there and walked for what changed, so the
   // tab keeps its copy (a <video>'s copy holds what the tab plays, task 753cc)
@@ -14475,6 +14488,7 @@
     }
     if (rec.e) ops.push(["s", i, sheetRules(node)]);
     if (isControl(node)) { rec.v = controlDefault(node); mirrorControl(node, rec, ops); mirror.controls.add(node); }
+    mirrorValidity(node, rec, ops);
     const root = shadowOf(node);
     if (root) spec.r = mirrorRoot(root, ops);
     return spec;
@@ -14523,6 +14537,7 @@
       mirrorSheet(node, rec, ops);
       if (rec.v !== undefined) { mirrorControl(node, rec, ops); mirror.controls.add(node); }
       if (rec.ce !== undefined) mirrorCustom(node, rec, ops);
+      mirrorValidity(node, rec, ops);
       if (rec.f !== undefined) mirror.frames.add(node);
       if (rec.f !== undefined) {
         // its document walked; a new one (the frame navigated) replaces the copy's
@@ -14587,6 +14602,7 @@
       const a = mirrorAttrs(node), text = jsonStringify(a);
       if (text !== rec.a) { rec.a = text; ops.push(["a", rec.i, a]); }
       if (rec.ce !== undefined) mirrorCustom(node, rec, ops);
+      mirrorValidity(node, rec, ops);
       // (a <source>'s src for the copy depends on its media element's crossorigin)
       if (env.httpViewer && isMedia(node)) {
         for (const k of mirrorKids(node)) if (k.nodeType === 1 && mirror.sent.has(k) && isMediaSource(k)) mirrorTouch(k, ops);
