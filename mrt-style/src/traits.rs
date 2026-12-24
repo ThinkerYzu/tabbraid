@@ -16,6 +16,7 @@ use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNod
 use style::properties::{ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock};
 use style::rule_tree::CascadeLevel;
 use style::selector_parser::{NonTSPseudoClass, PseudoElement, SelectorImpl};
+use style::servo::shadow_parts::ShadowParts;
 use style::servo_arc::{Arc, ArcBorrow};
 use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::layer_rule::LayerOrder;
@@ -344,16 +345,11 @@ impl Element for H<'_> {
     fn has_class(&self, name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         self.classes().any(|c| eq_text(case_sensitivity, c, name))
     }
-    // `exportparts="inner: outer, name"` (Gecko: Element::GetExportedParts): the inner name for an
+    // `exportparts="inner: outer, name"` (Gecko: ShadowParts::GetReverse): the inner name for an
     // outer one.
     fn imported_part(&self, name: &AtomIdent) -> Option<AtomIdent> {
-        let list = self.attr(&local_name!("exportparts"))?;
-        list.split(',').find_map(|entry| {
-            let mut it = entry.splitn(2, ':').map(str::trim);
-            let inner = it.next().filter(|s| !s.is_empty())?;
-            let outer = it.next().unwrap_or(inner);
-            (outer == &**name).then(|| AtomIdent::from(inner))
-        })
+        let parts = ShadowParts::parse(self.attr(&local_name!("exportparts"))?);
+        parts.imported_part(&name.0).map(|inner| AtomIdent::cast(inner).clone())
     }
     fn is_part(&self, name: &AtomIdent) -> bool {
         self.attr(&local_name!("part")).is_some_and(|p| p.split_ascii_whitespace().any(|n| n == &**name))
@@ -450,6 +446,19 @@ impl<'a> TElement for H<'a> {
     }
     fn exports_any_part(&self) -> bool {
         self.attr(&local_name!("exportparts")).is_some()
+    }
+    // The names Stylo collects the ::part() rules of the outer trees by (rule_collector.rs). Its
+    // defaults for these two give none.
+    fn each_part<F: FnMut(&AtomIdent)>(&self, mut callback: F) {
+        for name in self.attr(&local_name!("part")).unwrap_or("").split_ascii_whitespace() {
+            callback(&AtomIdent::from(name));
+        }
+    }
+    // Gecko: ShadowParts::Get
+    fn each_exported_part<F: FnMut(&AtomIdent)>(&self, name: &AtomIdent, callback: F) {
+        if let Some(list) = self.attr(&local_name!("exportparts")) {
+            ShadowParts::parse(list).for_each_exported_part(&name.0, callback);
+        }
     }
     fn id(&self) -> Option<&Atom> {
         self.t().id_atom(self.id)

@@ -455,14 +455,16 @@ impl RestyleRecorder {
     /// (presentational hints) restyle the element itself (Gecko: Element::AttributeChanged ->
     /// RestyleManager::AttributeChanged: RESTYLE_STYLE_ATTRIBUTE, and RESTYLE_SELF for a mapped
     /// attribute; here every attribute other than id and class counts as mapped, which restyles more
-    /// than Gecko, never less).
-    pub fn attribute_changed(&mut self, element: NodeId, name: &str) {
+    /// than Gecko, never less). `exportparts` on a shadow host restyles the host's subtree, where the
+    /// parts are (Gecko: AttributeChangeRequiresSubtreeRestyle).
+    pub fn attribute_changed(&mut self, dom: &Dom, element: NodeId, name: &str) {
         if !self.styled.contains(&element) {
             return;
         }
         match name {
             "id" | "class" => {}
             "style" => self.post_restyle_event(element, RestyleHint::RESTYLE_STYLE_ATTRIBUTE),
+            "exportparts" if dom.shadow_root(element) != NONE => self.post_restyle_event(element, RestyleHint::restyle_subtree()),
             _ => self.post_restyle_event(element, RestyleHint::RESTYLE_SELF),
         }
     }

@@ -246,6 +246,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
                 about:blank: the frame element's load and the frame's new document
   face-features  form-associated custom elements (GAPS B464): :state() and what it restyles, a label's click,
                 focus(), blur() and activeElement with a shadow root that delegates focus, ElementInternals.shadowRoot
+  part-rules    ::part() rules (GAPS B476): names, states and pseudo-elements, :host::part(), exportparts through
+                nested trees, the cascade's order, and restyles when a part, an export, a host or a sheet changes
   reaction-order  custom element reactions when innerHTML and its neighbours (outerHTML, insertAdjacentHTML,
                 setHTMLUnsafe, replaceChildren, textContent) replace custom elements (GAPS B465): the callbacks'
                 order, the tree each one sees, and the mutation records

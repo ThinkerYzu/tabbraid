@@ -2639,7 +2639,7 @@ extern "C" fn mrt_dom_set_attr(h: *mut c_void, id: u32, name: *const c_char, nam
         h.restyle(id, |r, d| r.attribute_will_change(d, id, name));
         h.dom.set_attribute(id, name, value);
         h.sheet_attribute_changed(id, name);
-        h.restyle(id, |r, _| r.attribute_changed(id, name));
+        h.restyle(id, |r, dom| r.attribute_changed(dom, id, name));
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
         h.attribute_written(name);
@@ -2656,7 +2656,7 @@ extern "C" fn mrt_dom_remove_attr(h: *mut c_void, id: u32, name: *const c_char, 
         h.restyle(id, |r, d| r.attribute_will_change(d, id, name));
         h.dom.remove_attribute(id, name);
         h.sheet_attribute_changed(id, name);
-        h.restyle(id, |r, _| r.attribute_changed(id, name));
+        h.restyle(id, |r, dom| r.attribute_changed(dom, id, name));
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
         h.attribute_written(name);
@@ -2913,7 +2913,7 @@ extern "C" fn mrt_dom_set_attr_ns(
         h.sheet_attribute_changed(id, local);
         h.frame_op(id, FrameOp::AttrChanged(id, local.to_string()));
     }
-    h.restyle(id, |r, _| r.attribute_changed(id, local));
+    h.restyle(id, |r, dom| r.attribute_changed(dom, id, local));
     h.mirror_touch(id);
     h.attribute_written(local);
     1
@@ -2940,7 +2940,7 @@ extern "C" fn mrt_dom_remove_attr_ns(h: *mut c_void, id: u32, ns: *const c_char,
         h.sheet_attribute_changed(id, local);
         h.frame_op(id, FrameOp::AttrChanged(id, local.to_string()));
     }
-    h.restyle(id, |r, _| r.attribute_changed(id, local));
+    h.restyle(id, |r, dom| r.attribute_changed(dom, id, local));
     h.mirror_touch(id);
     h.attribute_written(local);
     1

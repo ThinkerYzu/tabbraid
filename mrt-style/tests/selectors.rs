@@ -81,6 +81,9 @@ fn selectors_in_shadow_and_frame_documents() {
     assert_eq!(matches(&mut dom, inside, "#host", true), Some(NONE));
     let frame = dom.parse_frame_document("<!doctype html><html><body id=Frame><b id=Mixed class=Case></b></body></html>");
     let child = by_id(&dom, "Mixed");
+    // (::part() names a pseudo-element of the host, which the selector APIs never give: GAPS B476)
+    dom.set_attribute(inside, "part", "p");
+    assert_eq!(query(&mut dom, DOCUMENT, "#host::part(p)", 0), Some(vec![]));
     assert_eq!(query(&mut dom, frame, "body > #Mixed.Case", 1), Some(vec![child]));
     assert_eq!(query(&mut dom, frame, "#mixed", 0), Some(vec![]));
     assert_eq!(matches(&mut dom, child, "#Mixed.Case", false), Some(child));

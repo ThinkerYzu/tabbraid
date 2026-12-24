@@ -16,6 +16,7 @@ use crate::properties::longhands::display::computed_value::T as Display;
 use crate::properties::{ComputedValues, PropertyFlags};
 use crate::selector_parser::AttrValue as SelectorAttrValue;
 use crate::selector_parser::{PseudoElementCascadeType, SelectorParser};
+use crate::servo::shadow_parts::ShadowParts;
 use crate::values::{AtomIdent, AtomString};
 use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
 use cssparser::{
@@ -924,8 +925,12 @@ impl ElementSnapshot for ServoElementSnapshot {
             })
     }
 
-    fn imported_part(&self, _: &AtomIdent) -> Option<AtomIdent> {
-        None
+    // From the `exportparts` before the change, as Gecko's snapshot (mini runtime, GAPS B476).
+    fn imported_part(&self, name: &AtomIdent) -> Option<AtomIdent> {
+        let list = self.get_attr(&ns!(), &local_name!("exportparts"))?;
+        ShadowParts::parse(list)
+            .imported_part(&name.0)
+            .map(|inner| AtomIdent::cast(inner).clone())
     }
 
     fn has_class(&self, name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {

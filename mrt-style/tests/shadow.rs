@@ -88,3 +88,19 @@ fn adopted_sheets_match_firefox() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+// ::part() rules (GAPS B476): Firefox 162's colors for the same tree (bench/bridge-cases/part-rules.html
+// has the rest).
+#[test]
+fn part_rules_match_firefox() {
+    let html = r#"<!DOCTYPE html><style>#h::part(a){color:rgb(1,1,1)} #h::part(b){color:rgb(2,2,2)} #h::part(a c){color:rgb(3,3,3)} #h::part(in){color:rgb(4,4,4)} [part]{color:rgb(9,9,9)}</style>
+<div id=h><template shadowrootmode=open><style>:host::part(own){color:rgb(5,5,5)} #n::part(x){color:rgb(6,6,6)}</style><i id=pa part=a></i><i id=pb part="a b"></i><i id=pc part="c a"></i><i id=po part=own></i><i id=no></i><div id=n exportparts="x: in, y"><template shadowrootmode=open><i id=px part=x></i><i id=py part=y></i></template></div></template></div><i id=out part=a></i>"#;
+    let mut sd = StyleDom::new(Dom::parse(html), (800.0, 600.0));
+    sd.resolve();
+    let got: Vec<_> = ["pa", "pb", "pc", "po", "no", "px", "py", "out"]
+        .iter()
+        .map(|id| format!("{id} {}", sd.computed(by_id(&sd.tree.dom, id)).unwrap().get_inherited_text().clone_color().to_css_string()))
+        .collect();
+    let want = ["pa rgb(1, 1, 1)", "pb rgb(2, 2, 2)", "pc rgb(3, 3, 3)", "po rgb(5, 5, 5)", "no rgb(0, 0, 0)", "px rgb(4, 4, 4)", "py rgb(0, 0, 0)", "out rgb(9, 9, 9)"];
+    assert_eq!(got, want);
+}

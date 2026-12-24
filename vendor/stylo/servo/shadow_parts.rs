@@ -8,6 +8,12 @@ use crate::Atom;
 
 type Mapping<'a> = (&'a str, &'a str);
 
+/// The specification's "space characters" are HTML's white space, as in Gecko's ShadowParts.cpp
+/// (mini runtime, GAPS B476).
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
 #[derive(Clone, Debug, MallocSizeOf)]
 pub struct ShadowParts {
     // FIXME: Consider a smarter data structure for this.
@@ -25,13 +31,13 @@ pub fn parse_part_mapping(input: &str) -> Option<Mapping<'_>> {
     // NOTE: We don't need an explicit position, we just drop stuff from the input
 
     // Step 3. Collect a sequence of code points that are space characters
-    let input = input.trim_start_matches(|c| c == ' ');
+    let input = input.trim_start_matches(is_space);
 
     // Step 4. Collect a sequence of code points that are not space characters or U+003A COLON characters,
     // and let first token be the result.
     let space_or_colon_position = input
         .char_indices()
-        .find(|(_, c)| matches!(c, ' ' | ':'))
+        .find(|(_, c)| is_space(*c) || *c == ':')
         .map(|(index, _)| index)
         .unwrap_or(input.len());
     let (first_token, input) = input.split_at(space_or_colon_position);
@@ -42,7 +48,7 @@ pub fn parse_part_mapping(input: &str) -> Option<Mapping<'_>> {
     }
 
     // Step 6. Collect a sequence of code points that are space characters.
-    let input = input.trim_start_matches(|c| c == ' ');
+    let input = input.trim_start_matches(is_space);
 
     // Step 7. If the end of the input has been reached, return the tuple (first token, first token)
     if input.is_empty() {
@@ -56,13 +62,13 @@ pub fn parse_part_mapping(input: &str) -> Option<Mapping<'_>> {
     };
 
     // Step 10. Collect a sequence of code points that are space characters.
-    let input = input.trim_start_matches(|c| c == ' ');
+    let input = input.trim_start_matches(is_space);
 
     // Step 11. Collect a sequence of code points that are not space characters or U+003A COLON characters.
     // and let second token be the result.
     let space_or_colon_position = input
         .char_indices()
-        .find(|(_, c)| matches!(c, ' ' | ':'))
+        .find(|(_, c)| is_space(*c) || *c == ':')
         .map(|(index, _)| index)
         .unwrap_or(input.len());
     let (second_token, input) = input.split_at(space_or_colon_position);
@@ -73,7 +79,7 @@ pub fn parse_part_mapping(input: &str) -> Option<Mapping<'_>> {
     }
 
     // Step 13. Collect a sequence of code points that are space characters.
-    let input = input.trim_start_matches(|c| c == ' ');
+    let input = input.trim_start_matches(is_space);
 
     // Step 14. If position is not past the end of input then return error.
     if !input.is_empty() {
@@ -98,7 +104,7 @@ fn parse_mapping_list(input: &str) -> impl Iterator<Item = Mapping<'_>> {
     unparsed_mappings.filter_map(|unparsed_mapping| {
         // Step 4.1 If unparsed mapping is empty or contains only space characters,
         // continue to the next iteration of the loop.
-        if unparsed_mapping.chars().all(|c| c == ' ') {
+        if unparsed_mapping.chars().all(is_space) {
             return None;
         }
 
@@ -131,9 +137,12 @@ impl ShadowParts {
         }
     }
 
+    /// The inner part exported as `name`: the last one, as in Gecko, whose reverse map keeps one part
+    /// for each name (mini runtime, GAPS B476).
     pub fn imported_part(&self, name: &Atom) -> Option<&Atom> {
         self.mappings
             .iter()
+            .rev()
             .find(|(_, to)| to == name)
             .map(|(from, _)| from)
     }

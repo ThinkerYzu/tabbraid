@@ -566,6 +566,8 @@ impl Tree {
 
 /// `querySelector` (`max` 1) and `querySelectorAll` (`max` 0) below `root`, by Stylo's
 /// `dom_apis::query_selector`, which Firefox's `Servo_SelectorList_QueryFirst` and `QueryAll` call.
+/// Without the invalidation machinery, as nsINode::QuerySelector: that one follows `::part()` into
+/// shadow trees, and gave the page an element of a closed one.
 /// Only name atoms are prepared; attributes and tree links come directly from the arena.
 /// `None` when the selector does not parse.
 pub fn query_selector(dom: Dom, root: NodeId, selector: &str, max: usize) -> (Dom, Option<Vec<NodeId>>) {
@@ -580,11 +582,11 @@ pub fn query_selector(dom: Dom, root: NodeId, selector: &str, max: usize) -> (Do
             let root = tree.handle(root).as_node();
             if max == 1 {
                 let mut first: Option<H> = None;
-                dom_apis::query_selector::<H, QueryFirst>(root, &list, &mut first, MayUseInvalidation::Yes);
+                dom_apis::query_selector::<H, QueryFirst>(root, &list, &mut first, MayUseInvalidation::No);
                 Some(first.map(|e| e.id).into_iter().collect())
             } else {
                 let mut all = Default::default();
-                dom_apis::query_selector::<H, QueryAll>(root, &list, &mut all, MayUseInvalidation::Yes);
+                dom_apis::query_selector::<H, QueryAll>(root, &list, &mut all, MayUseInvalidation::No);
                 Some(all.iter().map(|e: &H| e.id).collect())
             }
         }

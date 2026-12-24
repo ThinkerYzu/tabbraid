@@ -1,0 +1,128 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>part-rules</title>
+<!-- B476 (task 79791): ::part() rules style the parts of a shadow tree. Logged lines are compared
+     with Firefox. -->
+<style id="sheet">
+  x-a { display: block; color: rgb(0, 0, 0) }
+  x-a::part(p) { color: rgb(1, 1, 1) }
+  #two::part(p) { color: rgb(2, 2, 2) }
+  x-a::part(p q) { background-color: rgb(3, 3, 3) }
+  x-a::part(P) { color: rgb(4, 4, 4) }
+  x-a:state(on)::part(p) { color: rgb(5, 5, 5) }
+  x-a.big::part(p) { width: 77px; display: block }
+  x-a::part(q)::before { content: "b"; color: rgb(6, 6, 6) }
+  x-a::part(field):disabled { color: rgb(7, 7, 7) }
+  x-a::part(p) b { color: rgb(9, 9, 9) }
+  x-a::part(strong) { color: rgb(10, 10, 10) }
+  x-a::part(weak) { color: rgb(11, 11, 11) !important }
+  x-a::part(styled) { color: rgb(12, 12, 12) }
+  .after x-a::part(p) { color: rgb(13, 13, 13) }
+  x-a:hover::part(p), nothing::part(p) { color: rgb(14, 14, 14) }
+  @media (min-width: 1px) { x-a::part(media) { color: rgb(15, 15, 15) } }
+  @layer low { x-a::part(layer) { color: rgb(16, 16, 16) } }
+  x-a + x-a::part(p) { letter-spacing: 3px }
+  [part] { color: rgb(17, 17, 17) }
+  x-o::part(out) { color: rgb(20, 20, 20) }
+  x-o::part(same) { color: rgb(21, 21, 21) }
+  x-o::part(p) { color: rgb(22, 22, 22) }
+  x-o.on::part(out) { color: rgb(23, 23, 23) }
+  x-o::part(one), x-o::part(another) { color: rgb(24, 24, 24) }
+  x-o::part(shared) { color: rgb(25, 25, 25) }
+  x-o::part(late) { color: rgb(26, 26, 26) }
+  x-o::part(both) { color: rgb(27, 27, 27) }
+</style>
+<x-a id="one"></x-a><x-a id="two"></x-a><div id="wrap"><x-a id="three"></x-a></div>
+<p id="light" part="p">light</p>
+<x-o id="outer"></x-o>
+<x-d id="decl"><template shadowrootmode="closed"><i part="p">x</i></template></x-d>
+<script>
+const out = window.__log = [];
+const log = s => out.push(s);
+const $ = id => document.getElementById(id);
+const A = `<style>
+    :host::part(own) { color: rgb(40, 40, 40) }
+    #p { color: rgb(41, 41, 41) } [part~=strong] { color: rgb(42, 42, 42) !important } #weak { color: rgb(43, 43, 43) !important }
+    :host(.big)::part(own) { color: rgb(44, 44, 44) }
+  </style><i id=p part=p>p<b id=child>c</b></i><i id=q part="q  p">q</i><i id=none>n</i><i id=other part=other>o</i><i id=caps part=P>P</i>
+  <input id=field part=field placeholder=x><input id=disabled part=field disabled>
+  <i id=own part=own>o</i><i id=strong part=strong>s</i><i id=weak part=weak>w</i><i id=styled part=styled style="color: rgb(45, 45, 45)">s</i>
+  <i id=media part=media>m</i><i id=layer part=layer>l</i>`;
+customElements.define("x-a", class extends HTMLElement {
+  constructor() { super(); this.i = this.attachInternals(); this.root = this.attachShadow({ mode: "closed" }); this.root.innerHTML = A; }
+});
+// x-o's tree has an x-n, whose tree has an x-m: parts are exported through one and two hosts
+const roots = {};
+const make = (name, html) => customElements.define(name, class extends HTMLElement {
+  constructor() { super(); roots[name] = this.root = this.attachShadow({ mode: "open" }); this.root.innerHTML = html; }
+});
+make("x-m", "<i id=deep part=deep>d</i>");
+make("x-n", `<style>x-m::part(deep) { background-color: rgb(50, 50, 50) }</style>
+  <i id=n1 part=in>1</i><i id=n2 part=same>2</i><i id=n3 part=p>3</i><i id=n4 part=multi>4</i><i id=n5 part=first>5</i><i id=n6 part=second>6</i><i id=n7 part="x y">7</i><i id=n8 part=space>8</i>
+  <x-m id=m exportparts="deep: up"></x-m>`);
+make("x-o", `<style>x-n::part(in) { color: rgb(51, 51, 51); background-color: rgb(52, 52, 52) } x-n::part(up) { color: rgb(53, 53, 53) }</style>
+  <x-n id=n exportparts="in: out, same, multi: one, multi:another, first: shared, second: shared, x: both, y z, :bad, bad:, space
+  :	late, up: late"></x-n>`);
+const css = (el, prop = "color", pseudo) => getComputedStyle(el, pseudo).getPropertyValue(prop);
+const colors = (what, root, ids) => log(`${what}: ${ids.map(id => `${id} ${css(root.getElementById(id))}`).join(" | ")}`);
+const own = ["p", "q", "none", "other", "caps", "child", "field", "disabled", "own", "strong", "weak", "styled", "media", "layer"];
+const one = $("one"), two = $("two"), three = $("three"), outer = $("outer");
+
+for (const host of [one, two, three]) colors(host.id, host.root, own);
+log(`light: ${css($("light"))}`);
+log(`two names: ${css(one.root.getElementById("p"), "background-color")} ${css(one.root.getElementById("q"), "background-color")}`);
+log(`::before: ${css(one.root.getElementById("q"), "color", "::before")} ${css(one.root.getElementById("q"), "content", "::before")} ${css(one.root.getElementById("p"), "content", "::before")}`);
+log(`siblings: ${[one, two, three].map(h => css(h.root.getElementById("p"), "letter-spacing")).join(" ")}`);
+const nested = ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"];
+const nest = what => { colors(what, roots["x-n"], nested); log(`  background: ${css(roots["x-n"].getElementById("n1"), "background-color")}; deep: ${css(roots["x-m"].getElementById("deep"))} ${css(roots["x-m"].getElementById("deep"), "background-color")}`); };
+nest("exported");
+
+// ---- changes ----
+const pAll = what => log(`${what}: ${[one, two, three].map(h => css(h.root.getElementById("p"))).join(" | ")}`);
+one.i.states.add("on"); pAll("state on");
+one.i.states.delete("on"); pAll("state off");
+$("wrap").className = "after"; pAll("ancestor's class");
+$("wrap").className = ""; pAll("and back");
+one.classList.add("big"); log(`host's class: ${one.root.getElementById("p").offsetWidth} ${css(one.root.getElementById("own"))}`);
+one.classList.remove("big"); log(`removed: ${one.root.getElementById("p").offsetWidth === 77} ${css(one.root.getElementById("own"))}`);
+one.id = "two2"; two.id = "x"; pAll("ids"); one.id = "one"; two.id = "two"; pAll("ids back");
+const none = one.root.getElementById("none");
+none.setAttribute("part", "p"); log(`part set: ${css(none)}`);
+none.part.add("q"); log(`part added: ${css(none, "background-color")} ${css(none, "content", "::before")}`);
+none.part.replace("p", "other"); log(`replaced: ${css(none)} ${css(none, "background-color")} ${css(none, "content", "::before")}`);
+none.part = "media"; log(`assigned: ${css(none)}`);
+none.removeAttribute("part"); log(`removed: ${css(none)} ${css(none, "content", "::before")}`);
+one.root.getElementById("field").disabled = true; log(`disabled: ${css(one.root.getElementById("field"))}`);
+one.root.getElementById("field").disabled = false; log(`enabled: ${css(one.root.getElementById("field"))}`);
+const added = document.createElement("i"); added.part = "p"; log(`detached: "${css(added)}"`);
+one.root.append(added); log(`inserted: ${css(added)}`);
+two.root.append(added); log(`moved: ${css(added)}`);
+document.body.append(added); log(`in the document: ${css(added)}`); added.remove();
+one.before(two); pAll("hosts swapped"); log(`siblings: ${[one, two].map(h => css(h.root.getElementById("p"), "letter-spacing")).join(" ")}`);
+
+const n = roots["x-o"].getElementById("n"), m = roots["x-n"].getElementById("m");
+outer.className = "on"; nest("outer's class");
+outer.className = ""; n.title = "t"; m.title = "t"; nest("class off, hosts' titles set");
+outer.className = "on"; n.setAttribute("exportparts", "in: out, up: out"); nest("class and exportparts");
+n.setAttribute("exportparts", "in: same, p"); nest("exportparts");
+n.removeAttribute("exportparts"); nest("no exportparts");
+m.removeAttribute("exportparts"); nest("no inner exportparts");
+m.setAttribute("exportparts", "deep"); n.setAttribute("exportparts", "deep: late"); nest("again");
+outer.setAttribute("exportparts", "in"); nest("outermost");
+
+const sheet = $("sheet").sheet;
+let at = sheet.insertRule("x-a::part(other) { color: rgb(60, 60, 60) }", sheet.cssRules.length);
+colors("rule inserted", one.root, ["other", "p"]);
+sheet.cssRules[at].style.color = "rgb(61, 61, 61)"; colors("rule changed", one.root, ["other"]);
+sheet.deleteRule(at); colors("rule deleted", one.root, ["other"]);
+const extra = document.createElement("style"); extra.textContent = "x-a::part(p) { color: rgb(62, 62, 62) }"; document.head.append(extra); pAll("sheet added");
+extra.remove(); pAll("sheet removed");
+const made = new CSSStyleSheet(); made.replaceSync("x-a::part(p) { color: rgb(63, 63, 63) }");
+document.adoptedStyleSheets = [made]; pAll("adopted"); document.adoptedStyleSheets = [];
+one.root.adoptedStyleSheets = [made]; pAll("adopted by the shadow root"); one.root.adoptedStyleSheets = [];
+
+// ---- the selector APIs match no pseudo-element ----
+log(`selector APIs: ${document.querySelector("x-a::part(p)")} ${one.matches("x-a::part(p)")} ${one.root.querySelectorAll("::part(p)").length}`);
+log(`supports: ${["x::part(a)", "x::part(a b)", "x::part()", "x::part(a,b)", "x::part(a)::before", "x::part(a):hover", "x::part(a):first-child", "x::part(a)::part(b)", "::slotted(a)::part(b)"].map(s => CSS.supports(`selector(${s})`)).join(" ")}`);
+log(`text: ${sheet.cssRules[3].cssText} / ${sheet.cssRules[1].selectorText}`);
+</script>

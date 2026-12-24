@@ -13,4 +13,5 @@ mod encoding_support;
 pub mod media_features;
 pub mod restyle_damage;
 pub mod selector_parser;
-mod shadow_parts;
+#[allow(missing_docs)]
+pub mod shadow_parts;

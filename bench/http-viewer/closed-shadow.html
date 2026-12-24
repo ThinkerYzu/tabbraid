@@ -1,5 +1,5 @@
 <!doctype html><meta charset="utf-8"><title>Closed shadow roots</title>
-<style>body{margin:10px;width:400px} iframe{border:0;display:block;width:200px;height:40px} b{display:block;width:30px;height:12px;background:rgb(200,0,0)} input{display:block;width:120px;height:24px;box-sizing:border-box}</style>
+<style>body{margin:10px;width:400px} iframe{border:0;display:block;width:200px;height:40px} b{display:block;width:30px;height:12px;background:rgb(200,0,0)} input{display:block;width:120px;height:24px;box-sizing:border-box} #made::part(pad){width:90px;height:15px;background:rgb(70,70,0)}</style>
 <div id="made"><b id="slotted" slot="s"></b><b id="unslotted"></b></div>
 <div id="parsed"><template shadowrootmode="closed"><style>div{width:60px;height:14px;background:rgb(0,120,0)}</style><div id="in-parsed"></div></template><b id="parsed-child"></b></div>
 <div id="late"><b id="late-child"></b></div>
@@ -11,7 +11,7 @@
 // Firefox's own and with the copy's.
 const $=id=>document.getElementById(id), roots=[], log=s=>console.log(s);
 function attach(host,html){const root=host.attachShadow({mode:'closed'});root.innerHTML=html;roots.push(root);return root;}
-const made=attach($('made'),'<style>:host{display:block;border-left:4px solid rgb(0,0,200)} p{margin:0;height:16px;width:80px;background:rgb(200,200,0)}</style><p id="para"></p><slot name="s"></slot><input id="field"><div id="host2"></div>');
+const made=attach($('made'),'<style>:host{display:block;border-left:4px solid rgb(0,0,200)} p{margin:0;height:16px;width:80px;background:rgb(200,200,0)}</style><p id="para"></p><slot name="s"></slot><input id="field"><div id="host2"></div><div id="styled" part="pad"></div>');
 const inner=attach(made.getElementById('host2'),'<style>div{width:70px;height:18px;background:rgb(120,0,120)}</style><div id="in-nested"></div>');
 const field=made.getElementById('field');
 field.addEventListener('focus',()=>log('FOCUS '+document.activeElement.id+' '+made.activeElement.id));

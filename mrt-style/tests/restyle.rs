@@ -25,7 +25,11 @@ fn color(sd: &StyleDom, id: NodeId) -> String {
 /// checks every connected element against a style build from scratch. Returns the number of
 /// elements whose style was computed again.
 fn check(body: &str, change: impl FnOnce(&mut Dom, &mut RestyleRecorder)) -> usize {
-    let mut sd = StyleDom::with_sheet_cache(Dom::parse(&page(body)), (800.0, 600.0), Default::default(), SheetCache::default());
+    check_dom(Dom::parse(&page(body)), change)
+}
+
+fn check_dom(dom: Dom, change: impl FnOnce(&mut Dom, &mut RestyleRecorder)) -> usize {
+    let mut sd = StyleDom::with_sheet_cache(dom, (800.0, 600.0), Default::default(), SheetCache::default());
     sd.resolve();
     let (flags, styled) = sd.restyle_state();
     let before: Vec<(NodeId, Option<*const ()>)> = (0..sd.tree.dom.nodes.len() as NodeId).map(|i| (i, sd.computed(i).map(|s| &*s as *const _ as *const ()))).collect();
@@ -53,7 +57,7 @@ fn a_class_change_restyles_through_the_snapshot() {
         let p = elements(dom, "p")[1];
         r.attribute_will_change(dom, p, "class");
         dom.set_attribute(p, "class", "on");
-        r.attribute_changed(p, "class");
+        r.attribute_changed(dom, p, "class");
     });
     assert!(restyled < 3, "restyled {restyled}");
 }
@@ -64,14 +68,50 @@ fn an_attribute_change_restyles_the_element() {
         let p = elements(dom, "p")[1];
         r.attribute_will_change(dom, p, "data-k");
         dom.set_attribute(p, "data-k", "1");
-        r.attribute_changed(p, "data-k");
+        r.attribute_changed(dom, p, "data-k");
     });
     check("<p>a</p><p id=y>b</p>", |dom, r| {
         let p = elements(dom, "p")[1];
         r.attribute_will_change(dom, p, "id");
         dom.set_attribute(p, "id", "x");
-        r.attribute_changed(p, "id");
+        r.attribute_changed(dom, p, "id");
     });
+}
+
+// ::part() rules (GAPS B476) follow the part's names, and the exportparts of the hosts around it, also
+// when a class that the rule starts with changes at the same time.
+#[test]
+fn a_part_is_restyled() {
+    // div (exported to the document) > a shadow tree with <section> > its shadow tree with two <b>
+    let check = |export: &str, change: &dyn Fn(&mut Dom, &mut RestyleRecorder)| {
+        let html = format!(
+            "<!DOCTYPE html><style>div::part(a) {{ color: teal }} div::part(b) {{ color: navy }} div.on::part(c) {{ color: lime }}</style><div><section exportparts='{export}'><b part=a>x</b><b>y</b></section></div>"
+        );
+        let mut dom = Dom::parse(&html);
+        let (div, section, parts) = (elements(&dom, "div")[0], elements(&dom, "section")[0], elements(&dom, "b"));
+        for (host, children) in [(div, vec![section]), (section, parts)] {
+            let root = dom.attach_shadow(host, 0).unwrap();
+            for child in children {
+                dom.remove_child(host, child);
+                dom.insert_child(root, child, NONE);
+            }
+        }
+        check_dom(dom, change)
+    };
+    let set = |dom: &mut Dom, r: &mut RestyleRecorder, id: NodeId, name: &str, value: &str| {
+        r.attribute_will_change(dom, id, name);
+        dom.set_attribute(id, name, value);
+        r.attribute_changed(dom, id, name);
+    };
+    // (none computed again would mean the rule was not applied)
+    assert_eq!(check("a", &|dom, r| set(dom, r, elements(dom, "b")[1], "part", "x a")), 1);
+    assert!(check("a", &|dom, r| set(dom, r, elements(dom, "section")[0], "exportparts", "a: b")) > 0);
+    assert!(
+        check("a: c", &|dom, r| {
+            set(dom, r, elements(dom, "div")[0], "class", "on");
+            set(dom, r, elements(dom, "section")[0], "title", "t");
+        }) > 0
+    );
 }
 
 #[test]

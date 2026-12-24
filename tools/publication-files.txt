@@ -1616,6 +1616,7 @@ bench/bridge-cases/body-form-data-worker.js
 bench/bridge-cases/body-form-data.html
 bench/bridge-cases/controls-restore.html
 bench/bridge-cases/face-features.html
+bench/bridge-cases/part-rules.html
 bench/bridge-cases/form-data.html
 bench/bridge-cases/form-double-submit.html
 bench/bridge-cases/form-encoding.html
