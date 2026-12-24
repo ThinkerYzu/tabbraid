@@ -1053,6 +1053,7 @@ class Service(unittest.TestCase):
                 for c in spec.get("c", []):
                     visit(c)
                 visit(spec.get("r"))   # (its shadow root)
+                visit(spec.get("f"))   # (its frame's document)
         for batch in batches:
             for op in batch["ops"]:
                 if op[0] == "c":
@@ -2785,6 +2786,36 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
                         break
                     time.sleep(0.1)
                 self.assertEqual(shown, expected, step)
+
+    def test_form_moved_into_frame(self):
+        """A form the page made and put in a frame's document submits there: a driver's click and the
+        owner's load the frame, not the page (GAPS B508). The page's submit() with target=_top still loads the page."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', '<iframe id="near"></iframe>');
+            const f = document.createElement('form'), n = f.appendChild(document.createElement('input')), b = f.appendChild(document.createElement('button'));
+            f.action = '/slow'; n.name = 'n'; b.id = 'press'; b.textContent = 'Press';
+            window.loads = 0;
+            document.getElementById('near').addEventListener('load', () => loads++);
+            window.put = (value, target) => { n.value = value; f.target = target; loads = 0; document.getElementById('near').contentDocument.body.replaceChildren(f); };
+        }""", "form")
+        def driver(name):
+            now = self.info(info)
+            read = lambda **kw: self.ok("page.read", {"runtime_id": now["runtime_id"], "document_id": now["frames"][0]["document_id"], **kw})["items"]
+            items = read(frame_ref=next(i["frame_ref"] for i in read() if i["type"] == "frame"))
+            self.done(info, "page.click", name, target={"node_ref": next(i["node_ref"] for i in items if "Press" in (i.get("label"), i.get("text")))})
+        for name, act in (("driver", driver), ("owner", lambda name: self.click_element("press"))):
+            self.value(info, "name => put(name, '')", "put-" + name, name)
+            act(name)
+            for i in range(50):
+                if self.value(info, "() => loads", f"loads-{name}-{i}")["value"]:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(self.slow, ["n=" + name])
+            self.assertEqual(self.value(info, "() => document.getElementById('near').contentWindow.location.search", "at-" + name)["value"], "?n=" + name)
+            self.slow.clear()
+        self.value(info, "() => { put('top', '_top'); document.getElementById('near').contentDocument.forms[0].submit(); }", "put-top")
+        self.wait_info(info, lambda i: i["url"].endswith("/slow?n=top"))
 
     def test_form_submitted_again(self):
         """A form's submission in a later task, while its last one loads in a frame, is dropped, as in

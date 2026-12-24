@@ -9707,7 +9707,8 @@
   // referrerPolicy, user, link, location, activated, form} (link: from a hyperlink, whose bad URL is
   // ignored, not thrown; location: a Location member's, whose caller had user activation if
   // `activated`, this window's own when it is not given; form: a form's submission; source: the
-  // navigationSource() of the window whose document `u` is resolved for, when it is not this one)
+  // navigationSource() of the window whose document `u` is resolved for, when it is not this one;
+  // page: pageNavigation, of a link or form whose methods are the page's window's)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
     // frame element loads (B427), its reload, and those of a frame its target names (B462); no
@@ -9728,7 +9729,11 @@
     const frame = named && target !== "_blank" ? frameTarget(rawTarget, opts.sourceNode) : null;
     if (frame) return navigateFrameTarget(frame, url, opts);
     const newWindow = named;
-    if (!navigable && (newWindow || target === "_top" || target === "_parent")) return refuse();
+    if (!navigable && (newWindow || target === "_top" || target === "_parent")) {
+      const { page } = opts;
+      if (!page || (target === "_parent" && global.parent !== page.window)) return refuse();
+      return page.navigateTo(url.href, objectAssign({}, opts, { page: null }));
+    }
     // a frame's window navigating itself (not a reload) cancels its element's pending lazy
     // navigation (prelude.js's frameWindowNavigates)
     // (a parent this window cannot reach has no frameElement here, or throws: nothing to cancel)
@@ -10055,6 +10060,7 @@
     return arrayFrom(radio.getRootNode().querySelectorAll("input")).filter(o => o !== radio && typeOf(o) === "radio" &&
       readAttribute(o, "name") === name && ((id !== null && readAttribute(o, "form") === id) || formOwner(o) === form));
   }
+  const nodeOwnerDocument = isWorker ? null : objectGetOwnPropertyDescriptor(Node.prototype, "ownerDocument").get;
   const nodeGetRootNode = isWorker ? null : Node.prototype.getRootNode, elementQueryAll = isWorker ? null : Element.prototype.querySelectorAll;
   // The controls `form` owns that match `selector`, and the form-associated custom elements it owns,
   // in tree order. (A form's own members may be shadowed by its named properties.)
@@ -10072,8 +10078,28 @@
     return arrayFrom(reflectApply(elementQueryAll, el, [custom ? "*" : LISTED_ELEMENTS])).filter(c => isHTMLElement(c) &&
       (!custom || isCustomControl(c) || reflectApply(elementMatches, c, [LISTED_ELEMENTS])));
   }
+  // ---- the window a form or link acts in (GAPS B508) ----
+  //
+  // An element keeps the methods of the window that made it when it moves to another document, but a form
+  // is submitted and a link followed by the window of the document it is in now, as Gecko goes by
+  // OwnerDoc(). So these are formSteps, called through stepsOf(element); a listener can move the element
+  // between two steps. The state of clicks and forms above and below is kept once for all windows (share).
+  // What stays with the window that made the element (realmMember): a form's events are of its classes
+  // (HTML and WPT's reset-form-event-realm.html; not Firefox 162), and a control's value is in its tables, so it resets the control.
+  const formSteps = isWorker ? null : { followHyperlink, sendForm, navigateTo };
+  // that window's steps, or null in a document with no window
+  function stepsOf(el) {
+    const doc = reflectApply(nodeOwnerDocument, el, []);
+    return doc === global.document ? formSteps : realmMember(doc, "Document.formSteps")(doc);
+  }
+  if (!isWorker) realmMember(null, "Document.formSteps", doc => (doc === global.document ? formSteps : null));
+  // What a frame's window cannot do itself (navigateTo: a new window, _top, _parent; GAPS B52) for an
+  // element whose methods are the page's window's: that window does it. Null in a frame's window.
+  const pageNavigation = navigable ? { window: global, navigateTo } : null;
   // The anchor's activation (HTMLAnchorElement::PostHandleEvent, nsContentUtils::TriggerLink)
-  function followHyperlink(link, user, newWindow) {
+  function followHyperlink(link, user, newWindow, page = pageNavigation) {
+    const steps = stepsOf(link);
+    if (steps !== formSteps) { if (steps) steps.followHyperlink(link, user, newWindow, page); return; }
     const href = readAttribute(link, "href");
     if (hasAttribute(link, "download")) return refuseNavigation(href, "download not supported");
     let target = readAttribute(link, "target");
@@ -10085,7 +10111,7 @@
     // (a modified click opens the link from the browser's side, with no opener; target=_blank implies
     // noopener unless rel=opener, Gecko's dom.targetBlankNoOpener.enabled)
     navigateTo(href, { target: newWindow ? "_blank" : target, sourceNode: link, noReferrer: rel.includes("noreferrer"),
-      noopener: newWindow || noOpener(target, rel), referrerPolicy: readAttribute(link, "referrerpolicy") || "", user, link: true });
+      noopener: newWindow || noOpener(target, rel), referrerPolicy: readAttribute(link, "referrerpolicy") || "", user, link: true, page });
   }
   // Whether a link's or form's new window gets no opener: rel noopener or noreferrer, or a _blank
   // target without rel=opener (HTMLLinkElement's and HTMLFormElement's rel, Gecko's implicit noopener)
@@ -10103,7 +10129,7 @@
   // or a submission in a frame's window navigates that frame (B427).
   // (the clicks activate has run for: a page's dispatched click is activated by dispatchEvent, and
   // its caller's own activate, el.click()'s or the driver's, is then not a second one)
-  const activatedClicks = new WeakSet();
+  const activatedClicks = share("activatedClicks", () => new WeakSet());
   function activate(target, e, user, buttons) {
     if (isWorker) return;
     try { runActivation(target, e, user, buttons); } finally { endSubmitClick(e); }
@@ -10120,7 +10146,8 @@
     if (!buttons || isDisabledControl(el)) return;
     const form = isSubmitButton(el) || isResetButton(el) ? formOwner(el) : null;
     if (!form) return;
-    if (isResetButton(el)) resetForm(form);
+    // (a reset button does nothing in a document with no window: MaybeReset)
+    if (isResetButton(el)) { if (stepsOf(form)) resetForm(form); }
     else submitForm(form, el, { request: true, user });
   }
   // A form's submissions while one of its controls is clicked (GAPS B468), as Gecko's
@@ -10132,17 +10159,17 @@
   // submit event is canceled. A submit event the page dispatches at the form holds them too
   // (dispatchSubmit). As in Gecko, the controls are a submit <button> and an <input> of any
   // type but radio, and the end of a click inside the click ends the hold for both.
-  const heldForms = new WeakMap();  // form -> { submission }: the navigation it keeps, or null
-  const submitClicks = new WeakMap();  // click event -> the form it holds
+  const heldForms = share("heldForms", () => new WeakMap());  // form -> { submission }: the navigation it keeps, or null
+  const submitClicks = share("submitClicks", () => new WeakMap());  // click event -> the form it holds
   // Where each image button was last clicked, { x, y }, which its form submits (Gecko's
   // imageClickedPoint property). A user's click is measured from the content box
   // (nsImageControlFrame::HandleEvent), a script's from the padding box
   // (HTMLInputElement::LegacyPreActivationBehavior), at whole pixels. A click with no position
   // (click(), a key's) keeps the last point. As in Gecko, a button with no image to load has none.
-  const imageClickPoints = new WeakMap();
+  const imageClickPoints = share("imageClickPoints", () => new WeakMap());
   function keepClickPoint(e, button) {
     const trusted = events.trustedDispatch(e);
-    if (!(e instanceof MouseEvent) || !readAttribute(button, "src") || (e.pointerId === -1 && e.pointerType === "") || (trusted && e.detail === 0)) return;
+    if (!isMouseEvent(e) || !readAttribute(button, "src") || (e.pointerId === -1 && e.pointerType === "") || (trusted && e.detail === 0)) return;
     const box = button.getBoundingClientRect(), style = global.getComputedStyle(button);
     if (!box.width && !box.height && !box.x && !box.y) {
       imageClickPoints.delete(button);
@@ -10240,7 +10267,7 @@
   // The owner's own clicks, replayed from the tab (fireInput), are left alone: the tab has made the
   // toggle, the label's click and the box's input and change, and sends them; the link or form the
   // tab canceled is Firefox's choice (firefoxClickOutcome, below).
-  const replayedInput = new WeakSet(), labelForwarded = new WeakSet();
+  const replayedInput = share("replayedInput", () => new WeakSet()), labelForwarded = share("labelForwarded", () => new WeakSet());
   const isBox = el => isHTMLElement(el) && el.localName === "input" && (typeOf(el) === "checkbox" || typeOf(el) === "radio");
   const INTERACTIVE = new Set(["button", "details", "embed", "iframe", "label", "select", "textarea"]);
   // Gecko's IsInteractiveHTMLContent (HTML's interactive content)
@@ -10269,8 +10296,10 @@
       return root.querySelectorAll ? arrayFrom(root.querySelectorAll("label")).filter(l => labelControl(l) === control) : [];
     }));
   }
+  // (of any window's MouseEvent)
+  const isMouseEvent = e => e instanceof MouseEvent || implementsInterface(e, "MouseEvent");
   // (any node but a document: a click at a text node inside a checkbox activates the checkbox)
-  const clickActivates = (target, e) => !isWorker && e instanceof MouseEvent && e.type === "click" && e.button === 0 &&
+  const clickActivates = (target, e) => !isWorker && isMouseEvent(e) && e.type === "click" && e.button === 0 &&
     !replayedInput.has(e) && target.nodeType > 0 && target.nodeType !== 9;
   // the box's legacy-pre-activation; returns what undoes it, or null when it did not toggle
   function preActivate(box) {
@@ -10383,7 +10412,7 @@
   };
   // what a click dispatched through clickDispatch left for activate: its activation target, or null
   // when it has none or the click was canceled
-  const clickOutcome = new WeakMap();
+  const clickOutcome = share("clickOutcome", () => new WeakMap());
   const ownDispatch = isWorker ? null : EventTarget.prototype.dispatchEvent;
   // (a label's control is a labelable HTML element; focus() is HTMLElement's own member, not
   // Element's, since task ff330: GAPS B454)
@@ -10391,7 +10420,7 @@
   const activatesForm = el => el !== null && (isSubmitButton(el) || isResetButton(el));
   function clickDispatch(event) {
     const target = this == null ? global : this;
-    if (!(event instanceof Event)) return ownDispatch.call(target, event);
+    if (!(event instanceof Event) && !implementsInterface(event, "Event")) return ownDispatch.call(target, event);
     if (!clickActivates(target, event)) {
       // (the owner's click: the tab has toggled and forwarded it, but its form's submissions are held here)
       // (not when the page dispatches that event again: nothing is activated then)
@@ -10430,12 +10459,12 @@
     return result;
   }
   // The forms a submit event is being dispatched at (Gecko's mGeneratingSubmit)
-  const submitEvents = new WeakSet();
+  const submitEvents = share("submitEvents", () => new WeakSet());
   // The forms being submitted with events (Gecko's mIsFiringSubmissionEvents): from before the validity
   // check until the trusted submit event is over. requestSubmit() or a click on a submit button does
   // nothing meanwhile. A submit event the page dispatches in an invalid listener is still dispatched
   // (GAPS B506)
-  const firingForms = new WeakSet();
+  const firingForms = share("firingForms", () => new WeakSet());
   // Whether Gecko takes `event` for a form's event of `type`, submit or reset (eFormSubmit, eFormReset):
   // by its type, but not when its class has an event struct of its own, as a UIEvent's
   const isFormEvent = (event, type) => event !== null && typeof event === "object" && event.type === type && implementsInterface(event, "Event") &&
@@ -10564,7 +10593,7 @@
   // its controls' values, then what the listeners of its trusted, bubbling formdata event made of
   // them. null while the form's entry list is being constructed already. `encoding`: the submission's
   // (new FormData(form) has UTF-8).
-  const constructingForms = new WeakSet();
+  const constructingForms = share("constructingForms", () => new WeakSet());
   function entryList(form, submitter, encoding = "UTF-8") {
     if (constructingForms.has(form)) return null;
     constructingForms.add(form);
@@ -10619,7 +10648,7 @@
   // The form forgets it when its action or target gets another value or it leaves its tree
   // (HTMLFormElement::BeforeSetAttr and UnbindFromTree's ForgetCurrentSubmission), which an observer
   // of this file's own sees; it is disconnected when the submission ends.
-  const formSubmissions = new WeakMap();
+  const formSubmissions = share("formSubmissions", () => new WeakMap());
   const OwnMutationObserver = isWorker ? null : global.MutationObserver;
   const { observe: observeNode, disconnect: disconnectObserver, takeRecords: takeObserved } = isWorker ? {} : OwnMutationObserver.prototype;
   const nodeParent = isWorker ? null : objectGetOwnPropertyDescriptor(Node.prototype, "parentNode").get;
@@ -10665,30 +10694,38 @@
   function submitForm(form, submitter, { request, user }) {
     // (a form in no document submits nothing and fires no submit event: MaybeSubmit's and DoSubmit's
     // GetComposedDoc check), nor one submitted by a listener of its own formdata event
-    if (!form.isConnected || constructingForms.has(form)) return;
-    const attr = (name, formName) => (submitter && hasAttribute(submitter, formName) ? readAttribute(submitter, formName) : readAttribute(form, name));
+    if (isWorker || !form.isConnected || constructingForms.has(form)) return;
     if (request) {
       // (requestSubmit() or a click in a listener of an invalid or submit event it fired: nothing, not even invalid events)
       if (firingForms.has(form)) return;
       firingForms.add(form);
-      try {
-        const novalidate = hasAttribute(form, "novalidate") || (submitter && hasAttribute(submitter, "formnovalidate"));
-        if (!novalidate && invalidControls(form).length) return;
-        // (in a listener of a submit event the page dispatched, this one is not fired)
-        if (submitEvents.has(form)) return;
-        submitEvents.add(form);
-        try {
-          if (!reflectApply(ownDispatch, form, [trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))])) return;
-        } finally { submitEvents.delete(form); }
-      } finally { firingForms.delete(form); }
+      try { if (!realmMember(form, "HTMLFormElement.fireSubmit")(form, submitter)) return; } finally { firingForms.delete(form); }
       // (its listeners may have taken the form out of the document)
       if (!form.isConnected) return;
     }
     // (a frame's window submits too: navigateTo has its frame element load the result, B427)
-    if (isWorker || isSubmitting(form)) return;
+    if (isSubmitting(form)) return;
     // (before the action is looked at, whatever its scheme and the method: BuildSubmission)
-    const encoding = submitEncoding(form), entries = entryList(form, submitter, encoding);
+    const encoding = submitEncoding(form), entries = realmMember(form, "HTMLFormElement.entryList")(form, submitter, encoding);
     if (!form.isConnected) return;
+    // (its listeners may have moved it to another document; one with no window navigates nothing)
+    const steps = stepsOf(form);
+    if (steps) steps.sendForm(form, submitter, { user, encoding, entries, page: pageNavigation });
+  }
+  // The validity check and the submit event, in the window that made the form: whether to submit
+  function fireSubmit(form, submitter) {
+    const novalidate = hasAttribute(form, "novalidate") || (submitter && hasAttribute(submitter, "formnovalidate"));
+    if (!novalidate && invalidControls(form).length) return false;
+    // (in a listener of a submit event the page dispatched, this one is not fired; nor in a document with no window)
+    if (submitEvents.has(form) || !stepsOf(form)) return false;
+    submitEvents.add(form);
+    try {
+      return reflectApply(ownDispatch, form, [trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))]);
+    } finally { submitEvents.delete(form); }
+  }
+  // The submission of `entries`, by the URL, base and target of this window's document, which has the form
+  function sendForm(form, submitter, { user, encoding, entries, page }) {
+    const attr = (name, formName) => (submitter && hasAttribute(submitter, formName) ? readAttribute(submitter, formName) : readAttribute(form, name));
     const action = attr("action", "formaction") || pageURL.href;
     const method = (attr("method", "formmethod") || "get").toLowerCase();
     let enctype = (attr("enctype", "formenctype") || "").toLowerCase();
@@ -10705,23 +10742,25 @@
     // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
     const held = heldForms.get(form);
     const submit = go => { if (held) held.submission = go; else go(); };
+    // (a submission kept by a click goes from the document the form is in when the click ends: SubmitSubmission)
+    const navigate = (href, opts) => { const steps = stepsOf(form); if (steps) steps.navigateTo(href, opts); };
     const rel = (readAttribute(form, "rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
     // (with no target, Gecko does not know the browsing context at the end of SubmitSubmission, so nothing is dropped)
     const common = { target, sourceNode: form, user, form: true, submission: target === "" ? undefined : () => beginSubmission(form),
-      noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel) };
+      noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel), page };
     // (a javascript: action runs its script, with no entries: HTML's "navigate to the action URL")
-    if (url.protocol === "javascript:") return submit(() => navigateTo(url.href, common));
+    if (url.protocol === "javascript:") return submit(() => navigate(url.href, common));
     // (a data: action in a frame: a GET puts the entries in its query, a POST loads it as it is; the
     // top does not load one)
     const dataInFrame = url.protocol === "data:" && (isFrameWindow || (target && frameTarget(target, form) !== null));
-    if (dataInFrame && method === "post") return submit(() => navigateTo(url.href, common));
+    if (dataInFrame && method === "post") return submit(() => navigate(url.href, common));
     if (!dataInFrame && url.protocol !== "http:" && url.protocol !== "https:") return submit(() => refuseNavigation(url.href, "form action scheme " + url.protocol));
     // (a file's name where its bytes are not sent)
     const text = v => (typeof v === "string" ? v : blobImplOf(v).name), encode = v => crlfLines(encodeBytes(encoding, v));
     const urlencoded = () => entries.map(([k, v]) => escapeBytes(encode(k)) + "=" + escapeBytes(encode(text(v)))).join("&");
     if (method !== "post") {
       const href = url.href.replace(/[?#].*$/s, "") + "?" + urlencoded() + url.hash;
-      return submit(() => navigateTo(href, common));
+      return submit(() => navigate(href, common));
     }
     let sent;
     if (enctype === "multipart/form-data") {
@@ -10731,28 +10770,34 @@
       // (encoded as one string: FSTextPlain::GetEncodedSubmission)
       sent = { bodyBase64: toBase64(binaryBytes(encode(entries.map(([k, v]) => `${k}=${text(v)}\r\n`).join("")))), contentType: enctype };
     } else sent = { body: urlencoded(), contentType: enctype };
-    submit(() => navigateTo(url.href, objectAssign(common, { method: "POST" }, sent)));
+    submit(() => navigate(url.href, objectAssign(common, { method: "POST" }, sent)));
   }
   // Resetting a form (HTML #concept-form-reset; Gecko's HTMLFormElement::Reset and DoReset): a
   // trusted, bubbling, cancelable reset event at the form, then, unless it was canceled, each
   // control it owns reset; not again while its reset event is dispatching (locked for reset). `api`:
   // for form.reset(), a [CEReactions] method, whose formResetCallbacks run before it returns
-  const resettingForms = new WeakSet();
+  const resettingForms = share("resettingForms", () => new WeakSet());
   function resetForm(form, api = false) {
     if (resettingForms.has(form)) return;
     resettingForms.add(form);
     try {
-      if (ownDispatch.call(form, trustEvent(new Event("reset", { bubbles: true, cancelable: true })))) {
+      if (realmMember(form, "HTMLFormElement.fireReset")(form)) {
         if (api) __mrtCEReactions(resetFormControls, undefined, form);
         else resetFormControls(form);
       }
     } finally { resettingForms.delete(form); }
   }
+  // The reset event, in the window that made the form: whether to reset
+  function fireReset(form) {
+    return ownDispatch.call(form, trustEvent(new Event("reset", { bubbles: true, cancelable: true })));
+  }
+  if (!isWorker) for (const f of [fireSubmit, entryList, fireReset]) realmMember(null, "HTMLFormElement." + f.name, f);
+  if (!isWorker) realmMember(null, "HTMLFormElement.resetControl", c => controlResets[reflectApply(elementLocalName, c, [])](c));
   // (also for a reset event the owner's input made in the tab that the page did not cancel)
   function resetFormControls(form) {
     for (const c of controlsOwnedBy(form, "input, output, select, textarea")) {
       if (isCustomControl(c)) formControlNative(3, c);
-      else if (isHTMLElement(c)) controlResets[reflectApply(elementLocalName, c, [])](c);
+      else if (isHTMLElement(c)) realmMember(c, "HTMLFormElement.resetControl")(c);
     }
   }
   const FORM_OWNER_IFACES = ["HTMLButtonElement", "HTMLFieldSetElement", "HTMLInputElement", "HTMLObjectElement", "HTMLOutputElement",

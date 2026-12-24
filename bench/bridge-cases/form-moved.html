@@ -1,0 +1,156 @@
+<!doctype html>
+<!-- A form or link in the document of another window than the one that made it, against release Firefox:
+     bench/compare_bridge.py form-moved (GAPS B508). Each case has two frames, a and b. The log says which
+     documents loaded in which frame, with what request, and what the case noted. Loaded from ws_echo.py,
+     whose /frame answers (form-moved.case.json). -->
+<html><head><meta charset="utf-8"><title>form-moved</title></head><body><p>form moved</p>
+<script>
+// (a wrong navigation can load this page in a frame)
+if (parent === window) (async function () {
+  const log = window.__log = [];
+  const here = document.body.appendChild(document.createElement("div"));
+  const cases = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // `run(c)`: in c: kept (keeps the objects of the elements html() made, which are of the window that made them), a and b (the frames), doc and win (a's), html(markup) makes an element in the page,
+  // form(attributes, controls) a form of the page's in a's document, on(target, type, f), note(text)
+  const add = (title, run, src) => {
+    const id = "c" + cases.length, box = here.appendChild(document.createElement("div"));
+    const frame = letter => { const f = document.createElement("iframe"); f.name = id + letter; if (src) f.src = src; return box.appendChild(f); };
+    const c = { title, id, box, a: frame("a"), b: frame("b"), got: [], notes: [], kept: [], note(text) { c.notes.push(text); },
+                html(markup, doc = document) { const d = doc.createElement("div"); d.innerHTML = markup; c.kept.push(...d.querySelectorAll("*")); return d.firstChild; },
+                form(attributes = "", controls = "", doc = c.doc) {
+                  return doc.body.appendChild(c.html(`<form ${attributes} action="/frame"><input name="n" value="1">${controls}</form>`)); } };
+    cases.push(c);
+    c.run = async () => {
+      c.win = c.a.contentWindow; c.doc = c.a.contentDocument;
+      try { await run(c); } catch (e) { c.note("threw " + e.name); }
+    };
+  };
+  const on = (el, type, f, o) => el.addEventListener(type, f, o);
+  const BUTTON = '<button name="s" value="B">go</button>';
+
+  // how it is submitted
+  add("submit()", c => c.form().submit());
+  add("submit(), post", c => c.form('method="post"').submit());
+  add("requestSubmit()", c => c.form().requestSubmit());
+  add("requestSubmit(button)", c => { const f = c.form("", BUTTON); f.requestSubmit(f.querySelector("button")); });
+  add("button.click()", c => c.form("", BUTTON).querySelector("button").click());
+  add("a click event of the page", c => c.form("", BUTTON).querySelector("button").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+  add("a click event of the frame", c => c.form("", BUTTON).querySelector("button").dispatchEvent(new c.win.MouseEvent("click", { bubbles: true, cancelable: true })));
+  add("a submit event of the page", c => c.form().dispatchEvent(new Event("submit", { cancelable: true })));
+  add("a submit event of the frame", c => c.form().dispatchEvent(new c.win.Event("submit", { cancelable: true })));
+  add("the frame's submit() of the page's form", c => c.win.HTMLFormElement.prototype.submit.call(c.form()));
+  add("the page's submit() of the frame's form", c => { c.doc.body.innerHTML = '<form action="/frame"><input name="n" value="1"></form>'; HTMLFormElement.prototype.submit.call(c.doc.querySelector("form")); });
+  add("the page's button in the frame's form", c => { c.doc.body.innerHTML = '<form action="/frame"><input name="n" value="1"></form>'; const b = c.html(BUTTON); c.doc.querySelector("form").appendChild(b); b.click(); });
+  add("the frame's button in the page's form", c => { const b = c.html(BUTTON, c.doc); c.form().appendChild(b); b.click(); });
+  add("adoptNode", c => { const f = c.doc.adoptNode(c.html('<form action="/frame"><input name="n" value="1"></form>')); c.doc.body.appendChild(f); f.submit(); });
+  add("importNode", c => { const f = c.doc.importNode(c.html('<form action="/frame"><input name="n" value="1"></form>'), true); c.doc.body.appendChild(f); f.submit(); });
+  add("in a shadow tree", c => { const h = c.doc.body.appendChild(c.doc.createElement("div")); h.attachShadow({ mode: "open" }).appendChild(c.html('<form action="/frame"><input name="n" value="1"></form>')).submit(); });
+
+  // where it goes
+  for (const target of ["_self", "inner", "a", "b"]) {
+    if (target === "inner") {
+      add("no target, in a frame of the frame", c => { const inner = c.doc.body.appendChild(c.doc.createElement("iframe")); inner.name = c.id + "b"; c.b.remove(); c.form("", "", inner.contentDocument).submit(); });
+      continue;
+    }
+    add("target " + target, c => c.form(`target="${target.length === 1 ? c.id + target : target}"`).submit());
+  }
+  add("formtarget b", c => { const f = c.form("", BUTTON), b = f.querySelector("button"); b.setAttribute("formtarget", c.id + "b"); b.click(); });
+  add("the frame's base target", c => { c.doc.head.innerHTML = `<base target="${c.id}b">`; c.form().submit(); });
+  add("no action", c => { const f = c.form(); f.removeAttribute("action"); f.submit(); }, "/frame?own");
+  add("the frame's base href", c => { c.doc.head.innerHTML = '<base href="/frame?base">'; c.form('action="" method="post"').submit(); }, "/frame?own");
+  add("relative action", c => { c.doc.head.innerHTML = '<base href="/x/y/z">'; c.form('action="../../frame"').submit(); }, "/frame?own");
+  add("a query as the action", c => { const f = c.form('method="post"'); f.setAttribute("action", "?q"); f.submit(); }, "/frame?own");
+  add("the frame's form in the page", c => { const f = c.html(`<form action="/frame" target="${c.id}b"><input name="n" value="1"></form>`, c.doc); c.box.appendChild(f); f.submit(); });
+  add("the frame's form in the page, by its base", c => { c.doc.head.innerHTML = '<base href="/x/y/">'; const f = c.html(`<form action="frame" target="${c.id}b"><input name="n" value="1"></form>`, c.doc); c.box.appendChild(f); f.submit(); }, "/frame?own");
+  add("javascript: action", async c => { c.win.ran = 0; window.ran = 0; const f = c.form(); f.action = "javascript:void(ran++)"; f.submit(); await sleep(300); c.note(`frame ${c.win.ran}, page ${window.ran}`); });
+
+  // links
+  for (const [name, attributes] of [["link", 'href="/frame?l"'], ["link, target b", 'href="/frame?l" target="*b"'], ["link, relative", 'href="?l"'], ["link, fragment", 'href="#l"']])
+    add(name, async c => {
+      const a = c.doc.body.appendChild(c.html(`<a ${attributes.replace("*", c.id)}>x</a>`));
+      a.click(); await sleep(300);
+      if (c.win.location.hash) c.note(c.win.location.hash);
+      if (location.hash) { c.note("page " + location.hash); history.replaceState(null, "", location.pathname); }
+    }, "/frame?own");
+  add("link, a click event of the frame", c => c.doc.body.appendChild(c.html('<a href="/frame?l">x</a>')).dispatchEvent(new c.win.MouseEvent("click", { bubbles: true, cancelable: true })));
+  add("link, the frame's base", c => { c.doc.head.innerHTML = `<base href="/x/y/" target="${c.id}b">`; c.doc.body.appendChild(c.html('<a href="../../frame?l">x</a>')).click(); }, "/frame?own");
+  add("link of the frame in the page", c => { const a = c.html(`<a href="/frame?l" target="${c.id}b">x</a>`, c.doc); c.box.appendChild(a); a.click(); });
+
+  // one submission in another, across the windows
+  add("submit() in a click, canceled", c => { const f = c.form("", BUTTON), b = f.querySelector("button"); on(b, "click", e => { f.submit(); e.preventDefault(); }); b.click(); });
+  add("submit() in a click", c => { const f = c.form("", BUTTON), b = f.querySelector("button"); on(b, "click", () => f.submit()); b.click(); });
+  add("submit() in the click of the frame's button", c => { const f = c.form(), b = f.appendChild(c.html(BUTTON, c.doc)); on(b, "click", () => { f.submit(); f.n.value = "2"; }); b.click(); });
+  add("requestSubmit() in submit", c => { const f = c.form(); on(f, "submit", () => { c.note("submit"); f.requestSubmit(); c.win.HTMLFormElement.prototype.requestSubmit.call(f); }); f.requestSubmit(); });
+  add("requestSubmit() in invalid", c => { const f = c.form("", '<input name="r" required>'); on(f.elements.r, "invalid", () => { c.note("invalid"); f.requestSubmit(); f.elements.r.value = "v"; }); f.requestSubmit(); f.requestSubmit(); });
+  add("submitted again while it loads", async c => { const f = c.form(`target="${c.id}b"`, '<input name="slow" value="400">'); f.submit(); await sleep(150); f.n.value = "2"; f.submit(); });
+  add("submitted again by the other window's submit()", async c => { const f = c.form(`target="${c.id}b"`, '<input name="slow" value="400">'); f.submit(); await sleep(150); f.n.value = "2"; c.win.HTMLFormElement.prototype.submit.call(f); });
+  add("to the page in a submit listener", c => { const f = c.form(`target="${c.id}b"`); on(f, "submit", () => c.box.appendChild(f)); f.requestSubmit(); });
+  add("to the frame in a submit listener", c => { const f = c.html('<form action="/frame"><input name="n" value="1"></form>'); c.box.appendChild(f); on(f, "submit", () => c.doc.body.appendChild(f)); f.requestSubmit(); });
+  add("to the frame in formdata", c => { const f = c.html('<form action="/frame"><input name="n" value="1"></form>'); c.box.appendChild(f); on(f, "formdata", () => c.doc.body.appendChild(f)); f.submit(); });
+  add("to b in a click", c => { const f = c.form("", BUTTON), b = f.querySelector("button"); on(b, "click", () => c.b.contentDocument.body.appendChild(f)); b.click(); });
+  add("held, then to b", c => { const f = c.form("", BUTTON), b = f.querySelector("button"); on(b, "click", e => { f.submit(); c.b.contentDocument.body.appendChild(f); e.preventDefault(); }); b.click(); });
+
+  // (not which window's class each event has: Firefox 162 takes the frame's, where HTML and WPT's
+  // reset-form-event-realm.html want that of the window that made the form, as the runtime does)
+  add("events", c => { const f = c.form("", BUTTON);
+    for (const type of ["submit", "formdata", "reset"]) on(f, type, e => c.note(`${e.type} ${e.isTrusted} ${e.target === f}`));
+    f.reset(); f.requestSubmit(); });
+
+  // reset, of controls made in either window
+  const FIELDS = '<input name="n" value="x"><input type="checkbox" name="k"><select name="s"><option>a<option>b</select><textarea name="t">x</textarea><output name="o">x</output>';
+  const reset = (title, make, run) => add("reset: " + title, async c => {
+    const f = make(c), e = f.elements;
+    e.n.value = "typed"; e.k.checked = true; e.s.value = "b"; e.t.value = "typed"; e.o.value = "typed";
+    await run(f, c);
+    c.note([e.n.value, e.k.checked, e.s.value, e.t.value, e.o.value].join());
+  });
+  const mine = c => c.doc.body.appendChild(c.html(`<form>${FIELDS}<button type="reset">r</button></form>`));
+  const theirs = c => { c.doc.body.innerHTML = `<form>${FIELDS}<button type="reset">r</button></form>`; return c.doc.querySelector("form"); };
+  const mixed = c => { const f = c.doc.body.appendChild(c.html('<form><button type="reset">r</button></form>')), d = c.html(`<div>${FIELDS}</div>`, c.doc); f.prepend(d); return f; };
+  const mixed2 = c => { c.doc.body.innerHTML = '<form><button type="reset">r</button></form>'; const f = c.doc.querySelector("form"); f.prepend(c.html(`<div>${FIELDS}</div>`)); return f; };
+  for (const [name, make] of [["the page's form", mine], ["the frame's form", theirs], ["the page's form, the frame's controls", mixed], ["the frame's form, the page's controls", mixed2]]) {
+    reset(name + ", reset()", make, f => f.reset());
+    reset(name + ", a click", make, f => f.querySelector("button").click());
+    reset(name + ", an event", make, (f, c) => f.dispatchEvent(new Event("reset", { cancelable: true })));
+    reset(name + ", the page's reset()", make, f => HTMLFormElement.prototype.reset.call(f));
+  }
+  reset("reset() in reset", mine, (f, c) => { on(f, "reset", () => { c.note("reset"); f.reset(); c.win.HTMLFormElement.prototype.reset.call(f); }); f.reset(); });
+
+  // a document with no window
+  const other = (title, run) => add("no window: " + title, async c => {
+    const d = document.implementation.createHTMLDocument(""), f = c.form(`action="${location.origin}/frame" target="${c.id}b"`, BUTTON, d);
+    for (const type of ["submit", "formdata", "reset", "click"]) on(f, type, () => c.note(type));
+    await run(f, c, d);
+    await sleep(300);
+  });
+  other("submit()", f => f.submit());
+  other("requestSubmit()", f => f.requestSubmit());
+  other("a click", f => f.querySelector("button").click());
+  other("reset()", f => { f.n.value = "typed"; f.reset(); });
+  other("a reset button", (f, c) => { f.n.value = "typed"; const b = f.querySelector("button"); b.type = "reset"; b.click(); c.note(f.n.value); });
+  other("invalid", (f, c) => { f.n.required = true; f.n.value = ""; on(f.n, "invalid", () => c.note("invalid")); f.requestSubmit(); });
+  other("a link", (f, c, d) => { d.body.appendChild(c.html(`<a href="/frame?l" target="${c.id}b">x</a>`)).click(); });
+
+  await new Promise(r => (document.readyState === "complete" ? r() : addEventListener("load", r)));
+  // (idle: polls since the last document, as the runtime's tasks wait while it fetches one)
+  let idle = 0;
+  addEventListener("message", e => {
+    if (!e.data || !e.data.request || e.data.request.query === "own") return;
+    idle = 0;
+    const r = e.data.request, c = cases.find(c => e.data.name.replace(/[ab]$/, "") === c.id);
+    if (c) c.got.push(`${e.data.name.at(-1)}: ${r.method} ?${r.query} ${r.body}`.trim() + (r.referer ? " from " + new URL(r.referer).pathname + new URL(r.referer).search : ""));
+  });
+  const quiet = async n => { for (idle = 0; idle < n; idle++) await sleep(100); };
+  await quiet(5);
+  for (let i = 0; i < cases.length; i += 20) {
+    const batch = cases.slice(i, i + 20);
+    await Promise.race([Promise.all(batch.map(c => c.run())), sleep(5000)]);
+    await quiet(9);
+  }
+  for (const c of cases)
+    log.push(`${c.title}: ${c.got.sort().join(" | ") || "-"}${c.notes.length ? "; " + c.notes.join(", ") : ""}`);
+  log.push("page " + location.pathname);
+  log.push("done");
+})();
+</script></body></html>

@@ -1,0 +1,8 @@
+{
+  "about": "forms and links moved to another document of this origin (GAPS B508): submit(), requestSubmit(), clicks and events load in the frame they are in, by its URL and <base>; reset() of controls made in either window, and a document with no window",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 16
+}
