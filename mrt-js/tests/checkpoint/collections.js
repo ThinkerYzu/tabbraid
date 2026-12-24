@@ -78,6 +78,10 @@ if (lists.bridged) {
   range.min = 60;
   range.min = 0;
   image.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: image.getBoundingClientRect().x + 7, clientY: image.getBoundingClientRect().y + 9 }));
+  // (a file input's lists: the same objects after the restore)
+  const file = document.getElementById("file");
+  lists.files = file.files;
+  lists.entries = file.webkitEntries;
   select.selectedIndex = 2;
   lists.sheet = document.querySelector("style").sheet;
   lists.sheet.note = "sheet expando";

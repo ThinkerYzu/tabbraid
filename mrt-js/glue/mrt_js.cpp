@@ -4649,8 +4649,9 @@ class InputTypeChange {
     size_t len;
     std::string value;
     if (mrt_dom_get_attr_ns(tJs->host, mInput, "", 0, "value", 5, &s, &len)) value.assign(s, len);
-    // (an input with no value at all, as most are when script sets their type)
-    if (value.empty() && mOldType != "range" && mOldType != "color" && !(mrt_dom_form_state(tJs->host, mInput) & FORM_VALUE_DIRTY)) return;
+    // (an input with no value at all, as most are when script sets their type; a file input may have a
+    // FileList to forget)
+    if (value.empty() && mOldType != "range" && mOldType != "color" && mOldType != "file" && !(mrt_dom_form_state(tJs->host, mInput) & FORM_VALUE_DIRTY)) return;
     JS::RootedValueArray<4> args(cx);
     JS::RootedValue rval(cx);
     if (!Wrap(cx, mInput, args[0]) || !NewString(cx, mOldType.data(), mOldType.size(), args[1]) ||

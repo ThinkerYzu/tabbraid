@@ -134,9 +134,10 @@ static bool Global_mrtEventHandlers(JSContext* cx, unsigned argc, JS::Value* vp)
 //   string    the attribute, "" when absent; the setter sets ToString(v)
 //   nullable  the attribute or null; the setter removes it for null (crossOrigin, role, aria-*)
 //   url       "" when absent, else resolved against the page's URL by the adapter __mrt.reflectURL
-//             (with encode: non-ASCII percent-encoded as the URL serializer gives it); the setter sets
+//             (with encode: non-ASCII percent-encoded as the URL serializer gives it); the setter sets.
+//             With "document", the document's URL when absent or empty (a form's action)
 //   bool      whether the attribute is present; the setter sets "" or removes it
-//   enum      the keyword the value matches ASCII case-insensitively, else `missing`
+//   enum      the keyword the value matches ASCII case-insensitively, else `invalid`; `missing` when absent
 //   long      Gecko's integer parse (ParseHTMLInteger and its non-negative, positive and dimension
 //             forms), else the default; the setter writes ToInt32(v), with the limited length checks
 //             (maxLength/minLength against `other`: IndexSizeError)
@@ -153,10 +154,11 @@ struct ReflectSpec {
   ReflectKind kind = RK_STRING;
   std::string attr;
   bool encode = false;                  // (url)
+  bool documentURL = false;             // (url: the document's when absent or empty)
   bool nullToEmpty = false;             // (string: [LegacyNullToEmptyString], null sets "")
   std::vector<std::string> keywords;    // (enum, lowercase; tokens: the supported tokens)
   bool hasSupported = false;            // (tokens: whether the attribute has supported tokens)
-  std::string missing;                  // (enum)
+  std::string missing, invalid;         // (enum)
   ReflectParse parse = RP_INT;          // (long, unsigned)
   int32_t dflt = 0;
   bool clamp = false;
@@ -173,7 +175,7 @@ static std::unordered_map<std::string, int> sReflectSpecIndex;
 static size_t ReflectSpecBytes() {
   size_t n = sReflectSpecs.size() * sizeof(ReflectSpec) + sReflectSpecIndex.bucket_count() * sizeof(void*);
   for (const ReflectSpec& s : sReflectSpecs) {
-    n += s.attr.capacity() + s.missing.capacity() + s.other.capacity() + s.keywords.capacity() * sizeof(std::string);
+    n += s.attr.capacity() + s.missing.capacity() + s.invalid.capacity() + s.other.capacity() + s.keywords.capacity() * sizeof(std::string);
   }
   for (auto& [k, v] : sReflectSpecIndex) n += k.capacity() + sizeof(v) + 2 * sizeof(void*);
   return n;
@@ -249,11 +251,16 @@ static bool Reflected_get(JSContext* cx, unsigned argc, JS::Value* vp) {
       }
       return NewString(cx, v->data(), v->size(), args.rval());
     case RK_URL: {
-      if (!v) return ReflectedString(cx, v, args.rval());
+      bool documentURL = spec->documentURL && (!v || v->empty());
+      if (!v && !documentURL) return ReflectedString(cx, v, args.rval());
       // (the page's URL is bridge.js's: the adapter of the member's window)
       JSAutoRealm ar(cx, &args.callee());
       JS::RootedValueArray<2> argv(cx);
-      if (!NewString(cx, v->data(), v->size(), argv[0])) return false;
+      if (documentURL) {
+        argv[0].setNull();
+      } else if (!NewString(cx, v->data(), v->size(), argv[0])) {
+        return false;
+      }
       argv[1].setBoolean(spec->encode);
       if (!CallMrtHook(cx, "reflectURL", argv, args.rval())) {
         if (JS_IsExceptionPending(cx)) return false;
@@ -272,7 +279,8 @@ static bool Reflected_get(JSContext* cx, unsigned argc, JS::Value* vp) {
           if (k == lower) return NewString(cx, k.data(), k.size(), args.rval());
         }
       }
-      return NewString(cx, spec->missing.data(), spec->missing.size(), args.rval());
+      const std::string& other = v ? spec->invalid : spec->missing;
+      return NewString(cx, other.data(), other.size(), args.rval());
     }
     case RK_LONG: {
       std::optional<int32_t> n = ParseReflectedInt(v, spec->parse);
@@ -405,7 +413,7 @@ static int InternReflectSpec(JSContext* cx, JS::HandleObject arr) {
   s.attr = part(1);
   if (kind == "string") s.kind = RK_STRING, s.nullToEmpty = part(2) == "null-empty";
   else if (kind == "nullable") s.kind = RK_NULLABLE;
-  else if (kind == "url") s.kind = RK_URL, s.encode = part(2) == "true";
+  else if (kind == "url") s.kind = RK_URL, s.encode = part(2) == "true", s.documentURL = part(3) == "document";
   else if (kind == "bool") s.kind = RK_BOOL;
   else if (kind == "imgdim") s.kind = RK_IMGDIM;
   else if (kind == "tokens") {
@@ -429,6 +437,7 @@ static int InternReflectSpec(JSContext* cx, JS::HandleObject arr) {
       at = sp + 1;
     }
     s.missing = part(3);
+    s.invalid = parts.size() > 4 ? part(4) : s.missing;
   } else if (kind == "long" || kind == "unsigned") {
     s.kind = kind == "long" ? RK_LONG : RK_UNSIGNED;
     const std::string p = part(2);

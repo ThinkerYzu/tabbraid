@@ -83,7 +83,7 @@ mod linux {
          <select id='pick'><option>one</option><option>two</option><option>three</option></select></form>\
          <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'><output id='out'>first</output>\
          <form id='shop' onsubmit='return false'><input type='range' id='range' name='r'>\
-         <input type='image' id='image' src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' style='width: 30px; height: 20px'></form></body></html>";
+         <input type='image' id='image' src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' style='width: 30px; height: 20px'><input type='file' id='file'></form></body></html>";
     const QUERIES: &str = include_str!("checkpoint/queries.js");
     /// The queries fixture's document: a list of three items with an attribute.
     const QUERIES_HTML: &str = "<!doctype html><body><ul id='list' title='the list'><li id='a'>alpha</li><li id='b'>beta</li>\
@@ -1776,6 +1776,13 @@ mod linux {
                 const output = document.getElementById("out"), image = document.getElementById("image");
                 const shop = [...new FormData(document.getElementById("shop"), image)].join();
                 if (shop !== "r,60,x,7,y,9") fail("range value and click point " + shop);
+                const file = document.getElementById("file");
+                if (file.files !== lists.files || file.webkitEntries !== lists.entries || !(lists.files instanceof FileList) ||
+                    lists.files.length !== 0 || lists.files.item(0) !== null) fail("file lists ");
+                file.files = lists.files;
+                if (file.files !== lists.files) fail("a restored FileList set");
+                // (setting files makes a new webkitEntries, as in Firefox)
+                lists.entries = file.webkitEntries;
                 if (output.value !== "now" || output.defaultValue !== "first") fail("output value " + output.value + " " + output.defaultValue);
                 if (select.selectedIndex !== 2 || select.value !== "three" || lists.options.selectedIndex !== 2 ||
                     document.querySelector("option:checked").textContent !== "three") fail("selectedness");

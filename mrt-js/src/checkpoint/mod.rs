@@ -524,6 +524,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task 3149d) a range input's value that is not script's, and where an image button was clicked
     ("bridge.js rangeValues", "nodes"),
     ("bridge.js imageClickPoints", "nodes"),
+    // (task 780bf) a file input's FileList and webkitEntries, and the length of each such list
+    ("bridge.js fileLists", "nodes"),
+    ("bridge.js fileEntries", "nodes"),
+    ("bridge.js listLengths", "objects"),
     ("bridge.js textareaValues", "nodes"),
     // (task 4400a) an output's default value, while its value is script's
     ("bridge.js outputDefaults", "nodes"),
@@ -861,6 +865,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("URLSearchParams", "save"),
     ("Headers", "save"),
     ("FormData", "save"),
+    // (task 780bf) its length is in bridge.js's listLengths, an "objects" table
+    ("FileList", "save"),
     // (task fddfa) their state is in bridge.js's internalsStates and customStates
     ("ElementInternals", "save"),
     ("CustomStateSet", "save"),

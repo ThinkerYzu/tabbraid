@@ -2987,10 +2987,22 @@
   // non-ASCII percent-encoded with `encode`; `v` itself when it does not resolve. (The adapter is not
   // given the element: one in another document, createHTMLDocument's or DOMParser's, resolves
   // against the window's document's base too, where Firefox uses that document's URL: GAPS B404.)
+  // Null is the document's own URL (a form's action, a button's formAction: HTMLFormElement::GetAction).
   global.__mrt.reflectURL = (v, encode) => {
+    if (v === null) return pageURL.href;
     try { const r = resolveInDocument(v); return encode ? encodeNonASCII(r) : r; } catch (e) { return v; }
   };
-  if (!isWorker) for (const name of URL_ATTRS) reflectAs(name, ["url", name, "true"]);
+  if (!isWorker) {
+    for (const name of URL_ATTRS) reflectAs(name, name === "action" ? ["url", name, "true", "document"] : ["url", name, "true"]);
+    // A submit button's own values for the form's (nsGenericHTMLFormControlElementWithState::GetFormAction,
+    // GetFormEnctype and GetFormMethod: "" without the attribute, the default for a bad one)
+    reflectAs("formAction", ["url", "formaction", "true", "document"]);
+    reflectAs("formEnctype", ["enum", "formenctype", "application/x-www-form-urlencoded multipart/form-data text/plain", "", "application/x-www-form-urlencoded"]);
+    reflectAs("formMethod", ["enum", "formmethod", "get post dialog", "", "get"]);
+    reflectAs("formTarget", ["string", "formtarget"]);
+    reflectAs("wrap", ["string", "wrap"]);
+    onHTMLInterface("HTMLOptGroupElement", ({ prototype: proto }) => nativeReflect(proto, "label", ["string", "label"]));
+  }
   const STRING_ATTRS = { type: "type", rel: "rel", charset: "charset", crossOrigin: "crossorigin", integrity: "integrity",
     nonce: "nonce", name: "name", content: "content", media: "media", alt: "alt", title: "title", lang: "lang",
     target: "target", value: "value", placeholder: "placeholder", width: "width", height: "height", as: "as", referrerPolicy: "referrerpolicy",
@@ -3011,6 +3023,7 @@
     for (const n of HTML_ATTRIBUTE_OWNERS.type) onHTMLInterface(n, ({ prototype: proto }) => {
       if (Object.prototype.hasOwnProperty.call(proto, "type")) return;
       if (FIXED_TYPES[n]) lazyMember(proto, "type", "getter", 0, LAZY_HTML_MEMBERS);
+      else if (n === "HTMLSelectElement") lazyMember(proto, "type", "getter", 0, LAZY_OPTIONS);
       else nativeReflect(proto, "type", TYPE_ENUMS[n] || ["string", "type"]);
     });
   }
@@ -3040,8 +3053,8 @@
     // unsigned long: parse, default, clamped; setter ToUint32, above 2^31 - 1 the default; native
     const unsignedAttr = (C, prop, attr, parse, dflt, { clamp, onZero } = {}) =>
       nativeReflect(C.prototype, prop, ["unsigned", attr, parse, `${dflt}`, clamp ? `${clamp[0]}` : "", clamp ? `${clamp[1]}` : "", onZero || ""]);
-    // the members with rules of their own (input width/height, marquee loop, meter and progress,
-    // valueAsNumber): native stand-ins over the piece "html-numbers" (native_html.h, task bd9f6)
+    // the members with rules of their own (input width/height, marquee loop, meter and progress):
+    // native stand-ins over the piece "html-numbers" (native_html.h, task bd9f6)
     const L = (proto, name) => lazyMember(proto, name, "accessor", 0, LAZY_HTML_NUMBERS);
     // fn(C) once the window makes HTML element interface `name`
     const H = (name, fn) => onHTMLInterface(name, fn);
@@ -3077,10 +3090,17 @@
     });
     H("HTMLTableColElement", C => unsignedAttr(C, "span", "span", "nonneg", 1, { clamp: [1, 1000] }));
     H("HTMLMeterElement", M => { for (const name of ["min", "max", "value", "low", "high", "optimum"]) L(M.prototype, name); });
-    H("HTMLProgressElement", P => { for (const name of ["max", "value"]) L(P.prototype, name); });
-    H("HTMLInputElement", I => {
-      L(I.prototype, "valueAsNumber");
-      for (const name of ["min", "max", "step"]) nativeReflect(I.prototype, name, ["string", name]);
+    H("HTMLProgressElement", P => {
+      for (const name of ["max", "value"]) L(P.prototype, name);
+      lazyMember(P.prototype, "position", "getter", 0, LAZY_HTML_NUMBERS);
+    });
+    H("HTMLInputElement", ({ prototype: proto }) => {
+      // (over the piece "forms-input", with the value they read and set)
+      lazyMember(proto, "valueAsNumber", "accessor", 0, LAZY_INPUT);
+      for (const name of ["min", "max", "step", "accept", "pattern"]) nativeReflect(proto, name, ["string", name]);
+      nativeReflect(proto, "alpha", ["bool", "alpha"]);
+      nativeReflect(proto, "colorSpace", ["enum", "colorspace", "limited-srgb display-p3", "limited-srgb"]);
+      nativeReflect(proto, "webkitdirectory", ["bool", "webkitdirectory"]);
     });
     // HTMLLabelElement.htmlFor reflects for
     H("HTMLLabelElement", C => nativeReflect(C.prototype, "htmlFor", ["string", "for"]));
@@ -3134,25 +3154,10 @@
       {
         const max = el => { const v = num(el, "max"); return v === null || v <= 0 ? 1 : v; };
         doubleAttr("HTMLProgressElement", "max", max, true);
-        doubleAttr("HTMLProgressElement", "value", el => { const v = num(el, "value"); return v === null || v < 0 ? 0 : mathMin(v, max(el)); });
+        const value = el => { const v = num(el, "value"); return v === null || v < 0 ? 0 : mathMin(v, max(el)); };
+        doubleAttr("HTMLProgressElement", "value", value);
+        lazyImpls["HTMLProgressElement.get position"] = function () { return num(this, "value") === null ? -1 : value(this) / max(this); };
       }
-      // HTMLInputElement.valueAsNumber for number, range and date inputs (time, datetime-local, month
-      // and week read NaN here: GAPS B277); InvalidStateError on setting one it does not
-      // apply to
-      const NUMERIC_TYPES = ["date", "month", "week", "time", "datetime-local", "number", "range"];
-      const inputType = el => (attrOf(el, "type") || "").toLowerCase();
-      def("HTMLInputElement", "valueAsNumber", function () {
-        const type = inputType(this), v = this.value;
-        if (type === "number" || type === "range") return parseDouble(v) ?? NaN;
-        if (type === "date") { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(v); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : NaN; }
-        return NaN;
-      }, function (v) {
-        const type = inputType(this), n = Number(v);
-        if (!NUMERIC_TYPES.includes(type)) throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
-        if (n === Infinity || n === -Infinity) throw new TypeError("HTMLInputElement.valueAsNumber setter: Value being assigned is not a finite floating-point value.");
-        if (type === "number" || type === "range") this.value = numberIsNaN(n) ? "" : `${n}`;
-        else if (type === "date") this.value = numberIsNaN(n) ? "" : new Date(n).toISOString().slice(0, 10);
-      });
       // @END html-numbers
     };
   }
@@ -4733,7 +4738,7 @@
     if (n === undefined) throw new TypeError(`'${member}' called on an object that does not implement interface ${name}.`);
     return n;
   };
-  // DOMRectList and StyleSheetList: objects of their interface, as bridge.js wrote NodeList's
+  // DOMRectList, FileList and StyleSheetList: objects of their interface, as bridge.js wrote NodeList's
   const listClass = (name, members = {}) => {
     const C = function () { throw new TypeError("Illegal constructor."); };
     defineOwn(C, "name", { value: name });
@@ -4756,6 +4761,7 @@
   const NodeList = global.__mrt.nativeInterface("NodeList");
   const HTMLCollection = global.__mrt.nativeInterface("HTMLCollection");
   const DOMRectList = listClass("DOMRectList");
+  const FileList = listClass("FileList");
   const makeList = (C, items) => {
     const list = objectCreate(C.prototype);
     for (let i = 0; i < items.length; i++) defineOwn(list, i, { value: items[i], writable: false, enumerable: true, configurable: true });
@@ -4888,6 +4894,8 @@
     }
     if (!Object.prototype.hasOwnProperty.call(FP, "acceptCharset")) nativeReflect(FP, "acceptCharset", ["string", "accept-charset"]);
     lazyMember(FP, "length", "getter", 0, LAZY_FORM);
+    // (an interface with an indexed getter has Array's iterator; the select's is below)
+    defineOwn(FP, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
     lazyMember(HTMLFieldSetElement.prototype, "elements", "getter", 0, LAZY_FORM);
     lazyPieces[LAZY_FORM] = () => {
       // @PIECE forms-form
@@ -6356,6 +6364,9 @@
   // the control's state is kept: its dirty value and checkedness dropped, so its value, checkedness
   // and selectedness are its defaults again
   const controlResets = { __proto__: null };
+  // the value getters of input and textarea, by local name: not the page's `value`, which React replaces
+  // on its controls
+  const valueGetters = { __proto__: null };
   // What of a control is kept while its document is left and given back when it is loaded again, by
   // local name: [its state as JSON, or null, given its KEYED_* flags; the giving back] (Gecko's SaveState
   // and RestoreState of the same classes; mrt_js.cpp's KEYED_*, GAPS B473). A button has only its
@@ -6377,6 +6388,7 @@
     const normalizeLines = v => v.replace(/\r\n?/g, "\n");
     LZ(HTMLTextAreaElement.prototype, "defaultValue", "accessor");
     LZ(HTMLTextAreaElement.prototype, "value", "accessor");
+    valueGetters.textarea = objectGetOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").get;
     LZ(HTMLTextAreaElement.prototype, "textLength", "getter");
     // HTMLOutputElement's value and defaultValue: its value is its text. The default value is its text
     // too until script sets the value; it is kept here from then until a reset (Gecko's
@@ -6455,8 +6467,9 @@
   const hasTextSelection = el => el.localName === "textarea" || SELECTION_TYPES.has(inputType(el));
   // (an email or number input has a selection too, which select() makes, but does not show it)
   const keepsTextSelection = el => el.localName === "textarea" || SINGLE_LINE_TYPES.has(inputType(el));
+  const controlText = el => reflectApply(valueGetters[el.localName], el, []);
   const textSelection = el => {
-    const length = el.value.length, s = textSelections.get(el) || { start: 0, end: 0, backward: false };
+    const length = controlText(el).length, s = textSelections.get(el) || { start: 0, end: 0, backward: false };
     return { start: mathMin(s.start, length), end: mathMin(s.end, length), backward: s.backward };
   };
   const fireTextSelectionEvent = (el, type) =>
@@ -6472,7 +6485,7 @@
     global.__mrt.queueTask(selectionChangeTask(el));
   };
   const setTextSelection = (el, start, end, direction) => {
-    const length = el.value.length;
+    const length = controlText(el).length;
     end = mathMin(end, length);
     start = mathMin(start, end);
     const old = textSelection(el), backward = direction === "backward";
@@ -6484,7 +6497,7 @@
   // the value setter's (ValueSetterOption::MoveCursorToEndIfValueChanged): a caret that moves
   // queues a selectionchange, not a select
   function textValueSet(el, old) {
-    const value = el.value;
+    const value = controlText(el);
     if (value === old || !keepsTextSelection(el)) return;
     const s = textSelection(el);
     textSelections.set(el, { start: value.length, end: value.length, backward: false });
@@ -6499,7 +6512,7 @@
     LZ(proto, "selectionStart", "accessor");
     LZ(proto, "selectionEnd", "accessor");
     LZ(proto, "selectionDirection", "accessor");
-    LZ(proto, "setSelectionRange", "method", 3);
+    LZ(proto, "setSelectionRange", "method", 2);
     // HTMLInputElement::Select and HTMLTextAreaElement::Select: a focusable control takes the focus
     // without scrolling, then all its text is selected (an input that is not a single-line text
     // control does nothing)
@@ -6571,10 +6584,11 @@
       return { c: bigInt(m[1] + fraction), e: Number(m[3] || 0) - fraction.length };
     };
     // Decimal::toString: at most 15 digits when it has a fraction, an exponent below 1e-6 or for a
-    // number that has one itself
+    // number of more than the 18 digits a Decimal keeps (1e+21)
     const decimalText = (c, e) => {
       const sign = c < 0n ? "-" : "";
       if (c < 0n) c = -c;
+      while (c >= 1000000000000000000n) { c /= 10n; e++; }
       if (c === 0n) return "0";
       let last = 0n;
       while (e < 0 && c >= 1000000000000000n) { last = c % 10n; c /= 10n; e++; }
@@ -6595,7 +6609,7 @@
       const given = decimalOf(v), min = attr("min"), step = attr("step");
       const all = [given, min, attr("max") || { c: 100n, e: 0 }, step && step.c > 0n ? step : { c: 1n, e: 0 }, min || attr("value")];
       // (one more digit than any of them has, for the halves)
-      const e = mathMin(...all.map(d => (d ? d.e : 0))) - 1, top = mathMax(...all.map(d => (d ? d.e : 0)));
+      const e = mathMin(...all.map(d => (d ? d.e : 0))) - 1;
       const [, low, high, unit, base] = all.map(d => (d ? d.c * 10n ** bigInt(d.e - e) : 0n));
       let value = given ? given.c * 10n ** bigInt(given.e - e) : high <= low ? low : low + (high - low) / 2n, changed = !given;
       if (given && (value < low || high < low)) { value = low; changed = true; }
@@ -6609,11 +6623,15 @@
           else if ((!aboveIsClosest || !inRange(above)) && inRange(below)) { value = below; changed = true; }
         }
       }
-      if (!changed) return v;
-      // (a number of whole powers of ten keeps its exponent: 1e+21)
-      let exponent = e;
-      while (exponent < mathMax(top, 0) && value !== 0n && value % 10n === 0n) { value /= 10n; exponent++; }
-      return decimalText(value, exponent);
+      return changed ? decimalText(value, e) : v;
+    };
+    // A file input's files and webkitEntries, by the input, made when first read. Both are always
+    // empty: the runtime has no file picker. A change of the files or of the type drops them
+    // (HTMLInputElement::AfterSetFilesOrDirectories).
+    const fileLists = new WeakMap(), fileEntries = new WeakMap();
+    const dropFiles = el => {
+      fileLists.delete(el);
+      fileEntries.delete(el);
     };
     const styleNative = global.__mrtStyle;
     const sanitizeColor = (el, v) => {
@@ -6654,6 +6672,7 @@
     // flag goes with it, so an input that comes back to the mode has the attribute's value. Within the
     // mode a dirty value is sanitized again for the new type.
     global.__mrt.inputTypeChanged = (el, oldType, newType, attr) => {
+      if (oldType === "file") dropFiles(el);
       if (modeOfType(oldType) !== "value") return undefined;
       const dirty = listLengthHas(inputValues, el), value = dirty ? listLengthOf(inputValues, el) : cleanValue(el, oldType, attr);
       rangeValues.delete(el);
@@ -6676,6 +6695,7 @@
     };
     LZ(HTMLInputElement.prototype, "defaultValue", "accessor");
     LZ(HTMLInputElement.prototype, "value", "accessor");
+    valueGetters.input = objectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "value").get;
     // the indeterminate IDL attribute (HTMLInputElement::SetIndeterminate), kept in the arena alone
     LZ(HTMLInputElement.prototype, "indeterminate", "accessor");
     LZ(HTMLInputElement.prototype, "defaultChecked", "accessor");
@@ -6686,10 +6706,15 @@
       const old = el.value;
       inputValues.delete(el);
       rangeValues.delete(el);
+      dropFiles(el);
       setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CHECKED_SET | FORM_CHECKED, 0);
       textValueSet(el, old);
     };
     LZ(HTMLInputElement.prototype, "checked", "accessor");
+    for (const name of ["files", "valueAsDate"]) LZ(HTMLInputElement.prototype, name, "accessor");
+    for (const name of ["list", "textLength", "webkitEntries"]) LZ(HTMLInputElement.prototype, name, "getter");
+    for (const name of ["stepUp", "stepDown"]) LZ(HTMLInputElement.prototype, name, "method", 0);
+    const jsDate = Date, dateGetTime = Date.prototype.getTime;
     const isChecked = el => (checkedSet(el) ? (formStateOf(el) & FORM_CHECKED) !== 0 : hasAttribute(el, "checked"));
     // HTMLInputElement::DoSetChecked: a radio that becomes checked unchecks the others of its group. The
     // first one of a group to be set to unchecked marks the others as set too, to what they are
@@ -6730,21 +6755,172 @@
       // @PIECE forms-input
       const def = lazyDef, defM = lazyDefM;
       def("HTMLInputElement", "defaultValue", function () { return readAttribute(this, "value") ?? ""; }, function (v) { writeAttribute(this, "value", String(v)); });
-      def("HTMLInputElement", "value", function () {
-            const mode = valueMode(this);
-            if (mode === "value") return inputValues.has(this) ? inputValues.get(this) : cleanValue(this, typeOf(this), readAttribute(this, "value") ?? "");
-            if (mode === "default/on") return readAttribute(this, "value") ?? "on";
-            return mode === "filename" ? "" : readAttribute(this, "value") ?? "";
-          }, function (v) {
-            v = v === null ? "" : String(v);
-            const mode = valueMode(this);
-            if (mode === "value") { const old = this.value; inputValues.set(this, sanitize(this, v)); setDirtyValue(this, inputValues.get(this)); textValueSet(this, old); }
-            else if (mode === "filename") { if (v !== "") throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError"); }
-            else {
-              writeAttribute(this, "value", v);
-              if (typeOf(this) === "hidden") formControlNative(15, this);
-            }
+      // HTMLInputElement::GetValue and SetValue, not the page's `value`: React replaces that one on its inputs
+      const valueOf = el => {
+        const mode = valueMode(el);
+        if (mode === "value") return inputValues.has(el) ? inputValues.get(el) : cleanValue(el, typeOf(el), readAttribute(el, "value") ?? "");
+        if (mode === "default/on") return readAttribute(el, "value") ?? "on";
+        return mode === "filename" ? "" : readAttribute(el, "value") ?? "";
+      };
+      const setValue = (el, v) => {
+        const mode = valueMode(el);
+        if (mode === "value") { const old = valueOf(el); inputValues.set(el, sanitize(el, v)); setDirtyValue(el, inputValues.get(el)); textValueSet(el, old); }
+        else if (mode === "filename") {
+          if (v !== "") throw invalidState();
+          dropFiles(el);
+        } else {
+          writeAttribute(el, "value", v);
+          if (typeOf(el) === "hidden") formControlNative(15, el);
+        }
+      };
+      def("HTMLInputElement", "value", function () { return valueOf(this); }, function (v) { setValue(this, v === null ? "" : String(v)); });
+      def("HTMLInputElement", "textLength", function () { return valueOf(this).length; });
+      // GetListInternal: the first element with that id in the input's own tree, if it is a datalist
+      def("HTMLInputElement", "list", function () {
+            const id = readAttribute(this, "list");
+            if (!id || !this.isConnected) return null;
+            const target = reflectApply(nodeGetRootNode, this, []).getElementById(id);
+            return target && isHTMLTag(target, "datalist") ? target : null;
           });
+      const keepFor = (table, el, made) => {
+        table.set(el, made);
+        formControlNative(5, el);
+        return made;
+      };
+      def("HTMLInputElement", "files", function () {
+            if (typeOf(this) !== "file") return null;
+            return fileLists.get(this) || keepFor(fileLists, this, brand(makeList(FileList, [])));
+          }, function (v) {
+            if (v === null || v === undefined) return;
+            if (!implementsInterface(v, "FileList")) throw new TypeError("HTMLInputElement.files setter: Value being assigned does not implement interface FileList.");
+            if (typeOf(this) !== "file") return;
+            dropFiles(this);
+            keepFor(fileLists, this, v);
+          });
+      def("HTMLInputElement", "webkitEntries", function () {
+            return fileEntries.get(this) || keepFor(fileEntries, this, objectFreeze([]));
+          });
+
+      // ---- a value as a number, and steps ----
+      //
+      // The numbers are exact decimals { c, e }, as Gecko's Decimal. A date's, time's or datetime-local's
+      // is its milliseconds since 1970. month and week are text inputs in Firefox (the pref
+      // dom.forms.datetime.others), so none of this applies to them.
+      const DAY = 86400000, MAX_TIME = 8.64e15;
+      // [the milliseconds or units of 1 of `step`, the default step]
+      const STEPS = { __proto__: null, number: [1, 1], range: [1, 1], date: [DAY, 1], time: [1000, 60], "datetime-local": [1000, 60] };
+      // days since 1970 of a date in the Gregorian calendar, and the date of such a day as yyyy-mm-dd ("" before year 1)
+      const dayOf = (year, month, day) => {
+        if (month < 3) year--;
+        const era = mathFloor(year / 400), y = year - era * 400;
+        return era * 146097 + y * 365 + mathFloor(y / 4) - mathFloor(y / 100) + mathFloor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1 - 719468;
+      };
+      const pad = (n, length) => `${n}`.padStart(length, "0");
+      const dayText = day => {
+        day += 719468;
+        const era = mathFloor(day / 146097), d = day - era * 146097;
+        const y = mathFloor((d - mathFloor(d / 1460) + mathFloor(d / 36524) - mathFloor(d / 146096)) / 365);
+        const inYear = d - (365 * y + mathFloor(y / 4) - mathFloor(y / 100)), m = mathFloor((5 * inYear + 2) / 153);
+        const month = m < 10 ? m + 3 : m - 9, year = y + era * 400 + (month < 3 ? 1 : 0);
+        return year < 1 ? "" : `${pad(year, 4)}-${pad(month, 2)}-${pad(inYear - mathFloor((153 * m + 2) / 5) + 1, 2)}`;
+      };
+      const timeText = ms => {
+        const seconds = mathFloor(ms / 1000) % 60, rest = ms % 1000;
+        return `${pad(mathFloor(ms / 3600000), 2)}:${pad(mathFloor(ms / 60000) % 60, 2)}` + (seconds || rest ? ":" + pad(seconds, 2) : "") + (rest ? "." + pad(rest, 3) : "");
+      };
+      // ParseDate, ParseTime and ParseDateTimeLocal: milliseconds, NaN past the last date, or null
+      const parseDate = v => {
+        const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(v);
+        if (!m) return null;
+        const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+        if (year < 1 || year > 2147483647 || month < 1 || month > 12 || day < 1) return null;
+        const first = dayOf(year, month, 1), next = month === 12 ? dayOf(year + 1, 1, 1) : dayOf(year, month + 1, 1);
+        return day > next - first ? null : (first + day - 1) * DAY;
+      };
+      const parseTime = v => {
+        const m = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,3}))?)?$/.exec(v);
+        return m && ((Number(m[1]) * 60 + Number(m[2])) * 60 + Number(m[3] || 0)) * 1000 + Number((m[4] || "").padEnd(3, "0"));
+      };
+      const parseMs = (type, v) => {
+        let ms;
+        if (type === "date") ms = parseDate(v);
+        else if (type === "time") ms = parseTime(v);
+        else {
+          const at = v.includes("T") ? v.indexOf("T") : v.indexOf(" ");
+          const day = at < 0 ? null : parseDate(v.slice(0, at)), time = at < 0 ? null : parseTime(v.slice(at + 1));
+          ms = day === null || time === null ? null : day + time;
+        }
+        return ms > MAX_TIME ? NaN : ms;
+      };
+      // ConvertStringToNumber (null for none) and ConvertNumberToString ("" for a date out of range)
+      const toDecimal = (type, v) => {
+        if (v === null) return null;
+        if (type === "number" || type === "range") return decimalOf(v);
+        const ms = parseMs(type, v);
+        return ms === null || numberIsNaN(ms) ? null : { c: bigInt(ms), e: 0 };
+      };
+      const toText = (type, c, e) => {
+        if (type === "number" || type === "range") return decimalText(c, e);
+        const ms = mathFloor(Number(`${c}e${e}`)), inDay = ((ms % DAY) + DAY) % DAY;
+        if (type === "time") return timeText(inDay);
+        const date = ms > MAX_TIME || ms < -MAX_TIME ? "" : dayText(mathFloor(ms / DAY));
+        return type === "date" || !date ? date : `${date}T${timeText(inDay)}`;
+      };
+      def("HTMLInputElement", "valueAsNumber", function () {
+            const type = typeOf(this), d = STEPS[type] ? toDecimal(type, valueOf(this)) : null;
+            return d ? Number(`${d.c}e${d.e}`) : NaN;
+          }, function (v) {
+            const n = Number(v), type = typeOf(this);
+            if (n === Infinity || n === -Infinity) throw new TypeError("HTMLInputElement.valueAsNumber setter: Value being assigned is infinite.");
+            if (!STEPS[type]) throw invalidState();
+            const d = numberIsNaN(n) ? null : decimalOf(`${n}`);
+            setValue(this, d ? toText(type, d.c, d.e) : "");
+          });
+      const hasDate = type => type === "date" || type === "time";
+      def("HTMLInputElement", "valueAsDate", function () {
+            const type = typeOf(this), ms = hasDate(type) ? parseMs(type, valueOf(this)) : null;
+            return ms === null ? null : new jsDate(ms);
+          }, function (v) {
+            if (v === undefined) v = null;
+            if (v !== null && typeof v !== "object" && typeof v !== "function") throw new TypeError("HTMLInputElement.valueAsDate setter: Value being assigned is not an object.");
+            const type = typeOf(this);
+            if (!hasDate(type)) throw invalidState();
+            let ms = NaN;
+            if (v !== null) try { ms = reflectApply(dateGetTime, v, []); } catch (e) {
+              throw new TypeError("HTMLInputElement.valueAsDate setter: Value being assigned is not a date.");
+            }
+            setValue(this, numberIsNaN(ms) ? "" : toText(type, bigInt(ms), 0));
+          });
+      // HTMLInputElement::ApplyStep and GetValueIfStepped: `n` steps from the value, the first one to the
+      // nearest step, kept in the range; the value stays when that would move it the other way
+      const applyStep = (el, n, name) => {
+        const type = typeOf(el), attr = name => readAttribute(el, name), number = name => toDecimal(type, attr(name));
+        if (!STEPS[type]) throw new DOMException(`${name}: Step doesn't apply to this input type`, "InvalidStateError");
+        const [scale, normal] = STEPS[type], given = attr("step");
+        if (given !== null && /^any$/i.test(given)) throw new DOMException(`${name}: Can't step an input with step="any"`, "InvalidStateError");
+        let unit = decimalOf(given);
+        if (!unit || unit.c <= 0n) unit = { c: bigInt(normal), e: 0 };
+        if (type === "date") unit = { c: bigInt(mathMax(mathRound(Number(`${unit.c}e${unit.e}`)), 1)), e: 0 };
+        const limit = n => (type === "range" ? { c: n, e: 0 } : null);
+        const all = [{ c: unit.c * bigInt(scale), e: unit.e }, number("min") || number("value"), number("min") || limit(0n), number("max") || limit(100n), toDecimal(type, valueOf(el))];
+        const e = mathMin(0, ...all.map(d => (d ? d.e : 0)));
+        const [step, base, min, max, now] = all.map(d => d && d.c * 10n ** bigInt(d.e - e));
+        const past = v => (((v - (base || 0n)) % step) + step) % step;
+        const last = max === null ? null : max - past(max);
+        if (last !== null && min !== null && min > last) return;
+        let value = now === null ? 0n : now;
+        const off = past(value), count = bigInt(n);
+        if (off === 0n || n === 0) value += step * count;
+        else if (n > 0) value += step * count - off;
+        else value += step * (count + 1n) - off;
+        if (min !== null && value < min) value = min + (past(min) && step - past(min));
+        if (last !== null && value > last) value = last;
+        if (now !== null && (n > 0 ? value < now : n < 0 && value > now)) return;
+        setValue(el, toText(type, value, e));
+      };
+      const stepCount = v => (v === undefined ? 1 : v | 0);
+      defM("HTMLInputElement", "stepUp", function stepUp(n) { applyStep(this, stepCount(n), "HTMLInputElement.stepUp"); });
+      defM("HTMLInputElement", "stepDown", function stepDown(n) { applyStep(this, -stepCount(n), "HTMLInputElement.stepDown"); });
       def("HTMLInputElement", "indeterminate", function () { return (formStateOf(this) & FORM_INDETERMINATE) !== 0; }, function (v) { setFormState(this, FORM_INDETERMINATE, v ? FORM_INDETERMINATE : 0); });
       def("HTMLInputElement", "defaultChecked", function () { return hasAttribute(this, "checked"); }, function (v) { if (v) writeAttribute(this, "checked", ""); else deleteAttribute(this, "checked"); });
       def("HTMLInputElement", "checked", function () {
@@ -6969,9 +7145,9 @@
     // (the piece below reads it through this, not through the let binding)
     const optionAt = setOptionAt;
     LZ(S, "options", "getter");
+    defineOwn(S, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
     LZ(S, "length", "accessor");
     LZ(S, "form", "getter");
-    LZ(S, "type", "getter");
     LZ(S, "selectedIndex", "accessor");
     LZ(S, "value", "accessor");
     // (live over the selectedness too, which script sets outside the DOM: read each time)
@@ -6979,7 +7155,7 @@
     LZ(S, "item", "method", 1);
     LZ(S, "namedItem", "method", 1);
     // Add: before is an element (inserted before it, which must be in the select) or an index
-    LZ(S, "add", "method", 0);
+    LZ(S, "add", "method", 1);
     // remove() is ChildNode's; remove(index) removes that option
     LZ(S, "remove", "method", 0);
     const qsaElement = Element.prototype.querySelectorAll;
@@ -10413,7 +10589,7 @@
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_SUBMIT);
     LZ(HTMLFormElement.prototype, "reset", "method", 0);
     LZ(HTMLFormElement.prototype, "submit", "method", 0);
-    LZ(HTMLFormElement.prototype, "requestSubmit", "method", 1);
+    LZ(HTMLFormElement.prototype, "requestSubmit", "method", 0);
     // the controls' form owner (GAPS B291; an option's and a select's are in the piece forms-options)
     for (const name of FORM_OWNER_IFACES) LZ(global[name].prototype, "form", "getter");
     lazyPieces[LAZY_SUBMIT] = () => {
@@ -17950,7 +18126,7 @@
     "BroadcastChannel", "Location", "Navigator", "CSSRule", "CSSGroupingRule", "CSSConditionRule", "CSSMediaRule", "CSSSupportsRule",
     "CSSContainerRule", "CSSLayerBlockRule", "CSSStyleRule", "CSSImportRule", "CSSNamespaceRule", "CSSKeyframesRule",
     "CSSKeyframeRule", "CSSPageRule", "CSSScopeRule", "CSSStartingStyleRule", "CSSRuleList", "StyleSheet", "CSSStyleSheet",
-    "Crypto", "DOMStringList", "FileReader", "FontFace", "FontFaceSet", "FormData", "Headers",
+    "Crypto", "DOMStringList", "FileList", "FileReader", "FontFace", "FontFaceSet", "FormData", "Headers",
     "IDBCursor", "IDBCursorWithValue", "IDBDatabase", "IDBFactory", "IDBIndex", "IDBKeyRange", "IDBObjectStore", "IDBRequest",
     "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaList", "MediaQueryList", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",
     "PerformanceObserver", "PermissionStatus", "Plugin", "PluginArray", "Request", "Response",
