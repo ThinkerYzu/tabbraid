@@ -154,7 +154,7 @@ enum NodeFlag { TEXT_CDATA = 1, COMMENT_PI = 1, DOC_XML = 1, DOC_CONTENT_TYPE = 
 static const int32_t CT_HTML = 0, CT_XML = 2, CT_XHTML = 4, CT_SVG = 6;
 // mrt_dom_link's `which`
 enum NodeLink { LINK_PARENT, LINK_FIRST, LINK_LAST, LINK_NEXT, LINK_PREV, LINK_HOST, LINK_SHADOW_ROOT,
-                LINK_SHADOW_INCLUDING_PARENT, LINK_ASSIGNED_SLOT };
+                LINK_SHADOW_INCLUDING_PARENT, LINK_ASSIGNED_SLOT, LINK_FLATTENED_PARENT };
 // A shadow root's options, as mrt_dom's SR_* constants.
 enum ShadowRootFlags { SR_CLOSED = 1, SR_CLONABLE = 2, SR_SERIALIZABLE = 4, SR_DELEGATES_FOCUS = 8, SR_MANUAL_SLOTS = 16,
                        SR_DECLARATIVE = 32, SR_FOR_INTERNALS = 64 };
@@ -4967,6 +4967,7 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //     reactions scope
 //  20 (type, value): whether the value is valid for that type, one of number, date, time and datetime-local
 //  21 its language, or undefined when nothing says
+//  22 its parent element in the flat tree, or null: a slot in a closed root too, so never for the page
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5055,6 +5056,10 @@ NATIVE(Global_mrtFormControl) {
     }
     case 3: EnqueueLifecycleCallback(ElementCallbackType::eFormReset, id, {}); return true;
     case 18: return Wrap(cx, mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT), args.rval());
+    case 22: {
+      uint32_t parent = mrt_dom_link(tJs->host, id, LINK_FLATTENED_PARENT);
+      return Wrap(cx, parent && mrt_dom_kind(tJs->host, parent) == KIND_ELEMENT ? parent : 0, args.rval());
+    }
     case 4:
     case 8: {
       uint32_t root = mrt_dom_link(tJs->host, id, LINK_SHADOW_ROOT);

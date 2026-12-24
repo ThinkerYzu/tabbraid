@@ -1664,3 +1664,5 @@ bench/http-viewer/closed-shadow-child.html
 bench/http-viewer/custom-validity.html
 bench/http-viewer/custom-validity-child.html
 bench/http-viewer/custom-validity.js
+bench/bridge-cases/scroll-into-view-slotted.html
+bench/wpt/tests/driver-slotted.html

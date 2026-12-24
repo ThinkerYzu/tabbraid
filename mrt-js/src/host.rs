@@ -2396,7 +2396,8 @@ extern "C" fn mrt_dom_link(h: *mut c_void, id: u32, which: i32) -> u32 {
         6 => h.dom.shadow_root(id),
         // the parent in the shadow-including tree, then the assigned slot
         7 => h.dom.shadow_including_parent(id),
-        _ => h.dom.assigned_slot(id),
+        8 => h.dom.assigned_slot(id),
+        _ => h.dom.flattened_parent(id),
     }
 }
 

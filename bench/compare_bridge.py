@@ -258,6 +258,8 @@ from a local server, and the two logs it writes to `window.__log` are diffed. Th
   style-out-of-flat-tree  getComputedStyle outside the flat tree (GAPS B499): a host's child in no slot, a slot's
                 unused fallback content, what is in them, as slots come and go, animated, and the children of
                 elements Firefox gives a shadow tree of its own (video, textarea, text and date inputs)
+  scroll-into-view-slotted  scrollIntoView of slotted elements (GAPS B500): the scroll containers around the slot, in open and
+                closed shadow roots, named, manual and nested slots, fallback content, and an element in no slot
   reaction-order  custom element reactions when innerHTML and its neighbours (outerHTML, insertAdjacentHTML,
                 setHTMLUnsafe, replaceChildren, textContent) replace custom elements (GAPS B465): the callbacks'
                 order, the tree each one sees, and the mutation records

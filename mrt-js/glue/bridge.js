@@ -4650,8 +4650,6 @@
     // read after a layout flush, so each container sees where the inner ones put it. Not done:
     // scroll-margin, scroll-padding (GAPS B155); an element of a frame's document does not scroll its
     // parent's.
-    // (the next ancestor in the flat tree, as the frames are built)
-    const flatParent = el => el.assignedSlot || el.parentElement || (el.parentNode?.nodeType === 11 ? el.parentNode.host : null);
     const scrollParent = el => {
       for (let p = flatParent(el); p; p = flatParent(p)) {
         if (p === p.ownerDocument.documentElement || p === p.ownerDocument.body) return null;
@@ -6328,6 +6326,9 @@
   // has any
   const formControlNative = isWorker ? null : global.__mrtFormControl;
   delete global.__mrtFormControl;
+  // an element's parent in the flat tree, as the frames are built, or null: also the slot in a closed
+  // shadow root, which Element.assignedSlot hides (B500), so the page must never get one from here
+  const flatParent = el => formControlNative(22, el);
   // an element's text set, its first text node kept (SetTextContentReusingText); only within ceReactions
   const setElementText = (el, text) => formControlNative(19, el, text);
   const isCustomControl = el => formControlNative(1, el) === 2, hasCustomControls = () => formControlNative(1) === 2;
@@ -15818,8 +15819,6 @@
     let driverTask = 0;
     const pointers = new Map();   // input source id -> pointer state
     const doc = () => global.document;
-    // the flattened tree's parent: a shadow root's host, else the parent element
-    const flatParent = n => n.parentNode && n.parentNode.nodeType === 11 && n.parentNode.host ? n.parentNode.host : n.parentElement;
     const chainOf = n => { const out = []; for (let c = n; c; c = flatParent(c)) out.push(c); return out; };
     const commonAncestor = (a, b) => { if (!a || !b) return null; const set = new Set(chainOf(a)); return chainOf(b).find(n => set.has(n)) || null; };
     // the element at a client point (elementFromPoint's hit test); the root element where nothing is

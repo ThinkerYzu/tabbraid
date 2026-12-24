@@ -133,7 +133,8 @@ size_t mrt_js_session_storage_bytes(MrtJs* js);
 // Defined in Rust (src/host.rs). Strings passed out are UTF-8 and stay valid until the next call.
 int32_t mrt_dom_kind(void* host, uint32_t id);
 // 0 parent 1 first 2 last 3 next 4 prev; 5 a shadow root's host, 6 an element's shadow root (any
-// mode), 7 the shadow-including parent (a shadow root's host), 8 the assigned slot (named slots)
+// mode), 7 the shadow-including parent (a shadow root's host), 8 the assigned slot (any mode),
+// 9 the parent in the flat tree
 uint32_t mrt_dom_link(void* host, uint32_t id, int32_t which);
 int32_t mrt_dom_name(void* host, uint32_t id, const char** out, size_t* len);
 // The source of bridge.js's piece `name` (task 4c904), as lib.rs builds it: a script whose value is the

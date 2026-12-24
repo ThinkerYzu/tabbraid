@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>scroll-into-view-slotted</title>
+<!-- B500 (task 8c6f2): scrollIntoView goes up the flat tree, so it moves the scroll containers around
+     the slot an element is in, whatever the mode of the shadow root. The page itself still gets null
+     from assignedSlot for a closed root. -->
+<style>
+  body { margin: 0; height: 3000px; font: 16px sans-serif; }
+  .tall { height: 400px; } .item { height: 30px; background: #eef; }
+</style>
+<div id="stage"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const stage = document.getElementById("stage");
+const BOX = "overflow: auto; width: 200px; height: 100px;";
+const TALL = '<div style="height: 400px"></div>';
+const make = html => { const t = document.createElement("template"); t.innerHTML = html; return t.content.firstElementChild; };
+let roots;
+const attach = (host, mode, html, init) => {
+  const root = host.attachShadow({ mode, ...init });
+  root.innerHTML = "<style>.item { height: 30px }</style>" + html;
+  roots.push(root);
+  return root;
+};
+// every scroll container by its name, then the element's place and the page's
+const state = (what, el) => {
+  const out = [];
+  for (const root of [document, ...roots]) for (const s of root.querySelectorAll("[data-s]")) out.push(`${s.dataset.s}=${s.scrollTop},${s.scrollLeft}`);
+  log(`${what}: ${out.join(" ")} top=${Math.round(el.getBoundingClientRect().top)} window=${scrollY} slot=${el.assignedSlot && el.assignedSlot.localName}`);
+};
+const CASES = {
+  "a scroller around the slot": mode => {
+    const host = make(`<div>${TALL}<p class="item">t</p>${TALL}</div>`);
+    attach(host, mode, `<div data-s="in" style="${BOX}"><slot></slot></div>`);
+    return [host, host.querySelector("p")];
+  },
+  "in a slotted element": mode => {
+    const host = make(`<div><section>${TALL}<p class="item">t</p>${TALL}</section></div>`);
+    attach(host, mode, `<div data-s="in" style="${BOX}"><slot></slot></div>`);
+    return [host, host.querySelector("p")];
+  },
+  "the slot scrolls": mode => {
+    const host = make(`<div>${TALL}<p class="item">t</p>${TALL}</div>`);
+    attach(host, mode, `<slot data-s="slot" style="display: block; ${BOX}"></slot>`);
+    return [host, host.querySelector("p")];
+  },
+  "a named slot": mode => {
+    const host = make(`<div><p class="item" slot="b">t</p></div>`);
+    attach(host, mode, `<div data-s="a" style="${BOX}">${TALL}<slot name="a"></slot></div><div data-s="b" style="${BOX}">${TALL}<slot name="b"></slot>${TALL}</div>`);
+    return [host, host.querySelector("p")];
+  },
+  "a manual slot": mode => {
+    const host = make(`<div><p class="item">t</p></div>`);
+    const root = attach(host, mode, `<div data-s="a" style="${BOX}">${TALL}<slot></slot></div><div data-s="b" style="${BOX}">${TALL}<slot></slot>${TALL}</div>`, { slotAssignment: "manual" });
+    root.querySelectorAll("slot")[1].assign(host.querySelector("p"));
+    return [host, host.querySelector("p")];
+  },
+  "fallback content": mode => {
+    const host = make("<div></div>");
+    const root = attach(host, mode, `<div data-s="in" style="${BOX}"><slot>${TALL}<p class="item">t</p>${TALL}</slot></div>`);
+    return [host, root.querySelector("p")];
+  },
+  "in the shadow tree itself": mode => {
+    const host = make("<div></div>");
+    const root = attach(host, mode, `<div data-s="in" style="${BOX}">${TALL}<p class="item">t</p>${TALL}</div>`);
+    return [host, root.querySelector("p")];
+  },
+  "scrollers inside and outside": mode => {
+    const outer = make(`<div data-s="out" style="${BOX} height: 150px">${TALL}<div data-s="host" style="${BOX} height: 120px"><p class="item">t</p></div>${TALL}</div>`);
+    const host = outer.querySelector("[data-s=host]");
+    attach(host, mode, `${TALL}<div data-s="in" style="${BOX}">${TALL}<slot></slot>${TALL}</div>${TALL}`);
+    return [outer, host.querySelector("p")];
+  },
+  "a slot passed on to another shadow tree": mode => {
+    const host = make(`<div><p class="item">t</p></div>`);
+    const root = attach(host, mode, `<div id="inner"><slot></slot></div>`);
+    attach(root.getElementById("inner"), mode, `<div data-s="in" style="${BOX}">${TALL}<slot></slot>${TALL}</div>`);
+    return [host, host.querySelector("p")];
+  },
+  "sideways": mode => {
+    const host = make(`<div><p class="item" style="width: 50px; margin: 0 500px">t</p></div>`);
+    attach(host, mode, `<div data-s="in" style="${BOX}"><div style="width: 1050px"><slot></slot></div></div>`);
+    return [host, host.querySelector("p")];
+  },
+  "in no slot": mode => {
+    const host = make(`<div><p class="item">t</p></div>`);
+    attach(host, mode, `<div data-s="in" style="${BOX}">${TALL}</div>`);
+    return [host, host.querySelector("p")];
+  },
+};
+for (const [name, build] of Object.entries(CASES)) for (const mode of ["open", "closed"]) {
+  for (const arg of [undefined, false, { block: "center", inline: "center" }, { block: "nearest", inline: "end" }]) {
+    roots = [];
+    const [top, el] = build(mode);
+    stage.append(top);
+    el.scrollIntoView(arg);
+    state(`${name}, ${mode}, ${JSON.stringify(arg)}`, el);
+    top.remove();
+    scrollTo(0, 0);
+  }
+}
+// the slot changes, and members of the page's own say something else
+for (const mode of ["open", "closed"]) {
+  roots = [];
+  const [top, el] = CASES["a named slot"](mode);
+  stage.append(top);
+  el.slot = "a"; el.scrollIntoView(); state(`moved to the other slot, ${mode}`, el);
+  roots[0].querySelector("[data-s]").scrollTop = 0;
+  el.slot = "b"; el.scrollIntoView(); state(`and back, ${mode}`, el);
+  for (const s of roots[0].querySelectorAll("[data-s]")) s.scrollTop = 0;
+  for (const p of ["assignedSlot", "parentElement", "parentNode"]) Object.defineProperty(el, p, { value: null, configurable: true });
+  el.scrollIntoView(); state(`own members, ${mode}`, el);
+  top.remove();
+  scrollTo(0, 0);
+}
+log("done");
+</script>

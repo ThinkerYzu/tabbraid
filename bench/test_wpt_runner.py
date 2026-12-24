@@ -99,6 +99,12 @@ class WptRunner(unittest.TestCase):
             r = self.run_test(base + name + ".html")
             self.assertEqual((r["status"], len(passed(r))), ("OK", 1), (name, r))
 
+    def test_driver_slotted(self):
+        """The driver's pointer, press and wheel at a slotted element go up the flat tree, through the
+        slot in an open and in a closed shadow root (B500, task 8c6f2)."""
+        r = self.run_test("/mrt-tests/driver-slotted.html")
+        self.assertEqual((r["status"], len(passed(r))), ("OK", 2), r)
+
     def test_https(self):
         """An .https. file loads over https with wptserve's own certificate (API_CA)."""
         r = self.run_test("/dom/nodes/Document-createEvent.https.html")
