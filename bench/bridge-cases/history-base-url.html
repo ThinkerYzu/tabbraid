@@ -1,0 +1,88 @@
+<!doctype html>
+<!-- What history.pushState and replaceState make of their URL, against release Firefox:
+     bench/compare_bridge.py history-base-url (B512). It resolves against the document's base URL,
+     so a <base href> counts, but the result is compared with the document's own URL. An empty or
+     null URL keeps the current one. The case ends at the URL it was loaded at. -->
+<html><head><meta charset="utf-8"><title>history-base-url</title><base href="sub/dir/page.html?q#f"></head><body>
+<script>
+(function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const start = location.href, here = new URL(".", start).href, host = location.host;
+  const base = document.querySelector("base");
+  // URLs as text without the port, so that the two sides do not differ
+  const rel = v => String(v).split(here).join("~/").split(location.origin).join("~").split(host).join("HOST");
+  // Each URL starts at start?from#old, so that what is kept of the current URL shows
+  const attempt = (what, f, from = "?from#old") => {
+    history.replaceState("before", "", start + from);
+    let result = "ok";
+    try { f(); } catch (e) { result = `${e.constructor.name} ${e.name} ${e.code}`; }
+    L(what, "|", result, "|", rel(location.href), "|", rel(document.URL), "|", rel(document.baseURI), "|", JSON.stringify(history.state));
+  };
+  const urls = ["x.html", "../up.html", "/root.html", "?p=1", "#frag", "", " ", ".", "//" + host + "/net", start + "?abs",
+    "https://other.example/", "http://user@" + host + "/u", "http://user:pw@" + host + "/u", 
+    "http://", "http://a b/", "about:blank", "data:text/plain,x", "javascript:1", "blob:" + location.origin + "/1", "mailto:a@b"];
+  const all = (what, list = urls) => {
+    for (const u of list) {
+      attempt(`${what} push ${rel(u)}`, () => history.pushState(1, "", u));
+      attempt(`${what} replace ${rel(u)}`, () => history.replaceState(2, "", u));
+    }
+  };
+  all("sub base");
+  attempt("null", () => history.pushState(1, "", null));
+  attempt("undefined", () => history.pushState(1, "", undefined));
+  attempt("no URL", () => history.pushState(1, ""));
+  attempt("a URL object", () => history.pushState(1, "", new URL("obj", start)));
+  attempt("a number", () => history.pushState(1, "", 7));
+  attempt("a symbol", () => history.pushState(1, "", Symbol()));
+
+  // the order of the conversions, and what a refused call leaves
+  const order = [];
+  attempt("order", () => history.pushState({ get a() { order.push("state"); return 1; } }, "", { toString() { order.push("url"); return "o"; } }));
+  L("order", order.join(" "));
+  attempt("a state that cannot be cloned, and a bad URL", () => history.pushState(() => 1, "", "http://"));
+
+  // a base of another origin, ones Firefox does not take, one with a path, and relative ones, which are
+  // resolved when they are set
+  const few = ["x", "?p", "#frag", "", start + "?abs", "/r"];
+  for (const b of ["https://other.example/dir/", "data:text/plain,x", "javascript:1", "/top/", "rel/", "../up/", "?q", ""]) {
+    base.setAttribute("href", b);
+    all(`base '${rel(b)}'`, few);
+  }
+  // a first <base> without href, and another after it
+  base.removeAttribute("href");
+  all("no href", few);
+  const second = document.createElement("base");
+  second.href = "/second/";
+  document.head.appendChild(second);
+  all("second", few);
+  // a relative base set after the URL has moved, and what a traversal and its removal do
+  history.replaceState(null, "", "/a/b/start");
+  second.setAttribute("href", "m/");
+  for (let i = 0; i < 3; i++) { history.pushState(i, "", `p${i}/q`); L("moving", i, rel(location.href), rel(document.baseURI)); }
+  const link = document.createElement("a");
+  link.href = "z";
+  L("a link", rel(link.href));
+  second.remove();
+  L("removed", rel(document.baseURI));
+
+  // frames: about:blank has its parent's base URL, but its own URL cannot be replaced by that
+  base.setAttribute("href", "/sub/");
+  history.replaceState(null, "", start);
+  const f = document.createElement("iframe");
+  document.body.appendChild(f);
+  const w = f.contentWindow;
+  for (const u of ["x", "#frag", "", "about:blank", "about:blank#z", "about:srcdoc", start]) {
+    let result = "ok";
+    try { w.history.replaceState(1, "", u); } catch (e) { result = `${e.name} ${e instanceof w.DOMException}`; }
+    L(`about:blank frame ${rel(u)}`, "|", result, "|", rel(w.location.href));
+  }
+  // another window's method on this page's History uses this page's base URL
+  w.History.prototype.pushState.call(history, 1, "", "by-frame");
+  L("frame's method", rel(location.href));
+  f.remove();
+  history.replaceState(null, "", start);
+  L("end", rel(location.href));
+})();
+</script>
+</body></html>

@@ -1,0 +1,3 @@
+{
+  "about": "the URL of history.pushState and replaceState (B512, task 7e23e): resolved against the document's base URL, an empty one, one that does not resolve, and which URLs are refused"
+}

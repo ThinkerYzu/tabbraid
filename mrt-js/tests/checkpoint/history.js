@@ -9,8 +9,8 @@ var historyFixture = (() => {
   addEventListener("hashchange", e => log.push("hash " + tail(e.oldURL) + " > " + tail(e.newURL)));
   history.pushState({ n: 1, list: [1, "two"], nested: { ok: true } }, "", "/pushed?x=1");
   location.hash = "frag";
-  history.pushState({ n: 3 }, "", "#third");
-  history.replaceState({ n: 4 }, "", "#fourth");
+  history.pushState({ n: 3 }, "", "/pushed?x=1#third");
+  history.replaceState({ n: 4 }, "", "/pushed?x=1#fourth");
   history.scrollRestoration = "manual";
   return { log, loc: location, hist: history, held: history.state, href: location.href };
 })();

@@ -119,7 +119,7 @@ mod linux {
     /// The frames fixture's document (task 5da5c): its frames are made by script.
     const FRAMES_HTML: &str = "<!doctype html><body><h1>frames</h1></body>";
     /// The history fixture's document and scripts (task 0f663).
-    const HISTORY_HTML: &str = "<!doctype html><body><h1>history</h1><p id=frag>fragment</p><p id=fourth>fourth</p></body>";
+    const HISTORY_HTML: &str = "<!doctype html><base href=\"?base\"><body><h1>history</h1><p id=frag>fragment</p><p id=fourth>fourth</p></body>";
     const HISTORY: &str = include_str!("checkpoint/history.js");
     const HISTORY_CHECK: &str = include_str!("checkpoint/history_check.js");
     /// The history fixture's earlier document, an entry the driver gives its first load (env.navigation)

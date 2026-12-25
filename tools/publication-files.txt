@@ -68,6 +68,8 @@ bench/bridge-cases/frame-names.html
 bench/bridge-cases/frame-top-walk-child.html
 bench/bridge-cases/frame-top-walk.html
 bench/bridge-cases/geolocation.html
+bench/bridge-cases/history-base-url.case.json
+bench/bridge-cases/history-base-url.html
 bench/bridge-cases/history.html
 bench/bridge-cases/hit-test-child.html
 bench/bridge-cases/hit-test.html

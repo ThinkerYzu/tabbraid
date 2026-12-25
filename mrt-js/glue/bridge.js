@@ -9505,11 +9505,32 @@
     return (historyState.entries = given.entries.map((url, i) => (i === given.index ? { url: pageURL.href, state: null } : { url, state: null, other: true })));
   };
   const cloneState = state => (state === undefined || state === null ? null : global.structuredClone(state));
+  // Whether pushState and replaceState may give the document the URL `url` (Document::CanRewriteURL).
+  //
+  // It is compared with the document's own URL, never its base URL, which a page can set to any
+  // origin. Another fragment is allowed for every scheme, another path or query only for http(s),
+  // on the same origin and with the same user info. (file: is left at the origin check: Firefox
+  // asks the principal.)
+  const canRewriteURL = url => {
+    if (url.protocol !== pageURL.protocol) return false;
+    const a = new URL(url.href), b = new URL(pageURL.href);
+    a.hash = b.hash = "";
+    if (a.href === b.href) return true;
+    return (url.protocol === "http:" || url.protocol === "https:" || url.protocol === "file:") &&
+      url.origin === pageURL.origin && url.username === pageURL.username && url.password === pageURL.password;
+  };
+  // Give `entry` the state and URL of a pushState or replaceState call, and the document that URL
+  // (nsDocShell::AddState). The URL resolves against the document's base URL, so a <base href>
+  // counts (GAPS B512); an empty or missing one keeps the current URL, its fragment too. Throws,
+  // with nothing changed, for a state that cannot be cloned and then for a URL that is refused.
   const setEntry = (entry, state, u) => {
+    const spec = u == null ? "" : `${u}`;
     const clone = cloneState(state);
-    const url = u != null ? new URL(resolveInDocument(u, pageURL.href)) : pageURL;
-    // Gecko's nsDocShell::UpdateURLAndHistory refuses another origin's URL
-    if (url.origin !== pageURL.origin) throw new DOMException(`Cannot use '${url.href}' as a URL from '${pageURL.href}'.`, "SecurityError");
+    let url = pageURL;
+    if (spec !== "") {
+      try { url = new URL(resolveInDocument(spec)); } catch (e) { url = null; }
+      if (!url || !canRewriteURL(url)) throw new DOMException(`Cannot use '${url ? url.href : spec}' as a URL from '${pageURL.href}'.`, "SecurityError");
+    }
     entry.state = clone;
     pageURL = url;
     entry.url = url.href;
@@ -9531,6 +9552,7 @@
         const from = entries[historyState.index];
         saveHistoryScroll();
         historyState.index = to;
+        documentBase(); // resolve a <base href> not read yet, before the URL moves
         pageURL = new URL(entries[to].url);
         global.dispatchEvent(trustEvent(new PopStateEvent("popstate", { state: entries[to].state })));
         if (historyState.scrollRestoration === "auto") {
@@ -9602,6 +9624,7 @@
       if (other) entry.other = true;
       return entry;
     });
+    if (pageURL.protocol !== "about:") documentBaseKept = { restoredFrom: pageURL.href };
     pageURL = current;
     historyState.entries = made;
     historyState.index = index;
@@ -9637,16 +9660,33 @@
     return pageURL.href;
   }
   // The document's base URL: its first <base href>, else its fallback base URL above
-  // (Document::GetDocBaseURI). Kept while the DOM's generation and the fallback are unchanged: every
-  // URL attribute and link part read resolves against it, and finding no <base> walks the whole tree.
+  // (Document::GetDocBaseURI).
+  //
+  // A <base href> is resolved once, when it is set, and a later pushState does not move it
+  // (SetBaseURIUsingFirstBaseWithHref; GAPS B512). Here that is when it is first read, so whatever
+  // moves the document to another path calls this before it does. One that does not resolve, or is a
+  // data: or javascript: URL, gives the fallback.
+  // Kept while the DOM's generation and the fallback are unchanged: every URL attribute and link part
+  // read resolves against it, and finding no <base> walks the whole tree.
+  // (`element`, `value`, `set`: the <base>, its href and what that resolved to, or null.
+  // `restoredFrom`: in a page restored from a checkpoint, until the first read, the URL the document
+  // was loaded at, which its <base> resolves against)
   let documentBaseKept = null;
   function documentBase() {
-    const generation = domGeneration(1), page = fallbackBase();
-    if (documentBaseKept && documentBaseKept.generation === generation && documentBaseKept.page === page) return documentBaseKept.href;
-    let href = page;
-    const base = global.document && global.document.querySelector("base[href]");
-    if (base) { try { href = new URL(resolveInDocument(readAttribute(base, "href"), page)).href; } catch (e) {} }
-    documentBaseKept = { generation, page, href };
+    const generation = domGeneration(1), page = fallbackBase(), kept = documentBaseKept;
+    if (kept && kept.generation === generation && kept.page === page) return kept.href;
+    const element = (global.document && global.document.querySelector("base[href]")) || null;
+    const value = element && readAttribute(element, "href");
+    let set = null;
+    if (element) {
+      if (kept && kept.element === element && kept.value === value) set = kept.set;
+      else {
+        try { set = new URL(resolveInDocument(value, (kept && kept.restoredFrom) || page)); } catch (e) {}
+        set = set && set.protocol !== "data:" && set.protocol !== "javascript:" ? set.href : null;
+      }
+    }
+    const href = set ?? page;
+    documentBaseKept = { generation, page, href, element, value, set };
     return href;
   }
   // A node's base URL (nsINode::GetBaseURI): the window's document's base URL for a node of that

@@ -5,7 +5,9 @@
   const fx = historyFixture;
   const fail = what => { throw Error("history fixture: " + what); };
   const url = "http://localhost:8000/pushed?x=1#fourth";
-  if (location.href !== url || document.URL !== url || document.baseURI !== url || fx.href !== url) fail("URL " + location.href);
+  if (location.href !== url || document.URL !== url || fx.href !== url) fail("URL " + location.href);
+  // the relative <base href> stays where it was resolved, before the URL moved (task 7e23e)
+  if (document.baseURI !== "http://localhost:8000/natives.html?base") fail("base URL " + document.baseURI);
   if (location.hash !== "#fourth" || location.pathname !== "/pushed" || location.search !== "?x=1") fail("location parts");
   if (fx.loc !== location || fx.hist !== history || document.location !== location) fail("Location or History identity");
   if (history.length !== 5) fail("length " + history.length);
