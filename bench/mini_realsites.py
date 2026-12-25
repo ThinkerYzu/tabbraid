@@ -4969,7 +4969,7 @@ def run(name, url, app=None):
 
         def log_fetch(rt, req, reply):
             ok = reply.get("ok") or {}
-            if req.get("call") == "poll" and ok.get("pending"):
+            if req.get("call") in ("poll", "body") and ok.get("pending"):
                 return
             rt.fetches.write(json.dumps({"t": req.get("t"), "method": req.get("method") or "GET", "url": req.get("url") or ok.get("url"), "script": bool(req.get("script")),
                                          "call": req.get("call"), "job": req.get("id") or ok.get("job"), "pending": ok.get("pending"),

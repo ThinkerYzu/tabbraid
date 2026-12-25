@@ -3575,7 +3575,7 @@ impl BridgeWaits {
         }
         self.total_ms += ms;
         // (a live job's calls are marked by the call alone)
-        let kind = if matches!(kind, "start" | "poll" | "cancel") { format!("fetch-{kind}") } else { kind.to_string() };
+        let kind = if matches!(kind, "start" | "body" | "poll" | "cancel") { format!("fetch-{kind}") } else { kind.to_string() };
         let of_kind = self.kinds.entry(kind.clone()).or_default();
         *of_kind = (of_kind.0 + 1, of_kind.1 + ms);
         if ms > self.longest.0 {

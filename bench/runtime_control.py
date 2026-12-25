@@ -919,7 +919,7 @@ class Broker:
                 return
             if ok.get("pending") or ok.get("job") is not None:
                 return
-            method, url = (jobs.pop((fid, op, req.get("id")), None) or (None, None)) if call == "poll" else (req.get("method") or "GET", req.get("url"))
+            method, url = (jobs.pop((fid, op, req.get("id")), None) or (None, None)) if call in ("poll", "body") else (req.get("method") or "GET", req.get("url"))
             url = url or ok.get("url")
             error, status = reply.get("err"), ok.get("status")
             if op == "fetch":

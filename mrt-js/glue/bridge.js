@@ -385,7 +385,7 @@
     const sent = bridgeWallNow();
     // (a frame document's job goes by the launcher, which checks the window it comes from, B550)
     const liveJob = (op === "fetch" || op === "image") && !req.navigate &&
-      (req.call === "start" || req.call === "poll" || req.call === "cancel");
+      (req.call === "start" || req.call === "body" || req.call === "poll" || req.call === "cancel");
     // a window's WebGL batch, which the runtime may send over the same channel (MRT_DIRECT_WEBGL, task f6d0a)
     const glBatch = op === "webgl" && !isWorker;
     // a window's document.cookie, which the runtime may ask its API process directly (task ba430)
@@ -1453,8 +1453,10 @@
   const formDataBody = body => (body !== null && typeof body === "object" && implementsInterface(body, "FormData") ? multipartBody(body._list) : null);
   // a body's bytes (a Request's or a Response's), and a Blob of them with the given type
   const bodyBlob = (bytes, type) => createBlob(new MemoryBlobImpl(bytes, makeValidBlobType(type || "")));
-  const fromBase64 = s => { const bin = atob(s), b = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i); return b; };
-  const toBase64 = b => { let bin = ""; for (let i = 0; i < b.length; i += 0x8000) bin += stringFromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(bin); };
+  // Base64 to a Uint8Array and back, by the engine's own methods (task 32239a8a: the window's atob and
+  // btoa, in JS, take about 45 ms for 1 MB).
+  const fromBase64 = Uint8Array.fromBase64.bind(Uint8Array);
+  const toBase64 = Function.prototype.call.bind(Uint8Array.prototype.toBase64);
   const bodyAsText = b => (typeof b === "string" ? b : new TextDecoder().decode(b));
   const bodyAsBytes = b => (typeof b === "string" ? new TextEncoder().encode(b) : b);
   // ---- the encodings XMLHttpRequest decodes its text with (Encoding::ForLabel, the Encoding
@@ -2080,15 +2082,48 @@
       headers: [["content-type", type], ["content-length", length]], rawHeaders: [["Content-Type", type], ["Content-Length", length]] };
   };
   const isBlobURL = url => /^blob:/i.test(url);
+  // The longest part of a body that one bridge request carries, in bytes or code units: a longer body
+  // goes in pieces (sendPieces). A multiple of 3, so that the pieces' base64 is the body's.
+  const BODY_PIECE = 3 * 0x55555;
+  // Sends a request of the page: a live job's handle when `options.async` and there are live jobs, else
+  // the answer.
+  //
+  // A handle with `unsent` waits for its body, which receiveResponse sends. The bytes in it are a copy
+  // made here, so the page may change its buffer at once. A request that must outlive the page
+  // (keepalive, a beacon's `noBody`) has its body in the one request, as the page may end next.
   function forward(url, method, headers, body, credentials, options = {}) {
-    const form = formDataBody(body), bytes = form ? form.bytes : bytesOf(body);
-    const sent = bytes ? { body: null, bodyBase64: toBase64(bytes) } : { body: bodyText(body) };
+    const form = formDataBody(body), bytes = form ? form.bytes : bytesOf(body), whole = bytes || bodyText(body);
+    const pieces = options.async && env.fetchAsync && !options.keepalive && !options.noBody && whole !== null && whole.length > BODY_PIECE;
+    const sent = pieces ? { bodyFollows: true } : bytes ? { body: null, bodyBase64: toBase64(bytes) } : { body: whole };
     // BodyExtractor's type for URLSearchParams and FormData, when the page set none
     const type = form ? form.contentType : body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : null;
     const typed = type !== null && !headers.has("content-type") ? [["content-type", type]] : [];
     const request = objectAssign({ url, method, headers: [...headers, ...typed], credentials }, sent, options);
     if (options.async && env.fetchAsync) request.call = "start";
-    return bridge("fetch", request);
+    const answer = bridge("fetch", request);
+    return pieces && answer?.job ? { job: answer.job, pending: true, unsent: whole } : answer;
+  }
+  // Sends live job `id` its body `whole`, a Uint8Array or a string, a piece in each task, then calls
+  // `sent`; or cancels the job and calls `dropped` once `aborted` says so, or `failed` with the error.
+  //
+  // One request for the whole body kept the page from its other tasks for as long as that took: over a
+  // second for 30 MB, when a caller's turn may end the runtime (task 32239a8a).
+  function sendPieces(id, whole, aborted, sent, dropped, failed) {
+    let at = 0;
+    const step = () => {
+      try {
+        if (aborted()) { bridge("fetch", { call: "cancel", id }); dropped(); return; }
+        let end = mathMin(at + BODY_PIECE, whole.length);
+        const last = end === whole.length, text = typeof whole === "string";
+        // (a surrogate pair stays in one piece: each half alone would become U+FFFD)
+        if (text && !last && (whole.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--;
+        bridge("fetch", { call: "body", id, last, ...(text ? { body: whole.slice(at, end) } : { bodyBase64: toBase64(whole.subarray(at, end)) }) });
+        at = end;
+        if (last) { sent(); return; }
+      } catch (error) { failed(error); return; }
+      global.__mrt.queueNetworkPoll(step, clockNow());
+    };
+    global.__mrt.queueNetworkPoll(step, clockNow());
   }
   // Live native jobs retain their response past the old five-second cutoff.
   // Poll in timer tasks so input, other APIs and viewer replacement keep running.
@@ -2110,7 +2145,8 @@
   function receiveResponse(initial, aborted = () => false, op = "fetch") {
     return new Promise((resolve, reject) => {
       const id = initial?.job;
-      if (id) { pollJob(op, id, {}, aborted, resolve, reject); return; }
+      const poll = () => pollJob(op, id, {}, aborted, resolve, reject);
+      if (id) { if (initial.unsent !== undefined) sendPieces(id, initial.unsent, aborted, poll, () => resolve(null), reject); else poll(); return; }
       if (aborted()) { resolve(null); return; }
       // Legacy measuring/privileged bridge long polls still have no late delivery.
       if (initial?.pending) return;

@@ -1201,6 +1201,60 @@ class Evaluate(Service):
             time.sleep(0.05)
         return status
 
+    def test_large_bodies(self):
+        """Bodies too long for one bridge request arrive whole, and the page's other tasks run while
+        they are on their way (task 32239a8a): on the direct channel and through the launcher."""
+        for env in ({}, {"MRT_DIRECT_FETCH": "0"}):
+            with self.subTest(env):
+                self.driver_env = env
+                self.posted.clear()
+                self.large_bodies()
+
+    def large_bodies(self):
+        info = self.open()
+        n = 3_500_000
+        want = bytes((i * 7 + (i >> 9)) & 255 for i in range(n))
+        self.value(info, """([n]) => {
+            window.make = () => { const b = new Uint8Array(n); for (let i = 0; i < n; i++) b[i] = i * 7 + (i >> 9); return b; };
+            window.xhr = (path, body, then) => new Promise(done => { const x = new XMLHttpRequest(), log = [];
+                for (const t of ['load', 'error', 'abort', 'loadend']) x.addEventListener(t, () => { log.push(t); if (t === 'loadend') done(log); });
+                x.open('POST', path); x.send(body); then?.(x, () => done(log)); });
+        }""", "make", [n])
+        out = self.value(info, """async () => {
+            const bytes = make(), post = (path, body) => fetch(path, { method: 'POST', body }).then(r => r.status);
+            let ticks = 0, sent = post('/second.html?buffer', bytes.buffer);
+            // (the body is what the buffer held at the call)
+            bytes.fill(0);
+            const timer = setInterval(() => ticks++, 0), out = [await sent];
+            clearInterval(timer);
+            const form = new FormData(); form.append('f', new File([make()], 'big'));
+            out.push(ticks > 2, await post('/second.html?form', form), await xhr('/second.html?xhr', new Blob([make()])));
+            return out;
+        }""", "send")["value"]
+        self.assertEqual(out, [200, True, 200, ["load", "loadend"]])
+        bodies = {path.partition("?")[2]: body for path, _, body in self.posted}
+        self.assertEqual([k for k in ("buffer", "xhr") if bodies[k] != want], [])
+        self.assertEqual(bodies["form"].count(want), 1)
+        # text: a pair of surrogates where the first piece ends, a lone one, and characters of 1 to 3 bytes
+        out = self.value(info, """async () => {
+            const text = 'a'.repeat(0xffffe) + '\\u{1f600}' + '\\ud800' + '\\u00e9\\u20ac'.repeat(600000);
+            return [(await fetch('/second.html?text', { method: 'POST', body: text })).status];
+        }""", "text")["value"]
+        self.assertEqual(out, [200])
+        self.assertTrue(self.posted[-1][2] == ("a" * 0xffffe + "\U0001f600\ufffd" + "\u00e9\u20ac" * 600000).encode())
+        # a worker's; and one aborted while its body is on its way, which the server never gets
+        out = self.value(info, """async () => {
+            const source = `onmessage = async e => postMessage((await fetch(e.data.url, { method: 'POST', body: e.data.bytes })).status)`;
+            const worker = new Worker(URL.createObjectURL(new Blob([source])));
+            const status = await new Promise(done => { worker.onmessage = e => done(e.data); worker.postMessage({ url: new URL('/second.html?worker', location).href, bytes: make() }); });
+            worker.terminate();
+            await xhr('/second.html?aborted', make(), (x, done) => setTimeout(() => { x.abort(); setTimeout(done, 300); }, 0));
+            return [status, (await fetch('/second.html?after', { method: 'POST', body: 'x' })).status];
+        }""", "worker")["value"]
+        self.assertEqual(out, [200, 200])
+        self.assertTrue(self.posted[-2][2] == want)
+        self.assertEqual([path.partition("?")[2] for path, _, _ in self.posted[-2:]], ["worker", "after"])
+
     def test_filling_a_select(self):
         """2400 options added to a select on the page, each way well inside one turn (1 s): the time
         grew with the cube of their number (task 3f2d6). Then empty it and set its value."""

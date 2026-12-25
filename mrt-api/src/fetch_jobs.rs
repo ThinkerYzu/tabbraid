@@ -2,6 +2,7 @@
 //! (op "image", B218), which share their connection limits as Gecko's image loads do; and the
 //! HTTP viewer's loads for its copy (op "media", B367), in a queue of their own. A frame's document
 //! (a fetch with `navigate` and `frame`, B367) is a job too, served as the inline request is.
+//! A large body comes after its start, in pieces (`bodyFollows`, then `body` calls, task 32239a8a).
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -31,6 +32,15 @@ struct Job {
     started: Arc<OnceLock<Instant>>,
     answer: Arc<Mutex<mpsc::Receiver<Answer>>>,
 }
+/// A started request that still waits for the rest of its body.
+struct Upload {
+    request: Request,
+    /// when its start or its last piece came
+    heard: Instant,
+}
+/// How long after its start a job's answer is kept for a page that does not ask for it, and how long an
+/// unfinished body is kept after its last piece.
+const ABANDONED: Duration = Duration::from_secs(125);
 struct Request {
     id: String,
     host: String,
@@ -71,6 +81,7 @@ impl Queue {
 #[derive(Default)]
 pub struct Jobs {
     jobs: HashMap<String, Job>,
+    uploads: HashMap<String, Upload>,
     queue: Arc<Mutex<Queue>>,
     // The viewer's copy's loads (op "media", B367): counted apart, so that the copy's images, which
     // only the viewer makes, never hold up the page's own fetches and images.
@@ -127,17 +138,43 @@ impl Jobs {
             .map(|(id, _)| id.clone())
             .collect();
         self.jobs.retain(|id, _| !ids.contains(id));
+        self.uploads.retain(|id, _| !ids.contains(id));
         // (the viewer's media loads on the launcher's connection wait in their own queue, task 2b7f7)
         for queue in [&self.queue, &self.viewer_queue] {
             queue.lock().unwrap().waiting.retain(|request| !ids.contains(&request.id));
         }
     }
 
+    /// Runs `request` now, or queues it until its host has room.
+    fn run(&mut self, request: Request, stores: &Arc<Mutex<Stores>>) -> Result<(), String> {
+        let shared = if request.request["op"] == "media" { &self.viewer_queue } else { &self.queue }.clone();
+        let mut queue = shared.lock().unwrap();
+        if !queue.has_room(&request.host) {
+            queue.waiting.push_back(request);
+            return Ok(());
+        }
+        queue.take(&request);
+        let host = request.host.clone();
+        let (jobs, stores) = (shared.clone(), stores.clone());
+        let net = self.net.get_or_insert_with(fetch::Net::from_env).share();
+        let worker = std::thread::Builder::new().name(format!("fetch-{}", request.id))
+            .spawn(move || work(jobs, request, stores, net));
+        worker.map(|_| ()).map_err(|e| {
+            queue.release(&host);
+            format!("mrt-api: fetch worker: {e}")
+        })
+    }
+
     pub fn handle_owned(&mut self, req: &Value, stores: &Arc<Mutex<Stores>>, connection: Option<&str>) -> Answer {
         match req["call"].as_str().unwrap_or("") {
             "start" => {
                 // Abandoned delivery handles expire after the bounded worker deadline.
-                self.jobs.retain(|_, j| j.started.get().is_none_or(|t| t.elapsed() < Duration::from_secs(125)));
+                self.uploads.retain(|id, upload| {
+                    let kept = upload.heard.elapsed() < ABANDONED;
+                    if !kept { self.jobs.remove(id); }
+                    kept
+                });
+                self.jobs.retain(|_, j| j.started.get().is_none_or(|t| t.elapsed() < ABANDONED));
                 if self.jobs.len() >= PENDING_LIMIT {
                     return Err("mrt-api: live fetch capacity exceeded".into());
                 }
@@ -150,24 +187,35 @@ impl Jobs {
                 let (send, answer) = mpsc::channel();
                 let started = Arc::new(OnceLock::new());
                 let request = Request { id: id.clone(), host: host(req), request: req.clone(), started: started.clone(), queued: Instant::now(), send };
-                let queue_of = if req["op"] == "media" { &self.viewer_queue } else { &self.queue };
-                let mut queue = queue_of.lock().unwrap();
-                if queue.has_room(&request.host) {
-                    queue.take(&request);
-                    let host = request.host.clone();
-                    let (shared, stores) = (queue_of.clone(), stores.clone());
-                    let net = self.net.get_or_insert_with(fetch::Net::from_env).share();
-                    let worker = std::thread::Builder::new().name(format!("fetch-{id}"))
-                        .spawn(move || work(shared, request, stores, net));
-                    if let Err(e) = worker {
-                        queue.release(&host);
-                        return Err(format!("mrt-api: fetch worker: {e}"));
-                    }
+                if req["op"] == "fetch" && req["bodyFollows"] == true {
+                    self.uploads.insert(id.clone(), Upload { request, heard: Instant::now() });
                 } else {
-                    queue.waiting.push_back(request);
+                    self.run(request, stores)?;
                 }
-                drop(queue);
                 self.jobs.insert(id.clone(), Job { owner: owner(req, connection), started, answer: Arc::new(Mutex::new(answer)) });
+                Ok(json!({"job": id, "pending": true}))
+            }
+            // The next piece of a request's body, text or base64; the `last` one sends the request.
+            // (each piece but the last is a multiple of 3 bytes, so its base64 has no padding)
+            "body" => {
+                let id = req["id"].as_str().ok_or("mrt-api: missing fetch id")?;
+                self.receiver(id, req, connection)?;
+                let upload = self.uploads.get_mut(id).ok_or("mrt-api: the fetch job waits for no body")?;
+                upload.heard = Instant::now();
+                for key in ["body", "bodyBase64"] {
+                    let Some(piece) = req[key].as_str() else { continue };
+                    match &mut upload.request.request[key] {
+                        Value::String(body) => body.push_str(piece),
+                        body => *body = json!(piece),
+                    }
+                }
+                if req["last"] == true && let Some(Upload { mut request, .. }) = self.uploads.remove(id) {
+                    request.queued = Instant::now();
+                    if let Err(e) = self.run(request, stores) {
+                        self.jobs.remove(id);
+                        return Err(e);
+                    }
+                }
                 Ok(json!({"job": id, "pending": true}))
             }
             "poll" | "cancel" => {
@@ -175,6 +223,7 @@ impl Jobs {
                 let answer = self.receiver(id, req, connection)?;
                 if req["call"] == "cancel" {
                     self.jobs.remove(id);
+                    self.uploads.remove(id);
                     for queue in [&self.queue, &self.viewer_queue] { queue.lock().unwrap().waiting.retain(|r| r.id != id); }
                     return Ok(Value::Null);
                 }
@@ -286,6 +335,56 @@ mod tests {
         assert!(jobs.handle(&request("poll"), &stores).is_err());
         drop(pending(&mut jobs));
         assert!(jobs.handle(&request("poll"), &stores).unwrap_err().contains("worker ended"));
+    }
+    #[test]
+    fn a_body_in_pieces_is_sent_whole_after_the_last() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            let mut stream = BufReader::new(server.accept().unwrap().0);
+            let (mut line, mut length) = (String::new(), 0);
+            while stream.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = n.trim().parse().unwrap(); }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            body
+        });
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let mut jobs = Jobs::default();
+        let begin = |jobs: &mut Jobs| {
+            let mut start = request("start");
+            start["op"] = json!("fetch"); start["method"] = json!("POST"); start["mode"] = json!("no-cors");
+            start["url"] = json!(format!("http://127.0.0.1:{port}/")); start["bodyFollows"] = json!(true);
+            jobs.handle(&start, &stores).unwrap()["job"].clone()
+        };
+        let piece = |id: &Value, data: &str, last: bool| {
+            let mut body = request("body");
+            body["id"] = id.clone(); body["bodyBase64"] = json!(data); body["last"] = json!(last);
+            body
+        };
+        let id = begin(&mut jobs);
+        assert_eq!(jobs.handle(&piece(&id, "YWJj", false), &stores).unwrap()["pending"], true);
+        let mut wrong = piece(&id, "eHh4", true); wrong["origin"] = json!("http://other");
+        assert!(jobs.handle(&wrong, &stores).is_err());
+        assert_eq!(jobs.queue.lock().unwrap().running, 0);
+        jobs.handle(&piece(&id, "/w==", true), &stores).unwrap();
+        assert!(jobs.handle(&piece(&id, "YWJj", true), &stores).unwrap_err().contains("waits for no body"));
+        poll_until_done(&mut jobs, &stores, &id).unwrap();
+        assert_eq!(served.join().unwrap(), b"abc\xff");
+        // canceled, or its page gone for long: the pieces go too
+        let id = begin(&mut jobs);
+        let mut cancel = request("cancel"); cancel["id"] = id.clone();
+        jobs.handle(&cancel, &stores).unwrap();
+        assert!(jobs.uploads.is_empty() && jobs.handle(&piece(&id, "YWJj", true), &stores).is_err());
+        let id = begin(&mut jobs);
+        jobs.uploads.get_mut(id.as_str().unwrap()).unwrap().heard -= ABANDONED;
+        let other = begin(&mut jobs);
+        assert_eq!((jobs.uploads.len(), jobs.jobs.len()), (1, 1));
+        assert!(jobs.uploads.contains_key(other.as_str().unwrap()));
     }
     fn poll_until_done(jobs: &mut Jobs, stores: &Arc<Mutex<Stores>>, id: &Value) -> Result<Value, String> {
         let mut poll = request("poll"); poll["id"] = id.clone();

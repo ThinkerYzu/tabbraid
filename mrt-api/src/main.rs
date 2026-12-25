@@ -121,11 +121,11 @@ fn main() {
                 if !sync_api::keeps_surrogates(&req["op"]) {
                     surrogates::make_lossy(&mut req);
                 }
-                // A live job's poll or cancel reads only the job table (B222): it does not wait for
+                // A live job's poll, body or cancel uses only the job table (B222): it does not wait for
                 // the stores, which a fetch worker may hold while it opens a partition's store or
                 // writes the cookies a response set; the page's thread waits on this answer.
                 let op = req.get("op").and_then(Value::as_str);
-                if matches!(op, Some("fetch" | "image" | "media")) && matches!(req.get("call").and_then(Value::as_str), Some("poll" | "cancel")) {
+                if matches!(op, Some("fetch" | "image" | "media")) && matches!(req.get("call").and_then(Value::as_str), Some("poll" | "body" | "cancel")) {
                     let r = fetch_jobs::handle_shared(&fetch_jobs, &req, &shared_stores, None).map(|mut value| { value.sort_all_objects(); value });
                     let reply = match r { Ok(v) => json!({ "ok": v }), Err(e) => json!({ "err": e }) };
                     if writeln!(out, "{}", surrogates::write_line(reply.to_string())).and_then(|_| out.flush()).is_err() {

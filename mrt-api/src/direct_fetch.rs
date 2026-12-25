@@ -525,7 +525,7 @@ fn dispatch(
 ) -> (Value, Value) {
     let is_fetch = req["op"] == "fetch";
     if !(is_fetch || req["op"] == "image")
-        || !matches!(req["call"].as_str(), Some("start" | "poll" | "cancel"))
+        || !(matches!(req["call"].as_str(), Some("start" | "poll" | "cancel")) || is_fetch && req["call"] == "body")
     {
         return (
             Value::Null,
@@ -576,7 +576,7 @@ fn dispatch(
         Err(error) => json!({"err": error, "gen": scope["gen"]}),
     };
     let ok = &reply["ok"];
-    let mut report = if req["call"] == "poll" && ok["pending"] == true {
+    let mut report = if (req["call"] == "poll" || req["call"] == "body") && ok["pending"] == true {
         Value::Null
     } else {
         json!({
