@@ -13451,14 +13451,29 @@
     idbWaiters.delete(id);
     then(value);
   }
-  // Each answer in a task of its own, behind the tasks the same reply makes due then: a transaction's
-  // `complete` comes before the results of the transaction that waited for it.
+  // Each answer in a task of its own, in the order they came (`idbArrived`). A transaction's `complete`
+  // or `abort` comes before the results of the transaction that waited for it, so no answer is
+  // delivered while such an event is due (`idbFinishEvents` counts them). Their times on the clock do
+  // not order them: the clock can move between an answer's and the event's (task 70958050).
+  const idbArrived = [];
+  let idbFinishEvents = 0;
   function idbAnswered(answers, ms) {
     for (const { id, value } of answers) {
       restoreKeys(value);
       idbAwaited.delete(id);
-      global.__mrt.queueAt(idbTask(() => queueTask(idbTask(() => idbSettle(id, value)))), clockNow() + ms);
+      idbArrived.push({ id, value });
+      global.__mrt.queueAt(idbTask(idbSettleNext), clockNow() + ms);
     }
+  }
+  function idbSettleNext() {
+    if (idbFinishEvents || !idbArrived.length) return;
+    const { id, value } = idbArrived.shift();
+    idbSettle(id, value);
+  }
+  // In the task that fires the event: the answers held for it follow, each in a task behind this one.
+  function idbFinishEventFired() {
+    if (--idbFinishEvents) return;
+    for (let i = 0; i < idbArrived.length; i++) queueTask(idbTask(idbSettleNext));
   }
   global.__mrt.checkpointDatabases = () => {
     requireCheckpointServices();
@@ -13681,6 +13696,7 @@
       this._onFinish = null;
       this._responses = [];
       this._heldDeliveries = 0;
+      this._finishEventDue = false;
       // IDBDatabase::RegisterTransaction, and the pending list cleaned up after this task
       // (nsContentUtils::AddPendingIDBTransaction; IDBTransaction::Run)
       db._transactions.add(this);
@@ -13724,8 +13740,9 @@
       if (!this._pending) this._started = true;
       this._pending++;
       this._responses.push({ request, reply, apply });
-      this._lastDeliveryAt = mathMax(this._lastDeliveryAt || 0, clockNow() + idbLastMs);
       afterIdb(() => this._deliverNext());
+      // read after the delivery was queued, so never before the time it is due
+      this._lastDeliveryAt = mathMax(this._lastDeliveryAt || 0, clockNow() + idbLastMs);
     }
     // The oldest response not delivered yet: Firefox answers a transaction's requests in order. One it
     // has not answered (the transaction waits for an earlier one on the same stores, which may finish
@@ -13798,6 +13815,7 @@
       this._sentCommitOrAbort = true;
       if (this._state !== "committing") this._state = "committing";
       const result = idb("commit", { tx: this._id });
+      if (result.pending === undefined) this._holdAnswers();
       afterIdb(() => this._whenAnswered(result, r => this._fireCompleteOrAbort(r)));
     }
     // AbortInternal: the transaction finishes; requests not yet delivered fail with AbortError;
@@ -13814,12 +13832,22 @@
       // after the requests' error events already on their way (AbortInternal fires them first)
       const fire = () => this._whenAnswered(result, r => this._fireCompleteOrAbort(r));
       if (!sent) {
+        this._holdAnswers();
         if ((this._lastDeliveryAt || 0) > clockNow()) global.__mrt.queueAt(() => queueTask(fire), this._lastDeliveryAt);
         else queueTask(fire);
       }
     }
+    // The transaction has finished and its event is due: other transactions' answers wait for it.
+    _holdAnswers() {
+      this._finishEventDue = true;
+      idbFinishEvents++;
+    }
     // FireCompleteOrAbortEvents
     _fireCompleteOrAbort(result) {
+      if (this._finishEventDue) {
+        this._finishEventDue = false;
+        idbFinishEventFired();
+      }
       this._state = "finished";
       this._db._transactions.delete(this);
       idbLiveTx.delete(this);

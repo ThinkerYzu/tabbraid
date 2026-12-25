@@ -45,6 +45,29 @@ const end = tx => new Promise(r => { tx.oncomplete = () => r("complete"); tx.ona
     L("after abort", await d1, await read, await d2);
   }
   {
+    // the next transaction's answers are large, which takes the runtime some milliseconds: the
+    // complete event is still first (task 70958050)
+    const order = [], writer = db.transaction("s", "readwrite"), reader = db.transaction("s"), done = end(reader);
+    writer.objectStore("s").put(Array.from({ length: 20000 }, (_, i) => [i]), "k");
+    writer.oncomplete = () => order.push("complete");
+    for (let i = 0; i < 5; i++) reader.objectStore("s").get("k").onsuccess = e => order.push("read" + e.target.result.length);
+    await done;
+    L("large answers", order.join(" "));
+  }
+  {
+    // the same for an abort event, which waits for the error events of the requests not delivered
+    const order = [], first = db.transaction("s", "readwrite"), s = first.objectStore("s");
+    s.put("x", "k").onsuccess = () => {
+      for (let i = 0; i < 3; i++) s.get("k").onerror = e => { e.preventDefault(); order.push("error" + i); };
+      first.abort();
+    };
+    const aborted = new Promise(r => { first.onabort = () => { order.push("abort"); r(); }; });
+    const second = db.transaction("s", "readwrite"), done = end(second);
+    second.objectStore("s").get("k").onsuccess = () => order.push("get");
+    await aborted; await done;
+    L("abort order", order.join(" "));
+  }
+  {
     // many, and the database closed while they wait
     const ends = [];
     for (let i = 0; i < 60; i++) {
