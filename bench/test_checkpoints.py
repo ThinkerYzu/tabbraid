@@ -458,7 +458,15 @@ class Driver(unittest.TestCase):
         self.pending_module("", """<script src=leaf.js></script><script>console.log("import " + value);</script>""",
                             leaf="value = 42;", refusal="parser-active")
 
-    def pending_module(self, script, html="", leaf="export const base = 41;", refusal="in-flight network request"):
+    def test_pending_parsed_sheet(self):
+        """B561: the same for a stylesheet in the page's HTML that a script waits for, and for one after the scripts"""
+        for html, refusal in (("<link rel=stylesheet href=leaf.css><script>value = parseInt(getComputedStyle(document.documentElement).width); console.log('import ' + value);</script>", "parser-active"),
+                              ("<body><link rel=stylesheet href=leaf.css onload=\"value = parseInt(getComputedStyle(document.documentElement).width); console.log('import ' + value)\">", "document still loading")):
+            with self.subTest(refusal):
+                shutil.rmtree(self.root / "saved", ignore_errors=True)
+                self.pending_module("", html, leaf="html { width: 42px }", refusal=refusal, name="leaf.css")
+
+    def pending_module(self, script, html="", leaf="export const base = 41;", refusal="in-flight network request", name="leaf.js"):
         held, asked = threading.Event(), threading.Event()
 
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -466,7 +474,7 @@ class Driver(unittest.TestCase):
                 pass
 
             def do_GET(self):
-                if self.path == "/leaf.js":
+                if self.path == "/" + name:
                     asked.set()
                     held.wait(20)
                 super().do_GET()
@@ -484,7 +492,7 @@ class Driver(unittest.TestCase):
           setInterval(() => console.log("tick " + ++n + " " + value), 100);
         </script>%s""" % (script, html))
         (self.root / "site" / "graph.js").write_text("import {base} from './leaf.js'; let count = base; export const next = () => ++count;")
-        (self.root / "site" / "leaf.js").write_text(leaf)
+        (self.root / "site" / name).write_text(leaf)
         saved = self.root / "saved"
         save = {"CHECKPOINT_SAVE": str(saved), "CHECKPOINT_SAVE_AFTER": "2", "CHECKPOINT_EXIT": "1"}
         out, top, _ = self.drive("pending", RUN_SECONDS="5", **save)

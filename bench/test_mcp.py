@@ -1496,7 +1496,7 @@ class Headless(Service):
                         held.wait(20)
                 try:
                     self.send_response(404 if text is None else 200)
-                    self.send_header("Content-Type", "text/javascript" if page is None else "text/html")
+                    self.send_header("Content-Type", "text/html" if page is not None else "text/css" if ".css" in self.path else "text/javascript")
                     self.send_header("Content-Length", str(len(text or "")))
                     self.end_headers()
                     self.wfile.write((text or "").encode())
@@ -1622,6 +1622,8 @@ class Headless(Service):
         "async": "say('async');",
         "module": "say('module');",
         "wrong": "say('wrong src');",
+        # (stylesheets: B561)
+        "sheet": "#t { width: 77px }", "sheet2": "#t { height: 7px }", "sheetlast": "#t { color: red }", "sheetparent": "p { margin: 0 }",
     }
     PARSED_SCRIPT_SAY = """<!doctype html><title>parsed scripts</title><script>
             const log = window.log = [];
@@ -1654,6 +1656,38 @@ class Headless(Service):
         "/frame": PARSED_SCRIPT_START + """<script>setTimeout(() => say('timer'), 100);</script>
             <script async src=/s/async.js></script><script src=/s/second.js></script><script>say('inline');</script>
             <script defer src=/s/deferred.js></script><script defer src=/s/quick.js></script>""",
+        # (stylesheets that scripts wait for: B561)
+        "/sheets": PARSED_SCRIPT_START + """<p id=t>t</p><script>
+            setTimeout(() => say('timer ' + document.readyState + ' ' + !!document.getElementById('one')), 100);
+            const opened = indexedDB.open('probe', 1);
+            opened.onupgradeneeded = () => opened.result.createObjectStore('s');
+            opened.onsuccess = () => { opened.result.transaction('s').objectStore('s').get('x').onsuccess = () => say('idb'); };
+            </script>
+            <link rel=stylesheet href=/s/sheet.css onload="say('sheet loaded')">
+            <link rel=stylesheet href=/s/sheet2.css onload="say('sheet2 loaded')">
+            <script>say('inline ' + getComputedStyle(t).width + ' ' + getComputedStyle(t).height);</script><p id=one></p>
+            <link rel=stylesheet href=/s/missing.css onerror="say('missing failed')">
+            <script src=/s/quick.js></script>
+            <script defer src=/s/deferred.js onload="say('deferred loaded')"></script>
+            <link rel=stylesheet href=/s/sheetlast.css onload="say('sheetlast loaded')">""",
+        # (the first link is removed and the second changed while the script after them waits)
+        "/sheets-changed": PARSED_SCRIPT_START + """<p id=t>t</p>
+            <link rel=stylesheet id=a href=/s/sheet.css onload="say('never')"><link rel=stylesheet id=b href=/s/sheet2.css onload="say('changed loaded')">
+            <script>say('inline ' + getComputedStyle(t).width);</script>""",
+        "/sheets-frames": PARSED_SCRIPT_START + """<iframe src=/sheets-frame?same onload="say('same loaded')"></iframe>
+            <iframe src=http://b.test.localhost:PORT/sheets-frame?cross onload="say('cross loaded')"></iframe><script>say('end');</script>""",
+        "/sheets-frame": PARSED_SCRIPT_START + """<p id=t>t</p><script>setTimeout(() => say('timer'), 100);</script>
+            <link rel=stylesheet href=/s/sheet.css onload="say('sheet loaded')"><script>say('inline ' + getComputedStyle(t).width);</script>
+            <script defer src=/s/deferred.js></script><link rel=stylesheet href=/s/sheetlast.css onload="say('sheetlast loaded')">""",
+        # (a frame's scripts wait for the stylesheets of the page around it)
+        "/sheets-around": PARSED_SCRIPT_START + """<p>page</p><script>setTimeout(() => {
+              const f = document.createElement('iframe'); f.src = '/plain?same'; document.body.append(f); say('inserted'); }, 100);</script>
+            <link rel=stylesheet href=/s/sheetparent.css onload="say('sheet loaded')"><script>say('inline');</script>""",
+        "/plain": PARSED_SCRIPT_SAY + """<script>say('frame inline');</script>""",
+        "/opens-sheet": PARSED_SCRIPT_START + """<iframe src=/open-sheet?same onload="say('same loaded')"></iframe>
+            <iframe src=http://b.test.localhost:PORT/open-sheet?cross onload="say('cross loaded')"></iframe><script>say('end');</script>""",
+        "/open-sheet": PARSED_SCRIPT_SAY + """<script>OPEN</script><link rel=stylesheet href=/s/sheet.css onload="say('never')">
+            <script>say('never');</script>""",
         # a script opens the document while its parser (or, in the second, the end of its parse) waits
         "/opens": PARSED_SCRIPT_START + """<iframe src=/open?same onload="say('same loaded')"></iframe>
             <iframe src=http://b.test.localhost:PORT/open?cross onload="say('cross loaded')"></iframe><script>say('end');</script>""",
@@ -1686,7 +1720,7 @@ class Headless(Service):
                         held[name].wait(150)
                 try:
                     self.send_response(404 if text is None else 200)
-                    self.send_header("Content-Type", "text/javascript" if page is None else "text/html")
+                    self.send_header("Content-Type", "text/html" if page is not None else "text/css" if ".css" in self.path else "text/javascript")
                     self.send_header("Content-Length", str(len(text or "")))
                     self.end_headers()
                     self.wfile.write((text or "").encode())
@@ -1704,7 +1738,7 @@ class Headless(Service):
 
     def parsed_scripts(self, path, held, steps, beat=0):
         """Open `path` with the scripts `held` held back, then for each of `steps` release scripts (or
-        none) and wait for what the page and its frames say: {who: [messages in order]}"""
+        none; or run a function's text in the page) and wait for what the page and its frames say: {who: [messages in order]}"""
         self.maxDiff = None
         held = {name: threading.Event() for name in held}
         port, asked = self.held_site(self.PARSED_SCRIPT_PAGES, self.PARSED_SCRIPTS, held)
@@ -1732,6 +1766,9 @@ class Headless(Service):
                     return out
 
                 for i, (release, more) in enumerate(steps):
+                    if isinstance(release, str):
+                        await self.value_of(client, rid, doc, release)
+                        release = ()
                     for name in release:
                         held[name].set()
                     released = time.monotonic()
@@ -1796,6 +1833,56 @@ class Headless(Service):
         self.parsed_scripts("/opens-deferred", ("deferred",), [
             ((), {"page": ["end", "content loaded", "same loaded", "load"], "same": ["written", "quick", "written content", "written load"]}),
             (("deferred",), {}),
+        ])
+
+    def test_slow_parsed_sheets_do_not_hold_the_page(self):
+        """B561: while stylesheets in the page's HTML are fetched, its timers and IndexedDB run. The scripts after
+        one wait for it, inline ones too; the last one's event comes after the deferred scripts and
+        DOMContentLoaded, and load waits for all"""
+        asked = self.parsed_scripts("/sheets", ("sheet", "sheet2", "missing", "sheetlast"), [
+            ((), {"page": ["timer loading false", "idb"]}),
+            (("sheet2",), {"page": ["sheet2 loaded"]}),
+            (("sheet",), {"page": ["sheet loaded", "inline 77px 7px"]}),
+            (("missing",), {"page": ["missing failed", "quick"]}),
+            (("sheetlast",), {"page": ["deferred interactive", "deferred loaded", "content loaded", "sheetlast loaded", "load"]}),
+        ], beat=6)
+        for name in ("sheet", "sheet2", "missing", "sheetlast"):
+            self.assertEqual(asked.count(f"/s/{name}.css"), 1, name)
+
+    def test_changed_parsed_sheet_holds_no_script(self):
+        """B561: a link that a script removes or gives another sheet holds the script after it back no more"""
+        self.parsed_scripts("/sheets-changed", ("sheet", "sheet2", "sheetlast"), [
+            ((), {}),
+            ("() => a.remove()", {}),
+            ("() => { b.href = '/s/sheetlast.css'; t.style.width = '55px'; }", {"page": ["inline 55px", "content loaded"]}),
+            (("sheet", "sheet2"), {}),
+            (("sheetlast",), {"page": ["changed loaded", "load"]}),
+        ])
+
+    def test_slow_parsed_sheets_in_frames(self):
+        """B561: the same in a frame of the page's origin and in one of another site"""
+        frame = lambda *messages: {"same": list(messages), "cross": list(messages)}
+        self.parsed_scripts("/sheets-frames", ("sheet", "sheetlast"), [
+            ((), dict(frame("timer"), page=["end", "content loaded"])),
+            (("sheet",), frame("sheet loaded", "inline 77px")),
+            (("sheetlast",), dict(frame("deferred interactive", "content loaded", "sheetlast loaded", "load"),
+                                  page=["cross loaded", "same loaded", "load"])),
+        ])
+
+    def test_parsed_sheet_holds_the_scripts_of_frames(self):
+        """B561: a frame's scripts wait for the stylesheets of the page around it"""
+        self.parsed_scripts("/sheets-around", ("sheetparent",), [
+            ((), {"page": ["inserted"]}),
+            (("sheetparent",), {"page": ["sheet loaded", "inline", "content loaded", "load"], "same": ["frame inline"]}),
+        ])
+
+    def test_document_opened_while_a_parsed_sheet_loads(self):
+        """B561: document.open while a script waits for a stylesheet: both are dropped, with the rest of the
+        document (Firefox fires DOMContentLoaded twice: B342)"""
+        written = ["written", "written content", "written load"]
+        self.parsed_scripts("/opens-sheet", ("sheet",), [
+            ((), {"page": ["end", "content loaded", "cross loaded", "same loaded", "load"], "same": written, "cross": written}),
+            (("sheet",), {}),
         ])
 
     def test_inserted_loads_are_cancelled(self):

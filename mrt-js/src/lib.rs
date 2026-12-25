@@ -885,7 +885,7 @@ impl Page {
         }
     }
 
-    /// Whether the load's parser waits for a script that is still loading (bridge.js's parserWait). The
+    /// Whether the load's parser waits for a script, or a stylesheet before it, that is still loading (bridge.js's parserWait). The
     /// page's tasks see its answer.
     pub fn parser_waits(&mut self) -> bool {
         self.eval_number("__mrt.parserWaits() ? 1 : 0", "driver") == 1.0
