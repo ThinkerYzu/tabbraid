@@ -1018,6 +1018,103 @@ class Headless(Service):
         for name, count in {"top": 1, "b": 1, "shared": 1, "third": 1, "late": 0, "c": 3}.items():
             self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
 
+    def test_frame_navigation_without_content(self):
+        """A frame's navigation answered with 204 or 205 leaves its document and fires no load event, for
+        documents of the page's origin, its site and another site (bridge-cases/frame-no-content.html,
+        whose log in Firefox is beside it)"""
+        bench = Path(__file__).resolve().parent
+        ports = []
+        for _ in range(2):
+            server = subprocess.Popen([sys.executable, str(bench / "ws_echo.py"), "0"], stdout=subprocess.PIPE, text=True)
+            self.addCleanup(lambda s=server: (s.kill(), s.wait(), s.stdout.close()))
+            ports.append(int(server.stdout.readline().split()[1]))
+        self.start(f"http://localhost:{ports[0]}/doc/frame-no-content.html?ws2={ports[1]}")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+                end = time.monotonic() + 60
+                while (log := await self.value_of(client, rid, doc, "() => window.__log"))[-1:] != ["done"] and time.monotonic() < end:
+                    await asyncio.sleep(0.5)
+                return log
+        self.maxDiff = None
+        log = asyncio.run(asyncio.wait_for(flow(), 90))
+        self.assertEqual("\n".join(log), (bench / "bridge-cases" / "frame-no-content.firefox.txt").read_text().rstrip("\n"))
+
+    def test_frame_keeps_its_document_until_the_next_one_comes(self):
+        """A frame with a document of another site keeps it while its next one, of any site, is fetched; a
+        newer navigation or the frame's removal drops that one, and a server that fails ends the old one"""
+        held, asked = threading.Event(), []
+        page = """<!doctype html><title>keeps</title><script>
+            const sent = [], loads = [];
+            onmessage = e => sent.push(e.data + (frames[e.data.split(' ')[1]] === e.source ? '' : ' from elsewhere'));
+            const ask = () => { sent.length = 0; for (const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('ping', '*'); };
+            </script>""" + "".join(f"<iframe name={k} id=f{k} src='@OTHER@/quick?old' onload='loads.push(this.name)'></iframe>" for k in "abcdef")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path, _, name = self.path.partition("?")
+                asked.append(name)
+                if path == "/held":
+                    held.wait(15)
+                port = self.server.server_port
+                text = page.replace("@OTHER@", f"http://127.0.0.1:{port}") if path == "/page" else \
+                    f"<!doctype html><title>{name}</title><script>onmessage = () => parent.postMessage('{name} ' + window.name, '*')</script>"
+                try:
+                    if name == "cut":
+                        self.connection.close()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text.encode())
+                except (OSError, ValueError):
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.addCleanup(held.set)
+        port = site.server_port
+        other, near = f"http://127.0.0.1:{port}", f"http://x.a.localhost:{port}"
+        self.start(f"http://a.localhost:{port}/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid))["main"]["document_id"]
+
+                async def answers(want):
+                    end = time.monotonic() + 20
+                    while True:
+                        await self.value_of(client, rid, doc, "ask")
+                        await asyncio.sleep(0.3)
+                        value = await self.value_of(client, rid, doc, "() => sent.slice().sort()")
+                        if value == want or time.monotonic() > end:
+                            self.assertEqual(value, want)
+                            return
+                await answers([f"old {k}" for k in "abcdef"])
+                await self.value_of(client, rid, doc, f"""() => {{ loads.length = 0;
+                    fa.src = '{other}/held?new'; fb.src = '/held?new'; fc.src = '{near}/held?new'; fd.src = '{other}/held?never'; fe.src = '{other}/held?gone';
+                    ff.src = '{other}/held?cut'; }}""")
+                wait_for(lambda: len(asked) == 13, what="the documents asked for")
+                await answers([f"old {k}" for k in "abcdef"])
+                await self.value_of(client, rid, doc, f"() => {{ fd.src = '{other}/quick?newer'; fe.remove(); }}")
+                await answers(["newer d", "old a", "old b", "old c", "old f"])
+                held.set()
+                await answers(["new a", "new b", "new c", "newer d"])
+                self.assertEqual(await self.value_of(client, rid, doc, "() => loads.slice().sort()"), ["a", "b", "c", "d"])
+                frames = await self.frames(client, rid)
+                self.assertEqual(sorted(f["url"].rpartition("?")[2] for f in frames.values() if f["url"].startswith(other)), ["new", "newer"], frames)
+        self.run_async(flow())
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")

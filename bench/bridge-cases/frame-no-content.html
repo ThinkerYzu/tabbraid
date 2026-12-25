@@ -1,0 +1,94 @@
+<!doctype html>
+<!-- bench/compare_bridge.py frame-no-content: navigations of a frame answered with 204 or 205 (No
+     Content, Reset Content). Each case has a frame with a document of its own or the initial
+     about:blank, and one navigation. The log says which documents ran, how many load events the frame
+     element had, what the frame's window is afterwards, and whether the document there still answers;
+     then the frame gets a document as usual.
+
+     compare_bridge.py runs it with ?to=own, for destinations of this origin only: the runtime's bridge
+     tab takes 10 s to give up on each other one. test_mcp.py runs all of it in the viewer, against
+     Firefox's log in frame-no-content.firefox.txt. -->
+<html><head><meta charset="utf-8"><title>frame-no-content</title></head><body><p>frame-no-content</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const origins = {
+    own: location.origin,
+    site: `http://localhost:${new URLSearchParams(location.search).get("ws2")}`,   // this site, another origin
+    other: `http://127.0.0.1:${location.port}`,                                     // another site
+  };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const child = (to, name) => `${origins[to]}/doc/frame-no-content-child.html?${name}`;
+  const cases = [], only = new URLSearchParams(location.search).get("to");
+  const destinations = Object.keys(origins).filter(to => !only || to === only);
+  addEventListener("message", e => {
+    const c = e.data && cases[e.data.name && e.data.name.slice(1)];
+    if (c) c.said.push(e.data.what + (e.source === c.el.contentWindow ? "" : " (another source)"));
+  });
+  const NAV = {
+    src: (c, url) => { c.el.src = url; },
+    location: (c, url) => { c.el.contentWindow.location.href = url; },
+    link: (c, url) => { c.link.href = url; c.link.click(); },
+    form: (c, url) => { c.form.action = url; c.form.submit(); },
+    itself: (c, url) => { c.el.contentWindow.postMessage({ go: url }, "*"); },
+  };
+  const add = (first, nav, to, status = 204) => cases.push({ first, nav, to, status, said: [], loads: 0 });
+  for (const first of ["", "own", "site", "other"])
+    for (const to of destinations) {
+      for (const nav of ["src", "location", "link", "form"]) add(first, nav, to);
+      // (a frame's own script in a document of another site: GAPS B52)
+      if (first === "own") add(first, "itself", to);
+      add(first, "src", to, 205);
+    }
+  // the frame's first load is the one without content: the page's load waits for it, no longer
+  let pageLoad = false;
+  const early = destinations.map(to => {
+    const el = document.createElement("iframe");
+    el.loads = 0;
+    el.onload = () => el.loads++;
+    el.src = `${origins[to]}/frame?status=204`;
+    document.body.append(el);
+    return [to, el];
+  });
+  await new Promise(r => addEventListener("load", () => { pageLoad = true; r(); }));
+  await sleep(500);
+  const where = el => {
+    try { return el.contentWindow.location.href.replace(location.origin, ""); } catch (e) { return e.name; }
+  };
+  for (const [to, el] of early) log.push(`first src to ${to}: loads ${el.loads}; at ${where(el)}; document ${!!el.contentDocument}`);
+
+  const until = async (what, ms = 5000) => { for (const end = Date.now() + ms; !what() && Date.now() < end;) await sleep(50); };
+  const SIZE = cases.length;   // (all at once: the waits below are shared)
+  for (let i = 0; i < cases.length; i += SIZE) {
+    const batch = cases.slice(i, i + SIZE);
+    batch.forEach((c, j) => {
+      const name = "c" + (i + j), box = c.box = document.body.appendChild(document.createElement("div"));
+      box.innerHTML = `<iframe name="${name}"></iframe><a target="${name}">x</a><form method="post" target="${name}"><input name="n" value="1"></form>`;
+      [c.el, c.link, c.form] = box.children;
+      c.el.addEventListener("load", () => { c.loads++; });
+      if (c.first) c.el.src = child(c.first, "first");
+    });
+    await until(() => batch.every(c => !c.first || (c.said.length && c.loads)));
+    await sleep(200);
+    for (const c of batch) { c.said = []; c.loads = 0; c.window = c.el.contentWindow; NAV[c.nav](c, `${origins[c.to]}/frame?status=${c.status}`); }
+    await sleep(1500);
+    for (const c of batch) {
+      c.at = where(c.el);
+      if (c.first) c.window.postMessage("ping", "*");
+    }
+    await until(() => batch.every(c => !c.first || c.said.length));
+    for (const c of batch) {
+      c.result = `${c.said.join(" | ") || "-"}; loads ${c.loads}; at ${c.at}; document ${!!c.el.contentDocument}; same window ${c.window === c.el.contentWindow}`;
+      c.said = []; c.loads = 0;
+      c.el.src = child(c.to, "next");
+    }
+    await until(() => batch.every(c => c.said.length && c.loads));
+    await sleep(200);
+    for (const c of batch) {
+      log.push(`${c.status} ${c.first || "blank"}, ${c.nav} to ${c.to}: ${c.result}; next: ${c.said.join(" | ") || "-"}; loads ${c.loads}`);
+      c.box.remove();
+    }
+  }
+  log.push("done");
+})();
+</script></body></html>

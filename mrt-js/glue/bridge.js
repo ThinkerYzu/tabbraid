@@ -16923,12 +16923,16 @@
     // (at the answer; at the latest when the load ends)
     const answered = () => { if (submission) submission.end(); };
     if (submission) unblock = () => { answered(); loaded(); };
-    // a new document for the element: its document in another runtime, and any not yet opened, are
-    // gone, as Firefox's frame navigation replaces the browsing context's document (B253)
-    replaceCrossOriginFrame(el);
+    // a new document for the element: any not yet opened is gone, and so is its document in another
+    // runtime, as Firefox's frame navigation replaces the browsing context's document (B253). One
+    // asked of a server takes the old one's place when it comes, as its answer can be 204 or 205
+    // (No Content, Reset Content), which leaves the frame as it is.
+    let abs = null;
+    if (html === null) try { abs = resolve(url, pageURL.href); } catch (e) {}
+    if (abs !== null && /^https?:/i.test(abs)) stopFrameLoad(el);
+    else replaceCrossOriginFrame(el);
     if (html === null) {
-      let abs;
-      try { abs = resolve(url, pageURL.href); } catch (e) { unblock(); return; }
+      if (abs === null) { unblock(); return; }
       // a data: URL: a window of an opaque origin in this runtime (Firefox loads a data: frame in its
       // creator's process)
       if (/^data:/i.test(abs)) { answered(); openDataFrame(el, abs, unblock); return; }
@@ -16947,8 +16951,8 @@
       requestFrameDocument(el, "fetch", { url: abs, method: "GET", navigate: true, frame: true, ...framePolicy(el), bytes: true, ...sent,
         headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"], ...arrayFrom(sent.headers || [])] }, unblock, (r, arrived) => {
         if (submission) arrived(answered);
-        // (no content: the frame's document stays)
-        if (request && (r.status === 204 || r.status === 205)) { loaded(); return; }
+        // (no content: the frame's document stays, and its element gets no load event)
+        if (r.status === 204 || r.status === 205) { loaded(); return; }
         // the document keeps the fragment it was asked for, which Response.url never has (Gecko's
         // HttpBaseChannel::PropagateReferenceIfNeeded, across redirects too; GAPS D71)
         let docURL = r.url || abs;
@@ -16961,6 +16965,7 @@
         let sameOrigin = false;
         try { sameOrigin = parseURL(docURL).origin === global.origin; } catch (e) {}
         arrived(() => {
+          closeRemoteFrame(el);
           const noStore = hasNoStore(r.headers);
           if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore);
           else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore);
@@ -16979,17 +16984,20 @@
   // arrives after its recorded time.
   // `unblock` alone runs when the request fails, or when the element took another document or left
   // its own before the answer came: a navigation ends the one before it (nsDocShell::InternalLoad's Stop).
+  // A failed request also ends the document the element has in another runtime (Firefox shows an
+  // error page there).
   function requestFrameDocument(el, op, request, unblock, use) {
     const load = crossFrameLoads.get(el), replaced = () => crossFrameLoads.get(el) !== load;
+    const failed = () => { if (!replaced()) closeRemoteFrame(el); unblock(); };
     let r;
-    try { r = bridge(op, env.fetchAsync ? { ...request, call: "start" } : request); } catch (e) { unblock(); return; }
+    try { r = bridge(op, env.fetchAsync ? { ...request, call: "start" } : request); } catch (e) { failed(); return; }
     if (!r || !r.job) {
       use(r, fn => afterNetwork(r, () => { if (replaced()) unblock(); else fn(); }));
       return;
     }
     // (the job is its initiator's, whom the launcher checks at every call)
     const args = { navigate: true, frame: true, ...(request.initiator ? { initiator: request.initiator } : {}) };
-    pollJob(op, r.job, args, replaced, answer => { if (answer) use(answer, fn => fn()); else unblock(); }, unblock);
+    pollJob(op, r.job, args, replaced, answer => { if (answer) use(answer, fn => fn()); else failed(); }, failed);
   }
   // The document of a frame of another site, opened in a runtime of its own at the next refresh tick.
   //
@@ -17008,6 +17016,7 @@
       // (the scripted policy, task 85de4, decides here too, with the frame's geometry)
       if ((global.__mrt.frameAdExpanded || global.__mrt.framePolicyDecide) && global.__mrt.frameHiddenHold(el, abs)) {
         if (kept) kept.held();
+        closeRemoteFrame(el);
         unblock();
         return;
       }
@@ -17389,7 +17398,13 @@
     // (the size of its context's <iframe> in the bridge tab; the window's own comes from the layout)
     const width = parseInt(readAttribute(el, "width"), 10) || 300, height = parseInt(readAttribute(el, "height"), 10) || 150;
     requestFrameDocument(el, "frameContext", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL }, unblock,
-      r => showSameSiteFrame(el, r, unblock, answered));
+      r => {
+        // (no content, or not loaded by Firefox in its bridge tab, which shows both alike: the
+        // frame's document stays)
+        if (r && r.loaded === false && (r.noContent || !r.error)) { unblock(); return; }
+        closeRemoteFrame(el);
+        showSameSiteFrame(el, r, unblock, answered);
+      });
   }
   // The window of frame element `el` from frameContext's answer `r`
   function showSameSiteFrame(el, r, unblock, answered) {
@@ -17741,14 +17756,35 @@
   // took another meanwhile
   const crossFrameLoads = new WeakMap();
   const frameReplaced = el => { crossFrameLoads.set(el, (crossFrameLoads.get(el) || 0) + 1); };
-  // A frame element takes a new document (its src or srcdoc changed): the frame runtime it had ends.
+  // The frames opened with the driver whose document has not come yet, by its id: it says `commit`
+  // when one has, or `gone`. Such a frame is its element's already when the element had a document of
+  // this runtime (which is still there below it); an element with a document in another runtime
+  // keeps that one meanwhile, and the new frame's id is in pendingFrames.
+  const fetchingFrames = new Set(), pendingFrames = new WeakMap();
+  // the browsing context's name each element's frames of other runtimes were opened with
+  const remoteFrameNames = new WeakMap();
+  // A frame element takes a new document (its srcdoc, a data: URL), or leaves its document: the
+  // frame runtime it had ends, and one still loading.
+  function replaceCrossOriginFrame(el) {
+    stopFrameLoad(el);
+    closeRemoteFrame(el);
+  }
+  // A navigation of a frame element ends the one before it: a document not here yet never comes. The
+  // element keeps the document it has.
+  function stopFrameLoad(el) {
+    frameReplaced(el);
+    const pending = pendingFrames.get(el);
+    if (pending !== undefined) closeRemoteFrame(el, pending);
+    if (fetchingFrames.has(crossFrameOf.get(el))) closeRemoteFrame(el);
+  }
+  // The end of a frame element's frame in another runtime: the one it has, or the pending one `id`.
   // The driver ends that runtime and the frames it opened and drops it from the viewer and runtime
   // control (frameClose); this window forgets its id, and its load no longer waits for it.
-  function replaceCrossOriginFrame(el) {
-    frameReplaced(el);
-    const id = crossFrameOf.get(el);
+  function closeRemoteFrame(el, id = crossFrameOf.get(el)) {
     if (id === undefined) return;
-    crossFrameOf.delete(el);
+    if (pendingFrames.get(el) === id) pendingFrames.delete(el);
+    else crossFrameOf.delete(el);
+    fetchingFrames.delete(id);
     crossFrames.delete(id);
     crossFrameSizes.delete(id);
     if (crossOriginFaces.delete(id)) __mrtWindows(16, el, null);
@@ -17827,23 +17863,25 @@
     // The frame's browsing-context name goes with it (B390): the name its initial about:blank
     // window has here (its element's name attribute, or what a script of this origin set), as
     // Gecko's BrowsingContext keeps the name for the document it loads.
-    const view = __mrtWindows(0, el), blank = view ? viewTargets.get(view) || view : null;
-    const initial = blank && !crossOriginWindowsHeld.has(blank) ? contextNames.byWindow.get(blank) : undefined;
+    const before = crossFrameOf.has(el), view = __mrtWindows(0, el), blank = view ? viewTargets.get(view) || view : null;
+    const initial = before ? remoteFrameNames.get(el) : blank && !crossOriginWindowsHeld.has(blank) ? contextNames.byWindow.get(blank) : undefined;
     const name = initial ?? readAttribute(el, "name") ?? "";
     // (the expanded ad pilot, task f07c5, and the scripted policy's facts, task 85de4) the ad rule
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
-    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
     if (kept && r.missing) { kept.missing(); return; }
+    // (Firefox's bridge tab: no content, or refused; the frame's document stays)
     if (r.loaded === false) { unblock(); return; }
+    remoteFrameNames.set(el, name);
     crossFrames.set(r.id, el);
     crossFrameSizes.set(r.id, [width, height]);
     crossFrameUnblocks.set(r.id, unblock);
     crossFrameAnswers.set(r.id, answered);
-    crossFrameOf.set(el, r.id);
-    // its WindowProxy forwards to the frame's runtime (B260)
-    if (__mrtWindows(16, el, crossOriginWindow(r.id))) crossOriginFaces.set(r.id, __mrtWindows(0, el));
+    if (r.fetching) fetchingFrames.add(r.id);
+    if (r.fetching && before) pendingFrames.set(el, r.id);
+    else showRemoteFrame(el, r.id);
     // its messages are this window's (a frame opened by a same-origin frame's window is that
     // window's child); takeStep, run in the page's window, hands them here
     // (with this window's __mrt, which queues them as its tasks)
@@ -17851,6 +17889,14 @@
     // counted for the whole runtime (a frame of a same-origin frame's window counts too): realsite
     // steps the page's tasks while there is one
     shared.crossFrames = (shared.crossFrames || 0) + 1;
+  }
+  // Frame `id` of another runtime becomes frame element `el`'s, in place of the one it had
+  function showRemoteFrame(el, id) {
+    pendingFrames.delete(el);
+    closeRemoteFrame(el);
+    crossFrameOf.set(el, id);
+    // its WindowProxy forwards to the frame's runtime (B260)
+    if (__mrtWindows(16, el, crossOriginWindow(id))) crossOriginFaces.set(id, __mrtWindows(0, el));
   }
   if (!isWorker) {
   // (prelude.js's accessors are the same on HTMLIFrameElement and HTMLFrameElement)
@@ -17870,6 +17916,15 @@
     const answered = crossFrameAnswers.get(m.from);
     crossFrameAnswers.delete(m.from);
     if (answered) answered();
+    // The frame's document came (`commit`), or never will (`gone`): with no content (204, 205) the
+    // element keeps what it had, without a load event; after a failure it does not.
+    if (fetchingFrames.has(m.from)) {
+      const el = crossFrames.get(m.from);
+      if (m.kind === "gone" && m.noContent) { closeRemoteFrame(el, m.from); return; }
+      fetchingFrames.delete(m.from);
+      if (pendingFrames.get(el) === m.from) showRemoteFrame(el, m.from);
+    }
+    if (m.kind === "commit") return;
     if (m.kind === "load" || m.kind === "gone") {
       const el = crossFrames.get(m.from);
       if (el && m.kind === "load") el.dispatchEvent(trustEvent(new Event("load")));
@@ -17906,7 +17961,7 @@
   }
   const frameMessageArrival = frameMessage => () => {
     const { deliver, mrt } = frameMessageRoute(frameMessage);
-    if (frameMessage.kind === "load" || frameMessage.kind === "gone") deliver(frameMessage);
+    if (frameMessage.kind === "load" || frameMessage.kind === "gone" || frameMessage.kind === "commit") deliver(frameMessage);
     else mrt.queueTask(frameMessageDispatch(frameMessage));
   };
   const frameMessageDispatch = frameDispatch => () => frameMessageRoute(frameDispatch).deliver(frameDispatch);

@@ -320,7 +320,7 @@ class Authorization(unittest.TestCase):
         for rt, states in ((self.b, 5), (self.page, 6), (self.page, "5"), (self.page, [5])):
             self.assertEqual(ask(rt, states), {"ok": {"missing": True}})
         reply = ask(self.page, 5)
-        self.assertEqual(list(reply["ok"]), ["id"])
+        self.assertEqual(list(reply["ok"]), ["id", "fetching"])
         self.assertEqual(ask(self.page, 5), {"ok": {"missing": True}})
         for thread in f.threads:
             thread.join()

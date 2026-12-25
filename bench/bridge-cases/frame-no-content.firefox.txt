@@ -1,0 +1,67 @@
+first src to own: loads 0; at about:blank; document true
+first src to site: loads 0; at about:blank; document true
+first src to other: loads 0; at about:blank; document true
+204 blank, src to own: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, location to own: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, link to own: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, form to own: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+205 blank, src to own: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, src to site: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, location to site: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, link to site: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, form to site: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+205 blank, src to site: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, src to other: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, location to other: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, link to other: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 blank, form to other: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+205 blank, src to other: -; loads 0; at about:blank; document true; same window true; next: next ran; loads 1
+204 own, src to own: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, location to own: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, link to own: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, form to own: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, itself to own: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+205 own, src to own: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, src to site: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, location to site: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, link to site: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, form to site: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, itself to site: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+205 own, src to site: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, src to other: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, location to other: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, link to other: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, form to other: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 own, itself to other: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+205 own, src to other: first ping 1; loads 0; at /doc/frame-no-content-child.html?first; document true; same window true; next: next ran; loads 1
+204 site, src to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, location to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, link to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, form to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+205 site, src to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, src to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, location to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, link to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, form to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+205 site, src to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, src to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, location to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, link to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 site, form to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+205 site, src to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, src to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, location to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, link to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, form to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+205 other, src to own: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, src to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, location to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, link to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, form to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+205 other, src to site: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, src to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, location to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, link to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+204 other, form to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+205 other, src to other: first ping 1; loads 0; at SecurityError; document false; same window true; next: next ran; loads 1
+done

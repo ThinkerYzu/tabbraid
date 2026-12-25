@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8"><title>frame-no-content-child</title>
+<script>
+// frame-no-content's frame document: says it runs, answers a ping with how many it had, and
+// navigates itself when asked
+// (in a function: a frame's second document of this origin shares the first one's global, GAPS B379)
+(function () {
+let pings = 0;
+const say = what => parent.postMessage({ name, what: location.search.slice(1) + " " + what }, "*");
+addEventListener("message", e => {
+  if (e.data === "ping") say("ping " + ++pings);
+  else if (e.data.go) location.href = e.data.go;
+});
+say("ran");
+})();
+</script>

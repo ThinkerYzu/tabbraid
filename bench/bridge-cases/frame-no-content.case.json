@@ -1,0 +1,9 @@
+{
+  "about": "a frame's navigation (src, location, link, form, its own script's) answered with 204 or 205, to this origin, in documents of this origin, of another origin of the site and of another site: the document stays",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}&to=own",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 8
+}

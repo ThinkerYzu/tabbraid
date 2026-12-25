@@ -2690,7 +2690,7 @@ class Frames:
         cid = len(self.contexts)
         self.contexts.append(requested)
         if "err" in doc:
-            return {"ok": {"loaded": False, "error": doc["err"]}}
+            return {"ok": {"loaded": False, "error": doc["err"], **({"noContent": True} if doc.get("noContent") else {})}}
         url = document_url(doc["ok"]["url"], requested)
         origin, secure, isolated = document_global(url, doc["ok"].get("headers"))
         self.context_loaded.add(cid)
@@ -2734,11 +2734,12 @@ class Frames:
         # embedder: the embedder goes on at once (task 1e33a: Yahoo's ad-sync frames' servers took
         # up to 30 s, and the page's thread waited for each document; the bridge's waits are not
         # page time, so its clock stopped). Its load (or the end of its runtime) unblocks the
-        # embedder's load as before; a document that cannot be shown does with "gone".
+        # embedder's load as before; a document that cannot be shown does with "gone". `fetching`: the
+        # embedder is told when the document has come ("commit"), and keeps the old one until then.
         thread = threading.Thread(target=self.start_standalone, args=(parent, req, fid, site, ancestor, w, h, kept), name=f"frame{fid}", daemon=True)
         self.threads.append(thread)
         thread.start()
-        return {"ok": {"id": fid}}
+        return {"ok": {"id": fid, "fetching": True}}
 
     def start_standalone(self, parent, req, fid, site, ancestor, w, h, kept):
         """The frame thread of open_standalone's frame `fid` (_start_standalone). One that runs out
@@ -2761,12 +2762,13 @@ class Frames:
         """open_standalone's frame `fid` of `parent`, on the frame's thread: its document fetched, its
         realsite started and served (serve_frame). Without a document to show (the fetch failed, or
         a type the runtime does not show in a frame) the embedder gets "gone", which unblocks its
-        load; the frame keeps no runtime. A frame closed (frameClose) or a parent ended meanwhile
+        load; the frame keeps no runtime. `noContent` with it: a 204 or 205, after which the embedder's
+        frame keeps the document it had. A frame closed (frameClose) or a parent ended meanwhile
         is not started. `kept`: what kept_frames has of the document, when the page was gone back to."""
-        def gone():
+        def gone(no_content=False):
             with self.serving:
                 if not parent.done and self.frame_parent.get(fid) is parent:
-                    parent.queue.append({"kind": "gone", "from": fid, "time": 0})
+                    parent.queue.append({"kind": "gone", "from": fid, "time": 0, **({"noContent": True} if no_content else {})})
             if self.viewer:
                 self.viewer.wake()
         try:
@@ -2778,6 +2780,9 @@ class Frames:
                 return
             raise
         if parent.done:
+            return
+        if doc.get("noContent"):
+            gone(no_content=True)
             return
         if "err" in doc:
             self.refused.append(req["url"])
@@ -2854,6 +2859,8 @@ class Frames:
             self.frame_host[fid] = rt
             self.runtimes.append(rt)
             self.viewer.add_frame(fid)
+            # (before anything the frame sends; the old document's runtime ends when the embedder sees it)
+            parent.queue.append({"kind": "commit", "from": fid, "time": 0})
             try:
                 rt.proc = start_realsite(args, log, env)
             except OSError as e:
@@ -2861,6 +2868,7 @@ class Frames:
                 # as a runtime that exited, so its embedder's load is unblocked with "gone")
                 rt.error = repr(e)[:300]
                 print(f"  frame {fid}: realsite not started: {e!r}"[:300], file=sys.stderr, flush=True)
+        self.viewer.wake()
         # (the child has its own copy of its stderr; this one would stay open while it is served)
         log.close()
         self.serve_frame(rt)
@@ -4671,6 +4679,9 @@ def run(name, url, app=None):
             log_fetch(rt, fetch_req, reply)
             if "err" in reply:
                 return reply
+            if reply["ok"].get("status") in (204, 205):
+                # (No Content, Reset Content: the frame keeps the document it has, as in Firefox)
+                return {"err": f"HTTP {reply['ok']['status']}: no content", "noContent": True}
             kind = {k.lower(): v for k, v in reply["ok"].get("headers") or []}.get("content-type", "").split(";")[0].strip().lower()
             if kind and kind not in ("text/html", "application/xhtml+xml"):
                 return {"err": f"a {kind} document, which the runtime does not show in a frame"}
