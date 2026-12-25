@@ -192,22 +192,23 @@ class Checkpoints(unittest.TestCase):
 
     def test_page_gone_back_to(self):
         """(task 06cc7) A page gone back to, whose frame has the srcdoc document it had when the page was
-        left, not its attribute's: saved and restored, the document and its text survive."""
+        left, not its attribute's: saved and restored, the document, its text and its history.state (B527)
+        survive."""
         (self.root / "page.html").write_text("""<!doctype html><iframe id=f srcdoc="<p>first"></iframe><iframe id=g srcdoc="<p>other"></iframe><script>
-let n = 0; const tick = () => { console.log("TICK " + n++ + " " + f.contentDocument.body.textContent.trim()); setTimeout(tick, 20); };
+let n = 0; const tick = () => { console.log("TICK " + n++ + " " + f.contentDocument.body.textContent.trim() + " " + f.contentWindow.history.state.n); setTimeout(tick, 20); };
 onload = () => setTimeout(tick, 20);
 </script>""")
         image = self.root / "page.ckpt"
-        kept = {"url": "about:srcdoc", "referrer": "", "srcdoc": "<p>second", "controls": {}}
+        kept = {"url": "about:srcdoc", "state": ["o", 0, {"n": 7}], "referrer": "", "srcdoc": "<p>second", "controls": {}}
         env = dict(ENV, navigation={"type": 2, "controls": {"=frame>0": kept, "=frame>1": dict(kept, srcdoc="<p>other")}})
         with unittest.mock.patch.dict(globals(), ENV=env):
             source = Runtime(self.args(), stop_after(40, save=30, path=image)).run()
         self.assertEqual(source.code, 0, source.stderr[-2000:])
         self.assertNotIn("error", source.saved[0], source.saved[0])
-        self.assertEqual({t.split(" ", 1)[1] for t in source.ticks()}, {"second"})
+        self.assertEqual({t.split(" ", 1)[1] for t in source.ticks()}, {"second 7"})
         restored = Runtime(self.args() + ["--restore", str(image)], stop_after(20)).run()
         self.assertEqual(restored.code, 0, restored.stderr[-2000:])
-        self.assertEqual({t.split(" ", 1)[1] for t in restored.ticks()}, {"second"})
+        self.assertEqual({t.split(" ", 1)[1] for t in restored.ticks()}, {"second 7"})
 
     def test_frame_runtime(self):
         """A frame runtime (--frame) saved and restored: its embedder's proxy keeps its identity and

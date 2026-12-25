@@ -2808,6 +2808,8 @@ class Frames:
         # (a redirect can lead to another document than the one the states are from)
         if kept and kept["url"] == url:
             rt.navigation.update(controls=kept["controls"], traversed=True)
+            if "state" in kept:
+                rt.navigation["state"] = kept["state"]
             rt.kept_frames = dict(kept["frames"])
         # (task f07c5) the frame is an ad's, by its embedder's rule: its own frames are held too
         # (task 85de4: and the scripted policy's facts say so)
@@ -3386,7 +3388,8 @@ class Frames:
 
     def kept_frames(self, owner, controls, answers):
         """What to keep of the frames that `controls`, the states of runtime `owner`'s document, names by
-        id: {id: {url, referrer, controls, frames: the same for the frames in it}}.
+        id: {id: {url, referrer, controls, state: its history.state if it has one (bridge.js
+        encodedState), frames: the same for the frames in it}}.
 
         A runtime is untrusted: only a frame it embeds counts, and an answer only for a URL of the
         origin that runtime has; without one, the frame's document is kept as it was opened, with no
@@ -3412,6 +3415,9 @@ class Frames:
             own = kept_controls(answer.get("controls"), host.no_store)
             kept[fid] = {"url": answer["url"], "referrer": (host.navigation or {}).get("referrer") or "", "controls": own,
                          "frames": self.kept_frames(host, own, answers)}
+            if "state" in answer:
+                # (no-store drops the controls' states only)
+                kept[fid]["state"] = answer["state"]
         return kept
 
     def take_messages(self, rt):

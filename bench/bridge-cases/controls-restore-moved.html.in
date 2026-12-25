@@ -3,8 +3,9 @@
 <title>controls-restore-moved</title>
 <!-- B496 (task 06cc7): the frames of a page that had other documents than their src when the page was
      left, over two Backs to it and a reload. Firefox loads the document each frame of the markup had
-     at a Back, and its src at a reload. The page is on localhost. Driven as
-     controls-restore-native.html. -->
+     at a Back, with its history.state (B527, task a6c43), and its src at a reload. No srcdoc frame is
+     given a state: Firefox 162 then loads nothing in it at a Back. The page is on localhost. Driven
+     as controls-restore-native.html. -->
 <script>
 const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
 sessionStorage.setItem("load", load + 1);
@@ -55,27 +56,32 @@ const ask = (win, data) => new Promise(done => {
 });
 // a document without the frames' script: read and set here
 const plain = d => d && !d.querySelector("script");
-const all = async (what, value) => {
+const stateText = (s, win) => (s === null ? "null" : `${s.name} ${s.map instanceof win.Map && s.map.get("self") === s}`);
+const newState = name => { const s = { name, map: new Map() }; s.map.set("self", s); return s; };
+const WITH_STATE = ["stays", "location", "fragment", "noStore", "blank", "toData", "nearFar", "farNear", "nearPort", "outer", "farOuter"];
+const all = async (what, value, ids) => {
   for (const f of document.querySelectorAll("iframe")) {
+    if (ids && !ids.includes(f.id)) continue;
     let d = null;
     try { d = f.contentDocument; } catch (e) {}
     let got;
     if (plain(d)) {
       const t = d.getElementById("t");
       if (what === "set" && t) t.value = `${value} ${f.id}`;
-      got = [`${shortened(d.URL)}, ${t ? t.value : "no control"}`];
+      if (what === "state") f.contentWindow.history.replaceState(newState(f.id), "");
+      got = [`${shortened(d.URL)}, ${t ? t.value : "no control"}, state ${stateText(f.contentWindow.history.state, f.contentWindow)}`];
     } else got = await ask(f.contentWindow, { what, value: `${value} ${f.id}` });
     if (what === "show") for (const line of got) log(`${f.id}: ${line}, loads ${loads[f.id]}`);
   }
 };
 const moved = (id, how) => new Promise(done => { $(id).addEventListener("load", done, { once: true }); how($(id)); });
-const dataURL = "data:text/html,<!doctype html><input id=t value=data><script>onmessage = e => { if (e.data.what === 'set') t.value = e.data.value; e.ports[0].postMessage(['data, ' + t.value]); }<\/script>";
+const dataURL = "data:text/html,<!doctype html><input id=t value=data><script>onmessage = e => { if (e.data.what === 'set') t.value = e.data.value; e.ports[0].postMessage(['data, ' + t.value + ', state ' + (history.state && history.state.name)]); if (e.data.what === 'state') history.replaceState({name: e.data.value}, ''); }<\/script>";
 const move = async () => {
   await moved("src", f => { f.src = F + "?1"; });
   await moved("location", f => { f.contentWindow.location.href = F + "?1"; });
   await moved("replace", f => { f.contentWindow.location.replace(F + "?1"); });
   $("fragment").contentWindow.location.hash = "there";
-  $("push").contentWindow.history.pushState(null, "", F + "?pushed");
+  $("push").contentWindow.history.pushState(newState("pushed"), "", F + "?pushed");
   await moved("named", () => { $("link").click(); });
   await moved("noStore", f => { f.src = F + "?nostore"; });
   await moved("nosrc", f => { f.contentWindow.location.href = F + "?1"; });
@@ -97,6 +103,7 @@ const move = async () => {
 addEventListener("load", () => setTimeout(async () => {
   if (load === 0) {
       await move();
+      await all("state", "state of", WITH_STATE);
   }
   await all("show", "");
   // (a script that gives a frame its source after the page's load)

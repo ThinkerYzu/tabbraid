@@ -294,8 +294,11 @@ class Authorization(unittest.TestCase):
         self.assertEqual(f.kept_frames(self.page, {"=frame>0": {"url": "http://a.test/", "controls": {"=frame>0": {"remote": 1}}}}, answers), {1: b})
         f.frame_parent[2] = self.b
         self.assertEqual(kept(self.page, 1)[1]["frames"], {2: {"url": "http://c.test/x", "referrer": "", "controls": answers[2]["controls"], "frames": {}}})
+        # its document's history.state goes with it (B527), also of a no-store one
+        answers[1]["state"] = ["o", 0, {"n": 1}]
         self.b.no_store = True
         self.assertEqual(list(kept(self.page, 1)[1]["controls"]), ["=frame>0"])
+        self.assertEqual(kept(self.page, 1)[1]["state"], ["o", 0, {"n": 1}])
         # without a good answer, the document as it was opened, with no states (B496)
         opened = {1: {"url": "http://b.test/opened", "referrer": "http://a.test/", "controls": {}, "frames": {}}}
         answers[1]["url"] = "http://c.test/x"

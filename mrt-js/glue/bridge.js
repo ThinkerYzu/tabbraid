@@ -8716,9 +8716,10 @@
   //
   // The browser's own controls' are with them, as controlKeeps makes them, with `disabled` when script
   // changed that attribute, by keys that start with "=" (AddStateKey; GAPS B473). So is the document
-  // of each frame of this runtime, by its element's key, as {url, referrer, controls} and its text if
-  // it is an about:srcdoc one: when the page is gone back to, the element's first load is that
-  // document, not its src (loadAttributeFrame; GAPS B496); a reload of the page loads its frames anew
+  // of each frame of this runtime, by its element's key, as {url, referrer, controls}, its history.state
+  // if it has one (clone_codec.js's encoding, GAPS B527) and its text if it is an about:srcdoc one: when
+  // the page is gone back to, the element's first load is that document, not its src
+  // (loadAttributeFrame; GAPS B496); a reload of the page loads its frames anew
   // (nsDocShell::MaybeHandleSubframeHistory, IsLoadingFromSessionHistory).
   //
   // A frame that runs in another runtime is there as {remote: the driver's id for it} only (GAPS B495):
@@ -8774,8 +8775,24 @@
     }
     return out;
   };
-  // this window's document's URL, referrer and states, as JSON: another window's __mrt is asked for them
-  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, referrer: documentReferrer, controls: controlStates(), srcdoc: documentSource ?? undefined });
+  // This document's history.state as clone_codec.js encodes it, or undefined for null.
+  //
+  // An about:blank document's is not kept (Firefox gives none back). Nor is that of an entry an earlier
+  // document of this window left (GAPS B400), or one the page put something in that cannot be cloned.
+  const encodedState = () => {
+    const entry = historyState.entries && historyState.entries[historyState.index];
+    if (!entry || entry.state === null || entry.url !== pageURL.href || /^about:blank([?#]|$)/i.test(entry.url)) return undefined;
+    try { return CODEC.encode(entry.state, cloneOptions); } catch (e) { return undefined; }
+  };
+  // Give this document's current history entry the state encodedState gave, before its scripts run.
+  const restoreState = encoded => {
+    const entry = historyEntries()[historyState.index];
+    entry.url = pageURL.href;
+    entry.state = CODEC.decode(encoded, global);
+  };
+  // this window's document's URL, referrer, history.state and states, as JSON: another window's __mrt is
+  // asked for them
+  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, referrer: documentReferrer, state: encodedState(), controls: controlStates(), srcdoc: documentSource ?? undefined });
   // whether a document was loaded into this frame's window: false at its initial about:blank, also while
   // its src loads or waits, or when that failed
   if (!isWorker) global.__mrt.holdsDocument = () => loadGeneration > 0;
@@ -8795,12 +8812,12 @@
   }
   // The states for the document that frame element `el` is about to load from `url`, or undefined: those
   // its document had before a reload of the frame, or those of the kept document it loads again. As the
-  // JSON of {controls, traversed: this document was gone back to}.
+  // JSON of {controls, state: its history.state, traversed: this document was gone back to}.
   const reloadedFrames = new WeakMap();
   function frameStatesFor(el, url) {
     const kept = reloadedFrames.get(el);
     reloadedFrames.delete(el);
-    return kept && kept.url === url ? jsonStringify({ controls: kept.controls, traversed: !!kept.traversed }) : undefined;
+    return kept && kept.url === url ? jsonStringify({ controls: kept.controls, state: kept.state, traversed: !!kept.traversed }) : undefined;
   }
   if (!isWorker) {
     global.__mrt.frameStatesFor = frameStatesFor;
@@ -17679,6 +17696,11 @@
     principalURL: () => cookiePrincipal(),
     setURL(u) {
       setPageURL(parseURL(u));
+      // (a frame runtime's document, whose page was gone back to: its history.state, B527)
+      if (!isFrameWindow && env.navigation && env.navigation.state !== undefined) {
+        restoreState(env.navigation.state);
+        delete env.navigation.state;
+      }
       principalURL = pageURL.href;
       // the runtime's first window: its site is the runtime's (SPEC decision 19)
       shared.rootURL = u;
@@ -17720,7 +17742,8 @@
       frameLoaded = loaded;
       formControlNative(12, document);
       if (states !== undefined) {
-        const { controls, traversed } = jsonParse(states);
+        const { controls, state, traversed } = jsonParse(states);
+        if (state !== undefined) restoreState(state);
         keepStates(controls, traversed);
         const keyed = formControlNative(13, document);
         for (let i = 0; i < keyed.length; i += 3) global.__mrt.nativeRestored(keyed[i], keyed[i + 1]);
@@ -18370,7 +18393,7 @@
       });
       return;
     }
-    reloadedFrames.set(el, { url: kept.url, controls: kept.controls, traversed: true });
+    reloadedFrames.set(el, { url: kept.url, controls: kept.controls, state: kept.state, traversed: true });
     const srcdoc = isSrcdocURL(kept.url), fetched = /^https?:/i.test(kept.url), referrer = kept.referrer || "";
     global.__mrt.loadFrame(el, srcdoc ? kept.srcdoc : /^about:/i.test(kept.url) ? "" : null, kept.url, unblock,
       fetched ? { method: "GET", body: null, headers: [], user: false, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
