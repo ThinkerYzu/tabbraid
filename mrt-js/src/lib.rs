@@ -12,6 +12,7 @@ pub mod preload_scan;
 pub use direct_fetch::take_held_document;
 mod host;
 pub mod procmem;
+mod url;
 mod worker;
 
 use std::ffi::{c_char, c_int, c_void, CString};

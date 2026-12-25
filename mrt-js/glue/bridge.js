@@ -441,9 +441,9 @@
   // (prelude.js's default passive listeners: Gecko knows the touch types only then, GAPS B145)
   shared.touchEvents = touchEnabled;
 
-  // ---- URL and URLSearchParams (enough for resolving and reading URLs) ----
+  // ---- URL and URLSearchParams ----
 
-  const { URL_RE, removeDots, resolve } = global.__mrt.url;
+  const { parseURL, withURLPart, resolve } = global.__mrt.url;
   // A pair iterable's entries, keys, values and @@iterator (Web IDL #es-iterable, #es-default-
   // iterator-object): each returns a default iterator object of the interface's own iterator
   // prototype, "<Interface> Iterator", whose [[Prototype]] is %IteratorPrototype% and whose next is
@@ -485,7 +485,7 @@
       // a primitive is the USVString branch
       if (init === null || (typeof init !== "object" && typeof init !== "function")) init = String(init);
       if (typeof init === "string") {
-        this._list = urlEncodedEntries(new TextEncoder().encode(init.startsWith("?") ? init.slice(1) : init));
+        this._list = searchEntries(init);
       } else if (init !== null && (typeof init === "object" || typeof init === "function")) {
         // (sequence<sequence<USVString>> or record<USVString, USVString> or USVString), Web IDL's
         // union conversion: an object with an @@iterator is the sequence (read once, #es-union
@@ -518,15 +518,12 @@
     get size() { return this._list.length; }
     // the application/x-www-form-urlencoded serializer: a space as "+", and !'()~ escaped too
     toString() { return this._list.map(([k, v]) => formEncode(k) + "=" + formEncode(v)).join("&"); }
-    _update() { if (this._url) this._url._search = this._list.length ? "?" + this.toString() : ""; }
+    _update() { if (this._url) setURLPart(this._url, "search", this.toString(), false); }
   }
+  // the entries of a query, with or without its "?"
+  const searchEntries = query => urlEncodedEntries(new TextEncoder().encode(query.startsWith("?") ? query.slice(1) : query));
   const formEncode = v => encodeURIComponent(String(v).isWellFormed() ? v : String(v).toWellFormed())
     .replace(/[!'()~]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, "+");
-  // The URL Standard's userinfo percent-encode set: C0 controls, space, '"#<>?`{}' (the path set)
-  // and '/:;=@[\\]^|', DEL and every non-ASCII code point (as UTF-8); the rest is kept
-  const USERINFO_SET = /[\u0000-\u0020"#<>?`{}\/:;=@[\\\]^|\u007f-\uffff]/;
-  const encodeUserinfo = v => arrayFrom(v, c => (USERINFO_SET.test(c) ? encodeURIComponent(c.isWellFormed() ? c : "\ufffd") : c)).join("");
-  const SPECIAL_DEFAULT_PORTS = { "http:": 80, "https:": 443, "ws:": 80, "wss:": 443, "ftp:": 21 };
   // Strings in an encoding (mrt_js.cpp's Global_mrtEncode)
   const encodeNative = global.__mrtEncode;
   delete global.__mrtEncode;
@@ -534,7 +531,8 @@
   // `charset`: UTF-8 whatever it is for ws: and wss:, as in NS_NewURI. An ASCII query and a scheme
   // that is not special: as written.
   const NOT_ASCII = /[^\u0000-\u007f]/;
-  const encodeQuery = (query, scheme, charset) => (!NOT_ASCII.test(query) || !(scheme === "file:" || scheme in SPECIAL_DEFAULT_PORTS) ? query
+  const SPECIAL_SCHEMES = new Set(["http:", "https:", "ws:", "wss:", "ftp:", "file:"]);
+  const encodeQuery = (query, scheme, charset) => (!NOT_ASCII.test(query) || !SPECIAL_SCHEMES.has(scheme) ? query
     : encodeNative(2, scheme === "ws:" || scheme === "wss:" ? "UTF-8" : charset, query.toWellFormed()));
   // The URL string `spec`, to be resolved against `base`, with its query percent-encoded in the
   // encoding `charset()` names (GAPS B482). The rest is as written.
@@ -550,73 +548,64 @@
     const query = hash < 0 ? spec.slice(start).replace(/[\u0000-\u0020]+$/, "") : spec.slice(start, end);
     return spec.slice(0, start) + encodeQuery(query, scheme[1].toLowerCase(), charset()) + spec.slice(end);
   }
+  // A URL object's state, by the object: its record (parseURL) and `params`, its searchParams once
+  // the page has read that.
+  const urlStates = share("urlStates", () => new WeakMap());
+  // `url`'s record is now `record`. Its searchParams get the entries of the new query, unless the
+  // change came from them.
+  function updateURL(url, record, fromURL = true) {
+    const state = urlStates.get(url);
+    objectAssign(state, record);
+    if (fromURL && state.params !== null) state.params._list = searchEntries(state.search);
+  }
+  function setURLPart(url, part, value, fromURL = true) {
+    const record = withURLPart(urlStates.get(url), part, value);
+    if (record !== null) updateURL(url, record, fromURL);
+  }
+  // `spec` parsed for the page, against `base` unless that is undefined; `member` names the caller in the error
+  function pageParsedURL(spec, base, member) {
+    const fail = s => new TypeError(`${member}: ${s} is not a valid URL.`);
+    if (base !== undefined) try { parseURL(base); } catch (e) { throw fail(base); }
+    try { return parseURL(spec, base); } catch (e) { throw fail(spec); }
+  }
   class URL {
-    constructor(input, base = undefined) {
+    constructor(url, base = undefined) {
       brand(this, URL);
-      const href = base === undefined ? String(input) : resolve(input, base instanceof URL ? base.href : resolve(String(base), "about:blank"));
-      const m = URL_RE.exec(href.trim());
-      if (!m) throw new TypeError("Invalid URL: " + href);
-      [, this.protocol, this._user, this.hostname, this.port, this._path, this._search, this._hash] = m;
-      this.protocol = this.protocol.toLowerCase();
-      this.hostname = (this.hostname || "").toLowerCase();
-      // the URL Standard's host parser: a bracketed host is an IPv6 address; any other host has no
-      // forbidden host code point ("http://[::1" fails, as in Firefox)
-      if (this.hostname.startsWith("[") ? !/^\[[0-9a-f:.]+\]$/.test(this.hostname) : /[\u0000\t\n\r #/:<>?@[\\\]^|]/.test(this.hostname)) {
-        throw new TypeError("Invalid URL: " + href);
-      }
-      // the URL Standard's port state: a number up to 65535, and none when it is the special scheme's
-      // default ("https://a:443/" is "https://a/", so its origin is "https://a")
-      if (this.port) {
-        const port = Number(this.port);
-        if (port > 65535) throw new TypeError("Invalid URL: " + href);
-        this.port = port === SPECIAL_DEFAULT_PORTS[this.protocol] ? "" : String(port);
-      }
-      this.port = this.port || "";
-      this._user = this._user || "";
-      this._path = this.hostname ? removeDots(this._path || "/") : this._path;
-      this._search = this._search && this._search !== "?" ? encodeQuery(this._search, this.protocol, "UTF-8") : "";
-      this.hash = this._hash || "";
+      if (arguments.length < 1) throw new TypeError("URL constructor: At least 1 argument required, but only 0 passed");
+      url = `${url}`;
+      if (base !== undefined) base = `${base}`;
+      urlStates.set(this, objectAssign(pageParsedURL(url, base, "URL constructor"), { params: null }));
     }
-    get host() { return this.hostname + (this.port ? ":" + this.port : ""); }
-    // the URL Standard's origin: a blob: URL's is its path's, when that is an http(s) URL; a special
-    // scheme's (not file:) is its scheme, host and port; any other's is opaque ("foo://a.com" is "null")
-    get origin() {
-      if (this.protocol === "blob:") {
-        try { const inner = new URL(this._path); return /^https?:$/.test(inner.protocol) ? inner.origin : "null"; } catch (e) { return "null"; }
-      }
-      return this.hostname && this.protocol in SPECIAL_DEFAULT_PORTS ? this.protocol + "//" + this.host : "null";
-    }
-    get pathname() { return this._path; }
-    set pathname(p) { this._path = p.startsWith("/") ? p : "/" + p; }
-    // An empty fragment serializes as a trailing #, although URL.hash reads as "".
-    get hash() { return this._hash === "#" ? "" : this._hash; }
-    set hash(h) {
-      h = String(h);
-      if (!h) { this._hash = ""; return; }
-      const fragment = (h.startsWith("#") ? h.slice(1) : h).toWellFormed();
-      this._hash = "#" + arrayFrom(fragment, c => /[\u0000-\u0020"<>`\u007f-\uffff]/.test(c) || c.codePointAt(0) > 0xffff ? encodeURIComponent(c) : c).join("");
-    }
-    get search() { return this._search; }
-    set search(s) { s = String(s); this._search = s && s !== "?" ? encodeQuery(s.startsWith("?") ? s : "?" + s, this.protocol, "UTF-8") : ""; delete this._params; }
     get searchParams() {
-      if (!this._params) { this._params = new URLSearchParams(this._search); this._params._url = this; }
-      return this._params;
+      const state = urlStates.get(this);
+      if (state.params === null) { state.params = new URLSearchParams(state.search); state.params._url = this; }
+      return state.params;
     }
-    get username() { return this._user.split(":")[0]; }
-    get password() { return this._user.split(":")[1] || ""; }
-    // the URL Standard's username and password setters: nothing for a URL that cannot have them (no
-    // host, or file:), else the value percent-encoded with the userinfo set
-    set username(v) { if (this.hostname && this.protocol !== "file:") this._setUserinfo(encodeUserinfo(String(v)), this.password); }
-    set password(v) { if (this.hostname && this.protocol !== "file:") this._setUserinfo(this.username, encodeUserinfo(String(v))); }
-    _setUserinfo(user, password) { this._user = user + (password ? ":" + password : ""); }
-    get href() {
-      const auth = this._user ? this._user + "@" : "";
-      return this.protocol + (this.hostname ? "//" + auth + this.host : "") + this._path + this._search + this._hash;
-    }
-    set href(v) { objectAssign(this, new URL(v)); }
-    toString() { return this.href; }
-    toJSON() { return this.href; }
-    static canParse(u, b) { try { new URL(u, b); return true; } catch (e) { return false; } }
+    get href() { return urlStates.get(this).href; }
+    set href(v) { v = `${v}`; updateURL(this, pageParsedURL(v, undefined, "URL.href setter")); }
+    get origin() { return urlStates.get(this).origin; }
+    get protocol() { return urlStates.get(this).protocol; }
+    set protocol(v) { setURLPart(this, "protocol", `${v}`); }
+    get username() { return urlStates.get(this).username; }
+    set username(v) { setURLPart(this, "username", `${v}`); }
+    get password() { return urlStates.get(this).password; }
+    set password(v) { setURLPart(this, "password", `${v}`); }
+    get host() { return urlStates.get(this).host; }
+    set host(v) { setURLPart(this, "host", `${v}`); }
+    get hostname() { return urlStates.get(this).hostname; }
+    set hostname(v) { setURLPart(this, "hostname", `${v}`); }
+    get port() { return urlStates.get(this).port; }
+    set port(v) { setURLPart(this, "port", `${v}`); }
+    get pathname() { return urlStates.get(this).pathname; }
+    set pathname(v) { setURLPart(this, "pathname", `${v}`); }
+    get search() { return urlStates.get(this).search; }
+    set search(v) { setURLPart(this, "search", `${v}`); }
+    get hash() { return urlStates.get(this).hash; }
+    set hash(v) { setURLPart(this, "hash", `${v}`); }
+    toString() { return urlStates.get(this).href; }
+    toJSON() { return urlStates.get(this).href; }
+    static parse(url, base = undefined) { try { return new URL(url, base); } catch (e) { return null; } }
+    static canParse(url, base = undefined) { try { resolve(`${url}`, base === undefined ? base : `${base}`); return true; } catch (e) { return false; } }
   }
   define(global, "URL", URL);
   // ([LegacyWindowAlias=webkitURL])
@@ -626,7 +615,7 @@
 
   // ---- the page's address, the browser's identity ----
 
-  let pageURL = new URL("about:blank");
+  let pageURL = parseURL("about:blank");
   // (the pieces' view of it as it is now)
   const currentPageURL = () => pageURL;
   // the document's principal URL, which document.cookie reads (its host and path): the URL it was
@@ -688,7 +677,12 @@
     try { if (caller && caller !== global && caller.__mrt) source = caller.__mrt.navigationSource(); } catch (e) {}
     navigateTo(String(u), source ? { ...opts, source } : opts);
   };
-  const withPart = (part, v) => { const u = new URL(pageURL.href); u[part] = String(v); return u.href; };
+  // (a part that cannot be set navigates nowhere; a protocol that is no scheme is an error)
+  const navigateToPart = (part, v) => {
+    const u = withURLPart(pageURL, part, `${v}`);
+    if (u !== null) navigateTo(u.href, { location: true });
+    else if (part === "protocol" && !/^[a-zA-Z][a-zA-Z0-9+.-]*(:|$)/.test(`${v}`)) throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
+  };
   const Location = { Location: function () { throw new TypeError("Illegal constructor."); } }.Location;
   defineOwn(Location.prototype, Symbol.toStringTag, { value: "Location", configurable: true });
   if (!isWorker) define(global, "Location", Location);
@@ -696,17 +690,17 @@
     get href() { return pageURL.href; },
     get origin() { return pageURL.origin; },
     get protocol() { return pageURL.protocol; },
-    set protocol(v) { navigateTo(withPart("protocol", v), { location: true }); },
+    set protocol(v) { navigateToPart("protocol", v); },
     get host() { return pageURL.host; },
-    set host(v) { navigateTo(withPart("host", v), { location: true }); },
+    set host(v) { navigateToPart("host", v); },
     get hostname() { return pageURL.hostname; },
-    set hostname(v) { navigateTo(withPart("hostname", v), { location: true }); },
+    set hostname(v) { navigateToPart("hostname", v); },
     get port() { return pageURL.port; },
-    set port(v) { navigateTo(withPart("port", v), { location: true }); },
+    set port(v) { navigateToPart("port", v); },
     get pathname() { return pageURL.pathname; },
-    set pathname(v) { navigateTo(withPart("pathname", v), { location: true }); },
+    set pathname(v) { navigateToPart("pathname", v); },
     get search() { return pageURL.search; },
-    set search(v) { navigateTo(withPart("search", v), { location: true }); },
+    set search(v) { navigateToPart("search", v); },
     get hash() { return pageURL.hash; },
     // (Location::SetHash: a fragment navigation, also to the same fragment)
     set hash(h) { h = String(h); navigateTo(pageURL.href.replace(/#.*$/s, "") + "#" + (h.startsWith("#") ? h.slice(1) : h), { location: true }); },
@@ -752,7 +746,7 @@
     // the value as a host (Gecko's CreateInheritingURIForHost: the port and credentials dropped)
     let host;
     try {
-      const u = new URL(`${pageURL.protocol}//${value}/`);
+      const u = parseURL(`${pageURL.protocol}//${value}/`);
       if (u.pathname !== "/" || u.search || u.hash) throw 0;
       host = u.hostname;
     } catch (e) { throw deny(); }
@@ -856,8 +850,10 @@
     const body = bytes || (data == null || data instanceof URLSearchParams ? bodyText(data) : `${data}`);
     if (form) headers.set("content-type", form.contentType);
     else setBlobContentType(headers, data);
+    let target;
+    try { target = resolveInDocument(url, pageURL.href); } catch (e) { throw new TypeError(`Navigator.sendBeacon: ${url} is not a valid URL.`); }
     try {
-      const r = forward(resolveInDocument(url, pageURL.href), "POST", headers, body, undefined, { async: true, noBody: true });
+      const r = forward(target, "POST", headers, body, undefined, { async: true, noBody: true });
       if (r && r.job) receiveResponse(r).catch(() => {});
       return true;
     } catch (e) { return false; }
@@ -1253,7 +1249,7 @@
     replaceable("pageYOffset", () => scrollXY().y);
   }
   // a frame's about:blank or about:srcdoc has its parent's origin (the principal it inherits)
-  getter(global, "origin", () => (isFrameWindow && pageURL.protocol === "about:" ? new URL(cookiePrincipal()).origin : pageURL.origin));
+  getter(global, "origin", () => (isFrameWindow && pageURL.protocol === "about:" ? parseURL(cookiePrincipal()).origin : pageURL.origin));
   // isSecureContext and crossOriginIsolated are defined by the C++ layer from the realm's options
   // (Firefox's answers for the page, mrt_js_new)
   // top, parent, frames, opener and closed are prelude.js's (the windows' relations)
@@ -1698,6 +1694,16 @@
       throw invalidMethod(member, utf8OfByteString(method.replace(/\0[^]*$/, "")));
     return ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper) ? upper : method;
   }
+  // The URL of a request for `input` (GetRequestURL in Request.cpp): one with credentials is refused,
+  // and an empty fragment is dropped
+  function requestURL(input, member) {
+    input = `${input}`;
+    let url;
+    try { url = parseURL(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL()); }
+    catch (e) { throw new TypeError(`${member}: ${input} is not a valid URL.`); }
+    if (url.username || url.password) throw new TypeError(`${member}: ${input} is an url with embedded credentials.`);
+    return url.hash ? url.href : url.href.replace(/#$/, "");
+  }
   // The internal request that `new Request(input, init)` or `fetch(input, init)` makes, with the checks
   // of Gecko's Request::Constructor in its order. `member` names the caller in the errors. A given
   // Request whose body is taken is then used; a call that throws leaves it as it was.
@@ -1708,7 +1714,7 @@
     const initBody = init.body == null ? null : bodyInit(bufferChecks(init.body, `${member}: 'body' member of RequestInit`));
     const taken = initBody === null ? inputReq : null;
     if (taken && taken.bodyUsed) throw bodyConsumed(member);
-    const url = inputReq ? inputReq.url : resolve(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL());
+    const url = inputReq ? inputReq.url : requestURL(input, member);
     const mode = from("mode", "cors"), cache = from("cache", "default");
     // (MSG_ONLY_IF_CACHED_WITHOUT_SAME_ORIGIN)
     if (cache === "only-if-cached" && mode !== "same-origin")
@@ -2130,7 +2136,8 @@
     open(method, url, async = true) {
       this._fetchGeneration = null;
       this._method = String(method).toUpperCase();
-      this._url = resolveInDocument(url, requestBaseURL());
+      try { this._url = resolveInDocument(url, requestBaseURL()); }
+      catch (e) { throw new DOMException("An invalid or illegal string was specified", "SyntaxError"); }
       this._blobLive = isBlobURL(this._url) && __mrtBlobURL(3, this._url);
       this._async = async !== false;
       this.readyState = 1;
@@ -2440,7 +2447,7 @@
       const st = { id: r.id, url: r.url, readyState: CONNECTING, protocol: "", extensions: "", binaryType: "blob",
                    bufferedAmount: 0, madeAt: clockNow(), blockedAt: global.__mrt.bridgeWaitMs(), closedInFirefox: false, closeDispatched: false, failed: false, origin: "" };
       // a message event's origin is the connection URL's (WebSocketImpl::mUTF16Origin)
-      try { st.origin = new URL(r.url).origin; } catch (e) {}
+      try { st.origin = parseURL(r.url).origin; } catch (e) {}
       wsStates.set(this, st);
       brand(this, WebSocketImpl);
       liveSockets.add(this);
@@ -2779,7 +2786,10 @@
   const scriptRequest = (el, name, read = readAttribute) =>
     ({ url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: read(el, "referrerpolicy") || "" });
   // (SVGScriptElement::FreezeExecutionAttrs gives no encoding)
-  const scriptURLOf = (el, src) => (isHTMLElement(el) ? resolveInDocument(src) : resolve(encodeSpec(src, documentBase(), () => "UTF-8"), documentBase()));
+  // (an invalid URL stays as written: its fetch fails)
+  const scriptURLOf = (el, src) => {
+    try { return isHTMLElement(el) ? resolveInDocument(src) : resolve(encodeSpec(src, documentBase(), () => "UTF-8"), documentBase()); } catch (e) { return src; }
+  };
   // (`parsed`: a script the parser reached, whose fetch the preload scan may have started)
   function fetchScriptSource(el, parsed = false) {
     const src = readAttribute(el, "src");
@@ -2999,24 +3009,15 @@
   global.__mrt.defineEventHandlers(global, WINDOW_EVENT_HANDLERS.filter(n => !Object.prototype.hasOwnProperty.call(global, n)));
 
   const URL_ATTRS = ["src", "href", "action", "poster", "data"];
-  // A resolved URL's path, query and fragment with every non-ASCII code point percent-encoded as
-  // UTF-8, as the URL Standard's serializer gives them: "http://example.org/ä" is
-  // "http://example.org/%C3%A4". (The query of a special scheme's URL is encoded before: documentSpec.)
-  const URL_PREFIX = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?:\/\/[^\/?#]*)?/;
-  const encodeNonASCII = url => {
-    if (!/[^\u0000-\u007f]/.test(url)) return url;
-    const prefix = (URL_PREFIX.exec(url) || [""])[0];
-    return prefix + arrayFrom(url.slice(prefix.length).toWellFormed(), c => (c.codePointAt(0) > 0x7f ? encodeURIComponent(c) : c)).join("");
-  };
   // the native URL attributes' resolution (native_html.h's adapter): `v` against the document's base
   // URL (its first <base href>: Gecko's nsGenericHTMLElement::GetURIAttr uses the element's base URI),
-  // non-ASCII percent-encoded with `encode`; `v` itself when it does not resolve. (The adapter is not
+  // `v` itself when it does not resolve. (The adapter is not
   // given the element: one in another document, createHTMLDocument's or DOMParser's, resolves
   // against the window's document's base too, where Firefox uses that document's URL: GAPS B404.)
   // Null is the document's own URL (a form's action, a button's formAction: HTMLFormElement::GetAction).
-  global.__mrt.reflectURL = (v, encode) => {
+  global.__mrt.reflectURL = v => {
     if (v === null) return pageURL.href;
-    try { const r = resolveInDocument(v); return encode ? encodeNonASCII(r) : r; } catch (e) { return v; }
+    try { return resolveInDocument(v); } catch (e) { return v; }
   };
   if (!isWorker) {
     for (const name of URL_ATTRS) reflectAs(name, name === "action" ? ["url", name, "true", "document"] : ["url", name, "true"]);
@@ -3783,11 +3784,11 @@
         def(name, part, function () {
           const href = readAttribute(this, "href");
           if (href === null) return "";
-          try { const base = nodeBase(this); return new URL(documentSpec(href, base, this.ownerDocument), base)[part]; } catch (e) { return ""; }
+          try { const base = nodeBase(this); return parseURL(documentSpec(href, base, this.ownerDocument), base)[part]; } catch (e) { return part === "protocol" ? ":" : ""; }
         }, function (v) {
           const href = readAttribute(this, "href");
           if (href === null) return;
-          try { const base = nodeBase(this), u = new URL(documentSpec(href, base, this.ownerDocument), base); u[part] = v; writeAttribute(this, "href", u.href); } catch (e) {}
+          try { const base = nodeBase(this), u = withURLPart(parseURL(documentSpec(href, base, this.ownerDocument), base), part, `${v}`); if (u !== null) writeAttribute(this, "href", u.href); } catch (e) {}
         });
       }
       // @END html-text
@@ -4079,7 +4080,7 @@
     const href = piPseudoAttribute(pi.data, "href");
     if (href === null) return null;
     const base = pi.ownerDocument.baseURI || pageURL.href;
-    try { return new URL(documentSpec(href, base, pi.ownerDocument), base).href; } catch (e) { return null; }
+    try { return parseURL(documentSpec(href, base, pi.ownerDocument), base).href; } catch (e) { return null; }
   };
   class StyleSheet {
     constructor(token) { brand(this, StyleSheet); if (token !== internal) illegal(); }
@@ -4309,7 +4310,7 @@
     if (contentType === "text/css" || contentType === "application/x-unknown-content-type" || contentType === "") return false;
     // quirks mode accepts any type from the document's own origin, with a warning
     let sameOrigin = false;
-    try { sameOrigin = new URL(url).origin === pageURL.origin; } catch (e) {}
+    try { sameOrigin = parseURL(url).origin === pageURL.origin; } catch (e) {}
     return !(sameOrigin && document.compatMode === "BackCompat");
   };
   // The request for the link's sheet: {url, request}, request null when the URL does not parse.
@@ -4319,7 +4320,7 @@
     // (a PI's sheet loads without CORS and with the document's referrer policy: CORS_NONE)
     const pi = nodeTypeOf(el) === 7;
     if (pi) url = piSheetURL(el);
-    else try { url = new URL(resolveInDocument(read(el, "href"), base)).href; } catch (e) { url = null; }
+    else try { url = parseURL(resolveInDocument(read(el, "href"), base)).href; } catch (e) { url = null; }
     if (url === null) return { url, request: null };
     if (pi) return { url, request: { url, script: true, dest: "style", referrerPolicy: "" } };
     // without CORS, as browsers load stylesheets (Loader::LoadSheet: no-cors unless the link has a
@@ -4407,7 +4408,7 @@
     const as = preloadDestination(el);
     if (as === null) return;
     let url;
-    try { url = new URL(resolveInDocument(readAttribute(el, "href"))).href; } catch (e) { return; }
+    try { url = parseURL(resolveInDocument(readAttribute(el, "href"))).href; } catch (e) { return; }
     const unblock = blockOnload("preload " + url);
     const { r, failed } = fetchPreload(el, as, url);
     if (r && r.pending) { unblock(); return; }
@@ -4472,7 +4473,7 @@
     for (const { tag, attrs } of list) {
       let request = null;
       if (tag === "base") {
-        if (base === null) try { base = new URL(resolveInDocument(readScanned(attrs, "href"), fallback)).href; } catch (e) { base = fallback; }
+        if (base === null) try { base = parseURL(resolveInDocument(readScanned(attrs, "href"), fallback)).href; } catch (e) { base = fallback; }
         continue;
       }
       if (tag === "script") {
@@ -5819,7 +5820,7 @@
     const callerOrigin = caller.origin;
     if (targetOrigin === "/") targetOrigin = callerOrigin;
     else if (targetOrigin !== "*") {
-      try { targetOrigin = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
+      try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
     }
     // the ports go with it to this window, on this thread
     const env = encodeMessage(message, list, "local");
@@ -7869,7 +7870,7 @@
         return reflectApply(regExpTest, re, [str]);
       },
       resolve(href, base) {
-        try { return new URL(href, base).href; } catch (e) { return null; }
+        try { return parseURL(href, base).href; } catch (e) { return null; }
       },
       collate(op, locale, a, b) {
         let compare = collators.get(locale);
@@ -9513,9 +9514,8 @@
   // asks the principal.)
   const canRewriteURL = url => {
     if (url.protocol !== pageURL.protocol) return false;
-    const a = new URL(url.href), b = new URL(pageURL.href);
-    a.hash = b.hash = "";
-    if (a.href === b.href) return true;
+    const page = u => u.href.replace(/#.*$/s, "");
+    if (page(url) === page(pageURL)) return true;
     return (url.protocol === "http:" || url.protocol === "https:" || url.protocol === "file:") &&
       url.origin === pageURL.origin && url.username === pageURL.username && url.password === pageURL.password;
   };
@@ -9528,7 +9528,7 @@
     const clone = cloneState(state);
     let url = pageURL;
     if (spec !== "") {
-      try { url = new URL(resolveInDocument(spec)); } catch (e) { url = null; }
+      try { url = parseURL(resolveInDocument(spec)); } catch (e) { url = null; }
       if (!url || !canRewriteURL(url)) throw new DOMException(`Cannot use '${url ? url.href : spec}' as a URL from '${pageURL.href}'.`, "SecurityError");
     }
     entry.state = clone;
@@ -9553,15 +9553,14 @@
         saveHistoryScroll();
         historyState.index = to;
         documentBase(); // resolve a <base href> not read yet, before the URL moves
-        pageURL = new URL(entries[to].url);
+        pageURL = parseURL(entries[to].url);
         global.dispatchEvent(trustEvent(new PopStateEvent("popstate", { state: entries[to].state })));
         if (historyState.scrollRestoration === "auto") {
           if (entries[to].scroll) pageScrollTo(...entries[to].scroll);
           else scrollToFragment(pageURL);
         }
-        const a = new URL(from.url), b = new URL(entries[to].url);
-        a.hash = b.hash = "";
-        if (a.href === b.href && from.url !== entries[to].url) {
+        const page = u => u.replace(/#.*$/s, "");
+        if (page(from.url) === page(entries[to].url) && from.url !== entries[to].url) {
           global.dispatchEvent(trustEvent(new HashChangeEvent("hashchange", { oldURL: from.url, newURL: entries[to].url })));
         }
       });
@@ -9612,13 +9611,13 @@
   // each of its entries must be of its origin.
   global.__mrt.historyState = () => [pageURL.href, historyState];
   global.__mrt.restoreHistory = (url, index, scrollRestoration, entries) => {
-    const current = new URL(url);
+    const current = parseURL(url);
     if (!numberIsSafeInteger(index) || index < 0 || index >= entries.length || entries[index][3] || entries[index][0] !== current.href ||
         (scrollRestoration !== "auto" && scrollRestoration !== "manual")) {
       throw new TypeError("restoreHistory: bad entries");
     }
     const made = entries.map(([u, state, scroll, other]) => {
-      if (!other && new URL(u).origin !== pageURL.origin) throw new TypeError("restoreHistory: entry of another origin");
+      if (!other && parseURL(u).origin !== pageURL.origin) throw new TypeError("restoreHistory: entry of another origin");
       const entry = { url: u, state };
       if (scroll) entry.scroll = [scroll[0], scroll[1]];
       if (other) entry.other = true;
@@ -9650,14 +9649,15 @@
   // except in a frame whose document is about:blank or about:srcdoc, which has none to resolve
   // against and takes its parent document's base URL (HTML's fallback base URL; Gecko's initial
   // about:blank inherits it, Document::GetFallbackBaseURI gives it to srcdoc; GAPS B383, B439).
-  // Its parent's when this runtime has that window, else its own.
+  // Its parent's when this runtime has that window, else the URL of the runtime's first window.
   function fallbackBase() {
     if (!isFrameWindow || pageURL.protocol !== "about:") return pageURL.href;
     try {
       const parent = global.parent;
       if (parent && parent !== global && parent.__mrt && typeof parent.__mrt.documentBase === "function") return parent.__mrt.documentBase();
     } catch (e) {}
-    return pageURL.href;
+    // (a removed frame's: nothing resolves against its about:blank)
+    return shared.rootURL || pageURL.href;
   }
   // The document's base URL: its first <base href>, else its fallback base URL above
   // (Document::GetDocBaseURI).
@@ -9681,7 +9681,7 @@
     if (element) {
       if (kept && kept.element === element && kept.value === value) set = kept.set;
       else {
-        try { set = new URL(resolveInDocument(value, (kept && kept.restoredFrom) || page)); } catch (e) {}
+        try { set = parseURL(resolveInDocument(value, (kept && kept.restoredFrom) || page)); } catch (e) {}
         set = set && set.protocol !== "data:" && set.protocol !== "javascript:" ? set.href : null;
       }
     }
@@ -9719,7 +9719,7 @@
     let converted;
     try { converted = tt.compliant(encoded, "TrustedScript", "Location href", "Location href"); }
     catch (e) { return null; }
-    try { return new URL("javascript:" + converted).href; } catch (e) { return null; }
+    try { return parseURL("javascript:" + converted).href; } catch (e) { return null; }
   }
   global.__mrt.javascriptURLChecked = javascriptURLChecked;
   // HTML's "evaluate a javascript: URL" (nsJSThunk::EvaluateScript) in this window: the URL after
@@ -9762,9 +9762,10 @@
     const refuse = () => { report("console", "warn", ["navigation is not supported:", u]); };
     if (isWorker) return refuse();
     let url;
-    try { url = new URL(opts.source ? resolve(opts.source.spec(u), opts.source.base) : resolveInDocument(u, opts.base)); }
+    try { url = parseURL(opts.source ? resolve(opts.source.spec(u), opts.source.base) : resolveInDocument(u, opts.base)); }
     catch (e) {
-      if (opts.link) return;
+      // (nor does a removed frame's window go anywhere)
+      if (opts.link || __mrtWindows(5, global)) return;
       throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError");
     }
     if (!navigable && url.protocol !== "javascript:" && opts.traverse !== undefined) return refuse();
@@ -10840,7 +10841,7 @@
     }
     let url;
     // (the action's own query is in the document's encoding, whatever accept-charset says: GetActionURL)
-    try { url = new URL(resolveInDocument(action, documentBase(), form.ownerDocument)); } catch (e) { return; }
+    try { url = parseURL(resolveInDocument(action, documentBase(), form.ownerDocument)); } catch (e) { return; }
     if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
     // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
     const held = heldForms.get(form);
@@ -12175,7 +12176,7 @@
     // Notification::ResolveURL: an empty or unparsable URL is no URL
     const resolveNotificationURL = s => {
       if (s === "") return "";
-      try { return new URL(s, notificationBase()).href; } catch (e) { return ""; }
+      try { return parseURL(s, notificationBase()).href; } catch (e) { return ""; }
     };
     const ctorError = msg => new TypeError(`Notification constructor: ${msg}`);
     // DOMString: ToString, which refuses a symbol
@@ -12878,12 +12879,8 @@
     else if ((readAttribute(el, "loading") || "").toLowerCase() === "lazy") return undefined;
     const src = readAttribute(el, "src");
     if (src === null || src === "") return src;
-    try {
-      const url = resolveInDocument(src);
-      // (an invalid URL throws: an input drops the image it has at once)
-      if (el.localName === "input") new URL(url);
-      return url;
-    } catch (e) { return ""; }
+    // (an invalid URL: an input drops the image it has at once, an img loads it, which fails)
+    try { return resolveInDocument(src); } catch (e) { return el.localName === "input" ? "" : src; }
   };
   // The image task (ImageLoadTask::Run, LoadSelectedImage). `force`: a src set by script, which loads
   // again even the URL it has (AfterMaybeChangeAttr); without it a src already loading or loaded stays
@@ -14278,19 +14275,17 @@
   }
   function proxyURLNow(value, base, kind, cors, policy, referrer) {
     let url;
-    try { url = new URL(value.trim(), base); } catch (e) { return value; }
+    try { url = parseURL(value.trim(), base); } catch (e) { return value; }
     if (url.protocol !== "http:" && url.protocol !== "https:") return value;
     const ctx = proxyContext();
     if (!ctx) return "about:invalid";
     if (url.href.startsWith(proxied.prefix)) return value;
-    const hash = url.hash;
-    url.hash = "";
-    const p = { u: url.href, k: kind };
+    const p = { u: url.href.replace(/#.*$/s, ""), k: kind };
     if (cors !== null && cors !== undefined) p.c = cors;
     const ref = referrer || referrerURL();
     if (ref !== proxied.ref) p.r = ref;
     if (policy) p.p = policy;
-    return ctx + "/" + base64url(jsonStringify(p)) + hash;
+    return ctx + "/" + base64url(jsonStringify(p)) + url.hash;
   }
   // `text` (CSS) with each URL it loads a service URL (http_viewer.py proxy_css, which this
   // follows): an @import's kind style, a url() in @font-face font, any other image; comments,
@@ -14358,7 +14353,7 @@
     // status bar and to [href*=] and [href$=] selectors, but with no host to contact. Other schemes
     // (mailto:, blob:) contact none and stay.
     const link = v => {
-      try { return /^https?:$/.test(new URL(v.trim(), base).protocol) ? "about:blank#" + v.trim() : v; } catch (e) { return v; }
+      try { return /^https?:$/.test(parseURL(v.trim(), base).protocol) ? "about:blank#" + v.trim() : v; } catch (e) { return v; }
     };
     let rel = "";
     if (html && name === "link") rel = (readAttribute(el, "rel") || "").toLowerCase();
@@ -14410,7 +14405,7 @@
       if (/^\s*data:/i.test(value)) { if (held) this.drop(el); return value; }
       if (held && held.value === value && held.crossOrigin === crossOrigin && held.kind === kind) return held.url;
       let url;
-      try { url = new URL(resolveInDocument(value)).href; } catch (e) { return value; }
+      try { url = parseURL(resolveInDocument(value)).href; } catch (e) { return value; }
       const req = { url, crossOrigin, kind, release: this.released.splice(0) };
       if (image) req.referrerPolicy = readAttribute(el, "referrerpolicy") || "";
       if (held && held.handle) req.release.push(held.handle);
@@ -14482,7 +14477,7 @@
   // candidate is that URL (as the copy resolves it, against mirrorBase, or as this document does)
   function imageFailed(el, url) {
     const src = readAttribute(el, "src"), srcset = readAttribute(el, "srcset");
-    const same = value => [document.baseURI, mirrorBase()].some(base => { try { return new URL(documentSpec(value, base), base).href === url; } catch (e) { return false; } });
+    const same = value => [document.baseURI, mirrorBase()].some(base => { try { return parseURL(documentSpec(value, base), base).href === url; } catch (e) { return false; } });
     if (src !== null && /\S/.test(src) && same(src.trim())) return { src, srcset, url, at: null };
     const hit = srcsetURLs(srcset).find(([value]) => same(value));
     return hit ? { src, srcset, url, at: [hit[1], hit[2]] } : null;
@@ -14509,7 +14504,7 @@
   function styleFailed(el, url) {
     const href = readAttribute(el, "href");
     if (href === null || !/\S/.test(href)) return null;
-    const same = [document.baseURI, mirrorBase()].some(base => { try { return new URL(documentSpec(href.trim(), base), base).href === url; } catch (e) { return false; } });
+    const same = [document.baseURI, mirrorBase()].some(base => { try { return parseURL(documentSpec(href.trim(), base), base).href === url; } catch (e) { return false; } });
     return same ? { href, url, version: "", data: null } : null;
   }
   // `text` (a sheet's CSS, as the site wrote it or as Stylo serializes it) with each relative URL
@@ -14528,7 +14523,7 @@
     const resolve = raw => {
       const value = raw.replace(/\\([0-9a-fA-F]{1,6})[ \t\n]?|\\\n|\\([\s\S])/g, (m, hex, ch) => (hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : ch === undefined ? "" : ch));
       if (value === "" || value.startsWith("#")) return null;
-      try { return '"' + new URL(value, base).href.replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\a ") + '"'; } catch (e) { return null; }
+      try { return '"' + parseURL(value, base).href.replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\a ") + '"'; } catch (e) { return null; }
     };
     const unquote = q => q.slice(1, -1);
     return text.replace(cssURLPattern, (whole, imported, setName, setArgs, dq, sq, bare) => {
@@ -16314,7 +16309,7 @@
   objectAssign(global.__mrt, {
     principalURL: () => cookiePrincipal(),
     setURL(u) {
-      pageURL = new URL(u);
+      pageURL = parseURL(u);
       principalURL = pageURL.href;
       // the runtime's first window: its site is the runtime's (SPEC decision 19)
       shared.rootURL = u;
@@ -16328,7 +16323,7 @@
       documentNoStore = noStore;
       documentSource = source;
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
-      pageURL = new URL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href));
+      pageURL = parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
       readyState = "loading";
       loadGeneration++;
@@ -16607,7 +16602,7 @@
   // cross-origin src gets its own mini runtime (SPEC decision 15), not built yet: the frame stays at
   // about:blank (GAPS B52).
   if (isFrameWindow) {
-    pageURL = new URL("about:blank");
+    pageURL = parseURL("about:blank");
     readyState = "complete";
   }
   // ---- the standalone viewer's opt-in ad frame pilot (task ded77, DESIGN "Frame lazy-loading policy") ----
@@ -16628,7 +16623,7 @@
     const adRules = frameAdRulesOn ? env.frameAdRules : [];
     global.__mrt.frameAdRule = url => {
       let u;
-      try { u = new URL(url); } catch (e) { return { fallback: "bad-url" }; }
+      try { u = parseURL(url); } catch (e) { return { fallback: "bad-url" }; }
       if (u.protocol !== "http:" && u.protocol !== "https:") return { fallback: "not-http" };
       const host = u.hostname.toLowerCase();
       const hit = adRules.find(r => (host === r.host || host.endsWith("." + r.host)) && (r.path === null || u.pathname.startsWith(r.path)));
@@ -16670,7 +16665,7 @@
     global.__mrt.framePolicyDecide = facts => {
       const embedderSite = own();
       let site = null, host = "", path = "";
-      try { const u = new URL(facts.url); host = u.hostname; path = u.pathname; site = siteOf(u.href); } catch (e) {}
+      try { const u = parseURL(facts.url); host = u.hostname; path = u.pathname; site = siteOf(u.href); } catch (e) {}
       const full = {
         version: 1, phase: facts.phase, trigger: facts.trigger, url: facts.url, host, path, site,
         embedder: { origin: global.origin, site: embedderSite },
@@ -16744,7 +16739,7 @@
       // (a submission's or link's own referrer policy, not the frame element's)
       // (a reload asks the server, with the frame element's policy)
       const sent = !request ? {} : request.reload ? { cache: "reload" } : { ...request, referrerPolicy: request.initiator.referrerPolicy };
-      if (new URL(abs).origin !== global.origin) {
+      if (parseURL(abs).origin !== global.origin) {
         // of this runtime's site: a window in this runtime, as Firefox keeps a site's frames in one
         // process (SPEC decision 19); of another site: a runtime of its own
         const site = siteOf(abs);
@@ -16772,7 +16767,7 @@
       const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body || "";
       // the parent's encoding is the fallback of a same-origin response's (TryParentCharset)
       let sameOrigin = false;
-      try { sameOrigin = new URL(docURL).origin === global.origin; } catch (e) {}
+      try { sameOrigin = parseURL(docURL).origin === global.origin; } catch (e) {}
       afterNetwork(r, () => {
         // (the element took another document before this answer came: a navigation ends the one
         // before it, nsDocShell::InternalLoad's Stop)
@@ -16933,7 +16928,7 @@
     const mrt = caller && caller !== global && caller.__mrt && typeof caller.__mrt.navigationSource === "function" ? caller.__mrt : global.__mrt;
     const source = mrt.navigationSource();
     let url;
-    try { url = new URL(resolve(source.spec(u), source.base)).href; }
+    try { url = parseURL(resolve(source.spec(u), source.base)).href; }
     catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
     if (/^javascript:/i.test(url)) return null;
     if (toTop !== false && !source.activated && !sameSiteTopNavigation(toTop, source.origin, url)) {
@@ -16964,7 +16959,7 @@
         let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
         if (targetOrigin === "/") targetOrigin = global.origin;
         else if (targetOrigin !== "*") {
-          try { targetOrigin = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
+          try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
         }
         const list = transferList("Window.postMessage", typeof options === "string" ? transfer : options);
         const data = encodeMessage(message, list, "local");
@@ -17027,7 +17022,7 @@
     const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
     const navigate = u => {
       let url;
-      try { url = new URL(resolveInDocument(u)).href; }
+      try { url = parseURL(resolveInDocument(u)).href; }
       catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
       const reply = w.closed ? null : bridge("windowNavigate", { to: id, url, referrer: referrerURL() });
       if (reply && reply.refused) throw new DOMException("Property access denied.", "SecurityError");
@@ -17037,7 +17032,7 @@
         let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
         if (targetOrigin === "/") targetOrigin = global.origin;
         else if (targetOrigin !== "*") {
-          try { targetOrigin = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
+          try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
         }
         let data;
         try { data = CODEC.encode(message, cloneOptions); } catch (e) {
@@ -17116,7 +17111,7 @@
     const on = k => tokens.has(k) && (["", "yes", "true"].includes(tokens.get(k)) || (parseInt(tokens.get(k), 10) || 0) !== 0);
     const noReferrer = on("noreferrer"), noopener = on("noopener") || noReferrer;
     let resolved;
-    try { resolved = new URL(resolveInDocument(href === "" ? "about:blank" : href)); }
+    try { resolved = parseURL(resolveInDocument(href === "" ? "about:blank" : href)); }
     catch (e) { throw new DOMException(`Window.open: '${href}' is not a valid URL.`, "SyntaxError"); }
     const t = rawTarget.toLowerCase();
     if (t === "_self" || t === "_top" || t === "_parent" || rawTarget === contextNames.byWindow.get(global)) {
@@ -17159,7 +17154,7 @@
   // once per origin for all the runtime's windows
   function siteOf(url) {
     let origin;
-    try { origin = new URL(url).origin; } catch (e) { return null; }
+    try { origin = parseURL(url).origin; } catch (e) { return null; }
     if (origin === "null") return null;
     const sites = share("sites", () => new Map());
     if (!sites.has(origin)) {
@@ -17264,7 +17259,7 @@
         const origin = from.origin;
         if (targetOrigin === "/") targetOrigin = origin;
         else if (targetOrigin !== "*") {
-          try { targetOrigin = new URL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
+          try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
         }
         const env = encodeMessage(message, list, "local");
         // targetOrigin is checked when the message is dispatched (the target may have navigated);
@@ -17518,8 +17513,7 @@
   }
   const crossFrameOf = new WeakMap();
   global.__mrt.controlRead.frame = el => listLengthOf(crossFrameOf, el);
-  global.__mrt.controlRead.url = () => pageURL.protocol + (pageURL.hostname ? "//" + (pageURL._user ? pageURL._user + "@" : "") + pageURL.hostname +
-      (pageURL.port ? ":" + pageURL.port : "") : "") + pageURL._path + pageURL._search + pageURL._hash;
+  global.__mrt.controlRead.url = () => pageURL.href;
   // (whole now, and the page's scripts have not run)
   Object.freeze(global.__mrt.controlRead);
   // a frame element's own contentWindow and contentDocument accessors (the C++ layer's), which the
@@ -17832,7 +17826,7 @@
       if (t !== undefined) type = ENUM(what, t, ["classic", "module"], "type", "WorkerType");
     }
     let resolved;
-    try { resolved = new URL(documentSpec(url, base), base).href; } catch (e) {
+    try { resolved = parseURL(documentSpec(url, base), base).href; } catch (e) {
       throw new DOMException(`${what}: Failed to load worker script at "${url}"`, "SyntaxError");
     }
     return { resolved, name, type, credentials };
@@ -18124,7 +18118,7 @@
       // the URL against the document's base (WorkerPrivate::GetLoadInfo); a script of another origin
       // fails at load, not here
       let resolved;
-      try { resolved = new URL(documentSpec(url, document.baseURI), document.baseURI).href; } catch (e) {
+      try { resolved = parseURL(documentSpec(url, document.baseURI), document.baseURI).href; } catch (e) {
         throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
       }
       // SharedWorker.port and the worker's end of it, a MessageChannel's two ports (as Gecko's)
@@ -18250,7 +18244,7 @@
         const entry = __mrtBlobURL(2, url, origin, !!parsedLive, clockNow());
         return entry ? { status: 200, body: new TextDecoder().decode(entry[0]) } : null;
       }
-      if (isMainScript && new URL(url).origin !== config.owner) return null;
+      if (isMainScript && parseURL(url).origin !== config.owner) return null;
       let r = null;
       try { r = bridge("fetch", { url, method: "GET", headers: [], body: null, script: true, dest: isMainScript ? "worker" : "script" }); } catch (e) {}
       return r && r.status >= 200 && r.status < 300 && r.body != null ? r : null;
@@ -18265,14 +18259,14 @@
       // a blob: URL revoked before it is parsed does not parse (ChannelFromScriptURL)
       const resolved = urls.map(u => {
         let url;
-        try { url = new URL(String(u), scriptURL.href).href; } catch (e) {}
+        try { url = parseURL(String(u), scriptURL.href).href; } catch (e) {}
         if (url === undefined || (isBlobURL(url) && !__mrtBlobURL(3, url))) throw new DOMException(`WorkerGlobalScope.importScripts: Failed to load worker script at "${u}"`, "SyntaxError");
         return url;
       });
       for (const url of resolved) {
         const r = fetchWorkerScript(url, true, global.origin, false);
         if (!r) throw new DOMException("A network error occurred.", "NetworkError");
-        const muted = !isBlobURL(url) && new URL(url).origin !== global.origin;
+        const muted = !isBlobURL(url) && parseURL(url).origin !== global.origin;
         let result;
         try {
           result = scope.runScript(r.body, url, muted);
@@ -18336,7 +18330,7 @@
       started = true;
       const url = config.url;
       blobModuleParsedLive = u => u === url && config.blobLive;
-      const result = !/^data:/i.test(url) && new URL(url).origin !== config.owner ? 1 : __mrtModuleScript(url);
+      const result = !/^data:/i.test(url) && parseURL(url).origin !== config.owner ? 1 : __mrtModuleScript(url);
       if (result === 1 || result === 3) {
         out({ load: "failed" });
         closeScope();
@@ -18443,7 +18437,7 @@
         config = jsonParse(json);
         portPrefix = config.portTag;
         blobURLOwner = config.portTag;
-        scriptURL = new URL(config.url);
+        scriptURL = parseURL(config.url);
         pageURL = scriptURL;
         bridgeContext = config.ctx;
         if (config.type === "module") {
@@ -18494,7 +18488,7 @@
         config = jsonParse(json);
         portPrefix = config.portTag;
         blobURLOwner = config.portTag;
-        scriptURL = new URL(config.url);
+        scriptURL = parseURL(config.url);
         pageURL = scriptURL;
         bridgeContext = config.ctx;
         started = true;

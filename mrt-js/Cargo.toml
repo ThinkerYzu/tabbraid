@@ -21,6 +21,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 serde = "1"
 # the image digest (task 05aad); SHA-NI or ARMv8 SHA instructions when the CPU has them
 sha2 = "0.10"
+# the URL parser (task 24d5b), in the tree through Stylo
+url = "2"
 
 [profile.release]
 debug = false

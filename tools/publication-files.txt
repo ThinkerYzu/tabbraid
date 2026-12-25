@@ -471,6 +471,7 @@ mrt-js/src/host.rs
 mrt-js/src/lib.rs
 mrt-js/src/procmem.rs
 mrt-js/src/procmem/linux.rs
+mrt-js/src/url.rs
 mrt-js/src/worker.rs
 mrt-js/tests/bindings.rs
 mrt-js/tools/build-android.sh
@@ -1635,6 +1636,9 @@ bench/bridge-cases/reset-event.html
 bench/bridge-cases/form-resubmit.html
 bench/bridge-cases/form-encoding.html
 bench/bridge-cases/url-encoding.html
+bench/bridge-cases/url-parser-worker.js
+bench/bridge-cases/url-parser.case.json
+bench/bridge-cases/url-parser.html
 bench/bridge-cases/url-search-params-worker.js
 bench/bridge-cases/url-search-params.html
 bench/bridge-cases/form-in-table-child.html

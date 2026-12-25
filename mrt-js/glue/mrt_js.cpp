@@ -5751,6 +5751,44 @@ NATIVE(Global_mrtEncode) {
   return NewString(cx, s, len, args.rval());
 }
 
+// The names of a URL record's properties, in the order src/url.rs gives their values.
+static const char* const kURLRecordNames[] = {"protocol", "username", "password", "host", "hostname", "port",
+                                              "pathname", "search", "hash", "origin", "href"};
+
+// __mrtURL(op, ...): the URL parser (src/url.rs), which prelude.js wraps as parseURL and withURLPart.
+//   0, spec, base        `spec` parsed, against `base` unless that is undefined
+//   1, href, part, value the URL `href` with a part (an index of the names above) set as URL's setter does
+// Answers a plain object of the URL's parts, or null when a URL is not valid or the setter does nothing.
+NATIVE(Global_mrtURL) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setNull();
+  bool set = args.get(0).isInt32() && args[0].toInt32() == 1;
+  std::string spec, other;
+  if (!ArgUTF8(cx, args.get(1), spec)) return false;
+  const char* s;
+  size_t len;
+  if (set) {
+    if (!args.get(2).isInt32() || !ArgUTF8(cx, args.get(3), other)) return false;
+    if (!mrt_url_set(spec.data(), spec.size(), args[2].toInt32(), other.data(), other.size(), &s, &len)) return true;
+  } else {
+    bool based = !args.get(2).isUndefined();
+    if (based && !ArgUTF8(cx, args[2], other)) return false;
+    if (!mrt_url_parse(spec.data(), spec.size(), based ? other.data() : nullptr, other.size(), &s, &len)) return true;
+  }
+  JS::RootedObject record(cx, JS_NewPlainObject(cx));
+  if (!record) return false;
+  JS::RootedValue value(cx);
+  const char* end = s + len;
+  for (const char* name : kURLRecordNames) {
+    const char* stop = static_cast<const char*>(memchr(s, '\n', end - s));
+    if (!stop) stop = end;
+    if (!NewString(cx, s, stop - s, &value) || !JS_DefineProperty(cx, record, name, value, JSPROP_ENUMERATE)) return false;
+    s = stop < end ? stop + 1 : end;
+  }
+  args.rval().setObject(*record);
+  return true;
+}
+
 NATIVE(Document_getElementById) {
   THIS_NODE;
   std::string id;
@@ -9263,6 +9301,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtBlobURL", Global_mrtBlobURL, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRealmOf", Global_mrtRealmOf, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFunctionName", Global_mrtFunctionName, 1, 0) ||
@@ -11394,6 +11433,7 @@ static bool InitWorkerGlobal(JSContext* cx, JS::HandleObject global, const char*
       !JS_DefineFunction(cx, global, "__mrtBlobURL", Global_mrtBlobURL, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRealmOf", Global_mrtRealmOf, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFunctionName", Global_mrtFunctionName, 1, 0) ||

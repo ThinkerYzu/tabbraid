@@ -1,0 +1,66 @@
+<!doctype html>
+<!-- The URL parser, against release Firefox: bench/compare_bridge.py url-parser (GAPS B509). The URL class's cases
+     are in url-parser-worker.js, which runs them in the page and in a worker; here are links, reflected attributes,
+     the location, history, requests and modules. -->
+<html><head><meta charset="utf-8"><title>url-parser</title></head><body><p>url parser</p>
+<script src="url-parser-worker.js"></script>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const show = s => String(s).replaceAll(location.origin, "ORIGIN").replaceAll(location.host, "HOST").replaceAll(":" + location.port, ":PORT").replace(/[^ -~]/g, c => "\\x" + c.charCodeAt(0).toString(16));
+  const add = (name, f) => { let r; try { r = show(f()); } catch (e) { r = "throws " + e.name; } log.push(show(name) + ": " + r); };
+  try {
+    urlParserCases(log);
+    const PARTS = ["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"];
+    const a = document.createElement("a");
+    const URLS = ["HTTPS://h.example?x", "/a b/\u00e9?c d'\"<>#e f", "", "#", "?", "../../x/./y", "\\x\\y", "//N.example/a/../b", "ht\ntps://h.ex\tample/a\nb", "  /x  ", "https://h.example:99999/", "https://a b/", "https://", "http:x",
+      "mailto:a b", "JAVASCRIPT:a b", "data:text/plain,a b", "foo://H/a b", "about:blank", "x:y", "https://u:p@h.example:443/", "file:///a/../b", "https://b\u00fccher.example/", "https://[::1"];
+    for (const url of URLS) {
+      a.setAttribute("href", url);
+      add("a " + url, () => PARTS.map(p => a[p]).join(" | ") + " | " + a.href);
+      for (const [tag, attr] of [["img", "src"], ["form", "action"], ["link", "href"], ["base", "href"], ["object", "data"], ["area", "href"]]) add(tag + " " + url, () => { const e = document.createElement(tag); e.setAttribute(attr, url); return e[attr]; });
+      add("Request " + url, () => new Request(url).url);
+      add("matches " + url, () => { document.body.append(a); const m = a.matches(":any-link"); a.remove(); return m; });
+    }
+    for (const url of ["https://h.example/a?q#f", "mailto:x", "https://a b/", "/p"]) for (const [part, v] of [["protocol", "HTTP"], ["host", "N.example:8"], ["hostname", "a b"], ["port", "443"], ["pathname", "x y"], ["search", "a b"], ["hash", "a b"], ["username", "u v"], ["password", "p"]]) {
+      add(`a ${url} ${part} = ${v}`, () => { a.setAttribute("href", url); a[part] = v; return a.getAttribute("href"); });
+    }
+    const first = location.href;
+    for (const url of ["/a b/\u00e9?c d'#e f", "?a\tb", "#a b", "", "/x/../y", "HTTP://LOCALHOST:" + location.port + "/z", "https://h.example/", "//", "\\w"]) {
+      add("pushState " + url, () => { history.pushState(null, "", url); return location.href + " " + document.URL + " " + location.pathname + location.search + location.hash; });
+    }
+    history.replaceState(null, "", first);
+    add("location.hash", () => { location.hash = "a b\u00e9`"; const h = location.href; history.replaceState(null, "", first); return h; });
+    const base = document.createElement("base");
+    document.head.append(base);
+    for (const url of ["HTTP://H.example/a b/c", "/d/../e/", "data:text/plain,x", "about:blank", "https://a b/", "foo://h/a/", "mailto:x"]) {
+      base.setAttribute("href", url);
+      a.setAttribute("href", "r s");
+      add("base " + url, () => document.baseURI + " " + a.href);
+    }
+    base.remove();
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    const inner = frame.contentDocument, link = inner.createElement("a");
+    link.setAttribute("href", "x y");
+    add("about:blank frame", () => inner.baseURI + " " + link.href + " " + frame.contentWindow.location.href);
+    frame.srcdoc = "<a href='x y'>x</a>";
+    await new Promise(r => frame.onload = r);
+    add("srcdoc frame", () => frame.contentDocument.baseURI + " " + frame.contentDocument.querySelector("a").href + " " + frame.contentWindow.location.href);
+    for (const url of ["./no module.js", "bare", "HTTP://LOCALHOST:" + location.port + "/none.js", "data:text/javascript,export default import.meta.url", "https://a b/x.js", "\\none.js"]) {
+      let r;
+      try { r = (await import(url)).default; } catch (e) { r = e.name + " " + e.message; }
+      log.push(show("import " + url) + ": " + show(r));
+    }
+    for (const url of ["https://a b/", "HTTP://LOCALHOST:" + location.port + "/url-parser.html?a b", "https://u:p@h.example/"]) {
+      let r;
+      try { r = (await fetch(url, { method: "HEAD" })).url; } catch (e) { r = e.name; }
+      log.push(show("fetch " + url) + ": " + show(r));
+      add("open " + url, () => { new XMLHttpRequest().open("GET", url); return "ok"; });
+    }
+    const worker = new Worker("url-parser-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = e => reject(e.message); worker.postMessage(""); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+})();
+</script></body></html>

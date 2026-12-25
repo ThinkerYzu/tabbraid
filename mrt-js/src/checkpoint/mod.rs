@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 36;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 44;
+pub const REGISTRY_VERSION: u64 = 45;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -692,6 +692,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (a FileReader's state: its ready state, result or error, and while it reads what it reads (the
     // format, the Blob, the text label), whose next step a saved timer is: task 3c5e4)
     ("bridge.js fileReaderStates", "objects"),
+    // (task 24d5b) a URL's parts and its searchParams
+    ("bridge.js urlStates", "objects"),
+    ("bridge.js shared.urlStates", "objects"),
     // (task 3c5e4) an image element's requests (current and pending: url, status, size), its queued
     // image task's flags and its decode generation, by element; the requests are records, so a
     // saved load or error task (kind image) still names the current one. A decode() waiting holds the
@@ -870,8 +873,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // (task 355af) its state is bridge.js's, read by workerState and made again by makeWorker
     ("Worker", "save"),
     ("SharedWorker", "save"),
-    // Interfaces written in JS whose state is the object's own data properties (task b7da4): a URL
-    // (with its URLSearchParams, [SameObject], which points back at it), headers, form data (its
+    // Interfaces written in JS whose state is the object's own data properties (task b7da4): a
+    // URLSearchParams (one of a URL points back at it; the URL's state is in bridge.js's urlStates), headers, form data (its
     // Files are Blob records), the encoders (a decoder's pending bytes) and the queuing strategies
     ("URL", "save"),
     ("URLSearchParams", "save"),

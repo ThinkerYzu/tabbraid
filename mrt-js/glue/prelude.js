@@ -3162,35 +3162,27 @@
   }
   define(global, "CSS", { escape: s => String(s).replace(/[^a-zA-Z0-9_ -￿-]/g, c => "\\" + c) });
 
-  // ---- URLs: one resolved against a base (bridge.js's URL class is built on these) ----
+  // ---- URLs (the native parser, src/url.rs; bridge.js's URL class is built on these) ----
 
-  const URL_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(?:\/\/(?:([^@/?#]*)@)?([^/?#:]*|\[[^\]]*\])(?::(\d*))?)?([^?#]*)(\?[^#]*)?(#.*)?$/;
-  function removeDots(path) {
-    const out = [];
-    for (const seg of path.split("/")) {
-      if (seg === "..") { if (out.length > 1) out.pop(); }
-      else if (seg !== ".") out.push(seg);
-    }
-    const last = path.split("/").pop();
-    if (last === "." || last === "..") out.push("");
-    return out.join("/") || "/";
+  const urlNative = global.__mrtURL;
+  delete global.__mrtURL;
+  // The parts a URL's setters change, in the native's order
+  const URL_PARTS = { protocol: 0, username: 1, password: 2, host: 3, hostname: 4, port: 5, pathname: 6, search: 7, hash: 8 };
+  // The URL string `spec` parsed, against the URL string `base` if given: its record, a plain object
+  // with the values URL's getters give (URL_PARTS' names, origin, href). Throws a TypeError when
+  // either is not a valid URL.
+  //
+  // The runtime's own code reads URLs with this and not with the URL class, whose accessors the page
+  // can replace.
+  function parseURL(spec, base) {
+    const record = urlNative(0, spec, base);
+    if (record === null) throw new TypeError("Invalid URL: " + spec);
+    return record;
   }
-  function resolve(input, base) {
-    input = String(input).trim();
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) return input;
-    const b = URL_RE.exec(base);
-    if (!b) throw new TypeError("Invalid URL: " + input);
-    const [, proto, , host, port] = b;
-    const origin = proto + "//" + host + (port ? ":" + port : "");
-    if (input.startsWith("//")) return proto + input;
-    if (input.startsWith("/")) return origin + removeDots(input.replace(/[?#].*/, "")) + (input.match(/[?#].*/) || [""])[0];
-    if (input.startsWith("?")) return origin + b[5] + input;
-    if (input.startsWith("#")) return origin + b[5] + (b[6] || "") + input;
-    if (input === "") return base.replace(/#.*/, "");
-    const dir = b[5].replace(/[^/]*$/, "");
-    const m = input.match(/^([^?#]*)(.*)$/);
-    return origin + removeDots(dir + m[1]) + m[2];
-  }
+  // The record of the URL `record` with `part` set to `value` as URL's setter does, or null when that
+  // changes nothing (a host in a mailto: URL)
+  const withURLPart = (record, part, value) => urlNative(1, record.href, URL_PARTS[part], value);
+  const resolve = (spec, base) => parseURL(spec, base).href;
 
   // ---- module scripts: the script element's side (Gecko's ScriptLoader for type=module) ----
   //
@@ -3344,7 +3336,7 @@
   // another only when it has a string to load.
   function runFrameJavascriptURL(el, src, initial) {
     let href;
-    try { href = global.__mrt.javascriptURLChecked(new URL(src.trim()).href); } catch (e) { href = null; }
+    try { href = global.__mrt.javascriptURLChecked(resolve(src)); } catch (e) { href = null; }
     const unblock = global.__mrt.blockOnload("frame " + src);
     const turn = frameTurn(el);
     queueFrameScript(el, () => {
@@ -3784,7 +3776,7 @@
   // documentBase: its first <base href>, else its URL)
   const frameBaseURL = () => (global.__mrt.documentBase ? global.__mrt.documentBase() : global.document.URL);
   // a frame's src against `base`, else that URL, its query in the document's encoding
-  const frameURL = (src, base) => new URL(global.__mrt.documentSpec(src, base || frameBaseURL()), base || frameBaseURL()).href;
+  const frameURL = (src, base) => resolve(global.__mrt.documentSpec(src, base || frameBaseURL()), base || frameBaseURL());
   // The one scheduling point for a frame element's attribute navigations (see above).
   function scheduleFrameNavigation(el, trigger) {
     if (trigger === "attribute") global.__mrt.dropKeptFrame(el);
@@ -4243,7 +4235,7 @@
     prepareTransitions() {
       if ((animationEvents.enabled || animationsRunning()) && !visibility.background) nativeComputed(5, null, "", "");
     },
-    url: { URL_RE, removeDots, resolve },
+    url: { parseURL, withURLPart, resolve },
     trustedTypes,
     // an approximated API was used (bridge.js counts them in its report)
     stub() {},
@@ -4254,21 +4246,9 @@
     // whether a value is a ReadableStream; replaced when the streams are made (until then none exists)
     isReadableStream: () => false,
     // for the C++ layer's module loader: a specifier parsed against a base (base null: as an
-    // absolute URL only), or null when it does not parse; a URL's base needs a host
+    // absolute URL only), or null when it does not parse
     resolveURL(spec, base) {
-      spec = String(spec).trim();
-      // a hierarchical URL serialized as the URL parser does: scheme and host lower case, the dot
-      // segments of the path removed, "/" for an empty path
-      const normalize = url => {
-        const m = URL_RE.exec(url);
-        if (!m || m[3] === undefined) return url;
-        return m[1].toLowerCase() + "//" + (m[2] !== undefined ? m[2] + "@" : "") + m[3].toLowerCase() +
-          (m[4] ? ":" + m[4] : "") + removeDots(m[5] || "/") + (m[6] || "") + (m[7] || "");
-      };
-      if (base === null) return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec) ? normalize(spec) : null;
-      const b = URL_RE.exec(base);
-      if (!b || b[3] === undefined) return null;
-      try { return normalize(resolve(spec, base)); } catch (e) { return null; }
+      try { return resolve(spec, base === null ? undefined : base); } catch (e) { return null; }
     },
     baseURL: () => documentBaseURL,
     // a URL string with its query in the document's encoding (bridge.js's)
