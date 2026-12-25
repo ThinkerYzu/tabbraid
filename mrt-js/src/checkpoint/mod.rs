@@ -407,6 +407,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js frameTaskUnblock", "timers"),
     ("prelude.js frameTaskTurn", "timers"),
     // (task 9f3f1) what blocks the document's load, not fired yet
+    ("bridge.js writtenLoads", "busy:document still loading (Firefox keeps a loading page out of the bfcache)"),
     ("bridge.js onloadBlockers", "busy:document still loading (Firefox keeps a loading page out of the bfcache)"),
     // (task 9f3f1) the scopes of bridge.js's sourceBufferAppendTask and sourceBufferRemoveTask
     ("bridge.js appendTaskBuffer", "timers"),
@@ -516,6 +517,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js readyState", "save"),
     ("bridge.js loadArmed", "save"),
     ("bridge.js loadFired", "save"),
+    // (true from a written document's end until its load events, whose task is saved)
+    ("bridge.js writtenEnded", "save"),
     // (true only inside fireLoad's dispatch, never between tasks; GAPS B444)
     ("bridge.js loadDispatching", "save"),
     // (prelude.js's tables shared by all windows, reached first from bridge.js's `shared`)

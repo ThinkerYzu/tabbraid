@@ -1,0 +1,73 @@
+<!doctype html>
+<!-- Async, deferred and module scripts and stylesheets in document.write's text, against release
+     Firefox: bench/compare_bridge.py document-write-loads (GAPS B557). They load beside the page, so
+     the write and the close return first. ws_echo.py's /h answers after the delay the URL asks for. The
+     frames run in pairs, each URL is asked for once and a pair needs at most 6 connections (Firefox's
+     limit for a host), so that the delays decide the order. Each frame keeps its own log, printed in the
+     frames' order. -->
+<html><head><title>document-write-loads</title><meta charset="utf-8"></head>
+<body>
+<script>
+window.__log = [];
+const base = `http://localhost:${new URLSearchParams(location.search).get("ws")}/h?acao=*`;
+let urls = 0;
+const url = (delay, type, body, status = 200) => `${base}&id=${++urls}&delay=${delay}&status=${status}&type=${type}&body=${encodeURIComponent(body)}`;
+const close = "</scr" + "ipt>";
+const js = (name, delay) => url(delay, "text/javascript", `parent.ran(window,"${name}")`);
+const ext = (kind, name, delay) => `<script ${kind} src='${js(name, delay)}' onload='parent.ran(window,"${name} load event")'>${close}`;
+const css = (width, delay, more = "") => `<link rel=stylesheet href='${url(delay, "text/css", `#w{width:${width}px}`)}' onload='parent.ran(window,"sheet load event")' onerror='parent.ran(window,"sheet error event")' ${more}>`;
+const inline = name => `<script>parent.ran(window,"${name}")${close}`;
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const frames = [];
+const say = (win, what) => {
+  const f = frames.find(f => f.win === win || f.el.contentWindow === win);
+  const doc = win.document, w = doc.getElementById("w");
+  if (f) f.log.push(`${what}: ${doc.readyState} ids ${[...doc.querySelectorAll("i[id]")].map(e => e.id).join("")}${w ? " width " + win.getComputedStyle(w).width : ""}`);
+};
+window.ran = say;
+// one frame: `html` written, then `then` (closes the document unless it says otherwise)
+const frame = (name, html, then = f => f.el.contentDocument.close()) => {
+  const el = document.body.appendChild(document.createElement("iframe"));
+  const f = { name, el, win: el.contentWindow, log: [] };
+  frames.push(f);
+  el.addEventListener("load", () => say(el.contentWindow, "frame load"));
+  el.contentDocument.open();
+  el.contentDocument.write(html);
+  say(f.win, "written");
+  then(f);
+  if (el.contentWindow) say(el.contentWindow, "then");
+  return f;
+};
+const div = "<div id=w style='height:1px'>w</div>";
+addEventListener("load", async () => {
+  frame("async", `<i id=a></i>${ext("async", "async slow", 500)}${ext("async", "async fast", 200)}<i id=b></i>${inline("inline")}`);
+  frame("defer", `<i id=a></i>${ext("defer", "defer slow", 500)}${ext("defer", "defer fast", 200)}<i id=b></i>${inline("inline")}`);
+  await wait(900);
+  frame("modules", `${ext("type=module", "module slow", 500)}${ext("defer", "defer", 200)}<i id=a></i>`);
+  frame("sheet", `${css(50, 500)}${div}${inline("inline")}${ext("", "blocking", 100)}<i id=a></i>${ext("defer", "defer", 100)}`);
+  await wait(900);
+  frame("sheet, async and defer", `${css(50, 600)}${div}${ext("async", "async", 100)}${ext("defer", "defer", 100)}<i id=a></i>`);
+  frame("sheet of other media", `${css(50, 500, "media=print")}${div}${ext("", "blocking", 100)}<i id=a></i>${ext("defer", "defer", 100)}`);
+  await wait(900);
+  frame("missing", `<link rel=stylesheet href='${url(400, "text/css", "", 404)}' onerror='parent.ran(window,"sheet error event")'><script defer src='${url(100, "text/javascript", "", 404)}' onerror='parent.ran(window,"defer error event")'>${close}<i id=a></i>`);
+  frame("left open", `${css(50, 200)}${div}${ext("async", "async", 500)}${ext("defer", "defer", 200)}<i id=a></i>`, () => {});
+  await wait(900);
+  frame("opened again before its end", `${css(50, 300)}${ext("async", "async", 300)}${ext("defer", "defer", 300)}<i id=a></i>`, f => {
+    const doc = f.el.contentDocument;
+    doc.open(); doc.write(`${div}<i id=n></i>`); doc.close();
+  });
+  // (Firefox also fires error at the sheet's link when the navigation cancels its load)
+  frame("navigated", `${css(50, 300).replace(/onerror='[^']*'/, "")}${ext("async", "async", 300)}${ext("defer", "defer", 300)}<i id=a></i>`, f => {
+    f.el.contentDocument.close();
+    f.el.srcdoc = "<i id=s></i>";
+  });
+  await wait(900);
+  frame("removed", `${css(50, 300)}${ext("async", "async", 300)}${ext("defer", "defer", 300)}<i id=a></i>`, f => { f.el.contentDocument.close(); f.el.remove(); });
+  frame("inserted by an inline script", `<i id=a></i><script>
+    const s = document.createElement("script"); s.src = ${JSON.stringify(js("inserted", 400))}; document.documentElement.append(s);${close}`);
+  await wait(900);
+  for (const f of frames) for (const line of f.log) __log.push(`${f.name}: ${line}`);
+  __log.push("done");
+});
+</script>
+</body></html>

@@ -21,6 +21,7 @@ standard library, enough for the case.
              Access-Control-Allow-Origin, "echo" for the request's Origin, acac, aceh, acam, acah, maxage
              for a preflight, pacao and pstatus for the preflight only, corp, setcookie: Set-Cookie lines,
              type, body, enc: gzip or deflate); without `body`, the request as the server saw it (JSON)
+             delay=MS waits that long before the answer (the document-write-loads case)
              rc=1: Cache-Control and Pragma reported too (the fetch-policy case's cache modes)
              rb=1: its /log entry has its body too, a character per byte (the beacon-body case)
              rq=1: its /log entry has its query as it came, a character per byte (the url-encoding case)
@@ -105,6 +106,8 @@ class Handler(socketserver.StreamRequestHandler):
                     out.append((name, q[key]))
             self.answer(int(q.get("pstatus", "200")), out, b"")
             return
+        if "delay" in q:
+            time.sleep(int(q["delay"]) / 1000)
         out = cors(q.get("acao"))
         if "acac" in q:
             out.append(("Access-Control-Allow-Credentials", q["acac"]))

@@ -1115,6 +1115,60 @@ class Headless(Service):
                 self.assertEqual(sorted(f["url"].rpartition("?")[2] for f in frames.values() if f["url"].startswith(other)), ["new", "newer"], frames)
         self.run_async(flow())
 
+    def held_page(self, page, held, answer):
+        """Starts the service on `page`, from a server that waits for held(NAME), an event, before it
+        answers /s/NAME.EXT with answer(NAME), a content type and a text"""
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.removeprefix("/s/").partition(".")[0]
+                kind, text = "text/html", page if self.path == "/page" else ""
+                if self.path.startswith("/s/"):
+                    asked.append(held(name))
+                    asked[-1].wait(20)
+                    kind, text = answer(name)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", kind)
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text.encode())
+                except OSError:
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.addCleanup(lambda: [event.set() for event in asked])
+        self.start(f"http://a.localhost:{site.server_port}/page")
+
+    async def page_state(self, client):
+        """The page's runtime and document ids, and a function that waits until its state() is a value"""
+        rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+        end = time.monotonic() + 20
+        while True:
+            main = next((f for f in (await self.ok(client, "page.info", runtime_id=rid))["frames"] if f.get("document_id")), None)
+            if main or time.monotonic() > end:
+                break
+            await asyncio.sleep(0.1)
+        doc = main["document_id"]
+
+        async def until(want):
+            end = time.monotonic() + 20
+            while True:
+                value = await self.value_of(client, rid, doc, "() => state()")
+                if value == want or time.monotonic() > end:
+                    self.assertEqual(value, want)
+                    return
+                await asyncio.sleep(0.1)
+        return rid, doc, until
+
     def test_slow_written_scripts_do_not_hold_the_page(self):
         """B554: a script written into a frame blocks that document's parser only: the page runs on, the
         load events wait, later writes and close() keep their order; a frame opened again, navigated or
@@ -1154,52 +1208,11 @@ class Headless(Service):
               ids(moved.contentDocument), log.join(), loads.slice().sort().join(), document.readyState];
             </script>"""
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                name = self.path.removeprefix("/s/").partition(".")[0]
-                if self.path.startswith("/s/"):
-                    held.wait(20)
-                text = page if self.path == "/page" else f"parent.ran(window, '{name}');" if self.path.startswith("/s/") else ""
-                try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html" if self.path == "/page" else "text/javascript")
-                    self.send_header("Content-Length", str(len(text)))
-                    self.end_headers()
-                    self.wfile.write(text.encode())
-                except OSError:
-                    pass
-
-        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        site.daemon_threads = True
-        threading.Thread(target=site.serve_forever, daemon=True).start()
-        self.addCleanup(site.server_close)
-        self.addCleanup(site.shutdown)
-        self.addCleanup(held.set)
-        self.start(f"http://a.localhost:{site.server_port}/page")
+        self.held_page(page, lambda name: held, lambda name: ("text/javascript", f"parent.ran(window, '{name}');"))
 
         async def flow():
             async with self.client() as client:
-                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
-                end = time.monotonic() + 20
-                while True:
-                    main = next((f for f in (await self.ok(client, "page.info", runtime_id=rid))["frames"] if f.get("document_id")), None)
-                    if main or time.monotonic() > end:
-                        break
-                    await asyncio.sleep(0.1)
-                doc = main["document_id"]
-
-                async def until(want):
-                    end = time.monotonic() + 20
-                    while True:
-                        value = await self.value_of(client, rid, doc, "() => state()")
-                        if value == want or time.monotonic() > end:
-                            self.assertEqual(value, want)
-                            return
-                        await asyncio.sleep(0.1)
-
+                rid, doc, until = await self.page_state(client)
                 waiting = ["a", "loading", "n", "s", "", "again,moved", "interactive"]
                 await until(waiting)
                 await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
@@ -1334,6 +1347,91 @@ class Headless(Service):
         # (c.js: for the page and for the worker)
         for name, count in {"top": 1, "b": 1, "shared": 1, "missing": 1, "last": 1, "c": 2}.items():
             self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
+
+    def test_slow_written_loads_do_not_hold_the_page(self):
+        """B557: async, deferred and module scripts and stylesheets written into a frame load beside the
+        page: the deferred ones run in order after the parser's end, a stylesheet holds them and a script
+        that blocks the parser back, the load events wait; a frame opened again, navigated or removed
+        meanwhile runs none of them and holds no load"""
+        names = ["async", "defer1", "defer2", "module", "moduleasync", "sheet", "sheet2", "blocking", "never"]
+        held = {name: threading.Event() for name in names}
+        page = """<!doctype html><title>slow written loads</title><body><script>
+            const log = [], loads = [];
+            const ext = (kind, name) => '<script ' + kind + ' src="/s/' + name + '.js"></scr' + 'ipt>';
+            const css = name => `<link rel=stylesheet href="/s/${name}.css" onload="parent.ran(window, '${name}')">`;
+            const width = f => f.contentWindow.getComputedStyle(f.contentDocument.getElementById('w')).width;
+            window.ran = (win, name) => log.push(name + ' ' + win.document.readyState);
+            onload = () => loads.push('page');
+            const frame = (name, html) => {
+              const f = document.createElement('iframe');
+              f.onload = () => loads.push(name);
+              document.body.append(f);
+              loads.length = 0;
+              f.contentDocument.write(html);
+              return f;
+            };
+            const scripts = frame('scripts', ext('async', 'async') + ext('defer', 'defer1') + ext('type=module', 'module') +
+              ext('type=module async', 'moduleasync') + ext('defer', 'defer2'));
+            scripts.contentDocument.close();
+            const div = '<div id=w style="height:1px"></div>';
+            const sheet = frame('sheet', css('sheet') + div + ext('defer', 'defer1'));
+            sheet.contentDocument.close();
+            const blocked = frame('blocked', css('sheet2') + div + ext('', 'blocking') + '<i id=end></i>');
+            blocked.contentDocument.close();
+            const all = css('never') + ext('async', 'never') + ext('defer', 'never') + ext('type=module', 'never');
+            const again = frame('again', all);
+            again.contentDocument.open();
+            again.contentDocument.write('<i id=n></i>');
+            again.contentDocument.close();
+            const gone = frame('gone', all);
+            gone.contentDocument.close();
+            gone.remove();
+            const moved = frame('moved', all);
+            moved.contentDocument.close();
+            moved.srcdoc = '<i id=s></i>';
+            const state = () => [log.join(), loads.slice().sort().join(), document.readyState, scripts.contentDocument.readyState,
+              width(sheet) === '50px', !!blocked.contentDocument.getElementById('end')];
+            </script>"""
+
+        self.held_page(page, held.get, lambda name:
+                       ("text/css", "#w { width: 50px }") if name.startswith("sheet") else ("text/javascript", f"parent.ran(window, '{name}');"))
+
+        async def flow():
+            async with self.client() as client:
+                rid, doc, until = await self.page_state(client)
+                log, loads = [], "again,moved"
+
+                async def step(names, more, ready="interactive", styled=False, end=False):
+                    """The answers `names` come; then the log has `more` too"""
+                    for name in names:
+                        held[name].set()
+                    log.extend(more)
+                    await until([",".join(log), loads, "complete" if "page" in loads else "interactive", ready, styled, end])
+
+                await step([], [])
+                await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
+                    window.beat = setInterval(() => { gap = Math.max(gap, Date.now() - last); last = Date.now(); }, 50); }""")
+                # (longer than the 5 s after which the page's own waits give up)
+                await asyncio.sleep(6)
+                self.assertLess(await self.value_of(client, rid, doc, "() => { clearInterval(beat); return gap; }"), 1000)
+                await step([], [])
+                await step(["async"], ["async interactive"])
+                # (out of order: neither the second deferred script nor the module runs before the first)
+                await step(["defer2", "moduleasync"], ["moduleasync interactive"])
+                await step(["module"], [])
+                # (its answer serves the frame of the sheet too, where the sheet holds it back)
+                loads = "again,moved,scripts"
+                await step(["defer1"], ["defer1 interactive", "module interactive", "defer2 interactive"], "complete")
+                await step(["blocking"], [], "complete")
+                loads = "again,moved,scripts,sheet"
+                await step(["sheet"], ["defer1 interactive", "sheet interactive"], "complete", True)
+                loads = "again,blocked,moved,page,scripts,sheet"
+                await step(["sheet2"], ["sheet2 loading", "blocking loading"], "complete", True, True)
+                held["never"].set()
+                await asyncio.sleep(0.5)
+                await step([], [], "complete", True, True)
+                self.assertEqual(await self.value_of(client, rid, doc, "() => loads.at(-1)"), "page")
+        self.run_async(flow())
 
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""

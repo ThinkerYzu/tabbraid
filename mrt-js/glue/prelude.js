@@ -3311,17 +3311,18 @@
   const writeParser = !isWorker ? __mrtWriteParser : null;
   if (!isWorker) for (const name of ["open", "write", "writeln", "close"]) nativeNodeMember("Document", name);
   // a written document's end (Document::Close after its parser is done): its deferred scripts, then
-  // its load events in a task
+  // its load events in a task, once what it loads has loaded (bridge.js's writtenParsingDone)
   function writtenDocumentClosed(doc) {
     const win = doc.defaultView;
     const mrt = win && win.__mrt;
     if (mrt && mrt.writtenParsingDone) mrt.writtenParsingDone(doc);
-    global.__mrt.queueTask(writtenLoadTask(doc));
+    else global.__mrt.queueTask(writtenLoadTask(doc));
   }
   // (the task of those load events: task 30f05, a maker whose scope capture.js savedTask knows, kind
   // "writtenLoad"; it does nothing once another document is the window's)
   const writtenLoadTask = writtenLoadDocument => () => {
     if (writtenLoadDocument !== global.document) return;
+    if (global.__mrt.writtenLoadStarts && !global.__mrt.writtenLoadStarts()) return;
     global.__mrt.setReadyState("complete");
     fireWindowLoad();
     const frame = global.frameElement;
