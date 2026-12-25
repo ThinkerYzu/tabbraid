@@ -2,7 +2,8 @@
 // page's document loaded. `framesFixture.arm()` runs once the srcdoc frame's document has loaded.
 //
 // - #inner: a srcdoc frame whose script makes a counter function, a global let, a listener on its
-//   paragraph and a long timeout, and renames its window
+//   paragraph and a long timeout, and renames its window (10 minutes, which the test moves the clock
+//   to: a machine too slow for a short one would find it overdue at a restore, task 4d7ea)
 // - #blank: an about:blank frame the page holds by its WindowProxy, with a function and an array made
 //   in its realm and an object of the page's put on its window, and a method added to its
 //   Array.prototype (task 15e1b)
@@ -15,7 +16,8 @@ globalThis.framesFixture = (() => {
   inner.srcdoc = "<p id=p>in frame</p><script>var count = 1; function next() { return count++; }" +
     " let state = { seen: [] };" +
     " document.getElementById('p').addEventListener('click', e => state.seen.push('frame:' + e.type));" +
-    " setTimeout(() => parent.framesFixture.log.push('frame timer'), 2000); window.name = 'renamed';" +
+    " const set = [parent.performance.now()]; setTimeout(() => parent.framesFixture.log.push('frame timer'), 600000);" +
+    " set.push(parent.performance.now()); parent.framesFixture.timerSet = set; window.name = 'renamed';" +
     " addEventListener('message', e => { if (e.ports.length) { window.port = e.ports[0];" +
     " port.onmessage = m => state.seen.push('port:' + m.data); } else state.seen.push('msg:' + JSON.stringify(e.data) + ':' +" +
     " (e.source === parent) + ':' + (e.origin === parent.origin)); });<\/script>";
