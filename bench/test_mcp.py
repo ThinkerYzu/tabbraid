@@ -1981,6 +1981,10 @@ class Headless(Service):
             make('removed', events + loads);
             make('waits', events + `<script src="/s/blocking.js">${close}`);
             make('around', events + inner(loads));
+            // (removed by its own script, before its load events are due: the page's load must not wait for it)
+            const own = document.body.appendChild(document.createElement('iframe'));
+            own.srcdoc = `<script>parent.own.remove();${close}`;
+            window.own = own;
             const docs = Object.keys(logs).map(name => () => frames[name].contentDocument);
             const state = () => [Object.values(logs).map(log => log.join()), docs.map(doc => { const d = doc(); return d && d.readyState; })];
             const act = () => {
@@ -2023,6 +2027,7 @@ class Headless(Service):
                 held["next"].set()
                 await until_same(["complete", "complete", None, None, None])
                 self.assertTrue(await self.value_of(client, rid, doc, "() => ['all', 'nested'].every(name => frames[name].contentDocument.getElementById('next'))"))
+                self.assertEqual(await self.value_of(client, rid, doc, "() => [own.isConnected, document.readyState]"), [False, "complete"])
         self.run_async(flow())
 
     def test_frame_replacement(self):

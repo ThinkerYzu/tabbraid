@@ -5141,6 +5141,8 @@
     loadFired = true;
     return events;
   }
+  // what tells the embedder of the document that runDocument got that its load ended
+  let frameLoaded = null;
   // (set while the end of the parse goes on after a navigation cancelled the load)
   let loadCancelled = false;
   objectAssign(global.__mrt, { stopLoads, cancelLoads });
@@ -17382,6 +17384,7 @@
     // DOMContentLoaded, then load once nothing blocks it); `loaded` after the load event
     // (`states`: frameStatesFor's; every control is in the tree by now)
     runDocument(loaded, states) {
+      frameLoaded = loaded;
       formControlNative(12, document);
       if (states !== undefined) {
         const { controls, traversed } = jsonParse(states);
@@ -18839,8 +18842,10 @@
       const then = onLoaded, events = removed ? endRemovedLoad() : null;
       if (events) share("removedFrames", () => []).push(events);
       if (removed) {
+        // (the embedder waits no more. Its load may not know of this document's end yet, when a script of
+        // the document itself removes the frame or its parser waits)
         onLoaded = null;
-        if (then) then(true);
+        for (const told of new Set([then, frameLoaded])) if (told) told(true);
       }
       dropParserBlock();
       dropWrittenLoads();
