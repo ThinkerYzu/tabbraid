@@ -542,6 +542,26 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task 3149d) a range input's value that is not script's, and where an image button was clicked
     ("bridge.js rangeValues", "nodes"),
     ("bridge.js imageClickPoints", "nodes"),
+    ("bridge.js shared.imageClickPoints", "nodes"),
+    // (task 7d843) by click event: the element it activates (null for none), and the events whose
+    // activation has run, that the viewer's tab sent and that a label passed on. An event the page
+    // keeps and dispatches again is then treated as before the save. (The forms and clicks a dispatch
+    // is under way for, heldForms, submitClicks, submitEvents, firingForms, constructingForms and
+    // resettingForms, are empty between tasks and have no rule.)
+    ("bridge.js clickOutcome", "objects"),
+    ("bridge.js shared.clickOutcome", "objects"),
+    ("bridge.js activatedClicks", "objects"),
+    ("bridge.js shared.activatedClicks", "objects"),
+    ("bridge.js replayedInput", "objects"),
+    ("bridge.js shared.replayedInput", "objects"),
+    ("bridge.js labelForwarded", "objects"),
+    ("bridge.js shared.labelForwarded", "objects"),
+    // (task 7d843) the submission a frame loads, by its form and by its frame, until its answer comes
+    ("bridge.js formSubmissions", "busy:in-flight form submission"),
+    ("bridge.js shared.formSubmissions", "busy:in-flight form submission"),
+    ("bridge.js frameSubmissions", "busy:in-flight form submission"),
+    // (task 7d843) counts of the owner's input and the navigations not made, for the driver's report
+    ("bridge.js input", "rebuild"),
     // (task 780bf) a file input's FileList and webkitEntries, and the length of each such list
     ("bridge.js fileLists", "nodes"),
     // (task 0c418) the elements set as popoverTargetElement and commandForElement, and the open popovers

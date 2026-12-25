@@ -12125,20 +12125,23 @@
     const forgets = m => (m.type === "attributes" ? m.oldValue !== values[m.attributeName] || readAttribute(form, m.attributeName) !== values[m.attributeName]
       : arrayFrom(m.removedNodes).some(n => path.includes(n)));
     const look = records => { if (records.some(forgets)) submission.end(); };
-    const observer = new OwnMutationObserver(look);
-    let ended = false;
+    // (null once it is over: the frame's window may keep this record, and a checkpoint takes no such observer)
+    let observer = new OwnMutationObserver(look), ended = false;
     const submission = {
       loading: false,
+      ended: null,  // what the frame that loads it does when it is over (frameSubmission)
       start() { submission.loading = !ended; },
       end() {
         ended = true;
         submission.loading = false;
-        reflectApply(disconnectObserver, observer, []);
+        if (observer) reflectApply(disconnectObserver, observer, []);
+        observer = null;
         if (formSubmissions.get(form) === submission) formSubmissions.delete(form);
+        if (submission.ended) submission.ended();
       },
       // (after the task that would have started it: canceled, or another took its place)
       settle() { if (!submission.loading) submission.end(); },
-      look() { look(reflectApply(takeObserved, observer, [])); },
+      look() { if (observer) look(reflectApply(takeObserved, observer, [])); },
     };
     reflectApply(observeNode, observer, [form, { attributes: true, attributeOldValue: true, attributeFilter: ["action", "target"] }]);
     for (const node of path.slice(1)) reflectApply(observeNode, observer, [node, { childList: true }]);
@@ -18581,6 +18584,7 @@
     if (before && before !== submission) before.end();
     if (!submission) { frameSubmissions.delete(el); return; }
     frameSubmissions.set(el, submission);
+    submission.ended = () => { if (frameSubmissions.get(el) === submission) frameSubmissions.delete(el); };
     submission.start();
   };
   // `request`: what a link's or form's navigation of the frame sends (navigateTo's frameRequest):

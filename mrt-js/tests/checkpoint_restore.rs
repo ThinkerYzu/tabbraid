@@ -130,6 +130,14 @@ mod linux {
     /// The changed built-ins fixture's scripts (task 15e1b).
     const PATCHED: &str = include_str!("checkpoint/patched.js");
     const PATCHED_CHECK: &str = include_str!("checkpoint/patched_check.js");
+    /// The clicks fixture's scripts and document (task 7d843): an image button that submits its form
+    /// into a frame, and a label with its checkbox.
+    const CLICKS: &str = include_str!("checkpoint/clicks.js");
+    const CLICKS_CHECK: &str = include_str!("checkpoint/clicks_check.js");
+    const CLICKS_HTML: &str = "<!doctype html><body><form id='order' action='/answer.html' target='answer'>\
+         <input type='image' id='buy' name='at' style='width: 30px; height: 20px' \
+         src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'><input id='item' name='item' value='0'></form>\
+         <label id='label' for='box'>box</label><input type='checkbox' id='box'></body>";
     /// The observers fixture's scripts (task 80601).
     const OBSERVERS: &str = include_str!("checkpoint/observers.js");
     const OBSERVERS_CHECK: &str = include_str!("checkpoint/observers_check.js");
@@ -1720,6 +1728,25 @@ mod linux {
         page
     }
 
+    /// The clicks fixture (task 7d843) on a bridge page: its clicks made, and the form's answer loaded.
+    fn clicks_fixture() -> Page {
+        let mut page = Page::new(Dom::parse(CLICKS_HTML));
+        page.enable_bridge();
+        assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
+        checkpoint::prepare(&mut page).expect("bootstrap baseline");
+        assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
+        assert!(page.eval(CLICKS, "clicks.js"));
+        wait_for(&mut page, "clicksFixture.answered()");
+        page
+    }
+
+    /// Check the clicks fixture on a page: the frame's document, the kept events dispatched again, and
+    /// another submission from the image button's last point.
+    fn verify_clicks(page: &mut Page) {
+        assert!(page.eval(CLICKS_CHECK, "checkpoint-clicks-verify"), "clicks check failed");
+        wait_for(page, "clicksFixture.answered()");
+    }
+
     /// Check the collections fixture on a page: [SameObject] identity and expandos, live lists that
     /// follow a DOM change (made and undone here), the static snapshot that does not, the maps and
     /// declarations over the restored DOM, and a list only its expando keeps.
@@ -1858,6 +1885,9 @@ mod linux {
                 let body = &request["url"].as_str().unwrap()["data:text/html,".len()..];
                 json!({ "ok": { "status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": body } })
             }
+            // (task 7d843) the clicks fixture's form answer, a document in its frame
+            (Some("fetch"), Some("start")) if request["url"].as_str().is_some_and(|url| url.starts_with("http://localhost:8000/answer.html?")) =>
+                json!({ "ok": { "status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": "<p>answer</p>", "ms": 0 } }),
             (Some("fetch"), Some("start" | "poll")) => json!({ "ok": { "job": 1 } }),
             (Some("ws"), Some("open")) => json!({ "ok": { "id": 1, "url": request["url"], "events": [] } }),
             (Some("ws"), Some("poll")) => json!({ "ok": {} }),
@@ -2488,6 +2518,10 @@ mod linux {
             ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
             ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
             ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
+            // (task 7d843) a form's submission a frame still loads
+            ("const f = document.createElement('iframe'); f.name = 'into'; const form = document.createElement('form'); form.target = 'into'; \
+              form.action = 'http://localhost:8000/never'; document.body.append(f, form); form.submit(); for (let i = 0; i < 5; i++) __mrt.runNextTimer(1e9);",
+             "in-flight form submission"),
             ("natives.held = new XMLHttpRequest();", "XMLHttpRequest (its request and response stay with the process that made it)"),
             ("natives.held = new BroadcastChannel('b');", "BroadcastChannel (other documents may post to it meanwhile)"),
             // (task 11b1a: a stream's closures are saved as steps) a stream read by `for await`: the
@@ -3022,6 +3056,15 @@ mod linux {
             verify_queries(page, recapture.is_none());
             if let Some(path) = recapture {
                 checkpoint::save(page, path, &config(Fault::None)).expect("queries recapture");
+            }
+            return [0; 4];
+        }
+        if page.eval_number("typeof clicksFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            verify_clicks(page);
+            page.checkpoint_fixture_census().expect("minor GC census");
+            verify_clicks(page);
+            if let Some(path) = recapture {
+                checkpoint::save(page, path, &config(Fault::None)).expect("clicks recapture");
             }
             return [0; 4];
         }
@@ -3612,6 +3655,19 @@ mod linux {
             }
         }
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("patched") {
+            return;
+        }
+        // Clicks whose events the page keeps and a form submitted into a frame (task 7d843) across two
+        // fresh-process restores, on a bridge page. CHECKPOINT_ONLY=clicks runs only this part.
+        if !interfaces_only {
+            let (first, next) = (dir.0.join("clicks.json"), dir.0.join("clicks-next.json"));
+            let line = run_driven("capture-bridge-clicks", &first, None);
+            let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("clicks capture: {line}"));
+            restored(run_driven("restore", &first, Some(&next)));
+            restored(run_driven("restore", &next, None));
+            println!("fresh-process clicks checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
+        }
+        if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("clicks") {
             return;
         }
         // The runtime's observers, idle callbacks and scheduler tasks (task 80601) across two
@@ -5211,6 +5267,15 @@ mod linux {
             Some(mode @ ("restore-bridge-services" | "restore-bridge-services-deleted-db")) => {
                 restore_services(&PathBuf::from(args.next().unwrap()), mode.ends_with("deleted-db"));
                 mrt_js::shutdown();
+            }
+            Some("capture-bridge-clicks") => {
+                let mut page = clicks_fixture();
+                verify_clicks(&mut page);
+                let path = PathBuf::from(args.next().unwrap());
+                let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("clicks save");
+                drop(page);
+                mrt_js::shutdown();
+                println!("{}", json!([report.records, report.bytes, 0, 0]));
             }
             Some(mode @ ("capture-collections" | "capture-bridge-collections")) => {
                 let mut page = collections_fixture(mode == "capture-bridge-collections");
