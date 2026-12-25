@@ -5523,10 +5523,14 @@
   // a label's forwarding come with the dispatch (clickDispatch, below); after it, the runtime's
   // activation: a link followed, a submit button's form submitted (bridge.js activate, below).
   const handlingClick = new WeakSet();
-  // (a click with no pointer behind it: Gecko's pointerId -1 and pointerType "")
-  const newClick = () => typeof global.PointerEvent === "function"
-    ? new global.PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: global, pointerId: -1, pointerType: "" })
-    : new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: global });
+  // A click the runtime makes: by default one with no pointer behind it (Gecko's pointerId -1 and
+  // pointerType ""). `members` are its other init values and `inputSource` its mozInputSource, one of
+  // MouseEvent's MOZ_SOURCE_* values. Gecko's WidgetPointerEvent is primary unless told otherwise.
+  const newClick = (members = null, inputSource = 0) => {
+    const click = new eventInterfaces.PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: global,
+      pointerId: -1, pointerType: "", isPrimary: true, ...members });
+    return events.setFields(click, { mozInputSource: inputSource, mozPressure: click.pressure });
+  };
   // (HTMLElement's member, as in Gecko's HTMLElement.webidl: an SVG element has none)
   // (a native stand-in over the piece "html-misc", at the end of this file: native_html.h, task bd9f6)
   if (!isWorker) lazyMember(HTMLElement.prototype, "click", "method", 0, LAZY_MISC);
@@ -11259,7 +11263,7 @@
     const button = controls.find(isSubmitButton);
     if (button) {
       if (tabClicks || hasAttribute(button, "disabled")) return;
-      const click = trustEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: global }));
+      const click = trustEvent(newClick(null, eventInterfaces.MouseEvent.MOZ_SOURCE_KEYBOARD));
       button.dispatchEvent(click);
       activate(button, click, user, true);
     } else if (controls.filter(c => c.localName === "input" && IMPLICIT_TYPES.has(typeOf(c))).length <= 1) {
@@ -11408,6 +11412,23 @@
   }
   // whether the click started at interactive content inside `el` (`el`'s index on `path`)
   const startsInInteractive = (path, el) => path.slice(0, path.indexOf(el)).some(isInteractive);
+  // The click a label passes on for `event`, not yet trusted: a new event with what Gecko copies from
+  // the first one (Element::DispatchClickEvent).
+  //
+  // That is the screen position, detail, pressure, pointer id and input source, from which the pointer
+  // type follows. The client position is only that of a trusted click: Gecko computes it from the
+  // widget, which a script's event does not have, so a script's click is passed on at 0, 0. A click's
+  // coordinates are whole pixels.
+  const POINTER_TYPES = ["", "mouse", "pen", "", "", "touch"];   // by input source (MOZ_SOURCE_*)
+  function passedOnClick(event) {
+    const pointer = typeof event.pointerId === "number";
+    // (a script's PointerEvent has its input source only as its pointerType: mozInputSource is 0)
+    const inputSource = event.mozInputSource || (pointer && event.pointerType ? mathMax(POINTER_TYPES.indexOf(event.pointerType), 0) : 0);
+    const members = { screenX: mathFloor(event.screenX), screenY: mathFloor(event.screenY), detail: event.detail,
+      pressure: pointer ? event.pressure : event.mozPressure, pointerId: pointer ? event.pointerId : 0, pointerType: POINTER_TYPES[inputSource] || "" };
+    if (event.isTrusted === true) { members.clientX = mathFloor(event.clientX); members.clientY = mathFloor(event.clientY); }
+    return newClick(members, inputSource);
+  }
   // A label's activation behavior: click its control (see above)
   function activateLabel(label, path, event) {
     if (labelForwarded.has(event) || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -11416,7 +11437,7 @@
     if (!control || isDisabledControl(control)) return;
     labelForwarded.add(event);
     if (!(event.detail > 1)) ownFocus.call(control);
-    const click = newClick();
+    const click = passedOnClick(event);
     if (event.isTrusted === true) trustEvent(click);
     labelForwarded.add(click);
     clickDispatch.call(control, click);

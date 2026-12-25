@@ -749,9 +749,16 @@
       pageX: p.x + call(on.prim.scrollX, on.win), pageY: p.y + call(on.prim.scrollY, on.win),
       button: run.button, buttons: 0, detail: 0, view: on.win,
     }, extra || {});
-    if (pointer) assign(fields, { pointerId: 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: fields.buttons ? 0.5 : 0 });
-    return fire(run, target, pointer ? "PointerEvent" : "MouseEvent", type, { bubbles, cancelable: bubbles, composed: true, view: on.win }, fields);
+    // (a click is a PointerEvent too, whose pointer id is 0 in Firefox)
+    const click = type === "click";
+    if (pointer || click) assign(fields, { pointerId: click ? 0 : 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: fields.buttons ? 0.5 : 0 });
+    if (click) fields.mozInputSource = 1;
+    return fire(run, target, pointer || click ? "PointerEvent" : "MouseEvent", type, { bubbles, cancelable: bubbles, composed: true, view: on.win }, fields);
   }
+  // The click that Enter or Space makes at a focused button or link: no pointer (id -1), and
+  // MOZ_SOURCE_KEYBOARD as its input source
+  const keyClick = (run, el, init, m) => fire(run, el, "PointerEvent", "click", init,
+    assign(modifierFields(m), { button: 0, detail: 0, pointerId: -1, pointerType: "", isPrimary: true, mozInputSource: 6 }));
 
   // ---- pointer: hover, press, release, click ----
 
@@ -1071,7 +1078,7 @@
       if (!cancelled && info.key === "Enter" && !edit) {
         if (isTextInput(el) && on.controlDefault) call(on.controlDefault, on.mrt, el, run.lastEvent);
         else if (tag(el) === "button" || (tag(el) === "a" && has(el, "href")) || (tag(el) === "input" && inList(["submit", "button", "reset", "image"], typeOf(el))))
-          activateClick(run, el, () => fire(run, el, "MouseEvent", "click", init, assign(modifierFields(m), { button: 0, detail: 0 })));
+          activateClick(run, el, () => keyClick(run, el, init, m));
       }
     }
     if (!cancelled && edit) {
@@ -1093,7 +1100,7 @@
     }
     fire(run, el, "KeyboardEvent", "keyup", init, base);
     if (info.key === " " && !chord && !cancelled && (tag(el) === "button" || (tag(el) === "input" && inList(["checkbox", "radio", "submit", "button", "reset"], typeOf(el)))))
-      activateClick(run, el, () => fire(run, el, "MouseEvent", "click", init, assign(modifierFields(m), { button: 0, detail: 0 })));
+      activateClick(run, el, () => keyClick(run, el, init, m));
   }
   // The element keys go to: `target` focused first (its caret at the end when the action moved
   // the focus to it), else the focused element (in a focused same-origin frame, that one's), else

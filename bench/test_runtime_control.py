@@ -2269,6 +2269,33 @@ class Actions(Evaluate):
         error = self.fails(info, "page.type", "lost", target={"selector": "#q"}, text="ab")
         self.assertEqual((error["code"], error["execution_state"]), ("focus_lost", "started"))
 
+    def test_members_of_passed_on_clicks(self):
+        """The click a label passes on for page.click, and those Enter and Space make for page.key, have
+        the members Firefox's have (GAPS B521; the values are Firefox 162's, bridge case label-click)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            window.cancelSubmit = true;
+            window.clicks = [];
+            addEventListener('click', e => clicks.push([e.target.id, e.constructor.name, e.isTrusted, e.detail, e.pointerId, e.pointerType,
+              e.isPrimary, e.pressure, e.mozInputSource, [e.screenX, e.screenY, e.clientX, e.clientY, e.pageX, e.pageY]]));
+            scrollTo(0, 20);
+        }""", "listen")
+        clicks = lambda op: self.value(info, "() => clicks.splice(0)", op)["value"]
+        self.done(info, "page.click", "label", target={"selector": "#lab"})
+        first, passed = clicks("c1")
+        mouse = ["PointerEvent", True, 1, 0, "mouse", True, 0, 1]
+        self.assertEqual((first[:-1], passed[:-1]), (["lab", *mouse], ["cb", *mouse]))
+        # (a click's coordinates are whole pixels)
+        self.assertEqual(passed[-1][:4], [int(v) for v in first[-1][:4]])
+        self.assertTrue(all(passed[-1][2:]), passed)
+        self.assertEqual(passed[-1][5], passed[-1][3] + 20)
+        keyboard = ["PointerEvent", True, 0, -1, "", True, 0, 6]
+        for op, selector, key, hit in (("enter", "#q", "Enter", "go"), ("button", "#keep", "Enter", "keep"), ("space", "#keep", " ", "keep")):
+            self.done(info, "page.key", op, target={"selector": selector}, key=key)
+            (click,) = clicks("c" + op)
+            self.assertEqual(click[:-1], [hit, *keyboard], op)
+            self.assertEqual(click[-1][:4], [0, 0, 0, 0], op)
+
     def test_label_of_a_delegating_host(self):
         """A click on the label of a form-associated custom element whose shadow root delegates focus
         focuses inside it: page.click's (GAPS B464). The owner's does so in the copy, whose browser has
