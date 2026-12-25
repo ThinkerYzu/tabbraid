@@ -2107,6 +2107,8 @@ bench/bridge-cases/number-language.html
 bench/bridge-cases/number-language.html.headers
 bench/bridge-cases/other-loads-navigated.case.json
 bench/bridge-cases/other-loads-navigated.html
+bench/bridge-cases/own-window-open-loading.firefox.txt
+bench/bridge-cases/own-window-open-loading.html
 bench/bridge-cases/passive-listeners.html
 bench/bridge-cases/reaction-order.firefox.json
 bench/bridge-cases/reaction-order.html

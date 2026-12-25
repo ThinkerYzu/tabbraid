@@ -11536,7 +11536,7 @@
       if (href === null) return;
       const owner = isFrameWindow ? opts.frame || frameOwner() : null;
       if (owner) return runOwnJavascriptURL(owner, href, !!opts.started);
-      navigation.pending = { javascript: href };
+      navigation.pending = { javascript: href, link: !!opts.link };
       if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
       return;
     }
@@ -11587,7 +11587,7 @@
       input.unhandled.push("navigation " + url.href);
       return;
     }
-    navigation.pending = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse,
+    navigation.pending = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse, link: !!opts.link, form: !!opts.form,
       method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
       referrerPolicy: opts.referrerPolicy || "", user: !!opts.user || navigation.input > 0,
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}) };
@@ -11691,6 +11691,15 @@
     owner.mrt.frameSubmission(owner.el);
     owner.mrt.takeFrameTurn(owner.el);
     owner.mrt.stopFrameLoad(owner.el);
+  }
+  // Ends the navigation of the page's own window whose task has not come yet, for stop() and
+  // document.open (`opened`), unless it is one that Firefox has not started by then (GAPS B600): a
+  // clicked link and a history traversal start in a later task. A form and a reload do too, but
+  // stop() ends them.
+  function endPageNavigation(opened) {
+    const nav = navigation.pending;
+    if (!nav || nav.link || nav.traverse !== undefined || (opened && (nav.form || nav.reload))) return;
+    navigation.pending = null;
   }
   // Runs a javascript: URL in this frame's window, in a task, unless another navigation of the frame
   // starts before (prelude.js's frameTurn); a string is loaded as the frame's new document.
@@ -11898,11 +11907,6 @@
     } catch (e) {
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigateDone: /, "")]);
     }
-  }
-  // window.stop() cancels a navigation that has not started
-  if (navigable) {
-    const stop = global.stop;
-    define(global, "stop", function () { navigation.pending = null; if (typeof stop === "function") return stop.call(this); });
   }
   // ---- hyperlinks and form submission (HTMLAnchorElement's and HTMLFormElement's activation) ----
   const isHTMLElement = n => n && n.nodeType === 1 && n.namespaceURI === "http://www.w3.org/1999/xhtml";
@@ -15764,9 +15768,10 @@
   for (const m of ["blur", "print", "alert", "moveTo", "resizeTo"]) define(global, m, () => {});
   // stop() in a frame drops its navigation that has no document yet; a link clicked in the same task
   // starts later and loads (GAPS B507). A submission it loads no longer holds back its form's next
-  // one (B481).
+  // one (B481). In the page's own window it drops one whose task has not come yet.
   define(global, "stop", () => {
-    endFrameNavigation();
+    if (isFrameWindow) endFrameNavigation();
+    else endPageNavigation(false);
   });
   // window.status: Gecko keeps the string and shows nothing (nsGlobalWindowInner::SetStatus);
   // guardGlobal makes it an accessor over windowValues
@@ -19461,11 +19466,12 @@
     // (Document::Open, which fires no readystatechange)
     documentOpened(doc) {
       if (doc !== document) return;
-      // Document::Open's Stop also ends the frame's navigation, or its answer would replace what is
-      // written (B581). A form or a reload that has not started yet is none, and loads afterwards; so
+      // Document::Open's Stop also ends the window's navigation, or its answer would replace what is
+      // written (B581, B600). A form or a reload that has not started yet is none, and loads afterwards; so
       // does a clicked link, whose navigation starts in a task of its own.
       const waiting = navigation.pending;
-      if (!(waiting && (waiting.form || waiting.reload))) endFrameNavigation();
+      if (!isFrameWindow) endPageNavigation(true);
+      else if (!(waiting && (waiting.form || waiting.reload))) endFrameNavigation();
       stopParserBlock();
       // A document opened during its own load ends that load, without its load event (Document::Open's
       // Stop): what scripts inserted is dropped. (The embedder is told in a task: what is written and

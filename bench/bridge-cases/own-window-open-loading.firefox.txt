@@ -1,0 +1,77 @@
+== top
+location, write: stays, "written" complete
+location, stop: stays, "first" complete
+location, nothing: the next document loads
+replace, write: stays, "written" complete
+replace, stop: stays, "first" complete
+replace, nothing: the next document loads
+window.open _self, write: stays, "written" complete
+window.open _self, stop: stays, "first" complete
+window.open _self, nothing: the next document loads
+link, write: the next document loads
+link, stop: the next document loads
+link, nothing: the next document loads
+form, write: the next document loads
+form, stop: stays, "first" complete
+form, nothing: the next document loads
+form button, write: the next document loads
+form button, stop: stays, "first" complete
+form button, nothing: the next document loads
+reload, write: the next document loads
+reload, stop: stays, "first" complete
+reload, nothing: the next document loads
+back, write: the next document loads
+back, stop: the next document loads
+back, nothing: the next document loads
+javascript string, write: stays, "written" complete
+javascript string, stop: stays, "first" complete
+javascript string, nothing: the next document loads
+javascript void, write: stays, "written" complete
+javascript void, stop: stays, "first" complete
+javascript void, nothing: stays, "first ran" complete
+location, write without open: stays, "written" complete
+location, open only: stays, no body loading
+link, write without open: the next document loads
+link, open only: the next document loads
+write, location: the next document loads
+write, link: the next document loads
+while parsing: location, write: the next document loads
+while parsing: location, write without open: the next document loads
+done
+== frame
+location, write: stays, "written" complete
+location, stop: stays, "first" complete
+location, nothing: the next document loads
+replace, write: stays, "written" complete
+replace, stop: stays, "first" complete
+replace, nothing: the next document loads
+window.open _self, write: stays, "written" complete
+window.open _self, stop: stays, "first" complete
+window.open _self, nothing: the next document loads
+link, write: the next document loads
+link, stop: the next document loads
+link, nothing: the next document loads
+form, write: the next document loads
+form, stop: stays, "first" complete
+form, nothing: the next document loads
+form button, write: the next document loads
+form button, stop: stays, "first" complete
+form button, nothing: the next document loads
+reload, write: the next document loads
+reload, stop: stays, "first" complete
+reload, nothing: the next document loads
+javascript string, write: stays, "written" complete
+javascript string, stop: stays, "first" complete
+javascript string, nothing: the next document loads
+javascript void, write: stays, "written" complete
+javascript void, stop: stays, "first" complete
+javascript void, nothing: stays, "first ran" complete
+location, write without open: stays, "written" complete
+location, open only: stays, no body loading
+link, write without open: the next document loads
+link, open only: the next document loads
+write, location: the next document loads
+write, link: the next document loads
+while parsing: location, write: the next document loads
+while parsing: location, write without open: the next document loads
+done

@@ -1030,27 +1030,50 @@ class Headless(Service):
         whose log in Firefox is beside it)"""
         self.check_page_log("frame-open-loading")
 
-    def check_page_log(self, case):
-        """The log of bridge-cases/<case>.html, once it ends with "done", is Firefox's"""
+    def test_document_open_ends_the_navigation_of_its_own_window(self):
+        """document.open, write and stop() in a page that has just started to navigate itself: which navigations
+        still load (bridge-cases/own-window-open-loading.html, whose log in Firefox is beside it)"""
+        self.check_page_log("own-window-open-loading", part="top")
+
+    def check_page_log(self, case, part=None):
+        """The log of bridge-cases/<case>.html, once it ends with "done", is Firefox's. `part`: the page is opened
+        with that query and has only this part of Firefox's log, below the line "== <part>". It may load itself
+        again and again, so each look is at the document there is then."""
         bench = Path(__file__).resolve().parent
         ports = []
         for _ in range(2):
             server = subprocess.Popen([sys.executable, str(bench / "ws_echo.py"), "0"], stdout=subprocess.PIPE, text=True)
             self.addCleanup(lambda s=server: (s.kill(), s.wait(), s.stdout.close()))
             ports.append(int(server.stdout.readline().split()[1]))
-        self.start(f"http://localhost:{ports[0]}/doc/{case}.html?ws2={ports[1]}")
+        self.start(f"http://localhost:{ports[0]}/doc/{case}.html?{part or f'ws2={ports[1]}'}")
 
         async def flow():
             async with self.client() as client:
                 rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
                 doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
                 end = time.monotonic() + 60
+                if part:
+                    log = []
+                    while time.monotonic() < end:
+                        await asyncio.sleep(0.5)
+                        try:
+                            rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                            doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+                            log = await self.value_of(client, rid, doc, "() => window.__log || JSON.parse(sessionStorage.getItem('state') || '{}').log || []")
+                        except (AssertionError, LookupError):  # (between two documents)
+                            continue
+                        if log[-1:] == ["done"]:
+                            break
+                    return log
                 while (log := await self.value_of(client, rid, doc, "() => window.__log"))[-1:] != ["done"] and time.monotonic() < end:
                     await asyncio.sleep(0.5)
                 return log
         self.maxDiff = None
         log = asyncio.run(asyncio.wait_for(flow(), 90))
-        self.assertEqual("\n".join(log), (bench / "bridge-cases" / f"{case}.firefox.txt").read_text().rstrip("\n"))
+        expected = (bench / "bridge-cases" / f"{case}.firefox.txt").read_text()
+        if part:
+            expected = expected.split(f"== {part}\n")[1].split("\n== ")[0]
+        self.assertEqual("\n".join(log), expected.rstrip("\n"))
 
     def test_frame_keeps_its_document_until_the_next_one_comes(self):
         """A frame with a document of another site keeps it while its next one, of any site, is fetched; a
