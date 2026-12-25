@@ -1,0 +1,11 @@
+<!doctype html>
+<title>from</title>
+<!-- the page that controls-restore-referrer.html comes from: it goes on to the URL in its fragment,
+     and tells it its whole URL if its query is "unsafe" -->
+<script>addEventListener("load", () => setTimeout(() => {
+  const a = document.body.appendChild(document.createElement("a"));
+  if (location.search === "?unsafe") a.referrerPolicy = "unsafe-url";
+  a.href = decodeURIComponent(location.hash.slice(1));
+  a.click();
+}, 50));</script>
+<body></body>

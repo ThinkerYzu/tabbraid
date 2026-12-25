@@ -1363,11 +1363,12 @@ def same_origin(a, b):
     return document_global(a, [])[0] == document_global(b, [])[0]
 
 
-def left_entries(kept, history, page_url, document):
+def left_entries(kept, history, page_url, document, referrer):
     """What the driver keeps of the tab's history entries as a page is left (GAPS B579): index ->
-    {url, document, state, scroll}.
+    {url, document, referrer, state, scroll}.
 
-    `history` is the page's own account (bridge.js startNavigation), `document` its Runtime's. The page
+    `history` is the page's own account (bridge.js startNavigation), `document` and `referrer` its
+    Runtime's: all entries of a document have the referrer it was loaded with, as in Firefox. The page
     speaks only for its own entries, which must have its origin; what the others had is in `kept`, from
     when their documents were left."""
     out = {}
@@ -1375,7 +1376,7 @@ def left_entries(kept, history, page_url, document):
     for i, url in enumerate(history.get("entries") or []):
         if of("own", i) == [True]:
             if same_origin(url, page_url):
-                out[i] = {"url": url, "document": document, "state": (of("states", i) or [None])[0], "scroll": (of("scrolls", i) or [None])[0]}
+                out[i] = {"url": url, "document": document, "referrer": referrer, "state": (of("states", i) or [None])[0], "scroll": (of("scrolls", i) or [None])[0]}
         elif i in kept and kept[i]["url"] == url:
             out[i] = kept[i]
     return out
@@ -1392,6 +1393,13 @@ def returned_entries(kept, entries, index, dest):
     own = [i in kept and kept[i]["document"] == entry["document"] for i in range(len(entries))]
     return entry["document"], {"own": own, "states": [kept[i]["state"] if o else None for i, o in enumerate(own)],
                                "scrolls": [kept[i]["scroll"] if o else None for i, o in enumerate(own)]}
+
+
+def returned_referrer(kept, entries, index):
+    """The document.referrer of the page last shown at the history entry `index`, which a reload or a
+    traversal sends and shows again, as Gecko's session history entry keeps its referrer info."""
+    entry = kept.get(index)
+    return entry["referrer"] if entry and entry["url"] == entries[index] else ""
 
 
 def posted_answer(ok, url):
@@ -2415,6 +2423,7 @@ class Runtime:
         # which of the tab's documents it is, for the page: a reload or a Back loads the same one again
         # (left_entries)
         self.document = 0
+        self.referrer = ""          # the page's document.referrer, for its history entries (left_entries)
         self.asked_at = 0.0         # when its document was asked for (time.time(); a navigation's)
         # the control states kept for the frames its document opens in runtimes of their own, by the
         # id each frame had when its page was left (Frames.kept_frames)
@@ -3314,7 +3323,8 @@ class Frames:
         def entry(rt):
             e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
-                 "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time, "posted": rt.posted}
+                 "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time, "posted": rt.posted,
+                 "referrer": rt.referrer}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
                 e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store,
@@ -5242,14 +5252,11 @@ def run(name, url, app=None):
         # ---- navigation in the HTTP viewer (DESIGN "Top-level navigation in the HTTP viewer") ----
         navigations = []        # each navigation's outcome, for the report
         tab_session = {}        # origin -> the sessionStorage items the tab's last document of it left
-        # a document URL of the tab's history -> the referrer its load sent: a traversal back to it
-        # sends that one again, as Gecko's session history entry keeps its referrer info
-        entry_referrer = {}
         # a history entry's index -> (its URL, the states its document's form controls had when it was
         # left (kept_controls), those of its frames of other sites (Frames.kept_frames)), given back
         # when a reload or a traversal loads that URL there again
         entry_controls = {}
-        # a history entry's index -> its document, history.state and scroll offsets (left_entries)
+        # a history entry's index -> its document, referrer, history.state and scroll offsets (left_entries)
         entry_states = {}
         page.url = document_url(doc["ok"]["url"], final)
         page.no_store = no_store(doc["ok"].get("headers"))
@@ -5257,6 +5264,9 @@ def run(name, url, app=None):
         entry_posted = {}
         saved_posted = CHECKPOINT_MANIFEST["page"].get("posted") if CHECKPOINT_MANIFEST is not None else None
         page.posted = tuple(saved_posted) if saved_posted else posted_answer(doc["ok"], page.url)
+        page.referrer = (page.navigation or {}).get("referrer") or ""
+        if CHECKPOINT_MANIFEST is not None:
+            page.referrer = CHECKPOINT_MANIFEST["page"].get("referrer") or ""
 
         def load_destination(rt, req, new_api, n):
             """The destination of runtime `rt`'s navigation `req`, fetched through `new_api` (a set of
@@ -5282,7 +5292,7 @@ def run(name, url, app=None):
                 # UTF-8 document at the old document's URL, with no fetch
                 raw = req["document"].encode("utf-8", "surrogatepass").decode("utf-8", "replace").encode("utf-8")
                 got = {"url": url, "status": 200, "headers": [["content-type", "text/html;charset=utf-8"]],
-                       "body": raw.decode("utf-8"), "raw": raw, "referrer": entry_referrer.get(rt.url, "")}
+                       "body": raw.decode("utf-8"), "raw": raw, "referrer": rt.referrer}
                 return start_destination(rt, req, new_api, n, got, entries, index, kind, inherit=True)
             fetch_req = {"op": "fetch", "navigate": True, "url": url, "method": req.get("method") or "GET",
                          "headers": [["content-type", req["contentType"]]] if req.get("contentType") else [],
@@ -5292,8 +5302,11 @@ def run(name, url, app=None):
             if rt.doc:
                 fetch_req["doc"] = rt.doc
             answer = None
+            if req.get("traverse") is not None or req.get("reload"):
+                # (what is kept has been through the first load's policy already)
+                referrer = returned_referrer(entry_states, entries, index)
+                fetch_req.update(referrer=referrer, referrerPolicy="unsafe-url" if referrer else "no-referrer", metaReferrer="")
             if req.get("traverse") is not None:
-                fetch_req.update(referrer=entry_referrer.get(url, ""), referrerPolicy="", metaReferrer="")
                 answer = entry_posted.get(index)
                 if answer:
                     fetch_req["postedAnswer"] = answer
@@ -5374,8 +5387,8 @@ def run(name, url, app=None):
             new.no_store = no_store(got.get("headers"))
             new.posted = posted_answer(got, dest)
             new.document = n if document is None else document
-            entry_referrer[dest] = got.get("referrer") or ""
-            new.navigation = {"referrer": got.get("referrer") or "", "history": {"entries": entries, "index": index, **returned}, "type": kind,
+            new.referrer = got.get("referrer") or ""
+            new.navigation = {"referrer": new.referrer, "history": {"entries": entries, "index": index, **returned}, "type": kind,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
             # (a redirect can lead to another origin than the one the states are from)
             if controls and same_origin(kept_url, dest):
@@ -5429,7 +5442,7 @@ def run(name, url, app=None):
             for i, entry_url in enumerate(hist.get("entries") or []):
                 if i == leaving or own_entries[i:i + 1] == [True]:
                     entry_posted[i] = answer_at(rt.posted, entry_url)
-            states = left_entries(entry_states, hist, rt.url, rt.document)
+            states = left_entries(entry_states, hist, rt.url, rt.document, rt.referrer)
             entry_states.clear()
             entry_states.update(states)
             record = {"from": current, "url": req["url"], "method": req.get("method") or "GET",
@@ -5579,7 +5592,7 @@ def run(name, url, app=None):
             """page.clear_history: what this driver keeps of the tab's earlier documents. The page's
             runtime forgets its own first, so a navigation it starts later brings none of it back."""
             tab_session.clear()
-            entry_referrer.clear()
+            page.referrer = ""
             entry_controls.clear()
             entry_states.clear()
             entry_posted.clear()

@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-referrer</title>
+<!-- Task 3e8c323c: the page's document.referrer over Back, Forward and reloads, at URLs that pushState,
+     replaceState or a fragment gave, and at one URL reached from two pages. Each step moves once; the
+     next one runs 50 ms after the load or popstate that this makes. Its driver is that of
+     controls-restore-native.html (test_runtime_control.py Injected.test_referrer_restored). -->
+<script>
+// (no back-forward cache: every return to another document loads it)
+addEventListener("unload", () => {});
+const lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+const log = s => { lines.push(s); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+const short = url => url.replace("localhost:@PAGE_PORT@", "page").replace("localhost:@OTHER_PORT@", "other").replace(/#.*/, "").replace("controls-restore-", "");
+const here = query => location.href.replace(/[?#].*/, "") + query;
+const go = url => { location.href = url; };
+const away = () => go("controls-restore-away.html");
+const from = (port, name, query) => go(`http://localhost:${port}/controls-restore-referrer-from.html?${name}#${encodeURIComponent(here(query))}`);
+const steps = [
+  ["a link", () => from("@PAGE_PORT@", "a", "?plain")],
+  ["away and Back", away],
+  ["reload", () => location.reload()],
+  ["pushState, away and Back", () => { history.pushState(1, "", "?pushed"); away(); }],
+  ["away and Back again", away],
+  ["reload there", () => location.reload()],
+  ["Back to the entry before pushState", () => history.back()],
+  ["away and Back there", away],
+  ["another page", () => from("@PAGE_PORT@", "b", "?second")],
+  ["replaceState, away and Back", () => { history.replaceState(1, "", "?replaced"); away(); }],
+  ["replaceState and reload", () => { history.replaceState(1, "", "?replaced2"); location.reload(); }],
+  ["pushState twice, away and Back", () => { history.pushState(2, "", "?two"); history.pushState(3, "", "?three"); away(); }],
+  ["pushState with the same URL, away and Back", () => { history.pushState(4, ""); away(); }],
+  ["a page of another origin", () => from("@OTHER_PORT@", "c", "?other")],
+  ["pushState, away and Back", () => { history.pushState(1, "", "?otherPushed"); away(); }],
+  ["one of another origin that tells its whole URL", () => from("@OTHER_PORT@", "unsafe", "?whole")],
+  ["pushState, away and Back", () => { history.pushState(1, "", "?wholePushed"); away(); }],
+  ["reload there", () => location.reload()],
+  ["one URL from two pages: the first", () => go("?same")],
+  ["a page between", () => go("?between")],
+  ["the second", () => go("?same")],
+  ["Back to the first", () => history.go(-2)],
+  ["pushState to a URL that another entry has", () => { history.pushState(1, "", "?plain"); away(); }],
+  ["Back by two, to the page before", () => history.go(-2)],
+  ["a link without a referrer", () => {
+    const a = document.body.appendChild(document.createElement("a"));
+    a.rel = "noreferrer";
+    a.href = "?none";
+    a.click();
+  }],
+  ["pushState, away and Back", () => { history.pushState(1, "", "?nonePushed"); away(); }],
+  ["a page, and a fragment there", () => go("?fragment")],
+  ["the fragment, away and Back", () => { location.hash = "f"; setTimeout(away, 50); }],
+  ["reload there", () => location.reload()],
+  ["Back to before the fragment", () => history.back()],
+  ["away and Back there", away],
+];
+const arrived = what => {
+  const step = Number(sessionStorage.getItem("step") || 0);
+  log(`${what}: ${location.search}${location.hash} from ${short(document.referrer) || "nothing"}`);
+  setTimeout(() => {
+    if (step === steps.length) { window.__log = lines; return; }
+    sessionStorage.setItem("step", step + 1);
+    log(`-- ${steps[step][0]}`);
+    steps[step][1]();
+  }, 50);
+};
+let loaded = false;
+addEventListener("popstate", () => { if (loaded && !location.hash) arrived("popstate"); });
+addEventListener("load", () => { loaded = true; arrived("load"); });
+</script>
+<body></body>

@@ -2492,6 +2492,11 @@ class Injected(Actions):
         pushState or replaceState got (GAPS B580)."""
         self.assertEqual(self.restored_log("controls-restore-state-changed.html"), firefox_log("controls-restore-state-changed"))
 
+    def test_referrer_restored(self):
+        """The page has the document.referrer it had after a Back or a reload, also at a URL that pushState or
+        replaceState gave, and at one URL reached from two pages (task 3e8c323c)."""
+        self.assertEqual(self.restored_log("controls-restore-referrer.html"), firefox_log("controls-restore-referrer"))
+
     UNLOADING = """<!doctype html><title>unloading</title><input id=t value=d><script>
 window.ran = [];
 addEventListener("pagehide", () => { ran.push("pagehide"); t.value += " pagehide"; });
@@ -3553,7 +3558,7 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         self.assertEqual(self.value(info, left, "later")["value"][:2], [2, 0])
         info = self.navigate(info, "nav-5", "back")
         self.assertTrue(info["url"].endswith("/framed.html"))
-        self.assertEqual(self.value(info, "() => [history.length, sessionStorage.length]", "back-there")["value"], [2, 0])
+        self.assertEqual(self.value(info, "() => [history.length, sessionStorage.length, document.referrer]", "back-there")["value"], [2, 0, ""])
         self.assertEqual(self.value(info, self.STORED, "stored-3")["value"], stored)
 
     def test_clear_history_closes_windows(self):

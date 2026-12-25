@@ -24,9 +24,7 @@ addEventListener("load", () => setTimeout(() => {
     return;
   }
   const short = url => url.replace(/^.*\/controls-restore-/, "");
-  // (the referrer only of an answer: after Back TabBraid has none for a URL pushState gave)
-  const from = document.title === "GET" ? "" : `, from ${short(document.referrer)}`;
-  lines.push(`${way} ${turn}: ${short(location.href)}${from}, ${document.title}, ${t.value}, frame ${document.querySelector("iframe").contentDocument.title.split(" ")[0]}`);
+  lines.push(`${way} ${turn}: ${short(location.href)}, from ${short(document.referrer)}, ${document.title}, ${t.value}, frame ${document.querySelector("iframe").contentDocument.title.split(" ")[0]}`);
   sessionStorage.setItem("lines", JSON.stringify(lines));
   t.value = `set ${turn}`;
   if (turn === 1 && way === "pushed") history.pushState(null, "", "?pushedOn");

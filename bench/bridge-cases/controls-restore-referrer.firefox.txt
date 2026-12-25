@@ -1,0 +1,63 @@
+load:  from nothing
+-- a link
+load: ?plain from http://page/referrer-from.html?a
+-- away and Back
+load: ?plain from http://page/referrer-from.html?a
+-- reload
+load: ?plain from http://page/referrer-from.html?a
+-- pushState, away and Back
+load: ?pushed from http://page/referrer-from.html?a
+-- away and Back again
+load: ?pushed from http://page/referrer-from.html?a
+-- reload there
+load: ?pushed from http://page/referrer-from.html?a
+-- Back to the entry before pushState
+popstate: ?plain from http://page/referrer-from.html?a
+-- away and Back there
+load: ?plain from http://page/referrer-from.html?a
+-- another page
+load: ?second from http://page/referrer-from.html?b
+-- replaceState, away and Back
+load: ?replaced from http://page/referrer-from.html?b
+-- replaceState and reload
+load: ?replaced2 from http://page/referrer-from.html?b
+-- pushState twice, away and Back
+load: ?three from http://page/referrer-from.html?b
+-- pushState with the same URL, away and Back
+load: ?three from http://page/referrer-from.html?b
+-- a page of another origin
+load: ?other from http://other/
+-- pushState, away and Back
+load: ?otherPushed from http://other/
+-- one of another origin that tells its whole URL
+load: ?whole from http://other/referrer-from.html?unsafe
+-- pushState, away and Back
+load: ?wholePushed from http://other/referrer-from.html?unsafe
+-- reload there
+load: ?wholePushed from http://other/referrer-from.html?unsafe
+-- one URL from two pages: the first
+load: ?same from http://page/referrer.html?wholePushed
+-- a page between
+load: ?between from http://page/referrer.html?same
+-- the second
+load: ?same from http://page/referrer.html?between
+-- Back to the first
+load: ?same from http://page/referrer.html?wholePushed
+-- pushState to a URL that another entry has
+load: ?plain from http://page/referrer.html?wholePushed
+-- Back by two, to the page before
+load: ?wholePushed from http://other/referrer-from.html?unsafe
+-- a link without a referrer
+load: ?none from nothing
+-- pushState, away and Back
+load: ?nonePushed from nothing
+-- a page, and a fragment there
+load: ?fragment from http://page/referrer.html?nonePushed
+-- the fragment, away and Back
+load: ?fragment#f from http://page/referrer.html?nonePushed
+-- reload there
+load: ?fragment#f from http://page/referrer.html?nonePushed
+-- Back to before the fragment
+popstate: ?fragment from http://page/referrer.html?nonePushed
+-- away and Back there
+load: ?fragment from http://page/referrer.html?nonePushed
