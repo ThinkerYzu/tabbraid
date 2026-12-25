@@ -1,0 +1,3 @@
+{
+  "about": "document.startViewTransition without what is drawn (GAPS B588): the interfaces, the arguments, when the update callback runs, the order in which the three promises settle, skipping, errors, types, frames, and script animations on the pseudo-elements"
+}

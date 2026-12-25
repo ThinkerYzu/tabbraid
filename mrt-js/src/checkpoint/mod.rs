@@ -611,6 +611,25 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js customStates", "objects"),
     ("bridge.js shared.customStates", "objects"),
     ("bridge.js internalsBox", "rebuild"),
+    // (task 49a34) a Highlight's ranges (a Set), priority and type; a document's HighlightRegistry
+    // ([SameObject]), by document, and its document and highlights (a Map)
+    ("bridge.js highlightStates", "objects"),
+    ("bridge.js highlightRegistries", "nodes"),
+    ("bridge.js highlightRegistryStates", "objects"),
+    ("bridge.js highlightBox", "rebuild"),
+    // (task 49a34) a ViewTransition's phase, promises with their resolving functions, and types; a
+    // page with an active one, or with an update callback still to call, is refused: hiding the page
+    // skips its transition, so only a save at another time finds one. Each window's entry in the
+    // refresh tick is made again with the interfaces.
+    ("bridge.js viewTransitionStates", "objects"),
+    ("bridge.js viewTransitionTypeSets", "objects"),
+    ("bridge.js viewTransition.active", "busy:active view transition"),
+    ("bridge.js viewTransition.callbacks", "busy:active view transition"),
+    ("bridge.js viewTransitionBox", "rebuild"),
+    ("prelude.js viewTransitions.docs", "rebuild"),
+    ("prelude.js viewTransitions.suppressed", "busy:active view transition"),
+    ("bridge.js shared.viewTransitions.docs", "rebuild"),
+    ("bridge.js shared.viewTransitions.suppressed", "busy:active view transition"),
     // (a form's elements list's RadioNodeLists by name, made again with the list by its getter; a
     // page that holds one is refused, as an unkeyed query list)
     ("bridge.js formRadioLists", "rebuild"),
@@ -940,6 +959,12 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     // (task fddfa) their state is in bridge.js's internalsStates and customStates
     ("ElementInternals", "save"),
     ("CustomStateSet", "save"),
+    // (task 49a34) their state is in bridge.js's highlightStates, highlightRegistryStates,
+    // viewTransitionStates and viewTransitionTypeSets
+    ("Highlight", "save"),
+    ("HighlightRegistry", "save"),
+    ("ViewTransition", "save"),
+    ("ViewTransitionTypeSet", "save"),
     ("TextEncoder", "save"),
     ("TextDecoder", "save"),
     ("CountQueuingStrategy", "save"),

@@ -1,0 +1,146 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>view-transition-api</title>
+<!-- B588 (task 49a34): document.startViewTransition, ViewTransition and its types. Logged lines are compared with
+     Firefox; the page turns the default animations off, which the runtime does not run. -->
+<style>::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none; }</style>
+<p id="p">before</p><iframe id="frame" srcdoc="<style>::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none }</style><p>x</p>"></iframe>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const show = v => v === undefined ? "undefined" : v instanceof Error || v instanceof DOMException ? `${v.name}: ${v.message}` : typeof v === "object" && v !== null ? Object.prototype.toString.call(v) : String(v);
+const attempt = (label, f) => { let r; try { r = show(f()); } catch (e) { r = "threw " + show(e); } log(`${label}: ${r}`); };
+// a transition's steps, in their order, on one line
+const follow = (t, steps) => {
+  for (const name of ["updateCallbackDone", "ready", "finished"]) t[name].then(v => steps.push(`${name} ${show(v)}`), e => steps.push(`${name} rejected ${show(e)}`));
+};
+const done = t => Promise.allSettled([t.updateCallbackDone, t.ready, t.finished]);
+const frame = () => new Promise(r => requestAnimationFrame(r)), task = (ms = 0) => new Promise(r => setTimeout(r, ms));
+addEventListener("unhandledrejection", e => { e.preventDefault(); unhandled.push(show(e.reason)); });
+let unhandled = [];
+
+for (const name of ["ViewTransition", "ViewTransitionTypeSet"]) {
+  const C = window[name];
+  log(`${name} ${typeof C} length ${C.length} ${String(C).replace(/\s+/g, " ")}`);
+  for (const key of Reflect.ownKeys(C.prototype)) {
+    const d = Object.getOwnPropertyDescriptor(C.prototype, key), f = d.value || d.get;
+    log(`  ${String(key)} ${d.enumerable} ${d.configurable} ${d.writable} ${typeof f} ${typeof f === "function" ? f.name + " " + f.length : f}`);
+  }
+  attempt(`new ${name}`, () => new C());
+}
+for (const key of ["startViewTransition", "activeViewTransition"]) {
+  const d = Object.getOwnPropertyDescriptor(Document.prototype, key), f = d.value || d.get;
+  log(`Document ${key} ${d.enumerable} ${d.configurable} ${f.name} ${f.length} ${typeof d.set}`);
+}
+
+const scenario = async (name, f) => {
+  const steps = [];
+  unhandled = [];
+  try { await f(steps); } catch (e) { steps.push("failed " + show(e)); }
+  await task(20);
+  log(`${name}: ${steps.join(", ")}${unhandled.length ? ` | unhandled ${unhandled.join(", ")}` : ""} | active ${document.activeViewTransition}`);
+};
+addEventListener("load", async () => {
+  await task(100);
+  attempt("argument 1", () => { const t = document.startViewTransition(1); t.skipTransition(); t.ready.catch(() => {}); return t; });
+  attempt("argument 'x'", () => { const t = document.startViewTransition("x"); t.skipTransition(); t.ready.catch(() => {}); return t; });
+  for (const [label, v] of [["update 1", { update: 1 }], ["update {}", { update: {} }], ["update null", { update: null }], ["types null", { types: null }], ["types 1", { types: 1 }], ["types 'ab'", { types: "ab" }], ["types [1, 'a', 'a']", { types: [1, "a", "a"] }], ["null", null], ["undefined", undefined]]) {
+    attempt(label, () => { const t = document.startViewTransition(v); t.skipTransition(); t.ready.catch(() => {}); return `${show(t)} [${[...t.types]}]`; });
+  }
+  attempt("on {}", () => Document.prototype.startViewTransition.call({}));
+  await task(50);
+  await scenario("order", async s => {
+    const t = document.startViewTransition(() => { s.push("callback"); document.getElementById("p").textContent = "after"; return "value"; });
+    s.push(`active ${document.activeViewTransition === t}`, `same promise ${t.ready === t.ready}`);
+    follow(t, s);
+    queueMicrotask(() => s.push("microtask"));
+    requestAnimationFrame(() => { s.push("frame"); });
+    await done(t);
+  });
+  await scenario("no callback", async s => { const t = document.startViewTransition(); follow(t, s); await done(t); });
+  await scenario("update member", async s => { const t = document.startViewTransition({ update() { s.push(`callback this ${show(this)} ${arguments.length}`); } }); follow(t, s); await done(t); });
+  await scenario("callback's promise waited for", async s => {
+    const t = document.startViewTransition(async () => { s.push("callback"); await task(60); s.push("callback ends"); });
+    follow(t, s); await done(t);
+  });
+  await scenario("no frame while the callback waits", async s => {
+    const t = document.startViewTransition(async () => { requestAnimationFrame(() => s.push("frame")); await task(80); s.push("callback ends"); });
+    follow(t, s); await done(t); await frame();
+  });
+  await scenario("callback throws", async s => { const t = document.startViewTransition(() => { throw new RangeError("mine"); }); follow(t, s); await done(t); });
+  await scenario("callback rejects", async s => { const t = document.startViewTransition(() => Promise.reject(7)); follow(t, s); await done(t); });
+  await scenario("callback throws, only finished handled", async s => { const t = document.startViewTransition(() => { throw new RangeError("mine"); }); await t.finished.catch(() => {}); });
+  await scenario("callback throws, nothing read", async s => { document.startViewTransition(() => { throw new RangeError("mine"); }); await task(100); });
+  await scenario("skip at once", async s => {
+    const t = document.startViewTransition(() => { s.push("callback"); });
+    t.skipTransition(); s.push(`active ${document.activeViewTransition}`); follow(t, s); await done(t); t.skipTransition();
+  });
+  await scenario("skip at once, ready not handled", async s => { const t = document.startViewTransition(() => {}); t.skipTransition(); await t.finished; });
+  await scenario("skip at once, callback throws", async s => { const t = document.startViewTransition(() => { throw new RangeError("mine"); }); t.skipTransition(); follow(t, s); await done(t); });
+  await scenario("skip in the callback", async s => { const t = document.startViewTransition(() => { s.push("callback"); t.skipTransition(); }); follow(t, s); await done(t); });
+  await scenario("skip while the callback waits", async s => {
+    const t = document.startViewTransition(async () => { await task(60); s.push("callback ends"); });
+    follow(t, s); await task(40); t.skipTransition(); s.push("skipped"); await done(t);
+  });
+  await scenario("skip once ready", async s => { const t = document.startViewTransition(() => {}); follow(t, s); await t.ready; t.skipTransition(); s.push("skipped"); await done(t); });
+  await scenario("skip once finished", async s => { const t = document.startViewTransition(() => {}); await t.finished; t.skipTransition(); follow(t, s); await done(t); });
+  await scenario("a second one skips the first", async s => {
+    const t = document.startViewTransition(() => { s.push("callback 1"); }), one = [];
+    const u = document.startViewTransition(() => { s.push("callback 2"); });
+    follow(t, one); follow(u, s); s.push(`active ${document.activeViewTransition === u}`);
+    await done(t); await done(u); s.push(`first: ${one.join(", ")}`);
+  });
+  await scenario("one in the callback of another", async s => {
+    let u;
+    const t = document.startViewTransition(() => { s.push("callback 1"); u = document.startViewTransition(() => { s.push("callback 2"); }); follow(u, s); });
+    t.ready.catch(e => s.push(`first ready rejected ${show(e)}`)); await done(t); await done(u);
+  });
+  await scenario("types", async s => {
+    const t = document.startViewTransition({ types: ["one", "two"] }), types = t.types;
+    s.push(`same ${t.types === types}`, `size ${types.size}`, `add ${types.add("three") === types}`, `has ${types.has("one")}`, `delete ${types.delete("one")} ${types.delete("one")}`, `[${[...types]}]`);
+    types.forEach((v, k, all) => s.push(`${v}${k}${all === types}`));
+    s.push(`entries ${JSON.stringify([...types.entries()])}`, `clear ${types.clear()} ${types.size}`, `keys is values ${types.keys === types.values}`);
+    for (const m of ["add", "has", "delete", "forEach"]) try { types[m](); } catch (e) { s.push(show(e)); }
+    await done(t);
+  });
+  await scenario("an animation on a pseudo-element", async s => {
+    const t = document.startViewTransition(() => {}); follow(t, s);
+    await t.ready;
+    const a = document.documentElement.animate({ opacity: [0, 1] }, { duration: 200, pseudoElement: "::view-transition-new(root)" });
+    a.finished.then(() => s.push("animation finished"));
+    a.onfinish = () => s.push("finish event");
+    await done(t);
+  });
+  await scenario("an animation that is paused, then canceled", async s => {
+    const t = document.startViewTransition(() => {}); follow(t, s);
+    await t.ready;
+    const a = document.documentElement.animate({ opacity: [0, 1] }, { duration: 50, pseudoElement: "::view-transition-group(root)" });
+    a.pause(); await task(150); s.push("still paused"); a.cancel(); a.finished.catch(() => {});
+    await done(t);
+  });
+  await scenario("animations left after it", async s => {
+    const t = document.startViewTransition(() => {}); await t.ready;
+    document.documentElement.animate({ opacity: [0, 0] }, { duration: 0, fill: "forwards", pseudoElement: "::view-transition-group(root)" });
+    await t.finished; s.push(`${document.getAnimations().length}`);
+  });
+  await scenario("an animation on another element", async s => {
+    const t = document.startViewTransition(() => {}); follow(t, s); await t.ready;
+    const a = document.getElementById("p").animate({ opacity: [0, 1] }, { duration: 300 }); await t.finished; s.push(a.playState); a.cancel(); a.finished.catch(() => {});
+  });
+  await scenario("in a frame", async s => {
+    const d = document.getElementById("frame").contentDocument;
+    const u = d.startViewTransition(() => { s.push("frame's callback"); }), t = document.startViewTransition(() => { s.push("callback"); });
+    s.push(`own ${u instanceof d.defaultView.ViewTransition} ${u instanceof ViewTransition} ${d.activeViewTransition === u}`);
+    await done(t); await done(u); const r = await done(u); s.push(r.map(x => x.status).join());
+  });
+  await scenario("the frame's method on this document", async s => {
+    const t = document.getElementById("frame").contentDocument.startViewTransition.call(document, () => { s.push("callback"); });
+    s.push(`${t instanceof ViewTransition} ${document.activeViewTransition === t}`); await done(t);
+  });
+  await scenario("a document without a window", async s => {
+    const d = document.implementation.createHTMLDocument(""); s.push(`active ${d.activeViewTransition}`);
+    const t = d.startViewTransition(() => { s.push("callback"); }); s.push(`active ${d.activeViewTransition === t}`); follow(t, s); await Promise.race([done(t), task(300)]);
+  });
+  log("end");
+});
+</script>

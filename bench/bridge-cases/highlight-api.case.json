@@ -1,0 +1,3 @@
+{
+  "about": "The CSS Custom Highlight API's objects (GAPS B588): Highlight as a set of ranges with a priority and a type, CSS.highlights as a map, their members, errors and iterators, and the arguments of highlightsFromPoint"
+}

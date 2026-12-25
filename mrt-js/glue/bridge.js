@@ -14993,6 +14993,450 @@
     return __mrtStyle(9, String(property), "", "", false) === "1";
   });
 
+  // ---- the CSS Custom Highlight API (Gecko's dom/base/Highlight.cpp and HighlightRegistry.cpp; GAPS B588) ----
+  //
+  // A Highlight is a set of the page's ranges with a priority and a type; a document's registry, which
+  // CSS.highlights gives, maps names to them. Nothing draws a highlight: getComputedStyle has its
+  // style, and highlightsFromPoint its place.
+  // (The tables are at this file's top level, where a checkpoint's walk of the runtime's state finds
+  // them, as the font sets' are.)
+  const highlightStates = new WeakMap();
+  const highlightRegistries = new WeakMap();
+  const highlightRegistryStates = new WeakMap();
+  // The methods of the sets and maps behind a setlike or maplike, taken before any page script runs:
+  // Gecko's are the engine's own, whatever a page puts on Set.prototype or Map.prototype
+  const backing = isWorker ? null : (() => {
+    const take = (proto, names) => {
+      const taken = { __proto__: null };
+      for (const name of names) taken[name] = Function.prototype.call.bind(proto[name]);
+      taken.size = Function.prototype.call.bind(objectGetOwnPropertyDescriptor(proto, "size").get);
+      return taken;
+    };
+    return { __proto__: null, set: take(Set.prototype, ["add", "clear", "delete", "entries", "forEach", "has", "values"]),
+      map: take(Map.prototype, ["clear", "delete", "entries", "forEach", "get", "has", "keys", "set", "values"]) };
+  })();
+  // An argument that is an object of interface `iface`, in the words of Gecko's bindings
+  const interfaceArgument = (v, iface, label) => {
+    if (v === null || (typeof v !== "object" && typeof v !== "function")) throw new TypeError(`${label} is not an object.`);
+    if (!implementsInterface(v, iface)) throw new TypeError(`${label} does not implement interface ${iface}.`);
+    return v;
+  };
+  // Puts an interface's members on its prototype, in the order of the object literals in `parts`, then
+  // its constructor, tag and default iterator (the member `iterated`), as Gecko's bindings do
+  const defineInterface = (C, name, parts, iterated) => {
+    const proto = C.prototype;
+    delete proto.constructor;
+    for (const part of parts) {
+      for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors(part))) defineOwn(proto, key, { ...desc, enumerable: true });
+    }
+    defineOwn(proto, "constructor", { value: C, writable: true, configurable: true });
+    defineOwn(proto, Symbol.toStringTag, { value: name, configurable: true });
+    if (iterated) defineOwn(proto, Symbol.iterator, { value: proto[iterated], writable: true, configurable: true });
+    defineOwn(C, "prototype", { writable: false });
+    define(global, name, C);
+  };
+  // forEach of a setlike or maplike: `each` goes over the backing collection as it changes
+  const forEachMember = (name, each, collection, self, callback, thisArg) => {
+    if (callback === null || (typeof callback !== "object" && typeof callback !== "function")) throw new TypeError(`${name}.forEach: Argument 1 is not an object.`);
+    if (typeof callback !== "function") throw new TypeError(`${name}.forEach: Argument 1 is not callable.`);
+    each(collection, (value, key) => { reflectApply(callback, thisArg, [value, key, self]); });
+  };
+  // Web IDL's setlike members that only read, over the Set that `setOf` gives; `convert` makes an
+  // argument the set's type
+  const setlikeReaders = (name, setOf, convert) => ({
+    entries() { return backing.set.entries(setOf(this)); },
+    keys() { return backing.set.values(setOf(this)); },
+    values() { return backing.set.values(setOf(this)); },
+    forEach(callback, thisArg = undefined) { forEachMember(name, backing.set.forEach, setOf(this), this, callback, thisArg); },
+    has(value) { return backing.set.has(setOf(this), convert(arguments, "has")); },
+  });
+  if (!isWorker) {
+    // (makes a document's registry, once the piece has made the interfaces)
+    const highlightBox = { __proto__: null, registry: null };
+    const makeHighlights = lazyGlobals(["Highlight", "HighlightRegistry"], () => {
+    // @PIECE highlights
+    const HIGHLIGHT_TYPES = ["highlight", "spelling-error", "grammar-error"];
+    const Highlight = function Highlight() {
+      if (new.target === undefined) throw new TypeError("Highlight constructor: 'new' is required");
+      brand(this, Highlight);
+      const ranges = new Set();
+      // (Gecko's messages count all of a variadic argument's values as one)
+      for (let i = 0; i < arguments.length; i++) interfaceArgument(arguments[i], "AbstractRange", "Highlight constructor: Argument 1");
+      for (let i = 0; i < arguments.length; i++) backing.set.add(ranges, arguments[i]);
+      highlightStates.set(this, { ranges, priority: 0, type: "highlight" });
+    };
+    const rangesOf = highlight => highlightStates.get(highlight).ranges;
+    const rangeArgument = (args, member) => interfaceArgument(args[0], "AbstractRange", `Highlight.${member}: Argument 1`);
+    defineInterface(Highlight, "Highlight", [setlikeReaders("Highlight", rangesOf, rangeArgument), {
+      clear() { backing.set.clear(rangesOf(this)); },
+      delete(range) { return backing.set.delete(rangesOf(this), rangeArgument(arguments, "delete")); },
+      add(range) {
+        backing.set.add(rangesOf(this), rangeArgument(arguments, "add"));
+        return this;
+      },
+      get priority() { return highlightStates.get(this).priority; },
+      set priority(v) { highlightStates.get(this).priority = v | 0; },
+      get type() { return highlightStates.get(this).type; },
+      // (an enumeration's setter does nothing for a value that is not one of its)
+      set type(v) {
+        const type = `${v}`;
+        if (HIGHLIGHT_TYPES.includes(type)) highlightStates.get(this).type = type;
+      },
+      get size() { return backing.set.size(rangesOf(this)); },
+    }], "values");
+
+    // Highlight::RangesAtPoint: the ranges that have a box at the point. In a shadow tree
+    // (`pointRoot`) only those of that tree count; elsewhere, those of the document and of the shadow
+    // trees in `shadowRoots`.
+    const rangesAtPoint = (highlight, x, y, shadowRoots, pointRoot) => {
+      const found = [];
+      backing.set.forEach(rangesOf(highlight), range => {
+        const live = new Range();
+        live.setStart(range.startContainer, range.startOffset);
+        live.setEnd(range.endContainer, range.endOffset);
+        const root = live.commonAncestorContainer.getRootNode(), shadow = root instanceof ShadowRoot ? root : null;
+        if (pointRoot !== null ? shadow !== pointRoot : shadow !== null && !shadowRoots.includes(shadow)) return;
+        for (const r of live.getClientRects()) {
+          if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) { appendOwn(found, range); return; }
+        }
+      });
+      return found;
+    };
+    const highlightsFromPoint = (registry, x, y, shadowRoots) => {
+      const { document: doc, highlights } = highlightRegistryStates.get(registry);
+      const viewport = layoutSize();
+      if (backing.map.size(highlights) === 0 || doc !== global.document || x < 0 || y < 0 || x > viewport.width || y > viewport.height) return [];
+      // the shadow tree of the topmost element there: only its own ranges are at the point, and none
+      // when the page did not name its root
+      let pointRoot = null;
+      for (let node = doc; node;) {
+        const element = __mrtNodesFromPoint(node, x, y, false)[0];
+        if (!element || element.getRootNode() !== node) break;
+        if (node !== doc) pointRoot = node;
+        node = __mrtLink(element, 6);
+      }
+      if (pointRoot !== null && !shadowRoots.includes(pointRoot)) return [];
+      // by priority, and of equal ones the one registered last first
+      const hits = [];
+      backing.map.forEach(highlights, highlight => {
+        const ranges = rangesAtPoint(highlight, x, y, shadowRoots, pointRoot);
+        if (ranges.length) hits.unshift({ highlight, ranges });
+      });
+      return hits.sort((a, b) => highlightStates.get(b.highlight).priority - highlightStates.get(a.highlight).priority);
+    };
+
+    const HighlightRegistry = { HighlightRegistry: function () { throw new TypeError("Illegal constructor."); } }.HighlightRegistry;
+    const mapOf = registry => highlightRegistryStates.get(registry).highlights;
+    const needArguments = (args, member, count) => {
+      if (args.length < count) throw new TypeError(`HighlightRegistry.${member}: At least ${count} argument${count === 1 ? "" : "s"} required, but only ${args.length} passed`);
+    };
+    defineInterface(HighlightRegistry, "HighlightRegistry", [{
+      highlightsFromPoint(x, y) {
+        needArguments(arguments, "highlightsFromPoint", 2);
+        const [px, py] = [x, y].map((v, i) => {
+          const n = +v;
+          if (!numberIsFinite(n)) throw new TypeError(`HighlightRegistry.highlightsFromPoint: Argument ${i + 1} is not a finite floating-point value.`);
+          return mathFround(n);
+        });
+        const options = arguments[2];
+        if (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function") {
+          throw new TypeError("HighlightRegistry.highlightsFromPoint: Argument 3 can't be converted to a dictionary.");
+        }
+        const roots = options === undefined || options === null ? undefined : options.shadowRoots;
+        const member = "'shadowRoots' member of HighlightsFromPointOptions";
+        const shadowRoots = roots === undefined ? []
+          : webidlSequence(roots, v => interfaceArgument(v, "ShadowRoot", `HighlightRegistry.highlightsFromPoint: Element of ${member}`),
+            () => new TypeError(`HighlightRegistry.highlightsFromPoint: ${member} can't be converted to a sequence.`));
+        return highlightsFromPoint(this, px, py, shadowRoots);
+      },
+      entries() { return backing.map.entries(mapOf(this)); },
+      keys() { return backing.map.keys(mapOf(this)); },
+      values() { return backing.map.values(mapOf(this)); },
+      forEach(callback, thisArg = undefined) { forEachMember("HighlightRegistry", backing.map.forEach, mapOf(this), this, callback, thisArg); },
+      // (has, get and delete take a missing name as "undefined", as Gecko's maplike does)
+      has(name) { return backing.map.has(mapOf(this), `${name}`); },
+      clear() { backing.map.clear(mapOf(this)); },
+      delete(name) { return backing.map.delete(mapOf(this), `${name}`); },
+      get(name) { return backing.map.get(mapOf(this), `${name}`); },
+      set(name, highlight) {
+        const key = `${name}`;
+        backing.map.set(mapOf(this), key, interfaceArgument(highlight, "Highlight", "HighlightRegistry.set: Argument 2"));
+        return this;
+      },
+      get size() { return backing.map.size(mapOf(this)); },
+    }], "entries");
+    highlightBox.registry = doc => {
+      const registry = brand(objectCreate(HighlightRegistry.prototype));
+      highlightRegistryStates.set(registry, { document: doc, highlights: new Map() });
+      return registry;
+    };
+    // @END highlights
+    }, ["Highlight", "HighlightRegistry"]);
+    defineOwn(CSS, "highlights", { ...objectGetOwnPropertyDescriptor({ get highlights() {
+      const doc = global.document;
+      let registry = highlightRegistries.get(doc);
+      if (registry === undefined) {
+        makeHighlights();
+        registry = highlightBox.registry(doc);
+        highlightRegistries.set(doc, registry);
+      }
+      return registry;
+    } }, "highlights") });
+  }
+
+  // ---- view transitions (Gecko's dom/view-transitions/ViewTransition.cpp; GAPS B588) ----
+  //
+  // document.startViewTransition(), with every step but what is drawn: no snapshot is taken and no
+  // ::view-transition pseudo-element is made, so the browser's own animations (250 ms) do not run and
+  // the page goes from its old state to its new one. A transition's phase goes from "pending-capture"
+  // (until the refresh tick runs its operations) to "captured", "update-callback-called", "animating"
+  // (`ready` resolves) and "pending-done" (at the next tick, once no script animation runs on one of its
+  // pseudo-elements), then "done" (`finished` resolves); one that is skipped goes to "done" at once,
+  // and its update callback still runs. Animation frames wait from the capture until the update
+  // callback's promise settles, as Gecko then suppresses rendering.
+  // Not seen here: a view-transition-name that two elements have, for which Gecko skips the transition.
+  const viewTransitionStates = new WeakMap();
+  const viewTransitionTypeSets = new WeakMap();
+  // This window's document's: its active transition (or undefined), and those whose update callback is to be called
+  const viewTransition = { active: undefined, callbacks: [] };
+  if (!isWorker) {
+    const documentHiddenOf = objectGetOwnPropertyDescriptor(Document.prototype, "hidden").get;
+    const promiseThen = Promise.prototype.then;
+    // (starts a transition, once the piece has made the interfaces)
+    const viewTransitionBox = { __proto__: null, start: null };
+    const makeViewTransitions = lazyGlobals(["ViewTransition", "ViewTransitionTypeSet"], () => {
+    // @PIECE view-transitions
+    const VIEW_TRANSITION_TIMEOUT_MS = 10000;
+    const transitions = share("viewTransitions", () => ({ docs: [], suppressed: new Set() }));
+    const stateOf = transition => viewTransitionStates.get(transition);
+    // Settles one of a transition's three promises, once
+    const settle = (st, name, how, value) => {
+      const functions = [st[name + "Resolve"], st[name + "Reject"]];
+      if (functions[0] === null) return;
+      st[name + "Resolve"] = st[name + "Reject"] = null;
+      functions[how === "resolve" ? 0 : 1](value);
+    };
+    // whether this window's animation frames wait for the update callback
+    const suppressRendering = on => { if (on) transitions.suppressed.add(global); else transitions.suppressed.delete(global); };
+    // (the document's viewport, whose change skips the transition)
+    const viewportNow = () => { const { width, height } = viewportSize(); return `${width} ${height}`; };
+    // The script animations on the root's ::view-transition pseudo-elements, among those in effect
+    const pseudoAnimations = () => {
+      const root = global.document.documentElement;
+      return [...shared.animations].filter(animation => {
+        const effect = shared.animationStates.get(animation)?.effect, target = effect ? shared.effectStates.get(effect) : undefined;
+        return target !== undefined && target.target === root && target.pseudoElement !== null && /^::view-transition/i.test(target.pseudoElement);
+      });
+    };
+    const clearTimeoutTimer = st => {
+      if (st.timer === null) return;
+      shared.timers.delete(st.timer);
+      st.timer = null;
+    };
+    // Document::ScheduleViewTransitionUpdateCallback, and the flush of its queue
+    const scheduleUpdateCallback = transition => {
+      viewTransition.callbacks.push(transition);
+      if (viewTransition.callbacks.length === 1) global.__mrt.queueTask(flushUpdateCallbacks);
+    };
+    const flushUpdateCallbacks = () => { for (const transition of viewTransition.callbacks.splice(0)) callUpdateCallback(transition); };
+    const callUpdateCallback = transition => {
+      const st = stateOf(transition), callback = st.callback;
+      st.callback = null;
+      if (st.phase !== "done") st.phase = "update-callback-called";
+      let result;
+      try { result = promiseResolve(callback === null ? undefined : global.__mrt.callPage(callback, undefined, [])); }
+      catch (e) { result = promiseReject(e); }
+      reflectApply(promiseThen, result, [() => {
+        clearTimeoutTimer(st);
+        settle(st, "updateCallbackDone", "resolve");
+        if (st.phase === "done") settle(st, "finished", "resolve");
+        activate(transition, st);
+      }, reason => {
+        clearTimeoutTimer(st);
+        st.failed = true;
+        settle(st, "updateCallbackDone", "reject", reason);
+        if (st.phase === "done") { settle(st, "finished", "reject", reason); return; }
+        // (`ready` is marked handled: only the two others report the callback's error)
+        reflectApply(promiseThen, st.ready, [undefined, () => {}]);
+        skip(transition, st, () => reason);
+        settle(st, "finished", "reject", reason);
+      }]);
+      if (st.phase !== "done") {
+        st.timer = global.__mrt.queueAt(() => {
+          st.timer = null;
+          skip(transition, st, () => new DOMException("Skipped ViewTransition due to timeout", "TimeoutError"));
+        }, global.__mrt.clockNow() + VIEW_TRANSITION_TIMEOUT_MS);
+      }
+    };
+    // ViewTransition::Activate, less the capture of the new state
+    const activate = (transition, st) => {
+      if (st.phase === "done") return;
+      suppressRendering(false);
+      if (st.viewport !== viewportNow()) { skipForResize(transition, st); return; }
+      st.phase = "animating";
+      settle(st, "ready", "resolve");
+    };
+    const skipForResize = (transition, st) => {
+      skip(transition, st, () => new DOMException("Skipped view transition due to viewport resize", "InvalidStateError"));
+    };
+    const clearActive = () => {
+      if (viewTransition.active === undefined) return;
+      viewTransition.active = undefined;
+      // (the pseudo-elements go with their animations)
+      for (const animation of pseudoAnimations()) shared.animations.delete(animation);
+    };
+    // ViewTransition::SkipTransition; `reasonOf` makes what `ready` rejects with
+    const skip = (transition, st, reasonOf) => {
+      if (st.phase === "done") return;
+      if (st.phase === "pending-capture" || st.phase === "captured") scheduleUpdateCallback(transition);
+      if (viewTransition.active === transition) { suppressRendering(false); clearActive(); }
+      st.phase = "done";
+      settle(st, "ready", "reject", reasonOf());
+      // (when the update callback has not ended or it failed, its promise's reaction settles `finished`)
+      if (st.updateCallbackDoneResolve === null && !st.failed) settle(st, "finished", "resolve");
+    };
+    const skipForHidden = (transition, st) => {
+      skip(transition, st, () => new DOMException("Skipped ViewTransition due to document being hidden", "InvalidStateError"));
+    };
+    // ViewTransition::PerformPendingOperations, which the refresh tick runs after its layout phase
+    const performOperations = () => {
+      flushUpdateCallbacks();
+      const transition = viewTransition.active;
+      if (transition === undefined) return;
+      const st = stateOf(transition);
+      if (st.phase === "pending-capture") {
+        st.viewport = viewportNow();
+        suppressRendering(true);
+        st.phase = "captured";
+        global.__mrt.queueTask(() => {
+          if (st.phase !== "captured") return;
+          viewTransition.callbacks.push(transition);
+          flushUpdateCallbacks();
+        });
+      } else if (st.phase === "animating") {
+        const active = pseudoAnimations().some(animation => animation.playState === "running" || animation.playState === "paused");
+        if (active) { if (st.viewport !== viewportNow()) skipForResize(transition, st); return; }
+        st.phase = "pending-done";
+        global.__mrt.queueTask(() => {
+          if (st.phase !== "pending-done") return;
+          clearActive();
+          st.phase = "done";
+          settle(st, "finished", "resolve");
+        });
+      }
+    };
+    // This document's part of the refresh tick (prelude.js). A page's own document comes before its
+    // frames', as Gecko goes through them.
+    const entry = {
+      win: global,
+      wanted() {
+        const phase = viewTransition.active === undefined ? "" : stateOf(viewTransition.active).phase;
+        return phase === "pending-capture" || phase === "animating";
+      },
+      run: performOperations,
+      // the document was hidden (Document::UpdateVisibilityState): its transition is skipped in a task
+      hidden() {
+        if (viewTransition.active !== undefined) {
+          global.__mrt.queueTask(() => {
+            if (reflectApply(documentHiddenOf, global.document, []) && viewTransition.active !== undefined) skipForHidden(viewTransition.active, stateOf(viewTransition.active));
+          });
+        }
+      },
+    };
+    if (isFrameWindow) transitions.docs.push(entry); else transitions.docs.unshift(entry);
+
+    const illegal = name => ({ [name]: function () { throw new TypeError("Illegal constructor."); } })[name];
+    const ViewTransitionTypeSet = illegal("ViewTransitionTypeSet"), ViewTransition = illegal("ViewTransition");
+    const typesOf = set => viewTransitionTypeSets.get(set).types;
+    const typeArgument = (args, member) => {
+      if (args.length < 1) throw new TypeError(`ViewTransitionTypeSet.${member}: At least 1 argument required, but only 0 passed`);
+      return `${args[0]}`;
+    };
+    defineInterface(ViewTransitionTypeSet, "ViewTransitionTypeSet", [{
+      add(type) {
+        backing.set.add(typesOf(this), typeArgument(arguments, "add"));
+        return this;
+      },
+      clear() { backing.set.clear(typesOf(this)); },
+      delete(type) { return backing.set.delete(typesOf(this), typeArgument(arguments, "delete")); },
+    }, setlikeReaders("ViewTransitionTypeSet", typesOf, args => `${args[0]}`), {
+      get size() { return backing.set.size(typesOf(this)); },
+    }], "values");
+    defineInterface(ViewTransition, "ViewTransition", [{
+      skipTransition() {
+        skip(this, stateOf(this), () => new DOMException("Skipped ViewTransition due to skipTransition() call", "AbortError"));
+      },
+      get updateCallbackDone() { return stateOf(this).updateCallbackDone; },
+      get ready() { return stateOf(this).ready; },
+      get finished() { return stateOf(this).finished; },
+      get types() {
+        const st = stateOf(this);
+        if (st.typeSet === null) {
+          st.typeSet = brand(objectCreate(ViewTransitionTypeSet.prototype));
+          viewTransitionTypeSets.set(st.typeSet, { types: st.types });
+        }
+        return st.typeSet;
+      },
+    }]);
+
+    // Document::StartViewTransition
+    viewTransitionBox.start = (doc, callback, types) => {
+      const transition = brand(objectCreate(ViewTransition.prototype));
+      const st = { phase: "pending-capture", callback, types: new Set(), typeSet: null, failed: false, viewport: "", timer: null };
+      for (let i = 0; i < types.length; i++) backing.set.add(st.types, types[i]);
+      for (const name of ["updateCallbackDone", "ready", "finished"]) {
+        st[name] = new Promise((resolve, reject) => { st[name + "Resolve"] = resolve; st[name + "Reject"] = reject; });
+      }
+      viewTransitionStates.set(transition, st);
+      // (a document without a window is always hidden)
+      if (doc !== global.document || reflectApply(documentHiddenOf, doc, [])) {
+        skipForHidden(transition, st);
+        return transition;
+      }
+      if (viewTransition.active !== undefined) {
+        skip(viewTransition.active, stateOf(viewTransition.active),
+          () => new DOMException("Skipped ViewTransition due to another transition starting", "AbortError"));
+      }
+      viewTransition.active = transition;
+      return transition;
+    };
+    // @END view-transitions
+    }, ["ViewTransition", "ViewTransitionTypeSet"]);
+    const { startViewTransition, activeViewTransition } = objectGetOwnPropertyDescriptors({
+      startViewTransition() {
+        const options = arguments[0], isObject = typeof options === "object" && options !== null;
+        let callback = null, types = [];
+        if (typeof options === "function") callback = options;
+        else if (isObject) {
+          // (a dictionary's members are read in name order: Web IDL)
+          const givenTypes = options.types;
+          if (givenTypes !== undefined && givenTypes !== null) {
+            types = webidlSequence(givenTypes, v => `${v}`,
+              () => new TypeError("Document.startViewTransition: 'types' member of StartViewTransitionOptions can't be converted to a sequence."));
+          }
+          const update = options.update;
+          if (update !== undefined && update !== null) {
+            const problem = typeof update === "function" ? "" : typeof update === "object" ? "callable" : "an object";
+            if (problem) throw new TypeError(`Document.startViewTransition: 'update' member of StartViewTransitionOptions is not ${problem}.`);
+            callback = update;
+          }
+        } else if (options !== undefined && options !== null) {
+          throw new TypeError("Document.startViewTransition: Argument 1 could not be converted to any of: ViewTransitionUpdateCallback, StartViewTransitionOptions.");
+        }
+        makeViewTransitions();
+        return viewTransitionBox.start(this, callback, types);
+      },
+      // (the document's own window's: REALM_FACTORIES has only operations)
+      get activeViewTransition() {
+        const win = this === global.document ? global : this.defaultView;
+        return win === global ? viewTransition.active ?? null : win ? reflectApply(win.__mrt.activeViewTransition, undefined, []) : null;
+      },
+    });
+    global.__mrt.activeViewTransition = () => viewTransition.active ?? null;
+    defineOwn(Document.prototype, "startViewTransition", startViewTransition);
+    defineOwn(Document.prototype, "activeViewTransition", activeViewTransition);
+  }
+
   // HTMLDivElement and the others are native interfaces since session 38 (glue/html_interfaces.h)
   for (const m of ["blur", "print", "alert", "moveTo", "resizeTo"]) define(global, m, () => {});
   // stop() in a frame drops its navigation that has no document yet; a link clicked in the same task
@@ -15051,7 +15495,8 @@
   const idbClient = String(Date.now()) + ":" + String(mathRandom());
   // (task 3ccb9: and the streams, JS objects of data here, platform objects that never clone in Gecko)
   const isPlatform = v => (!isWorker && v instanceof Node) || v instanceof EventTarget || isPort(v) || keyStates.has(v) ||
-    global.__mrt.isStreamObject(v) || TRANSFER_INTERFACES.some(name => implementsInterface(v, name));
+    global.__mrt.isStreamObject(v) || TRANSFER_INTERFACES.some(name => implementsInterface(v, name)) ||
+    highlightStates.has(v) || highlightRegistryStates.has(v) || viewTransitionStates.has(v) || viewTransitionTypeSets.has(v);
   // a Blob's bytes for the codec; an object that only claims to be a Blob is cloned as an object
   const readBlob = (v, set) => {
     const impl = blobImplOf(v);
@@ -21035,6 +21480,8 @@
   // (the lists are the C++ layer's, made in their receiver's window: native_lists.h)
   const REALM_FACTORIES = [
     ["HTMLCanvasElement", ["getContext"]], ["CanvasRenderingContext2D", ["createImageData", "getImageData"]],
+    // (a transition is its document's window's)
+    ["Document", ["startViewTransition"]],
   ];
   // The piece "html-misc" (native_html.h, task bd9f6): click, contentEditable, isContentEditable,
   // Document's title, focus and blur, LinkStyle's sheet, a frame's contentWindow and contentDocument,

@@ -411,6 +411,10 @@
   // Document::UpdateIntersections): whether an observe() asked for a tick
   // (EnsureIntersectionObservationsUpdateHappens), and the DOM's generation at the last update.
   const intersectionObservers = share("intersectionObservers", () => ({ docs: [], scheduled: false, generation: -1 }));
+  // The windows whose document may have a view transition (bridge.js: each entry's wanted() and run(),
+  // Gecko's Document::PerformPendingViewTransitionOperations, and hidden()), and those whose animation
+  // frames wait for a transition's update callback (Document::RenderingSuppressedForViewTransitions).
+  const viewTransitions = share("viewTransitions", () => ({ docs: [], suppressed: new Set() }));
   // a frame window's own `resize` listener or handler: its size changes are looked for at each tick
   const watchResize = (target, type) => {
     if (type === "resize" && target === global && isFrameWindow) refresh.watchers++;
@@ -495,6 +499,7 @@
     SubtleCrypto: "decrypt deriveBits deriveKey digest encrypt exportKey generateKey importKey sign unwrapKey verify wrapKey",
     WritableStream: "abort close", WritableStreamDefaultWriter: "abort close closed ready write",
     Animation: "ready finished", FontFaceSet: "ready", FontFace: "loaded load",
+    ViewTransition: "finished ready updateCallbackDone",
   };
   // [LegacyLenientThis] attributes, as Firefox 160 has them (Gecko's GlobalEventHandlers.webidl and
   // Document.webidl): for any other `this` the getters named here return undefined and the setters
@@ -1180,7 +1185,7 @@
   // and a frame window listens for `resize`, when an observe() asked for one, or when the DOM changed
   // and a document has ResizeObservers or IntersectionObservers (the layout phase is only for them: a
   // flush per tick otherwise changes nothing a page sees). The ResizeObserver loop runs after the
-  // resize steps, then the intersection observations are updated. A hibernated page has no tick
+  // resize steps, then the view transitions' operations, then the intersection observations are updated. A hibernated page has no tick
   // (its documents have no PresShell, so no refresh driver) but for the cross-origin frames inserted
   // meanwhile, whose runtimes still start.
   function refreshWanted() {
@@ -1195,6 +1200,7 @@
     if (animationsRunning()) return true;
     if (resizeObservers.scheduled) return true;
     if (resizeObservers.docs.some(d => d.observers.length > 0) && __mrtRefresh(1) !== resizeObservers.generation) return true;
+    if (viewTransitions.docs.some(d => d.wanted())) return true;
     if (intersectionObservers.scheduled) return true;
     if (intersectionObservers.docs.some(d => d.observers.length > 0) && __mrtRefresh(1) !== intersectionObservers.generation) return true;
     return refresh.watchers > 0 && __mrtRefresh(1) !== refresh.generation;
@@ -1229,6 +1235,12 @@
       if (d.observers.length > 0) d.notify();
     }
     resizeObservers.generation = __mrtRefresh(1);
+    // the view transition operations, document by document
+    if (viewTransitions.docs.length > 0) {
+      viewTransitions.docs = viewTransitions.docs.filter(d => !windowClosed(d.win));
+      for (const win of [...viewTransitions.suppressed]) if (windowClosed(win)) viewTransitions.suppressed.delete(win);
+      for (const d of viewTransitions.docs.slice()) d.run();
+    }
     // the update intersection observations steps (step 19, after the layout phase), each document
     // queueing the task that delivers its entries
     intersectionObservers.scheduled = false;
@@ -1315,7 +1327,7 @@
       let idleTimeoutDue = false;
       for (const [id, t] of timers) {
         if (windowClosed(t.win)) { timers.delete(id); continue; }
-        if (t.frame && visibility.background) continue;
+        if (t.frame && (visibility.background || viewTransitions.suppressed.has(t.win))) continue;
         const at = dueAt(id, t);
         if (t.idle) {
           if (!idle || at < idle[2]) idle = [id, t, at];
@@ -4333,7 +4345,8 @@
     // (task 5f15f: from the time now, not the clock as last read, which a runtime that waited for its
     // turn in the merged loop has not read since: the message first queued after the wait was due
     // that much later, after one its sender sent later)
-    queueAt(fn, at) { addTimer(fn, mathMax(0, (Number(at) || 0) - clockNow()), [], false); },
+    // Returns the task's id in `timers`.
+    queueAt(fn, at) { return addTimer(fn, mathMax(0, (Number(at) || 0) - clockNow()), [], false); },
     // as queueAt, but a time already past is kept: the task runs among those due by now in its
     // place by due time, not after them (bridge.js receiveResponse's polls, task 79471)
     queueNetworkPoll(fn, at) {
@@ -4573,6 +4586,7 @@
       addTimer(() => {
         documentHidden = true;
         dispatchEvent.call(document, trustEvent(new Event("visibilitychange", { bubbles: true })));
+        for (const d of viewTransitions.docs) if (d.win === global) d.hidden();
       }, 0, [], false);
     },
     // a frame's document's scripts, then its load events, then `loaded` (bridge.js loads them in

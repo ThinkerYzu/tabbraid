@@ -11559,6 +11559,12 @@ static bool Global_mrtImplements(JSContext* cx, unsigned argc, JS::Value* vp) {
   } else if (clasp == &kWorkerGlobalClass || clasp == &kSharedWorkerGlobalClass) {
     slot = SLOT_WORKER_GLOBAL_SCOPE;
     kind = clasp->name;
+  } else if (clasp == &kRangeClass || clasp == &kStaticRangeClass) {
+    // (registry interfaces: Range or StaticRange, the classes' names, then AbstractRange)
+    JSLinearString* name = JS_EnsureLinearString(cx, args[1].toString());
+    if (!name) return false;
+    args.rval().setBoolean(JS_LinearStringEqualsAscii(name, clasp->name) || JS_LinearStringEqualsAscii(name, "AbstractRange"));
+    return true;
   } else return true;
   JSLinearString* name = JS_EnsureLinearString(cx, args[1].toString());
   if (!name) return false;

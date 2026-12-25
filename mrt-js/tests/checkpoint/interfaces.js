@@ -136,6 +136,20 @@ var interfacesFixture = (() => {
   const idleFace = new FontFace("Idle", "local(Idle)");
   document.fonts.add(idleFace);
   const badFace = new FontFace("x", "url(y)", { style: "nope" });
+  // (task 49a34) a Highlight of two ranges in CSS.highlights, and a view transition that was skipped
+  const highlightRange = document.createRange();
+  highlightRange.selectNodeContents(document.body);
+  const highlight = new Highlight(highlightRange, new StaticRange({ startContainer: document.body, startOffset: 0, endContainer: document.body, endOffset: 0 }));
+  highlight.priority = 3;
+  highlight.type = "spelling-error";
+  CSS.highlights.set("kept", highlight);
+  const highlights = CSS.highlights;
+  const transitionLog = [];
+  const transition = document.startViewTransition({ update() { transitionLog.push("update"); }, types: ["one", "two"] });
+  transition.types.delete("one");
+  transition.ready.catch(e => transitionLog.push(e.name));
+  transition.finished.then(() => transitionLog.push("finished"));
+  transition.skipTransition();
   // (task cdad1) a TaskController whose priority changed (its signal's listener logged it), a
   // TaskSignal.any following its signal, and a delayed postTask task following it too
   const taskLog = [];
@@ -327,7 +341,7 @@ var interfacesFixture = (() => {
     navigator.geolocation.clearWatch(navigator.geolocation.watchPosition(() => runtimeLog.push("cleared watch")));
     return runtimeLog.length === 0;
   };
-  return { readResponse, readBody, bytesRequest, paramsRequest, adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, tableForm, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { highlightRange, highlight, highlights, transition, transitionLog, readResponse, readBody, bytesRequest, paramsRequest, adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, tableForm, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

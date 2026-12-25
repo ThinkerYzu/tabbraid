@@ -97,6 +97,14 @@
       fx.loadedFace.weight !== "bold" || fx.loadedFace.loaded !== fx.loadedFace.load()) fail("FontFace loaded");
   if (fx.idleFace.status !== "unloaded" || fx.idleFace.family !== "Idle" || fx.badFace.status !== "error" ||
       fx.badFace.family !== "" || fx.badFace.style !== "normal") fail("FontFace status");
+  // (task 49a34)
+  if (CSS.highlights !== fx.highlights || !(fx.highlights instanceof HighlightRegistry) || fx.highlights.size !== 1 ||
+      fx.highlights.get("kept") !== fx.highlight) fail("CSS.highlights");
+  if (!(fx.highlight instanceof Highlight) || fx.highlight.size !== 2 || [...fx.highlight][0] !== fx.highlightRange ||
+      !([...fx.highlight][1] instanceof StaticRange) || fx.highlight.priority !== 3 || fx.highlight.type !== "spelling-error") fail("Highlight");
+  if (!(fx.transition instanceof ViewTransition) || fx.transition.types !== fx.transition.types || !(fx.transition.types instanceof ViewTransitionTypeSet) ||
+      [...fx.transition.types].join() !== "two" || !(fx.transition.finished instanceof Promise) || document.activeViewTransition !== null ||
+      fx.transitionLog.join() !== "AbortError,update,finished") fail("ViewTransition " + fx.transitionLog);
   if (!(fx.mql instanceof MediaQueryList) || fx.mql.media !== "(min-width: 1px)" || fx.mql.matches !== true || matchMedia("print").matches) fail("MediaQueryList");
   if (typeof fx.mql.onchange !== "function" || fx.mqlLog.length) fail("MediaQueryList handler");
   const entries = performance.getEntries().map(e => e.name + ":" + e.entryType + ":" + e.startTime + ":" + e.duration).join();
