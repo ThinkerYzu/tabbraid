@@ -870,6 +870,12 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     ("bridge.js documentAnswer", "save"),
 ];
 
+/// The slots of a frame window that a save writes even when they equal the window's baseline (task
+/// 65c24): the loader calls the restored window's frameNavigated, which moves them from it, also for a
+/// frame that never loaded a document. Each needs a "save" rule. What else frameNavigated sets is the
+/// baseline's value, so a slot that differs is saved as any other.
+pub const FRAME_RESETS: &[&str] = &["bridge.js readyState", "bridge.js loadGeneration"];
+
 /// The most frame windows an image may have (task 5da5c).
 pub const MAX_WINDOWS: usize = 64;
 /// The largest driver id of a frame of another runtime (task 64af4).
@@ -1722,6 +1728,7 @@ fn runtime_spec(worker: bool) -> Value {
         "rules": RUNTIME_RULES.iter().chain(worker_rules).map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "interfaces": INTERFACE_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "frameRules": FRAME_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        "frameResets": FRAME_RESETS,
     })
 }
 

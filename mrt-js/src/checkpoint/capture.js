@@ -127,7 +127,9 @@
       const list = slots.get(key);
       if (key.startsWith("g.") && windowChanged.has(key.slice(2).replace(/^[gs]et /, ""))) continue;
       const holdsPage = list.some(slot => slot.value instanceof Debugger.Object && isPage(slot.value));
-      if (before === tags[key] && !holdsPage) continue;
+      // (task 65c24) a frame window's slots that the loader's frameNavigated changes are saved anyway
+      const reset = realm.index > 0 && spec.runtime.frameResets.includes(ruleKey(key));
+      if (before === tags[key] && !holdsPage && !reset) continue;
       // Slots that hold no value (optimized out, as a wrapper's unused `arguments`): more scopes of a
       // runtime function made since, such as the [CEReactions] wrappers of a piece made on first use.
       if (!holdsPage && tags[key].split(",").every(tag => tag === "special")) continue;

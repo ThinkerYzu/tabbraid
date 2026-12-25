@@ -14,6 +14,12 @@
   assert(frames[0].document.URL === "about:srcdoc" && frames[1].document.URL === "about:blank", "document URLs");
   assert(inner.contentDocument === frames[0].document && frames[0].document.getElementById("p").textContent === "in frame",
     "frame document");
+  // (task 65c24) each frame's load state: the srcdoc frame's document has loaded, the blank frame has
+  // had no document but its first, which is complete from the start
+  assert(frames[0].document.readyState === "complete" && frames[1].document.readyState === "complete",
+    "readyState: " + frames[0].document.readyState + ", " + frames[1].document.readyState);
+  assert(frames[0].__mrt.holdsDocument() && !frames[1].__mrt.holdsDocument(), "which frame loaded a document");
+  assert(frames[0].__mrt.blockOnload("check").name === "unblockNothing", "the srcdoc frame's load event has fired");
   assert(frames[0].origin === window.origin && frames[1].origin === window.origin, "origin");
   assert(frames[0].name === "renamed" && frames.renamed === frames[0] && frames[1].name === "", "window names");
   // the counter closes over the frame's var; the frame's global let

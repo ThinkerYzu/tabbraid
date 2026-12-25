@@ -9,7 +9,8 @@ var clicksFixture = { events: {}, submits: 0, sent: 0 };
   frame.name = "answer";
   document.body.append(frame);
   // whether the frame has the answer of the last submission, whose URL says what was sent
-  fx.answered = () => $("frame").contentWindow.location.search === `?at.x=7&at.y=9&item=${fx.sent}` && $("frame").contentDocument.body?.textContent === "answer";
+  fx.answered = () => $("frame").contentWindow.location.search === `?at.x=7&at.y=9&item=${fx.sent}` && $("frame").contentDocument.body?.textContent === "answer" &&
+    $("frame").contentDocument.readyState === "complete";
   $("order").addEventListener("submit", () => { fx.submits++; });
   const keep = (id, name = id) => $(id).addEventListener("click", e => { fx.events[name] = e; }, { once: true });
   keep("buy");
