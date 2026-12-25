@@ -1,0 +1,129 @@
+<!doctype html>
+<!-- What else a frame's document is still loading when it goes, against release Firefox:
+     bench/compare_bridge.py other-loads-navigated (GAPS B562). As inserted-loads-navigated, which has the
+     scripts and stylesheets: each case runs in a written and in a loaded (srcdoc) frame at once, has a host
+     of its own and needs at most 6 connections. Each frame keeps its own log. -->
+<html><head><title>other-loads-navigated</title><meta charset="utf-8"></head>
+<body>
+<script>
+window.__log = [];
+const port = new URLSearchParams(location.search).get("ws");
+let urls = 0;
+// (HOST: the case's; a document comes from the page's own site, so that its window is in reach)
+const url = (delay, type, body, status = 200) => `http://${type === "text/html" ? "" : "HOST"}localhost:${port}/h?acao=*&id=${++urls}&delay=${delay}&status=${status}&type=${type}&body=${encodeURIComponent(body)}`;
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const frames = [];
+window.ran = (index, win, what) => {
+  let doc;
+  try { doc = win.document; } catch (e) { frames[index].log.push(`${what}: another origin`); return; }
+  frames[index].log.push(`${what}: ${doc ? `${doc.readyState}${doc.getElementById("next") ? ", next document" : ""}` : "no document"}`);
+};
+// an inline script around `code`, which has `put`: inserts an element and logs its events. The
+// document's own events are logged too, unless `first` is empty
+const events = `{ const own = document;
+  own.addEventListener("readystatechange", () => top.ran(INDEX, window, "readystatechange"));
+  addEventListener("load", () => { if (document === own) top.ran(INDEX, window, "window load"); }); }`;
+const inline = (code, first = events) => `<script>{ ${first}
+const put = (tag, name, set) => {
+  const el = document.createElement(tag);
+  el.onload = () => top.ran(INDEX, window, name + " load event");
+  el.onerror = () => top.ran(INDEX, window, name + " error event");
+  Object.assign(el, set);
+  document.documentElement.append(el);
+  return el;
+}; ${code} }</scr` + "ipt>";
+// (a GIF of 1 x 1 pixel, in ASCII)
+const gif = "GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+const image = (name, delay, more = "") => `put("img", "${name}", { src: "${url(delay, "image/gif", gif)}", ${more} });`;
+const detached = (name, delay) => `{ const i = new Image(); window.kept = i; i.onload = () => top.ran(INDEX, window, "${name} load event"); i.onerror = () => top.ran(INDEX, window, "${name} error event"); i.src = "${url(delay, "image/gif", gif)}"; }`;
+const preload = (name, delay, as, type, body, more = "") => `put("link", "${name}", { rel: "preload", as: "${as}", href: ${JSON.stringify(url(delay, type, body))}, ${more} });`;
+const imports = (name, delay) => `import(${JSON.stringify(url(delay, "text/javascript", `top.ran(INDEX,window,"${name} runs")`))}).then(() => top.ran(INDEX, window, "${name} resolved"), e => top.ran(INDEX, window, "${name} rejected " + e.name));`;
+const xhr = (name, delay) => `{ const x = new XMLHttpRequest(); for (const t of ["readystatechange", "load", "error", "abort", "loadend"]) x.addEventListener(t, () => { if (x.readyState > 1) top.ran(INDEX, window, "${name} " + t + " " + x.readyState + " " + x.status); }); x.open("GET", "${url(delay, "text/plain", "x")}"); x.send(); window.x = x; }`;
+const own = text => text.replaceAll("HOST", ""); // (from the page's own origin)
+const fetches = (name, delay) => `fetch("${url(delay, "text/plain", "x")}").then(() => top.ran(INDEX, window, "${name} resolved"), e => top.ran(INDEX, window, "${name} rejected " + e.name));`;
+const script = (name, delay) => `put("script", "${name}", { src: ${JSON.stringify(url(delay, "text/javascript", `top.ran(INDEX,window,"${name} runs")`))} });`;
+const next = "<i id=next></i>";
+const go = f => { f.el.srcdoc = next; };
+let cases = 0;
+// one case: `html()` in a written and in a loaded frame, and `act` after `after` ms
+const run = async (name, html, act = go, { after = 200, settle = 600, kinds = ["written", "loaded"], close = true } = {}) => {
+  const host = `c${++cases}.`;
+  const made = kinds.map(kind => {
+    const el = document.createElement("iframe"), index = frames.length, f = { name: `${name}, ${kind}`, el, log: [] };
+    frames.push(f);
+    el.addEventListener("load", () => ran(index, el.contentWindow, "frame load"));
+    const text = html().replaceAll("INDEX", index).replaceAll("HOST", host);
+    if (kind === "loaded") el.srcdoc = text;
+    document.body.append(el);
+    if (kind === "written") {
+      f.log.length = 0; // (the initial document's load event)
+      el.contentDocument.open();
+      el.contentDocument.write(text);
+      if (close) el.contentDocument.close();
+    }
+    return f;
+  });
+  await wait(after);
+  // (on a busy machine the timer that starts the load is late)
+  if (name.endsWith("after the load event")) while (made.some(f => !f.log.some(line => line.startsWith("started")))) await wait(20);
+  made.forEach((f, i) => { f.log.push("act"); act(f, frames.indexOf(f)); if (name.endsWith(", frame removed")) f.log.push("act done"); });
+  await wait(settle);
+};
+addEventListener("load", async () => {
+  const all = [];
+  // (?only=REGEXP: just those cases, to look into one)
+  const only = new RegExp(new URLSearchParams(location.search).get("only") || "");
+  const both = (...args) => { if (only.test(args[0])) all.push(args); };
+  const kinds = {
+    image: d => image("image", d),
+    "detached image": d => detached("detached image", d),
+    "preload script": d => preload("preload script", d, "script", "text/javascript", "1"),
+    "preload style": d => preload("preload style", d, "style", "text/css", "i{}"),
+    "preload image": d => preload("preload image", d, "image", "image/gif", gif),
+    "preload fetch": d => preload("preload fetch", d, "fetch", "text/plain", "x", 'crossOrigin: "anonymous"'),
+    "own preload script": d => own(preload("preload script", d, "script", "text/javascript", "1")),
+    "own preload image": d => own(preload("preload image", d, "image", "image/gif", gif)),
+    import: d => imports("import", d),
+    xhr: d => xhr("xhr", d),
+    fetch: d => fetches("fetch", d),
+  };
+  const nested = html => `const f = document.createElement("iframe"); f.srcdoc = ${JSON.stringify(html).replaceAll("</", "<\\/")}; f.onload = () => top.ran(INDEX, window, "inner frame load"); document.documentElement.append(f);`;
+  // (only with live jobs do a module's requests run beside the page: ?live=1, for those)
+  if (!new URLSearchParams(location.search).has("live")) delete kinds.import;
+  // (without live jobs each load holds the page for its delay, so that some are left to ?live=1)
+  const more = kinds.import ? both : (name, ...args) => { if (/^(image|xhr|preload script)[ ,]/.test(name)) both(name, ...args); };
+  for (const [name, load] of Object.entries(kinds)) {
+    both(name, () => inline(load(500)));
+    more(`${name} after the load event`, () => inline(`setTimeout(() => { top.ran(INDEX, window, "started"); ${load(500)} }, 100);`), go, { after: 400 });
+    more(`${name}, slow answer`, () => inline(load(400)), f => { f.el.src = url(500, "text/html", next); f.el.removeAttribute("srcdoc"); });
+    both(`${name}, no content`, () => inline(load(600)), (f, index) => {
+      f.el.contentWindow.location.href = url(50, "text/html", "", 204);
+      setTimeout(() => ran(index, f.el.contentWindow, "later"), 400);
+    });
+    both(`${name}, frame removed`, () => inline(load(500)), f => f.el.remove());
+    more(`${name}, nested`, () => inline(nested(inline(load(900)))), go, { after: 500 });
+  }
+  both("image in the text", () => inline("") + `<img src="${url(500, "image/gif", gif)}" onload='top.ran(INDEX, window, "image load event")' onerror='top.ran(INDEX, window, "image error event")'>`);
+  both("script, frame removed", () => inline(script("script", 500)), f => f.el.remove());
+  both("nothing loading, frame removed", () => inline(""), f => f.el.remove());
+  const inner = () => nested(inline(image("image", 900) + xhr("xhr", 900))), later = { after: 500 };
+  both("nested", () => inline(inner()), go, later);
+  both("nested, frame removed", () => inline(inner()), f => f.el.remove(), later);
+  // (the inner frame alone goes)
+  both("inner frame removed", () => inline(nested(inline(image("image", 900)))), f => f.el.contentDocument.querySelector("iframe").remove(), later);
+  // (the parser waits at a script; without live jobs it does not)
+  if (kinds.import) both("parser waits, frame removed", () => inline("") + `<script src='${url(500, "text/javascript", "1")}'></scr` + "ipt>", f => f.el.remove());
+  both("left open, frame removed", () => inline(image("image", 500)), f => f.el.remove(), { kinds: ["written"], close: false });
+  both("all", () => inline(image("image", 500) + (kinds.import ? imports("import", 500) : "") + xhr("xhr", 500) + preload("preload script", 500, "script", "text/javascript", "1") + script("script", 500)));
+  while (all.length) await Promise.all(all.splice(0, 5).map(args => run(...args).catch(e => __log.push(`${args[0]}: ${e}`))));
+  // (Firefox cancels a document's loads in no fixed order, the preload links last)
+  for (const f of frames) if (f.name.startsWith("all")) {
+    const from = f.log.indexOf("act"), to = f.log.findIndex((line, i) => i > from && line.startsWith("preload"));
+    const lines = f.log.slice(from + 1, to), isState = line => line.startsWith("readystatechange");
+    if (to > 0) f.log.splice(from + 1, lines.length, ...lines.filter(isState), ...lines.filter(line => !isState(line)).sort());
+  }
+  for (const f of frames) for (const line of f.log) __log.push(`${f.name}: ${line}`);
+  __log.push("done");
+});
+</script>
+</body></html>

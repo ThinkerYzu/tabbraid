@@ -586,6 +586,8 @@ struct MrtJs {
   // order with the inserted scripts (FrameInserted), or at FlushDeferredFrames
   bool deferNextFrames = false, deferringFrames = false;
   std::vector<uint32_t> deferredFrameRoots;
+  // a frame was removed since FireFramesRemoved last ran
+  bool framesRemoved = false;
   // sessionStorage by origin (SessionStorageManager's caches)
   std::map<std::string, SessionStorageCache> sessionStorage;
   // The windows of same-origin frames (DESIGN, "Same-origin frames: the build plan"): each frame
@@ -608,6 +610,10 @@ struct MrtJs {
     // was made on a page opted in to checkpoints, before any page code ran in it
     uint32_t initialDoc = 0;
     std::string checkpointBaseline;
+    // closed with its removed frame, but the last events of its document have not run (FireFramesRemoved):
+    // its scripts still see it open, with its parent and top (B562)
+    bool ending = false;
+    bool Gone() const { return closed && !ending; }
   };
   std::vector<FrameWindow> windows;
   uint64_t windowsCreated = 0;
@@ -2613,6 +2619,8 @@ static bool DoCustomElementCreate(JSContext* cx, CustomElementDefinition* aDefin
 // [CEReactions] (CustomElementReactionsStack::EnterCEReactions and LeaveCEReactions): a native
 // that can enqueue reactions runs them before it returns. Inactive inside a bridge.js method made
 // of several changes (__mrtCEReactions), whose own scope runs them once at its end.
+static void FireFramesRemoved(JSContext* cx);
+
 class AutoCEReaction {
  public:
   explicit AutoCEReaction(JSContext* cx) : mCx(cx), mActive(!tJs->ce.mInCompoundMethod) {
@@ -2625,6 +2633,10 @@ class AutoCEReaction {
   ~AutoCEReaction() {
     if (!mActive) return;
     CustomElements& ce = tJs->ce;
+    if (tJs->framesRemoved) {
+      JS::AutoSaveExceptionState saved(mCx);
+      FireFramesRemoved(mCx);
+    }
     if (ce.mIsElementQueuePushedForCurrentRecursionDepth) {
       JS::AutoSaveExceptionState saved(mCx);  // the native's own exception survives the reactions
       PopAndInvokeElementQueue(mCx);
@@ -3606,7 +3618,7 @@ static void LiveRangesReplaceData(uint32_t aNode, uint32_t aOffset, uint64_t aCo
 
 static void FramesInserted(JSContext* cx, uint32_t aRoot);
 static std::vector<size_t> FramesIn(uint32_t aChild);
-static void CloseWindow(size_t aIndex);
+static void CloseWindow(size_t aIndex, bool aRemoved = false);
 static void FrameRemoved(uint32_t aFrame);
 
 // nsINode::RemoveChildNode with notification; the frames removed end (nsFrameLoader::Destroy from
@@ -3620,7 +3632,8 @@ static bool RemoveChildNode(uint32_t aParent, uint32_t aChild) {
   std::vector<uint32_t> elements;
   for (size_t i : frames) elements.push_back(tJs->windows[i].frame);
   for (uint32_t el : elements) FrameRemoved(el);
-  for (size_t i : frames) CloseWindow(i);
+  for (size_t i : frames) CloseWindow(i, true);
+  if (!frames.empty()) tJs->framesRemoved = true;
   return removed;
 }
 
@@ -8123,6 +8136,9 @@ static bool DynamicImportTask(JSContext* cx, unsigned argc, JS::Value* vp) {
   args.rval().setUndefined();
   if (!args.get(0).isObject()) return true;
   JS::RootedObject closure(cx, &args[0].toObject());
+  // (`cancelled`: a navigation of the frame ended the load. Nothing goes into the module map, which
+  // other windows use too)
+  bool cancelled = JS::ToBoolean(args.get(1));
   JS::RootedValue requestValue(cx), payload(cx), urlValue(cx);
   std::string url;
   if (!JS_GetProperty(cx, closure, "moduleRequest", &requestValue) || !JS_GetProperty(cx, closure, "payload", &payload) ||
@@ -8132,7 +8148,7 @@ static bool DynamicImportTask(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::RootedObject moduleRequest(cx, &requestValue.toObject());
   ModuleLoadRequest request{ModuleLoadRequest::Kind::DynamicImport, url,
                             JS::GetModuleRequestType(cx, moduleRequest)};
-  StartModuleLoad(cx, &request);
+  if (!cancelled) StartModuleLoad(cx, &request);
   ModuleScript* ms = request.mModuleScript;
   if (ms && ms->HasParseError()) {
     JS::RootedValue parseError(cx, ms->mParseError);
@@ -11917,20 +11933,37 @@ static void FrameRemoved(uint32_t aFrame) {
 
 // Close window `aIndex` and the windows of the frames in its document; its __mrt.windowClosed ends
 // the cross-origin frames it opened (B249), as their browsing contexts are its descendants.
-static void CloseWindow(size_t aIndex) {
+// `aRemoved`: its frame was removed, so that its document may have events left (FireFramesRemoved).
+static void CloseWindow(size_t aIndex, bool aRemoved) {
   MrtJs* js = tJs;
   if (js->windows[aIndex].closed) return;
   js->windows[aIndex].closed = true;
+  js->windows[aIndex].ending = aRemoved;
   uint32_t doc = js->windows[aIndex].doc;
   StopParser(doc);  // (Document::StopDocumentLoad, from the document viewer's Stop)
   mrt_dom_window_closed(js->host, doc);
   for (size_t i = 0; i < js->windows.size(); i++) {
-    if (!js->windows[i].closed && js->windows[i].frame && mrt_dom_node_document(js->host, js->windows[i].frame) == doc) CloseWindow(i);
+    if (!js->windows[i].closed && js->windows[i].frame && mrt_dom_node_document(js->host, js->windows[i].frame) == doc) CloseWindow(i, aRemoved);
   }
   // (`windows` grows only when a window is created, never in these hooks; the global is rooted)
   JSContext* cx = js->cx;
   JS::RootedObject global(cx, *js->windows[aIndex].global);
-  CallWindowHook(cx, global, "windowClosed", JS::HandleValueArray::empty());
+  JS::RootedValue removed(cx, JS::BooleanValue(aRemoved));
+  CallWindowHook(cx, global, "windowClosed", JS::HandleValueArray(removed));
+}
+
+// The last events of the documents of removed frames (bridge.js's framesRemoved), once the DOM operation
+// is over: Gecko's nsFrameLoader::Destroy waits until scripts may run (B562).
+static void FireFramesRemoved(JSContext* cx) {
+  tJs->framesRemoved = false;
+  JS::RootedObject global(cx, *tJs->global);
+  std::vector<size_t> ending;
+  for (size_t i = 0; i < tJs->windows.size(); i++) {
+    if (tJs->windows[i].ending) ending.push_back(i);
+  }
+  CallWindowHook(cx, global, "framesRemoved", JS::HandleValueArray::empty());
+  // (`windows` only grows; a frame that a listener removed meanwhile ended in a call of its own)
+  for (size_t i : ending) tJs->windows[i].ending = false;
 }
 
 // Before `aChild` is removed: the windows of the frame elements in its subtree, to close after.
@@ -12033,11 +12066,11 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       // the windows under it)
       bool stepped = false, root = false;
       for (MrtJs::FrameWindow* w = self;; w = FrameWindowOf(g)) {
-        if (!w || (!w->closed && !w->frame)) {
+        if (!w || (!w->Gone() && !w->frame)) {
           root = true;
           break;
         }
-        if (w->closed) break;
+        if (w->Gone()) break;
         JSObject* parent = WindowGlobalForDoc(mrt_dom_node_document(js->host, w->frame));
         if (!parent) break;
         g = parent;
@@ -12048,13 +12081,15 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       return ViewOfWindow(cx, g, args.rval());
     }
     case 3: {
-      if (!self || self->closed || !self->frame) {
+      if (!self || self->Gone() || !self->frame) {
         args.rval().setNull();
         return true;
       }
       // null when the embedder is of another origin (Window::GetFrameElement's subsumes check)
       JSObject* embedder = WindowGlobalForDoc(mrt_dom_node_document(js->host, self->frame));
-      if (!embedder || !SameOriginGlobals(current, embedder)) {
+      // (of the frames that end together, the one removed has left its element already)
+      MrtJs::FrameWindow* around = embedder ? FrameWindowOf(embedder) : nullptr;
+      if (!embedder || !SameOriginGlobals(current, embedder) || (self->ending && !(around && around->ending))) {
         args.rval().setNull();
         return true;
       }
@@ -12080,7 +12115,7 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       // a window of another origin comes through the engine's wrapper between compartments
       JSObject* target = UnwrapWindow(&args.get(1).toObject());
       MrtJs::FrameWindow* w = FrameWindowOf(target);
-      args.rval().setBoolean(w && w->closed);
+      args.rval().setBoolean(w && w->Gone());
       return true;
     }
     case 6: {
@@ -12174,11 +12209,11 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       JSObject* g = UnwrapWindow(&args.get(1).toObject());
       bool top = JS::ToBoolean(args.get(2)), stepped = false, root = false;
       for (MrtJs::FrameWindow* w = FrameWindowOf(g);; w = FrameWindowOf(g)) {
-        if (!w || (!w->closed && !w->frame)) {
+        if (!w || (!w->Gone() && !w->frame)) {
           root = true;
           break;
         }
-        if (w->closed) break;
+        if (w->Gone()) break;
         JSObject* parent = WindowGlobalForDoc(mrt_dom_node_document(js->host, w->frame));
         if (!parent) break;
         g = parent;

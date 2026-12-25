@@ -782,10 +782,11 @@
   //
   // The window's load waits for what the document started loading before it: a script inserted by
   // script, until it has run and fired its load or error (its channel is in the document's load
-  // group); an async XMLHttpRequest, until loadend; a stylesheet link inserted by script, until its
+  // group); a stylesheet link inserted by script, until its
   // load or error; a frame, until its own load (nsDocShell blocks the parent document while a frame
   // loads; a cross-origin frame until its load reaches the embedder, BrowserBridgeChild's
-  // UnblockOwnerDocsLoadEvent). fetch() blocks nothing here: the bridge answers it at once. Once the
+  // UnblockOwnerDocsLoadEvent). fetch(), an XMLHttpRequest and a preload link
+  // block nothing (LOAD_BACKGROUND; B562). Once the
   // document is parsed (documentLoaded), the load fires when nothing blocks it, in a task after the
   // last unblocking (Document::UnblockOnload posts DoUnblockOnload). A new document in the window
   // (a frame navigated) starts again; the old one's unblockings then do nothing.
@@ -1914,8 +1915,16 @@
       }
       const r = forward(req.url, req.method, req.headers, req.body, req.credentials,
         { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive });
+      if (r.pending && !r.job) return new Promise(() => {});
+      if (isFrameWindow) return new Promise((resolve, reject) => {
+        // (a navigation of the frame ends it: FetchDriver's OnStopRequest, B562)
+        const load = trackOtherLoad(() => reject(new TypeError("NetworkError when attempting to fetch resource.")));
+        receiveResponse(r, load.dropped).then(response => {
+          load();
+          if (!load.dropped()) resolve(new Response(response.body, response));
+        }).catch(reject);
+      });
       if (r.job) return receiveResponse(r).then(response => new Response(response.body, response));
-      if (r.pending) return new Promise(() => {});
       return new Promise(resolve => afterNetwork(r, () => resolve(new Response(r.body, r))));
     } catch (e) {
       return promiseReject(e);
@@ -2222,7 +2231,7 @@
         catch (e) { report("console", "error", ["XMLHttpRequest:", e]); return null; }
       };
       const complete = r => {
-        if (this._aborted) return;
+        if (this._aborted || load.dropped()) return;
         // a long poll Firefox has not answered: the request stays in flight, no events
         if (r && r.pending) return;
         // an async answer goes through HEADERS_RECEIVED and LOADING first, each with its
@@ -2235,10 +2244,10 @@
           this._responseHeaders = new Headers(r.headers);
           this._rawHeaders = r.rawHeaders || null;
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
-          if (this._aborted) return;
+          if (this._aborted || load.dropped()) return;
           this.readyState = 3;
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
-          if (this._aborted) return;
+          if (this._aborted || load.dropped()) return;
         }
         this.readyState = 4;
         if (r) {
@@ -2261,23 +2270,31 @@
           this.dispatchEvent(trustEvent(new Event(type)));
         }
       };
+      // A navigation of the frame ends the request without an error event. Only in a frame of that frame
+      // is there an abort event (XMLHttpRequestMainThread::OnStopRequest, the "navigation" reason; B562).
+      const generation = this._fetchGeneration = {};
+      const load = trackOtherLoad(nested => {
+        if (this._aborted || this._fetchGeneration !== generation) return;
+        this._fetchGeneration = null;
+        const text = this.responseType === "" || this.responseType === "text";
+        objectAssign(this, { readyState: 4, status: 0, statusText: "", responseURL: "", responseText: "", response: text ? "" : null, responseXML: null,
+          _responseHeaders: new Headers(), _rawHeaders: null, _responseBytes: null });
+        for (const type of nested ? ["readystatechange", "abort", "loadend"] : ["readystatechange", "loadend"]) {
+          this.dispatchEvent(trustEvent(new Event(type)));
+        }
+      });
       if (this._async) {
-        const unblock = blockOnload("xhr " + this._url);
         const r = request();
         if (r?.job) {
-          const generation = this._fetchGeneration = {};
           this._aborted = false;
-          receiveResponse(r, () => this._aborted || this._fetchGeneration !== generation).then(response => {
+          receiveResponse(r, () => this._aborted || load.dropped() || this._fetchGeneration !== generation).then(response => {
             if (this._fetchGeneration === generation) complete(response);
           }, error => {
             if (this._fetchGeneration !== generation || this._aborted) return;
             report("console", "error", ["XMLHttpRequest:", error]); complete(null);
-          }).finally(unblock);
-        } else {
-          if (r && r.pending) { unblock(); return; }
-          afterNetwork(r, () => { try { complete(r); } finally { unblock(); } });
-        }
-      } else complete(request());
+          }).finally(load);
+        } else if (!(r && r.pending)) afterNetwork(r, () => { load(); complete(r); });
+      } else { load(); complete(request()); }
     }
   }
   global.__mrt.defineEventHandlers(XMLHttpRequest.prototype, ["onreadystatechange"]);
@@ -2866,14 +2883,18 @@
   // delays it no more. After the load, `task` runs in the task that saw the last answer.
   global.__mrt.startImport = (url, moduleType, task, closure) => {
     const loading = !isWorker && !loadFired;
-    let unblock = null;
+    let unblock = null, load = null;
     if (env.fetchAsync && loadModuleGraph(url, null, () => runLoadedScript(() => {
+      load();
+      if (load.dropped()) return;
       if (!loading) { task(closure); return; }
       unblock();
       // (queued a task later: other imports that end with this answer unblock the load first)
       global.__mrt.queueTask(() => global.__mrt.queueTask(task, closure));
     }), moduleType)) {
       if (loading) unblock = blockOnload("import " + url);
+      // (a navigation of the frame rejects it with the error of a module that does not load; B562)
+      load = trackOtherLoad(() => task(closure, true), () => { if (load.dropped() && loading) unblock(); });
       return;
     }
     global.__mrt.queueTask(task, closure);
@@ -4590,23 +4611,25 @@
     if (as === null) return;
     let url;
     try { url = parseURL(resolveInDocument(readAttribute(el, "href"))).href; } catch (e) { return; }
-    const unblock = blockOnload("preload " + url);
     // (a link removed meanwhile gets no event: UnbindFromTree cancels its preload)
+    const tell = failed => { if (el.isConnected) el.dispatchEvent(trustEvent(new Event(failed ? "error" : "load"))); };
+    // A navigation of the frame ends it with a load event, as Firefox does not tell a page what became of
+    // another origin's resource (PreloaderBase::NotifyStart's mShouldFireLoadEvent). For an image it never
+    // does (B562).
+    const load = trackOtherLoad(() => tell(as !== "image" && parseURL(url).origin === global.origin));
+    load.last = true;
     const finish = r => {
-      try {
-        const failed = preloadFailed(as, url, r);
-        if (el.isConnected) el.dispatchEvent(trustEvent(new Event(failed ? "error" : "load")));
-      } finally { unblock(); }
+      load();
+      if (!load.dropped()) tell(preloadFailed(as, url, r));
     };
     const [op, request] = preloadRequest(el, as, url);
     // With live jobs (the HTTP viewer) the page goes on while it loads (B553)
     if (op === "image" ? env.imageAsync : env.fetchAsync) request.call = "start";
     let r = null;
     try { r = bridge(op, request); } catch (e) { r = null; }
-    if (r && r.job) pollJob(op, r.job, {}, () => !el.isConnected, finish, () => finish(null));
-    // (Firefox would still be loading it)
-    else if (r && r.pending) unblock();
-    else afterNetwork(r, () => finish(r));
+    if (r && r.job) pollJob(op, r.job, {}, () => load.dropped() || !el.isConnected, finish, () => finish(null));
+    // (one still pending: Firefox would still be loading it)
+    else if (!(r && r.pending)) afterNetwork(r, () => finish(r));
   };
   // Whether the sheet's media does not match, so that nothing waits for it (SheetLoadData::ShouldDefer)
   const sheetDefers = el => {
@@ -4926,7 +4949,20 @@
     loads.add(end);
     return end;
   }
+  // What else the document loads: its images, import()s, XMLHttpRequests, fetch()es and preload links.
+  // A navigation of the frame ends them too (B562).
+  const otherLoads = new Set();
+  // Adds a load to otherLoads, as trackLoad does. `cancelled` tells the page that it was cancelled, given
+  // whether that was in a frame of the navigated one; `unblock` lets the load event go on. The function
+  // returned may get `stopped`, called when it is cancelled, before any event, and `last`, whether its
+  // event comes after the others'.
+  function trackOtherLoad(cancelled, unblock = () => {}) {
+    const end = trackLoad(isFrameWindow ? otherLoads : new Set(), unblock, null, null);
+    end.cancelled = cancelled;
+    return end;
+  }
   function ownFrameTurn() {
+    if (!isFrameWindow) return 0;
     try {
       const el = global.frameElement;
       return el ? el.ownerDocument.defaultView.__mrt.frameTurn(el) : 0;
@@ -4941,6 +4977,7 @@
     blockingSheets.clear();
     for (const end of [...writtenLoads]) end.drop();
   }
+  function dropOtherLoads() { for (const end of [...otherLoads]) end.drop(); }
   // The same for what scripts inserted
   function dropInsertedLoads() {
     orderedScripts.length = 0;
@@ -5012,6 +5049,7 @@
       failed.push({ element, sheet });
     }
     const waiting = new Set(arrayFrom(loadedInTurn, entry => entry.unblock));
+    const others = [...otherLoads].filter(end => !goesOn(end));
 
     // The load events: none of this document's come any more.
     writtenEnded = false;
@@ -5027,6 +5065,10 @@
     onLoaded = null;
     blockingSheets.clear();
     for (const end of own) if (!waiting.has(end)) end.drop();
+    for (const end of others) {
+      end.drop();
+      if (end.stopped) end.stopped();
+    }
     if (stopsParser) global.__mrt.setReadyState("interactive");
     else if (loading && !written) global.__mrt.setReadyState("complete");
     if (then) then(true);
@@ -5063,6 +5105,12 @@
         if (loadedInTurn.has(entry)) entry.run();
         else failCancelled(entry.node);
       }
+      // (each as a callback of the page's, so that a rejection's handlers run in this document too)
+      for (const end of [...others.filter(end => !end.last), ...others.filter(end => end.last)]) {
+        if (document !== stopped) return;
+        global.__mrt.enterCallback();
+        try { end.cancelled(turn === null); } finally { global.__mrt.leaveCallback(); }
+      }
       if (end !== null && parseEnd === end) runParseEnd(end);
     });
     return () => {
@@ -5071,6 +5119,27 @@
       if (!loadArmed) loadFired = true;
       global.__mrt.setReadyState("complete");
     };
+  }
+  // This window's frame was removed: ends its document's load, and returns what fires the events that this
+  // brings, or null (nsDocShell::Destroy's Stop; B562). The windows of its frames have ended before.
+  //
+  // - a script-created parser still open, or a parser that waits for a script: interactive; the
+  //   latter's document is complete then
+  // - only frames held the load event back: the document's load events
+  // - a loaded document: complete, without its load event. A written one: nothing
+  function endRemovedLoad() {
+    const closed = document, waits = parseEnd !== null && !!parseEnd.ahead?.length;
+    const loading = loadArmed && !loadFired, state = s => { if (document === closed) global.__mrt.setReadyState(s); };
+    let events = null;
+    if (writtenParsing) events = () => state("interactive");
+    else if (waits) events = () => { state("interactive"); state("complete"); };
+    else if ((writtenEnded || loading) && onloadBlockCount === 0) {
+      const written = writtenEnded;
+      return () => { if (written) global.__mrt.writtenLoadTask(closed)(); else fireLoad(); };
+    } else if (!writtenEnded && (loading || parseEnd !== null)) events = () => state("complete");
+    writtenParsing = writtenEnded = false;
+    loadFired = true;
+    return events;
   }
   // (set while the end of the parse goes on after a navigation cancelled the load)
   let loadCancelled = false;
@@ -13734,7 +13803,10 @@
       global.__mrt.queueTask(imageEventTask(el, imageRequest, "error"));
       return;
     }
-    const unblock = blockOnload("image " + url);
+    // (a navigation of the frame ends it without an event: the request then counts as broken, and what
+    // decode() returned stays pending; B562)
+    const unblock = trackOtherLoad(() => {}, blockOnload("image " + url));
+    unblock.stopped = () => { imageRequest.status = "broken"; tellImageLayout(el); };
     let r;
     try {
       const ask = { url, crossOrigin: button ? null : readAttribute(el, "crossorigin"), referrerPolicy: button ? null : readAttribute(el, "referrerpolicy") };
@@ -13752,14 +13824,15 @@
     } catch (e) { r = { ok: false, ms: 0 }; }
     if (r && r.job) {
       // (a request replaced meanwhile is cancelled at its next poll)
-      receiveResponse(r, () => st.current !== imageRequest && st.pending !== imageRequest, "image")
-        .then(response => { if (response) finishImage(el, st, imageRequest, response); }, () => finishImage(el, st, imageRequest, { ok: false }))
+      receiveResponse(r, () => unblock.dropped() || st.current !== imageRequest && st.pending !== imageRequest, "image")
+        .then(response => { if (response && !unblock.dropped()) finishImage(el, st, imageRequest, response); },
+          () => { if (!unblock.dropped()) finishImage(el, st, imageRequest, { ok: false }); })
         .finally(unblock);
       return;
     }
     // still loading in Firefox (mini_realsites.py PENDING_MS): it stays loading, no event
     if (r && r.pending) { unblock(); return; }
-    afterNetwork(r, () => { try { finishImage(el, st, imageRequest, r); } finally { unblock(); } });
+    afterNetwork(r, () => { try { if (!unblock.dropped()) finishImage(el, st, imageRequest, r); } finally { unblock(); } });
   }
   // The request ended (OnLoadComplete): a pending one becomes current, then load or error at the element
   function finishImage(el, st, request, r) {
@@ -17290,6 +17363,7 @@
       dropParserBlock();
       dropWrittenLoads();
       dropInsertedLoads();
+      dropOtherLoads();
       heldScripts.length = 0;
       holdTimer = null;
       writtenParsing = writtenEnded = loadCancelled = false;
@@ -18755,12 +18829,23 @@
     // cross-origin document ends as a replaced one does, an open still queued is dropped, and a
     // deferred navigation (prelude.js's frameDetached) is discarded
     frameRemoved(el) { global.__mrt.frameDetached(el); global.__mrt.frameSubmission(el); replaceCrossOriginFrame(el); },
+    // (the C++ layer's AutoCEReaction) the DOM operation that removed frames is over
+    framesRemoved() { for (const events of share("removedFrames", () => []).splice(0)) events(); },
     // (the C++ layer's CloseWindow) this window is gone, a removed frame's or a navigated one's: the
     // cross-origin frames it opened go with it
-    windowClosed() {
+    // (`removed`: the frame was removed. Its document's last events come when the DOM operation is over,
+    // framesRemoved, as Firefox's come when scripts may run again)
+    windowClosed(removed) {
+      const then = onLoaded, events = removed ? endRemovedLoad() : null;
+      if (events) share("removedFrames", () => []).push(events);
+      if (removed) {
+        onLoaded = null;
+        if (then) then(true);
+      }
       dropParserBlock();
       dropWrittenLoads();
       dropInsertedLoads();
+      dropOtherLoads();
       parseEnd = null;
       heldScripts.length = 0;
       holdTimer = null;

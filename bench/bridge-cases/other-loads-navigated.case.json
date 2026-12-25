@@ -1,0 +1,9 @@
+{
+  "about": "images, preload links, XMLHttpRequest and fetch() of a frame's document, written or loaded, which is navigated or removed while they load (GAPS B562): which events and callbacks come, and in which document; and the readystatechange of a removed frame",
+  "doc": true,
+  "url_suffix": "?ws={ws}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 17
+}

@@ -409,6 +409,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task 9f3f1) what blocks the document's load, not fired yet
     ("bridge.js writtenLoads", "busy:document still loading (Firefox keeps a loading page out of the bfcache)"),
     ("bridge.js insertedLoads", "busy:script or stylesheet still loading"),
+    ("bridge.js otherLoads", "busy:image, module, preload or request still loading"),
     ("bridge.js onloadBlockers", "busy:document still loading (Firefox keeps a loading page out of the bfcache)"),
     // (task 9f3f1) the scopes of bridge.js's sourceBufferAppendTask and sourceBufferRemoveTask
     ("bridge.js appendTaskBuffer", "timers"),

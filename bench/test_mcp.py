@@ -1950,6 +1950,81 @@ class Headless(Service):
                 await until([[log, "complete", True] for log in want])
         self.run_async(flow())
 
+    def test_other_loads_are_cancelled(self):
+        """B562: a navigation of a frame also cancels the images, import()s, XMLHttpRequests, fetch()es and
+        preload links of its document, with Firefox's events, all in the old document. A removed frame's
+        document becomes complete within remove(), and nothing it loaded tells its scripts any more"""
+        names = ["image", "import", "xhr", "fetch", "preload", "blocking", "next"]
+        held = {name: threading.Event() for name in names}
+        page = """<!doctype html><title>other loads</title><body><script>
+            const logs = { all: [], nested: [], removed: [], waits: [], around: [] }, frames = {};
+            window.ran = (win, name) => logs[win.name || win.parent.name].push(name + ' ' + win.document.readyState);
+            const close = '</scr' + 'ipt>';
+            const events = `<script>document.addEventListener('readystatechange', () => top.ran(window, 'state'));
+              addEventListener('load', () => top.ran(window, 'load'));${close}`;
+            const loads = `<script>const tell = (o, name, types) => { for (const t of types) o.addEventListener(t, () => top.ran(window, name + ' ' + t)); return o; };
+              const both = ['load', 'error'];
+              window.image = tell(new Image(), 'image', both); image.src = '/s/image.gif';
+              import('/s/import.js').then(() => top.ran(window, 'import resolved'), e => top.ran(window, 'import ' + e.name));
+              window.x = tell(new XMLHttpRequest(), 'xhr', ['load', 'error', 'abort', 'loadend']); x.open('GET', '/s/xhr.txt'); x.send();
+              fetch('/s/fetch.txt').then(() => top.ran(window, 'fetch resolved'), e => top.ran(window, 'fetch ' + e.name));
+              document.head.append(tell(Object.assign(document.createElement('link'), { rel: 'preload', as: 'script', href: '/s/preload.js' }), 'preload', both));${close}`;
+            const make = (name, html) => {
+              const f = frames[name] = document.createElement('iframe');
+              f.name = name;
+              f.srcdoc = html;
+              document.body.append(f);
+            };
+            const inner = html => `<iframe></iframe><script>document.querySelector('iframe').srcdoc = ${JSON.stringify(html).replaceAll('</', '<\\\\/')};${close}`;
+            make('all', loads);
+            make('nested', inner(loads));
+            make('removed', events + loads);
+            make('waits', events + `<script src="/s/blocking.js">${close}`);
+            make('around', events + inner(loads));
+            const docs = Object.keys(logs).map(name => () => frames[name].contentDocument);
+            const state = () => [Object.values(logs).map(log => log.join()), docs.map(doc => { const d = doc(); return d && d.readyState; })];
+            const act = () => {
+              for (const name of ['removed', 'waits', 'around']) { frames[name].remove(); logs[name].push('removed'); }
+              for (const name of ['all', 'nested']) { frames[name].removeAttribute('srcdoc'); frames[name].src = '/s/next.html?' + name; }
+            };
+            </script>"""
+        types = {"next": ("text/html", "<i id=next></i>"), "image": ("image/gif", "GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;")}
+        self.held_page(page, held.get, lambda name: types.get(name) or ("text/javascript", f"top.ran(window, '{name}');"))
+
+        async def flow():
+            async with self.client() as client:
+                rid, doc, until = await self.page_state(client)
+                await until([["", "", "state interactive", "", "state interactive"], ["interactive", "interactive", "interactive", "loading", "interactive"]])
+                await self.value_of(client, rid, doc, "() => act()")
+                # (the XMLHttpRequest of a frame in the navigated one gets an abort event too)
+                want = ["xhr loadend complete,import TypeError complete,fetch TypeError complete,preload error complete",
+                        "xhr abort complete,xhr loadend complete,import TypeError complete,fetch TypeError complete,preload error complete",
+                        "state interactive,state complete,removed",
+                        "state interactive,state complete,removed",
+                        "state interactive,state complete,load complete,removed"]
+
+                async def until_same(states):
+                    # (the events of different loads come in no fixed order in Firefox)
+                    end = time.monotonic() + 20
+                    while True:
+                        logs, now = await self.value_of(client, rid, doc, "() => state()")
+                        same = [sorted(log.split(",")) for log in logs[:2]] == [sorted(log.split(",")) for log in want[:2]] and logs[2:] == want[2:]
+                        if same and now == states or time.monotonic() > end:
+                            self.assertEqual((sorted(logs[0].split(",")), sorted(logs[1].split(",")), logs[2:], now),
+                                             (sorted(want[0].split(",")), sorted(want[1].split(",")), want[2:], states))
+                            return
+                        await asyncio.sleep(0.1)
+                await until_same(["complete", "complete", None, None, None])
+                self.assertTrue(await self.value_of(client, rid, doc, "() => frames.all.contentWindow.image.complete"))
+                for name in names[:-1]:
+                    held[name].set()
+                await asyncio.sleep(0.5)
+                await until_same(["complete", "complete", None, None, None])
+                held["next"].set()
+                await until_same(["complete", "complete", None, None, None])
+                self.assertTrue(await self.value_of(client, rid, doc, "() => ['all', 'nested'].every(name => frames[name].contentDocument.getElementById('next'))"))
+        self.run_async(flow())
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")
