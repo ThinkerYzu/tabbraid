@@ -64,9 +64,9 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 37;
+pub const FORMAT_VERSION: u64 = 38;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 45;
+pub const REGISTRY_VERSION: u64 = 46;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -4832,12 +4832,13 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
             }
         }
         // The session history (task 0f663): null, or the document's URL, the current index, the scroll
-        // restoration mode and the entries [url, state, scroll offsets or null, another document's],
-        // the current one this document's at its URL. (bridge.js's restoreHistory checks the origins.)
+        // restoration mode, the entries [url, the state's encoding as JSON or null, scroll offsets or
+        // null, another document's], the current one this document's at its URL, and null or the
+        // object made of the current state, which has an encoding unless that is null. (bridge.js's restoreHistory checks the origins.)
         match &state["history"] {
             Value::Null => {}
             Value::Object(history) => {
-                if history.len() != 4 {
+                if history.len() != 5 {
                     return Err(invalid());
                 }
                 let url = history.get("url").and_then(Value::as_str).filter(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES);
@@ -4852,7 +4853,9 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                     if !entry[0].as_str().is_some_and(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES) || !entry[3].is_boolean() {
                         return Err(invalid());
                     }
-                    value(&entry[1], false)?;
+                    if !entry[1].is_null() && !entry[1].as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES && serde_json::from_str::<Value>(s).is_ok()) {
+                        return Err(invalid());
+                    }
                     match &entry[2] {
                         Value::Null => {}
                         Value::Array(offsets) if offsets.len() == 2 && offsets.iter().all(Value::is_number) => {}
@@ -4862,6 +4865,11 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 let current = entries.get(index).and_then(Value::as_array).ok_or_else(invalid)?;
                 if current[0].as_str() != Some(url) || current[3] != json!(false) {
                     return Err(invalid());
+                }
+                match history.get("made") {
+                    Some(Value::Null) => {}
+                    Some(made) if !current[1].is_null() || made == &json!(["z"]) => value(made, false)?,
+                    _ => return Err(invalid()),
                 }
             }
             _ => return Err(invalid()),

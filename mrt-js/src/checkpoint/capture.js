@@ -4059,9 +4059,10 @@
       return [origin, Array.from(items, ([k, v]) => [value(k)[1], value(v)[1]])];
     });
     // Each window's session history (task 0f663), through its bridge.js's historyState: the document's
-    // URL, the entries (URL, state, the scroll offset saved when it was left, whether it is another
-    // document's), the current index and scrollRestoration. A state is a structured clone the page
-    // may also hold (history.state), saved as a value so it keeps its identity. null when the window
+    // URL, the entries (URL, the state's encoding or null, the scroll offset saved when it was left,
+    // whether it is another document's), the current index and scrollRestoration, and `made`: null, or
+    // the object made of the current state (task 3902e96d), a value because the page may hold it
+    // (history.state) or have changed it. null when the window
     // has no bridge or its entries were never made (its URL is then the one the bridge loaded at).
     for (const realm of realms) {
       realm.history = null;
@@ -4086,12 +4087,15 @@
         const scroll = own(entry, "scroll");
         const offsets = scroll instanceof Debugger.Object ? [own(scroll, "0"), own(scroll, "1")] : null;
         if (offsets && !offsets.every(Number.isFinite)) throw new Error("session history entry");
-        list.push([href, value(own(entry, "state")), offsets, own(entry, "other") === true]);
+        const encoded = own(entry, "state");
+        if (encoded !== null && !(typeof encoded === "string" && encoded.length <= limits.string)) throw new Error("session history state");
+        list.push([href, encoded, offsets, own(entry, "other") === true]);
       }
       // (a frame window keeps its entries when its document changes: its current entry is then
       // another document's URL, which no restore can give it)
       if (list[index][0] !== url || list[index][3]) throw new Error("session history of an earlier document of a frame window");
-      realm.history = { url, index, scrollRestoration, entries: list };
+      const made = own(state, "made");
+      realm.history = { url, index, scrollRestoration, entries: list, made: made instanceof Debugger.Object ? value(own(made, "state")) : null };
     }
     // (task 9f3f1) Each window's focused element (a node record, or null after a blur) and its
     // number, through its bridge.js's focusState; null when nothing moved the focus

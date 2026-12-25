@@ -1,0 +1,35 @@
+load, at first null, the same object true 
+-- the object given to pushState and the one read
+the given one false, twice the same true
+n 1 list 1,2 added undefined toJSON undefined
+changed: n 101 list 1,2,changed added function toJSON undefined, the same object true
+n 2 list 2,3 added undefined toJSON undefined
+changed: n 102 list 2,3,changed added function toJSON undefined, the same object true
+popstate n 1 list 1,2 added undefined toJSON undefined, history.state true 
+-- Back in the document
+the object held before false
+changed: n 101 list 1,2,changed added function toJSON undefined, the same object true
+popstate n 2 list 2,3 added undefined toJSON undefined, history.state true ?two
+-- Forward in the document
+changed: n 102 list 2,3,changed added function toJSON undefined, the same object true
+load, at first n 2 list 2,3 added undefined toJSON undefined, the same object true ?two
+-- away and Back
+changed: n 102 list 2,3,changed added function toJSON undefined, the same object true
+load, at first n 2 list 2,3 added undefined toJSON undefined, the same object true ?two
+-- reload
+changed: n 102 list 2,3,changed added function toJSON undefined, the same object true
+popstate n 1 list 1,2 added undefined toJSON undefined, history.state true 
+-- Back after the reload
+changed: n 101 list 1,2,changed added function toJSON undefined, the same object true
+replaceState of the changed one: DataCloneError
+after the error the same object true
+replaced: n 101 list 1,2,changed added undefined toJSON undefined, the same object false
+load, at first n 101 list 1,2,changed added undefined toJSON undefined, the same object true 
+-- reload after replaceState
+changed: n 201 list 1,2,changed,changed added function toJSON undefined, the same object true
+after a fragment: null
+popstate n 101 list 1,2,changed added undefined toJSON undefined, history.state true 
+-- Back to before the fragment
+n 7 list 7,8 added undefined toJSON undefined
+frame: n 9 list 8,9 added function toJSON undefined
+frame after its reload: n 8 list 8,9 added undefined toJSON undefined

@@ -11,7 +11,7 @@
   if (location.hash !== "#fourth" || location.pathname !== "/pushed" || location.search !== "?x=1") fail("location parts");
   if (fx.loc !== location || fx.hist !== history || document.location !== location) fail("Location or History identity");
   if (history.length !== 5) fail("length " + history.length);
-  if (fx.held !== history.state || JSON.stringify(history.state) !== '{"n":4}') fail("state " + JSON.stringify(history.state));
+  if (fx.held !== history.state || JSON.stringify(history.state) !== '{"n":5}' || history.state.added() !== "kept") fail("state " + JSON.stringify(history.state));
   if (history.scrollRestoration !== "manual") fail("scrollRestoration");
   if (fx.log.length) fail("events before any traversal: " + fx.log.join());
 }

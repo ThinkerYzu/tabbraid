@@ -1073,13 +1073,13 @@
     realmNatives[realm].selection(intrinsic(["%Selection%"], realm), value(type), value(anchor), value(anchorOffset), value(focus),
       value(focusOffset), value(text), value(range));
   });
-  // Each window's session history (task 0f663): its document's URL and entries, their states the
-  // values made above (bridge.js's restoreHistory, which refuses entries its document could not have).
+  // Each window's session history (task 0f663): its document's URL and entries, and the object of
+  // the current state, a value made above (bridge.js's restoreHistory, which refuses entries its document could not have).
   windowStates.forEach((state, realm) => {
     const saved = state.history;
     if (!saved) return;
     realmGlobals[realm].__mrt.restoreHistory(saved.url, saved.index, saved.scrollRestoration,
-      saved.entries.map(([url, s, scroll, other]) => [url, value(s), scroll, other]));
+      saved.entries, saved.made && { state: value(saved.made) });
   });
   // (task 9f3f1) Each window's focused element (or null after a blur) and its number (bridge.js's
   // restoreFocus), now that its nodes exist

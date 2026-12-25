@@ -2487,6 +2487,11 @@ class Injected(Actions):
         without a load, each with its state and scroll offset (GAPS B579)."""
         self.assertEqual(self.restored_log("controls-restore-state.html"), firefox_log("controls-restore-state"))
 
+    def test_changed_history_state(self):
+        """What the page writes into its history.state object is not in the entry, which keeps the state that
+        pushState or replaceState got (GAPS B580)."""
+        self.assertEqual(self.restored_log("controls-restore-state-changed.html"), firefox_log("controls-restore-state-changed"))
+
     UNLOADING = """<!doctype html><title>unloading</title><input id=t value=d><script>
 window.ran = [];
 addEventListener("pagehide", () => { ran.push("pagehide"); t.value += " pagehide"; });

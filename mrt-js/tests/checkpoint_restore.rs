@@ -1394,8 +1394,8 @@ mod linux {
     }
 
     /// Check the history fixture on a page (history_check.js). With `last` (the last check of a page),
-    /// also send the viewer a snapshot (its `history` op is the parent's to check), go back twice and
-    /// forward once (popstate with each entry's state, hashchange), then back to the earlier document,
+    /// also send the viewer a snapshot (its `history` op is the parent's to check), go back twice,
+    /// forward by two and back (popstate with each entry's state, hashchange), then back to the earlier document,
     /// a navigation the driver is asked for with the page's entries (`navigate`, refused here).
     fn verify_history(page: &mut Page, last: bool) {
         assert!(page.eval(HISTORY_CHECK, "checkpoint-history-verify"), "history check failed");
@@ -1412,13 +1412,15 @@ mod linux {
         };
         step(page, "history.back();");
         step(page, "history.back();");
-        step(page, "history.forward();");
+        step(page, "history.go(2);");
+        step(page, "history.back();");
         let log = page.eval_string("historyFixture.log.join('|') + '|' + location.href + '|' + history.length", "checkpoint-history-verify");
         assert_eq!(
             log,
             "pop null true pushed?x=1#frag|hash pushed?x=1#fourth > pushed?x=1#frag|\
              pop {\"n\":1,\"list\":[1,\"two\"],\"nested\":{\"ok\":true}} true pushed?x=1|hash pushed?x=1#frag > pushed?x=1|\
-             pop null true pushed?x=1#frag|hash pushed?x=1 > pushed?x=1#frag|http://localhost:8000/pushed?x=1#frag|5"
+             pop {\"n\":4} true pushed?x=1#fourth|hash pushed?x=1 > pushed?x=1#fourth|\
+             pop null true pushed?x=1#frag|hash pushed?x=1#fourth > pushed?x=1#frag|http://localhost:8000/pushed?x=1#frag|5"
         );
         step(page, "history.go(-3);");
         assert_eq!(page.eval_string("location.href", "checkpoint-history-verify"), "http://localhost:8000/pushed?x=1#frag");
@@ -4787,7 +4789,12 @@ mod linux {
             assert!(ops.contains(&json!(["history", 4, 5, 0])), "{ops:?}");
             let navigate = logged.iter().find(|r| r["op"] == "navigate").expect("navigate request");
             assert_eq!((&navigate["url"], &navigate["traverse"]), (&json!(HISTORY_EARLIER), &json!(0)), "{navigate}");
-            assert_eq!(navigate["history"], json!({ "entries": entries, "index": 3, "own": [false, true, true, true, true] }), "{navigate}");
+            let sent = &navigate["history"];
+            assert_eq!((&sent["entries"], &sent["index"], &sent["own"]), (&entries, &json!(3), &json!([false, true, true, true, true])), "{navigate}");
+            // (the states as pushState and replaceState got them, not as the page changed them)
+            let states = &sent["states"];
+            assert!(states[0].is_null() && states[1].is_null() && states[3].is_null(), "{navigate}");
+            assert_eq!((&states[2][2]["n"], &states[4]), (&json!(1), &json!(["o", 0, { "n": 4 }])), "{navigate}");
             let image: Value = read_image(&first);
             let history = &image["graph"]["history"];
             assert_eq!((&history["url"], &history["index"], &history["scrollRestoration"]),
@@ -4807,6 +4814,10 @@ mod linux {
             rejects("/graph/history/scrollRestoration", json!("smooth"), false);
             rejects("/graph/history/entries/4/3", json!(true), false);
             rejects("/graph/history/entries/1/2", json!([0]), false);
+            rejects("/graph/history/entries/2/1", json!(1), false);
+            rejects("/graph/history/entries/2/1", json!("{"), false);
+            rejects("/graph/history/entries/4/1", Value::Null, false);
+            rejects("/graph/history/made", json!(["r", 1u64 << 40]), false);
             rejects("/graph/history/entries/2/0", json!("http://example.com/pushed"), true);
             println!("fresh-process history checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
         }

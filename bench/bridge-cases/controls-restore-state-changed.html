@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-state-changed</title>
+<!-- B580 (task 3902e96d): what the page writes into its history.state object is not in the history entry,
+     which has the state as pushState or replaceState got it. The object is the same one until the current
+     entry or its state changes. The steps and the driver are those of controls-restore-state.html.in. -->
+<script>
+// (no back-forward cache: every return to another document loads it)
+addEventListener("unload", () => {});
+const show = s => (s === null ? "null" : `n ${s.n} list ${s.list} added ${typeof s.added} toJSON ${typeof s.toJSON}`);
+const newState = n => ({ n, list: [n, n + 1] });
+const change = () => {
+  const s = history.state;
+  s.n += 100;
+  s.list.push("changed");
+  s.added = () => {}; // (what cannot be cloned)
+  log(`changed: ${show(history.state)}, the same object ${s === history.state}`);
+  return s;
+};
+const lines = JSON.parse(sessionStorage.getItem("lines") || "[]"), atStart = history.state;
+const log = s => { lines.push(s); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+let held;
+const steps = [
+  ["the object given to pushState and the one read", () => {
+    const given = newState(1);
+    history.replaceState(given, "");
+    held = history.state;
+    log(`the given one ${held === given}, twice the same ${held === history.state}`);
+    given.n = 50;
+    log(show(history.state));
+    change();
+    history.pushState(newState(2), "", "?two");
+    log(show(history.state));
+    change();
+    history.back();
+  }],
+  ["Back in the document", () => { log(`the object held before ${held === history.state}`); change(); history.forward(); }],
+  ["Forward in the document", () => { change(); location.href = "controls-restore-away.html"; }],
+  ["away and Back", () => { change(); location.reload(); }],
+  ["reload", () => { change(); history.back(); }],
+  ["Back after the reload", () => {
+    held = change();
+    try { history.replaceState(held, ""); } catch (e) { log(`replaceState of the changed one: ${e.name}`); }
+    log(`after the error the same object ${held === history.state}`);
+    delete held.added;
+    history.replaceState(held, "");
+    log(`replaced: ${show(history.state)}, the same object ${held === history.state}`);
+    location.reload();
+  }],
+  ["reload after replaceState", () => { change(); location.hash = "f"; log(`after a fragment: ${show(history.state)}`); setTimeout(() => history.back(), 50); }],
+  ["Back to before the fragment", () => {
+    // (as old versions of Prototype.js do)
+    Array.prototype.toJSON = Object.prototype.toJSON = () => "toJSON of the page";
+    history.replaceState(newState(7), "");
+    delete Array.prototype.toJSON;
+    delete Object.prototype.toJSON;
+    log(show(history.state));
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    frame.onload = () => {
+      frame.onload = () => { log(`frame after its reload: ${show(frame.contentWindow.history.state)}`); next(); };
+      const inner = frame.contentWindow;
+      inner.history.replaceState(newState(8), "");
+      inner.history.state.n = 9;
+      inner.history.state.added = () => {};
+      log(`frame: ${show(inner.history.state)}`);
+      inner.location.reload();
+    };
+    frame.src = "controls-restore-away.html?frame";
+  }],
+];
+const next = () => {
+  const step = Number(sessionStorage.getItem("step") || 0);
+  if (step === steps.length) { window.__log = lines; return; }
+  sessionStorage.setItem("step", step + 1);
+  log(`-- ${steps[step][0]}`);
+  steps[step][1]();
+};
+const arrived = what => { log(`${what} ${location.search}${location.hash}`); setTimeout(next, 50); };
+addEventListener("popstate", e => { if (e.state) arrived(`popstate ${show(e.state)}, history.state ${e.state === history.state}`); });
+addEventListener("load", () => arrived(`load, at first ${show(atStart)}, the same object ${atStart === history.state}`));
+</script>
+<body>

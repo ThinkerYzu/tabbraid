@@ -8979,14 +8979,11 @@
     }
     return out;
   };
-  // The state of a history entry of this document as clone_codec.js encodes it, or undefined for null.
+  // The state of a history entry of this document as clone_codec.js encoded it, or undefined for null.
   //
-  // An about:blank document's is not kept (Firefox gives none back), nor one the page put something in
-  // that cannot be cloned.
-  const encodeState = entry => {
-    if (entry.state === null || /^about:blank([?#]|$)/i.test(entry.url)) return undefined;
-    try { return CODEC.encode(entry.state, cloneOptions); } catch (e) { return undefined; }
-  };
+  // An about:blank document's is not kept (Firefox gives none back).
+  const encodeState = entry =>
+    (entry.state === null || /^about:blank([?#]|$)/i.test(entry.url) ? undefined : jsonParse(entry.state));
   // This document's history.state, encoded; undefined also when the current entry is one that an earlier
   // document of this window left (GAPS B400).
   const encodedState = () => {
@@ -8997,7 +8994,8 @@
   const restoreState = encoded => {
     const entry = historyEntries()[historyState.index];
     entry.url = pageURL.href;
-    entry.state = CODEC.decode(encoded, global, makeFileList);
+    entry.state = bridgeEncode(encoded);
+    historyState.made = null;
   };
   // this window's document's URL, referrer, history.state and states, as JSON: another window's __mrt is
   // asked for them
@@ -10883,13 +10881,19 @@
   // history: the History interface (History.webidl) over this document's session entries, as Gecko
   // keeps same-document ones: pushState adds an entry after the current one (dropping those that
   // followed it), replaceState changes the current one, and back/forward/go move to another on a
-  // queued task that sets the URL and fires popstate with its state. A state is kept as a structured
-  // clone. go(0) does nothing. A navigated document (DESIGN "Top-level navigation in the HTTP
-  // viewer") starts with the tab's entries from the driver, those of other documents marked
+  // queued task that sets the URL and fires popstate with its state. go(0) does nothing.
+  // A navigated document (DESIGN "Top-level navigation in the HTTP viewer") starts with the tab's entries from the driver, those of other documents marked
   // `other`: going to one of them is a navigation that loads its URL again (navigateTo `traverse`).
   // A document that was reloaded or gone back to has all the entries it had (`own`), with their states
   // and scroll offsets, and moves between them without a load, as in Gecko (GAPS B579).
-  const historyState = { entries: null, index: 0, scrollRestoration: "auto" };
+  //
+  // An entry's `state` is what pushState or replaceState was given, as the JSON text of
+  // clone_codec.js's encoding, or null. The object the page sees is made from it when history.state or
+  // popstate first needs it, and is the same one until the current entry or its state changes: `made`
+  // holds it as {state}, or is null. So what the page writes into that object is not in the entry
+  // (GAPS B580; Gecko's Document::GetStateObject and SetStateObject). The text is bridgeEncode's,
+  // which a page's toJSON cannot change.
+  const historyState = { entries: null, index: 0, scrollRestoration: "auto", made: null };
   const saveHistoryScroll = () => {
     historyEntries()[historyState.index].scroll = [rootScroll.x, rootScroll.y];
   };
@@ -10903,14 +10907,20 @@
       if (i !== index && !own[i]) return { url, state: null, other: true };
       const entry = { url: i === index ? pageURL.href : url, state: null };
       if (scrolls[i]) entry.scroll = scrolls[i];
-      try { entry.state = CODEC.decode(states[i] ?? null, global, makeFileList); } catch (e) {}
+      if (states[i] !== null && states[i] !== undefined) entry.state = bridgeEncode(states[i]);
       return entry;
     });
     delete given.states;
     delete given.scrolls;
     return historyState.entries;
   };
-  const cloneState = state => (state === undefined || state === null ? null : global.structuredClone(state));
+  const cloneState = state => (state === undefined || state === null ? null : bridgeEncode(encodeMessage(state, [], "local").d));
+  // The current entry's state as the page sees it, made now if it was not since the entry became current.
+  const currentState = () => {
+    const { state } = historyEntries()[historyState.index];
+    historyState.made ??= { state: state === null ? null : CODEC.decode(jsonParse(state), global, makeFileList) };
+    return historyState.made.state;
+  };
   // Whether pushState and replaceState may give the document the URL `url` (Document::CanRewriteURL).
   //
   // It is compared with the document's own URL, never its base URL, which a page can set to any
@@ -10937,6 +10947,7 @@
       if (!url || !canRewriteURL(url)) throw new DOMException(`Cannot use '${url ? url.href : spec}' as a URL from '${pageURL.href}'.`, "SecurityError");
     }
     entry.state = clone;
+    historyState.made = null;
     setPageURL(url);
     entry.url = url.href;
   };
@@ -10945,7 +10956,7 @@
     length() { return historyEntries().length; },
     scrollRestoration() { return historyState.scrollRestoration; },
     setScrollRestoration(v) { v = String(v); if (v === "auto" || v === "manual") historyState.scrollRestoration = v; },
-    state() { return historyEntries()[historyState.index].state; },
+    state: currentState,
     go(delta = 0) {
       delta = mathTrunc(Number(delta)) || 0;
       const to = historyState.index + delta;
@@ -10957,9 +10968,10 @@
         const from = entries[historyState.index];
         saveHistoryScroll();
         historyState.index = to;
+        historyState.made = null;
         documentBase(); // resolve a <base href> not read yet, before the URL moves
         setPageURL(parseURL(entries[to].url));
-        global.dispatchEvent(trustEvent(new PopStateEvent("popstate", { state: entries[to].state })));
+        global.dispatchEvent(trustEvent(new PopStateEvent("popstate", { state: currentState() })));
         if (historyState.scrollRestoration === "auto") {
           if (entries[to].scroll) pageScrollTo(...entries[to].scroll);
           else scrollToFragment(pageURL);
@@ -11010,18 +11022,18 @@
   // This window's session history for a persistent checkpoint (src/checkpoint, task 0f663). The
   // writer reads the document's URL and the entries through historyState. The loader calls
   // restoreHistory before any page code runs, with the saved entries ([url, state, scroll, other])
-  // whose states it has already made. A restored page's entries come from its image, so the
-  // driver's env.navigation history for the restored document is not used. Throws on entries this
-  // document could not have made: the current entry must be one of this document's, at `url`, and
-  // each of its entries must be of its origin.
+  // and `made`, the current state's object, already made, as historyState has it. A restored page's
+  // entries come from its image, so the driver's env.navigation history for the restored document is
+  // not used. Throws on entries this document could not have made: the current entry must be one of
+  // this document's, at `url`, and each of its entries must be of its origin.
   global.__mrt.historyState = () => [pageURL.href, historyState];
-  global.__mrt.restoreHistory = (url, index, scrollRestoration, entries) => {
+  global.__mrt.restoreHistory = (url, index, scrollRestoration, entries, made) => {
     const current = parseURL(url);
     if (!numberIsSafeInteger(index) || index < 0 || index >= entries.length || entries[index][3] || entries[index][0] !== current.href ||
         (scrollRestoration !== "auto" && scrollRestoration !== "manual")) {
       throw new TypeError("restoreHistory: bad entries");
     }
-    const made = entries.map(([u, state, scroll, other]) => {
+    const restored = entries.map(([u, state, scroll, other]) => {
       if (!other && parseURL(u).origin !== pageURL.origin) throw new TypeError("restoreHistory: entry of another origin");
       const entry = { url: u, state };
       if (scroll) entry.scroll = [scroll[0], scroll[1]];
@@ -11030,7 +11042,8 @@
     });
     if (pageURL.protocol !== "about:") documentBaseKept = { restoredFrom: pageURL.href };
     setPageURL(current);
-    historyState.entries = made;
+    historyState.entries = restored;
+    historyState.made = made;
     historyState.index = index;
     historyState.scrollRestoration = scrollRestoration;
   };
@@ -11447,6 +11460,7 @@
       entries.splice(historyState.index + 1, entries.length, { url: url.href, state: null });
       historyState.index = entries.length - 1;
     }
+    historyState.made = null;
     setPageURL(url);
     scrollToFragment(url);
     if (old !== url.href) {
