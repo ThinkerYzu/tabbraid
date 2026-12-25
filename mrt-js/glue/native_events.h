@@ -360,10 +360,12 @@ static bool NewEventObject(JSContext* cx, JS::HandleObject proto, int leaf, JS::
 static const EventMember* EventMembersOf(int i);
 
 // Web IDL's dictionary conversion of an event constructor's init: undefined and null are none.
-static bool EventInitDict(JSContext* cx, JS::HandleValue v, const char* what, JS::MutableHandleObject rval) {
+// (Gecko's message names the argument only for EventInit itself: a derived dictionary converts its
+// parent's part first, without the name.)
+static bool EventInitDict(JSContext* cx, int i, JS::HandleValue v, const char* what, JS::MutableHandleObject rval) {
   rval.set(nullptr);
   if (v.isNullOrUndefined()) return true;
-  if (!v.isObject()) return ThrowTypeError(cx, "%s: Argument 2 can't be converted to a dictionary.", what);
+  if (!v.isObject()) return ThrowTypeError(cx, "%s: %s can't be converted to a dictionary.", what, i == IFACE_Event ? "Argument 2" : "Value");
   rval.set(&v.toObject());
   return true;
 }
@@ -580,9 +582,37 @@ static bool FinishMouseEvent(JSContext* cx, int leaf, JS::HandleString type, JS:
   return JS_DefineProperty(cx, record, "_fractions", v, JSPROP_ENUMERATE);
 }
 
+// DragEventInit's, InputEventInit's and initDragEvent's dataTransfer: a DataTransfer or null. `what` names it.
+static bool CheckDataTransfer(JSContext* cx, JS::HandleValue v, const char* what) {
+  if (v.isNullOrUndefined()) return true;
+  if (!v.isObject()) return ThrowTypeError(cx, "%s is not an object.", what);
+  JS::RootedValueArray<1> arg(cx);
+  arg[0].set(v);
+  JS::RootedValue yes(cx);
+  if (!CallMrtHook(cx, "isDataTransfer", arg, &yes)) return false;
+  return yes.isTrue() || ThrowTypeError(cx, "%s does not implement interface DataTransfer.", what);
+}
+
+// ClipboardEventInit's data and dataType (DOMString, default ""), and the record's clipboardData made
+// from them: a new DataTransfer, never the page's own (Gecko's ClipboardEvent::Constructor).
+static bool ClipboardEventData(JSContext* cx, JS::HandleObject init, JS::HandleObject record) {
+  JS::RootedValueArray<2> args(cx);  // dataType, data
+  JS::RootedValue v(cx), transfer(cx);
+  // (in the order Web IDL reads them)
+  for (int k : {1, 0}) {
+    if (!InitMember(cx, init, k ? "data" : "dataType", &v)) return false;
+    JSString* s = v.isUndefined() ? JS_GetEmptyString(cx) : JS::ToString(cx, v);
+    if (!s) return false;
+    args[k].setString(s);
+  }
+  return CallMrtHook(cx, "makeClipboardData", args, &transfer) &&
+         JS_DefineProperty(cx, record, "clipboardData", transfer, JSPROP_ENUMERATE);
+}
+
 // Sets the record's members of interface `i`'s fields from `init` (each as it is; undefined: the
 // default), as the JS constructors did.
 static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject init, JS::HandleObject record) {
+  if (i == IFACE_ClipboardEvent) return ClipboardEventData(cx, init, record);
   const EventMember* m = EventMembersOf(i);
   JS::RootedValue v(cx);
   for (; m && m->kind != EM_END; m++) {
@@ -613,6 +643,10 @@ static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject 
       }
     }
     if ((i == IFACE_MouseEvent || i == IFACE_PointerEvent) && !ConvertMouseMember(cx, what, i, m->name, &v)) return false;
+    if ((i == IFACE_DragEvent || i == IFACE_InputEvent) && !strcmp(m->name, "dataTransfer")) {
+      std::string member = std::string(what) + ": 'dataTransfer' member of " + kEventNames[i - IFACE_Event] + "Init";
+      if (!CheckDataTransfer(cx, v, member.c_str())) return false;
+    }
     // CommandEventInit's command is a DOMString, its source an Element?
     if (i == IFACE_CommandEvent) {
       if (!strcmp(m->name, "command")) {
@@ -636,24 +670,13 @@ static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject 
   return true;
 }
 
-// DragEventInit's and initDragEvent's dataTransfer: a DataTransfer or null. `what` names it.
-static bool CheckDataTransfer(JSContext* cx, JS::HandleValue v, const char* what) {
-  if (v.isNullOrUndefined()) return true;
-  if (!v.isObject()) return ThrowTypeError(cx, "%s is not an object.", what);
-  JS::RootedValueArray<1> arg(cx);
-  arg[0].set(v);
-  JS::RootedValue yes(cx);
-  if (!CallMrtHook(cx, "isDataTransfer", arg, &yes)) return false;
-  return yes.isTrue() || ThrowTypeError(cx, "%s does not implement interface DataTransfer.", what);
-}
-
 // Constructs an event of interface `i` (the constructor's steps, for `new` and for createEvent):
 // `type` already a string, `init` the dictionary or null, `proto` the new object's prototype.
 static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleString type, JS::HandleObject init,
                            JS::HandleObject proto, JS::MutableHandleObject rval) {
   JS::RootedValue v(cx);
   // the members the JS constructors checked before Event's (UIEventInit's view a Window?,
-  // DragEventInit's dataTransfer an object?, the device events' members)
+  // the device events' members)
   if (EventIfaceInherits(i, IFACE_UIEvent)) {
     if (!InitMember(cx, init, "view", &v)) return false;
     bool ok = v.isNullOrUndefined();
@@ -664,10 +687,6 @@ static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleStr
       ok = self.isObject() && &self.toObject() == view;
     }
     if (!ok) return ThrowTypeError(cx, "%s: 'view' member of UIEventInit is not an object.", what);
-  }
-  if (i == IFACE_DragEvent) {
-    if (!InitMember(cx, init, "dataTransfer", &v)) return false;
-    if (!CheckDataTransfer(cx, v, (std::string(what) + ": 'dataTransfer' member of DragEventInit").c_str())) return false;
   }
   // (FormDataEventInit's formData is required)
   if (i == IFACE_FormDataEvent) {
@@ -741,7 +760,7 @@ static bool EventConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (args.length() < 1) return ThrowTypeError(cx, "%s: At least 1 argument required, but only 0 passed", what.c_str());
   JS::RootedString type(cx, JS::ToString(cx, args[0]));
   JS::RootedObject init(cx), newTarget(cx, &args.newTarget().toObject()), proto(cx), event(cx);
-  if (!type || !EventInitDict(cx, args.get(1), what.c_str(), &init) || !EventPrototypeFor(cx, I, newTarget, &proto) ||
+  if (!type || !EventInitDict(cx, I, args.get(1), what.c_str(), &init) || !EventPrototypeFor(cx, I, newTarget, &proto) ||
       !ConstructEvent(cx, I, what.c_str(), type, init, proto, &event)) {
     return false;
   }
@@ -926,7 +945,9 @@ static bool DefaultComposed(JSContext* cx, int leaf, JS::HandleString type, bool
       {IFACE_TouchEvent, {"touchstart", "touchend", "touchmove", "touchcancel"}},
       {IFACE_TextEvent, {}},
       {IFACE_UIEvent, {"DOMFocusIn", "DOMFocusOut", "DOMActivate"}}};
-  *composed = false;
+  // (every type of a ClipboardEvent)
+  *composed = EventIfaceInherits(leaf, IFACE_ClipboardEvent);
+  if (*composed) return true;
   JSLinearString* s = JS_EnsureLinearString(cx, type);
   if (!s) return false;
   for (const auto& c : kComposed) {
@@ -1569,7 +1590,7 @@ static const EventMember kWheelEventMembers[] = {EV_FIELD("deltaX", D_ZERO), EV_
 static const EventMember kDragEventMembers[] = {EV_FIELD("dataTransfer", D_NULL), EV_FN("initDragEvent", DragEvent_initDragEvent, 1, 1),
                                                 EV_END};
 static const EventMember kTouchEventMembers[] = {EV_FIELD("touches", D_ZERO), EV_END};
-static const EventMember kInputEventMembers[] = {EV_FIELD("data", D_NULL), EV_FIELD("inputType", D_EMPTY),
+static const EventMember kInputEventMembers[] = {EV_FIELD("data", D_NULL), EV_FIELD("dataTransfer", D_NULL), EV_FIELD("inputType", D_EMPTY),
                                                  EV_FIELD("isComposing", D_FALSE),
                                                  EV_FN("getTargetRanges", InputEvent_getTargetRanges, 0, 0), EV_END};
 static const EventMember kSubmitEventMembers[] = {EV_FIELD("submitter", D_ZERO), EV_END};
@@ -1594,6 +1615,9 @@ static const EventMember kDeviceMotionEventMembers[] = {
     EV_FIELD("interval", D_NULL), EV_FN("initDeviceMotionEvent", DeviceMotionEvent_init, 1, 1), EV_END};
 
 static const EventMember kCommandEventMembers[] = {EV_FIELD("command", D_EMPTY), EV_FIELD("source", D_NULL), EV_END};
+
+// (made by ClipboardEventData: a page's init dictionary has no clipboardData)
+static const EventMember kClipboardEventMembers[] = {EV_FIELD("clipboardData", D_NULL), EV_END};
 
 static const EventMember* const kEventMemberTables[] = {
 #define MRT_EVENT_MEMBERS(name, parent, consts, constructible) k##name##Members,
@@ -1752,7 +1776,7 @@ static bool MakeEvent(JSContext* cx, int i, JS::HandleValue typeValue, JS::Handl
   JS::RootedString type(cx, typeValue.isUndefined() ? JS_GetEmptyString(cx) : JS::ToString(cx, typeValue));
   JS::RootedObject init(cx), global(cx, JS::CurrentGlobalOrNull(cx)), proto(cx), ctor(cx);
   std::string what = std::string(kEventNames[i - IFACE_Event]) + " constructor";
-  if (!type || !EventInitDict(cx, initValue, what.c_str(), &init) || !EnsureInterface(cx, global, i, &proto, &ctor) ||
+  if (!type || !EventInitDict(cx, i, initValue, what.c_str(), &init) || !EnsureInterface(cx, global, i, &proto, &ctor) ||
       !ConstructEvent(cx, i, what.c_str(), type, init, proto, event)) {
     return false;
   }

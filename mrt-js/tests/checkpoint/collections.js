@@ -103,6 +103,9 @@ if (lists.bridged) {
   lists.transferTypes = transfer.types;
   // (task 7e1656e7: a file a person chose with its folder)
   lists.folderFile = __mrt.makeBlob(Uint8Array.of(1, 2), "a/b", "deep.bin", 5, "docs/deep.bin");
+  // (task 9d122: events with a DataTransfer, one made with the event)
+  lists.pasted = new ClipboardEvent("paste", { dataType: "text", data: "pasted" });
+  lists.typed = new InputEvent("input", { dataTransfer: transfer });
   select.selectedIndex = 2;
   lists.sheet = document.querySelector("style").sheet;
   lists.sheet.note = "sheet expando";

@@ -1,0 +1,86 @@
+<!doctype html>
+<!-- ClipboardEvent and InputEvent.dataTransfer against release Firefox: bench/compare_bridge.py
+     clipboard-event (GAPS B578). A script makes a paste event with text or files, an editor's
+     listener reads them; the init dictionaries' members; the errors. -->
+<html><head><meta charset="utf-8"><title>clipboard-event</title></head><body><p>clipboard event</p>
+<div id="here"></div>
+<script>
+(function () {
+  const log = window.__log = [];
+  const T = (title, f) => { try { log.push(`${title} ${JSON.stringify(f())}`); } catch (e) { log.push(`${title} throws ${e.name} ${e.message}`); } };
+  const E = f => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } };
+  const here = document.getElementById("here");
+  const show = d => d && [String(d), [...d.items].map(i => [i.kind, i.type]), [...d.types], [...d.files].map(f => f.name), d.effectAllowed, d.dropEffect];
+  const file = name => new File(["x"], name, { type: "text/plain", lastModified: 1 });
+  const VALUES = [null, undefined, 5, "x", {}, [], () => {}, here, d => d, new DataTransfer().items, new Event("x")];
+
+  // the interface
+  T("interface", () => [typeof ClipboardEvent, ClipboardEvent.name, ClipboardEvent.length, String(new ClipboardEvent("x")), Object.getPrototypeOf(ClipboardEvent) === Event, Object.getPrototypeOf(ClipboardEvent.prototype) === Event.prototype]);
+  T("own members", () => Object.getOwnPropertyNames(ClipboardEvent.prototype).sort());
+  for (const [C, key] of [["ClipboardEvent", "clipboardData"], ["InputEvent", "dataTransfer"]]) {
+    T(`${C}.${key}`, () => { const d = Object.getOwnPropertyDescriptor(window[C].prototype, key); return [typeof d.get, d.get.name, d.set === undefined, d.enumerable, d.configurable, key in new Event("x")]; });
+    T(`${C}.${key} receivers`, () => { const get = Object.getOwnPropertyDescriptor(window[C].prototype, key).get; return [new Event("x"), {}, window[C].prototype].map(o => { try { return String(get.call(o)); } catch (e) { return e.name; } }); });
+    T(`${C}.${key} is read only`, () => { "use strict"; const e = new window[C]("x"), v = e[key]; return [E(() => { e[key] = 1; return "set"; }), e[key] === v]; });
+  }
+  T("call", () => ClipboardEvent("x"));
+  T("no arguments", () => new ClipboardEvent());
+  T("init values", () => [null, undefined, 5, "x", {}, () => {}].map(v => E(() => show(new ClipboardEvent("x", v).clipboardData))));
+  // (the same message for every event)
+  for (const name of ["Event", "CustomEvent", "UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "MessageEvent", "CloseEvent",
+    "ErrorEvent", "PopStateEvent", "StorageEvent", "ProgressEvent", "PageTransitionEvent", "HashChangeEvent", "AnimationEvent", "TransitionEvent", "WheelEvent",
+    "DragEvent", "InputEvent", "SubmitEvent", "AnimationPlaybackEvent", "ToggleEvent", "SecurityPolicyViolationEvent", "DeviceOrientationEvent",
+    "DeviceMotionEvent", "CommandEvent"]) T(`init 5 ${name}`, () => String(new window[name]("x", 5)));
+  T("createEvent", () => ["ClipboardEvent", "clipboardevents", "InputEvent"].map(n => E(() => String(document.createEvent(n)))));
+  T("subclass", () => { class P extends ClipboardEvent { get own() { return 1; } } const p = new P("paste", { dataType: "a", data: "b" }); return [p.own, p instanceof ClipboardEvent, p.clipboardData.getData("a")]; });
+
+  // clipboardData
+  T("defaults", () => { const e = new ClipboardEvent("paste"); return [e.type, e.bubbles, e.cancelable, e.composed, e.isTrusted, show(e.clipboardData), e.clipboardData === e.clipboardData, e.clipboardData instanceof DataTransfer]; });
+  T("flags", () => { const e = new ClipboardEvent("paste", { bubbles: true, cancelable: true, composed: true }); return [e.bubbles, e.cancelable, e.composed]; });
+  T("a new one each time", () => new ClipboardEvent("a").clipboardData !== new ClipboardEvent("a").clipboardData);
+  T("effectAllowed of a DataTransfer", () => new DataTransfer().effectAllowed);
+  for (const t of ["text/plain", "text", "TEXT/HTML", "url", "a b", "", "Files", "x-moz-a", "text/x-moz-url", "application/x-moz-file", "application/x-moz-custom-clipdata", "a/x-moz-b"]) {
+    T(`dataType ${t}`, () => { const d = new ClipboardEvent("paste", { dataType: t, data: "d" }).clipboardData; return [show(d), d.getData(t), d.getData("text")]; });
+  }
+  T("data only", () => show(new ClipboardEvent("paste", { data: "d" }).clipboardData));
+  T("dataType only", () => { const d = new ClipboardEvent("paste", { dataType: "text" }).clipboardData; return [show(d), d.getData("text")]; });
+  T("converted", () => [null, undefined, 5, {}, true].map(v => { const d = new ClipboardEvent("paste", { dataType: "a", data: v }).clipboardData, t = new ClipboardEvent("paste", { dataType: v, data: "b" }).clipboardData; return [d.getData("a"), show(t)]; }));
+  T("symbols", () => ["data", "dataType"].map(k => { try { return String(new ClipboardEvent("x", { [k]: Symbol() })); } catch (e) { return e.name; } }));
+  T("clipboardData in the init", () => { const d = new DataTransfer(); d.setData("text", "mine"); const e = new ClipboardEvent("paste", { clipboardData: d }); return [e.clipboardData === d, show(e.clipboardData)]; });
+  const reads = (C, init = {}) => { const seen = []; new window[C]("x", new Proxy(init, { get(o, k) { seen.push(String(k)); return o[k]; } })); return seen; };
+  T("order of reads", () => reads("ClipboardEvent"));
+  T("dataTransfer is read once", () => ["DragEvent", "InputEvent"].map(C => reads(C, { dataTransfer: new DataTransfer() }).filter(k => k === "dataTransfer").length));
+
+  // a page that pastes files and text, and a listener that reads them
+  T("paste with files", () => {
+    const e = new ClipboardEvent("paste", { bubbles: true, cancelable: true, dataType: "text/plain", data: "words" });
+    e.clipboardData.items.add(file("a.txt"));
+    e.clipboardData.setData("text/html", "<b>words</b>");
+    let seen;
+    document.addEventListener("paste", x => { seen = [x === e, x.target === here, show(x.clipboardData), x.clipboardData.getData("text"), x.clipboardData.getData("text/html")]; x.preventDefault(); }, { once: true });
+    return [here.dispatchEvent(e), seen, e.defaultPrevented];
+  });
+  T("handlers", () => ["copy", "cut", "paste"].map(t => { let n = 0; here["on" + t] = x => { n += x instanceof ClipboardEvent ? 1 : 10; }; here.dispatchEvent(new ClipboardEvent(t)); here["on" + t] = null; return n; }));
+  T("files to an input", () => { const e = new ClipboardEvent("paste"), i = document.createElement("input"); i.type = "file"; e.clipboardData.items.add(file("b.txt")); i.files = e.clipboardData.files; return [i.value, i.files === e.clipboardData.files]; });
+  T("changed by the page", () => { const d = new ClipboardEvent("x", { dataType: "text", data: "1" }).clipboardData; d.setData("text", "2"); d.effectAllowed = "copy"; const was = show(d); d.clearData(); return [was, show(d)]; });
+  // initEvent makes it composed, whatever the type
+  T("initEvent", () => ["paste", "copy", "other"].map(t => { const e = new ClipboardEvent("x", { dataType: "text", data: "1" }), d = e.clipboardData; const was = e.composed; e.initEvent(t, true, true); return [was, e.composed, e.type, e.clipboardData === d]; }));
+  // what a page does to the globals does not matter
+  T("globals replaced", () => { const D = window.DataTransfer, set = D.prototype.setData; window.DataTransfer = function () { throw new Error("no"); }; D.prototype.setData = () => { throw new Error("no"); }; try { const d = new ClipboardEvent("x", { dataType: "a", data: "b" }).clipboardData; return [d instanceof D, d.getData("a")]; } finally { window.DataTransfer = D; D.prototype.setData = set; } });
+  T("another window's", () => {
+    const f = document.createElement("iframe"); document.body.append(f); const W = f.contentWindow;
+    const e = new W.ClipboardEvent("paste", { dataType: "text", data: "far" }), mine = new DataTransfer(), theirs = new W.DataTransfer();
+    const r = [e instanceof ClipboardEvent, e.clipboardData instanceof W.DataTransfer, e.clipboardData.getData("text"),
+      E(() => new InputEvent("x", { dataTransfer: theirs }).dataTransfer === theirs), E(() => new W.InputEvent("x", { dataTransfer: mine }).dataTransfer === mine)];
+    f.remove(); return r;
+  });
+
+  // InputEvent.dataTransfer
+  T("InputEvent", () => { const d = new DataTransfer(); d.setData("text", "t"); const e = new InputEvent("beforeinput", { inputType: "insertFromPaste", dataTransfer: d }); return [e.dataTransfer === d, e.data, e.inputType, new InputEvent("input").dataTransfer]; });
+  T("InputEvent others", () => VALUES.map(v => E(() => String(new InputEvent("input", { dataTransfer: v }).dataTransfer))));
+  T("DragEvent others", () => VALUES.map(v => E(() => String(new DragEvent("drop", { dataTransfer: v }).dataTransfer))));
+  T("structuredClone", () => { try { return String(structuredClone(new ClipboardEvent("x").clipboardData)); } catch (e) { return e.name; } });
+  // a submit event that is a ClipboardEvent submits nothing
+  T("submit", () => { const f = document.createElement("form"); let n = 0; f.action = "javascript:void 0"; f.addEventListener("submit", () => n++); f.addEventListener("formdata", () => n += 10); here.append(f); f.dispatchEvent(new ClipboardEvent("submit", { cancelable: true })); f.remove(); return n; });
+  log.push("done");
+})();
+</script></body></html>

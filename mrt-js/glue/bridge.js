@@ -7017,9 +7017,9 @@
   for (const name of ["UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "MessageEvent", "CloseEvent",
     "ErrorEvent", "PopStateEvent", "StorageEvent", "ProgressEvent", "PageTransitionEvent", "HashChangeEvent", "AnimationEvent", "TransitionEvent",
     "WheelEvent", "DragEvent", "TouchEvent", "InputEvent", "SubmitEvent", "FormDataEvent", "PromiseRejectionEvent", "TrackEvent", "AnimationPlaybackEvent",
-    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent"]) {
+    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent", "ClipboardEvent"]) {
     if (name === "TouchEvent" && !touchEnabled) continue;
-    if ((name === "DragEvent" || name === "FormDataEvent" || name === "CommandEvent") && isWorker) continue;
+    if ((name === "DragEvent" || name === "FormDataEvent" || name === "CommandEvent" || name === "ClipboardEvent") && isWorker) continue;
     const C = eventInterfaces[name] = global.__mrt.nativeInterface(name);
     if (name === "TransitionEvent" || name === "AnimationEvent") global.__mrt.setAnimationEventPrototype(name, C.prototype);
   }
@@ -14193,8 +14193,8 @@
 
   // ---- DataTransfer, DataTransferItemList and DataTransferItem (dom/events; GAPS B523) ----
   //
-  // Only what a page makes with new DataTransfer(), which it can always write to: the runtime has no
-  // drag or clipboard of its own to give one. The state of all three is in one table:
+  // Only what a page makes, with new DataTransfer() or new ClipboardEvent(), and can always write to:
+  // the runtime has no drag or clipboard of its own to give one. The state of all three is in one table:
   //   a DataTransfer      { dropEffect, effectAllowed, cursor, list, items, files, types }: `list` its
   //                       DataTransferItemList, `items` its items in order, `files` its FileList and
   //                       `types` its types array once read, else null
@@ -14204,18 +14204,26 @@
   // webkitGetAsEntry is not there, so that a page takes getAsFile: the runtime has no FileSystemEntry.
   const TRANSFER_INTERFACES = ["DataTransfer", "DataTransferItemList", "DataTransferItem"];
   global.__mrt.isDataTransfer = v => implementsInterface(v, "DataTransfer");
-  if (!isWorker) lazyGlobals(TRANSFER_INTERFACES, () => {
+  // The clipboardData of a new ClipboardEvent (native_events.h; ClipboardEvent::Constructor): a
+  // DataTransfer with `data` as its string of type `dataType`, or empty when that is "". Throws what
+  // setData throws for Gecko's internal types.
+  const transferHooks = { __proto__: null, forEvent: null };
+  const makeTransfers = isWorker ? null : lazyGlobals(TRANSFER_INTERFACES, () => {
     // @PIECE data-transfer
     const states = share("dataTransfers", () => new WeakMap());
     const illegal = name => ({ [name]: function () { throw new TypeError("Illegal constructor."); } })[name];
     const DataTransferItemList = illegal("DataTransferItemList"), DataTransferItem = illegal("DataTransferItem");
     const DataTransfer = { DataTransfer: function () {
       if (new.target === undefined) throw new TypeError("DataTransfer constructor: 'new' is required");
-      brand(this, DataTransfer);
-      const st = { dropEffect: "none", effectAllowed: "none", cursor: "auto", list: makeList(DataTransferItemList, []), items: [], files: null, types: null };
-      states.set(brand(st.list), { transfer: this });
-      states.set(this, st);
+      initTransfer(this, "none");
     } }.DataTransfer;
+    const initTransfer = (transfer, effectAllowed) => {
+      brand(transfer, DataTransfer);
+      const st = { dropEffect: "none", effectAllowed, cursor: "auto", list: makeList(DataTransferItemList, []), items: [], files: null, types: null };
+      states.set(brand(st.list), { transfer });
+      states.set(transfer, st);
+      return st;
+    };
     // the state of a list's DataTransfer
     const transferOf = list => states.get(states.get(list).transfer);
     const needArguments = (args, n, member) => {
@@ -14250,6 +14258,23 @@
       syncTransfer(st);
       return item;
     };
+    // DataTransfer::SetDataAtInternal, for a string
+    const setString = (st, format, data) => {
+      if (format === "") return;
+      if (format === "application/x-moz-custom-clipdata") throw new DOMException("Operation is not supported", "NotSupportedError");
+      const type = realFormat(format), item = stringItem(st, type);
+      checkType(type);
+      if (!item) addItem(st, false, type, data);
+      else {
+        item.data = data;
+        st.types = null;
+      }
+    };
+    transferHooks.forEvent = (dataType, data) => {
+      const transfer = objectCreate(DataTransfer.prototype);
+      setString(initTransfer(transfer, "uninitialized"), dataType, data);
+      return transfer;
+    };
     const members = (C, name, own) => {
       for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors(own))) defineOwn(C.prototype, key, { ...desc, enumerable: true });
       defineOwn(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -14276,16 +14301,7 @@
       setData(format, data) {
         needArguments(arguments, 2, "DataTransfer.setData");
         format = `${format}`;
-        data = `${data}`;
-        if (format === "") return;
-        if (format === "application/x-moz-custom-clipdata") throw new DOMException("Operation is not supported", "NotSupportedError");
-        const st = states.get(this), type = realFormat(format), item = stringItem(st, type);
-        checkType(type);
-        if (!item) addItem(st, false, type, data);
-        else {
-          item.data = data;
-          st.types = null;
-        }
+        setString(states.get(this), format, `${data}`);
       },
       // (the strings of a format, or all of them: files stay)
       clearData() {
@@ -14380,6 +14396,10 @@
     });
     // @END data-transfer
   }, TRANSFER_INTERFACES);
+  global.__mrt.makeClipboardData = (dataType, data) => {
+    makeTransfers();
+    return transferHooks.forEvent(dataType, data);
+  };
 
   // ---- FileReader and FileReaderSync (Gecko's dom/file/FileReader.cpp, FileReaderSync.cpp) ----
   //

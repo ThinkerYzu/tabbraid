@@ -1,0 +1,3 @@
+{
+  "about": "ClipboardEvent and InputEvent.dataTransfer (GAPS B578): the DataTransfer a constructor makes from data and dataType, the order init members are read in, composed after initEvent, and what the constructors refuse"
+}

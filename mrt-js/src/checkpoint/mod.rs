@@ -583,6 +583,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.dataTransfers", "objects"),
     // (task 7e1656e7) the bytes of files a person chose, until all of them are here
     ("bridge.js filePieces", "busy:files on their way from the viewer"),
+    // (task 9d122) what the piece data-transfer gives makeClipboardData: made again with the piece
+    ("bridge.js transferHooks", "rebuild"),
     ("bridge.js textareaValues", "nodes"),
     // (task 4400a) an output's default value, while its value is script's
     ("bridge.js outputDefaults", "nodes"),

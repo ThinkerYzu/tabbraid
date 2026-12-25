@@ -1852,6 +1852,9 @@ mod linux {
                 const deep = lists.folderFile;
                 if (deep.webkitRelativePath !== "docs/deep.bin" || deep.name !== "deep.bin" || deep.size !== 2 || deep.lastModified !== 5 ||
                     sent[0].webkitRelativePath !== "") fail("webkitRelativePath");
+                const { pasted, typed } = lists;
+                if (!(pasted instanceof ClipboardEvent) || pasted.clipboardData.getData("text") !== "pasted" || pasted.clipboardData.effectAllowed !== "uninitialized" ||
+                    typed.dataTransfer !== transfer || new ClipboardEvent("x", { dataType: "a", data: "b" }).clipboardData.getData("a") !== "b") fail("ClipboardEvent");
                 // (the checks run again on a page saved after them, so they leave everything as it was)
                 const added = transfer.items.add(new File([], "three.txt"));
                 if (picked.files.length !== 3 || picked.files[2] !== added.getAsFile() || new FormData(pickedForm).getAll("picked").length !== 1) fail("a restored DataTransfer changed");
