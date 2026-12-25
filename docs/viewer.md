@@ -69,7 +69,8 @@ Click a page's file input, or its own upload button, and your browser's file pic
 - **Limits.** One choice can hold 64 MB and 4096 files. The page gets nothing from a larger one, and the status line says so.
 - **Where the files go.** Their bytes go over the viewer's connection to the page's runtime and stay in its memory while the page keeps them. In a [restricted session](#restricted-browser-sessions) you can choose files too; the page can send them only to the approved origins.
 - **Agents cannot choose files.** `page.click` refuses a file input, and a click by an agent on a page's upload button opens no picker. The person at the viewer has to click.
-- **Not kept.** An input's files are gone after Back or a reload, where Firefox keeps them. `webkitEntries` stays empty.
+- **After Back or a reload** the page's inputs have their files again, as in Firefox. Meanwhile the bytes are in files beside the session's logs that only your user can read. They are removed when the service stops, with `page.clear_history`, or earlier when newer files need the room (256 MB for a tab). Files over 64 MB in one input are not kept.
+- **Dropped files and folders** also fill the input's `webkitEntries`; a choice in the picker does not, as in Firefox. A dropped folder is read whole, and counts toward the limits with all its files and folders.
 
 ## Reloading the answer to a form
 
