@@ -8526,7 +8526,13 @@ onmessage = e => {{
         try:
             end = time.monotonic() + 20
             while True:
-                session, seq, el = self.document()
+                try:
+                    session, seq, el = self.document()
+                except HTTPError as e:
+                    # (the window navigated just after the attach, which ended the session)
+                    if e.code != 409 or time.monotonic() > end:
+                        raise
+                    continue
                 info = self.info(el)
                 if ready(info) or time.monotonic() > end:
                     return info, (session, seq, el)
