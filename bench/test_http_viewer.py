@@ -8739,6 +8739,20 @@ onmessage = e => {{
                 return reply["notice"]["text"]
         self.fail("no notice containing " + contains)
 
+    def batches_until(self, session, seq, op, timeout=15):
+        """Poll until a batch after `seq` has `op`; return the batches after `seq`
+
+        The runtime completes a toolbar command in a task of its own, so an earlier batch or a
+        notice can come first."""
+        end = time.monotonic() + timeout
+        seen = []
+        while time.monotonic() < end:
+            seen = self.call(f"poll?session={session}&after={seq}")["batches"]
+            if any(op in batch["ops"] for batch in seen):
+                return seen
+            time.sleep(0.05)
+        self.fail(f"no {op} after {seq}; the last poll's batches: {seen}")
+
     @staticmethod
     def children(pid):
         """The names of a process's child processes"""
@@ -9157,16 +9171,12 @@ onmessage = e => {{
         # viewer may reuse a task number, so completion cannot be state-change-only.
         for _ in range(2):
             self.call("input",{"session":session,"ack":seq,"events":[{"type":"viewer-history","delta":-1,"task":1}]})
-            reply=self.call(f"poll?session={session}&after={seq}")
-            ops=[op for batch in reply["batches"] for op in batch["ops"]]
-            self.assertIn(["history",0,1,1],ops)
-            seq=reply["batches"][-1]["seq"]
+            seq=self.batches_until(session,seq,["history",0,1,1])[-1]["seq"]
             self.call("input",{"session":session,"ack":seq,"events":[]})
             self.assertEqual(self.call("runtimes")[0]["pid"],pid)
         # Reload (0) loads the same entry into a new runtime, the page's fragment included.
         self.send_input(session,seq,el["frag"],task=2)
-        ops=[op for b in self.call(f"poll?session={session}&after={seq}")["batches"] for op in b["ops"]]
-        self.assertIn(["history",1,2,1],ops)
+        self.batches_until(session,seq,["history",1,2,1])
         self.call("input",{"session":session,"ack":seq,"events":[{"type":"viewer-history","delta":0,"task":3}]})
         session,seq,el=self.navigated(session)
         runtime=self.call("runtimes")[0]
@@ -9177,8 +9187,7 @@ onmessage = e => {{
         self.send_input(session,seq,el["leave-guard"],task=1)
         self.call("input",{"session":session,"ack":seq,"events":[{"type":"viewer-history","delta":0,"task":2}]})
         self.notice(session,seq,"beforeunload canceled")
-        ops=[op for b in self.call(f"poll?session={session}&after={seq}")["batches"] for op in b["ops"]]
-        self.assertIn(["history",1,2,2],ops)
+        self.batches_until(session,seq,["history",1,2,2])
         self.assertEqual(self.call("runtimes")[0]["pid"],runtime["pid"])
         self.call("stop",{})
         self.proc.wait(timeout=20)
