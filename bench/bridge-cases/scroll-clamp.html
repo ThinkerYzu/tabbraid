@@ -1,0 +1,152 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>scroll-clamp</title>
+<!-- Content that gets shorter under a scroll offset (GAPS B532, task c715e; found in task 8c6f2): at the
+     next layout Firefox clamps the offset to the new scroll range (ScrollContainerFrame::ReflowFinished)
+     and fires scroll and scrollend at the next frame. Each step logs the offset read at once, and two
+     frames later with the events that came. -->
+<style>
+body { margin: 0; }
+.s { overflow: auto; width: 100px; height: 100px; }
+.s p { margin: 0; width: 400px; height: 400px; }
+.s b { display: block; width: 500px; height: 100px; }
+#page { width: 3000px; height: 3000px; }
+#tail { width: 4000px; height: 1000px; }
+</style>
+<div id="boxes"></div>
+<div id="page"></div>
+<div id="tail"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))));
+let events = [];
+const watch = (target, name) => {
+  for (const type of ["scroll", "scrollend"]) target.addEventListener(type, () => events.push(`${name}:${type}`));
+};
+watch(document, "document");
+const at = el => `${el.scrollLeft},${el.scrollTop}`;
+// a scroll container with 400px of content and 100px more, scrolled to its end on both axes
+async function box(style = "") {
+  $("boxes").innerHTML = `<div class="s" style="${style}"><p></p><b></b></div>`;
+  const s = $("boxes").firstChild;
+  watch(s, "s");
+  s.scrollTo(999, 999);
+  await frames();
+  events = [];
+  return s;
+}
+// (`kinds`: only which events came: Firefox sends a second scrollend after a scroll anchoring move)
+async function step(name, el, change, kinds = false) {
+  const before = at(el);
+  change();
+  const now = at(el);
+  await frames();
+  log(`${name}: ${before} -> ${now}, later ${at(el)} [${kinds ? [...new Set(events)] : events}]`);
+  events = [];
+}
+(async () => {
+  await frames();
+  let s = await box();
+  await step("removed", s, () => s.querySelector("b").remove());
+  s = await box();
+  await step("hidden", s, () => { s.querySelector("b").style.display = "none"; });
+  s = await box();
+  await step("made shorter", s, () => { s.querySelector("b").style.height = "30px"; });
+  await step("made narrower", s, () => { s.querySelector("b").style.width = "450px"; });
+  await step("shorter again", s, () => { s.querySelector("b").style.height = "20px"; });
+  await step("emptied", s, () => { s.textContent = ""; });
+  s = await box("overflow: hidden");
+  await step("overflow hidden, removed", s, () => s.querySelector("b").remove());
+  s = await box();
+  await step("a larger port", s, () => { s.style.height = "250px"; });
+  s = await box();
+  await step("everything fits", s, () => { s.style.height = "600px"; s.style.width = "600px"; });
+  s = await box();
+  await step("shorter and longer again before a layout", s, () => { const b = s.querySelector("b"); b.remove(); s.append(b); });
+  s = await box();
+  await step("shorter, read, longer again", s, () => { const b = s.querySelector("b"); b.remove(); s.scrollTop; s.append(b); });
+  s = await box();
+  s.scrollTo(100, 100); await frames(); events = [];
+  await step("still in range", s, () => s.querySelector("b").remove());
+  // not read before the next frame: the frame's own layout moves it
+  s = await box();
+  s.querySelector("b").remove();
+  await frames(); await frames();
+  log(`not read: ${at(s)} [${events}]`);
+  // the boxes follow the offset
+  s = await box();
+  s.querySelector("b").remove();
+  log(`box of p: ${s.querySelector("p").getBoundingClientRect().top - s.getBoundingClientRect().top}`);
+  await frames();
+  // rows: scroll anchoring moves the offset first, then it is clamped
+  for (const [name, gone] of [["above", [0, 1]], ["below", [8, 9]], ["above and below", [0, 1, 8, 9]], ["the anchor", [7]]]) {
+    s = await box();
+    s.innerHTML = Array.from({ length: 10 }, (_, i) => `<i style="display:block;height:50px">${i}</i>`).join("");
+    s.scrollTop = 999;
+    await frames(); events = [];
+    const rows = [...s.children];
+    await step(`rows removed ${name}`, s, () => gone.forEach(i => rows[i].remove()), true);
+  }
+  // a flex container, and one inside another
+  s = await box("display: flex; flex-direction: column");
+  await step("flex, removed", s, () => s.querySelector("b").remove());
+  s = await box();
+  s.innerHTML = '<div class="s"><p style="height:300px"></p></div><p style="height:300px"></p><b></b>';
+  const inner = s.firstChild;
+  inner.scrollTop = 999; s.scrollTop = 999;
+  await frames(); events = [];
+  await step("nested, both", s, () => { inner.firstChild.style.height = "150px"; s.querySelector("b").remove(); });
+  log(`nested inner ${at(inner)}`);
+  // a container without a box while its content gets shorter
+  s = await box();
+  s.style.display = "none"; await frames(); events = [];
+  s.querySelector("b").remove(); s.style.display = "";
+  log(`shown again with less content: ${at(s)}`);
+  await frames();
+  // a slotted child that moves to a slot outside the scroll container
+  $("boxes").innerHTML = "<div><b slot=in style='display:block;height:100px'></b></div>";
+  const host = $("boxes").firstChild, root = host.attachShadow({ mode: "open" });
+  root.innerHTML = "<div id=s style='overflow:auto;height:100px'><p style='margin:0;height:400px'></p><slot name=in></slot></div><slot name=out></slot>";
+  s = root.getElementById("s");
+  watch(s, "s");
+  s.scrollTop = 999; await frames(); events = [];
+  await step("slotted elsewhere", s, () => { host.firstChild.slot = "out"; });
+  // a smooth scroll whose range shrinks on the way ends at the new end
+  s = await box();
+  s.scrollTo(0, 0); await frames();
+  s.innerHTML = "<p style='height:2000px'></p>";
+  const ended = new Promise(r => s.addEventListener("scrollend", r, { once: true }));
+  let tops = [];
+  s.addEventListener("scroll", () => {
+    tops.push(s.scrollTop);
+    if (tops.length === 3) s.firstChild.style.height = "1000px";
+  });
+  s.scrollTo({ top: 1900, behavior: "smooth" });
+  await ended; await frames();
+  log(`smooth: ends at ${at(s)}, over the end ${tops.some(t => t > 900 && tops.length > 4 && t !== 900 && tops.indexOf(t) > 3)}`);
+  // the document
+  $("boxes").innerHTML = "";
+  const page = document.documentElement;
+  const max = () => `${page.scrollWidth - innerWidth},${page.scrollHeight - innerHeight}`;
+  const pageStep = async (name, change) => {
+    scrollTo(99999, 99999); await frames(); events = [];
+    const wasEnd = at(page) === max();
+    change();
+    const now = `${scrollX},${scrollY}` === max();
+    await frames();
+    log(`page ${name}: at the end ${wasEnd} -> ${now}, later ${at(page) === max()} size ${page.scrollWidth}x${page.scrollHeight} [${events}]`);
+    events = [];
+  };
+  await pageStep("made shorter", () => { $("tail").style.height = "500px"; });
+  await pageStep("made narrower", () => { $("tail").style.width = "3500px"; });
+  await pageStep("hidden", () => { $("tail").style.display = "none"; });
+  page.style.overflow = "hidden";
+  await pageStep("overflow hidden, made shorter", () => { $("page").style.height = "2500px"; });
+  page.style.overflow = "";
+  await pageStep("removed", () => { $("page").remove(); });
+  log(`page ${scrollX},${scrollY}`);
+  log("done");
+})().catch(e => log(`failed: ${e}`));
+</script>

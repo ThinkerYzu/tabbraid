@@ -1111,13 +1111,17 @@
     if (x === old.x && y === old.y) return;
     postElementScrollEvents(el, moveElementScroll(el, x, y));
   }
-  // one scroll and scrollend at element `el` (scroll state `state`) for the next refresh tick
-  function postElementScrollEvents(el, state) {
+  // one scroll and scrollend at element `el` (scroll state `state`) for the next refresh tick (`end`
+  // false: without the scrollend, unless another change of this tick asks for it)
+  function postElementScrollEvents(el, state, end = true) {
+    if (end) state.end = true;
     if (state.posted) return;
     state.posted = true;
     global.__mrt.requestScroll(() => {
-      state.posted = false;
+      const ends = state.end;
+      state.posted = state.end = false;
       for (const [type, cancelable] of [["scroll", true], ["scrollend", false]]) {
+        if (type === "scrollend" && !ends) continue;
         const e = new UIEvent(type, { bubbles: false, cancelable, view: null });
         trustEvent(e);
         el.dispatchEvent(e);
@@ -1140,20 +1144,44 @@
   // as {from, dx, dy} (`from`: the container's number before it): the tab's offset at number `from`
   // or later is taken with the adjustments after it added (anchorDelta), and the tab is sent what
   // they moved with the offset, which it adds to its own (the "scroll" and "escroll" ops' delta).
+  //
+  // Layout also moves an offset that content of another size left past the end of the scroll range
+  // back to the new end (GAPS B532, task c715e; mrt-layout ClampScrollPositions), and it is taken here
+  // the same way. That is no movement but a limit: an owner's offset within the new range stays. So an
+  // adjustment is {from, dx, dy, mx, my}: the offset with dx and dy added, then at most mx and my
+  // (null: no limit). Such a scroll gets its scrollend from APZ in Gecko, which an element with
+  // `overflow: hidden` on both axes has none of (the document has it even then).
   const anchorSync = share("anchorSync", () => ({ take: null, taking: false }));
   const ANCHORS_KEPT = 64;
-  const keepAnchor = (list, from, dx, dy) => {
-    list.push({ from, dx, dy });
+  // (from offset (x, y) to (toX, toY); `clamped`: the axes limited to the range's end, 1: x, 2: y)
+  const keepAnchor = (list, from, x, y, toX, toY, clamped) => {
+    const cx = clamped & 1, cy = clamped & 2;
+    list.push({ from, dx: cx ? 0 : toX - x, dy: cy ? 0 : toY - y, mx: cx ? toX : null, my: cy ? toY : null });
     if (list.length > ANCHORS_KEPT) list.shift();
   };
-  // What the adjustments in `list` moved after number `seq`: [dx, dy], or null when something other
-  // than scroll anchoring changed the offset since (the page's own scroll), or nothing did
+  // an offset on one axis with an adjustment `d` and its limit `m` (null or undefined: none)
+  const adjusted = (v, d, m) => (m === null || m === undefined ? v + d : mathMin(v + d, m));
+  const hiddenOverflow = el => {
+    const style = el.ownerDocument.defaultView?.getComputedStyle(el);
+    return !!style && style.overflowX === "hidden" && style.overflowY === "hidden";
+  };
+  // What the adjustments in `list` did after number `seq`: [dx, dy], or [dx, dy, mx, my] when one
+  // limited the offset; null when something else changed the offset since (the page's own scroll), or
+  // nothing did
   function anchorDelta(list, seq) {
     const at = list ? list.findIndex(a => a.from === seq) : -1;
     if (at < 0) return null;
-    let dx = 0, dy = 0;
-    for (let i = at; i < list.length; i++) { dx += list[i].dx; dy += list[i].dy; }
-    return [dx, dy];
+    let dx = 0, dy = 0, mx = null, my = null;
+    // (min(min(v + d1, m1) + d2, m2) is min(v + d1 + d2, min(m1 + d2, m2)))
+    const limit = (m, d, m2) => (m === null ? m2 : adjusted(m, d, m2));
+    for (let i = at; i < list.length; i++) {
+      const a = list[i];
+      dx += a.dx;
+      dy += a.dy;
+      mx = limit(mx, a.dx, a.mx);
+      my = limit(my, a.dy, a.my);
+    }
+    return mx === null && my === null ? [dx, dy] : [dx, dy, mx, my];
   }
   function takeScrollAdjustments(flush) {
     if (anchorSync.taking) return;
@@ -1161,11 +1189,11 @@
     let moved;
     try { moved = __mrtScrollAdjustments(flush); } finally { anchorSync.taking = false; }
     if (moved === null) return;
-    for (let i = 0; i < moved.length; i += 3) {
-      const el = moved[i], x = moved[i + 1], y = moved[i + 2];
+    for (let i = 0; i < moved.length; i += 4) {
+      const el = moved[i], x = moved[i + 1], y = moved[i + 2], clamped = moved[i + 3];
       if (el === null) {
         if (x === rootScroll._x && y === rootScroll._y) continue;
-        keepAnchor(rootScroll.anchors, rootScroll.seq, x - rootScroll._x, y - rootScroll._y);
+        keepAnchor(rootScroll.anchors, rootScroll.seq, rootScroll._x, rootScroll._y, x, y, clamped);
         rootScroll._x = x;
         rootScroll._y = y;
         rootScroll.seq++;
@@ -1176,12 +1204,12 @@
         if (x === state.x && y === state.y) continue;
         let anchors = elementScroll.anchors.get(el);
         if (!anchors) elementScroll.anchors.set(el, anchors = []);
-        keepAnchor(anchors, state.seq, x - state.x, y - state.y);
+        keepAnchor(anchors, state.seq, state.x, state.y, x, y, clamped);
         state.x = x;
         state.y = y;
         state.seq = ++elementScroll.seq;
         elementScroll.changed = true;
-        postElementScrollEvents(el, state);
+        postElementScrollEvents(el, state, !clamped || !hiddenOverflow(el));
       }
       if (shared.intersectionObservers) shared.intersectionObservers.scheduled = true;
     }
@@ -1230,8 +1258,9 @@
       const t = mathMax(0, performance.now() - smooth.start);
       const left = (1 + SPRING_W * t) * mathExp(-SPRING_W * t);
       const done = mathAbs(smooth.toX - smooth.fromX) * left < 0.5 && mathAbs(smooth.toY - smooth.fromY) * left < 0.5;
-      const nx = done ? smooth.toX : mathRound(smooth.toX - (smooth.toX - smooth.fromX) * left);
-      const ny = done ? smooth.toY : mathRound(smooth.toY - (smooth.toY - smooth.fromY) * left);
+      // (within the scroll range, which may have got shorter since the scroll began, B532)
+      const [nx, ny] = clampElementScroll(el, smooth.toX - (done ? 0 : (smooth.toX - smooth.fromX) * left),
+        smooth.toY - (done ? 0 : (smooth.toY - smooth.fromY) * left), mathRound);
       const types = [];
       if (nx !== state.x || ny !== state.y) {
         moveElementScroll(el, nx, ny);
@@ -17258,8 +17287,8 @@
       const delta = anchorDelta(rootScroll.anchors, ev.scrollSeq);
       if (!delta) return null;
       const [mx, my] = scrollRange();
-      x = mathRound(mathMin(mathMax(0, x + delta[0]), mx));
-      y = mathRound(mathMin(mathMax(0, y + delta[1]), my));
+      x = mathRound(mathMin(mathMax(0, adjusted(x, delta[0], delta[2])), mx));
+      y = mathRound(mathMin(mathMax(0, adjusted(y, delta[1], delta[3])), my));
     }
     const offset = [x, y];
     offset.moved = x !== rootScroll.x || y !== rootScroll.y;
@@ -17360,7 +17389,7 @@
       const delta = seq === current ? [0, 0] : anchorDelta(elementScroll.anchors.get(target), seq);
       if (!delta || !isScrollContainer(target)) return;
       if (!numberIsFinite(x) || !numberIsFinite(y)) return;
-      [x, y] = clampElementScroll(target, x + delta[0], y + delta[1], mathRound);
+      [x, y] = clampElementScroll(target, adjusted(x, delta[0], delta[2]), adjusted(y, delta[1], delta[3]), mathRound);
       const o = elementOffset(target);
       if (x !== o.x || y !== o.y) setElementScroll(target, x, y);
     }

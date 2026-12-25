@@ -609,7 +609,9 @@ function nextRestoreStep() {
 // task bc1ac) puts the copy: the copy's offset before the batch with the adjustment added. The owner
 // may have scrolled the copy after the runtime's last offset, and that scroll may still be on its
 // way: the adjustment is relative, as in Firefox, and the runtime adds it to that scroll too.
-const scrollAdjusted = (before, delta) => [before[0] + delta[0], before[1] + delta[1]];
+// `delta` is [dx, dy], or [dx, dy, mx, my] when content got shorter: then at most (mx, my), the end of
+// the scroll range (null: no limit; GAPS B532).
+const scrollAdjusted = (before, delta) => [0, 1].map(i => Math.min(before[i] + delta[i], delta[i + 2] ?? Infinity));
 // Hold input until the copy is at the page's offset (x, y). `snapshot`: a new copy is being restored;
 // its snapshot is acknowledged (and the service ready) only when the hold ends. A live scroll of the
 // page's acknowledges the batches applied meanwhile: holding them back while the copy waited for its

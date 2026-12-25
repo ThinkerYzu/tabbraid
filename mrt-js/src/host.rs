@@ -99,8 +99,8 @@ pub struct Host {
     element_scroll_generation: u64,
     /// The offsets scroll anchoring moved since bridge.js last took them (GAPS B429): the document
     /// for the root, or the element, and the new offset in app units (already in root_scroll and
-    /// element_scroll).
-    scroll_adjustments: Vec<(NodeId, (i32, i32))>,
+    /// element_scroll), and the axes on which it was clamped to a shorter scroll range (1: x, 2: y).
+    scroll_adjustments: Vec<(NodeId, (i32, i32), i32)>,
     /// The frame documents whose size changed since the last resize steps (Gecko's
     /// PresShell::mResizeEventPending), in the order the changes were found.
     resizes: Vec<NodeId>,
@@ -481,10 +481,10 @@ impl Host {
         self.root_scroll = (au(x), au(y));
     }
 
-    /// The offsets scroll anchoring moved (see `scroll_adjustments`), taken: the root's with the
+    /// The offsets layout moved (see `scroll_adjustments`), taken: the root's with the
     /// document's id. With `flush`, the page document's layout is flushed first, as a read of a
     /// scroll offset does in Gecko (nsGlobalWindowOuter::GetScrollXY, Element::ScrollTop).
-    pub fn take_scroll_adjustments(&mut self, flush: bool) -> Vec<(NodeId, (i32, i32))> {
+    pub fn take_scroll_adjustments(&mut self, flush: bool) -> Vec<(NodeId, (i32, i32), i32)> {
         if flush && self.shells.contains_key(&mrt_style::mrt_dom::DOCUMENT) {
             self.flush_document(mrt_style::mrt_dom::DOCUMENT);
         }
@@ -926,10 +926,10 @@ impl Host {
             let thread = shell.layout_thread.get_or_insert_with(|| LayoutThread::start(shell.kept_sheets.take()));
             let reply = thread.flush(request);
             self.dom = reply.dom;
-            // scroll anchoring moved these: the runtime's offsets follow, so the next flush neither
+            // scroll anchoring or a shorter scroll range moved these: the runtime's offsets follow, so the next flush neither
             // reads the boxes as stale nor takes the move for a scroll, and bridge.js takes them
             let mut scroll = scroll;
-            for &(node, offset) in &reply.scroll_adjustments {
+            for &(node, offset, clamped) in &reply.scroll_adjustments {
                 if node == doc {
                     if doc == mrt_style::mrt_dom::DOCUMENT {
                         self.root_scroll = offset;
@@ -939,8 +939,11 @@ impl Host {
                     if offset == (0, 0) { self.element_scroll.remove(&node); } else { self.element_scroll.insert(node, offset); }
                     self.element_scroll_generation += 1;
                 }
-                self.scroll_adjustments.retain(|a| a.0 != node);
-                self.scroll_adjustments.push((node, offset));
+                // (one of the same kind replaces the last: bridge.js composes only different kinds)
+                match self.scroll_adjustments.iter_mut().rfind(|a| a.0 == node) {
+                    Some(last) if last.2 == clamped => last.1 = offset,
+                    _ => self.scroll_adjustments.push((node, offset, clamped)),
+                }
             }
             if !reply.computed.is_empty() { self.animation_events.push(reply.computed); }
             shell.animation_time = self.animation_time;
@@ -1495,7 +1498,7 @@ struct LayoutReply {
     /// On a Flush: the scroll containers that scroll anchoring moved (PresShellFrames'
     /// mScrollAdjustments, GAPS B429): the document for the root, or the element, and its new offset
     /// in app units.
-    scroll_adjustments: Vec<(NodeId, (i32, i32))>,
+    scroll_adjustments: Vec<(NodeId, (i32, i32), i32)>,
     /// The answer to a Boxes query; for a flush, Some (empty) when its layout did not panic.
     boxes: Option<HashMap<NodeId, [f64; 8]>>,
     restyle_state: (HashMap<NodeId, u32>, std::collections::HashSet<NodeId>),
@@ -2080,9 +2083,12 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
         let counts = f.TakeDynamicChangeCounts();
         let t5 = std::time::Instant::now();
         f.ReflowDirty(full_reflow && !rebuilt);
-        let scroll_adjustments: Vec<(NodeId, (i32, i32))> = std::mem::take(&mut f.mScrollAdjustments)
+        let scroll_adjustments: Vec<(NodeId, (i32, i32), i32)> = std::mem::take(&mut f.mScrollAdjustments)
             .into_iter()
-            .map(|(s, p)| (match s { mrt_layout::ScrollAnchorScroller::Root => doc, mrt_layout::ScrollAnchorScroller::Element(n) => n }, (p.x, p.y)))
+            .map(|a| {
+                let node = match a.mScroller { mrt_layout::ScrollAnchorScroller::Root => doc, mrt_layout::ScrollAnchorScroller::Element(n) => n };
+                (node, (a.mPosition.x, a.mPosition.y), a.mClampedX as i32 | (a.mClampedY as i32) << 1)
+            })
             .collect();
         let t6 = std::time::Instant::now();
         // (the boxes are read as they are asked for, Boxes; all of them only to check the flush)
@@ -4629,13 +4635,14 @@ extern "C" fn mrt_dom_set_element_scroll(h: *mut c_void, id: u32, x: f64, y: f64
 /// with `flush`): up to `max` of them into `ids` (0 for the root) and `xy` (CSS px, two each); returns
 /// how many. Those past `max` stay for the next call.
 #[unsafe(no_mangle)]
-extern "C" fn mrt_dom_scroll_adjustments(h: *mut c_void, flush: i32, ids: *mut u32, xy: *mut f64, max: usize) -> usize {
+extern "C" fn mrt_dom_scroll_adjustments(h: *mut c_void, flush: i32, ids: *mut u32, xy: *mut f64, clamped: *mut i32, max: usize) -> usize {
     let h = unsafe { host(h) };
     let mut all = h.take_scroll_adjustments(flush != 0);
     let rest = if all.len() > max { all.split_off(max) } else { Vec::new() };
     h.scroll_adjustments.splice(0..0, rest);
-    for (i, &(node, (x, y))) in all.iter().enumerate() {
+    for (i, &(node, (x, y), axes)) in all.iter().enumerate() {
         unsafe {
+            *clamped.add(i) = axes;
             *ids.add(i) = if node == mrt_style::mrt_dom::DOCUMENT { 0 } else { node };
             *xy.add(2 * i) = x as f64 / 60.0;
             *xy.add(2 * i + 1) = y as f64 / 60.0;

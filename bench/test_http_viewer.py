@@ -2295,8 +2295,8 @@ class Runtime(unittest.TestCase):
             page = "controls-restore.html"
         if self._testMethodName == "test_browser_canceled_scroll":
             page = "canceled-scroll.html"
-        if self._testMethodName in ("test_browser_scroll_anchoring", "test_browser_scroll_anchoring_in_flight", "test_scroll_anchoring_event_before_trim",
-                                    "test_scroll_anchoring_element_event_before_trim"):
+        if self._testMethodName in ("test_browser_scroll_anchoring", "test_browser_scroll_anchoring_in_flight", "test_browser_scroll_anchoring_clamp",
+                                    "test_scroll_anchoring_event_before_trim", "test_scroll_anchoring_element_event_before_trim"):
             page = "scroll-anchoring.html"
         if self._testMethodName == "test_browser_canceled_scroll_own":
             page = "canceled-scroll.html?own=1"
@@ -8240,6 +8240,76 @@ onmessage = e => {{
             self.assertEqual(browser.execute_script(box), [350, -50])
             self.assertEqual(lines("console: BOXTOP ")[-1:], ["350 -50"])
             self.assertEqual(browser.execute_script(copy), [2500, -500])
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_scroll_anchoring_clamp(self):
+        # GAPS B532 (task c715e): content below is removed while the owner is at the end. The runtime
+        # and the copy's Firefox both move back to the new end, once. Then the page is busy while the
+        # owner scrolls up to an offset within the new range, and removes more: the limit is not added
+        # to the owner's offset as an anchoring adjustment is, so it stays. The same for an element
+        # scroll container (12 rows of 100 px in 300: 900 -> 700, then 200 stays).
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        copy = 'return Math.round(scrollY)'
+        box = 'return Math.round(document.getElementById("box").scrollTop)'
+        lines = lambda prefix: [l.split(prefix, 1)[1] for l in log.read_text().splitlines() if prefix in l]
+        def settled(script, y):
+            self.until(lambda: browser.execute_script(script) == y)
+            time.sleep(1)
+            self.assertEqual(browser.execute_script(script), y)
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(status).startswith("Connected"))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            self.until(lambda: "ANCHOR_READY" in log.read_text())
+            browser.execute_script('scrollTo(0, 99999)')
+            start = browser.execute_script(copy)
+            self.until(lambda: lines("console: SCROLL ")[-1:] == [str(start)])
+            browser.find_element("id", "cut").click()
+            self.until(lambda: lines("console: END "))
+            end = int(lines("console: END ")[0])
+            self.assertEqual(end, start - 1000)
+            self.assertEqual(lines("console: CUT "), [f"{start} -> {end}"])
+            settled(copy, end)
+            self.assertEqual(lines("console: SCROLL "), [str(start), str(end)])
+            browser.find_element("id", "cutlate").click()
+            self.until(lambda: lines("console: CUTLATE_START"))
+            browser.execute_script('scrollTo(0, 2000)')
+            self.until(lambda: lines("console: LATE_CUT "))
+            self.assertEqual(lines("console: LATE_CUT "), [f"{end} -> {end - 1000}"])
+            self.until(lambda: lines("console: SCROLL ")[-1:] == ["2000"])
+            settled(copy, 2000)
+            self.assertEqual(lines("console: SCROLL ")[-1:], ["2000"])
+            # an element scroll container
+            browser.execute_script('document.getElementById("box").scrollTop = 9999')
+            self.until(lambda: lines("console: BOXSCROLL ")[-1:] == ["900"])
+            browser.find_element("id", "cutbox").click()
+            self.until(lambda: lines("console: BOXCUT "))
+            self.assertEqual(lines("console: BOXCUT "), ["900 -> 700"])
+            settled(box, 700)
+            self.assertEqual(lines("console: BOXSCROLL "), ["900", "700"])
+            browser.find_element("id", "cutboxlate").click()
+            self.until(lambda: lines("console: BOXCUTLATE_START"))
+            browser.execute_script('document.getElementById("box").scrollTop = 200')
+            self.until(lambda: lines("console: BOXLATE_CUT "))
+            self.assertEqual(lines("console: BOXLATE_CUT "), ["700 -> 500"])
+            self.until(lambda: lines("console: BOXSCROLL ")[-1:] == ["200"])
+            settled(box, 200)
+            self.assertEqual(lines("console: BOXSCROLL ")[-1:], ["200"])
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:

@@ -7,12 +7,16 @@
  #trim,#trimbox,#trimlate,#trimboxlate{position:fixed;right:10px;width:120px;height:40px}
  #trimflush,#report,#trimboxflush,#boxreport{position:fixed;right:10px;width:120px;height:40px}
  #trimflush{top:210px} #report{top:260px} #trimboxflush{top:310px} #boxreport{top:360px}
+ #cut,#cutbox,#cutlate,#cutboxlate{position:fixed;right:140px;width:120px;height:40px}
+ #cut{top:10px} #cutbox{top:60px} #cutlate{top:110px} #cutboxlate{top:160px}
  #trim{top:10px} #trimbox{top:60px} #trimlate{top:110px} #trimboxlate{top:160px}
 </style>
 <button id="trim">trim feed</button><button id="trimbox">trim box</button>
 <button id="trimlate">trim feed late</button><button id="trimboxlate">trim box late</button>
 <button id="trimflush">trim feed, flush</button><button id="report">report</button>
 <button id="trimboxflush">trim box, flush</button><button id="boxreport">box report</button>
+<button id="cut">cut feed</button><button id="cutbox">cut box</button>
+<button id="cutlate">cut feed late</button><button id="cutboxlate">cut box late</button>
 <div id="feed"></div>
 <div id="box"></div>
 <script>
@@ -72,5 +76,14 @@ $('trimboxflush').addEventListener('click',()=>{
  log('BOXFLUSH_TRIM '+inBox('a5'));
 });
 $('boxreport').addEventListener('click',()=>log('BOXNOW '+Math.round($('box').scrollTop)+' '+inBox('a5')));
+// GAPS B532 (task c715e): content below is removed, so that the offset is past the end: it moves back to
+// the new end. An owner's scroll to an offset within the new range, on its way meanwhile, stays.
+const end=()=>document.documentElement.scrollHeight-innerHeight;
+const cut=(name,ids,y)=>{const from=y();ids.forEach(i=>$(i).remove());log(name+' '+from+' -> '+y());};
+const pageY=()=>Math.round(scrollY),boxY=()=>Math.round($('box').scrollTop);
+$('cut').addEventListener('click',()=>{cut('CUT',['p19','p18'],pageY);log('END '+end());});
+$('cutbox').addEventListener('click',()=>cut('BOXCUT',['a11','a10'],boxY));
+$('cutlate').addEventListener('click',()=>{log('CUTLATE_START');spin(1500);cut('LATE_CUT',['p17','p16'],pageY);});
+$('cutboxlate').addEventListener('click',()=>{log('BOXCUTLATE_START');spin(1500);cut('BOXLATE_CUT',['a9','a8'],boxY);});
 log('ANCHOR_READY');
 </script>

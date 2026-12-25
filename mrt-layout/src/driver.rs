@@ -146,6 +146,16 @@ fn CodePointIsRTL(aCodePoint: u32) -> bool {
     }
 }
 
+/// A scroll container's new offset that a reflow gave it (PresShellFrames::mScrollAdjustments), in app
+/// units. On a clamped axis it is the end of the scroll range; else scroll anchoring's.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ScrollAdjustment {
+    pub mScroller: ScrollAnchorScroller,
+    pub mPosition: nsPoint,
+    pub mClampedX: bool,
+    pub mClampedY: bool,
+}
+
 /// ADAPTER: a page's frames kept from one layout flush to the next, with the frame constructor that
 /// applies the DOM's changes to them (DESIGN, "Incremental style and layout", step 3); Gecko's
 /// PresShell keeps the same two. The frames are those of this thread, over a StyleDom that must
@@ -162,9 +172,12 @@ pub struct PresShellFrames {
     pub mElementScrollSizes: BTreeMap<NodeId, (f64, f64, f64, f64)>,
     /// The scroll anchor containers (CSS scroll anchoring, GAPS B429; ScrollAnchorContainer.rs).
     pub mScrollAnchors: ScrollAnchors,
-    /// The containers ReflowDirty's scroll anchoring moved since the last take, with their new offsets
-    /// (app units), already in mRootScrollPosition and mElementScrollPositions.
-    pub mScrollAdjustments: Vec<(ScrollAnchorScroller, nsPoint)>,
+    /// The containers ReflowDirty moved since the last take, in order: by scroll anchoring, or back
+    /// into a scroll range that got shorter (ClampScrollPositions). Their new offsets are already in
+    /// mRootScrollPosition and mElementScrollPositions.
+    pub mScrollAdjustments: Vec<ScrollAdjustment>,
+    /// The scroll range of each scrolled container at the last reflow (ScrollAnchors::ScrollRange).
+    mScrollRanges: BTreeMap<ScrollAnchorScroller, nsPoint>,
     /// The root scroll port's size in app units: the viewport's (the viewport frame is reflowed with
     /// an unconstrained block-size, so its own height is the document's).
     pub mScrollPortSize: nsSize,
@@ -183,6 +196,7 @@ impl PresShellFrames {
             mElementScrollSizes: BTreeMap::new(),
             mScrollAnchors: ScrollAnchors::default(),
             mScrollAdjustments: Vec::new(),
+            mScrollRanges: BTreeMap::new(),
             mScrollPortSize: nsSize::new(aWidthPx * AppUnitsPerCSSPixel(), aHeightPx * AppUnitsPerCSSPixel()),
         }
     }
@@ -226,8 +240,8 @@ impl PresShellFrames {
     /// frame moves inside its ScrollContainerFrame (ScrollContainerFrame::ScrollToImpl), so the boxes,
     /// hit testing and the intersection walks below it read scrolled.
     /// ADAPTER: the port has no scroll container frames (GAPS B155): the container's own frame stands
-    /// for both the scroll container and its scrolled frame. The offset is the page's, not clamped
-    /// here; UndoElementScroll puts the children back before the frames change again.
+    /// for both the scroll container and its scrolled frame. ReflowDirty clamped the offset
+    /// (ClampScrollPositions); UndoElementScroll puts the children back before the frames change again.
     pub fn ApplyElementScroll(&mut self) {
         self.mElementScrollSizes.clear();
         for &(node, offset) in &self.mElementScrollPositions {
@@ -355,7 +369,8 @@ impl PresShellFrames {
         // children are not moved meanwhile (see ScrollAnchorContainer.rs).
         let mut anchorContext = self.ScrollAnchorContext();
         self.mScrollAnchors.NoteScrollPositions(&anchorContext);
-        if viewport.HasAnyStateBits(NS_FRAME_IS_DIRTY | NS_FRAME_HAS_DIRTY_CHILDREN) {
+        let reflow = viewport.HasAnyStateBits(NS_FRAME_IS_DIRTY | NS_FRAME_HAS_DIRTY_CHILDREN);
+        if reflow {
             self.mScrollAnchors.FlushPendingScrollAnchorSelections(&anchorContext);
             // (reflowed where the viewport puts it, then scrolled again)
             self.mLayout.mCanvas.SetPosition__nsPoint(nsPoint::new(0, 0));
@@ -363,21 +378,59 @@ impl PresShellFrames {
             self.mLayout.mViewportSize = desired.PhysicalSize();
             for scroller in self.mScrollAnchors.FlushPendingScrollAnchorAdjustments(&mut anchorContext) {
                 let position = anchorContext.mPositions.get(&scroller).copied().unwrap_or_default();
-                match scroller {
-                    ScrollAnchorScroller::Root => self.mLayout.mRootScrollPosition = position,
-                    ScrollAnchorScroller::Element(node) => match self.mElementScrollPositions.iter_mut().find(|e| e.0 == node) {
-                        Some(entry) => entry.1 = position,
-                        None => self.mElementScrollPositions.push((node, position)),
-                    },
-                }
-                self.mScrollAdjustments.retain(|a| a.0 != scroller);
-                self.mScrollAdjustments.push((scroller, position));
+                self.AdjustScrollPosition(ScrollAdjustment { mScroller: scroller, mPosition: position, mClampedX: false, mClampedY: false });
             }
         }
+        self.ClampScrollPositions(&anchorContext, reflow);
         self.SetRootScrollPosition(self.mLayout.mRootScrollPosition);
         self.ApplyElementScroll();
         // the text buffers made from the DOM while reflowing are not needed any more (see nsIContent)
         nsIContent::ClearContentCaches();
+    }
+
+    /// Takes a container's new offset, for this flush and for the runtime (mScrollAdjustments).
+    fn AdjustScrollPosition(&mut self, aAdjustment: ScrollAdjustment) {
+        let position = aAdjustment.mPosition;
+        match aAdjustment.mScroller {
+            ScrollAnchorScroller::Root => self.mLayout.mRootScrollPosition = position,
+            ScrollAnchorScroller::Element(node) => match self.mElementScrollPositions.iter_mut().find(|e| e.0 == node) {
+                Some(entry) => entry.1 = position,
+                None => self.mElementScrollPositions.push((node, position)),
+            },
+        }
+        self.mScrollAdjustments.push(aAdjustment);
+    }
+
+    /// Moves the offsets that content (or a scroll port) of another size left past the end back to the
+    /// new end (GAPS B532), after a reflow (`aReflowed`) and its scroll anchoring adjustments.
+    ///
+    /// Gecko: ScrollContainerFrame::ReflowFinished's ScrollToImpl with ScrollOrigin::Clamp. The
+    /// container's next flush takes the new offset for a scroll, as that does (UserScrolled).
+    /// ADAPTER: an offset can be past the end before the reflow: the root's comes from the bridge tab,
+    /// whose document may be somewhat longer than this layout. It stays as far past the end as it was,
+    /// so that the owner at the end of the copy is not pulled back at each reflow.
+    fn ClampScrollPositions(&mut self, aContext: &ScrollAnchorContext, aReflowed: bool) {
+        let last = std::mem::take(&mut self.mScrollRanges);
+        let mut scrollers: Vec<ScrollAnchorScroller> = aContext.mPositions.iter().filter(|p| *p.1 != nsPoint::default()).map(|p| *p.0).collect();
+        scrollers.sort();
+        for scroller in scrollers {
+            let before = last.get(&scroller).copied();
+            // (without a reflow the range is the one of the last flush)
+            let Some(range) = before.filter(|_| !aReflowed).or_else(|| self.mScrollAnchors.ScrollRange(aContext, scroller)) else { continue };
+            self.mScrollRanges.insert(scroller, range);
+            if !aReflowed {
+                continue;
+            }
+            let clamp = |pos: nscoord, before: Option<nscoord>, range: nscoord| match before {
+                Some(before) if pos > before => pos - (before - range).max(0),
+                _ => pos.min(range),
+            };
+            let old = aContext.mPositions[&scroller];
+            let new = nsPoint::new(clamp(old.x, before.map(|b| b.x), range.x), clamp(old.y, before.map(|b| b.y), range.y));
+            if new != old {
+                self.AdjustScrollPosition(ScrollAdjustment { mScroller: scroller, mPosition: new, mClampedX: new.x != old.x, mClampedY: new.y != old.y });
+            }
+        }
     }
 
     /// Scrolls the document to `aPosition` (app units, from the top left of the scrolled area): the
@@ -385,7 +438,8 @@ impl PresShellFrames {
     /// as Gecko places the scrolled frame (ScrollContainerFrame::ScrollToImpl). Everything below the
     /// canvas then reads in client coordinates (BoxInDocument, NodesFromPoint, the intersection
     /// walks), while the fixed-position frames, the viewport's own children, stay where they are.
-    /// ADAPTER: the offset is the bridge tab's (realsite --interactive); it is not clamped here, and
+    /// ADAPTER: the offset is the bridge tab's (realsite --interactive), clamped by
+    /// ClampScrollPositions when the content gets shorter;
     /// sticky positioning does not follow it (GAPS B155).
     pub fn SetRootScrollPosition(&mut self, aPosition: nsPoint) {
         self.mLayout.mRootScrollPosition = aPosition;

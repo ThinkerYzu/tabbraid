@@ -675,25 +675,29 @@ impl ScrollAnchors {
     /// viewport; an element's: its scroll size less its client size, each rounded).
     fn ClampScrollY(&self, aContext: &ScrollAnchorContext, aScroller: ScrollAnchorScroller, aY: nscoord) -> nscoord {
         let px = AppUnitsPerCSSPixel() as f64;
-        let max = match aScroller {
-            ScrollAnchorScroller::Root => match aContext.mRootElementFrame {
-                Some(root) => {
-                    let (_, _, _, sh) = ClientAreaAndScrollSize(root);
-                    let height = (root.GetSize().height as f64 / px).round().max(sh.round());
-                    (height - (aContext.mViewportSize.height as f64 / px).round()).max(0.0)
-                }
-                None => 0.0,
-            },
-            ScrollAnchorScroller::Element(_) => match self.Frame(aContext, aScroller) {
-                Some(f) => {
-                    let (_, ch, _, sh) = ClientAreaAndScrollSize(f);
-                    (sh.round() - ch.round()).max(0.0)
-                }
-                None => 0.0,
-            },
-        };
+        let max = self.ScrollRange(aContext, aScroller).unwrap_or_default().y as f64 / px;
         let y = (aY as f64 / px).round().clamp(0.0, max);
         (y * px) as nscoord
+    }
+
+    /// The largest offset of a scroll container on each axis, in app units of whole CSS pixels
+    /// (Gecko: ScrollContainerFrame::GetLayoutScrollRange; see ClampScrollY); None when the element
+    /// is not a scroll container or has no frame.
+    pub fn ScrollRange(&self, aContext: &ScrollAnchorContext, aScroller: ScrollAnchorScroller) -> Option<nsPoint> {
+        let px = AppUnitsPerCSSPixel() as f64;
+        let frame = self.Frame(aContext, aScroller)?;
+        let (cw, ch, sw, sh) = ClientAreaAndScrollSize(frame);
+        let range = |content: f64, port: f64| ((content.round() - port.round()).max(0.0) * px) as nscoord;
+        Some(match aScroller {
+            ScrollAnchorScroller::Root => {
+                let (size, port) = (frame.GetSize(), aContext.mViewportSize);
+                nsPoint::new(
+                    range(sw.max(size.width as f64 / px), port.width as f64 / px),
+                    range(sh.max(size.height as f64 / px), port.height as f64 / px),
+                )
+            }
+            ScrollAnchorScroller::Element(_) => nsPoint::new(range(sw, cw), range(sh, ch)),
+        })
     }
 
     // Gecko: layout/generic/ScrollAnchorContainer.cpp ScrollAnchorContainer::ExamineAnchorCandidate

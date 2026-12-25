@@ -5445,24 +5445,27 @@ NATIVE(Global_mrtElementScroll) {
   args.rval().setUndefined();
   return true;
 }
-// __mrtScrollAdjustments(flush): what scroll anchoring moved since the last call (GAPS B429), as a
-// flat array [element or null for the root, x, y, ...] in CSS px, or null when nothing moved; with
+// __mrtScrollAdjustments(flush): the offsets layout moved since the last call (scroll anchoring, GAPS
+// B429, or a scroll range that got shorter, B532), as a flat array [element or null for the root, x, y,
+// the axes clamped to the range (1: x, 2: y), ...] in CSS px, or null when nothing moved; with
 // flush the page's layout is flushed first (Host::take_scroll_adjustments).
 NATIVE(Global_mrtScrollAdjustments) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t flush = JS::ToBoolean(args.get(0)) ? 1 : 0;
   uint32_t ids[16];
   double xy[32];
+  int32_t clamped[16];
   JS::RootedValueVector values(cx);
   for (;;) {
-    size_t n = mrt_dom_scroll_adjustments(tJs->host, flush, ids, xy, 16);
+    size_t n = mrt_dom_scroll_adjustments(tJs->host, flush, ids, xy, clamped, 16);
     flush = 0;
     if (!n) break;
     for (size_t i = 0; i < n; i++) {
       JS::RootedValue v(cx);
       if (ids[i] == 0) v.setNull();
       else if (!Wrap(cx, ids[i], &v)) return false;
-      if (!values.append(v) || !values.append(JS::DoubleValue(xy[2 * i])) || !values.append(JS::DoubleValue(xy[2 * i + 1])))
+      if (!values.append(v) || !values.append(JS::DoubleValue(xy[2 * i])) || !values.append(JS::DoubleValue(xy[2 * i + 1])) ||
+          !values.append(JS::Int32Value(clamped[i])))
         return false;
     }
   }
