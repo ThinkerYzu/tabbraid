@@ -1,0 +1,1 @@
+[["waitfor","#end[data-ready]"],["click","#o-link"],["pause",300],["click","#o-submit"],["pause",300],["click","#o-check"],["pause",300],["click","#o-label"],["pause",300],["click","#o-button"],["pause",300],["click","#o-plain"],["pause",300],["click","#o-summary"],["pause",300],["click","#end"],["pause",3000]]

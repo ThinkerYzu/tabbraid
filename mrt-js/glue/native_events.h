@@ -977,6 +977,9 @@ static bool InitEventSteps(JSContext* cx, int leaf, JS::HandleObject record, JS:
       !RecordSetBool(cx, record, "_stopNow", false)) {
     return false;
   }
+  // (a click that activated something and so activates nothing any more: bridge.js, setClickFlag)
+  bool consumed;
+  if (!RecordTruthy(cx, record, "_consumed", &consumed) || (consumed && !RecordSetBool(cx, record, "_consumed", false))) return false;
   v.setNull();
   return RecordSet(cx, record, "target", v);
 }

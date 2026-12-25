@@ -33,15 +33,14 @@
   await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
 
   // Runs `act` and logs what the form submits, and what it would submit then; returns the clicks that
-  // reached the window. `resent`: a click event is dispatched a second time, which Firefox activates
-  // and the runtime does not, so what was submitted is not logged.
-  function step(title, act, resent = false) {
+  // reached the window
+  function step(title, act) {
     const seen = [], listen = e => seen.push(e);
     sent = [];
     addEventListener("click", listen);
     try { act(); } catch (e) { log.push(`${title}: threw ${e.name}`); }
     removeEventListener("click", listen);
-    log.push(`${title}: ${seen.length} clicks, ${resent ? "" : `sent ${sent.join(" then ")}, `}then ${list($("button"))}`);
+    log.push(`${title}: ${seen.length} clicks, sent ${sent.join(" then ")}, then ${list($("button"))}`);
     return seen;
   }
   const at = (x, y, more) => ({ bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, ...more });
@@ -57,10 +56,10 @@
     step("a MouseEvent at the label", send("label", MouseEvent, at(x + 110, y + 9)));
     step("a PointerEvent at the label", send("label", PointerEvent, at(x + 111, y + 8, { pointerId: 7, pointerType: "mouse", detail: 1 })));
     const passed = step("a double click at the label", send("label", MouseEvent, at(x + 112, y + 7, { detail: 2 })))[1];
-    step("the passed-on click sent again", () => $("button").dispatchEvent(passed), true);
+    step("the passed-on click sent again", () => $("button").dispatchEvent(passed));
     set(15, 16);
     const own = step("button.click()", () => $("button").click())[0];
-    step("that click sent again", () => $("button").dispatchEvent(own), true);
+    step("that click sent again", () => $("button").dispatchEvent(own));
     set(17, 18);
     step("a PointerEvent of no pointer", send("button", PointerEvent, at(x + 21, y + 22, { pointerId: -1, pointerType: "" })));
     set(19, 20);

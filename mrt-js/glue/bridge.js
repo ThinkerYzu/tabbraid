@@ -11850,19 +11850,20 @@
   // and toggles) has it worked out here from the tree as it is now. `buttons`: submit and reset
   // buttons too (the HTTP viewer's frame has no forms, the WPT runner has no tab; the bridge tab
   // fires submit itself). A link or a submission in a frame's window navigates that frame (B427).
-  // (the clicks activate has run for: a page's dispatched click is activated by dispatchEvent, and
-  // its caller's own activate, el.click()'s or the driver's, is then not a second one)
-  const activatedClicks = share("activatedClicks", () => new WeakSet());
+  // Each dispatch of a click activates, so a click event the page dispatches again does it again; the
+  // two flags below say what an earlier dispatch leaves out of a later one. The caller runs this once
+  // per dispatch.
   function activate(target, e, user, buttons) {
     if (isWorker) return;
     try { runActivation(target, e, user, buttons); } finally { endSubmitClick(e); }
   }
   function runActivation(target, e, user, buttons) {
-    if (e.defaultPrevented || e.button !== 0 || activatedClicks.has(e)) return;
-    activatedClicks.add(e);
+    if (e.defaultPrevented || e.button !== 0) return;
     const el = clickOutcome.has(e) ? clickOutcome.get(e) : firefoxClickOutcome(clickPath(target, e), e);
     if (!el) return;
     if (isLink(el)) {
+      if (clickFlag(e, "_handled")) return;
+      if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) setClickFlag(e, "_consumed");
       followHyperlink(el, user, e.ctrlKey || e.shiftKey || e.metaKey);
       return;
     }
@@ -11880,6 +11881,15 @@
     if (isResetButton(el)) { if (stepsOf(form)) resetForm(form); }
     else submitForm(form, el, { request: true, user });
   }
+  // What Gecko keeps on a click event from one dispatch to the next (GAPS B580), in the event's record:
+  // - _handled (mFlags.mMultipleActionsPrevented): a checkbox, a radio, a submit or reset button of a
+  //   form or a label has acted on it, or a label made it. No link is followed and no label passes
+  //   it on any more; everything else is activated again.
+  // - _consumed (mFlags.mDefaultPreventedByChrome): it followed a link or toggled a <details>. It
+  //   activates nothing any more, as if canceled, though the page reads defaultPrevented as false.
+  //   initEvent() clears it (native_events.h, InitEventSteps).
+  const clickFlag = (e, flag) => events.recordOf(e)?.[flag] === true;
+  const setClickFlag = (e, flag) => { const record = events.recordOf(e); if (record) record[flag] = true; };
   // Ask the viewer to open the picker of the file input `el` (HTMLInputElement::InitFilePicker, GAPS B576).
   //
   // Only within the user activation, which it consumes, and only in the HTTP viewer. The answer is a
@@ -12042,7 +12052,7 @@
   // undone; the tab's input and change at the box are dropped (fireInput, task 58a97). The others
   // are left alone: the tab has made the label's click, and sends it; the link or form the tab
   // canceled is Firefox's choice (firefoxClickOutcome, below).
-  const replayedInput = share("replayedInput", () => new WeakSet()), labelForwarded = share("labelForwarded", () => new WeakSet());
+  const replayedInput = share("replayedInput", () => new WeakSet());
   const isBox = el => isHTMLElement(el) && el.localName === "input" && (typeOf(el) === "checkbox" || typeOf(el) === "radio");
   const INTERACTIVE = new Set(["button", "details", "embed", "iframe", "label", "select", "textarea"]);
   // Gecko's IsInteractiveHTMLContent (HTML's interactive content)
@@ -12073,9 +12083,10 @@
   }
   // (of any window's MouseEvent)
   const isMouseEvent = e => e instanceof MouseEvent || implementsInterface(e, "MouseEvent");
-  // (any node but a document: a click at a text node inside a checkbox activates the checkbox)
+  // (any node but a document: a click at a text node inside a checkbox activates the checkbox; the
+  // owner's click is a script's when the page dispatches it again)
   const clickActivates = (target, e) => !isWorker && isMouseEvent(e) && e.type === "click" && e.button === 0 &&
-    !replayedInput.has(e) && target.nodeType > 0 && target.nodeType !== 9;
+    !(replayedInput.has(e) && events.trustedDispatch(e)) && target.nodeType > 0 && target.nodeType !== 9;
   // the box's legacy-pre-activation; returns what undoes it, or null when it did not toggle
   function preActivate(box) {
     const checked = domCall(DOM_OWN.inputChecked, box);
@@ -12119,10 +12130,11 @@
   // <label> sits inside a link (Firefox follows the link). In bubbling order: a checkbox, a radio,
   // or a submit, image or reset control with a form owner marks the click handled; so does a
   // label (the tab made its click); an unmarked <a href> or <area href> is the link to follow.
-  // Returns that link, else the first <input> or <button> (the submit or reset to run), or null.
+  // Returns that link, else the first <input> or <button> (the submit or reset to run), or null, and
+  // keeps the mark for a later dispatch (_handled).
   function firefoxClickOutcome(path, e) {
     const trusted = e.isTrusted === true, modified = e.shiftKey || e.ctrlKey || e.altKey || e.metaKey;
-    let marked = false, first = null;
+    let marked = clickFlag(e, "_handled"), first = null;
     for (let i = 0; i < path.length; i++) {
       const el = path[i];
       if (!isHTMLElement(el)) continue;
@@ -12136,6 +12148,7 @@
         if (control && !isDisabledControl(control)) marked = true;
       } else if (isLink(el) && !marked) return el;
     }
+    if (marked) setClickFlag(e, "_handled");
     return first;
   }
   // whether the click started at interactive content inside `el` (`el`'s index on `path`)
@@ -12157,18 +12170,23 @@
   }
   // A label's activation behavior: click its control (see above)
   function activateLabel(label, path, event) {
-    if (labelForwarded.has(event) || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (clickFlag(event, "_handled") || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
     if (startsInInteractive(path, label)) return;
     const control = labelControl(label);
     if (!control || isDisabledControl(control)) return;
-    labelForwarded.add(event);
-    if (!(event.detail > 1)) ownFocus.call(control);
-    const click = passedOnClick(event);
-    if (event.isTrusted === true) trustEvent(click);
-    labelForwarded.add(click);
-    dispatchUnmeasured(click, () => clickDispatch.call(control, click));
-    keepPagePoint(click);
-    activate(control, click, false, true);
+    // (Gecko does this within the first click's dispatch: dispatching that one meanwhile throws)
+    const record = events.recordOf(event);
+    record._dispatching = true;
+    try {
+      if (!(event.detail > 1)) ownFocus.call(control);
+      const click = passedOnClick(event);
+      if (event.isTrusted === true) trustEvent(click);
+      setClickFlag(click, "_handled");
+      dispatchUnmeasured(click, () => clickDispatch.call(control, click));
+      keepPagePoint(click);
+      activate(control, click, false, true);
+    } finally { record._dispatching = false; }
+    setClickFlag(event, "_handled");
   }
   // The details whose summary this <summary> is, or null
   function summaryDetails(summary) {
@@ -12178,10 +12196,11 @@
   }
   // A summary's activation behavior: toggle its details when it is their first summary child (the
   // details' summary), then queue the details' toggle event
-  function activateSummary(summary, path) {
+  function activateSummary(summary, path, event) {
     const details = summaryDetails(summary);
     if (!details) return;
     if (startsInInteractive(path, summary)) return;
+    setClickFlag(event, "_consumed");
     const wasOpen = hasAttribute(details, "open");
     if (wasOpen) deleteAttribute(details, "open");
     else writeAttribute(details, "open", "");
@@ -12206,8 +12225,8 @@
     ownDispatch.call(toggleTaskDetails, trustEvent(new eventInterfaces.ToggleEvent("toggle",
       { oldState: toggleTaskTracker.oldState, newState: toggleTaskNewState })));
   };
-  // what a click dispatched through clickDispatch left for activate: its activation target, or null
-  // when it has none or the click was canceled
+  // what a click's last dispatch through clickDispatch left for activate: its activation target, or
+  // null when it has none or the click was canceled
   const clickOutcome = share("clickOutcome", () => new WeakMap());
   const ownDispatch = isWorker ? null : EventTarget.prototype.dispatchEvent;
   // (a label's control is a labelable HTML element; focus() is HTMLElement's own member, not
@@ -12217,10 +12236,12 @@
   function clickDispatch(event) {
     const target = this == null ? global : this;
     if (!(event instanceof Event) && !implementsInterface(event, "Event")) return ownDispatch.call(target, event);
+    // (an event that is being dispatched throws, before anything is activated for it)
+    if (events.recordOf(event)?._dispatching) return ownDispatch.call(target, event);
+    clickOutcome.delete(event);
     if (!clickActivates(target, event)) {
       // (the owner's click: the tab has forwarded it, but its form's submissions are held here)
-      // (not when the page dispatches that event again: nothing is activated then)
-      if (!replayedInput.has(event) || event.type !== "click" || event.button !== 0 || !events.trustedDispatch(event) || submitClicks.has(event))
+      if (!replayedInput.has(event) || event.type !== "click" || event.button !== 0 || !events.trustedDispatch(event))
         return ownDispatch.call(target, event);
       const control = activationTarget(clickPath(target, event), true);
       if (!control || !isBox(control)) {
@@ -12229,8 +12250,6 @@
         finally { if (event.defaultPrevented || !activatesForm(control)) endSubmitClick(event); }
       }
     }
-    // (an event that is being dispatched already throws below, and its hold is the first dispatch's)
-    if (submitClicks.has(event)) return ownDispatch.call(target, event);
     // (whether this dispatch will be trusted: a page redispatching a trusted event makes it untrusted)
     const path = clickPath(target, event), activation = activationTarget(path, events.trustedDispatch(event));
     const box = activation && isBox(activation) ? activation : null;
@@ -12239,9 +12258,9 @@
     let result, canceled = true;
     try {
       result = ownDispatch.call(target, event);
-      canceled = event.defaultPrevented;
+      canceled = event.defaultPrevented || clickFlag(event, "_consumed");
     } finally { if (canceled) endSubmitClick(event); }
-    clickOutcome.set(event, canceled ? null : activation);
+    if (!canceled && (box || (activatesForm(activation) && formOwner(activation)))) setClickFlag(event, "_handled");
     if (box) {
       if (canceled) { if (undo) undo(); }
       else if (undo && box.isConnected) {
@@ -12250,8 +12269,10 @@
       }
     } else if (activation && !canceled) {
       if (activation.localName === "label") activateLabel(activation, path, event);
-      else if (activation.localName === "summary") activateSummary(activation, path);
+      else if (activation.localName === "summary") activateSummary(activation, path, event);
     }
+    // (last: a listener of the above can dispatch this event again, which has an outcome of its own)
+    clickOutcome.set(event, canceled ? null : activation);
     // (a submit or reset button's click ends in activate, which its caller runs next)
     if (!activatesForm(activation)) endSubmitClick(event);
     return result;
@@ -12314,9 +12335,14 @@
   if (!isWorker) define(EventTarget.prototype, "dispatchEvent", { dispatchEvent(event) {
     if (isFormEvent(event, "submit") && implementsInterface(this, "HTMLFormElement")) return dispatchSubmit(this, event);
     if (isFormEvent(event, "reset") && implementsInterface(this, "HTMLFormElement")) return dispatchReset(this, event);
-    const result = clickDispatch.call(this, event);
-    if (clickOutcome.has(event) && event.isTrusted !== true) activate(this == null ? global : this, event, false, true);
-    return result;
+    if (!isMouseEvent(event)) return ownDispatch.call(this, event);
+    // (dispatched by a listener of the submission it is making: that form's hold goes on afterwards)
+    const trusted = events.trustedDispatch(event), held = submitClicks.get(event);
+    try {
+      const result = clickDispatch.call(this, event);
+      if (!trusted && clickOutcome.has(event)) activate(this == null ? global : this, event, false, true);
+      return result;
+    } finally { if (held) submitClicks.set(event, held); }
   } }.dispatchEvent);
   // The encoding a submission is made in and its strings' bytes (encodeNative; GAPS B469)
   const characterSetOf = isWorker ? null : objectGetOwnPropertyDescriptor(Document.prototype, "characterSet").get;
@@ -18413,7 +18439,10 @@
       navigation.activatedAt = clockNow();
     navigation.input++;
     try {
-      if (labelEcho) dispatchUnmeasured(e, () => fireInputDefault(target, e, ev));
+      if (labelEcho) {
+        setClickFlag(e, "_handled");
+        dispatchUnmeasured(e, () => fireInputDefault(target, e, ev));
+      }
       else fireInputDefault(target, e, ev);
     } finally { navigation.input--; }
     editCanceled(ev, e);
@@ -18543,6 +18572,11 @@
     const labelled = ev.type === "click" && !ev.driver ? labelClickInTab(clickPath(target, e), e) : null;
     target.dispatchEvent(e);
     if (labelled) tabLabelClick = { control: labelled, canceled: e.defaultPrevented };
+    // (the tab has toggled the <details> of the summary clicked)
+    if (ev.type === "click" && e.button === 0 && !e.defaultPrevented && !ev.driver) {
+      const path = clickPath(target, e), summary = path.find(el => isHTMLElement(el) && el.localName === "summary");
+      if (summary && summaryDetails(summary) && !startsInInteractive(path, summary)) setClickFlag(e, "_consumed");
+    }
     if (e.defaultPrevented) {
       if (ev.driver === true && ev.type === "keyup" && ev.fields.key === " ") spaceHeld = null;
       return;
@@ -21526,7 +21560,8 @@
       // offset is measured from the page's corner)
       events.recordOf(e)._positionless = true;
       handlingClick.add(this);
-      try { dispatchUnmeasured(e, () => this.dispatchEvent(e)); } finally { handlingClick.delete(this); }
+      // (not the page's dispatchEvent, which would activate it too)
+      try { dispatchUnmeasured(e, () => clickDispatch.call(this, e)); } finally { handlingClick.delete(this); }
       activate(this, e, false, true);
     });
     lazyDef("HTMLElement", "contentEditable", function () { return editableState(this); }, function (v) {

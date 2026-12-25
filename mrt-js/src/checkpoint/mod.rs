@@ -546,19 +546,15 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js rangeValues", "nodes"),
     ("bridge.js imageClickPoints", "nodes"),
     ("bridge.js shared.imageClickPoints", "nodes"),
-    // (task 7d843) by click event: the element it activates (null for none), and the events whose
-    // activation has run, that the viewer's tab sent and that a label passed on. An event the page
-    // keeps and dispatches again is then treated as before the save. (The forms and clicks a dispatch
+    // (task 7d843) by click event: the element its last dispatch activated (null for none), and the
+    // events the viewer's tab sent. What keeps a later dispatch from activating is in the event's
+    // record, which is saved with it (bridge.js clickFlag). (The forms and clicks a dispatch
     // is under way for, heldForms, submitClicks, submitEvents, firingForms, constructingForms and
     // resettingForms, are empty between tasks and have no rule.)
     ("bridge.js clickOutcome", "objects"),
     ("bridge.js shared.clickOutcome", "objects"),
-    ("bridge.js activatedClicks", "objects"),
-    ("bridge.js shared.activatedClicks", "objects"),
     ("bridge.js replayedInput", "objects"),
     ("bridge.js shared.replayedInput", "objects"),
-    ("bridge.js labelForwarded", "objects"),
-    ("bridge.js shared.labelForwarded", "objects"),
     // (task 7d843) the submission a frame loads, by its form and by its frame, until its answer comes
     ("bridge.js formSubmissions", "busy:in-flight form submission"),
     ("bridge.js shared.formSubmissions", "busy:in-flight form submission"),

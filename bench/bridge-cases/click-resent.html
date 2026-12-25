@@ -1,0 +1,178 @@
+<!doctype html>
+<!-- What a click event does when the page dispatches it a second time, against release Firefox:
+     bench/compare_bridge.py click-resent (GAPS B580). Each kind of element is clicked, by click() and by
+     an event of the page's own, and that event is then dispatched at each kind. Each line lists what the
+     second dispatch activated. click-resent.actions.json clicks the elements of #owner with the mouse;
+     the page keeps those clicks and dispatches them again too. -->
+<html><head><meta charset="utf-8"><title>click-resent</title>
+<style>
+  body { margin: 0; }
+  #owner > * { position: absolute; left: 20px; width: 120px; height: 24px; margin: 0; box-sizing: border-box; }
+  #box { position: absolute; left: 300px; top: 10px; }
+</style></head><body>
+<div id="box"></div>
+<div id="owner">
+<a id="o-link" href="#o" style="top: 10px">link</a>
+<form id="o-form" style="top: 50px"><button id="o-submit">submit</button></form>
+<input id="o-check" type="checkbox" style="top: 90px">
+<label id="o-label" for="o-check" style="top: 130px">label</label>
+<button id="o-button" type="button" style="top: 170px">button</button>
+<div id="o-plain" style="top: 210px">plain</div>
+<details style="top: 250px"><summary id="o-summary">summary</summary></details>
+<button id="end" type="button" style="top: 290px">end</button>
+</div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  // the element with class t is the one to click
+  const KINDS = {
+    link: '<a class="t" href="#link">x</a>',
+    area: '<map><area class="t" href="#area"></map>',
+    submit: '<form><input class="t" type="submit"></form>',
+    image: '<form><input class="t" type="image"></form>',
+    reset: '<form><input class="t" type="reset"></form>',
+    bsubmit: '<form><button class="t">x</button></form>',
+    breset: '<form><button class="t" type="reset">x</button></form>',
+    lonely: '<button class="t">x</button>',
+    button: '<form><button class="t" type="button">x</button></form>',
+    popover: '<button class="t" popovertarget="pop">x</button><div id="pop" popover="manual">p</div>',
+    command: '<button class="t" commandfor="cmd" command="--go">x</button><div id="cmd"></div>',
+    check: '<input class="t" type="checkbox">',
+    radio: '<input class="t" type="radio">',
+    text: '<input class="t">',
+    label: '<label class="t"><input type="checkbox">x</label>',
+    summary: '<details><summary class="t">x</summary></details>',
+    plain: '<span class="t">x</span>',
+  };
+  let acts = [];
+  addEventListener("click", e => acts.push(`click@${e.target.localName || "document"}${e.isTrusted ? "!" : ""}`), true);
+  addEventListener("input", e => acts.push(`input:${e.target.checked}`), true);
+  addEventListener("submit", e => { e.preventDefault(); acts.push("submit"); }, true);
+  addEventListener("reset", () => acts.push("reset"), true);
+  addEventListener("command", e => acts.push(`command ${e.command}`), true);
+  addEventListener("toggle", e => { if (e.target.localName === "details") acts.push(`details:${e.newState}`); }, true);
+  addEventListener("hashchange", () => { acts.push(`hash:${location.hash}`); history.replaceState(null, "", "#"); });
+  const turn = () => new Promise(done => { const c = new MessageChannel(); c.port1.onmessage = () => setTimeout(done, 0); c.port2.postMessage(0); });
+  const settle = async () => { await turn(); await turn(); };
+  const make = (...kinds) => {
+    $("box").textContent = "";
+    return kinds.map(k => {
+      const div = document.createElement("div");
+      div.innerHTML = KINDS[k];
+      $("box").append(div);
+      return div.querySelector(".t");
+    });
+  };
+  const mouse = more => new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: window, ...more });
+  const send = (target, event) => {
+    try { acts.push(`-> ${target.dispatchEvent(event)}`); } catch (e) { acts.push(`threw ${e.name}`); }
+  };
+  // (the runtime has no :popover-open and no toggle events at a popover yet: B569)
+  const isOpen = p => { const was = !p.togglePopover(); p.togglePopover(); return was; };
+  // runs `act` and returns what it activated
+  async function during(act) {
+    acts = [];
+    act();
+    await settle();
+    for (const p of document.querySelectorAll("[popover]")) if (isOpen(p)) acts.push("popover open");
+    return acts.join(" ");
+  }
+  await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
+
+  // the event a click() at `el` makes
+  const clicked = el => {
+    let event;
+    addEventListener("click", e => { event = e; }, { capture: true, once: true });
+    el.click();
+    return event;
+  };
+  for (const first of Object.keys(KINDS)) {
+    for (const second of Object.keys(KINDS)) {
+      for (const own of [false, true]) {
+        const [a, b] = make(first, second);
+        let event;
+        if (own) a.dispatchEvent(event = mouse()); else event = clicked(a);
+        await settle();
+        log.push(`${own ? "own" : "click()"} ${first}, then ${second}: ${await during(() => send(b, event))}`);
+      }
+    }
+  }
+  // the same element, twice more
+  for (const kind of Object.keys(KINDS)) {
+    const [a] = make(kind), event = clicked(a);
+    await settle();
+    log.push(`${kind} again: ${await during(() => send(a, event))}`);
+    log.push(`${kind} a third time: ${await during(() => send(a, event))}`);
+  }
+  // other first dispatches: the click a label passed on, one that was canceled, one with a modifier key,
+  // one at the document, at no document, one that does not bubble
+  const firsts = {
+    "passed on": a => { let e; a.addEventListener("click", x => { if (x.target !== a) e = x; }); a.click(); return e; },
+    canceled: a => { const e = mouse(); a.addEventListener("click", x => x.preventDefault(), { once: true }); a.dispatchEvent(e); return e; },
+    "canceled, then initialized": a => { const e = mouse(); a.addEventListener("click", x => x.preventDefault(), { once: true }); a.dispatchEvent(e); e.initEvent("click", true, true); return e; },
+    "activated, then initialized": a => { const e = mouse(); a.dispatchEvent(e); e.initEvent("click", true, true); return e; },
+    "with ctrl": a => { const e = mouse({ ctrlKey: true }); a.dispatchEvent(e); return e; },
+    "at the document": () => { const e = mouse(); document.dispatchEvent(e); return e; },
+    "at an XMLHttpRequest": () => { const e = mouse(); new XMLHttpRequest().dispatchEvent(e); return e; },
+    "not bubbling": a => { const e = mouse({ bubbles: false }); a.dispatchEvent(e); return e; },
+  };
+  for (const [title, first] of Object.entries(firsts)) {
+    for (const second of ["link", "bsubmit", "check", "label", "summary", "popover"]) {
+      const [a, b] = make("label", second), event = first(a);
+      await settle();
+      log.push(`${title}, then ${second}: ${await during(() => send(b, event))}`);
+    }
+  }
+  // after an activation, dispatched where nothing is activated
+  for (const [title, target] of [["document", document], ["window", window], ["XMLHttpRequest", new XMLHttpRequest()]]) {
+    for (const first of ["link", "bsubmit", "check"]) {
+      const [a] = make(first), event = clicked(a);
+      await settle();
+      log.push(`${first}, then ${title}: ${await during(() => send(target, event))}`);
+    }
+  }
+  // the element's activation behavior changed in between
+  for (const kind of ["bsubmit", "check", "link"]) {
+    const [a] = make(kind), event = clicked(a);
+    await settle();
+    if (kind === "link") a.removeAttribute("href"); else a.disabled = true;
+    log.push(`${kind}, not active any more: ${await during(() => send(a, event))}`);
+  }
+  // dispatched again while it is activated
+  const within = { bsubmit: "submit", breset: "reset", check: "input", command: "command", label: "input" };
+  for (const [kind, type] of Object.entries(within)) {
+    for (const second of [kind, "link"]) {
+      const [a, b] = make(kind, second);
+      let event, left = 1;
+      $("box").addEventListener(type, () => { if (left-- > 0) send(second === kind ? a : b, event); }, { capture: true, once: true });
+      log.push(`${second} in the ${type} of ${kind}: ${await during(() => { a.dispatchEvent(event = mouse()); })}`);
+      log.push(`and after it: ${await during(() => send(b, event))}`);
+    }
+  }
+  // in its own listener
+  {
+    const [a] = make("bsubmit");
+    a.addEventListener("click", e => send(a, e), { once: true });
+    log.push(`in its listener: ${await during(() => a.click())}`);
+  }
+
+  // The owner's clicks (click-resent.actions.json), sent again once they are over
+  let owned = Promise.resolve();
+  $("owner").addEventListener("click", e => {
+    if (!e.isTrusted) return;
+    const id = e.target.id;
+    owned = owned.then(async () => {
+      await new Promise(done => setTimeout(done, 100));
+      await settle();
+      for (const second of ["link", "bsubmit", "image", "breset", "check", "label", "summary", "popover"]) {
+        const [b] = make(second);
+        log.push(`the owner's at ${id}, then ${second}: ${await during(() => send(b, e))}`);
+      }
+      if (id === "end") log.push("done");
+    });
+  });
+  log.push("ready");
+  $("end").dataset.ready = "1";
+})();
+</script></body></html>
