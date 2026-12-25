@@ -1845,8 +1845,10 @@
   }
   // An input's value from its value attribute, as its value getter gives it (bridge.js cleanValue). The
   // arena sanitizes it; a number that is none in HTML is read as the input's language writes numbers,
-  // then as English does ("1,5" in a German page is 1.5). A range's is still the attribute.
-  function defaultValue(el) {
+  // then as English does ("1,5" in a German page is 1.5). A range's comes from the bridge: it needs exact
+  // decimals, and depends on what the value was before min, max or step changed.
+  function defaultValue(run, el) {
+    if (lower(attr(el, "type") || "") === "range") return run.reads.range(el);
     const v = formState(el, 1);
     if (v !== undefined) return v;
     const local = localNumber(el, formState(el, 2));
@@ -1872,12 +1874,12 @@
     }
     if (type === "checkbox" || type === "radio") { const v = attr(el, "value"); return v === null ? "on" : v; }
     const edited = run.reads.input(el);
-    return edited === undefined ? defaultValue(el) : edited;
+    return edited === undefined ? defaultValue(run, el) : edited;
   }
   // Whether a password is there, without reading it when the page or the owner put it there
-  function isFilled(el) {
+  function isFilled(run, el) {
     const state = formState(el);
-    return state & FORM.DIRTY ? !(state & FORM.EMPTY) : defaultValue(el) !== "";
+    return state & FORM.DIRTY ? !(state & FORM.EMPTY) : defaultValue(run, el) !== "";
   }
   // A password field: by its type, or by what the page says goes in it (a "show password" button
   // makes the same field a text input)
@@ -1952,7 +1954,7 @@
     out += ',"required":' + (native && has(el, "required") || attr(el, "aria-required") === "true" ? "true" : "false");
     out += flag("disabled", isDisabled(el)) + flag("readonly", native && has(el, "readonly") || attr(el, "aria-readonly") === "true");
     if (name === "select") out += selectMembers(el);
-    else if (native && isSecret(el, type)) out += ',"filled":' + isFilled(el);
+    else if (native && isSecret(el, type)) out += ',"filled":' + isFilled(run, el);
     else if (type === "file") {} // (its files are not the page's to say)
     else if (type === "contenteditable") out += textMember("value", innerTextOf(el, READ_VALUE, true, null), READ_VALUE);
     else if (type === "checkbox" || type === "radio" || type === "switch") {

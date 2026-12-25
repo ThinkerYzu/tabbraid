@@ -5013,6 +5013,7 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  19 (text): its text is set, its first text node kept (SetTextContentReusingText); the caller has the
 //     reactions scope
 //  20 (type, value): whether the value is valid for that type, one of number, date, time and datetime-local
+//     (the element may be null)
 //  21 its language, or undefined when nothing says
 //  22 its parent element in the flat tree, or null: a slot in a closed root too, so never for the page
 //  23 the text of its own text children, without its child elements' (OwnText)
@@ -5046,6 +5047,12 @@ NATIVE(Global_mrtFormControl) {
   }
   if (op == 14) {
     RestoreParsedControls(0);
+    return true;
+  }
+  if (op == 20) {
+    std::string type, value;
+    if (!ArgUTF8(cx, args.get(2), type) || !ArgUTF8(cx, args.get(3), value)) return false;
+    args.rval().setBoolean(mrt_dom_input_value_is_valid(type.data(), type.size(), value.data(), value.size()) != 0);
     return true;
   }
   if (!id) return ThrowTypeError(cx, "a form control's member was used on an object that is not an element.");
@@ -5134,12 +5141,6 @@ NATIVE(Global_mrtFormControl) {
       // (not MemberGlobal: the return value set above took the callee's slot)
       JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
       ScriptChildrenChanged(cx, global, id);
-      return true;
-    }
-    case 20: {
-      std::string type, value;
-      if (!ArgUTF8(cx, args.get(2), type) || !ArgUTF8(cx, args.get(3), value)) return false;
-      args.rval().setBoolean(mrt_dom_input_value_is_valid(type.data(), type.size(), value.data(), value.size()) != 0);
       return true;
     }
     case 21: {

@@ -426,7 +426,8 @@ impl Dom {
 
     /// The value an input has from its value attribute, sanitized for its type (bridge.js's `sanitizeFor`,
     /// for a reader that must run no code a page can replace). None for a number input whose attribute is no
-    /// HTML number: its language decides (`local_number`). A range's or color's attribute is given as it is.
+    /// HTML number: its language decides (`local_number`). A range's or color's attribute is given as it is: the callers
+    /// have those values elsewhere (bridge.js's `controlRead.range`, `color_well_value`).
     pub fn default_input_value(&self, id: NodeId) -> Option<String> {
         let v = self.attr_in(id, 0, "value").unwrap_or("");
         let t = self.input_type(id);

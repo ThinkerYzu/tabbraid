@@ -7596,6 +7596,7 @@
   // the page can replace: the WeakMap get is the one this file captured (listLengthOf's), and a URL's
   // parts are own properties.
   //   area(el), input(el)  the value script or the owner gave a textarea or an input, else undefined
+  //   range(el)            the value of a range input that has no such value
   //   frame(el)            the driver's id of the frame runtime with `el`'s document, else undefined
   //   url()                the window's document's URL
   global.__mrt.controlRead = { __proto__: null };
@@ -7876,14 +7877,23 @@
     // A range's value while it is its own and not script's: made when min, max or step changes, since
     // each change starts from the value before it (absent: the value attribute, sanitized)
     const rangeValues = new WeakMap();
+    // From here to sanitizeRange nothing is looked up that a page can replace (no regular expression, no
+    // method of a string or an array, no iterator): page.read asks for a range's value.
+    //
     // HTML's floating-point number as an exact decimal { c, e }, c * 10^e, or null (Gecko's
     // StringToDecimal: a finite double's shortest digits)
     const bigInt = BigInt;
     const decimalOf = v => {
-      if (v === null || !/^-?(\d+(\.\d+)?|\.\d+)([eE][-+]?\d+)?$/.test(v) || !numberIsFinite(Number(v))) return null;
-      const m = /^(-?\d+)(?:\.(\d+))?(?:e([-+]\d+))?$/.exec(String(Number(v)));
-      const fraction = m[2] || "";
-      return { c: bigInt(m[1] + fraction), e: Number(m[3] || 0) - fraction.length };
+      if (v === null || !formControlNative(20, null, "number", v)) return null;
+      const s = `${+v}`;
+      let digits = "", exponent = "", fraction = 0, i = 0;
+      for (let inFraction = false; i < s.length && s[i] !== "e"; i++) {
+        if (s[i] === ".") { inFraction = true; continue; }
+        digits += s[i];
+        if (inFraction) fraction++;
+      }
+      for (i++; i < s.length; i++) exponent += s[i];
+      return { c: bigInt(digits), e: +exponent - fraction };
     };
     // Decimal::toString: at most 15 digits when it has a fraction, an exponent below 1e-6 or for a
     // number of more than the 18 digits a Decimal keeps (1e+21)
@@ -7897,26 +7907,37 @@
       if (last >= 5n) c++;
       while (e < 0 && c % 10n === 0n) { c /= 10n; e++; }
       const digits = `${c}`, top = e + digits.length - 1;
-      if (e <= 0 && top >= -6) {
-        if (e === 0) return sign + digits;
-        return sign + (top >= 0 ? digits.slice(0, top + 1) + "." + digits.slice(top + 1) : "0." + "0".repeat(-top - 1) + digits);
+      if (e === 0) return sign + digits;
+      let text = sign;
+      if (e < 0 && top >= -6) {
+        if (top < 0) text += "0.";
+        for (let i = top + 1; i < 0; i++) text += "0";
+        for (let i = 0; i < digits.length; i++) text += (i === top + 1 && i ? "." : "") + digits[i];
+        return text;
       }
-      const rest = digits.slice(1).replace(/0+$/, "");
-      return sign + digits[0] + (rest && "." + rest) + (top ? (top < 0 ? "e" : "e+") + top : "");
+      let end = digits.length;
+      while (end > 1 && digits[end - 1] === "0") end--;
+      for (let i = 0; i < end; i++) text += (i === 1 ? "." : "") + digits[i];
+      return text + (top ? (top < 0 ? "e" : "e+") + top : "");
     };
     // HTMLInputElement::SanitizeValue for a range: the middle of the range for no number, else the
     // nearest step in the range; a valid value keeps its text
     const sanitizeRange = (el, v) => {
-      const attr = name => decimalOf(readAttribute(el, name));
-      const given = decimalOf(v), min = attr("min"), step = attr("step");
-      const all = [given, min, attr("max") || { c: 100n, e: 0 }, step && step.c > 0n ? step : { c: 1n, e: 0 }, min || attr("value")];
+      const zero = { c: 0n, e: 0 }, attr = name => decimalOf(readAttribute(el, name));
+      const given = decimalOf(v), min = attr("min"), max = attr("max") || { c: 100n, e: 0 };
+      const stepText = readAttribute(el, "step"), anyStep = stepText !== null && stepText.length === 3
+        && (stepText[0] === "a" || stepText[0] === "A") && (stepText[1] === "n" || stepText[1] === "N") && (stepText[2] === "y" || stepText[2] === "Y");
+      let step = decimalOf(stepText);
+      if (!step || step.c <= 0n) step = { c: 1n, e: 0 };
+      const start = min || attr("value") || zero;
       // (one more digit than any of them has, for the halves)
-      const e = mathMin(...all.map(d => (d ? d.e : 0))) - 1;
-      const [, low, high, unit, base] = all.map(d => (d ? d.c * 10n ** bigInt(d.e - e) : 0n));
-      let value = given ? given.c * 10n ** bigInt(given.e - e) : high <= low ? low : low + (high - low) / 2n, changed = !given;
+      const e = mathMin(given ? given.e : 0, min ? min.e : 0, max.e, step.e, start.e) - 1;
+      const scaled = d => d.c * 10n ** bigInt(d.e - e);
+      const low = scaled(min || zero), high = scaled(max), unit = scaled(step), base = scaled(start);
+      let value = given ? scaled(given) : high <= low ? low : low + (high - low) / 2n, changed = !given;
       if (given && (value < low || high < low)) { value = low; changed = true; }
       else if (given && value > high) { value = high; changed = true; }
-      if (!/^any$/i.test(readAttribute(el, "step") || "")) {
+      if (!anyStep) {
         const past = (((value - base) % unit) + unit) % unit;
         if (past !== 0n) {
           const below = value - past, above = below + unit, aboveIsClosest = (above - value) * 2n <= unit;
@@ -7927,6 +7948,8 @@
       }
       return changed ? decimalText(value, e) : v;
     };
+    // (for page.read: the value of a range that has none of script's or the owner's)
+    global.__mrt.controlRead.range = el => (listLengthHas(rangeValues, el) ? listLengthOf(rangeValues, el) : sanitizeRange(el, readAttribute(el, "value") ?? ""));
     // A file input's files and webkitEntries, by the input, made when first read. webkitEntries is
     // always empty: only a choice of the owner's fills it, and the runtime has no file picker. A
     // change of the files or of the type drops both (HTMLInputElement::AfterSetFilesOrDirectories).

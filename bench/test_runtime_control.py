@@ -4325,27 +4325,44 @@ class Read(Service):
             "color": ["", "bad", "RED", "#ABCDEF", "buttonface"],
         }.items() for value in values for lang in (["", "de", "ja", "ar-EG", "x"] if kind == "number" else [""])
             for more in (["", "multiple"] if kind == "email" else ["", "alpha"] if kind == "color" else [""])]
-        expected = self.value(info, """cases => { document.body.replaceChildren(...cases.map(([type, value, lang, more], i) => {
+        # a range: its value attribute, the others it has, and those then changed (task 6d5f5, B575)
+        ranges = [[value, start, {}] for value in (None, "", "bad", "500", "-5", "50.50", "1e1", "33.3", "-0", "1e-7", "1e400")
+                  for start in ({}, {"min": "0.1", "max": "0.9", "step": "0.1"}, {"min": "-1", "max": "1", "step": "any"}, {"step": "ANY"}, {"step": "0"},
+                                {"min": "10", "max": "5"}, {"min": "1e-7", "max": "3e-7", "step": "1e-7"}, {"max": "1e21", "step": "7"}, {"min": "x", "max": "y", "step": "z"})]
+        ranges += [[None, {}, {"min": "60"}], [None, {"min": "60"}, {"min": "0"}], ["70", {}, {"max": "20"}], ["33", {}, {"step": "10"}], ["bad", {"max": "10"}, {"max": "100"}]]
+        expected = self.value(info, """([cases, ranges]) => { document.body.replaceChildren(...cases.map(([type, value, lang, more], i) => {
             const div = document.createElement('div'), input = document.createElement('input');
             if (lang) div.lang = lang;
             input.type = type; input.name = 'n' + i; input.setAttribute('value', value); if (more) input.setAttribute(more, '');
             div.append(input); return div; }));
+            for (const [value, start, then] of ranges) {
+                const input = document.createElement('input'), set = o => { for (const k in o) input.setAttribute(k, o[k]); };
+                if (value !== null) input.setAttribute('value', value); set(start); input.type = 'range'; document.body.append(input); set(then); }
             document.head.insertAdjacentHTML('beforeend', '<meta name=color-scheme content=dark>');
-            return [...document.querySelectorAll('input')].map(i => i.value); }""", "make", args=cases)["value"]
+            return [...document.querySelectorAll('input')].map(i => i.value); }""", "make", args=[cases, ranges])["value"]
         at = lambda *case: expected[cases.index(list(case))]
         self.assertEqual((at("date", "bad", "", ""), at("number", "bad", "", ""), at("number", "1,5", "de", ""), at("number", "1,5", "", "")), ("", "", "1.5", ""))
         self.assertEqual((at("datetime-local", "2024-02-29 12:30", "", ""), at("email", " a@b , c@d ", "", "multiple")), ("2024-02-29T12:30", "a@b,c@d"))
         self.assertNotEqual(at("color", "buttonface", "", ""), "#e9e9ed")   # (the page is dark)
-        values = lambda: [[*case, i["value"]] for case, i in zip(cases, self.read(info)["items"], strict=True)]
+        cases += [["range", *case] for case in ranges]
+        for case, value in (([None, {}, {}], "50"), (["bad", {}, {}], "50"), (["500", {}, {}], "100"), (["50.50", {}, {}], "50.50"), (["33", {}, {"step": "10"}], "33"),
+                            ([None, {"min": "0.1", "max": "0.9", "step": "0.1"}, {}], "0.5"), ([None, {"min": "60"}, {"min": "0"}], "80"), (["70", {}, {"max": "20"}], "20")):
+            self.assertEqual(at("range", *case), value, case)
+        values = lambda: [[*case, i["value"]] for case, i in zip(cases, self.read(info, max_chars=200000)["items"], strict=True)]
         wanted = [[*case, v] for case, v in zip(cases, expected)]
         self.assertEqual(values(), wanted)
         self.value(info, """() => { window.ran = 0; const at = Function.prototype.call.bind(String.prototype.indexOf);
             // (the calls under the reader only: page.evaluate and page.info make some of their own)
             const lie = () => { if (at(new Error().stack, 'fieldItem@') >= 0) ran++; return 'LIE'; };
-            for (const [C, keys] of [[RegExp, ['exec', 'test', Symbol.replace]], [String, ['replace', 'split', 'trim', 'includes']], [Array, ['map', 'join']]])
+            for (const [C, keys] of [[RegExp, ['exec', 'test', Symbol.replace]], [String, ['replace', 'split', 'trim', 'includes', 'slice', 'repeat', 'toLowerCase', Symbol.iterator]],
+                    [Array, ['map', 'join']], [WeakMap, ['get', 'has']], [BigInt, ['toString', 'valueOf']], [Number, ['toString', 'valueOf']]])
                 for (const k of keys) Object.defineProperty(C.prototype, k, {value: lie, configurable: true, writable: true});
             Object.defineProperty(Intl.NumberFormat.prototype, 'format', {get: lie, configurable: true});
-            Intl.NumberFormat = lie; window.Intl = {NumberFormat: lie}; window.__mrtFormState = lie; ran = 0; }""", "lie")
+            Intl.NumberFormat = lie; window.Intl = {NumberFormat: lie}; window.__mrtFormState = lie;
+            window.BigInt = window.Number = window.String = Math.min = lie;
+            // (still works: the driver's own code stops answering without it)
+            const iterate = Function.prototype.call.bind(Array.prototype[Symbol.iterator]);
+            Array.prototype[Symbol.iterator] = function () { lie(); return iterate(this); }; ran = 0; }""", "lie")
         self.assertEqual(values(), wanted)
         self.assertEqual(self.value(info, "() => ran", "ran")["value"], 0)
 
