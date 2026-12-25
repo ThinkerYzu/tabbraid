@@ -313,6 +313,75 @@ class Protocol(unittest.TestCase):
         self.assertTrue(v.wait({"now": 0, "busy": True})["ok"]["hidden"])
         self.assertFalse(v.snapshot_needed)
 
+    def test_chosen_files(self):
+        """The bytes of the files a person chose go to the runtime piece by piece, before the event that
+        names them, and are dropped when that does not come (B576)."""
+        v = Viewer("demo", "https://example.test/", [800, 600])
+        session = v.attach([800, 600])["session"]
+        v.wait({"now": 0, "busy": True})
+        v.publish([["c", 0, []]], session)
+        one = base64.b64encode(b"one").decode()
+        meta = lambda name, size: {"name": name, "type": "", "lastModified": 1, "path": "", "size": size}
+        event = lambda choice, *files, target=7: {"type": "viewer-files", "target": target, "choice": choice, "files": list(files), "task": 5}
+        taken = lambda: v.wait({"now": 0, "busy": True})["ok"]["events"]
+        piece = lambda data, at, target=7: {"type": "viewer-file-data", "target": target, "data": data, "at": at, "task": f"files {data} {at}"}
+        for _ in range(3):
+            v.file_data(session, 1, 7, one)
+        files = [meta("a", 4), meta("b", 5), meta("empty", 0)]
+        v.input(session, 1, [{"type": "click"}, event(1, *files)])
+        # (two pieces a turn)
+        self.assertEqual(taken(), [piece(1, 0), piece(1, 3)])
+        self.assertEqual(taken(), [piece(1, 6), {"type": "click"}, {"type": "viewer-files", "target": 7, "files": files, "task": 5, "data": 1}])
+        # each piece is given once, to its own runtime
+        self.assertEqual([v.file_piece(fid, {"data": 1, "at": at}) for fid, at in ((2, 0), (None, 0), (None, 0), (None, 3), (None, 6), (None, 9))],
+                         [{"ok": got} for got in (None, one, None, one, one, None)])
+        # a picker closed without a choice, and files without bytes
+        v.input(session, 1, [{"type": "viewer-files", "target": 7, "files": None}, event(9, meta("empty", 0))])
+        self.assertEqual([(e["files"], e.get("data")) for e in taken()], [(None, None), ([meta("empty", 0)], None)])
+        # sizes that do not add up, and what is no file
+        v.file_data(session, 2, 7, one)
+        for bad in ([meta("a", 2)], [meta("a", 4)], [], [{"name": "a"}], [meta("a", -1)], "files"):
+            with self.assertRaises(ValueError):
+                v.input(session, 1, [dict(event(2), files=bad)])
+        with self.assertRaises(ValueError):
+            v.input(session, 1, [event(2, meta("a", 3), target=8)])
+        for args in (("other", 3, 7, one), (session, 2, 8, one), (session, 3, 7, "?"), (session, "3", 7, one)):
+            with self.assertRaises(ValueError):
+                v.file_data(*args)
+        # one that is too large is dropped
+        self.assertEqual(taken(), [piece(2, 0)])
+        dropped = lambda data, target=7: {"type": "viewer-files", "target": target, "data": data, "drop": True, "task": f"files {data} dropped"}
+        with patch.object(http_viewer, "MAX_CHOICE_BYTES", 5):
+            with self.assertRaisesRegex(ValueError, "too large"):
+                v.file_data(session, 2, 7, one)
+        self.assertEqual((taken(), v.choices), ([dropped(2)], {}))
+        for choice in range(http_viewer.MAX_CHOICES):
+            v.file_data(session, choice, 7, one)
+        with self.assertRaisesRegex(ValueError, "too many"):
+            v.file_data(session, 99, 7, one)
+        # what the session did not complete ends with it
+        session = v.attach([800, 600])["session"]
+        self.assertEqual(v.choices, {})
+        events = taken() + taken()
+        self.assertEqual(events, [piece(n, 0) for n in range(3, 7)] + [dropped(n) for n in range(3, 7)])
+        v.publish([["c", 0, []]], session)
+        self.assertEqual(v.file_pieces, {})
+        # a frame runtime's go to it
+        v.add_frame(2)
+        target = 2 * http_viewer.REMOTE_BASE + 5
+        v.file_data(session, 1, target, one)
+        v.input(session, v.seq, [event(1, meta("a", 3), target=target)])
+        self.assertEqual(taken(), [])
+        self.assertEqual([e["type"] for e in v.wait_frame(2, {"now": 0, "busy": True})["ok"]["events"]], ["viewer-file-data", "viewer-files"])
+        self.assertEqual(list(v.file_pieces), [(2, 7, 0)])
+        v.remove_frame(2)
+        self.assertEqual(v.file_pieces, {})
+        # a choice made as a navigation starts waits for its outcome
+        v.navigation_started("https://example.test/next")
+        v.file_data(session, 1, 7, one)
+        v.input(session, v.seq, [{"type": "click"}, event(1, meta("a", 3))])
+        self.assertEqual([e["type"] for e in v.events], ["viewer-file-data", "viewer-files"])
+
     def test_input_backpressure_preserves_order_and_resumes(self):
         v = Viewer("demo", "https://example.test/", [800, 600])
         session = v.attach([800, 600])["session"]
@@ -2281,6 +2350,8 @@ class Runtime(unittest.TestCase):
             page = "label-focus.html"
         if self._testMethodName == "test_browser_label_focus_closed":
             page = "label-focus.html?closed"
+        if self._testMethodName == "test_browser_choose_files":
+            page = "choose-files.html"
         if self._testMethodName == "test_browser_box_clicks":
             page = "box-clicks.html"
         if self._testMethodName == "test_browser_closed_shadow":
@@ -7625,6 +7696,147 @@ onmessage = e => {{
     def test_browser_label_focus_closed(self):
         # Task 2f532 (B475): the same with a closed shadow root, which the copy has as an open one.
         self.test_browser_label_focus()
+
+    # A file picker for Firefox's parent process that answers at once: with the files at `paths`, or as
+    # closed without a choice (none). `asked` has [mode, filters] of each picker opened.
+    FILE_PICKER = """
+        const {ComponentUtils} = ChromeUtils.importESModule("resource://gre/modules/ComponentUtils.sys.mjs");
+        const state = {paths: [], asked: []}, file = path => {
+            const f = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile); f.initWithPath(path); return f; };
+        class Picker {
+            QueryInterface = ChromeUtils.generateQI(["nsIFilePicker"]);
+            filters = [];
+            init(context, title, mode) { this.mode = mode; }
+            isModeSupported() { return Promise.resolve(true); }
+            appendFilters(mask) { this.filters.push(mask); }
+            appendFilter(title, filter) { this.filters.push(filter); }
+            appendRawFilter(filter) { this.filters.push(filter); }
+            open(callback) {
+                state.asked.push([this.mode, this.filters]);
+                const paths = this.paths = state.paths;
+                Services.tm.dispatchToMainThread(() => callback.done(paths.length ? Ci.nsIFilePicker.returnOK : Ci.nsIFilePicker.returnCancel));
+            }
+            get file() { return file(this.paths[0]); }
+            get files() { return this.paths.map(file)[Symbol.iterator](); }
+        }
+        Components.manager.QueryInterface(Ci.nsIComponentRegistrar).registerFactory(Services.uuid.generateUUID(), "",
+            "@mozilla.org/filepicker;1", ComponentUtils.generateSingletonFactory(Picker));
+        // (Firefox asks whether to upload a folder: yes, at once, as WebDriver's own answer hangs)
+        Services.obs.addObserver(dialog => dialog.setTimeout(() => dialog.Dialog.ui.button0.click(), 0), "common-dialog-loaded");
+        globalThis.mrtPicker = state;"""
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_choose_files(self):
+        # Task 7e1656e7 (B576): a person chooses files for the page, which gets them with an input and a
+        # change event: at a file input, one the page clicks that is in no document, with showPicker(), a
+        # folder by a label, and in a frame. Closing the picker fires cancel, a click the page cancels
+        # opens none, and a picker the browser refuses to open waits behind the viewer's button.
+        from marionette_driver.marionette import ActionSequence, Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        files = self.root / "chosen"
+        (files / "docs" / "sub").mkdir(parents=True)
+        (files / "a.txt").write_text("the first")
+        (files / "b.bin").write_bytes(b"x" * (1300 * 1024))
+        (files / "docs" / "sub" / "c.txt").write_text("deep")
+        for f in (files / "a.txt", files / "b.bin", files / "docs" / "sub" / "c.txt"):
+            os.utime(f, (1700000000, 1700000000))
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False, "security.dialog_enable_delay": 0})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        def chrome(script, *args):
+            with browser.using_context("chrome"):
+                return browser.execute_script(script, script_args=args, sandbox="system", new_sandbox=False)
+        def paths(*names):
+            chrome("mrtPicker.paths = arguments[0]; mrtPicker.asked = [];", [str(files / n) for n in names])
+        def copy(*frames):
+            browser.switch_to_frame()
+            for name in ("page",) + frames:
+                browser.switch_to_frame(browser.find_element("id", name))
+        def click(name):
+            """With the mouse: WebDriver refuses its own click at a file input."""
+            mouse = ActionSequence(browser, "pointer", "mouse", {"pointerType": "mouse"})
+            mouse.pointer_move(0, 0, origin=browser.find_element("id", name)).pointer_down().pointer_up().perform()
+        lines = lambda: [line.split("FILES ", 1)[1].strip() for line in log.read_text().splitlines() if "FILES " in line]
+        def expect(*wanted):
+            """The next lines of the log are `wanted`, and no more."""
+            nonlocal seen
+            self.until(lambda: len(lines()) >= seen + len(wanted))
+            self.assertEqual(lines()[seen:], list(wanted))
+            seen += len(wanted)
+        def chosen(name, value, *listed):
+            out = [[*f[:3], f[3], 1700000000000] for f in listed]
+            expect(f"{name} input true true {value} " + json.dumps(out, separators=(",", ":")),
+                   f"{name} change true true {value} " + json.dumps([o + [f[4]] for o, f in zip(out, listed)], separators=(",", ":")))
+        shown = lambda name: browser.execute_script("return [...document.getElementById(arguments[0]).files].map(f => f.name)", script_args=(name,))
+        first, second = ["a.txt", 9, "text/plain", "", "the first"], ["b.bin", 1300 * 1024, "application/octet-stream", "", "x" * 20]
+        seen = 0
+        try:
+            chrome(self.FILE_PICKER)
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(status).startswith("Connected"))
+            copy()
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            paths("a.txt")
+            click("plain")
+            chosen("plain", "C:\\fakepath\\a.txt", first)
+            self.until(lambda: shown("plain") == ["a.txt"])
+            mode, filters = chrome("return mrtPicker.asked[0]")
+            self.assertEqual(mode, 0)
+            self.assertIn("*.txt", " ".join(str(f) for f in filters))
+            # closed without a choice: the files stay
+            paths()
+            click("plain")
+            expect('plain cancel true true C:\\fakepath\\a.txt [["a.txt",9,"text/plain","",1700000000000]]')
+            # the input is in no document, and the files come in more than one piece
+            paths("a.txt", "b.bin")
+            click("hidden")
+            chosen("hidden", "C:\\fakepath\\a.txt", first, second)
+            self.assertEqual(chrome("return mrtPicker.asked.length"), 1)
+            paths("b.bin")
+            click("show")
+            chosen("plain", "C:\\fakepath\\b.bin", second)
+            self.until(lambda: shown("plain") == ["b.bin"])
+            paths("docs")
+            click("label")
+            chosen("folder", "C:\\fakepath\\c.txt", ["c.txt", 4, "text/plain", "docs/sub/c.txt", "deep"])
+            paths("a.txt")
+            copy("frame")
+            click("inner")
+            chosen("frame", "C:\\fakepath\\a.txt", first)
+            copy()
+            paths("a.txt")
+            click("refused")
+            self.until(lambda: "REFUSED" in log.read_text())
+            # files the copy's own input gets, as from a drop (here WebDriver's), go the same way
+            self.assertEqual(chrome("return mrtPicker.asked.length"), 0)
+            browser.find_element("id", "plain").send_keys(str(files / "a.txt"))
+            chosen("plain", "C:\\fakepath\\a.txt", first)
+            # (a click too long ago opens none, as in Firefox)
+            click("late")
+            self.until(lambda: "LATE" in log.read_text())
+            time.sleep(0.5)
+            self.assertEqual(chrome("return mrtPicker.asked.length"), 0)
+            self.assertEqual(len(lines()), seen)
+            # the browser takes no picker without a click of its own: the button asks for one
+            browser.switch_to_frame()
+            button = browser.find_element("id", "choose-files")
+            self.assertFalse(button.is_displayed())
+            browser.execute_script('window.wrappedJSObject.openPicker(-1, "", false, false, false)')
+            self.assertTrue(button.is_displayed())
+            button.click()
+            self.until(lambda: not button.is_displayed())
+            self.assertEqual(chrome("return mrtPicker.asked.length"), 1)
+            self.assertTrue(browser.execute_script(status).startswith("Connected"))
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_box_clicks(self):

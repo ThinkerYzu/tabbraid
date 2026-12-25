@@ -48,6 +48,11 @@ MAX_RESOURCES = 4096
 MAX_RESOURCE_BYTES = 64 * 1024 * 1024
 MAX_RESOURCE_ONE = 32 * 1024 * 1024
 MAX_STREAMS = 8
+# The files a person gives a page (GAPS B576): the bytes of one choice, its files, and the choices
+# whose event has not come yet. The runtime keeps the bytes. (viewer.js has the first two.)
+MAX_CHOICE_BYTES = 64 * 1024 * 1024
+MAX_CHOICE_FILES = 4096
+MAX_CHOICES = 4
 # The viewer's proxy-resources option (task 6ba8a, VIEWER_PROXY_RESOURCES=1): the copy loads every
 # display resource from this service, which fetches it through the API process. The kinds a
 # context's derived URL may name, and the derived entries kept (their whole answers count against
@@ -230,6 +235,9 @@ class Viewer:
         self.journal_bytes = 0
         self.journal_updates = 0
         self.events = []
+        self.choices = {}       # by the viewer's number: its number for the runtime, target and bytes so far
+        self.choice_count = 0
+        self.file_pieces = {}
         self.stop_requested = False
         self.stop_event = threading.Event()  # set with stop_requested, for the driver's stop watch
         # (GAPS B448) the runtimes whose page script is past the limit, by frame id (None: the page's):
@@ -336,6 +344,8 @@ class Viewer:
         self.gl_job = None
         self.gl_cursor = 0
         self.session = None
+        for choice in list(self.choices):
+            self._drop_choice(choice)
         self.ready = self.viewport_applied = False
         self.snapshot_needed = self.awaiting_snapshot = False
         self.snapshot_seq = None
@@ -401,6 +411,7 @@ class Viewer:
     def remove_frame(self, fid):
         with self.lock:
             ch = self.frames.pop(fid, None)
+            self._forget_pieces(lambda of, data, at: of == fid)
             self._script_ended(fid)
             for ev in (ch or {}).get("events", []):
                 if ev.get("type") == "control":
@@ -748,6 +759,7 @@ class Viewer:
                 if ev.get("type") == "control":
                     ev["dropped"] = True
             self.events.clear()
+            self.file_pieces.clear()
             self.resources.clear()
             self.derived.clear()
             self.resource_bytes = 0
@@ -794,12 +806,14 @@ class Viewer:
                 # input that lags the copy is; refusing it disconnected the viewer (task d71f3). The
                 # reply's ready false pauses capture until the new snapshot is applied.
                 self.stats["resync_input"] += len(events)
+            events = [self._chosen_files(ev) if ev.get("type") == "viewer-files" else ev for ev in events]
             if events and self.navigating:
                 # (the old document is frozen and about to go: its input is dropped, not an error
                 # that would disconnect the viewer). A toolbar Back, Forward or Reload is kept: if the load
                 # fails, the document stays and the command runs; a commit drops it with the old
                 # document. Dropping it here left the viewer waiting for its answer (task 1a148).
-                history = [ev for ev in events if ev.get("type") == "viewer-history"]
+                # So are the files a person chose.
+                history = [ev for ev in events if ev.get("type") in ("viewer-history", "viewer-files")]
                 self.events.extend(history)
                 self.stats["navigation_input_dropped"] += len(events) - len(history)
                 if history:
@@ -827,6 +841,88 @@ class Viewer:
             # Snapshot readiness stays true so that already-captured input is accepted.
             pending = len(self.events) >= 512
             return {"ready": self.ready and not pending, "inputPending": pending}
+
+    def file_data(self, session, choice, target, data):
+        """The next bytes (base64) of the files a person chose for `target`, all of them in a row.
+
+        The runtime is told at once, by an event for each piece, and fetches the piece in a turn of its own
+        (`file_piece`): one that takes 60 MB in one turn answers nothing for longer than an MCP call
+        waits. The choice's "viewer-files" event follows."""
+        size = len(base64.b64decode(data, validate=True))
+        with self.lock:
+            self._check(session)
+            if type(choice) is not int or type(target) is not int:
+                raise ValueError("invalid file choice")
+            if choice not in self.choices:
+                if len(self.choices) >= MAX_CHOICES:
+                    raise ValueError("too many file choices")
+                self.choice_count += 1
+                self.choices[choice] = {"data": self.choice_count, "target": target, "size": 0}
+            held = self.choices[choice]
+            if held["target"] != target:
+                raise ValueError("invalid file choice")
+            if held["size"] + size > MAX_CHOICE_BYTES:
+                self._drop_choice(choice)
+                raise ValueError("the chosen files are too large")
+            self._queue({"type": "viewer-file-data", "target": target, "data": held["data"], "at": held["size"],
+                         "task": f"files {held['data']} {held['size']}"})
+            self.file_pieces[runtime_of(target), held["data"], held["size"]] = data
+            held["size"] += size
+            return {}
+
+    def file_piece(self, fid, req):
+        """A runtime's `filePiece` op: the piece at `at` of its choice `data`, once, as base64."""
+        with self.lock:
+            return {"ok": self.file_pieces.pop((fid, req.get("data"), req.get("at")), None)}
+
+    def _forget_pieces(self, forget):
+        """Drop the pieces not fetched whose key (runtime, choice, offset) `forget` accepts (held lock)."""
+        for key in [key for key in self.file_pieces if forget(*key)]:
+            del self.file_pieces[key]
+
+    def _drop_choice(self, choice):
+        """Let the runtime forget the bytes of a choice that is not completed (held lock)."""
+        held = self.choices.pop(choice)
+        self._forget_pieces(lambda fid, data, at: data == held["data"])
+        self._queue({"type": "viewer-files", "target": held["target"], "data": held["data"], "drop": True,
+                     "task": f"files {held['data']} dropped"})
+
+    def _queue(self, ev):
+        """Add an event for the runtime whose copy has the node id `target` (held lock)."""
+        fid = runtime_of(ev["target"])
+        ch = self.frames.get(fid)
+        if fid is None or ch is not None:
+            queue = self.events if fid is None else ch["events"]
+            if len(queue) >= 1024 and not ev.get("drop"):
+                raise ValueError("input queue full")
+            queue.append(ev)
+        self._notify_all()
+
+    def _chosen_files(self, ev):
+        """The "viewer-files" event for the runtime, checked against the bytes sent before it (held
+        lock): `data` is their number there. One without files is a closed picker."""
+        files, target = ev.get("files"), ev.get("target")
+        out = {"type": ev["type"], "target": target, "files": files, "task": ev.get("task")}
+        if files is None:
+            return out
+        held = self.choices.get(ev.get("choice")) or {"data": None, "target": target, "size": 0}
+        if not isinstance(files, list) or not 0 < len(files) <= MAX_CHOICE_FILES or held["target"] != target or any(
+                not isinstance(f, dict) or type(f.get("size")) is not int or f["size"] < 0
+                or type(f.get("lastModified")) not in (int, float)
+                or any(not isinstance(f.get(k), str) for k in ("name", "type", "path")) for f in files):
+            raise ValueError("invalid file choice")
+        if sum(f["size"] for f in files) != held["size"]:
+            raise ValueError("the chosen files are incomplete")
+        self.choices.pop(ev.get("choice"), None)
+        return dict(out, data=held["data"])
+
+    @staticmethod
+    def _due(queue):
+        """The events of `queue` a runtime's wait takes now, and the rest: at most two pieces of files
+        (`file_data`) at a time, so that each of its turns stays short."""
+        pieces = [i for i, ev in enumerate(queue) if ev.get("type") == "viewer-file-data"]
+        cut = pieces[2] if len(pieces) > 2 else len(queue)
+        return queue[:cut], queue[cut:]
 
     def media_type(self, req, timeout=5):
         """A media capability query of the runtime ([isTypeSupported, canPlayType, epoch, attached]),
@@ -1293,7 +1389,7 @@ class Viewer:
             if not req.get("busy") and not self.events and not self.snapshot_needed and not self.stop_requested and not (pending and pending()):
                 self.lock.wait(min(due, 0.1))
                 self._expire()
-            events, self.events = self.events, []
+            events, self.events = self._due(self.events)
             state = {"stop": self.stop_requested, "events": events,
                      "hidden": self._hidden(), "mirror": bool(self.session),
                      "viewport": self.viewport, "webgl": self.gl_state(),
@@ -1324,7 +1420,7 @@ class Viewer:
                 # (its own condition: what is for it, and `_notify_all`, wake it; not every update, B368)
                 ch["cond"].wait(min(due, 0.1))
                 self._expire()
-            events, ch["events"] = ch["events"], []
+            events, ch["events"] = self._due(ch["events"])
             if self.session and ch["needed"]:
                 ch["needed"], ch["asked"] = False, True
             # (its mirror is on from the snapshot the session asked of it: a flush before that would be
@@ -1494,6 +1590,8 @@ class BaseService:
             return viewer.webgl_lost(req["session"], req["ids"])
         if op == "input":
             return viewer.input(req["session"], req["ack"], req.get("events", []), req.get("viewport"), req.get("visible"))
+        if op == "file-data":
+            return viewer.file_data(req["session"], req["choice"], req["target"], req["data"])
         if op == "detach":
             viewer.detach(req["session"])
             return {}

@@ -581,6 +581,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js inputFiles", "nodes"),
     ("bridge.js shared.inputFiles", "nodes"),
     ("bridge.js shared.dataTransfers", "objects"),
+    // (task 7e1656e7) the bytes of files a person chose, until all of them are here
+    ("bridge.js filePieces", "busy:files on their way from the viewer"),
     ("bridge.js textareaValues", "nodes"),
     // (task 4400a) an output's default value, while its value is script's
     ("bridge.js outputDefaults", "nodes"),
@@ -4074,6 +4076,8 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 }
                 text(&record["contentType"], MAX_NAME_BYTES, false)?;
                 text(&record["name"], MAX_STRING_BYTES, true)?;
+                // (task 7e1656e7) a file chosen with its folder: its webkitRelativePath
+                text(&record["relativePath"], MAX_STRING_BYTES, true)?;
             }
             types::ARRAY_BUFFER => {
                 // (task 602f2) its expandos, prototype and extensibility

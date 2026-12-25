@@ -4,6 +4,7 @@ Broker: the queue, deduplication, cancellation, deadlines, retention and identit
 viewer channel with no runtime behind it (the test plays the runtime). Service: the real driver and
 runtime on local fixtures, with no renderer unless a test attaches one through the viewer API.
 """
+import base64
 import contextlib
 import functools
 import http.server
@@ -2963,6 +2964,139 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
                          part % (b"none", b"", b"application/octet-stream", b"") + boundary + b"--\r\n")
         self.assertEqual(self.posted[1][2], b"f=a.bin&f=b+c.txt&none=")
         self.assertEqual(self.posted[2][2], b"f=a.bin\r\nf=b c.txt\r\nnone=\r\n")
+
+    def test_person_chooses_files(self):
+        """A person's click on a file input, or one the page makes in it, asks the viewer for a picker; its
+        files come back with input and change, or cancel without any (task 7e1656e7). A driver's click asks
+        for none: it gives no user activation."""
+        info = self.open("framed.html")
+        info, child = self.wait_frame(info["runtime_id"])
+        in_child = {"frame": child["frame_id"], "document_id": child["document_id"]}
+        made = """() => {
+            document.body.insertAdjacentHTML('beforeend', `<form id="files" method="post" enctype="multipart/form-data" action="/second.html" target="to">
+                <input type="file" id="pick" name="f" accept=".txt" multiple required></form><iframe name="to"></iframe><button id="make">make</button>`);
+            window.seen = [];
+            const watch = input => { for (const t of ['cancel', 'input', 'change']) input.addEventListener(t, e => seen.push([t, e.isTrusted, input.value,
+                [...input.files].map(f => [f.name, f.type, f.size, f.lastModified, f.webkitRelativePath])])); };
+            const pick = document.getElementById('pick');
+            watch(pick);
+            // (an input in no document, clicked twice: the first request consumes the click)
+            document.getElementById('make').onclick = () => {
+                const input = window.made = document.createElement('input');
+                input.type = 'file'; input.webkitdirectory = true;
+                watch(input);
+                input.click(); pick.click();
+            };
+        }"""
+        self.value(info, made, "made")
+        self.value(info, made, "made-child", **in_child)
+        self.done(info, "page.click", "driver", target={"selector": "#make"})
+
+        def picks(session, after=0):
+            """The viewer's next batches with a "pick" op: the op, the last batch's number."""
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                batches = self.api(f"poll?session={session}&after={after}")["batches"]
+                after = batches[-1]["seq"] if batches else after
+                found = [op for b in batches for op in b["ops"] if op[0] == "pick"]
+                if found:
+                    self.assertEqual(len(found), 1)
+                    return found[0], after
+            self.fail("no picker asked for")
+
+        def attached():
+            session, batches = self.snapshot()
+            end = time.monotonic() + 10
+            while not any(op[0] == "rf" and isinstance(op[2], dict) for b in batches for op in b["ops"]):
+                self.assertLess(time.monotonic(), end, "no frame in the copy")
+                batches += self.api(f"poll?session={session}&after={batches[-1]['seq']}")["batches"]
+            self.api("input", {"session": session, "ack": batches[-1]["seq"], "events": []})
+            return session, batches
+
+        def click(session, node, ack):
+            self.api("input", {"session": session, "ack": ack, "events": [
+                {"type": "click", "iface": "MouseEvent", "target": node, "active": node, "task": 1, "bubbles": True,
+                 "cancelable": True, "composed": True, "fields": {"button": 0}}]})
+
+        def give(session, ack, target, choice, *files):
+            data = b"".join(f["data"] for f in files)
+            for at in range(0, len(data), 500000):
+                self.api("file-data", {"session": session, "choice": choice, "target": target, "data": base64.b64encode(data[at:at + 500000]).decode()})
+            self.api("input", {"session": session, "ack": ack, "events": [{"type": "viewer-files", "target": target, "choice": choice,
+                "files": [{"name": f["name"], "type": f.get("type", ""), "lastModified": 1700000000000, "path": f.get("path", ""),
+                           "size": len(f["data"])} for f in files] or None}]})
+
+        def seen(name, count, **where):
+            """The page's log once it has `count` events."""
+            end, n = time.monotonic() + 10, 0
+            while len(got := self.value(info, "() => seen", f"{name}{n}", **where)["value"]) < count:
+                self.assertLess(time.monotonic(), end, got)
+                time.sleep(0.05)
+                n += 1
+            return got
+
+        session, batches = attached()
+        self.assertFalse([op for b in batches for op in b["ops"] if op[0] == "pick"])
+        ids = {}
+        def visit(spec):
+            if isinstance(spec, dict):
+                name = dict((a[0], a[1]) for a in spec.get("a", [])).get("id")
+                if name in ("pick", "make"):
+                    ids.setdefault((spec["i"] >= 1e9, name), spec["i"])
+                for c in spec.get("c", []):
+                    visit(c)
+                visit(spec.get("f"))
+        for b in batches:
+            for op in b["ops"]:
+                for spec in op[2] if op[0] == "c" else [op[2]] if op[0] == "rf" else []:
+                    visit(spec)
+        self.assertEqual(len(ids), 4, ids)
+        click(session, ids[False, "pick"], batches[-1]["seq"])
+        (_, target, *asked), ack = picks(session, batches[-1]["seq"])
+        self.assertEqual(asked, [".txt", True, False])
+        big = bytes(range(256)) * 5000
+        give(session, ack, target, 1, {"name": "a.txt", "type": "text/plain", "data": b"one"}, {"name": "big", "data": big})
+        value, files = "C:\\fakepath\\a.txt", [["a.txt", "text/plain", 3, 1700000000000, ""], ["big", "", len(big), 1700000000000, ""]]
+        self.assertEqual(seen("chosen", 2), [["input", True, value, files], ["change", True, value, files]])
+        self.assertEqual(self.value(info, """async () => { const [a, b] = document.getElementById('pick').files, bytes = await b.bytes();
+            return [await a.text(), bytes.every((v, i) => v === i % 256), document.getElementById('pick').validity.valid]; }""", "bytes")["value"],
+            ["one", True, True])
+        # the copy shows the names
+        end, names = time.monotonic() + 10, []
+        while not names:
+            self.assertLess(time.monotonic(), end)
+            got = self.api(f"poll?session={session}&after={ack}")["batches"]
+            ack = got[-1]["seq"] if got else ack
+            names = [op[4] for b in got for op in b["ops"] if op[0] == "v" and op[1] == ids[False, "pick"] and len(op) > 4]
+        self.assertEqual(names, [["a.txt", "big"]])
+
+        # a folder for an input the document does not have; the request outlives its viewer
+        click(session, ids[False, "make"], ack)
+        (_, first, *asked), ack = picks(session, ack)
+        self.assertEqual(asked, ["", False, True])
+        session, batches = attached()
+        again = [op for b in batches for op in b["ops"] if op[0] == "pick"] or [picks(session, batches[-1]["seq"])[0]]
+        self.assertEqual(again, [["pick", first, "", False, True]])
+        ack = batches[-1]["seq"]
+        give(session, ack, first, 1, {"name": "c.txt", "data": b"deep", "path": "docs/sub/c.txt"})
+        self.assertEqual(seen("folder", 4)[2:], [[t, True, "C:\\fakepath\\c.txt", [["c.txt", "", 4, 1700000000000, "docs/sub/c.txt"]]] for t in ("input", "change")])
+        # a multipart form names such a file with its folder; a clone in a DataTransfer keeps it
+        self.value(info, """() => { const t = new DataTransfer(), pick = document.getElementById('pick'); t.items.add(made.files[0]);
+            pick.files = t.files; document.getElementById('files').submit(); }""", "submit")
+        end = time.monotonic() + 10
+        while not self.posted and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertIn(b'name="f"; filename="docs/sub/c.txt"\r\nContent-Type: application/octet-stream\r\n\r\ndeep\r\n', self.posted[0][2])
+
+        # in a frame of another origin; closed without a choice
+        click(session, ids[True, "pick"], ack)
+        (_, target, *asked), ack = picks(session, ack)
+        self.assertGreater(target, 1e9)
+        give(session, ack, target, 2)
+        self.assertEqual(seen("cancel", 1, **in_child), [["cancel", True, "", []]])
+        # files dropped on the copy's input
+        give(session, ack, ids[True, "pick"], 3, {"name": "d", "data": b""})
+        self.assertEqual([s[0] for s in seen("drop", 3, **in_child)], ["cancel", "input", "change"])
 
     def test_click_submits_once(self):
         """form.submit() in a click's listener is dropped when the click submits the form too, and made

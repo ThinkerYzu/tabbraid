@@ -101,6 +101,8 @@ if (lists.bridged) {
   lists.transfer = transfer;
   lists.transferItem = transfer.items[1];
   lists.transferTypes = transfer.types;
+  // (task 7e1656e7: a file a person chose with its folder)
+  lists.folderFile = __mrt.makeBlob(Uint8Array.of(1, 2), "a/b", "deep.bin", 5, "docs/deep.bin");
   select.selectedIndex = 2;
   lists.sheet = document.querySelector("style").sheet;
   lists.sheet.note = "sheet expando";

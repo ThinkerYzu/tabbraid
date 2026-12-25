@@ -218,7 +218,7 @@
     case types.weakset: return new g.WeakSet();
     // a Blob or File (task e39c6), over its saved bytes
     case types.blob: return (g === globalThis ? makeBlob : g.__mrt.makeBlob)(Uint8Array.from(entry.bytes), entry.contentType,
-      entry.name === null ? undefined : entry.name, entry.lastModified === null ? 0 : entry.lastModified);
+      entry.name === null ? undefined : entry.name, entry.lastModified === null ? 0 : entry.lastModified, entry.relativePath ?? "");
     // (task a6bb2) dates, regular expressions, errors (made with no stack; their own properties are
     // replaced in pass two) and wrappers
     case types.date: return new g.Date(value(entry.time));

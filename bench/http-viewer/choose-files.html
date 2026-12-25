@@ -1,0 +1,31 @@
+<!doctype html><title>choose files</title>
+<!-- Task 7e1656e7 (B576): the ways a page lets a person choose files. The log has each input's events and files. -->
+<p><input type="file" id="plain" accept=".txt,image/*"></p>
+<p><button id="hidden">attach</button> <button id="show">showPicker</button> <button id="late">late</button></p>
+<p><label id="label" for="folder">a folder</label><input type="file" id="folder" webkitdirectory style="display:none"></p>
+<p><input type="file" id="refused"></p>
+<iframe id="frame" srcdoc="<input type=file id=inner>"></iframe>
+<script>
+const watch = (input, name) => {
+  for (const type of ["cancel", "input", "change"]) input.addEventListener(type, async e => {
+    const files = [...input.files];
+    const texts = type === "change" ? await Promise.all(files.map(f => f.text())) : [];
+    console.log("FILES", name, type, e.isTrusted, e.bubbles, input.value, JSON.stringify(files.map((f, i) =>
+      [f.name, f.size, f.type, f.webkitRelativePath, f.lastModified, ...(texts.length ? [texts[i].slice(0, 20)] : [])])));
+  });
+};
+const $ = id => document.getElementById(id);
+watch($("plain"), "plain");
+watch($("folder"), "folder");
+watch($("refused"), "refused");
+$("refused").onclick = e => { e.preventDefault(); console.log("REFUSED"); };
+$("hidden").onclick = () => {
+  const input = document.createElement("input");
+  input.type = "file"; input.multiple = true;
+  watch(input, "hidden");
+  input.click();
+};
+$("show").onclick = () => $("plain").showPicker();
+$("late").onclick = () => setTimeout(() => { $("plain").click(); console.log("LATE"); }, 5500);
+$("frame").onload = () => watch($("frame").contentDocument.getElementById("inner"), "frame");
+</script>

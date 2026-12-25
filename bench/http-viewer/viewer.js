@@ -48,7 +48,77 @@ function discardInput() {
   // (an image's or stylesheet's failure is no input captured in the old geometry: it is sent once the
   // copy is ready)
   for (const e of events) if (e.type === "viewer-image" || e.type === "viewer-style") imageFailures.push({type: e.type, target: e.target, url: e.url});
-  events = events.filter(e => e.type === "viewer-history"); hover = {};
+  events = events.filter(e => ["viewer-history", "viewer-files"].includes(e.type)); hover = {};
+}
+// The files a person gives the page (GAPS B576). The copy opens no picker of its own: the page may
+// cancel the click, or click an input the copy does not have. The runtime asks for one with a "pick"
+// op, and a file input of this page opens it; the button does when the browser wants a new click first,
+// as after a reconnect, or when a folder was not confirmed. `picker`: {id, input} until it is answered.
+const chooseFiles = document.getElementById("choose-files");
+const MAX_CHOICE_BYTES = 64 * 1024 * 1024, MAX_CHOICE_FILES = 4096, FILE_CHUNK = 512 * 1024;
+let picker = null, choices = 0, sendingFiles = Promise.resolve(), chosenFiles = [];
+function closePicker() { picker = null; chooseFiles.hidden = true; }
+function openPicker(id, accept, multiple, folder, now) {
+  if (picker?.id === id) return;
+  const input = document.createElement("input");
+  input.type = "file"; input.accept = accept; input.multiple = multiple; input.webkitdirectory = folder;
+  picker = {id, input};
+  input.onchange = () => { if (picker?.input === input) { closePicker(); giveFiles(id, [...input.files]); } };
+  input.oncancel = () => { if (picker?.input === input) { closePicker(); giveFiles(id, null); } };
+  chooseFiles.hidden = false;
+  if (now) showPicker();
+}
+function showPicker() { try { picker.input.showPicker(); } catch (e) {} }
+chooseFiles.onclick = () => { if (picker) showPicker(); };
+// Send files to the runtime for `target`, a "pick" op's id or an input of the copy: their bytes in
+// pieces, each within the service's request limit, then the event that names them. null: none chosen.
+function giveFiles(target, files) {
+  const current = session;
+  sendingFiles = sendingFiles.then(() => sendFiles(current, target, files)).catch(e => failed(e, current));
+}
+async function sendFiles(current, target, files) {
+  if (!current || session !== current) return;
+  const say = text => { notice = text; connectedStatus(); };
+  const choice = ++choices;
+  let list = files && files.map(f => ({name: f.name, type: f.type, lastModified: f.lastModified, path: f.webkitRelativePath, size: f.size}));
+  const total = files ? files.reduce((n, f) => n + f.size, 0) : 0;
+  if (files && (total > MAX_CHOICE_BYTES || files.length > MAX_CHOICE_FILES || JSON.stringify(list).length > FILE_CHUNK)) {
+    say(`the files were not given to the page: the limit is ${MAX_CHOICE_BYTES / 1048576} MB and ${MAX_CHOICE_FILES} files at a time`);
+    list = null;
+  } else if (files) {
+    say("sending files…");
+    // (small files go together: a folder of a thousand is not a thousand calls)
+    const all = new Blob(files);
+    for (let at = 0; at < total && list; at += FILE_CHUNK) {
+      let data;
+      try { data = await base64Of(all.slice(at, at + FILE_CHUNK)); }
+      catch (e) { list = null; break; }
+      if (session !== current) return;
+      await api("file-data", {session: current, choice, target, data});
+      if (session !== current) return;
+    }
+    say(list ? "" : "a file could not be read, so none was given to the page");
+  }
+  chosenFiles.push({type: "viewer-files", target, choice, files: list, task: ++task});
+  sendChosenFiles();
+}
+const base64Of = blob => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(blob);
+});
+function sendChosenFiles() {
+  if (!session || !ready || navigating || !chosenFiles.length) return;
+  events.push(...chosenFiles.splice(0));
+  urgent = true; sendSoon();
+}
+// The names of the files a file input has in the page, shown by the copy's: empty files of those names
+function showFileNames(input, names) {
+  if (input.files.length === names.length && names.every((name, i) => input.files[i].name === name)) return;
+  const transfer = new DataTransfer();
+  for (const name of names) transfer.items.add(new File([], name));
+  input.files = transfer.files;
 }
 // Images of the copy that its browser could not load (GAPS B229): it loads them as documents of this
 // service's origin, and a Cross-Origin-Resource-Policy of the image's site refuses that where it
@@ -417,6 +487,7 @@ function failed(e, current) {
 }
 function disconnected(message) {
   gpu?.dispose(); c2d?.dispose(); media?.dispose(); mediaEvents = [];
+  chosenFiles = []; closePicker();
   session = null; ready = false; inputPending = false; events = []; hover = {}; restoring = null; scrollEcho = null;
   disconnect.disabled = true; connect.disabled = false; frame.style.pointerEvents = "none";
   historyState = null; historyPending = null; historyControls();
@@ -450,7 +521,7 @@ async function send() {
       const now = viewport();
       inputPending = !!result.inputPending || events.length >= INPUT_BATCH;
       ready = result.ready && !inputPending && !restoring && now[0] === size[0] && now[1] === size[1];
-      if (ready) { syncedViewport = size; sendImageFailures(); }
+      if (ready) { syncedViewport = size; sendImageFailures(); sendChosenFiles(); }
       frame.style.pointerEvents = ready ? "auto" : "none";
       connectedStatus();
       historyControls();
@@ -902,6 +973,7 @@ function apply(batch) {
     if (kind === "focus") { focusSeq = arg; focusWanted = id ? nodes.get(id) ?? null : null; pageFocus(); continue; }
     if (kind === "kc") { undoKey(id); keyScrollCanceled(id); continue; }
     if (kind === "mode") continue;
+    if (kind === "pick") { openPicker(id, arg, fourth, fifth, !batch.snapshot); continue; }
     if (kind === "rf") { remoteFrameDocument(id, arg); continue; }
     const node = nodes.get(id);
     if (!node) throw new Error("Unknown mirror node " + id);
@@ -933,6 +1005,7 @@ function apply(batch) {
     else if (kind === "cv") node.setCustomValidity?.(arg);
     else if (kind === "r") shadow(node, arg);
     else if (kind === "adopted-root") mirrorAdoptedSheets(node, arg);
+    else if (kind === "v" && node.localName === "input" && node.type === "file") showFileNames(node, fifth ?? []);
     else if (kind === "v") {
       if (node.value !== arg) {
         node.value = arg;
@@ -982,6 +1055,13 @@ function capture(e) {
   // (GAPS B437) with --proxy-resources a link's href is "about:blank#" and its target (bridge.js
   // proxyAttrs): a middle click must not open about:blank in a new tab of this browser
   if (e.type === "auxclick" && path.some(n => n.nodeType === 1 && (n.getAttribute("href") ?? n.getAttribute("xlink:href"))?.startsWith("about:blank#"))) e.preventDefault();
+  // (the runtime asks for a file input's picker; files dropped on the copy's input are its new ones)
+  const fileInput = path[0].localName === "input" && path[0].type === "file";
+  if (fileInput && e.type === "click") e.preventDefault();
+  if (fileInput && ["input", "change"].includes(e.type)) {
+    if (e.type === "input") giveFiles(target, [...path[0].files]);
+    return;
+  }
   if (inputPending && ["keydown", "keypress", "beforeinput"].includes(e.type)) e.preventDefault();
   if (!ready || !session) return;
   // (an element's scroll goes with its offset, unless it is the echo of the page's: elementScroll)
@@ -1098,7 +1178,7 @@ function watch(root) {
 async function attach() {
   if (session) await api("detach", {session}).catch(() => {});
   ready = false; inputPending = false; events = []; hover = {}; after = 0; syncedViewport = null; restoring = null; scrollEcho = null;
-  imageFailures = [];
+  imageFailures = []; chosenFiles = []; closePicker();
   focusSeq = 0; focusWanted = null; keyScroll = null;
   navigating = null; notice = ""; noticeSeq = 0;
   showSlowScript(null);

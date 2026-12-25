@@ -1847,6 +1847,9 @@ mod linux {
                 if (picked.files !== transfer.files || transfer.files.length !== 2 || !(transfer instanceof DataTransfer) || transfer.items.length !== 3 ||
                     transfer.items[1] !== transferItem || transferItem.getAsFile() !== sent[0] || transfer.types !== lists.transferTypes ||
                     transfer.types.join() !== "text/plain,Files" || transfer.getData("text") !== "carried") fail("DataTransfer");
+                const deep = lists.folderFile;
+                if (deep.webkitRelativePath !== "docs/deep.bin" || deep.name !== "deep.bin" || deep.size !== 2 || deep.lastModified !== 5 ||
+                    sent[0].webkitRelativePath !== "") fail("webkitRelativePath");
                 // (the checks run again on a page saved after them, so they leave everything as it was)
                 const added = transfer.items.add(new File([], "three.txt"));
                 if (picked.files.length !== 3 || picked.files[2] !== added.getAsFile() || new FormData(pickedForm).getAll("picked").length !== 1) fail("a restored DataTransfer changed");

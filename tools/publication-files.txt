@@ -1863,3 +1863,4 @@ bench/bridge-cases/image-attributes.case.json
 bench/bridge-cases/image-attributes.firefox.json
 bench/bridge-cases/file-input-files.html
 bench/bridge-cases/file-input-files.case.json
+bench/http-viewer/choose-files.html

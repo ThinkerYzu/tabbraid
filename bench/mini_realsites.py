@@ -810,7 +810,8 @@ for (const op of ops) {
   else if (kind === "adopted-root") mirrorAdoptedSheets(node, arg);
   else if (kind === "v") {
     // a form control's value and checkedness (set only when they differ: setting moves the caret)
-    if (node.value !== arg) node.value = arg;
+    // (a file input takes no name: it keeps showing what the tab's own picker gave it)
+    if (node.value !== arg && (node.type !== "file" || !arg)) node.value = arg;
     if (node.localName === "input" && node.checked !== op[3]) node.checked = op[3];
   }
   else if (kind === "s") {
@@ -3896,7 +3897,7 @@ class Frames:
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
                 "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
-                "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource")):
+                "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
             kind = req["op"]
             self.unsupported_ops[kind] = self.unsupported_ops.get(kind, 0) + 1
             return {"err": f"NO_FIREFOX=1: {kind} requires the Firefox bridge"}
@@ -5022,6 +5023,8 @@ def run(name, url, app=None):
                 return {"ok": None}
             if frames.viewer and req["op"] == "mirrorCheck":
                 return {"ok": None}
+            if frames.viewer and req["op"] == "filePiece":
+                return frames.viewer.file_piece(rt.id, req)
             if frames.viewer and req["op"] == "mediaResource":
                 # a media element's resource, loaded by the viewer through the API process (GAPS B172)
                 return frames.viewer.media_resource(req, {"site": api_site(rt), "top": top_of(rt), "doc": rt.doc,

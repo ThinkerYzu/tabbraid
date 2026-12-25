@@ -4130,7 +4130,7 @@
         function (v) { writeAttribute(this, "autocomplete", `${v}`); });
     }
     // showPicker(): the checks of HTMLInputElement::ShowPicker and HTMLSelectElement::ShowPicker, and the
-    // user activation they consume. The runtime has no picker to show.
+    // user activation they consume. Only a file input has a picker (openFilePicker).
     const refuse = (iface, message, name) => new DOMException(`${iface}.showPicker: ${message}`, name);
     const sameOriginWithTop = () => { try { return global.top.location.origin === global.location.origin && global.origin !== "null"; } catch (e) { return false; } };
     const checkPicker = (iface, inert, anyOrigin) => {
@@ -4144,6 +4144,7 @@
     lazyDefM("HTMLInputElement", "showPicker", function () {
       const type = typeOf(this), inert = isDisabledControl(this) || (hasAttribute(this, "readonly") && !NO_READONLY.has(type));
       checkPicker("HTMLInputElement", inert && "This input is either disabled or readonly.", type === "file" || type === "color");
+      if (type === "file") openFilePicker(this);
       navigation.activatedAt = -Infinity;
     });
     lazyDefM("HTMLSelectElement", "showPicker", function () {
@@ -7958,13 +7959,56 @@
     // (for page.read: the value of a range that has none of script's or the owner's)
     global.__mrt.controlRead.range = el => (listLengthHas(rangeValues, el) ? listLengthOf(rangeValues, el) : sanitizeRange(el, readAttribute(el, "value") ?? ""));
     // A file input's files and webkitEntries, by the input, made when first read. webkitEntries is
-    // always empty: only a choice of the owner's fills it, and the runtime has no file picker. A
+    // always empty: a choice of the owner's does not fill it yet. A
     // change of the files or of the type drops both (HTMLInputElement::AfterSetFilesOrDirectories).
     const fileLists = new WeakMap(), fileEntries = new WeakMap();
     const dropFiles = el => {
       fileLists.delete(el);
       fileEntries.delete(el);
       setInputFiles(el, []);
+    };
+    // What a person did in the picker of the file input `el` of this window (GAPS B576): chose `files`,
+    // or closed it without a choice (null).
+    //
+    // As nsFilePickerShownCallback::Done and DispatchChangeEventCallback: input, then change; or only
+    // cancel. A choice counts as user activation, and it is made even of the files the input has already.
+    // `files`: [{ name, type, lastModified, path (webkitRelativePath), size }], whose bytes, in a row, came
+    // before in pieces, by their number `data`: filePiece takes the next one, or null to forget them.
+    const filePieces = new Map();
+    if (!isWorker) global.__mrt.filePiece = (data, b64) => {
+      if (b64 === null) filePieces.delete(data);
+      else if (filePieces.has(data)) filePieces.get(data).push(fromBase64(b64));
+      else filePieces.set(data, [fromBase64(b64)]);
+    };
+    const takeBytes = (pieces, size) => {
+      const bytes = new Uint8Array(size);
+      for (let at = 0; at < size;) {
+        const part = pieces[0].subarray(0, size - at);
+        bytes.set(part, at);
+        at += part.length;
+        if (part.length === pieces[0].length) pieces.shift();
+        else pieces[0] = pieces[0].subarray(part.length);
+      }
+      return bytes;
+    };
+    if (!isWorker) global.__mrt.filesChosen = (el, files, data) => {
+      const pieces = filePieces.get(data) || [];
+      filePieces.delete(data);
+      // (a piece that did not come: no file rather than a wrong one)
+      const sum = (list, sizeOf) => list.reduce((n, v) => n + sizeOf(v), 0);
+      if (files && sum(files, f => f.size) !== sum(pieces, p => p.length)) files = null;
+      if (!isHTMLTag(el, "input") || typeOf(el) !== "file") return;
+      const fire = (type, composed) => ownDispatch.call(el, trustEvent(new Event(type, { bubbles: true, composed })));
+      navigation.input++;
+      try {
+        if (!files) { fire("cancel", false); return; }
+        navigation.activatedAt = clockNow();
+        const chosen = arrayFrom(files, f => global.__mrt.makeBlob(takeBytes(pieces, f.size), f.type, f.name, f.lastModified, f.path));
+        dropFiles(el);
+        setInputFiles(el, chosen);
+        fire("input", true);
+        fire("change", false);
+      } finally { navigation.input--; }
     };
     const sanitizeColor = (el, v) => {
       const flags = (hasAttribute(el, "alpha") ? 1 : 0) + (/^display-p3$/i.test(readAttribute(el, "colorspace") || "") ? 2 : 0);
@@ -11623,6 +11667,7 @@
       return;
     }
     if (isDisabledControl(el)) return;
+    if (el.localName === "input" && typeOf(el) === "file") { openFilePicker(el); return; }
     const form = isSubmitButton(el) || isResetButton(el) ? formOwner(el) : null;
     if (!form) {
       // (in a form, a <button> that names no type has no command: Gecko's InAutoState)
@@ -11634,6 +11679,19 @@
     // (a reset button does nothing in a document with no window: MaybeReset)
     if (isResetButton(el)) { if (stepsOf(form)) resetForm(form); }
     else submitForm(form, el, { request: true, user });
+  }
+  // Ask the viewer to open the picker of the file input `el` (HTMLInputElement::InitFilePicker, GAPS B576).
+  //
+  // Only within the user activation, which it consumes, and only in the HTTP viewer. The answer is a
+  // "viewer-files" event (fireInput) that names the request, not the input: a page often clicks an input
+  // that is in no document, which the copy does not have. The request takes a node id of the mirror, so
+  // that the driver brings the answer to this runtime. One picker at a time: a new request takes the
+  // place of one that has no answer, whose viewer may be gone.
+  function openFilePicker(el) {
+    if (!env.httpViewer || !(clockNow() - navigation.activatedAt < 5000)) return;
+    navigation.activatedAt = -Infinity;
+    mirror.pick = { id: mirror.next++, el, window: global, sent: false,
+      ask: [readAttribute(el, "accept") ?? "", hasAttribute(el, "multiple"), hasAttribute(el, "webkitdirectory")] };
   }
   // What a click on a button that submits and resets no form does (GAPS B522): its command, or else
   // the popover it is for. `target`: where the click was. The piece "forms-buttons" does it, made only
@@ -12162,7 +12220,7 @@
       text += `--${boundary}\r\nContent-Disposition: form-data; name="${quote(crlfLines(encode(name)))}"`;
       if (typeof value === "string") { text += `\r\n\r\n${crlfLines(encode(value))}\r\n`; continue; }
       const impl = blobImplOf(value);
-      text += `; filename="${quote(encode(impl.name))}"\r\nContent-Type: ${impl.contentType || "application/octet-stream"}\r\n\r\n`;
+      text += `; filename="${quote(encode(impl.relativePath || impl.name))}"\r\nContent-Type: ${impl.contentType || "application/octet-stream"}\r\n\r\n`;
       chunks.push(binaryBytes(text), readBlobImpl(impl));
       text = "\r\n";
     }
@@ -13797,6 +13855,7 @@
       this.contentType = contentType;
       this.isFile = name !== undefined;
       this.name = name;
+      this.relativePath = "";   // (webkitRelativePath: only of a file chosen with its folder)
       this.setLengthAndModifiedDate();
     }
     // a File's date is the latest of its parts that are files, else now (JS_Now, at Firefox's 1 ms
@@ -13994,7 +14053,7 @@
     }
     get name() { return fileImpl(this, "get name").name; }
     get lastModified() { return fileImpl(this, "get lastModified").getLastModified(); }
-    get webkitRelativePath() { fileImpl(this, "get webkitRelativePath"); return ""; }
+    get webkitRelativePath() { return fileImpl(this, "get webkitRelativePath").relativePath; }
   }
   const fileImpl = (v, member) => {
     const impl = blobImplOf(v, member, "File");
@@ -14090,12 +14149,12 @@
   define(global, "Blob", Blob);
   define(global, "File", File);
   // A persistent checkpoint's Blobs and Files (task e39c6, src/checkpoint): what one holds, for the
-  // writer ([bytes, type, a File's name or undefined, its lastModified]; null for anything that is no
-  // Blob), and a new one over saved bytes, for the loader. Run no page code.
+  // writer ([bytes, type, a File's name or undefined, its lastModified, its
+  // webkitRelativePath]; null for anything that is no Blob), and a new one over saved bytes, for the loader. Run no page code.
   global.__mrt.blobState = v => {
     const impl = blobImplOf(v);
     if (!impl) return null;
-    return [readBlobImpl(impl), impl.contentType, impl.isFile ? impl.name : undefined, impl.isFile ? impl.getLastModified() : 0];
+    return [readBlobImpl(impl), impl.contentType, impl.isFile ? impl.name : undefined, impl.isFile ? impl.getLastModified() : 0, impl.isFile ? impl.relativePath : ""];
   };
   // A persistent checkpoint's Requests (task b7da4, src/checkpoint): the internal request one holds,
   // for the writer (null for anything that is no Request); a new Request, for the loader, which then
@@ -14106,11 +14165,12 @@
     if (requestStateOf(r) === null || st === null || typeof st !== "object") throw new TypeError("not a Request");
     setRequestState(r, st);
   };
-  global.__mrt.makeBlob = (bytes, type, name, lastModified) => {
+  global.__mrt.makeBlob = (bytes, type, name, lastModified, relativePath = "") => {
     const memory = new MemoryBlobImpl(bytes, type);
     if (name === undefined) return createBlob(memory);
     const impl = new MultipartBlobImpl(bytes.length ? [memory] : [], type, name);
     impl.setLastModified(lastModified);
+    impl.relativePath = relativePath;
     return createBlob(impl);
   };
   defineOwn(FormData.prototype, Symbol.toStringTag, { value: "FormData", configurable: true });
@@ -15894,7 +15954,9 @@
   //   ["escroll", id, x, y, seq]    an element scroll container the page scrolled (elementScroll)
   //   ["focus", id, seq]            the element the page focused, or 0 for none (focus)
   //   ["v", id, value, checked]     a form control's value and checkedness, once they are not what
-  //                                 its attributes and text give
+  //                                 its attributes and text give; for a file input with files, their
+  //                                 names follow
+  //   ["pick", id, accept, multiple, folder] (HTTP viewer) open a file picker (openFilePicker)
   //   ["ce", id, data]              (HTTP viewer) a custom element's state, for the pseudo-classes that
   //                                 follow it (mirrorCustom), also in a new element's spec
   //   ["cv", id, message]           (HTTP viewer) the error setCustomValidity() gave a form control, or
@@ -15911,7 +15973,7 @@
   // (`byId`: each id's node at the last flush, for the owner's input, which names nodes by id;
   // `windows`: the window that mirrored each node, whose fireInput runs the input on it (a frame's).
   // Unlike `sent` it outlives a detach, so input queued before one still reaches its frame.)
-  const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0,
+  const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0, pick: null, fileHolders: new Map(),
     full: true, removed: [], controls: new Set(), frames: new Set(), roots: new Set(), resync: new Set(), templates: new WeakMap(),
     images: new WeakMap(), resourcesTouched: new Set(), styles: new WeakMap() }));
   // A frame runtime of the HTTP viewer (B201, task d0ea9; the driver's env `remoteFrame`, its frame
@@ -16371,7 +16433,8 @@
   // one from its attributes and text
   const isControl = el => el.namespaceURI === XHTML && (el.localName === "input" || el.localName === "textarea");
   const controlState = el => (!isControl(el) ? null : el.localName === "input"
-    ? jsonStringify([domCall(DOM_OWN.inputValue, el), domCall(DOM_OWN.inputChecked, el)])
+    ? jsonStringify([domCall(DOM_OWN.inputValue, el), domCall(DOM_OWN.inputChecked, el),
+      ...(inputFiles.has(el) ? [arrayFrom(inputFiles.get(el), f => blobImpl(f).name)] : [])])
     : jsonStringify([domCall(DOM_OWN.textareaValue, el), false]));
   const controlDefault = el => {
     if (el.localName === "textarea") return jsonStringify([childText(el).replace(/\r\n?/g, "\n"), false]);
@@ -16772,9 +16835,19 @@
     mediaLink.flush(ops);
     if (env.httpViewer) mediaResources.flush();
     canvas2dLink.flush(ops);
+    flushPick(ops);
     if (ops.length || mirror.snapshot) bridge("mirror", { ops, snapshot: mirror.snapshot });
     mirror.snapshot = null;
     return ops.length;
+  }
+
+  // The file picker a page asked for (openFilePicker), for the viewer to open; again with a snapshot,
+  // whose viewer may be a new one
+  function flushPick(ops) {
+    const pick = mirror.pick;
+    if (!pick || (pick.sent && !mirror.snapshot)) return;
+    pick.sent = true;
+    ops.push(["pick", pick.id, ...pick.ask]);
   }
 
   // A frame runtime's flush (B201): its document as a frame document of the page's copy, ["rf",
@@ -16828,6 +16901,7 @@
     mediaLink.flush(ops);
     mediaResources.flush();
     canvas2dLink.flush(ops);
+    flushPick(ops);
     if (ops.length || mirror.snapshot) bridge("mirror", { ops, snapshot: mirror.snapshot });
     mirror.snapshot = null;
     return ops.length;
@@ -17459,6 +17533,30 @@
       if (failed) { mirror.styles.set(el, failed); mirror.resourcesTouched.add(el); }
       return;
     }
+    // the files a person chose in the picker the page asked for, or dropped on an input of the copy
+    // (`target`: openFilePicker's request, or the input), or null when the picker was closed. Their
+    // bytes come first, for the input's window to keep; `drop` when the rest will not come
+    if (env.httpViewer && (ev.type === "viewer-file-data" || ev.type === "viewer-files")) {
+      const pick = mirror.pick && mirror.pick.id === ev.target ? mirror.pick : null;
+      const el = pick ? pick.el : mirror.byId.get(ev.target), win = pick ? pick.window : el && mirror.windows.get(el);
+      let holder = mirror.fileHolders.get(ev.data);
+      if (ev.type === "viewer-file-data") {
+        if (!holder && win) mirror.fileHolders.set(ev.data, holder = win);
+        let piece = null;
+        try { piece = bridge("filePiece", { data: ev.data, at: ev.at }); } catch (e) {}
+        if (holder && typeof piece === "string") holder.__mrt.filePiece(ev.data, piece);
+        return;
+      }
+      mirror.fileHolders.delete(ev.data);
+      if (holder && (ev.drop || holder !== win)) holder.__mrt.filePiece(ev.data, null);
+      if (ev.drop) return;
+      if (pick) mirror.pick = null;
+      // (no input: the page asked for another picker meanwhile, or the input is gone)
+      if (!win || (ev.files && ev.data !== null && holder !== win)) { input.missed++; return; }
+      input.events++;
+      win.__mrt.filesChosen(el, ev.files, ev.data);
+      return;
+    }
     // a driver control command (bench/runtime_control.py, or the background driver's probes in a
     // bridge run, env.driverControl: task 9ccca): not the owner's input, so no activation and no
     // input counts; it runs here so that it keeps its place among the accepted input
@@ -17525,6 +17623,8 @@
       // (clickDispatch fires these itself, after the click it toggled the box for)
       if (ev.type === "input" || ev.type === "change") return;
     }
+    // (the bridge tab's own file picker: its files do not come with the event)
+    if ((ev.type === "input" || ev.type === "change") && target.localName === "input" && typeOf(target) === "file") { input.dropped++; return; }
     const labelEcho = tabLabelEcho(ev, target);
     if (labelEcho && labelEcho.canceled) return;
     // The owner scrolled an element scroll container in the tab (task 0bec4): it is at the tab's

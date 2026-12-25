@@ -1258,7 +1258,7 @@
     // A Blob or File (task e39c6): its bytes, type, and a File's name and date, made again by
     // bridge.js's makeBlob; its own properties and prototype as an object's.
     function blobRecord(object, state) {
-      const [bytes, contentType, name, lastModified] = Array.from(state);
+      const [bytes, contentType, name, lastModified, relativePath] = Array.from(state);
       const view = Array.from(bytes);
       if (view.length > limits.buffer) throw new Error("Blob too large");
       if (typeof contentType !== "string" || contentType.length > limits.name || (name !== undefined && typeof name !== "string") ||
@@ -1267,7 +1267,7 @@
       }
       if (object.getOwnPropertySymbols().length) throw later("symbol-keyed property of a Blob");
       return Object.assign(common(object, types.blob), { bytes: view, contentType, name: name === undefined ? null : name,
-        lastModified: name === undefined ? null : lastModified });
+        lastModified: name === undefined ? null : lastModified, ...(relativePath ? { relativePath } : {}) });
     }
 
     // An arguments object (task 3180d), held by a binding or property after its call: an object
