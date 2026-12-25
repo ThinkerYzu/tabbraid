@@ -124,7 +124,7 @@ Open the complete printed `VIEWER_URL`, including its token, in an ordinary brow
 A page's thread that waited 1 s in all for TabBraid's other processes, within about 5 s, leaves a `bridge-slow` line in its log in the session directory (`page*.log`; a frame's log has the frame's). Until such a wait ends the page runs no timer, input or IndexedDB event, and `performance.now()` leaves the time out. The line has the wall-clock time, the thread (`page`, or `mrt-worker` for a worker), the time per kind of request and the longest one with its address, without its query:
 
 ```text
-bridge-slow 1766620000.123 page waited 8004 ms of 8004 ms: fetch 8004 ms in 1; longest fetch 8004 ms https://example.com/frame
+bridge-slow 1766620000.123 page waited 8004 ms of 8004 ms: fetch 8004 ms in 1; longest fetch 8004 ms https://example.com/data.json
 ```
 
 A media type query (`canPlayType`, `isTypeSupported`) made before any viewer has attached waits for the first viewer with no limit, unless the profile has the answer from an earlier one. The launcher says so when that wait starts: `bridge-slow ... page waits for the first viewer: mediaType ...`.

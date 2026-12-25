@@ -381,7 +381,8 @@
     else if (op === "env") req = { ...req, secure: global.isSecureContext, isolated: global.crossOriginIsolated };
     // the wait for the answer is not the page's time (prelude.js clockNow): Firefox answers in process
     const sent = bridgeWallNow();
-    const liveJob = (op === "fetch" || op === "image") &&
+    // (a frame document's job goes by the launcher, which checks the window it comes from, B550)
+    const liveJob = (op === "fetch" || op === "image") && !req.navigate &&
       (req.call === "start" || req.call === "poll" || req.call === "cancel");
     // a window's WebGL batch, which the runtime may send over the same channel (MRT_DIRECT_WEBGL, task f6d0a)
     const glBatch = op === "webgl" && !isWorker;
@@ -1863,28 +1864,36 @@
   function receiveResponse(initial, aborted = () => false, op = "fetch") {
     return new Promise((resolve, reject) => {
       const id = initial?.job;
-      const started = clockNow();
-      let due = started;
-      const poll = () => {
-        try {
-          if (aborted()) {
-            if (id) bridge(op, {call: "cancel", id});
-            resolve(null); return;
-          }
-          const response = id ? bridge(op, {call: "poll", id}) : initial;
-          if (response?.job) { due = nextPoll(started, due); global.__mrt.queueNetworkPoll(poll, due); return; }
-          // Legacy measuring/privileged bridge long polls still have no late delivery.
-          if (response?.pending) return;
-          // A live job's answer settles the request in the task that saw it, as Firefox's response
-          // task does. One more task queued at the clock's now would run after every task overdue
-          // by then, a timeout the page set with the request included (task 79471); a replayed
-          // answer still waits its recorded network time.
-          if (id && !response?.ms) resolve(response);
-          else afterNetwork(response, () => resolve(response));
-        } catch (error) { reject(error); }
-      };
-      if (id) global.__mrt.queueNetworkPoll(poll, clockNow()); else poll();
+      if (id) { pollJob(op, id, {}, aborted, resolve, reject); return; }
+      if (aborted()) { resolve(null); return; }
+      // Legacy measuring/privileged bridge long polls still have no late delivery.
+      if (initial?.pending) return;
+      afterNetwork(initial, () => resolve(initial));
     });
+  }
+  // Polls live job `id` of kind `op` to its end, then calls `done` with its answer, or with null when
+  // `aborted` says so first (the job is canceled), or `failed` with the error.
+  //
+  // `args`: what each of its requests carries besides. `done` runs in the timer task that saw the
+  // answer, as Firefox's response task does. One more task queued at the clock's now would run after
+  // every task overdue by then, a timeout the page set with the request included (task 79471); a
+  // replayed answer still waits its recorded network time.
+  function pollJob(op, id, args, aborted, done, failed) {
+    const started = clockNow();
+    let due = started;
+    const poll = () => {
+      let response = null;
+      try {
+        if (aborted()) bridge(op, {...args, call: "cancel", id});
+        else response = bridge(op, {...args, call: "poll", id});
+      } catch (error) { failed(error); return; }
+      if (response?.job) { due = nextPoll(started, due); global.__mrt.queueNetworkPoll(poll, due); return; }
+      if (response?.pending) return;
+      // (a frame document's `ms` is the time its server took, which has passed)
+      if (!response?.ms || args.frame) done(response);
+      else afterNetwork(response, () => done(response));
+    };
+    global.__mrt.queueNetworkPoll(poll, clockNow());
   }
   function fetch(input, init = {}) {
     try {
@@ -16805,40 +16814,54 @@
         else queueCrossOriginOpen(el, abs, unblock, sent, answered);
         return;
       }
-      const load = crossFrameLoads.get(el);
-      let r;
-      try {
-        // as bytes: the runtime decodes them as the document's type and encoding say (B282)
-        r = bridge("fetch", { url: abs, method: "GET", navigate: true, frame: true, ...framePolicy(el), bytes: true, ...sent,
-          headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"], ...arrayFrom(sent.headers || [])] });
-      } catch (e) { unblock(); return; }
-      if (submission) afterNetwork(r, answered);
-      // (no content: the frame's document stays)
-      if (request && (r.status === 204 || r.status === 205)) { loaded(); return; }
-      // the document keeps the fragment it was asked for, which Response.url never has (Gecko's
-      // HttpBaseChannel::PropagateReferenceIfNeeded, across redirects too; GAPS D71)
-      let docURL = r.url || abs;
-      if (abs.includes("#") && !docURL.includes("#")) docURL += abs.slice(abs.indexOf("#"));
-      // loaded when its answer arrives (SPEC decision 20)
-      const type = ((r.headers || []).find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
-      // (a reply without bytes, from a bridge that sent text, is parsed as that text)
-      const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body || "";
-      // the parent's encoding is the fallback of a same-origin response's (TryParentCharset)
-      let sameOrigin = false;
-      try { sameOrigin = parseURL(docURL).origin === global.origin; } catch (e) {}
-      afterNetwork(r, () => {
-        // (the element took another document before this answer came: a navigation ends the one
-        // before it, nsDocShell::InternalLoad's Stop)
-        if (crossFrameLoads.get(el) !== load) { unblock(); return; }
-        const noStore = hasNoStore(r.headers);
-        if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore);
-        else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore);
+      // as bytes: the runtime decodes them as the document's type and encoding say (B282)
+      requestFrameDocument(el, "fetch", { url: abs, method: "GET", navigate: true, frame: true, ...framePolicy(el), bytes: true, ...sent,
+        headers: [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"], ...arrayFrom(sent.headers || [])] }, unblock, (r, arrived) => {
+        if (submission) arrived(answered);
+        // (no content: the frame's document stays)
+        if (request && (r.status === 204 || r.status === 205)) { loaded(); return; }
+        // the document keeps the fragment it was asked for, which Response.url never has (Gecko's
+        // HttpBaseChannel::PropagateReferenceIfNeeded, across redirects too; GAPS D71)
+        let docURL = r.url || abs;
+        if (abs.includes("#") && !docURL.includes("#")) docURL += abs.slice(abs.indexOf("#"));
+        // loaded when its answer arrives (SPEC decision 20)
+        const type = ((r.headers || []).find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
+        // (a reply without bytes, from a bridge that sent text, is parsed as that text)
+        const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body || "";
+        // the parent's encoding is the fallback of a same-origin response's (TryParentCharset)
+        let sameOrigin = false;
+        try { sameOrigin = parseURL(docURL).origin === global.origin; } catch (e) {}
+        arrived(() => {
+          const noStore = hasNoStore(r.headers);
+          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore);
+          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore);
+        });
       });
       return;
     }
     if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock);
     else loadFrameDocument(el, html, url, unblock);
   };
+  // Asks for the document of frame element `el` with `request` of kind `op`, and calls `use` with the
+  // answer and a function that runs its argument when that answer has arrived.
+  //
+  // With live jobs (env.fetchAsync, the HTTP viewer) the page goes on meanwhile, as in Firefox, and
+  // `use` runs in the task that saw the answer (GAPS B550). Otherwise the call waits and the answer
+  // arrives after its recorded time.
+  // `unblock` alone runs when the request fails, or when the element took another document or left
+  // its own before the answer came: a navigation ends the one before it (nsDocShell::InternalLoad's Stop).
+  function requestFrameDocument(el, op, request, unblock, use) {
+    const load = crossFrameLoads.get(el), replaced = () => crossFrameLoads.get(el) !== load;
+    let r;
+    try { r = bridge(op, env.fetchAsync ? { ...request, call: "start" } : request); } catch (e) { unblock(); return; }
+    if (!r || !r.job) {
+      use(r, fn => afterNetwork(r, () => { if (replaced()) unblock(); else fn(); }));
+      return;
+    }
+    // (the job is its initiator's, whom the launcher checks at every call)
+    const args = { navigate: true, frame: true, ...(request.initiator ? { initiator: request.initiator } : {}) };
+    pollJob(op, r.job, args, replaced, answer => { if (answer) use(answer, fn => fn()); else unblock(); }, unblock);
+  }
   // The document of a frame of another site, opened in a runtime of its own at the next refresh tick.
   //
   // Its size comes from this window's next layout, in the refresh tick (nsSubDocumentFrame's reflow
@@ -17236,10 +17259,12 @@
   function openSameSiteFrame(el, url, unblock, sent, answered) {
     // (the size of its context's <iframe> in the bridge tab; the window's own comes from the layout)
     const width = parseInt(readAttribute(el, "width"), 10) || 300, height = parseInt(readAttribute(el, "height"), 10) || 150;
-    let r;
-    try { r = bridge("frameContext", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL }); } catch (e) { unblock(); return; }
+    requestFrameDocument(el, "frameContext", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL }, unblock,
+      r => showSameSiteFrame(el, r, unblock, answered));
+  }
+  // The window of frame element `el` from frameContext's answer `r`
+  function showSameSiteFrame(el, r, unblock, answered) {
     if (!r || r.loaded === false) { unblock(); return; }
-    // (the page's clock stood still meanwhile: to its scripts the answer took no time)
     answered();
     const before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)

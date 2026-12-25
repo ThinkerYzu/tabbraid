@@ -772,6 +772,97 @@ class Headless(Service):
         self.assertTrue(any("longest fetch" in line and line.endswith(f" http://127.0.0.1:{port}/slow") for line in lines), lines)
         self.assertNotIn("secret", "".join(lines))
 
+    def test_slow_frame_documents_do_not_hold_the_page(self):
+        """B550: while the documents of frames of the page's origin and site are fetched, the page runs its
+        timers and IndexedDB; its load waits for them; a replaced or removed frame drops its document"""
+        held, asked = {"load": threading.Event(), "after": threading.Event()}, []
+        page = """<!doctype html><title>slow frames</title><script>
+            const log = [], sent = [];
+            onmessage = e => sent.push(e.data);
+            onload = () => log.push('load');
+            setTimeout(() => log.push('timer'), 100);
+            const opened = indexedDB.open('probe', 1);
+            opened.onupgradeneeded = () => opened.result.createObjectStore('s');
+            opened.onsuccess = () => { opened.result.transaction('s').objectStore('s').get('x').onsuccess = () => log.push('idb'); };
+            </script>""" + "".join(f"<iframe name=to-{k} id={k} src='{host}/held?k={k}' onload='log.push(this.id)'></iframe>"
+                                    for k, host in (("a", ""), ("b", "@SITE@"), ("c", ""), ("d", "@SITE@"), ("e", ""), ("f", "@SITE@"))) + """
+            <form id=near method=post target=to-a action='/held?k=near'><input name=q value=1></form>
+            <form id=far method=post target=to-b action='@SITE@/held?k=far'><input name=q value=2></form>
+            <form id=none method=post target=to-c action='/held?k=none'></form>"""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                path, _, name = self.path.partition("?k=")
+                if name:
+                    asked.append((self.command, name, body))
+                if path == "/held":
+                    held["load" if name in "abcdef" else "after"].wait(15)
+                text = page.replace("@SITE@", f"http://x.a.localhost:{self.server.server_port}") if path == "/page" else \
+                    f"<!doctype html><title>{name}</title><script>parent.postMessage('{path[1:]} {name}', '*')</script>"
+                try:
+                    self.send_response(204 if name == "none" else 200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", "0" if name == "none" else str(len(text)))
+                    self.end_headers()
+                    if name != "none":
+                        self.wfile.write(text.encode())
+                except OSError:
+                    pass
+
+            do_POST = do_GET
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        for event in held.values():
+            self.addCleanup(event.set)
+        far = f"http://x.a.localhost:{site.server_port}"
+        self.start(f"http://a.localhost:{site.server_port}/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+
+                async def until(script, want):
+                    end = time.monotonic() + 20
+                    while True:
+                        value = await self.value_of(client, rid, doc, script)
+                        if value == want or time.monotonic() > end:
+                            self.assertEqual(value, want)
+                            return
+                        await asyncio.sleep(0.1)
+
+                await until("() => log.slice().sort()", ["idb", "timer"])
+                self.assertEqual(await self.value_of(client, rid, doc, "() => document.readyState"), "interactive")
+                wait_for(lambda: len(asked) == 6, what="the six documents asked for")
+                await self.value_of(client, rid, doc, f"""() => {{
+                    c.src = '/quick?k=c2'; d.src = '{far}/quick?k=d2'; e.remove(); f.remove(); }}""")
+                # (the frames' new documents, while the old ones are still held)
+                await until("() => sent.slice().sort()", ["quick c2", "quick d2"])
+                self.assertFalse(await self.value_of(client, rid, doc, "() => log.includes('load')"))
+                held["load"].set()
+                await until("() => sent.slice().sort()", ["held a", "held b", "quick c2", "quick d2"])
+                await until("() => [log.at(-1), log.slice().sort()]", ["load", ["a", "b", "c", "d", "idb", "load", "timer"]])
+
+                # forms into the frames, and an answer without content, which keeps the frame's document
+                await self.value_of(client, rid, doc, """() => { sent.length = log.length = 0; near.submit(); far.submit();
+                    none.submit(); setTimeout(() => log.push('timer'), 100); }""")
+                await until("() => log", ["timer"])
+                wait_for(lambda: len(asked) == 11, what="the submissions")
+                self.assertEqual(await self.value_of(client, rid, doc, "() => a.contentDocument.title"), "a")
+                held["after"].set()
+                await until("() => [sent.slice().sort(), log.slice().sort()]", [["held far", "held near"], ["a", "b", "timer"]])
+                self.assertEqual(await self.value_of(client, rid, doc, "() => c.contentDocument.title"), "c2")
+        self.run_async(flow())
+        self.assertEqual(sorted(asked[-3:]), [("POST", "far", "q=2"), ("POST", "near", "q=1"), ("POST", "none", "")])
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")

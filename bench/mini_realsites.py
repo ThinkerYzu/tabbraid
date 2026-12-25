@@ -2389,6 +2389,7 @@ class Frames:
         # by context number (mrt-ctx-N): the runtime whose window opened it and the window's origin,
         # as the driver resolved them (Frames.authorize: a request names only its own contexts)
         self.context_owner = {}
+        self.context_jobs = {}      # frameContext jobs in flight (context_job), by their API job's id
         self.ipc_denied = {}        # requests refused by Frames.authorize, by op (result `ipc_denied`)
         self.refused = []           # frames Firefox did not load (tracking protection)
         self.serve = None
@@ -2648,17 +2649,49 @@ class Frames:
         return {"ok": {"ctx": ctx, "url": document_url(doc["ok"]["url"], req["url"]), "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
+    def context_job(self, rt, req):
+        """frameContext as a job (B550): `call` start asks for the frame's document and answers {job},
+        so that the page goes on while its server is slow, as Firefox's does; poll answers {job} until
+        the document is there, then as open_context_standalone; cancel drops it. authorize has checked
+        that a job polled or canceled is `rt`'s."""
+        if req["call"] == "start":
+            now = time.monotonic()
+            # (jobs of runtimes that ended, or that nobody polls: the API process drops its own after 125 s)
+            for ident, job in list(self.context_jobs.items()):
+                if job["rt"].done or now - job["started"] > 125:
+                    self.context_jobs.pop(ident, None)
+            fetch_req = self.standalone_request(rt, req, rt.ancestor)
+            reply = self.document_job(rt, fetch_req, "start")
+            ident = (reply.get("ok") or {}).get("job")
+            if ident is None:
+                return {"ok": {"loaded": False, "error": reply.get("err") or "no job"}}
+            self.context_jobs[ident] = {"rt": rt, "url": req["url"], "fetch": fetch_req, "started": now}
+            return {"ok": {"job": ident}}
+        job = self.context_jobs[req["id"]]
+        reply = self.document_job(rt, job["fetch"], req["call"], req["id"])
+        if req["call"] == "poll" and isinstance(reply.get("ok"), dict) and reply["ok"].get("job"):
+            return {"ok": {"job": req["id"]}}
+        self.context_jobs.pop(req["id"], None)
+        if req["call"] == "cancel":
+            return {"ok": None}
+        return self.context_opened(rt, job["url"], self.standalone_answer(rt, job["fetch"], reply))
+
     def open_context_standalone(self, rt, req):
         """frameContext without Firefox (B201, task d0ea9): a frame of the runtime's site and another
         origin. Its document comes from the API process, as a frame's navigation in the runtime's
         partition; the window's later requests carry their own origin, and the context id only names
         the window (no bridge tab to switch into)."""
+        if req.get("call") in ("start", "poll", "cancel"):
+            return self.context_job(rt, req)
+        return self.context_opened(rt, req["url"], self.standalone_doc(rt, req, None, rt.ancestor))
+
+    def context_opened(self, rt, requested, doc):
+        """frameContext's answer for the window whose document `doc` was fetched from `requested`."""
         cid = len(self.contexts)
-        self.contexts.append(req["url"])
-        doc = self.standalone_doc(rt, req, None, rt.ancestor)
+        self.contexts.append(requested)
         if "err" in doc:
             return {"ok": {"loaded": False, "error": doc["err"]}}
-        url = document_url(doc["ok"]["url"], req["url"])
+        url = document_url(doc["ok"]["url"], requested)
         origin, secure, isolated = document_global(url, doc["ok"].get("headers"))
         self.context_loaded.add(cid)
         self.context_owner[cid] = (rt, origin)
@@ -3700,7 +3733,11 @@ class Frames:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
         if op_ == "frameResize" and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
-        if op_ == "frameContext":
+        if op_ == "frameContext" and req.get("call") in ("poll", "cancel"):
+            job = self.context_jobs.get(req.get("id")) if isinstance(req.get("id"), str) else None
+            if job is None or job["rt"] is not rt:
+                return "the frame document's job is not this runtime's"
+        elif op_ == "frameContext":
             if origin == "null" or req["origin"] == "null":
                 return "an opaque origin opens no window of its site"
             if self.site(req.get("url") or "") != self.site(origin + "/"):
@@ -4616,10 +4653,9 @@ def run(name, url, app=None):
                 return fetch_reply(api.call(frames.site(req["url"]) or origin, doc_site, {**req, "origin": origin, "referrer": url, **submission}))
             frames.doc_fetch = frame_doc
 
-        def standalone_doc(rt, req, frame_site, ancestor):
-            """A frame's document without Firefox (B201, task d0ea9): a navigation of the frame
-            (destination iframe), from the embedding window `rt`, in the frame site's partition
-            under the page's top-level site; `frame_site` None for a window of `rt`'s own site."""
+        def standalone_request(rt, req, ancestor):
+            """The request for a frame's document without Firefox (B201, task d0ea9): a navigation of
+            the frame (destination iframe), from the embedding window `rt`."""
             fetch_req = {"op": "fetch", "navigate": True, "frame": True, "url": req["url"], **frame_submission(req), "bytes": True,
                          "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or rt.url or "",
                          "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
@@ -4627,9 +4663,11 @@ def run(name, url, app=None):
                          **({"ancestor": True} if ancestor else {}), **(req.get("initiator") or {})}
             if rt.doc:
                 fetch_req["doc"] = rt.doc
-            # (a job, B367: a sync frame's redirects can take seconds, and the site's other runtimes,
-            # the page among them, must not wait for them)
-            reply = document_bytes(fetch_reply(api_job(api_of(rt), frame_site or api_site(rt), top_of(rt), fetch_req)))
+            return fetch_req
+
+        def standalone_answer(rt, fetch_req, reply):
+            """The document of the API process's reply to standalone_request, or an error."""
+            reply = document_bytes(fetch_reply(reply))
             log_fetch(rt, fetch_req, reply)
             if "err" in reply:
                 return reply
@@ -4637,7 +4675,23 @@ def run(name, url, app=None):
             if kind and kind not in ("text/html", "application/xhtml+xml"):
                 return {"err": f"a {kind} document, which the runtime does not show in a frame"}
             return reply
+
+        def standalone_doc(rt, req, frame_site, ancestor):
+            """A frame's document without Firefox, waited for, in the frame site's partition under the
+            page's top-level site; `frame_site` None for a window of `rt`'s own site."""
+            fetch_req = standalone_request(rt, req, ancestor)
+            # (a job, B367: a sync frame's redirects can take seconds, and the site's other runtimes,
+            # the page among them, must not wait for them)
+            return standalone_answer(rt, fetch_req, api_job(api_of(rt), frame_site or api_site(rt), top_of(rt), fetch_req))
+
+        def document_job(rt, fetch_req, call, ident=None):
+            """One call (start, poll or cancel) of the job for a document of `rt`'s own site (context_job)."""
+            # (the job's owner: its site and top, its origin and ancestor bit)
+            req = dict(fetch_req, call="start") if call == "start" else {
+                "op": "fetch", "call": call, "id": ident, **{k: fetch_req[k] for k in ("origin", "ancestor") if k in fetch_req}}
+            return api_of(rt).call(api_site(rt), top_of(rt), req)
         frames.standalone_doc = standalone_doc
+        frames.standalone_request, frames.standalone_answer, frames.document_job = standalone_request, standalone_answer, document_job
 
         def serve_env(rt, req):
             """env from the API process (its recording, at the runtime's viewport), the Trusted Types

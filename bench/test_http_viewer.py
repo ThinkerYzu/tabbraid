@@ -2694,8 +2694,9 @@ onmessage = e => {{
                 if op[0] == "c":
                     for spec in op[2]:
                         visit(spec)
-                # (B201) a frame runtime's document
-                if op[0] == "rf" and isinstance(op[2], dict):
+                # (B201) a frame runtime's document, and one that a frame of this runtime got after its
+                # element was sent (B550: a same-site frame's comes while the page goes on)
+                if op[0] in ("rf", "f") and isinstance(op[2], dict):
                     visit(op[2])
         return result
 

@@ -252,6 +252,16 @@ class Authorization(unittest.TestCase):
         self.assertIsNone(f.authorize(self.page, {"op": "frameResize", "to": 1, "width": 5, "height": 5}))
         self.assertIsNone(f.authorize(self.page, {"op": "frameContext", "url": "http://y.a.test/", "origin": "http://a.test"}))
 
+    def test_frame_document_jobs(self):
+        # (B550) only the runtime that asked for a frame's document polls or cancels its job
+        f = self.frames
+        f.context_jobs["j"] = {"rt": self.page}
+        for call in ("poll", "cancel"):
+            self.assertIsNone(f.authorize(self.page, {"op": "frameContext", "call": call, "id": "j"}))
+            for rt, ident in ((self.b, "j"), (self.page, "k"), (self.page, None), (self.page, ["j"])):
+                self.refused(rt, {"op": "frameContext", "call": call, "id": ident})
+        self.refused(self.page, {"op": "frameContext", "call": "start", "url": "http://b.test/", "origin": "http://a.test"})
+
     def test_frame_navigation_initiator(self):
         # (GAPS B462) the window a frame's navigation comes from is one of the runtime's, and the
         # request carries that window's own origin; no other request names one
