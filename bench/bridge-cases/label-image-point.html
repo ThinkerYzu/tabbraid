@@ -1,0 +1,87 @@
+<!doctype html>
+<!-- The point an image button submits after a click that was passed on or sent again, against release
+     Firefox: bench/compare_bridge.py label-image-point (GAPS B574). Gecko stores the point of a click
+     only if its DOM event is there before the button's listeners run. That is so for one the page
+     dispatches, but not for the one a label passes on, click()'s or Enter's: the button keeps the point
+     it had. label-image-point.actions.json clicks the buttons and their labels with the mouse and
+     presses Enter in the text field. -->
+<html><head><meta charset="utf-8"><title>label-image-point</title>
+<style>
+  body { margin: 0; height: 3000px; }
+  body > * { position: absolute; box-sizing: border-box; margin: 0; }
+  form { left: 40px; top: 60px; width: 600px; height: 200px; }
+  form > * { position: absolute; box-sizing: border-box; margin: 0; }
+  #button { left: 100px; top: 20px; width: 60px; height: 40px; border: 3px solid; padding: 5px 7px; }
+  #label { left: 200px; top: 20px; width: 80px; height: 40px; }
+  #around { left: 300px; top: 20px; width: 200px; height: 60px; }
+  #inner { position: absolute; left: 140px; top: 10px; width: 40px; height: 30px; }
+  #field { left: 100px; top: 100px; width: 100px; height: 24px; }
+  #end { left: 40px; top: 300px; width: 100px; height: 30px; }
+</style></head><body>
+<form id="form"><input id="button" name="b" type="image"><label id="label" for="button">label</label>
+<label id="around">around <input id="inner" name="n" type="image"></label><input id="field"></form>
+<button id="end" type="button">end</button>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  const src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  $("button").src = $("inner").src = src;
+  const list = submitter => [...new FormData($("form"), submitter)].map(p => p.join("=")).join("&");
+  let sent = [];
+  $("form").addEventListener("submit", e => { e.preventDefault(); sent.push(list(e.submitter)); });
+  await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
+
+  // Runs `act` and logs what the form submits, and what it would submit then; returns the clicks that
+  // reached the window. `resent`: a click event is dispatched a second time, which Firefox activates
+  // and the runtime does not, so what was submitted is not logged.
+  function step(title, act, resent = false) {
+    const seen = [], listen = e => seen.push(e);
+    sent = [];
+    addEventListener("click", listen);
+    try { act(); } catch (e) { log.push(`${title}: threw ${e.name}`); }
+    removeEventListener("click", listen);
+    log.push(`${title}: ${seen.length} clicks, ${resent ? "" : `sent ${sent.join(" then ")}, `}then ${list($("button"))}`);
+    return seen;
+  }
+  const at = (x, y, more) => ({ bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, ...more });
+  const send = (id, C, init) => () => $(id).dispatchEvent(new C("click", init));
+  for (const scroll of [0, 30]) {
+    scrollTo(0, scroll);
+    const box = $("button").getBoundingClientRect(), x = box.x, y = box.y;
+    const set = (dx, dy) => step(`the button at ${dx},${dy}`, send("button", MouseEvent, at(x + dx, y + dy)));
+    step("label.click() at first", () => $("label").click());
+    step("a label around at first", () => $("around").click());
+    set(13, 14);
+    step("label.click()", () => $("label").click());
+    step("a MouseEvent at the label", send("label", MouseEvent, at(x + 110, y + 9)));
+    step("a PointerEvent at the label", send("label", PointerEvent, at(x + 111, y + 8, { pointerId: 7, pointerType: "mouse", detail: 1 })));
+    const passed = step("a double click at the label", send("label", MouseEvent, at(x + 112, y + 7, { detail: 2 })))[1];
+    step("the passed-on click sent again", () => $("button").dispatchEvent(passed), true);
+    set(15, 16);
+    const own = step("button.click()", () => $("button").click())[0];
+    step("that click sent again", () => $("button").dispatchEvent(own), true);
+    set(17, 18);
+    step("a PointerEvent of no pointer", send("button", PointerEvent, at(x + 21, y + 22, { pointerId: -1, pointerType: "" })));
+    set(19, 20);
+    // in the listener, the point is there already
+    const inside = [], listen = () => inside.push(list($("button")));
+    $("button").addEventListener("click", listen);
+    step("listened to", () => $("label").click());
+    $("button").removeEventListener("click", listen);
+    log.push(`in the listener: ${inside}`);
+    // a listener of the passed-on click clicks the button itself
+    let nested = false;
+    const again = () => { if (!nested) { nested = true; $("button").dispatchEvent(new MouseEvent("click", at(x + 23, y + 24))); } };
+    $("button").addEventListener("click", again);
+    step("a click in the passed-on one", () => $("label").click());
+    $("button").removeEventListener("click", again);
+    set(3, 3);
+  }
+  scrollTo(0, 0);
+
+  // The owner's input (label-image-point.actions.json): the point is there in the click's listeners
+  addEventListener("click", e => log.push(`input: click at ${e.target.id}, ${list($("button"))} ${list($("inner"))}`));
+  log.push("ready");
+})();
+</script></body></html>

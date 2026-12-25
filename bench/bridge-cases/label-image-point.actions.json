@@ -1,0 +1,1 @@
+[["waitfor","#end"],["pause",500],["click","#label"],["pause",300],["click","#button"],["pause",300],["click","#label"],["pause",300],["click","#field"],["type","\ue007"],["pause",300],["click","#inner"],["pause",300],["click","#around"],["pause",300],["click","#end"],["pause",500]]

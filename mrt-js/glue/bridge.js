@@ -11605,12 +11605,26 @@
   // Where each image button was last clicked, { x, y }, which its form submits (Gecko's
   // imageClickedPoint property). A user's click is measured from the content box
   // (nsImageControlFrame::HandleEvent), a script's from the padding box
-  // (HTMLInputElement::LegacyPreActivationBehavior), at whole pixels. A click with no position
-  // (click(), a key's) keeps the last point. As in Gecko, a button with no image to load has none.
+  // (HTMLInputElement::LegacyPreActivationBehavior), at whole pixels. A key's click keeps the last
+  // point, and so does one in unmeasuredClicks. As in Gecko, a button with no image to load has none.
   const imageClickPoints = share("imageClickPoints", () => new WeakMap());
+  // The clicks being dispatched that Firefox made itself: click()'s, a label's at its control, Enter's
+  // at the default button. Gecko makes their DOM event only for the first listener, after the point is
+  // stored, so they leave it as it was. The page can send such an event again: it is measured then.
+  const unmeasuredClicks = share("unmeasuredClicks", () => new WeakSet());
+  function dispatchUnmeasured(click, dispatch) {
+    unmeasuredClicks.add(click);
+    try { return dispatch(); } finally { unmeasuredClicks.delete(click); }
+  }
   function keepClickPoint(e, button) {
     const trusted = events.trustedDispatch(e);
-    if (!isMouseEvent(e) || !readAttribute(button, "src") || (e.pointerId === -1 && e.pointerType === "") || (trusted && e.detail === 0)) return;
+    if (!isMouseEvent(e) || !readAttribute(button, "src") || unmeasuredClicks.has(e) || (trusted && e.detail === 0)) return;
+    // (click()'s event, sent again: its offset is 0 wherever the button is)
+    if (events.recordOf(e)?._positionless) {
+      imageClickPoints.set(button, { x: 0, y: 0 });
+      formControlNative(5, button);
+      return;
+    }
     const box = button.getBoundingClientRect(), style = global.getComputedStyle(button);
     if (!box.width && !box.height && !box.x && !box.y) {
       imageClickPoints.delete(button);
@@ -11670,7 +11684,7 @@
   // A key's click at `el`: trusted, with no pointer and no position, then what it activates
   function keyClick(el, user = true) {
     const click = trustEvent(newClick(null, eventInterfaces.MouseEvent.MOZ_SOURCE_KEYBOARD));
-    el.dispatchEvent(click);
+    dispatchUnmeasured(click, () => el.dispatchEvent(click));
     activate(el, click, user, true);
   }
   // A form control that is disabled (Gecko's IsDisabled): its disabled attribute, or a disabled
@@ -11843,7 +11857,7 @@
     const click = passedOnClick(event);
     if (event.isTrusted === true) trustEvent(click);
     labelForwarded.add(click);
-    clickDispatch.call(control, click);
+    dispatchUnmeasured(click, () => clickDispatch.call(control, click));
     activate(control, click, false, true);
   }
   // The details whose summary this <summary> is, or null
@@ -17456,7 +17470,8 @@
       // (clickDispatch fires these itself, after the click it toggled the box for)
       if (ev.type === "input" || ev.type === "change") return;
     }
-    if (canceledLabelEcho(ev, target)) return;
+    const labelEcho = tabLabelEcho(ev, target);
+    if (labelEcho && labelEcho.canceled) return;
     // The owner scrolled an element scroll container in the tab (task 0bec4): it is at the tab's
     // offset before its event, unless the page scrolled it since the tab last had its offset (`seq`).
     // An offset from before only scroll anchoring's adjustments of it since is taken with them added
@@ -17562,7 +17577,10 @@
         ((ev.type === "pointerdown" || ev.type === "pointerup") && (!ev.fields || ev.fields.pointerType !== "touch")) || ev.type === "click")
       navigation.activatedAt = clockNow();
     navigation.input++;
-    try { fireInputDefault(target, e, ev); } finally { navigation.input--; }
+    try {
+      if (labelEcho) dispatchUnmeasured(e, () => fireInputDefault(target, e, ev));
+      else fireInputDefault(target, e, ev);
+    } finally { navigation.input--; }
     editCanceled(ev, e);
   }
   // The value of a control after the edit the tab made from `base` to `edited`, made on the runtime's
@@ -17655,15 +17673,20 @@
     const control = labelControl(label);
     return control && !isDisabledControl(control) ? control : null;
   }
-  // A label's click the page canceled: Firefox does not click the control then, but the tab, which
-  // runs no page script, already has, and that click comes next. It is dropped (task 58a97); a box is
-  // toggled back in the tab (boxInTab). Kept until then, or until the owner's next action.
-  let canceledLabelControl = null;
-  function canceledLabelEcho(ev, target) {
-    if (!canceledLabelControl || !["click", "pointerdown", "mousedown", "keydown"].includes(ev.type)) return false;
-    const echo = ev.type === "click" && target === canceledLabelControl;
-    canceledLabelControl = null;
-    if (echo) input.dropped++;
+  // The control the tab clicks for the owner's last click, at its label, and whether the page canceled
+  // that one: { control, canceled }, or null.
+  //
+  // The tab's click at the control comes next. For a canceled one Firefox does not click the control,
+  // but the tab, which runs no page script, already has: that click is dropped (task 58a97), and a box
+  // is toggled back in the tab (boxInTab). Another one leaves an image button's point as it was
+  // (unmeasuredClicks). Kept until then, or until the owner's next action.
+  let tabLabelClick = null;
+  // tabLabelClick if `ev` is the tab's click at that control, else null
+  function tabLabelEcho(ev, target) {
+    if (!tabLabelClick || !["click", "pointerdown", "mousedown", "keydown"].includes(ev.type)) return null;
+    const echo = ev.type === "click" && target === tabLabelClick.control ? tabLabelClick : null;
+    tabLabelClick = null;
+    if (echo && echo.canceled) input.dropped++;
     return echo;
   }
   function droppedEdit(ev, target) {
@@ -17684,8 +17707,8 @@
     // (before the page's listeners, which can change the tree: what the tab did on its copy)
     const labelled = ev.type === "click" && !ev.driver ? labelClickInTab(clickPath(target, e), e) : null;
     target.dispatchEvent(e);
+    if (labelled) tabLabelClick = { control: labelled, canceled: e.defaultPrevented };
     if (e.defaultPrevented) {
-      canceledLabelControl = labelled;
       if (ev.driver === true && ev.type === "keyup" && ev.fields.key === " ") spaceHeld = null;
       return;
     }
@@ -20650,7 +20673,7 @@
       // offset is measured from the page's corner)
       events.recordOf(e)._positionless = true;
       handlingClick.add(this);
-      try { this.dispatchEvent(e); } finally { handlingClick.delete(this); }
+      try { dispatchUnmeasured(e, () => this.dispatchEvent(e)); } finally { handlingClick.delete(this); }
       activate(this, e, false, true);
     });
     lazyDef("HTMLElement", "contentEditable", function () { return editableState(this); }, function (v) {

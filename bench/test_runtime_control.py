@@ -3123,14 +3123,14 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
     def test_image_button_point(self):
         """An image button submits where it was clicked, from its content box: a driver's click, the
         owner's, and Enter, which keeps the last click's point (task 3149d; Firefox 162 gives these
-        numbers for clicks at the buttons' centres)."""
+        numbers for clicks at the buttons' centres). So does a click on its label (B574)."""
         info = self.open("form.html")
         self.value(info, """() => {
             const src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
             const style = 'border: 3px solid; padding: 5px 7px; margin: 10px; ';
             document.body.insertAdjacentHTML('beforeend', `<form id="shop">
                 <input id="big" name="a" type="image" src="${src}" style="${style}width: 61px; height: 41px"><br>
-                <input id="small" type="image" src="${src}" style="${style}box-sizing: border-box; width: 30px; height: 20px"><br><input id="field"></form>`);
+                <input id="small" type="image" src="${src}" style="${style}box-sizing: border-box; width: 30px; height: 20px"><br><input id="field"><label id="name" for="big">name</label></form>`);
             window.sent = [];
             document.getElementById('shop').onsubmit = e => {
                 e.preventDefault();
@@ -3151,11 +3151,14 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
                 return [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
             }""", "at-" + button, button)["value"]
             self.click_element(button, clientX=x, clientY=y, detail=1)
+        label = lambda name: self.done(info, "page.click", name, target={"selector": "#name"})
+        sent("label-first", label, "a.x=0&a.y=0")
         for button, expected in (("big", "a.x=30&a.y=20"), ("small", "x=5&y=2")):
             sent("driver-" + button, lambda name: self.done(info, "page.click", name, target={"selector": "#" + button}), expected)
         for button, expected in (("small", "x=5&y=2"), ("big", "a.x=30&a.y=20")):
             sent("owner-" + button, lambda name: owner(button), expected)
         sent("enter", lambda name: self.done(info, "page.key", name, key="Enter", target={"selector": "#field"}), "a.x=30&a.y=20")
+        sent("label", label, "a.x=30&a.y=20")
 
     def up(self, *hosts):
         """form.html on localhost opens up.html at the first of `hosts`, which opens it at the second if
