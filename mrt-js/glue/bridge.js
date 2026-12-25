@@ -10376,9 +10376,11 @@
   // marking the click on the way up), so a label's click there also activates a submit button or
   // checkbox around the label, and a button inside a label inside a link follows the link; WPT
   // Event-dispatch-single-activation-behavior tests the text's model, which is built here.
-  // The owner's own clicks, replayed from the tab (fireInput), are left alone: the tab has made the
-  // toggle, the label's click and the box's input and change, and sends them; the link or form the
-  // tab canceled is Firefox's choice (firefoxClickOutcome, below).
+  // Of the owner's own clicks, replayed from the tab (fireInput), only one at a checkbox or radio
+  // is activated here, as above, so that its listeners see the new state and a canceled one is
+  // undone; the tab's input and change at the box are dropped (fireInput, task 58a97). The others
+  // are left alone: the tab has made the label's click, and sends it; the link or form the tab
+  // canceled is Firefox's choice (firefoxClickOutcome, below).
   const replayedInput = share("replayedInput", () => new WeakSet()), labelForwarded = share("labelForwarded", () => new WeakSet());
   const isBox = el => isHTMLElement(el) && el.localName === "input" && (typeOf(el) === "checkbox" || typeOf(el) === "radio");
   const INTERACTIVE = new Set(["button", "details", "embed", "iframe", "label", "select", "textarea"]);
@@ -10534,14 +10536,16 @@
     const target = this == null ? global : this;
     if (!(event instanceof Event) && !implementsInterface(event, "Event")) return ownDispatch.call(target, event);
     if (!clickActivates(target, event)) {
-      // (the owner's click: the tab has toggled and forwarded it, but its form's submissions are held here)
+      // (the owner's click: the tab has forwarded it, but its form's submissions are held here)
       // (not when the page dispatches that event again: nothing is activated then)
       if (!replayedInput.has(event) || event.type !== "click" || event.button !== 0 || !events.trustedDispatch(event) || submitClicks.has(event))
         return ownDispatch.call(target, event);
       const control = activationTarget(clickPath(target, event), true);
-      beginSubmitClick(event, control);
-      try { return ownDispatch.call(target, event); }
-      finally { if (event.defaultPrevented || !activatesForm(control)) endSubmitClick(event); }
+      if (!control || !isBox(control)) {
+        beginSubmitClick(event, control);
+        try { return ownDispatch.call(target, event); }
+        finally { if (event.defaultPrevented || !activatesForm(control)) endSubmitClick(event); }
+      }
     }
     // (an event that is being dispatched already throws below, and its hold is the first dispatch's)
     if (submitClicks.has(event)) return ownDispatch.call(target, event);
@@ -15773,6 +15777,12 @@
     if (tabHasFocus(ev)) focus.element = node(ev.active);
     if (env.httpViewer && implicitEcho(ev, target)) return;
     if (droppedEdit(ev, target)) return;
+    if (isBox(target)) {
+      if (ev.type === "click" && ev.value) boxInTab(target, ev.value);
+      // (clickDispatch fires these itself, after the click it toggled the box for)
+      if (ev.type === "input" || ev.type === "change") return;
+    }
+    if (canceledLabelEcho(ev, target)) return;
     // The owner scrolled an element scroll container in the tab (task 0bec4): it is at the tab's
     // offset before its event, unless the page scrolled it since the tab last had its offset (`seq`).
     // An offset from before only scroll anchoring's adjustments of it since is taken with them added
@@ -15845,7 +15855,7 @@
         selection._set(anchor === end ? "Caret" : "Range", a[0], a[1], f[0], f[1], host.textContent.slice(mathMin(anchor, end), mathMax(anchor, end)));
       }
     }
-    if (ev.value && isControl(target)) {
+    if (ev.value && ev.type !== "click" && isControl(target)) {
       const checked = ev.value[1], now = domCall(target.localName === "input" ? DOM_OWN.inputValue : DOM_OWN.textareaValue, target);
       // (the tab edited another value than the runtime's: the edit made on this one, task 464ad)
       const value = typeof ev.base === "string" && typeof ev.value[0] === "string" ? rebaseEdit(ev.base, ev.value[0], now) : ev.value[0];
@@ -15870,7 +15880,7 @@
     // the tab's values (Firefox's own: pageX, which, charCode, ...) in the event's record, over the
     // prototype's computed ones (prelude.js's setEventFields)
     events.setFields(e, { ...ev.fields, ...extra });
-    // (the tab made the click's toggle and label forwarding: clickDispatch leaves it alone)
+    // (the tab made a label's click of its control: clickDispatch makes none)
     replayedInput.add(e);
     // (the activation-triggering input events of HTML's user activation: keydown but for Escape,
     // mousedown, pointerdown and pointerup of a mouse, touchend)
@@ -15947,6 +15957,41 @@
     if (!fire) input.dropped++;
     return !fire;
   }
+  // What the tab shows after its own Firefox toggled `box` for the owner's click: [value, checked],
+  // sent with the click (task 58a97).
+  //
+  // The runtime toggles its own box (clickDispatch), and a page that cancels the click has it toggled
+  // back. Recorded as what the tab has, the tab's state is compared with the runtime's at the next
+  // flush, which sends a "v" op when they differ. A radio the tab checked unchecked its group there.
+  function boxInTab(box, value) {
+    const rec = mirror.sent.get(box);
+    if (rec) rec.v = jsonStringify(value);
+    const name = typeOf(box) === "radio" && value[1] ? readAttribute(box, "name") : null;
+    if (!name) return;
+    for (const other of radioGroupOthers(box, name)) {
+      const otherRec = mirror.sent.get(other);
+      if (otherRec && otherRec.v !== undefined) otherRec.v = jsonStringify([JSON.parse(otherRec.v)[0], false]);
+    }
+  }
+  // The control the tab clicks for the owner's click on `path`, or null: the first label's, by the
+  // rules of Gecko's HTMLLabelElement::PostHandleEvent (activateLabel's).
+  function labelClickInTab(path, e) {
+    const label = path.find(el => isHTMLElement(el) && el.localName === "label");
+    if (!label || e.button !== 0 || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || startsInInteractive(path, label)) return null;
+    const control = labelControl(label);
+    return control && !isDisabledControl(control) ? control : null;
+  }
+  // A label's click the page canceled: Firefox does not click the control then, but the tab, which
+  // runs no page script, already has, and that click comes next. It is dropped (task 58a97); a box is
+  // toggled back in the tab (boxInTab). Kept until then, or until the owner's next action.
+  let canceledLabelControl = null;
+  function canceledLabelEcho(ev, target) {
+    if (!canceledLabelControl || !["click", "pointerdown", "mousedown", "keydown"].includes(ev.type)) return false;
+    const echo = ev.type === "click" && target === canceledLabelControl;
+    canceledLabelControl = null;
+    if (echo) input.dropped++;
+    return echo;
+  }
   function droppedEdit(ev, target) {
     if (ev.type === "keydown" || ev.type === "keyup") canceledEdit = false;
     if (!canceledEdit || !["keypress", "beforeinput", "input"].includes(ev.type)) return false;
@@ -15962,8 +16007,13 @@
     return true;
   }
   function fireInputDefault(target, e, ev) {
+    // (before the page's listeners, which can change the tree: what the tab did on its copy)
+    const labelled = ev.type === "click" && !ev.driver ? labelClickInTab(clickPath(target, e), e) : null;
     target.dispatchEvent(e);
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented) {
+      canceledLabelControl = labelled;
+      return;
+    }
     // the default actions the tab cancelled or could not make (DESIGN "Top-level navigation in the
     // HTTP viewer"): a submit the page let through is the form's submission; a click follows a link,
     // and in the HTTP viewer (whose frame has no forms) submits; Enter there submits implicitly

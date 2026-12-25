@@ -913,8 +913,12 @@ const listener = e => {
   if (sel) ev.selection = [sel.type, sel.toString(), idOf(sel.anchorNode), sel.anchorOffset, idOf(sel.focusNode), sel.focusOffset];
   const t = path[0];
   if ((e.type === "input" || e.type === "change") && (t.localName === "input" || t.localName === "textarea")) ev.value = [t.value, !!t.checked];
+  // (a checkbox's or radio's click: what the tab toggled it to. It follows no link around the box in
+  // Firefox, and canceled here it would be toggled back)
+  const box = e.type === "click" && t.localName === "input" && ["checkbox", "radio"].includes(t.type);
+  if (box) ev.value = [t.value, t.checked];
   queue.push(ev);
-  if ((e.type === "click" && e.button === 0 && path.some(n => n.nodeType === 1 && (((n.localName === "a" || n.localName === "area") && n.hasAttribute("href")) || isSubmit(n))))
+  if ((e.type === "click" && e.button === 0 && !box && path.some(n => n.nodeType === 1 && (((n.localName === "a" || n.localName === "area") && n.hasAttribute("href")) || isSubmit(n))))
       || e.type === "submit") e.preventDefault();
 };
 for (const type of TYPES) window.addEventListener(type, listener, true);

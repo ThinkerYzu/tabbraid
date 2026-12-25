@@ -2181,6 +2181,8 @@ class Runtime(unittest.TestCase):
             page = "label-focus.html"
         if self._testMethodName == "test_browser_label_focus_closed":
             page = "label-focus.html?closed"
+        if self._testMethodName == "test_browser_box_clicks":
+            page = "box-clicks.html"
         if self._testMethodName == "test_browser_closed_shadow":
             page = "closed-shadow.html"
         if self._testMethodName == "test_browser_style_text":
@@ -7495,6 +7497,91 @@ onmessage = e => {{
     def test_browser_label_focus_closed(self):
         # Task 2f532 (B475): the same with a closed shadow root, which the copy has as an open one.
         self.test_browser_label_focus()
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_box_clicks(self):
+        # Task 58a97: the owner clicks checkboxes and radios with the mouse, their labels and the
+        # keyboard. The page sees the new state during click, a cancelled click restores the old one in
+        # the page and in the copy, and input and change fire once: the log is the one the page gives
+        # when it is opened in this Firefox.
+        from marionette_driver.by import By
+        from marionette_driver.keys import Keys
+        from marionette_driver.marionette import ActionSequence, Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        self.maxDiff = None
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        checked = """const all = [...document.querySelectorAll("input")];
+            const framed = document.getElementById("frame").contentDocument.getElementById("framed");
+            return [...all, framed].filter(b => b?.checked).map(b => b.id).join()"""
+        find = lambda name: browser.find_element(By.ID, name)
+
+        def key(name, value):
+            browser.execute_script("document.getElementById(arguments[0]).focus()", script_args=(name,))
+            find(name).send_keys(value)
+
+        def quick(name, count):
+            """Clicks with no wait for the page's answer between them"""
+            mouse = ActionSequence(browser, "pointer", "mouse", {"pointerType": "mouse"})
+            mouse.pointer_move(0, 0, origin=find(name))
+            for _ in range(count):
+                mouse.pointer_down(0).pointer_up(0)
+            mouse.perform()
+
+        def framed():
+            browser.switch_to_frame(find("frame"))
+            find("framed").click()
+            browser.switch_to_parent_frame()
+
+        steps = [(name, lambda name=name: find(name).click()) for name in
+                 ("c1", "c1", "c1l", "c2s", "mixed", "held", "no", "nol", "nomixed", "once", "once", "stopl",
+                  "r2", "r2", "r3l", "n2", "n2l", "e1", "linked", "linked")]
+        steps += [("c1 Space", lambda: key("c1", " ")), ("no Space", lambda: key("no", " ")), ("r1 Space", lambda: key("r1", " ")),
+                  ("r1 Right", lambda: key("r1", Keys.ARROW_RIGHT)), ("n1 Right", lambda: key("n1", Keys.ARROW_RIGHT)),
+                  ("c1 twice", lambda: quick("c1", 2)), ("no twice", lambda: quick("no", 2)), ("framed", framed)]
+        marks = lambda: re.findall(r"BOX (.*)", log.read_text())
+
+        try:
+            browser.set_context("content")
+            browser.navigate(f"http://localhost:{self.server.server_port}/box-clicks.html")
+            self.until(lambda: browser.execute_script("return window.wrappedJSObject.seen.length") == 1)
+            firefox, last = [], 1
+            for name, act in steps:
+                act()
+                time.sleep(0.1)
+                seen = browser.execute_script("return window.wrappedJSObject.seen")
+                firefox.append((name, seen[last:], browser.execute_script(checked)))
+                last = len(seen)
+
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"))
+            browser.switch_to_frame(find("page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            self.until(lambda: marks() == ["ready"])
+            viewer, last = [], 1
+            for name, act in steps:
+                expected = firefox[len(viewer)]
+                act()
+                try:
+                    self.until(lambda: len(marks()) - last >= len(expected[1]) and browser.execute_script(checked) == expected[2], 1.5)
+                except AssertionError:
+                    pass
+                # (nothing comes late: no second input or change, and the copy keeps its state)
+                time.sleep(0.3)
+                seen = marks()
+                viewer.append((name, seen[last:], browser.execute_script(checked)))
+                last = len(seen)
+            self.assertEqual(viewer, firefox)
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_closed_shadow(self):

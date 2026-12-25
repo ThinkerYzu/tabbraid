@@ -973,7 +973,10 @@ function capture(e) {
   if (!e.isTrusted || target === null) return;
   if (["keydown", "wheel", "pointerdown", "mousedown"].includes(e.type)) keyScroll = null;
   // Keep the viewer on the service URL. Page scripts make navigation decisions in the runtime.
-  if (e.type === "submit" || (e.type === "click" && path.some(n => ["a", "area"].includes(n.localName) || (n.localName === "button" && n.form)))) e.preventDefault();
+  // (a checkbox's or radio's click follows no link around it in Firefox, and canceled it would be
+  // toggled back here: task 58a97)
+  const box = e.type === "click" && path[0].localName === "input" && ["checkbox", "radio"].includes(path[0].type);
+  if (e.type === "submit" || (e.type === "click" && !box && path.some(n => ["a", "area"].includes(n.localName) || (n.localName === "button" && n.form)))) e.preventDefault();
   // (GAPS B437) with --proxy-resources a link's href is "about:blank#" and its target (bridge.js
   // proxyAttrs): a middle click must not open about:blank in a new tab of this browser
   if (e.type === "auxclick" && path.some(n => n.nodeType === 1 && (n.getAttribute("href") ?? n.getAttribute("xlink:href"))?.startsWith("about:blank#"))) e.preventDefault();
@@ -1051,6 +1054,8 @@ function capture(e) {
     lastValues.set(path[0], path[0].value);
     if (keyStart?.node === path[0] && e.type === "input") keyStart.after = path[0].value;
   }
+  // (what this Firefox toggled the box to, for the runtime to undo here when the page cancels the click)
+  if (box) ev.value = [path[0].value, path[0].checked];
   if (e.type === "keydown") {
     const el = path[0];
     keyStart = null;

@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>Box clicks</title>
+<style>body{margin:8px;font:14px sans-serif} p{margin:4px 0} label{margin-right:16px}</style>
+<p><input type="checkbox" id="c1"><label id="c1l" for="c1">box</label><label id="c2l"><input type="checkbox" id="c2" checked><span id="c2s">inside</span></label></p>
+<p><input type="checkbox" id="mixed"><input type="checkbox" id="held"></p>
+<p><input type="checkbox" id="no"><label id="nol" for="no">cancelled</label><input type="checkbox" id="nomixed"><input type="checkbox" id="once"></p>
+<p><label id="stopl" for="stop">label cancelled</label><input type="checkbox" id="stop"></p>
+<form><input type="radio" name="g" id="r1" checked><input type="radio" name="g" id="r2"><input type="radio" name="g" id="r3"><label id="r3l" for="r3">third</label></form>
+<p><input type="radio" name="n" id="n1" checked><input type="radio" name="n" id="n2"><label id="n2l" for="n2">cancelled</label><input type="radio" name="e" id="e1"></p>
+<p><a id="link" href="#followed">link <input type="checkbox" id="linked"></a></p>
+<iframe id="frame" width="200" height="40" srcdoc="<!doctype html><body style='margin:4px'><input type=checkbox id=framed>"></iframe>
+<script>
+// Task 58a97: what a page sees of the owner's click at a checkbox or radio. Every click, input and
+// change is logged with the state of all boxes at that moment; test_browser_box_clicks gives this page
+// the same input in Firefox and in the viewer and compares the logs.
+const $ = id => document.getElementById(id);
+const boxes = [...document.querySelectorAll("input")];
+const state = () => boxes.filter(b => b.checked || b.indeterminate).map(b => b.id + (b.indeterminate ? "~" : "")).join(",");
+window.seen = [];
+const say = s => { seen.push(s); console.log("BOX " + s); };
+const report = e => say(`${e.type} ${e.target.id} trusted=${e.isTrusted} on=${state()}`);
+$("mixed").indeterminate = $("nomixed").indeterminate = true;
+for (const type of ["click", "input", "change"]) document.addEventListener(type, report);
+for (const id of ["no", "nomixed", "n2", "e1"]) $(id).addEventListener("click", e => {
+  e.preventDefault();
+  setTimeout(() => say(`after ${id} on=${state()}`));
+});
+$("once").addEventListener("click", e => e.preventDefault(), { once: true });
+$("stopl").addEventListener("click", e => e.preventDefault());
+// (a listener that sets the box itself: Firefox keeps what it set)
+$("held").addEventListener("click", e => { e.target.checked = false; });
+$("frame").addEventListener("load", () => {
+  const box = $("frame").contentDocument.getElementById("framed");
+  for (const type of ["click", "input", "change"]) box.addEventListener(type, e => say(`${e.type} framed ${box.checked}`));
+  say("ready");
+});
+addEventListener("hashchange", () => say("followed " + location.hash));
+</script>
