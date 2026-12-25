@@ -296,6 +296,7 @@ struct PresShell {
 #[derive(Default)]
 struct LayoutReads {
     offsets: HashMap<NodeId, Option<(NodeId, [i32; 4])>>,
+    client_rects: HashMap<NodeId, String>,
     computed: HashMap<(NodeId, Option<mrt_style::style::selector_parser::PseudoElement>, String), String>,
 }
 
@@ -1183,6 +1184,27 @@ impl Host {
         value
     }
 
+    /// An element's client rectangles (`client_rects` below), style and layout flushed first; "none"
+    /// when it has no box or its document no layout.
+    fn client_rects(&mut self, node: NodeId) -> String {
+        let none = "none".to_string();
+        let Some(doc) = self.layout_document(node) else { return none };
+        if !self.flush_document(doc) {
+            return none;
+        }
+        if let Some(rects) = self.shells[&doc].reads.client_rects.get(&node) {
+            return rects.clone();
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return none };
+        let (dom, rects) = thread.client_rects(std::mem::take(&mut self.dom), node);
+        self.dom = dom;
+        let shell = self.shells.get_mut(&doc).unwrap();
+        if shell.boxes.is_some() {
+            shell.reads.client_rects.insert(node, rects.clone());
+        }
+        rects
+    }
+
     /// What a ResizeObserver reads of each of `nodes` (PresShellFrames::ResizeObserverBoxes), in the
     /// order asked, from each node's document's layout thread: with `flush`, the document flushed
     /// once first; without, its frames as the last flush left them, whatever the DOM did since (the
@@ -1534,6 +1556,9 @@ enum LayoutMessage {
     ComputedValue { dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: String },
     /// An SVG element's geometry for script (`svg_geometry`), with the DOM as for ComputedValue.
     SvgGeometry { dom: Dom, node: NodeId, text: Option<(usize, usize)> },
+    /// An element's client rectangles right after a flush (`client_rects`), with the DOM as for
+    /// ComputedValue.
+    ClientRects { dom: Dom, node: NodeId },
     /// An element's offset parent and offset rectangle right after a flush (PresShellFrames::GetOffsetRect),
     /// with the DOM as for ComputedValue.
     OffsetRect { dom: Dom, node: NodeId },
@@ -1603,6 +1628,10 @@ impl LayoutThread {
                         }
                         LayoutMessage::SvgGeometry { dom, node, text } => {
                             let (dom, computed) = svg_geometry(&mut state, dom, node, text);
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::ClientRects { dom, node } => {
+                            let (dom, computed) = client_rects(&mut state, dom, node);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::OffsetRect { dom, node } => {
@@ -1684,6 +1713,11 @@ impl LayoutThread {
 
     fn svg_geometry(&self, dom: Dom, node: NodeId, text: Option<(usize, usize)>) -> (Dom, String) {
         let reply = self.ask(LayoutMessage::SvgGeometry { dom, node, text });
+        (reply.dom, reply.computed)
+    }
+
+    fn client_rects(&self, dom: Dom, node: NodeId) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::ClientRects { dom, node });
         (reply.dom, reply.computed)
     }
 
@@ -2198,6 +2232,23 @@ fn svg_geometry(state: &mut LayoutState, dom: Dom, node: NodeId, text: Option<(u
     }))
     .unwrap_or_default();
     (state.style.as_mut().unwrap().detach_dom(), value)
+}
+
+/// An element's client rectangles on the layout thread (mrt_layout::GetClientRects), four numbers each,
+/// all separated by spaces: "" for an empty list, "none" for an element without a box and after a panic.
+fn client_rects(state: &mut LayoutState, dom: Dom, node: NodeId) -> (Dom, String) {
+    let Some(sd) = state.style.as_mut() else {
+        return (dom, "none".to_string());
+    };
+    sd.attach_dom_unchanged(dom);
+    let sd = &**sd;
+    let rects = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rects = mrt_layout::driver::GetClientRects(sd, node)?;
+        Some(rects.into_iter().flat_map(|(x, y, w, h)| [x, y, w, h]).map(|v| v.to_string()).collect::<Vec<_>>().join(" "))
+    }))
+    .unwrap_or_default()
+    .unwrap_or_else(|| "none".to_string());
+    (state.style.as_mut().unwrap().detach_dom(), rects)
 }
 
 /// An element's offset parent and rectangle on the layout thread, from the frames of the last flush
@@ -4240,7 +4291,8 @@ fn computed_style_pseudo(argument: &str) -> Result<Option<mrt_style::style::sele
 
 /// `getComputedStyle`'s declaration (prelude.js): op 0 the value of the property `name` of element
 /// `id` with pseudo-element argument `pseudo` (`computed_style_pseudo`); op 1 `length`; op 2 the name
-/// at index `name` (`item`); op 10 "1" when element `id` has a style to read (`has_computed_style`).
+/// at index `name` (`item`); op 10 "1" when element `id` has a style to read (`has_computed_style`);
+/// op 11 its client rectangles (`client_rects`).
 /// Returns 1.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_computed_style(
@@ -4269,6 +4321,8 @@ extern "C" fn mrt_dom_computed_style(
             let text = name.split_once(',').and_then(|(s, n)| Some((s.parse().ok()?, n.parse().ok()?)));
             h.svg_geometry(id, text)
         }
+        // an element's client rectangles, four numbers each; "none" when it has no box
+        11 if valid(h, id) => h.client_rects(id),
         // the animation events the flushes reported since the last call
         3 => {
             let changes = std::mem::take(&mut h.animation_events);

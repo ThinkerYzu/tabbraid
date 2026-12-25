@@ -1030,13 +1030,11 @@ fn AddBoxesForFrame(aFrame: nsIFrame, aCallback: &mut dyn FnMut(nsIFrame)) {
     }
 }
 
-// Gecko: layout/base/nsLayoutUtils.cpp nsLayoutUtils::GetAllInFlowRectsUnion, with GetAllInFlowRects,
-// GetAllInFlowBoxes, BoxToRect::AddBox (border boxes; `aAccountForTransforms` is the flag
-// GetAllInFlowRectsFlag::AccountForTransforms) and RectAccumulator::AddRect.
-// ADAPTER: no SVG outer frames.
-pub fn GetAllInFlowRectsUnion(aFrame: nsIFrame, aRelativeTo: nsIFrame, aAccountForTransforms: bool) -> nsRect {
-    let mut mResultRect = nsRect::default();
-    let mut mFirstRect: Option<nsRect> = None;
+// Gecko: layout/base/nsLayoutUtils.cpp nsLayoutUtils::GetAllInFlowRects, with GetAllInFlowBoxes and
+// BoxToRect::AddBox (border boxes; `aAccountForTransforms` is the flag
+// GetAllInFlowRectsFlag::AccountForTransforms).
+// ADAPTER: the callback is a closure; no SVG outer frames.
+fn GetAllInFlowRects(aFrame: nsIFrame, aRelativeTo: nsIFrame, aAccountForTransforms: bool, aCallback: &mut dyn FnMut(nsRect)) {
     // If the frame we're measuring relative to is the root, we know all frames
     // are descendants of it, so we don't need to compute the common ancestor
     // between a frame and mRelativeTo.
@@ -1064,8 +1062,7 @@ pub fn GetAllInFlowRectsUnion(aFrame: nsIFrame, aRelativeTo: nsIFrame, aAccountF
                 r.y += offset.y;
             }
         }
-        mResultRect.UnionRect(mResultRect, r);
-        mFirstRect.get_or_insert(r);
+        aCallback(r);
     };
     let mut f = Some(aFrame);
     while let Some(frame) = f {
@@ -1073,6 +1070,17 @@ pub fn GetAllInFlowRectsUnion(aFrame: nsIFrame, aRelativeTo: nsIFrame, aAccountF
         f = nsLayoutUtils::GetNextContinuationOrIBSplitSibling(frame);
         mInTargetContinuation = true;
     }
+}
+
+// Gecko: layout/base/nsLayoutUtils.cpp nsLayoutUtils::GetAllInFlowRectsUnion, with
+// RectAccumulator::AddRect.
+pub fn GetAllInFlowRectsUnion(aFrame: nsIFrame, aRelativeTo: nsIFrame, aAccountForTransforms: bool) -> nsRect {
+    let mut mResultRect = nsRect::default();
+    let mut mFirstRect: Option<nsRect> = None;
+    GetAllInFlowRects(aFrame, aRelativeTo, aAccountForTransforms, &mut |r| {
+        mResultRect.UnionRect(mResultRect, r);
+        mFirstRect.get_or_insert(r);
+    });
     if mResultRect.IsEmpty() { mFirstRect.unwrap_or_default() } else { mResultRect }
 }
 
@@ -1083,19 +1091,46 @@ pub fn GetAllInFlowRectsUnion(aFrame: nsIFrame, aRelativeTo: nsIFrame, aAccountF
 /// Gecko: layout/generic/nsIFrame.cpp nsIFrame::GetBoundingClientRect (the containing block for
 /// client rects is the root frame, the viewport).
 pub fn GetBoundingClientRect(aFrame: nsIFrame) -> nsRect {
+    GetAllInFlowRectsUnion(aFrame, GetContainingBlockForClientRect(aFrame), true)
+}
+
+// Gecko: layout/base/nsLayoutUtils.cpp nsLayoutUtils::GetContainingBlockForClientRect
+fn GetContainingBlockForClientRect(aFrame: nsIFrame) -> nsIFrame {
     let mut root = aFrame;
     while let Some(p) = root.GetParent() {
         root = p;
     }
-    GetAllInFlowRectsUnion(aFrame, root, true)
+    root
+}
+
+/// What `getClientRects` gives of an element, in CSS px: a border box for each of its continuations
+/// (an inline's part on each line, and the blocks that split it), a table's and its captions'. None
+/// when it has no frame, which is what `checkVisibility` asks first. What is in an <svg> has no frame
+/// here: with one in Gecko, one rectangle of zeros, as `getBoundingClientRect` gives, or an empty list
+/// where SVG never draws it (<defs>).
+///
+/// Gecko: dom/base/Element.cpp Element::GetClientRects, after the layout flush.
+pub fn GetClientRects(aStyleDom: &StyleDom, aElement: NodeId) -> Option<Vec<(f64, f64, f64, f64)>> {
+    let mut rects = Vec::new();
+    match nsIContent::FromNodeId(aElement).GetPrimaryFrame() {
+        Some(frame) => GetAllInFlowRects(frame, GetContainingBlockForClientRect(frame), true, &mut |r| rects.push(LayoutRectInCSSPixels(r))),
+        None => match FrameInsideSVG(aStyleDom, aElement) {
+            SVGFrameKind::None => return None,
+            SVGFrameKind::NonDisplay => {}
+            SVGFrameKind::Display => rects.push((0.0, 0.0, 0.0, 0.0)),
+        },
+    }
+    Some(rects)
 }
 
 /// GetBoundingClientRect in CSS px as the DOMRect has it: (x, y, width, height).
-///
-/// Gecko: dom/base/DOMRect.cpp DOMRect::SetLayoutRect: the edges rounded to 1/65536 px, then
-/// DOMRect::SetRect, whose parameters are floats.
 pub fn BoundingClientRectInCSSPixels(aFrame: nsIFrame) -> (f64, f64, f64, f64) {
-    let aLayoutRect = GetBoundingClientRect(aFrame);
+    LayoutRectInCSSPixels(GetBoundingClientRect(aFrame))
+}
+
+// Gecko: dom/base/DOMRect.cpp DOMRect::SetLayoutRect: the edges rounded to 1/65536 px, then
+// DOMRect::SetRect, whose parameters are floats.
+fn LayoutRectInCSSPixels(aLayoutRect: nsRect) -> (f64, f64, f64, f64) {
     let scale = 65536.0;
     // Round to the nearest 1/scale units. We choose scale so it can be represented
     // exactly by machine floating point.

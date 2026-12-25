@@ -1,0 +1,3 @@
+{
+  "about": "getClientRects and checkVisibility (GAPS B531): no rectangle for an element without a box, one for each line of an inline element and each part of one that a block splits, a table's captions, transforms, controls, and which elements in an <svg> have a box"
+}

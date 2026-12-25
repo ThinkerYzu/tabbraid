@@ -7557,13 +7557,14 @@ NATIVE(Global_mrtStyle) {
 // __mrtComputed(op, element, pseudo, name): mrt_dom_computed_style for the prelude's getComputedStyle;
 // the element is ignored for ops 1 to 8. Op 3 takes the CSS animation events, op 5 flushes every
 // document, op 6 is a refresh tick's time, op 7 whether an animation runs, op 8 getAnimations(), op 9
-// an SVG element's geometry (bridge.js, SVGGraphicsElement).
+// an SVG element's geometry (bridge.js, SVGGraphicsElement), op 11 an element's client rectangles
+// (bridge.js, getClientRects).
 NATIVE(Global_mrtComputed) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = 0;
   if (!JS::ToInt32(cx, args.get(0), &op)) return false;
   uint32_t id = 0;
-  if ((op == 0 || op == 9) && !ArgNode(cx, args, 1, &id)) return false;
+  if ((op == 0 || op == 9 || op == 11) && !ArgNode(cx, args, 1, &id)) return false;
   std::string pseudo, name;
   if (!ArgUTF8(cx, args.get(2), pseudo) || !ArgUTF8(cx, args.get(3), name)) return false;
   const char* out = nullptr;

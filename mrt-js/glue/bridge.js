@@ -3862,7 +3862,7 @@
         return false;
       }, 1);
       defM("Element", "checkVisibility", function (options = {}) {
-        if (!this.isConnected || this.getClientRects().length === 0) return false;
+        if (clientRects(this) === null) return false;
         const o = options || {};
         const cs = global.getComputedStyle(this);
         if ((o.checkVisibilityCSS || o.visibilityProperty) && cs.visibility !== "visible") return false;
@@ -5746,7 +5746,20 @@
   // (HTMLElement's member, as in Gecko's HTMLElement.webidl: an SVG element has none)
   // (a native stand-in over the piece "html-misc", at the end of this file: native_html.h, task bd9f6)
   if (!isWorker) lazyMember(HTMLElement.prototype, "click", "method", 0, LAZY_MISC);
-  if (!isWorker) define(Element.prototype, "getClientRects", function () { return makeList(DOMRectList, [this.getBoundingClientRect()]); });
+  // An element's client rectangles [x, y, width, height]..., from the layout thread (mrt-layout's
+  // GetClientRects); null when it has no box. What is in an <svg> has no box in the runtime: where
+  // Firefox has one, the list has one rectangle of zeros, or none for what SVG never draws (<defs>).
+  const clientRects = el => {
+    const answer = __mrtComputed(11, el, "", ""), rects = [];
+    if (answer === "none") return null;
+    if (answer === "") return rects;
+    const n = answer.split(" ").map(Number);
+    for (let i = 0; i < n.length; i += 4) rects[rects.length] = [n[i], n[i + 1], n[i + 2], n[i + 3]];
+    return rects;
+  };
+  if (!isWorker) define(Element.prototype, "getClientRects", function () {
+    return makeList(DOMRectList, (clientRects(this) || []).map(r => makeRect(DOMRect.prototype, true, r[0], r[1], r[2], r[3])));
+  });
   // The scrolling element's client area is the root scroll frame's scroll port and its scroll size
   // the scroll range plus the port (Gecko's Element::GetClientAreaRect and GetScrollSize). With no
   // classic scrollbars, as in the Firefox it is compared with, the port is the viewport. Amazon's

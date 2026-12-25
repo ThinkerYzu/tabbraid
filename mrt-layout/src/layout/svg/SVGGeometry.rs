@@ -737,3 +737,94 @@ pub fn GetSVGTextLength(aStyleDom: &StyleDom, aElement: NodeId, aStart: usize, a
     }
     (chars, f64::from(length as f32))
 }
+
+/// The frame Gecko has for an element inside an <svg>, where the port has none.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SVGFrameKind {
+    None,
+    /// One that is never drawn itself (NS_FRAME_IS_NONDISPLAY): a <defs>, a gradient, what is in them.
+    NonDisplay,
+    Display,
+}
+
+/// The kind of frame Gecko has for an element inside an <svg>, where the port has none (the outer <svg>
+/// is a leaf). None for an element that is not inside one.
+///
+/// Gecko: layout/base/nsCSSFrameConstructor.cpp FindSVGData and FindElementData, the cases that suppress
+/// the frame. ADAPTER: decided from the DOM and the styles. Not done: the conditional processing
+/// attributes, and an HTML element's own reasons to have no frame in a <foreignObject>.
+pub fn FrameInsideSVG(aStyleDom: &StyleDom, aElement: NodeId) -> SVGFrameKind {
+    let g = SVGGeometry { mStyleDom: aStyleDom, mDom: &aStyleDom.tree.dom };
+    if !aStyleDom.tree.is_connected(aElement) || g.Style(aElement).is_none_or(|s| s.clone_display().is_none() || s.clone_display().is_contents()) {
+        return SVGFrameKind::None;
+    }
+    g.FrameKind(aElement)
+}
+
+impl SVGGeometry<'_> {
+    /// `FrameInsideSVG` for a connected element that has a box by its own `display`.
+    fn FrameKind(&self, aNode: NodeId) -> SVGFrameKind {
+        // the element whose frame is the parent: the nearest that is not display: contents
+        let mut parent = self.mDom.flattened_parent(aNode);
+        while parent != NONE {
+            if self.mDom.node(parent).kind == Kind::Element {
+                if self.IsDisplayNone(parent) {
+                    return SVGFrameKind::None;
+                }
+                if !self.Style(parent).is_some_and(|s| s.clone_display().is_contents()) {
+                    break;
+                }
+            }
+            parent = self.mDom.flattened_parent(parent);
+        }
+        if parent == NONE {
+            return SVGFrameKind::None;
+        }
+        let (tag, parentTag) = (self.Tag(aNode), self.Tag(parent));
+        let parentKind = if nsIContent::FromNodeId(parent).GetPrimaryFrame().is_none() {
+            self.FrameKind(parent)
+        } else if parentTag == "svg" {
+            SVGFrameKind::Display
+        } else {
+            // (only an <svg> is a leaf: a child of another frame has its own or none)
+            SVGFrameKind::None
+        };
+        if parentKind == SVGFrameKind::None || !self.HasFrameIn(aNode, tag, parent, parentTag) {
+            return SVGFrameKind::None;
+        }
+        // the tags whose frames draw; Gecko makes a container that is never drawn for any other
+        let draws = matches!(tag, "" | "svg" | "g" | "switch" | "polygon" | "polyline" | "circle" | "ellipse" | "line" | "rect" | "path" | "text" | "tspan" | "textPath" | "foreignObject" | "a" | "use" | "image");
+        if draws { parentKind } else { SVGFrameKind::NonDisplay }
+    }
+
+    /// Whether an element that is not hidden gets a frame in that of `aParent`.
+    fn HasFrameIn(&self, aNode: NodeId, aTag: &str, aParent: NodeId, aParentTag: &str) -> bool {
+        let isSVG = self.mDom.node(aNode).ns == kSVGNamespace;
+        if aParentTag.is_empty() || aParentTag == "foreignObject" {
+            return !isSVG || aTag == "svg";
+        }
+        if !isSVG || matches!(aTag, "desc" | "title" | "metadata" | "animate" | "animateMotion" | "animateTransform" | "set") {
+            return false;
+        }
+        // in a <text>, only text content elements, which are nowhere else
+        if matches!(aParentTag, "text" | "tspan" | "textPath") || (aParentTag == "a" && self.IsWithinSVGText(aParent)) {
+            return matches!(aTag, "tspan" | "a") || (aTag == "textPath" && aParentTag == "text");
+        }
+        // gradients have only stops, filters only primitives, and some primitives only their children
+        let isPrimitiveChild = matches!(aTag, "feDistantLight" | "fePointLight" | "feSpotLight" | "feFuncR" | "feFuncG" | "feFuncB" | "feFuncA" | "feMergeNode");
+        let isPrimitive = aTag.starts_with("fe") && !isPrimitiveChild;
+        !matches!(aTag, "tspan" | "textPath")
+            && (aTag == "stop") == matches!(aParentTag, "linearGradient" | "radialGradient")
+            && isPrimitive == (aParentTag == "filter")
+            && isPrimitiveChild == matches!(aParentTag, "feComponentTransfer" | "feDiffuseLighting" | "feMerge" | "feSpecularLighting")
+    }
+
+    /// Whether an <a> is in a <text>, other <a>s left out.
+    fn IsWithinSVGText(&self, aNode: NodeId) -> bool {
+        let mut n = aNode;
+        while n != NONE && self.Tag(n) == "a" {
+            n = self.mDom.flattened_parent(n);
+        }
+        n != NONE && matches!(self.Tag(n), "text" | "tspan" | "textPath")
+    }
+}

@@ -1,0 +1,109 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>client-rects</title>
+<!-- B531 (task d7297): getClientRects gives a rectangle for each box of an element, so none without one,
+     and checkVisibility is false then (Gecko's Element::GetClientRects and CheckVisibility). -->
+<style>
+  body { margin: 8px; width: 500px; font: 16px/20px monospace; }
+  .none { display: none } .contents { display: contents } .w { width: 100px }
+  svg { display: block }
+</style>
+<div id="none" class="none"><b id="in-none">x</b></div>
+<div id="contents" class="contents"><b id="in-contents">x</b></div>
+<div id="empty"></div><div><span id="empty-inline"></span></div>
+<div id="hidden" style="visibility:hidden"><b id="in-hidden">x</b></div>
+<div id="clear" style="opacity:0"><b id="in-clear">x</b></div>
+<div id="host"><b id="taken" slot="s">x</b><b id="untaken"><i id="in-untaken">x</i></b></div>
+<div class="w"><span id="lines">aaaa bbbb cccc dddd eeee ffff</span></div>
+<div class="w"><span id="padded" style="padding:0 5px;border:1px solid">aaaa bbbb cccc dddd</span></div>
+<div class="w"><span id="breaks">a<br id="br">b<br><br>c</span></div>
+<div class="w"><span id="outer">aa <b id="inner">bbbb cccc dddd</b> ee</span></div>
+<div class="w"><span id="split">aa<div id="splitter" style="height:10px">bb</div>cc</span></div>
+<div class="w"><span id="split-only"><div style="height:7px"></div><div style="height:9px"></div></span></div>
+<div class="w"><span id="relative" style="position:relative;top:3px;left:2px">aaaa bbbb cccc</span></div>
+<div class="w" style="transform:translate(10px,20px) scale(2);transform-origin:0 0;height:40px;margin-bottom:60px"><span id="transformed">aaaa bbbb cccc</span></div>
+<div class="w"><span id="inline-block" style="display:inline-block">aaaa bbbb cccc</span></div>
+<table id="table" style="border-spacing:0"><caption id="caption" style="height:20px">c</caption><colgroup id="colgroup"><col id="col"></colgroup><tbody id="tbody"><tr id="tr"><td id="td" style="padding:0;width:50px;height:20px"></td></tr></tbody></table>
+<table id="bottom" style="border-spacing:0;caption-side:bottom"><caption style="height:20px">c</caption><tr><td style="padding:0;width:50px;height:20px"></td></tr></table>
+<table id="plain-table" style="border-spacing:0"><tr><td style="padding:0;width:50px;height:20px"></td></tr></table>
+<div style="height:120px;overflow:hidden"><select id="select"><optgroup id="optgroup"><option id="option">x</option></optgroup></select>
+<input id="input"><input id="input-hidden" type="hidden"><textarea id="textarea"></textarea><button id="button"><b id="in-button">x</b></button>
+<details id="details"><summary id="summary">s</summary><p id="in-details">x</p></details>
+<dialog id="dialog"><p id="in-dialog">x</p></dialog></div>
+<div style="height:20px"><img id="img" width="20" height="10" alt=""><video id="video" width="20" height="10"><p id="in-video">x</p></video><iframe id="iframe" width="20" height="10" style="border:0"></iframe></div>
+<template id="template"></template><noscript id="noscript">x</noscript><script id="script"></script>
+<svg id="svg" width="100" height="60">
+  <title id="title">t</title><desc id="desc">d</desc><metadata id="metadata"></metadata><style id="svg-style"></style>
+  <defs id="defs"><rect id="in-defs" width="5" height="5"/>
+    <linearGradient id="gradient"><stop id="stop"/><rect id="rect-in-gradient"/></linearGradient>
+    <filter id="filter"><feMerge id="femerge"><feMergeNode id="femergenode"/></feMerge><feFlood id="feflood"/><rect id="rect-in-filter"/></filter>
+    <clipPath id="clippath"><circle id="in-clip" r="4"/></clipPath><symbol id="symbol"><rect id="in-symbol"/></symbol><marker id="marker"></marker><mask id="mask"></mask><pattern id="pattern"></pattern></defs>
+  <g id="g"><path id="path" d="M1 1L9 9"/><rect id="rect" x="5" y="5" width="20" height="10"><animate id="animate"/></rect></g>
+  <g id="g-none" class="none"><path id="in-g-none" d="M1 1L9 9"/></g><g id="g-contents" class="contents"><path id="in-g-contents" d="M1 1L9 9"/></g>
+  <rect id="rect-attr-none" display="none"/><stop id="lone-stop"/><tspan id="lone-tspan">x</tspan><feFlood id="lone-feflood"/><unknown id="unknown"/>
+  <text id="text" y="20"><tspan id="tspan">a<tspan id="nested-tspan">b</tspan></tspan><a id="a-in-text"><tspan id="tspan-in-a">c</tspan></a><textPath id="textpath" href="#path">d</textPath><rect id="rect-in-text"/></text>
+  <linearGradient id="gradient-in-svg"><stop id="stop-in-svg"/></linearGradient>
+  <a id="a"><circle id="circle" r="5"/></a><switch id="switch"><g id="in-switch"/></switch><use id="use" href="#rect"/><image id="image"/><view id="view"/>
+  <svg id="inner-svg"><g id="in-inner-svg"/></svg>
+  <foreignObject id="foreign" width="50" height="20"><div xmlns="http://www.w3.org/1999/xhtml" id="html-in-svg"><b id="deep-html">x</b><b id="none-html" class="none">x</b><svg id="svg-in-foreign"><g id="g-in-foreign"/></svg></div></foreignObject>
+</svg>
+<svg id="svg-none" class="none"><rect id="in-svg-none" width="5" height="5"/></svg>
+<div id="html"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s), $ = id => document.getElementById(id);
+const n = v => Math.round(v * 100) / 100 + 0, r = b => [b.x, b.y, b.width, b.height].map(n).join(",");
+const OPTIONS = [{}, { checkOpacity: true }, { opacityProperty: true }, { checkVisibilityCSS: true }, { visibilityProperty: true }];
+const visible = el => OPTIONS.map(o => +el.checkVisibility(o)).join("");
+const count = (what, el) => log(`${what}: ${el.getClientRects().length} visible ${visible(el)}`);
+const rects = (what, el) => log(`${what}: ${Array.from(el.getClientRects(), r).join(" ")} | ${r(el.getBoundingClientRect())} visible ${visible(el)}`);
+$("host").attachShadow({ mode: "open" }).innerHTML = '<slot name="s"><b id="fallback">f</b></slot><p id="shadow">p</p>';
+const shadow = $("host").shadowRoot;
+
+for (const id of ["none", "in-none", "contents", "in-contents", "empty", "empty-inline", "hidden", "in-hidden", "clear", "in-clear",
+  "host", "taken", "untaken", "in-untaken", "lines", "padded", "breaks", "outer", "inner", "split", "splitter", "split-only", "relative",
+  "transformed", "inline-block", "table", "caption", "tbody", "tr", "td", "bottom", "plain-table",
+  "img", "video", "iframe", "svg", "svg-none"]) rects(id, $(id));
+// (their sizes are the platform's: only how many)
+for (const id of ["br", "colgroup", "col", "select", "optgroup", "option", "input", "input-hidden", "textarea", "button", "in-button", "details", "summary", "dialog", "in-dialog",
+  "in-video", "template", "noscript", "script"]) count(id, $(id));
+$("foreign").appendChild(document.createElementNS("http://www.w3.org/2000/svg", "g")).id = "g-direct-foreign";
+for (const el of document.querySelectorAll("#svg [id], #svg-none [id]")) count("svg " + el.id, el);
+for (const el of [shadow.querySelector("slot"), shadow.getElementById("fallback"), shadow.getElementById("shadow")]) count("shadow " + (el.id || "slot"), el);
+for (const el of [document.head, document.documentElement, document.body]) count(el.localName, el);
+count("detached", document.createElement("div"));
+count("detached svg", document.createElementNS("http://www.w3.org/2000/svg", "rect"));
+count("other document", document.implementation.createHTMLDocument("").body);
+
+// ---- the list and its members ----
+const list = $("lines").getClientRects(), none = $("none").getClientRects();
+log(`list ${Object.prototype.toString.call(list)} ${list.length > 1} ${Object.prototype.toString.call(list[0])} ${list[0] instanceof DOMRect} ${list.item(0) === list[0]} ${list.item(99)} ${list[99]}`);
+log(`empty ${Object.prototype.toString.call(none)} ${none.length} ${none.item(0)} ${none[0]} ${[...none].length} ${$("none").getClientRects() === none}`);
+log(`edges ${["left", "top", "right", "bottom"].map(k => n(list[0][k])).join(",")} json ${Object.keys(list[0].toJSON())}`);
+try { Element.prototype.getClientRects.call({}); } catch (e) { log("not an element: " + e.name); }
+try { Element.prototype.checkVisibility.call({}); } catch (e) { log("checkVisibility not an element: " + e.name); }
+
+// ---- after changes: read again at once ----
+const box = $("html").appendChild(document.createElement("span"));
+box.textContent = "x"; count("added", box);
+box.style.display = "none"; count("hidden", box);
+box.style.display = ""; count("shown", box);
+box.style.display = "contents"; count("contents", box);
+box.style.display = "";
+$("html").style.width = "30px"; box.textContent = "aa bb cc"; count("three lines", box);
+$("html").style.width = ""; count("one line", box);
+$("html").style.display = "none"; count("parent hidden", box);
+$("html").style.display = ""; box.remove(); count("removed", box);
+$("taken").slot = ""; count("out of its slot", $("taken"));
+$("details").open = true; count("details open", $("in-details"));
+$("dialog").show(); count("dialog open", $("in-dialog")); $("dialog").close(); count("dialog closed", $("in-dialog"));
+$("g-none").removeAttribute("class"); count("g shown", $("in-g-none"));
+$("svg").style.display = "none"; count("svg hidden", $("rect")); $("svg").style.display = "";
+
+// ---- a page's own getClientRects does not change checkVisibility; jQuery's :visible ----
+$("none").getClientRects = () => [1]; $("empty").getClientRects = () => [];
+log(`own getClientRects: ${$("none").checkVisibility()} ${$("empty").checkVisibility()}`);
+delete $("none").getClientRects; delete $("empty").getClientRects;
+const jq = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+log("jQuery visible: " + ["none", "in-none", "contents", "empty", "lines", "path", "g", "untaken", "in-untaken"].map(id => id + " " + jq($(id))).join(", "));
+</script>
