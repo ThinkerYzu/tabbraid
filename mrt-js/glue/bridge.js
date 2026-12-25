@@ -5940,6 +5940,19 @@
   // (MouseEvent::DuplicatePrivateData), however the page scrolls or initializes it later: call this
   // after the dispatch.
   const keepPagePoint = e => events.setFields(e, { pageX: e.pageX, pageY: e.pageY });
+  // Keeps where layout has `e`, a mouse event of the tab's at `target`, as it comes: its offsetX and
+  // offsetY are the tab's, moved by what layout moves from here on (MouseEvent_getOffset). The tab read
+  // them at its window, where the target of an event from a shadow tree is the tree's host.
+  function keepOffsetBase(e, target) {
+    const { fixed } = events.recordOf(e);
+    if (!fixed || fixed.offsetX === undefined) return;
+    if (e.composed) for (let root; (root = target.getRootNode()) !== target && root.host;) target = root.host;
+    const at = __mrtComputed(13, target, "", `${e.clientX} ${e.clientY}`).split(" ");
+    if (at.length === 2) { fixed.offsetBaseX = Number(at[0]); fixed.offsetBaseY = Number(at[1]); }
+  }
+  // Whether the tab's click `f` (its fields) is one with no position: a key's at a button or link
+  // (Gecko's mIsPositionless), whose offset is 0 wherever its target is
+  const isPositionless = f => f.pointerId === -1 && !(f.screenX || f.screenY || f.clientX || f.clientY || f.pageX || f.pageY || f.offsetX || f.offsetY);
   // (HTMLElement's member, as in Gecko's HTMLElement.webidl: an SVG element has none)
   // (a native stand-in over the piece "html-misc", at the end of this file: native_html.h, task bd9f6)
   if (!isWorker) lazyMember(HTMLElement.prototype, "click", "method", 0, LAZY_MISC);
@@ -18431,6 +18444,10 @@
     // the tab's values (Firefox's own: pageX, which, charCode, ...) in the event's record, over the
     // prototype's computed ones (prelude.js's setEventFields)
     browserEvent(events.setFields(e, { ...ev.fields, ...extra }));
+    if (isMouseEvent(e)) {
+      if (ev.type === "click" && ev.fields && isPositionless(ev.fields)) events.recordOf(e)._positionless = true;
+      else keepOffsetBase(e, target);
+    }
     // (the tab made a label's click of its control: clickDispatch makes none)
     replayedInput.add(e);
     // (the activation-triggering input events of HTML's user activation: keydown but for Escape,
@@ -18571,7 +18588,11 @@
   function fireInputDefault(target, e, ev) {
     // (before the page's listeners, which can change the tree: what the tab did on its copy)
     const labelled = ev.type === "click" && !ev.driver ? labelClickInTab(clickPath(target, e), e) : null;
+    // (a mouse event's page position follows the page's scroll until it was dispatched, then it stays)
+    const { fixed } = events.recordOf(e), positioned = isMouseEvent(e);
+    if (positioned && fixed) { delete fixed.pageX; delete fixed.pageY; }
     target.dispatchEvent(e);
+    if (positioned) keepPagePoint(e);
     if (labelled) tabLabelClick = { control: labelled, canceled: e.defaultPrevented };
     // (the tab has toggled the <details> of the summary clicked)
     if (ev.type === "click" && e.button === 0 && !e.defaultPrevented && !ev.driver) {

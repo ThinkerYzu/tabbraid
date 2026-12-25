@@ -4,7 +4,8 @@
      PointerEvent that is no click, auxclick or contextmenu (DOMEventShouldUseFractionalCoords), gives a
      script's PointerEvent the input source of its pointerType, and sets composed by the type when an
      event is initialized by a method. An event Gecko makes itself keeps its page position once it was
-     dispatched, also when a script initializes it anew. mouse-event-members.actions.json clicks with each button. -->
+     dispatched, also when a script initializes it anew. Its offset follows its target (Event::GetOffsetCoords,
+     B596). mouse-event-members.actions.json clicks with each button. -->
 <html><head><meta charset="utf-8"><title>mouse-event-members</title>
 <style>
   body { margin: 0; height: 3000px; position: relative; }
@@ -16,6 +17,24 @@
 <div id="box"></div>
 <label id="label">label <input id="control" type="checkbox"></label>
 <button id="push" type="button">push</button>
+<div id="hidden" style="display: none"><b id="inHidden">x</b></div>
+<div id="contents" style="display: contents"><b id="inContents">x</b></div>
+<div id="invisible" style="visibility: hidden; border: 2px solid; width: 50px">x</div>
+<div id="empty"></div>
+<p style="margin: 10px 5px"><span id="span" style="border: 2px solid; padding: 1px">x</span> <span id="emptySpan"></span><br id="br"></p>
+<select><option id="option">x</option></select>
+<div style="overflow: auto; height: 30px; width: 90px"><div id="scrolled" style="height: 90px; border: 1px solid">x</div></div>
+<svg id="svg" width="120" height="60" viewBox="0 0 60 30" style="display: block; margin-left: 11px; border: 5px solid; padding: 3px">
+  <defs id="defs"><rect id="inDefs" width="5" height="5"/></defs>
+  <g id="group" transform="translate(5 5)"><rect id="rect" x="3" y="4" width="20" height="10"/></g>
+  <text id="text" x="5" y="20">x</text><rect id="hiddenShape" style="display: none" width="5" height="5"/>
+  <svg id="innerSvg" x="30" y="5" width="20" height="20"><circle id="inInner" cx="5" cy="5" r="4"/></svg>
+  <foreignObject id="foreign" x="2" y="2" width="20" height="20"></foreignObject>
+</svg>
+<svg style="display: none"><rect id="inHiddenSvg" width="5" height="5"/></svg>
+<map name="m"><area id="area" shape="rect" coords="0,0,5,5" href="#x"></map>
+<div id="turned" style="width: 80px; height: 40px; border: 4px solid; transform: rotate(90deg) scale(2)"><b id="inTurned">x</b></div>
+<div id="flat" style="width: 80px; height: 40px; transform: scale(0)">x</div>
 <script>
 (async function () {
   const log = window.__log = [];
@@ -117,15 +136,47 @@
   for (const [name, types] of Object.entries({ PointerEvent: NAMES, WheelEvent: NAMES, FocusEvent: NAMES, InputEvent: NAMES }))
     log.push(`composed ${name} by initEvent: ${types.filter(type => { const e = new window[name]("x"); e.initEvent(type, true, true); return e.composed; })}`);
 
+  // offsetX and offsetY by what the target is: 0 without a box; from the <svg>'s box for what is in it
+  // (left out: what is in a <foreignObject>, which the runtime does not lay out)
+  const offset = e => `${point(e, "offset")} ${point(e, "client")} ${point(e, "page")}`;
+  const BOXES = ["hidden", "inHidden", "contents", "inContents", "invisible", "empty", "span", "emptySpan", "br", "option", "head", "scrolled", "svg", "rect", "group", "text",
+    "defs", "inDefs", "hiddenShape", "inHiddenSvg", "innerSvg", "inInner", "foreign", "words", "area", "turned", "inTurned", "flat"];
+  for (const y of [0, 130]) {
+    scrollTo(0, y);
+    for (const id of BOXES) {
+      const to = id === "head" ? document.head : id === "words" ? $("invisible").firstChild : $(id);
+      for (const e of [new MouseEvent("click", parts), new PointerEvent("pointermove", parts)]) {
+        to.dispatchEvent(e);
+        log.push(`${e.type} at ${id}, ${y}: ${offset(e)}`);
+      }
+    }
+  }
+  scrollTo(0, 0);
+  // an old event follows its target: moved, without a box, and out of the document
+  function follow(title, e, el) {
+    const say = what => log.push(`${title}: ${what}: ${offset(e)}`);
+    const { style } = el, { parentNode, nextSibling } = el;
+    say("dispatched");
+    style.marginLeft = "7px"; say("moved");
+    style.borderWidth = "9px"; say("other border");
+    style.display = "none"; say("no box");
+    style.display = ""; say("a box again");
+    el.remove(); say("removed");
+    parentNode.insertBefore(el, nextSibling); say("back");
+    style.marginLeft = style.borderWidth = ""; say("as before");
+  }
+  const old = new MouseEvent("click", parts);
+  $("box").dispatchEvent(old);
+  follow("a script's click", old, $("box"));
+
   // an event the browser makes itself, after its dispatch: scrolled, initialized anew and sent again.
-  // (`owner`: the owner's, without its place on the screen, which differs by side, and its offset once
-  // scrolled, which the runtime keeps as the tab gave it)
+  // (`owner`: the owner's, without its place on the screen, which differs by side)
   function reuse(title, e, y, owner = false) {
     const show = e => owner ? all(e).replace(/screen \S+ /, "") : all(e);
     const log2 = what => log.push(`${title}: ${what}: ${show(e)}`);
     log2("dispatched");
     scrollTo(0, y + 50);
-    if (!owner) log2("scrolled");
+    log2("scrolled");
     plain(e);
     log2("initialized");
     send(`${title}: again`, e);
@@ -148,9 +199,20 @@
   // the owner's input (mouse-event-members.actions.json)
   // (the last click's event is used again)
   let clicks = 0;
+  // (a listener that moves the target, or scrolls: the next one reads the new offset)
+  $("push").addEventListener("mousedown", e => {
+    if (e.button !== 0 || $("push").moved) return;
+    $("push").moved = true;
+    const say = what => log.push(`the owner's mousedown: ${what}: ${offset(e)}`);
+    say("first");
+    scrollTo(0, 30); say("scrolled");
+    $("push").style.marginLeft = "4px"; say("moved");
+    $("push").style.marginLeft = ""; scrollTo(0, 0); say("as before");
+  });
   $("push").addEventListener("click", e => {
     if (++clicks !== 3) return;
     setTimeout(() => {
+      follow("the owner's click", e, $("push"));
       reuse("the owner's click", e, 0, true);
       log.push("end");
     }, 100);

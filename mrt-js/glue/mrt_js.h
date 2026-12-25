@@ -242,7 +242,9 @@ uint32_t mrt_dom_parse_typed_document(void* host, const char* src, size_t len, c
 void mrt_js_set_window_script(MrtJs* js, int32_t which, const char* src, size_t len);
 // getComputedStyle (src/host.rs mrt_dom_computed_style): op 0 the value of property `name` of element
 // `id` with pseudo-element `pseudo` (flushes style and layout), op 1 its length, op 10 whether it has one, op 2 the name at index
-// `name`; op 3 drains transition changes, op 4 enables transition observation, op 5 flushes its documents.
+// `name`; op 3 drains transition changes, op 4 enables transition observation, op 5 flushes its documents,
+// op 12 the offset from element `id` of a mouse event at the client point `name`,
+// op 13 the same without flushing the DOM's changes.
 int32_t mrt_dom_computed_style(void* host, uint32_t id, int32_t op, const char* pseudo, size_t pseudo_len, const char* name,
                                size_t name_len, const char** out, size_t* out_len);
 void mrt_dom_link_sheet(void* host, uint32_t id, const char* url, size_t url_len, const char* css, size_t css_len, int32_t loaded);

@@ -1205,6 +1205,23 @@ impl Host {
         rects
     }
 
+    /// A mouse event's offset from its target (`offset_coords` below), style and layout flushed first;
+    /// "none" when the document has no layout, "" when its last flush failed. Without `flush`, from the
+    /// frames as the last flush left them, whatever the DOM did since, unless something scrolled.
+    fn offset_coords(&mut self, node: NodeId, client: (f64, f64), flush: bool) -> String {
+        let Some(doc) = self.layout_document(node) else { return "none".to_string() };
+        let scroll = if doc == mrt_style::mrt_dom::DOCUMENT { self.root_scroll } else { (0, 0) };
+        let shell = &self.shells[&doc];
+        let scrolled = shell.boxes.is_none() || shell.boxes_scroll != scroll || shell.boxes_element_scroll != self.element_scroll_generation;
+        if (flush || scrolled) && !self.flush_document(doc) {
+            return String::new();
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return String::new() };
+        let (dom, value) = thread.offset_coords(std::mem::take(&mut self.dom), node, client);
+        self.dom = dom;
+        value
+    }
+
     /// What a ResizeObserver reads of each of `nodes` (PresShellFrames::ResizeObserverBoxes), in the
     /// order asked, from each node's document's layout thread: with `flush`, the document flushed
     /// once first; without, its frames as the last flush left them, whatever the DOM did since (the
@@ -1559,6 +1576,9 @@ enum LayoutMessage {
     /// An element's client rectangles right after a flush (`client_rects`), with the DOM as for
     /// ComputedValue.
     ClientRects { dom: Dom, node: NodeId },
+    /// A mouse event's offset from its target right after a flush (`offset_coords`), with the DOM as
+    /// for ComputedValue.
+    OffsetCoords { dom: Dom, node: NodeId, client: (f64, f64) },
     /// An element's offset parent and offset rectangle right after a flush (PresShellFrames::GetOffsetRect),
     /// with the DOM as for ComputedValue.
     OffsetRect { dom: Dom, node: NodeId },
@@ -1632,6 +1652,10 @@ impl LayoutThread {
                         }
                         LayoutMessage::ClientRects { dom, node } => {
                             let (dom, computed) = client_rects(&mut state, dom, node);
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::OffsetCoords { dom, node, client } => {
+                            let (dom, computed) = offset_coords(&mut state, dom, node, client);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::OffsetRect { dom, node } => {
@@ -1718,6 +1742,11 @@ impl LayoutThread {
 
     fn client_rects(&self, dom: Dom, node: NodeId) -> (Dom, String) {
         let reply = self.ask(LayoutMessage::ClientRects { dom, node });
+        (reply.dom, reply.computed)
+    }
+
+    fn offset_coords(&self, dom: Dom, node: NodeId, client: (f64, f64)) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::OffsetCoords { dom, node, client });
         (reply.dom, reply.computed)
     }
 
@@ -2249,6 +2278,24 @@ fn client_rects(state: &mut LayoutState, dom: Dom, node: NodeId) -> (Dom, String
     .unwrap_or_default()
     .unwrap_or_else(|| "none".to_string());
     (state.style.as_mut().unwrap().detach_dom(), rects)
+}
+
+/// A mouse event's offset from its target on the layout thread (mrt_layout::GetOffsetCoords): "x y",
+/// "none" for a target without a box, and "" where layout cannot tell and after a panic.
+fn offset_coords(state: &mut LayoutState, dom: Dom, node: NodeId, client: (f64, f64)) -> (Dom, String) {
+    use mrt_layout::driver::OffsetCoords;
+    let Some(sd) = state.style.as_mut() else {
+        return (dom, String::new());
+    };
+    sd.attach_dom_unchanged(dom);
+    let sd = &**sd;
+    let offset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mrt_layout::driver::GetOffsetCoords(sd, node, client.0, client.1)));
+    let value = match offset {
+        Ok(OffsetCoords::At(x, y)) => format!("{x} {y}"),
+        Ok(OffsetCoords::NoFrame) => "none".to_string(),
+        Ok(OffsetCoords::Unknown) | Err(_) => String::new(),
+    };
+    (state.style.as_mut().unwrap().detach_dom(), value)
 }
 
 /// An element's offset parent and rectangle on the layout thread, from the frames of the last flush
@@ -4291,7 +4338,8 @@ fn computed_style_pseudo(argument: &str) -> Result<Option<mrt_style::style::sele
 /// `getComputedStyle`'s declaration (prelude.js): op 0 the value of the property `name` of element
 /// `id` with pseudo-element argument `pseudo` (`computed_style_pseudo`); op 1 `length`; op 2 the name
 /// at index `name` (`item`); op 10 "1" when element `id` has a style to read (`has_computed_style`);
-/// op 11 its client rectangles (`client_rects`).
+/// op 11 its client rectangles (`client_rects`); op 12 the offset from node `id` of a mouse event at the
+/// client point `name`, "x y" (`offset_coords`), op 13 the same with no flush for the DOM's changes.
 /// Returns 1.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_computed_style(
@@ -4322,6 +4370,11 @@ extern "C" fn mrt_dom_computed_style(
         }
         // an element's client rectangles, four numbers each; "none" when it has no box
         11 if valid(h, id) => h.client_rects(id),
+        // a mouse event's offset from its target; "none" when it has no box, "" when layout cannot tell
+        12 | 13 if valid(h, id) => match name.split_once(' ').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) {
+            Some(client) => h.offset_coords(id, client, op == 12),
+            None => String::new(),
+        },
         // the animation events the flushes reported since the last call
         3 => {
             let changes = std::mem::take(&mut h.animation_events);

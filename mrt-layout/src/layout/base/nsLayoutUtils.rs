@@ -1357,6 +1357,21 @@ impl nsLayoutUtils {
         None
     }
 
+    // Gecko: layout/base/nsLayoutUtils.cpp nsLayoutUtils::TransformPoint, with TransformPoints and
+    // TransformGfxPointFromAncestor: `aPoint`, in `aAncestor`'s coordinates, to `aFrame`'s, which is in
+    // it. None when the transform between them has no inverse (NONINVERTIBLE_TRANSFORM).
+    // ADAPTER: from an ancestor only, which is all its callers here need. Not done: the SVG text case.
+    pub fn TransformPointFromAncestor(aFrame: nsIFrame, aPoint: nsPoint, aAncestor: nsIFrame) -> Option<nsPoint> {
+        let factor = AppUnitsPerCSSPixel() as f32;
+        let (matrix, _) = nsLayoutUtils::GetTransformToAncestor(aFrame, aAncestor);
+        let point = matrix.MaybeInverse()?.ProjectPoint((aPoint.x as f32 / factor, aPoint.y as f32 / factor));
+        if !point.HasPositiveWCoord() {
+            return None;
+        }
+        let (x, y) = point.As2DPoint();
+        Some(nsPoint::new(NSToCoordRoundWithClamp__float(x * factor), NSToCoordRoundWithClamp__float(y * factor)))
+    }
+
     // Gecko: layout/base/nsLayoutUtils.cpp nsLayoutUtils::TransformRect: `aRect`, in `aFromFrame`'s
     // coordinates, to `aToFrame`'s, through their nearest common ancestor. False (and `aRect`
     // unchanged) when they have none or the transform to `aToFrame` has no inverse

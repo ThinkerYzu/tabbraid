@@ -1318,8 +1318,9 @@ static bool DeviceMotionEvent_init(JSContext* cx, unsigned argc, JS::Value* vp) 
 // The rest of UIEvent.webidl and MouseEvent.webidl as Gecko has them (B237): which, layerX/layerY
 // (the page point for a trusted event, 0 for a script's), rangeParent/rangeOffset, pageX/pageY (the
 // client point plus the view's scroll position), x/y, offsetX/offsetY (from the target's padding box
-// when it has a box), mozPressure, mozInputSource, getModifierState. A trusted input event may carry
-// the tab's values of these (setFields' `fixed`), which the getters return instead.
+// as it is now), mozPressure, mozInputSource, getModifierState. A trusted input event may carry
+// the tab's values of these (setFields' `fixed`), which the getters return instead (offsetX and offsetY
+// only where layout has no answer).
 
 // The receiver's `fixed` value of `key`, if it has one.
 static bool FixedValue(JSContext* cx, const JS::CallArgs& args, const char* key, bool* found) {
@@ -1443,68 +1444,56 @@ static bool MouseEvent_getXY(JSContext* cx, unsigned argc, JS::Value* vp) {
   return found || GetMember(cx, args.thisv(), X ? "clientX" : "clientY", args.rval());
 }
 
-// parseFloat(v) || 0
-static bool ParseFloatOrZero(JSContext* cx, JS::HandleValue v, double* d) {
-  *d = 0;
-  JS::RootedString s(cx, JS::ToString(cx, v));
-  if (!s) return false;
-  JS::UniqueChars chars = JS_EncodeStringToUTF8(cx, s);
-  if (!chars) return false;
-  const char* p = chars.get();
-  while (*p && isspace(static_cast<unsigned char>(*p))) p++;
-  char* end;
-  double value = strtod(p, &end);
-  if (end != p && std::isfinite(value) && !(*p == 'i' || *p == 'I' || *p == 'n' || *p == 'N')) *d = value;
-  else if (!strncmp(p, "Infinity", 8) || !strncmp(p, "+Infinity", 9)) *d = INFINITY;
-  else if (!strncmp(p, "-Infinity", 9)) *d = -INFINITY;
-  return true;
-}
-
-// Event::GetOffsetCoords: from the target's padding box, or the page point while the event has no
-// target; 0 for a target that is no connected element, and for a click with no position
+// Event::GetOffsetCoords: from the target's padding box as layout has it now (mrt_layout's
+// GetOffsetCoords), or the page point while the event has no target; 0 for a target without a box and
+// for a click with no position.
+//
+// The tab's value (`fixed`) is right also where the runtime's layout is not the tab's, as in a box only
+// the tab scrolled. It is moved by what layout has moved since the event came (`offsetBaseX` and
+// `offsetBaseY`, bridge.js's keepOffsetBase), and kept where layout cannot tell.
 template <bool X>
 static bool MouseEvent_getOffset(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JSAutoRealm ar(cx, &args.callee());
-  bool found;
-  if (!FixedValue(cx, args, X ? "offsetX" : "offsetY", &found)) return false;
-  if (found) return true;
   JS::RootedObject record(cx, ReceiverRecord(args));
   bool positionless;
   if (!Positionless(cx, record, &positionless)) return false;
-  if (positionless) {
-    args.rval().setInt32(0);
-    return true;
-  }
-  JS::RootedValue target(cx), nodeType(cx), connected(cx);
+  JS::RootedValue target(cx), clientX(cx), clientY(cx);
   if (!GetMember(cx, args.thisv(), "target", &target)) return false;
-  bool element = JS::ToBoolean(target);
-  if (element) {
-    if (!GetMember(cx, target, "nodeType", &nodeType)) return false;
-    element = nodeType.isNumber() && nodeType.toNumber() == 1;
-  }
-  if (element) {
-    if (!GetMember(cx, target, "isConnected", &connected)) return false;
-    element = JS::ToBoolean(connected);
-  }
-  if (target.isNullOrUndefined()) return PagePoint(cx, args, X, args.rval());
-  if (!element) {
-    args.rval().setInt32(0);
-    return true;
-  }
-  JS::RootedObject t(cx, &target.toObject()), global(cx, JS::CurrentGlobalOrNull(cx));
-  JS::RootedValue rect(cx), style(cx), client(cx), edge(cx), border(cx);
-  JS::RootedValueArray<1> styleArgs(cx);
-  styleArgs[0].set(target);
-  if (!JS_CallFunctionName(cx, t, "getBoundingClientRect", JS::HandleValueArray::empty(), &rect) ||
-      !JS_CallFunctionName(cx, global, "getComputedStyle", styleArgs, &style) ||
-      !GetMember(cx, args.thisv(), X ? "clientX" : "clientY", &client) || !GetMember(cx, rect, X ? "left" : "top", &edge) ||
-      !GetMember(cx, style, X ? "borderLeftWidth" : "borderTopWidth", &border)) {
+  if (!positionless && target.isNullOrUndefined()) return PagePoint(cx, args, X, args.rval());
+  args.rval().setInt32(0);
+  uint32_t node = positionless ? 0 : NodeOf(target);
+  if (!node) return true;
+  double x, y;
+  if (!GetMember(cx, args.thisv(), "clientX", &clientX) || !GetMember(cx, args.thisv(), "clientY", &clientY) || !JS::ToNumber(cx, clientX, &x) ||
+      !JS::ToNumber(cx, clientY, &y)) {
     return false;
   }
-  double c, e, b;
-  if (!JS::ToNumber(cx, client, &c) || !JS::ToNumber(cx, edge, &e) || !ParseFloatOrZero(cx, border, &b)) return false;
-  args.rval().setNumber(c - e - b);
+  char point[64];
+  snprintf(point, sizeof point, "%.17g %.17g", x, y);
+  const char* out = nullptr;
+  size_t len = 0;
+  mrt_dom_computed_style(tJs->host, node, 12, "", 0, point, strlen(point), &out, &len);
+  std::string offset(out, len);
+  if (offset == "none") return true;
+  size_t space = offset.find(' ');
+  bool measured = space != std::string::npos, fromTab, hasBase = false;
+  double now = measured ? strtod(offset.c_str() + (X ? 0 : space + 1), nullptr) : X ? x : y;
+  if (!FixedValue(cx, args, X ? "offsetX" : "offsetY", &fromTab)) return false;
+  if (fromTab) {
+    double tab, base = 0;
+    if (!JS::ToNumber(cx, args.rval(), &tab)) return false;
+    if (measured) {
+      if (!FixedValue(cx, args, X ? "offsetBaseX" : "offsetBaseY", &hasBase)) return false;
+      if (hasBase && !JS::ToNumber(cx, args.rval(), &base)) return false;
+    }
+    JS::RootedValue rounded(cx, JS::DoubleValue(base));
+    if (!RoundPoint(cx, record, &rounded)) return false;
+    // (where layout agreed with the tab, its own value has the parts of pixels a rounded one lost)
+    if (!hasBase || now == base) now = tab;
+    else if (std::fabs(rounded.toNumber() - tab) > 0.02) now = tab + now - base;
+  }
+  args.rval().setNumber(now);
   return RoundPoint(cx, record, args.rval());
 }
 

@@ -1123,6 +1123,48 @@ pub fn GetClientRects(aStyleDom: &StyleDom, aElement: NodeId) -> Option<Vec<(f64
     Some(rects)
 }
 
+/// Where a mouse event is from its target's padding box (`GetOffsetCoords`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OffsetCoords {
+    /// The target has no frame, or one that a transform makes flat: Gecko gives 0, 0.
+    NoFrame,
+    /// In Gecko it has a frame in a <foreignObject>, whose content the port does not lay out.
+    Unknown,
+    /// In CSS px.
+    At(f64, f64),
+}
+
+/// The `offsetX` and `offsetY` of a mouse event at `aTarget` whose client point is `aClientX`, `aClientY`.
+/// What is in an <svg> is measured from the outer <svg>'s box, as in Gecko.
+///
+/// Gecko: dom/events/Event.cpp Event::GetOffsetCoords and GetPrimaryFrameOfEventTarget, after the
+/// layout flush.
+pub fn GetOffsetCoords(aStyleDom: &StyleDom, aTarget: NodeId, aClientX: f64, aClientY: f64) -> OffsetCoords {
+    let mut target = aTarget;
+    let mut frame = nsIContent::FromNodeId(target).GetPrimaryFrame();
+    if frame.is_none() && FrameInsideSVG(aStyleDom, aTarget) == SVGFrameKind::None {
+        return OffsetCoords::NoFrame;
+    }
+    while frame.is_none() {
+        target = aStyleDom.tree.dom.flattened_parent(target);
+        if target == NONE {
+            return OffsetCoords::NoFrame;
+        }
+        if aStyleDom.tree.dom.node(target).kind == Kind::Element && aStyleDom.tree.dom.tag(target) == "foreignObject" {
+            return OffsetCoords::Unknown;
+        }
+        frame = nsIContent::FromNodeId(target).GetPrimaryFrame();
+    }
+    let frame = frame.unwrap();
+    let factor = AppUnitsPerCSSPixel() as f32;
+    let point = nsPoint::new(NSToCoordRoundWithClamp__float(aClientX as f32 * factor), NSToCoordRoundWithClamp__float(aClientY as f32 * factor));
+    let Some(point) = nsLayoutUtils::TransformPointFromAncestor(frame, point, GetContainingBlockForClientRect(frame)) else {
+        return OffsetCoords::NoFrame;
+    };
+    let padding = frame.GetPaddingRectRelativeToSelf();
+    OffsetCoords::At(f64::from((point.x - padding.x) as f32 / factor), f64::from((point.y - padding.y) as f32 / factor))
+}
+
 /// GetBoundingClientRect in CSS px as the DOMRect has it: (x, y, width, height).
 pub fn BoundingClientRectInCSSPixels(aFrame: nsIFrame) -> (f64, f64, f64, f64) {
     LayoutRectInCSSPixels(GetBoundingClientRect(aFrame))
