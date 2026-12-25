@@ -20722,11 +20722,10 @@
   // took another meanwhile
   const crossFrameLoads = new WeakMap();
   const frameReplaced = el => { crossFrameLoads.set(el, (crossFrameLoads.get(el) || 0) + 1); };
-  // The frames opened with the driver whose document has not come yet, by its id: it says `commit`
-  // when one has, or `gone`. Such a frame is its element's already when the element had a document of
-  // this runtime (which is still there below it); an element with a document in another runtime
-  // keeps that one meanwhile, and the new frame's id is in pendingFrames.
-  const fetchingFrames = new Set(), pendingFrames = new WeakMap();
+  // Each frame element's frame opened with the driver whose document has not come yet, by the driver's
+  // id: it says `commit` when the document has come, or `gone`. The element keeps the document it has
+  // meanwhile, of this runtime or another (GAPS B599).
+  const pendingFrames = new WeakMap();
   // the browsing context's name each element's frames of other runtimes were opened with
   const remoteFrameNames = new WeakMap();
   // A frame element takes a new document (its srcdoc, a data: URL), or leaves its document: the
@@ -20741,7 +20740,6 @@
     frameReplaced(el);
     const pending = pendingFrames.get(el);
     if (pending !== undefined) closeRemoteFrame(el, pending);
-    if (fetchingFrames.has(crossFrameOf.get(el))) closeRemoteFrame(el);
   }
   // The end of a frame element's frame in another runtime: the one it has, or the pending one `id`.
   // The driver ends that runtime and the frames it opened and drops it from the viewer and runtime
@@ -20750,7 +20748,6 @@
     if (id === undefined) return;
     if (pendingFrames.get(el) === id) pendingFrames.delete(el);
     else crossFrameOf.delete(el);
-    fetchingFrames.delete(id);
     crossFrames.delete(id);
     crossFrameSizes.delete(id);
     if (crossOriginFaces.delete(id)) __mrtWindows(16, el, null);
@@ -20866,8 +20863,7 @@
     crossFrameSizes.set(r.id, [width, height]);
     crossFrameUnblocks.set(r.id, unblock);
     crossFrameAnswers.set(r.id, answered);
-    if (r.fetching) fetchingFrames.add(r.id);
-    if (r.fetching && before) pendingFrames.set(el, r.id);
+    if (r.fetching) pendingFrames.set(el, r.id);
     else showRemoteFrame(el, r.id);
     // its messages are this window's (a frame opened by a same-origin frame's window is that
     // window's child); takeStep, run in the page's window, hands them here
@@ -20905,11 +20901,10 @@
     if (answered) answered();
     // The frame's document came (`commit`), or never will (`gone`): with no content (204, 205) the
     // element keeps what it had, without a load event; after a failure it does not.
-    if (fetchingFrames.has(m.from)) {
-      const el = crossFrames.get(m.from);
-      if (m.kind === "gone" && m.noContent) { closeRemoteFrame(el, m.from); return; }
-      fetchingFrames.delete(m.from);
-      if (pendingFrames.get(el) === m.from) showRemoteFrame(el, m.from);
+    const loading = crossFrames.get(m.from);
+    if (loading && pendingFrames.get(loading) === m.from) {
+      if (m.kind === "gone" && m.noContent) { closeRemoteFrame(loading, m.from); return; }
+      showRemoteFrame(loading, m.from);
     }
     if (m.kind === "commit") return;
     if (m.kind === "load" || m.kind === "gone") {

@@ -313,8 +313,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // and a save refuses a queued open as a runtime task)
     ("bridge.js crossFrameLoads", "rebuild"),
     // (a frame of another runtime still loading holds the window's load: refused by remoteFrameState)
-    // (task 305638b0: the frames whose document has not come hold the load too, so these are empty)
-    ("bridge.js fetchingFrames", "rebuild"),
+    // (task 305638b0: the frames whose document has not come hold the load too, so this is empty)
     ("bridge.js pendingFrames", "rebuild"),
     // (the name for an element's next frame of another runtime: its name attribute's after a restore)
     ("bridge.js remoteFrameNames", "rebuild"),

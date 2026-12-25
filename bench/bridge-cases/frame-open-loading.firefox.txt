@@ -56,70 +56,76 @@ first load no src, then write without open: said 0; loads 1; "written" complete
 first load no src, then open only: said 0; loads 0; no body loading
 first load no src, then stop: said 0; loads 0; "" complete
 first load no src, then nothing: said 0; loads 0; "" complete
-first load own, write while it is fetched: said 0; loads 1; "written" complete
-first load own, open only while it is fetched: said 0; loads 0; no body loading
-first load own, stop while it is fetched: said 0; loads 0; "" complete
-first load site, write while it is fetched: said 0; loads 1; "written" complete
-first load site, open only while it is fetched: said 0; loads 0; no body loading
-first load site, stop while it is fetched: said 0; loads 0; "" complete
-first load other, write while it is fetched: said 0; loads 1; "written" complete
-first load other, open only while it is fetched: said 0; loads 0; no body loading
+first load own, write while it is fetched: kept its document; said 0; loads 1; "written" complete
+first load own, open only while it is fetched: kept its document; said 0; loads 0; no body loading
+first load own, stop while it is fetched: kept its document; said 0; loads 0; "" complete
+first load site, write while it is fetched: kept its document; said 0; loads 1; "written" complete
+first load site, open only while it is fetched: kept its document; said 0; loads 0; no body loading
+first load site, stop while it is fetched: kept its document; said 0; loads 0; "" complete
+first load other, write while it is fetched: kept its document; said 0; loads 1; "written" complete
+first load other, open only while it is fetched: kept its document; said 0; loads 0; no body loading
+first load other, stop while it is fetched: kept its document; said 0; loads 0; "" complete
 lazy, then write: said 1; loads 2; "answer" complete
 src to own, write: said 0; loads 1; "written" complete
-src to own, write while it is fetched: said 0; loads 1; "written" complete
+src to own, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 src to own, stop: said 0; loads 0; "answer" complete
-src to own, stop while it is fetched: said 0; loads 0; "answer" complete
+src to own, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 src to site, write: said 0; loads 1; "written" complete
-src to site, write while it is fetched: said 0; loads 1; "written" complete
+src to site, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 src to site, stop: said 0; loads 0; "answer" complete
-src to site, stop while it is fetched: said 0; loads 0; "answer" complete
+src to site, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 src to other, write: said 0; loads 1; "written" complete
-src to other, write while it is fetched: said 0; loads 1; "written" complete
+src to other, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 src to other, stop: said 0; loads 0; "answer" complete
+src to other, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 location to own, write: said 0; loads 1; "written" complete
-location to own, write while it is fetched: said 0; loads 1; "written" complete
+location to own, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 location to own, stop: said 0; loads 0; "answer" complete
-location to own, stop while it is fetched: said 0; loads 0; "answer" complete
+location to own, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 location to site, write: said 0; loads 1; "written" complete
-location to site, write while it is fetched: said 0; loads 1; "written" complete
+location to site, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 location to site, stop: said 0; loads 0; "answer" complete
-location to site, stop while it is fetched: said 0; loads 0; "answer" complete
+location to site, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 location to other, write: said 0; loads 1; "written" complete
-location to other, write while it is fetched: said 0; loads 1; "written" complete
+location to other, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 location to other, stop: said 0; loads 0; "answer" complete
+location to other, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 replace to own, write: said 0; loads 1; "written" complete
-replace to own, write while it is fetched: said 0; loads 1; "written" complete
+replace to own, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 replace to own, stop: said 0; loads 0; "answer" complete
-replace to own, stop while it is fetched: said 0; loads 0; "answer" complete
+replace to own, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 replace to site, write: said 0; loads 1; "written" complete
-replace to site, write while it is fetched: said 0; loads 1; "written" complete
+replace to site, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 replace to site, stop: said 0; loads 0; "answer" complete
-replace to site, stop while it is fetched: said 0; loads 0; "answer" complete
+replace to site, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 replace to other, write: said 0; loads 1; "written" complete
-replace to other, write while it is fetched: said 0; loads 1; "written" complete
+replace to other, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 replace to other, stop: said 0; loads 0; "answer" complete
+replace to other, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 link to own, write: said 1; "answer" complete
-link to own, write while it is fetched: said 0; loads 1; "written" complete
+link to own, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 link to own, stop: said 1; loads 1; "answer" complete
-link to own, stop while it is fetched: said 0; loads 0; "answer" complete
+link to own, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 link to site, write: said 1; another origin
-link to site, write while it is fetched: said 0; loads 1; "written" complete
+link to site, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 link to site, stop: said 1; loads 1; another origin
-link to site, stop while it is fetched: said 0; loads 0; "answer" complete
+link to site, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 link to other, write: said 1; another origin
-link to other, write while it is fetched: said 0; loads 1; "written" complete
+link to other, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 link to other, stop: said 1; loads 1; another origin
+link to other, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 form to own, write: said 1; loads 1; "answer" complete
-form to own, write while it is fetched: said 0; loads 1; "written" complete
+form to own, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 form to own, stop: said 0; loads 0; "answer" complete
-form to own, stop while it is fetched: said 0; loads 0; "answer" complete
+form to own, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 form to site, write: said 1; loads 1; another origin
-form to site, write while it is fetched: said 0; loads 1; "written" complete
+form to site, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 form to site, stop: said 0; loads 0; "answer" complete
-form to site, stop while it is fetched: said 0; loads 0; "answer" complete
+form to site, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 form to other, write: said 1; loads 1; another origin
-form to other, write while it is fetched: said 0; loads 1; "written" complete
+form to other, write while it is fetched: kept its document; said 0; loads 1; "written" complete
 form to other, stop: said 0; loads 0; "answer" complete
+form to other, stop while it is fetched: kept its document; said 0; loads 0; "answer" complete
 srcdoc, write: said 0; loads 1; "written" complete
 srcdoc, stop: said 0; loads 0; "answer" complete
 blank, write: said 0; loads 1; "written" complete

@@ -3,7 +3,8 @@
      loading another one (GAPS B581). Each case has a frame, one navigation of it, and then something
      done to the document it has meanwhile, in the same task or while the server holds the answer back.
      The log says which documents the frame got (`said`), how many load events its element had, and what
-     the frame shows at the end.
+     the frame shows at the end. While the answer is held back it also says whether contentDocument is
+     still the document the frame had (GAPS B599).
 
      compare_bridge.py runs it with ?to=own, for destinations of this origin only: the runtime's bridge
      tab takes 10 s to give up on each other one. test_mcp.py runs all of it in the viewer, against
@@ -74,12 +75,14 @@
     if (c && e.data.request) c.said++;
   });
   const act = (c, what) => {
-    // (the document it had before: while another site's is fetched, contentDocument is null in the runtime, B599)
-    try { DO[what](c.doc); } catch (e) { c.failed = e.name; }
+    try { DO[what](c.el.contentDocument); } catch (e) { c.failed = e.name; }
   };
-  // (the window of a frame that fetches another site's document already is that document's in the
-  // runtime: its stop() throws)
-  const isRun = (nav, what) => what !== "stop" || !nav.endsWith("other");
+  // ... while the server holds the answer back
+  const actLater = (c, what) => {
+    const kept = c.el.contentDocument === c.doc && c.doc.defaultView === c.el.contentWindow;
+    c.during = `${kept ? "kept its document" : "lost its document"}; `;
+    act(c, what);
+  };
   const shows = el => {
     try {
       const d = el.contentDocument;
@@ -87,7 +90,7 @@
       return `${d.body ? JSON.stringify([...d.querySelectorAll("p")].map(p => p.textContent).join(" ")) : "no body"} ${d.readyState}`;
     } catch (e) { return e.name; }
   };
-  const report = c => log.push(`${c.name}: ${c.failed ? c.failed + "; " : ""}said ${c.said}; ${c.uncounted ? "" : `loads ${c.loads}; `}${shows(c.el)}`);
+  const report = c => log.push(`${c.name}: ${c.during || ""}${c.failed ? c.failed + "; " : ""}said ${c.said}; ${c.uncounted ? "" : `loads ${c.loads}; `}${shows(c.el)}`);
 
   // 1. While the page loads: its load event waits for what still loads. (A frame in the markup, whose load
   // the write ends at once; its answer would hold the page's load event back.)
@@ -105,12 +108,12 @@
     for (const first in FIRST) for (const what in DO) if (what !== "nothing" || !sites.includes(first)) act(add(`first load ${first}, then ${what}`, FIRST[first]), what);
     // 3. ... or while the server holds the answer back
     const held = [];
-    for (const to of sites) for (const what of ["write", "open only", "stop"]) if (isRun(to, what)) held.push([add(`first load ${to}, ${what} while it is fetched`, FIRST[to]), what]);
+    for (const to of sites) for (const what of ["write", "open only", "stop"]) held.push([add(`first load ${to}, ${what} while it is fetched`, FIRST[to]), what]);
     // 4. Not lazy enough to have started
     const lazy = add("lazy, then write", `loading="lazy" style="position: absolute; top: 9000px" src="${slow("own", 0)}"`);
     act(lazy, "write");
     await sleep(500);
-    for (const [c, what] of held) act(c, what);
+    for (const [c, what] of held) actLater(c, what);
     await sleep(1500);
     // (the lazy frame comes into view)
     lazy.el.style.top = "0";
@@ -122,7 +125,7 @@
     cases.length = 0;
     const later = [];
     const both = (nav, start, waits) => {
-      for (const what of ["write", "stop"]) for (const wait of waits) if (!wait || isRun(nav, what))
+      for (const what of ["write", "stop"]) for (const wait of waits)
         later.push({ c: add(`${nav}, ${what}${wait ? " while it is fetched" : ""}`, `src="${slow("own", 0)}"`), start, what, wait });
     };
     for (const nav in NAV) for (const to of sites) both(`${nav} to ${to}`, c => NAV[nav](c, slow(to)), [false, true]);
@@ -139,7 +142,7 @@
       if (!wait) act(c, what);
     }
     await sleep(500);
-    for (const { c, what, wait } of later) if (wait) act(c, what);
+    for (const { c, what, wait } of later) if (wait) actLater(c, what);
     await sleep(2000);
     cases.forEach(report);
 
