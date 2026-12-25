@@ -4779,6 +4779,15 @@ def run(name, url, app=None):
 
         def log_ws(rt, req, reply):
             ok = reply.get("ok") or {}
+            if req.get("call") == "poll":
+                # handshakes that ended after their open returned (B551; ws.rs gives those events the
+                # URL): each a line of its own, `late`, and an outcome as the open's reply would be
+                for events in ok.values():
+                    ended = next((e for e in events if e.get("url")), None)
+                    if ended:
+                        rt.fetches.write(json.dumps({"method": "WEBSOCKET", "url": ended["url"], "events": [ended["type"]], "late": True}) + "\n")
+                        request_outcome(rt, {"op": "ws", "call": "open", "url": ended["url"]}, {"ok": {"events": [ended]}})
+                return
             rt.fetches.write(json.dumps({"method": "WEBSOCKET", "url": req["url"], "events": [e["type"] for e in ok.get("events") or []],
                                          "throws": (ok.get("throws") or {}).get("name"), "err": reply.get("err")}) + "\n")
 
@@ -4819,7 +4828,8 @@ def run(name, url, app=None):
                 if req["op"] == "fetch":
                     log_fetch(rt, req, reply)
                 elif req["op"] == "ws":
-                    # a WebSocket the API process opened over the direct channel (task 8b043)
+                    # a WebSocket the API process opened over the direct channel (task 8b043), or a poll
+                    # that brought the end of its handshake
                     log_ws(rt, req, reply)
                 else:
                     log_image(rt, req, reply)
@@ -4907,6 +4917,8 @@ def run(name, url, app=None):
                     log_ws(rt, req, reply)
                     if isinstance(reply.get("ok"), dict) and reply["ok"].get("id") is not None:
                         rt.ws_ids.add((frames.gen, reply["ok"]["id"]))
+                elif req["op"] == "ws" and req.get("call") == "poll":
+                    log_ws(rt, req, reply)
                 elif req["op"] == "image":
                     log_image(rt, req, reply)
                 return reply

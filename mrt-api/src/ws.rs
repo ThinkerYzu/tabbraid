@@ -38,8 +38,11 @@ use crate::cookie;
 use crate::policy::Doc;
 use crate::store::{Stores, site_of};
 
-/// mini_realsites.py PENDING_MS: `open` waits this long for the connection's first event
-const PENDING: Duration = Duration::from_millis(5000);
+/// `open` waits at most this long for the connection's first event, as the bridge tab's does while
+/// hidden (mini_realsites.py QUICK_MS); the polls bring what comes later. The page's thread waits
+/// with it, where Firefox's constructor returns at once (B551): long enough for a server on this
+/// machine, short enough not to be seen when another one is slow.
+const QUICK: Duration = Duration::from_millis(25);
 /// the longest a poll waits for the network to catch up with the page's clock
 const POLL_WAIT: Duration = Duration::from_millis(250);
 /// how long a reader thread waits for bytes before it looks for the page's sends again
@@ -192,6 +195,11 @@ pub fn handle(req: &Value, net: &Network, sockets: &Mutex<Sockets>, stores: &Mut
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
+            // the cookies of a handshake that these events tell of, before the page can ask for them
+            {
+                let mut stores = stores.lock().unwrap();
+                sockets.lock().unwrap().take_cookies(&mut stores);
+            }
             let mut out = serde_json::Map::new();
             for (id, shared, _, _) in socks {
                 let events = std::mem::take(&mut shared.lock().unwrap().events);
@@ -229,7 +237,7 @@ pub fn handle(req: &Value, net: &Network, sockets: &Mutex<Sockets>, stores: &Mut
 
 impl Sockets {
     /// `open`: the constructor's checks, then the connection's thread started and its first event
-    /// awaited, holding neither lock while it waits
+    /// awaited for up to QUICK, holding neither lock while it waits
     fn open(req: &Value, net: &Network, sockets: &Mutex<Sockets>, stores: &Mutex<Stores>, client: (String, String), owner: Option<&str>) -> Result<Value, String> {
         if crate::origins::restricted() {
             return Ok(throws("SecurityError", SECURITY_ERR));
@@ -287,7 +295,7 @@ impl Sockets {
         let foreign = ancestor || url_site != top_site || site_of_url_str(s("site")) != top_site;
         let store = (url_site.clone(), s("top").to_string(), foreign, ancestor);
         let cookies = if url_site.is_empty() { String::new() } else {
-            stores.lock().unwrap().get(&store.0, &store.1, ancestor).map(|st| cookie::for_request(st, http.as_str(), foreign)).unwrap_or_default()
+            stores.lock().unwrap().get_for_cookies(&store.0, &store.1, ancestor).map(|st| cookie::for_request(st, http.as_str(), foreign)).unwrap_or_default()
         };
         let origin_url = Url::parse(&origin).ok();
         let fetch_site = match &origin_url {
@@ -337,6 +345,7 @@ impl Sockets {
             proxy: net.proxy.clone(),
             tls: net.tls.clone(),
             http_url: http.to_string(),
+            asked: s("url").to_string(),
             shared: shared.clone(),
             t0,
         };
@@ -348,9 +357,8 @@ impl Sockets {
             id
         };
         std::thread::spawn(move || conn.run(rx));
-        // as WS_SCRIPT: the first event, if it comes within PENDING; not for one the admission
-        // holds back, whose events the polls get
-        while t0.elapsed() < PENDING {
+        // the first event, if it comes within QUICK; not for one the admission holds back
+        while t0.elapsed() < QUICK {
             let sh = shared.lock().unwrap();
             if !sh.events.is_empty() || sh.queued {
                 break;
@@ -431,6 +439,8 @@ struct Conn {
     proxy: Option<String>,
     tls: Arc<rustls::ClientConfig>,
     http_url: String,
+    /// the URL as the constructor sent it, which the launcher's log and page diagnostics name
+    asked: String,
     shared: Arc<Mutex<Shared>>,
     t0: Instant,
 }
@@ -460,9 +470,10 @@ impl Conn {
         self.shared.lock().unwrap().events.push(e);
     }
 
-    /// A connection that failed: error, then close 1006, or 1015 when its TLS did (WebSocketImpl::OnStop)
+    /// A connection that failed: error, then close 1006, or 1015 when its TLS did (WebSocketImpl::OnStop).
+    /// The error, as the open event, has the `url`: when a poll brings it, the launcher logs it by that.
     fn fail(&self, code: u16) {
-        self.event(json!({ "type": "error" }));
+        self.event(json!({ "type": "error", "url": self.asked }));
         self.event(json!({ "type": "close", "wasClean": false, "code": code, "reason": "" }));
     }
 
@@ -581,7 +592,7 @@ impl Conn {
             }
         };
         ADMISSION.leave(Some(ticket), &target, Outcome::Connected);
-        self.event(json!({ "type": "open", "protocol": protocol, "extensions": if pmce.is_some() { "permessage-deflate" } else { "" } }));
+        self.event(json!({ "type": "open", "url": self.asked, "protocol": protocol, "extensions": if pmce.is_some() { "permessage-deflate" } else { "" } }));
         let end = self.frames(&mut *stream, buf, &rx, pmce);
         match end {
             End::Clean(code, reason) => self.event(json!({ "type": "close", "wasClean": true, "code": code, "reason": reason })),
@@ -1067,6 +1078,19 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_are_read_only_from_a_partition_that_has_a_store() {
+        // (B551) open must not make a new site's store on the page's time
+        let dir = std::env::temp_dir().join(format!("mrt-ws-store-{:032x}", rand::random::<u128>()));
+        let site = "http://ws-store.test";
+        let mut stores = Stores::default();
+        assert!(stores.get_for_cookies(site, site, false).is_none());
+        stores.open_in(&dir, site, site, false);
+        assert!(stores.get_for_cookies(site, site, false).is_some());
+        assert!(stores.get_for_cookies(site, site, true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn extension_parse() {

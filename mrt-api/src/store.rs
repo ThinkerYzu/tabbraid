@@ -78,6 +78,19 @@ impl Stores {
         Ok(&self.open[&key])
     }
 
+    /// `get`, to read the partition's cookies: None when it has no file yet and the profile has no
+    /// cookies to seed one with. Making the file can take a second on a busy disk, and the caller
+    /// (a WebSocket's open) holds up the page.
+    pub fn get_for_cookies(&mut self, site: &str, top: &str, ancestor: bool) -> Option<&Store> {
+        let base = split_site(site).1;
+        let has = |dir: &str, file: &str| std::env::var_os(dir).is_some_and(|d| PathBuf::from(d).join(file).exists());
+        let file = file_name(&base, top, ancestor);
+        if !self.open.contains_key(&(base, top.to_string(), ancestor)) && !has("API_STORE", &file) && !has("API_PROFILE", "cookies.sqlite") {
+            return None;
+        }
+        self.get(site, top, ancestor).ok()
+    }
+
     /// Open the partition's store in `dir`, which `get` then gives (tests: API_STORE is the
     /// process's environment, shared by tests running at once).
     #[cfg(test)]

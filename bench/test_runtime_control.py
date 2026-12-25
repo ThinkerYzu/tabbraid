@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import selectors
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -3291,6 +3292,31 @@ class Diagnostics(Evaluate):
         self.assertGreaterEqual(records[0]["status"], 400)
         self.assertIn("NetworkError", records[1]["error"])
         self.assertTrue(all(r["frame_id"] == "main" and r["document_id"] == info["frames"][0]["document_id"] for r in records))
+
+    def test_failed_websockets(self):
+        """A WebSocket whose handshake fails is recorded once, whether it ends while the constructor
+        waits for it (a refused port) or after it returned (a server that hangs up later, B551)."""
+        slow = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(slow.close)
+        def hang_up():
+            conn, _ = slow.accept()
+            time.sleep(0.5)
+            conn.close()
+        threading.Thread(target=hang_up, daemon=True).start()
+        urls = ["ws://127.0.0.1:1/refused", f"ws://127.0.0.1:{slow.getsockname()[1]}/late"]
+        info = self.open()
+        seen = self.value(info, """async () => {
+            const seen = [];
+            for (const url of %s) {
+                const ws = new WebSocket(url);
+                ws.onerror = () => seen.push("error");
+                await new Promise(r => ws.onclose = e => { seen.push(e.code); r(); });
+            }
+            return seen.join(); }""" % json.dumps(urls), "sockets")
+        self.assertEqual(seen["value"], "error,1006,error,1006")
+        records = [r for r in self.read_all(info)[0] if r["kind"] == "request_failed"]
+        self.assertEqual([(r["resource"], r["url"], r["error"]) for r in records],
+                         [("websocket", url, "the connection failed") for url in urls], records)
 
     def test_paging_bounds_and_lost_records(self):
         info = self.open()

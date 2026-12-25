@@ -432,7 +432,8 @@ fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &
 /// call made for an older bridge generation answers `bridgeNew`. The handshake cookies already
 /// answered are stored first, as for any request. An open's report carries what the launcher logs
 /// for it and turns into page diagnostics: the URL, the first events' types, a constructor's
-/// exception, an error.
+/// exception, an error. A poll has a report when it brings the end of a handshake that `open` did
+/// not wait for: the events that name their URL, by connection.
 fn websocket(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, net: &ws::Network, token: &str) -> (Value, Value) {
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return (Value::Null, json!({"bridgeNew": scope["gen"]}));
@@ -458,10 +459,22 @@ fn websocket(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mu
         }
         Err(error) => json!({"err": error, "gen": scope["gen"]}),
     };
+    let ok = &reply["ok"];
+    if req["call"] == "poll" {
+        let ended: serde_json::Map<String, Value> = ok.as_object().into_iter().flatten()
+            .filter_map(|(id, events)| {
+                let e = events.as_array()?.iter().find(|e| e["url"].is_string())?;
+                Some((id.clone(), json!([{"type": e["type"], "url": e["url"]}])))
+            })
+            .collect();
+        if ended.is_empty() {
+            return (Value::Null, reply);
+        }
+        return (json!({"request": {"op": "ws", "call": "poll", "t": req["t"]}, "reply": {"ok": ended}}), reply);
+    }
     if req["call"] != "open" {
         return (Value::Null, reply);
     }
-    let ok = &reply["ok"];
     let events: Vec<Value> = ok["events"].as_array().into_iter().flatten().map(|e| json!({"type": e["type"]})).collect();
     let mut outcome = json!({"ok": {"url": ok["url"], "id": ok["id"], "events": events, "throws": ok["throws"]}});
     if !reply["err"].is_null() {
@@ -1109,7 +1122,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A WebSocket server for the tests: `/slow` answers its 101 after 1.5 s, `/fail` with a 404;
+    /// A WebSocket server for the tests: `/slow` answers its 101 after 1.5 s, `/fail` with a 404,
+    /// `/slow-fail` with one after 0.3 s;
     /// each 101 sets the cookie `ws=1`. The close code of each close frame a client sends goes to
     /// the receiver, as (path, code).
     fn ws_server() -> (u16, std::sync::mpsc::Receiver<(String, u16)>) {
@@ -1130,7 +1144,10 @@ mod tests {
                     let head = String::from_utf8_lossy(&head).into_owned();
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                     let key = head.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap_or("").trim().to_string();
-                    if path == "/fail" {
+                    if path == "/slow-fail" {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    if path.ends_with("fail") {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         return;
                     }
@@ -1191,24 +1208,38 @@ mod tests {
         let (port, closes) = ws_server();
         let open = |path: &str| json!({"op": "ws", "call": "open", "url": format!("ws://127.0.0.1:{port}{path}"), "origin": site, "gen": 2});
 
-        // a handshake the server holds for 1.5 s, on one connection; on another of the same
-        // document, document.cookie and a poll answer meanwhile
+        // the polls of a connection until one brings events: its report and the events
+        let polled = |client: &mut (UnixStream, BufReader<UnixStream>), id: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (report, reply) = ask(client, json!({"op": "ws", "call": "poll", "ids": [id], "ages": [0]}));
+                let events = reply["ok"][id.to_string()].clone();
+                if events.as_array().is_some_and(|e| !e.is_empty()) {
+                    return (report, events);
+                }
+                assert!(report.is_null(), "{report}");
+                assert!(Instant::now() < deadline, "no event of connection {id}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // a handshake the server holds for 1.5 s: open returns without it (B551), and
+        // document.cookie and a poll answer meanwhile; a poll brings its open event, with a report
         let mut first = connect(site);
         let mut second = connect(site);
-        let held = std::thread::scope(|s| {
-            let held = s.spawn(|| ask(&mut first, open("/slow")));
-            std::thread::sleep(Duration::from_millis(200));
-            let t = Instant::now();
-            assert_eq!(ask(&mut second, json!({"op": "cookie", "url": "http://127.0.0.1/"})).1, json!({"ok": "", "gen": 2}));
-            assert_eq!(ask(&mut second, json!({"op": "ws", "call": "poll", "ids": [1], "ages": [0]})).1["gen"], 2);
-            assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
-            held.join().unwrap()
-        });
-        let (report, reply) = held;
+        let t = Instant::now();
+        let (report, reply) = ask(&mut first, open("/slow"));
         let id = reply["ok"]["id"].as_u64().unwrap();
-        assert_eq!(reply["ok"]["events"][0]["type"], "open", "{reply}");
+        assert_eq!(reply["ok"]["events"], json!([]), "{reply}");
         assert_eq!(report["request"]["call"], "open");
-        assert_eq!(report["reply"]["ok"]["events"], json!([{"type": "open"}]));
+        assert_eq!(report["reply"]["ok"]["events"], json!([]));
+        assert_eq!(ask(&mut second, json!({"op": "cookie", "url": "http://127.0.0.1/"})).1, json!({"ok": "", "gen": 2}));
+        assert_eq!(ask(&mut second, json!({"op": "ws", "call": "poll", "ids": [id], "ages": [0]})), (Value::Null, json!({"ok": {id.to_string(): []}, "gen": 2})));
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        let (report, events) = polled(&mut first, id);
+        assert_eq!(events[0]["type"], "open", "{events}");
+        assert_eq!(report["request"]["call"], "poll");
+        assert_eq!(report["reply"]["ok"], json!({id.to_string(): [{"type": "open", "url": format!("ws://127.0.0.1:{port}/slow")}]}));
         // the handshake's cookie, in the page's jar for document.cookie on any route
         assert_eq!(ask(&mut second, json!({"op": "cookie", "url": "http://127.0.0.1/"})).1["ok"], "ws=1");
         assert_eq!(sync_api::call(&json!({"op": "cookie", "url": "http://127.0.0.1/", "site": site, "top": site}), &stores, &SyncState::default()).unwrap().unwrap(), "ws=1");
@@ -1233,11 +1264,31 @@ mod tests {
         };
         assert_eq!(events[0]["type"], "close");
         assert_eq!(events[0]["code"], 1001);
-        // a refused handshake: error, then close 1006, in the open's reply and its report
-        let (report, reply) = ask(&mut second, open("/fail"));
-        let types: Vec<&str> = reply["ok"]["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
-        assert_eq!(types, ["error", "close"]);
-        assert_eq!(report["reply"]["ok"]["events"], json!([{"type": "error"}, {"type": "close"}]));
+        // a refused handshake: error, then close 1006, in the open's reply or a poll's, and in the
+        // report of the one that has it
+        for path in ["/fail", "/slow-fail"] {
+            let (mut report, reply) = ask(&mut second, open(path));
+            let id = reply["ok"]["id"].as_u64().unwrap();
+            let mut events = reply["ok"]["events"].as_array().unwrap().clone();
+            if path == "/slow-fail" {
+                assert!(events.is_empty(), "{reply}");
+            }
+            if events.is_empty() {
+                let (late, first) = polled(&mut second, id);
+                assert_eq!(late["reply"]["ok"], json!({id.to_string(): [{"type": "error", "url": format!("ws://127.0.0.1:{port}{path}")}]}));
+                (report, events) = (Value::Null, first.as_array().unwrap().clone());
+            }
+            // (the close is pushed just after the error: it may come with the next poll)
+            if events.len() == 1 {
+                events.extend(polled(&mut second, id).1.as_array().unwrap().clone());
+            }
+            let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+            assert_eq!(types, ["error", "close"]);
+            assert_eq!(events[1]["code"], 1006);
+            if !report.is_null() {
+                assert_eq!(report["reply"]["ok"]["events"][0], json!({"type": "error"}));
+            }
+        }
         // a closed window's connections, on either route (task a02c9): another partition's release
         // does not reach them; their own channel's, or the launcher's, closes them as going away
         let mut third = connect(site);
