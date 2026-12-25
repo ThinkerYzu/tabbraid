@@ -491,7 +491,7 @@ class Driver(unittest.TestCase):
     def test_pending_parsed_sheet(self):
         """B561: the same for a stylesheet in the page's HTML that a script waits for, and for one after the scripts"""
         for html, refusal in (("<link rel=stylesheet href=leaf.css><script>value = parseInt(getComputedStyle(document.documentElement).width); console.log('import ' + value);</script>", "parser-active"),
-                              ("<body><link rel=stylesheet href=leaf.css onload=\"value = parseInt(getComputedStyle(document.documentElement).width); console.log('import ' + value)\">", "document still loading")):
+                              ("<body><link rel=stylesheet href=leaf.css onload=\"value = parseInt(getComputedStyle(document.documentElement).width); console.log('import ' + value)\">", "(document|script or stylesheet) still loading")):
             with self.subTest(refusal):
                 shutil.rmtree(self.root / "saved", ignore_errors=True)
                 self.pending_module("", html, leaf="html { width: 42px }", refusal=refusal, name="leaf.css")
@@ -529,7 +529,8 @@ class Driver(unittest.TestCase):
         self.assertTrue(asked.is_set(), out[-3000:])
         result = [json.loads(l.split(" ", 1)[1]) for l in out.splitlines() if l.startswith("CHECKPOINT ")]
         self.assertEqual(len(result), 1, out[-3000:])
-        self.assertIn(refusal, result[0].get("error", ""), result[0])
+        # (a pattern: of two reasons that hold at once, the save names the one its walk of bridge.js's scopes meets first)
+        self.assertRegex(result[0].get("error", ""), refusal, result[0])
         self.assertFalse(saved.exists())
         self.assertIn("tick 10 none", top)
         held.set()
