@@ -83,7 +83,8 @@ mod linux {
          <select id='pick'><option>one</option><option>two</option><option>three</option></select></form>\
          <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'><output id='out'>first</output>\
          <form id='shop' onsubmit='return false'><input type='range' id='range' name='r'>\
-         <input type='image' id='image' src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' style='width: 30px; height: 20px'><input type='file' id='file'></form></body></html>";
+         <input type='image' id='image' src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' style='width: 30px; height: 20px'><input type='file' id='file'></form>\
+         <button id='button'></button><p id='pop' popover='manual'></p></body></html>";
     const QUERIES: &str = include_str!("checkpoint/queries.js");
     /// The queries fixture's document: a list of three items with an attribute.
     const QUERIES_HTML: &str = "<!doctype html><body><ul id='list' title='the list'><li id='a'>alpha</li><li id='b'>beta</li>\
@@ -1783,6 +1784,9 @@ mod linux {
                 if (file.files !== lists.files) fail("a restored FileList set");
                 // (setting files makes a new webkitEntries, as in Firefox)
                 lists.entries = file.webkitEntries;
+                const button = document.getElementById("button"), pop = document.getElementById("pop");
+                if (button.popoverTargetElement !== pop || button.commandForElement !== output) fail("button targets");
+                if (pop.togglePopover() !== false || pop.togglePopover() !== true) fail("open popover");
                 if (output.value !== "now" || output.defaultValue !== "first") fail("output value " + output.value + " " + output.defaultValue);
                 if (select.selectedIndex !== 2 || select.value !== "three" || lists.options.selectedIndex !== 2 ||
                     document.querySelector("option:checked").textContent !== "three") fail("selectedness");

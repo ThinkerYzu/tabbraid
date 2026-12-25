@@ -4619,12 +4619,26 @@ static void EventAttrChanged(JSContext* cx, uint32_t self, const std::string& ns
   if (!CallMrtHook(cx, "eventAttrChanged", args, &rval)) JS_ClearPendingException(cx);
 }
 
+// The popovertarget attribute was set, also to the value it had, or removed: an element set as
+// popoverTargetElement is forgotten (nsGenericHTMLElement::AfterSetAttr and OnAttrSetButNotChanged).
+static void PopoverTargetChanged(uint32_t aElement) {
+  JSContext* cx = tJs->cx;
+  JS::RootedValueArray<1> args(cx);
+  JS::RootedValue rval(cx);
+  if (Wrap(cx, aElement, args[0])) {
+    JSAutoRealm realm(cx, &args[0].toObject());
+    if (CallMrtHook(cx, "popoverTargetChanged", args, &rval)) return;
+  }
+  JS_ClearPendingException(cx);
+}
+
 // The hooks of a change of an attribute in no namespace: the frame's, image's and media element's loads.
 // `aSameValue`: it was set to the value it had.
 static void AttrChangedHooks(uint32_t self, const std::string& name, bool aSameValue) {
   if ((name == "src" || name == "srcdoc" || name == "name" || name == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, name);
   if (name == "src") ImageSrcChanged(self, aSameValue);
   if (name == "src") MediaSrcChanged(self);
+  if (name == "popovertarget") PopoverTargetChanged(self);
 }
 
 // HTML's input type change steps (Gecko's HTMLInputElement::HandleTypeChange, from AfterSetAttr) for a
@@ -5224,6 +5238,7 @@ static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   if (old) EnqueueAttributeChanged(self, ns, local, std::move(old), std::nullopt);
   typeChange.Finish(cx);
   if (old && ns.empty() && local == "src") ImageSrcChanged(self, false);
+  if (old && ns.empty() && local == "popovertarget") PopoverTargetChanged(self);
   // (a removed srcdoc loads the frame's src: HTMLIFrameElement::AfterMaybeChangeAttr's LoadSrc)
   if (old && ns.empty() && (local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
   if (old) EventAttrChanged(cx, self, ns, local, std::nullopt);

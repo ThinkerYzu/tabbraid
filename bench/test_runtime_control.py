@@ -2706,6 +2706,47 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             self.assertEqual(body, b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\nContent-Type: a/b\r\n\r\n' +
                              bytes((i * 7 >> (i & 3)) & 255 for i in range(200000)) + b"\r\n--" + boundary + b"--\r\n")
 
+    def test_button_commands(self):
+        """A driver's and the owner's click on a button with commandfor or popovertarget act once. The
+        owner's gives showPicker() the user activation it needs, which the call consumes (task 0c418)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', `<button id="open" commandfor="d" command="show-modal">open</button><dialog id="d">text</dialog>
+                <button id="shut" commandfor="d" command="close" value="v">close</button>
+                <button id="pop" popovertarget="p">popover</button><p id="p" popover="manual">text</p>
+                <button id="pick">pick</button><input type="date" id="date"><select id="gone" style="display: none"></select><select id="list"><option>a</option></select>`);
+            window.seen = [];
+            document.getElementById('d').addEventListener('command', e => seen.push(e.command + ' ' + e.source.id + ' ' + e.isTrusted));
+            document.getElementById('pick').addEventListener('click', () => {
+                for (const id of ['gone', 'list', 'date']) try { document.getElementById(id).showPicker(); seen.push(id + ' shown'); } catch (e) { seen.push(id + ' ' + e.name); }
+            });
+            window.state = () => {
+                const p = document.getElementById('p'), d = document.getElementById('d'), open = !p.togglePopover();
+                p.togglePopover();
+                return [seen.splice(0).join(), d.open, d.returnValue, open];
+            };
+        }""", "page")
+        def step(name, act, target, expected):
+            act(name, target)
+            for i in range(50):
+                shown = self.value(info, "() => state()", f"state-{name}-{target}-{i}")["value"]
+                if shown[0] == expected[0] and shown[1:] == expected[1:]:
+                    return
+                if shown[0]:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(shown, expected, f"{name} {target}")
+        driver = lambda name, target: self.done(info, "page.click", f"{name}-{target}", target={"selector": "#" + target})
+        owner = lambda name, target: self.click_element(target)
+        for name, act, popover in [("driver", driver, True), ("owner", owner, False)]:
+            value = "" if name == "driver" else "v"
+            step(name, act, "open", ["show-modal open true", True, value, not popover])
+            step(name, act, "shut", ["close shut true", False, "v", not popover])
+            step(name, act, "pop", ["", False, "v", popover])
+            # (a driver's click gives no user activation)
+            picked = "gone NotAllowedError,list NotAllowedError" if name == "driver" else "gone NotSupportedError,list shown"
+            step(name, act, "pick", [picked + ",date NotAllowedError", False, "v", popover])
+
     def test_click_submits_once(self):
         """form.submit() in a click's listener is dropped when the click submits the form too, and made
         when the listener cancels the click: a driver's click, the owner's, and Enter (task 6dd07)."""

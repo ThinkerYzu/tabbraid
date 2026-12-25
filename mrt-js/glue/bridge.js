@@ -127,7 +127,8 @@
   // key, "<interface>.<label>" ("HTMLElement.get tabIndex", "HTMLElement.showPopover").
   const LAZY_HTML_MEMBERS = 0, LAZY_HTML_NUMBERS = 1, LAZY_TABLES = 2, LAZY_HTML_TEXT = 3, LAZY_TEXTAREA = 4, LAZY_SELECTION = 5,
     LAZY_INPUT = 6, LAZY_OPTIONS = 7, LAZY_VALIDATION = 8, LAZY_FORM = 9, LAZY_LABELS = 10, LAZY_SUBMIT = 11,
-    LAZY_IMAGES = 12, LAZY_MEDIA = 13, LAZY_MISC = 14, LAZY_CANVAS = 15;
+    LAZY_IMAGES = 12, LAZY_MEDIA = 13, LAZY_MISC = 14, LAZY_CANVAS = 15,
+    LAZY_BUTTONS = 16, LAZY_AUTOCOMPLETE = 17;
   // (what a piece registers its implementations with: an attribute's getter and setter, an operation)
   const lazyDef = (iface, name, get, set) => {
     lazyImpls[iface + ".get " + name] = get;
@@ -3317,7 +3318,8 @@
   // "html-members"); a string on the others
   const TYPE_ENUMS = {
     HTMLInputElement: ["enum", "type", "button checkbox color date datetime-local email file hidden image month number password radio range reset search submit tel text time url week", "text"],
-    HTMLButtonElement: ["enum", "type", "submit reset button", "submit"],
+    // (HTMLButtonElement::ResolveAutoState: "button" for one with a command or commandfor)
+    HTMLButtonElement: ["enum", "type", "submit reset button", "submit", "submit", "command commandfor", "button"],
   };
   const FIXED_TYPES = { HTMLTextAreaElement: "textarea", HTMLOutputElement: "output", HTMLFieldSetElement: "fieldset" };
   if (!isWorker) for (const [prop, attr] of objectEntries(STRING_ATTRS)) {
@@ -3554,6 +3556,20 @@
     nativeReflect(HE, "enterKeyHint", ["enum", "enterkeyhint", "enter done go next previous search send", ""]);
     L(HE, "autocapitalize", "accessor");
     L(HE, "popover", "accessor");
+    // The buttons' popover and command members (PopoverInvokerElement, HTMLButtonElement), over the
+    // piece "forms-buttons"
+    for (const name of ["HTMLInputElement", "HTMLButtonElement"]) onHTMLInterface(name, ({ prototype: proto }) => {
+      lazyMember(proto, "popoverTargetElement", "accessor", 0, LAZY_BUTTONS);
+      nativeReflect(proto, "popoverTargetAction", ["enum", "popovertargetaction", "toggle show hide", "", "toggle"]);
+      if (name === "HTMLInputElement") return;
+      lazyMember(proto, "commandForElement", "accessor", 0, LAZY_BUTTONS);
+      lazyMember(proto, "command", "accessor", 0, LAZY_BUTTONS);
+    });
+    // autocomplete and showPicker, over the piece "forms-autocomplete"
+    for (const name of ["HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement"]) onHTMLInterface(name, ({ prototype: proto }) => {
+      lazyMember(proto, "autocomplete", "accessor", 0, LAZY_AUTOCOMPLETE);
+      if (name !== "HTMLTextAreaElement") lazyMember(proto, "showPicker", "method", 0, LAZY_AUTOCOMPLETE);
+    });
     // (the JS members made a WeakSet here and a WeakMap below, which put the engine's lazily resolved
     // classes on a frame's global at these places: kept for the key order the fixture pins)
     void WeakSet;
@@ -3669,18 +3685,17 @@
         return { off: "none", none: "none", on: "sentences", sentences: "sentences", words: "words", characters: "characters" }[v.toLowerCase()] ?? "sentences";
       }, function (v) { writeAttribute(this, "autocapitalize", String(v)); });
       enumAttr("popover", "popover", { "": "auto", auto: "auto", manual: "manual", hint: "hint" }, null, true);
-      const openPopovers = new WeakSet();
       // (HTMLElement::CheckPopoverValidity: a popover attribute, then a connected element)
       const popoverCheck = (el, name) => {
         if (!hasAttribute(el, "popover")) throw notSupported(`HTMLElement.${name}: Element is not a popover`);
         if (!el.isConnected) throw new DOMException(`HTMLElement.${name}: Element is not connected`, "InvalidStateError");
       };
-      defM("HTMLElement", "showPopover", function () { popoverCheck(this, "showPopover"); openPopovers.add(this); }, 0);
-      defM("HTMLElement", "hidePopover", function () { popoverCheck(this, "hidePopover"); openPopovers.delete(this); }, 0);
+      defM("HTMLElement", "showPopover", function () { popoverCheck(this, "showPopover"); setPopoverOpen(this, true); }, 0);
+      defM("HTMLElement", "hidePopover", function () { popoverCheck(this, "hidePopover"); setPopoverOpen(this, false); }, 0);
       defM("HTMLElement", "togglePopover", function (force) {
         popoverCheck(this, "togglePopover");
         const open = force === undefined ? !openPopovers.has(this) : !!(typeof force === "object" && force !== null ? force.force ?? !openPopovers.has(this) : force);
-        if (open) openPopovers.add(this); else openPopovers.delete(this);
+        setPopoverOpen(this, open);
         return open;
       }, 0);
       // HTMLDialogElement (Gecko's HTMLDialogElement::Show, ShowModal, Close, RequestClose): open is
@@ -3891,6 +3906,174 @@
       // @END html-members
     };
   }
+  // ---- buttons for a popover or a command (GAPS B522) ----
+  //
+  // The element set as a button's popoverTargetElement or commandForElement (Gecko's explicitly set
+  // attr-element), which counts instead of the id in the attribute. Setting or removing the
+  // popovertarget attribute forgets it; as in Firefox 162, nothing but null does so for commandfor.
+  const popoverTargets = share("popoverTargets", () => new WeakMap()), commandTargets = share("commandTargets", () => new WeakMap());
+  global.__mrt.popoverTargetChanged = button => { popoverTargets.delete(button); };
+  // The popovers that are open. Only this is known of them: they are not shown (html.css hides them),
+  // and no beforetoggle or toggle event is fired.
+  const openPopovers = share("openPopovers", () => new WeakSet());
+  // (the reflector is kept with its state: a collected one would take the entry with it)
+  const setPopoverOpen = (popover, open) => {
+    if (!open) { openPopovers.delete(popover); return; }
+    openPopovers.add(popover);
+    formControlNative(5, popover);
+  };
+  if (!isWorker) lazyPieces[LAZY_BUTTONS] = () => {
+    // @PIECE forms-buttons
+    const rootOf = node => reflectApply(nodeGetRootNode, node, []);
+    // Element::HasSharedRoot: whether `el` is in the tree of `button` or of a host around it
+    const sharesRoot = (button, el) => {
+      const wanted = rootOf(el);
+      for (let root = rootOf(button); root; root = root.nodeType === 11 && root.host ? rootOf(root.host) : null) if (root === wanted) return true;
+      return false;
+    };
+    // Element::GetAttrAssociatedElementInternal: the element that was set, if it is in reach, else the
+    // first one with the attribute's id in the button's own tree
+    const associated = (button, attr, table) => {
+      const set = table.get(button);
+      if (set !== undefined) return sharesRoot(button, set) ? set : null;
+      const id = readAttribute(button, attr);
+      if (!id) return null;
+      const root = rootOf(button);
+      if (root.nodeType !== 1) return root.getElementById(id);
+      if (readAttribute(root, "id") === id) return root;
+      return arrayFrom(reflectApply(elementQueryAll, root, ["[id]"])).find(el => readAttribute(el, "id") === id) || null;
+    };
+    const associate = (button, attr, table, el, what) => {
+      if (el === null || el === undefined) {
+        table.delete(button);
+        deleteAttribute(button, attr);
+        return;
+      }
+      if (typeof el !== "object" && typeof el !== "function") throw new TypeError(`${what} setter: Value being assigned is not an object.`);
+      if (!implementsInterface(el, "Element")) throw new TypeError(`${what} setter: Value being assigned does not implement interface Element.`);
+      // (the attribute first: its change forgets the element set before)
+      writeAttribute(button, attr, "");
+      table.set(button, el);
+      formControlNative(5, button);
+    };
+    for (const [prop, attr, table, ifaces] of [["popoverTargetElement", "popovertarget", popoverTargets, ["HTMLInputElement", "HTMLButtonElement"]],
+      ["commandForElement", "commandfor", commandTargets, ["HTMLButtonElement"]]]) {
+      for (const iface of ifaces) lazyDef(iface, prop, function () { return associated(this, attr, table); },
+        function (v) { associate(this, attr, table, v, `${iface}.${prop}`); });
+    }
+    // HTMLButtonElement::GetCommand: a known command in lower case, a custom one ("--x") as it is, else
+    // "". (open and toggle, for <details>, are off by dom.element.commandfor.on_details.enabled.)
+    const POPOVER_COMMANDS = ["show-popover", "hide-popover", "toggle-popover"], DIALOG_COMMANDS = ["show-modal", "close", "request-close"];
+    const commandOf = button => {
+      const v = readAttribute(button, "command") || "", known = v.toLowerCase();
+      return POPOVER_COMMANDS.includes(known) || DIALOG_COMMANDS.includes(known) ? known : v.startsWith("--") ? v : "";
+    };
+    lazyDef("HTMLButtonElement", "command", function () { return commandOf(this); }, function (v) { writeAttribute(this, "command", `${v}`); });
+    // what a click calls of a popover or dialog; what it refuses with an exception is ignored
+    const call = (el, member, args = []) => {
+      try { reflectApply(global.__mrt.pieceMember(LAZY_HTML_MEMBERS, member), el, args); } catch (e) { /* IgnoreErrors() */ }
+    };
+    // Shows or hides `popover` unless it is so already. `action`: show, hide or toggle
+    const changePopover = (popover, action) => {
+      const open = openPopovers.has(popover);
+      if (open && action !== "show") call(popover, "HTMLElement.hidePopover");
+      else if (!open && action !== "hide") call(popover, "HTMLElement.showPopover");
+    };
+    // HTMLButtonElement::ActivationBehavior from its step 4
+    lazyImpls.activate = function (clicked) {
+      const isButton = this.localName === "button", target = isButton ? associated(this, "commandfor", commandTargets) : null;
+      if (target) {
+        const command = commandOf(this), isDialog = isHTMLTag(target, "dialog");
+        if (command === "") return;
+        const custom = command.startsWith("--");
+        if (!custom && !(isHTMLElement(target) && (isDialog || POPOVER_COMMANDS.includes(command)))) return;
+        const event = trustEvent(new eventInterfaces.CommandEvent("command", { command, source: this, cancelable: true }));
+        reflectApply(ownDispatch, target, [event]);
+        if (event.defaultPrevented || custom || !target.isConnected) return;
+        if (POPOVER_COMMANDS.includes(command)) {
+          if (hasAttribute(target, "popover")) changePopover(target, command.slice(0, -"-popover".length));
+        } else if (command === "show-modal") {
+          if (!hasAttribute(target, "open")) call(target, "HTMLDialogElement.showModal");
+        } else {
+          const value = readAttribute(this, "value");
+          call(target, command === "close" ? "HTMLDialogElement.close" : "HTMLDialogElement.requestClose", value === null ? [] : [value]);
+        }
+        return;
+      }
+      // nsGenericHTMLFormControlElementWithState::HandlePopoverTargetAction
+      const popover = associated(this, "popovertarget", popoverTargets);
+      if (!popover || !isHTMLElement(popover) || !hasAttribute(popover, "popover")) return;
+      const within = (node, root) => {
+        for (let n = node; n; n = n.parentNode || n.host) if (n === root) return true;
+        return false;
+      };
+      // (a click in a popover that is inside its button)
+      if (within(clicked, popover) && within(popover, this)) return;
+      const action = (readAttribute(this, "popovertargetaction") || "").toLowerCase();
+      changePopover(popover, action === "show" || action === "hide" ? action : "toggle");
+    };
+    // @END forms-buttons
+  };
+  if (!isWorker) lazyPieces[LAZY_AUTOCOMPLETE] = () => {
+    // @PIECE forms-autocomplete
+    // The field names of Gecko's AutocompleteFieldList.h that a page can read back: those of
+    // AUTOCOMPLETE_UNSUPPORTED_FIELD_NAME (cc-csc, one-time-code, bday, ...) count as invalid
+    const FIELDS = new Set(["name", "given-name", "additional-name", "family-name", "username", "new-password", "current-password", "organization",
+      "street-address", "address-line1", "address-line2", "address-line3", "address-level3", "address-level2", "address-level1", "country", "country-name",
+      "postal-code", "cc-name", "cc-number", "cc-exp", "cc-exp-month", "cc-exp-year"]);
+    const CONTACT_FIELDS = new Set(["tel", "tel-country-code", "tel-national", "tel-area-code", "tel-local", "tel-local-prefix", "tel-local-suffix", "email"]);
+    const asciiLower = s => s.replace(/[A-Z]/g, c => c.toLowerCase());
+    // nsContentUtils::SerializeAutocompleteAttribute: the attribute's tokens in lower case, or "" when
+    // they are not [section-*] [shipping | billing] [home | work | mobile] field [webauthn], where only a
+    // contact field takes home, work or mobile, and on and off stand alone
+    const autocompleteOf = el => {
+      const tokens = asciiLower(readAttribute(el, "autocomplete") || "").split(/[\t\n\f\r ]+/).filter(t => t !== "");
+      const rest = tokens.slice();
+      let field = rest.pop();
+      if (field === undefined) return "";
+      if (field === "webauthn") {
+        if (rest.length === 0) return field;
+        field = rest.pop();
+        if (field === "on" || field === "off") return "";
+      }
+      if (field === "on" || field === "off") return rest.length === 0 ? field : "";
+      if (CONTACT_FIELDS.has(field)) {
+        if (["home", "work", "mobile"].includes(rest[rest.length - 1])) rest.pop();
+      } else if (!FIELDS.has(field)) return "";
+      if (["shipping", "billing"].includes(rest[rest.length - 1])) rest.pop();
+      if (rest.length > 0 && rest[rest.length - 1].startsWith("section-")) rest.pop();
+      return rest.length === 0 ? tokens.join(" ") : "";
+    };
+    // HTMLInputElement::DoesAutocompleteApply: not these types
+    const NO_AUTOCOMPLETE = new Set(["submit", "image", "reset", "button", "checkbox", "radio", "file"]);
+    for (const iface of ["HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement"]) {
+      lazyDef(iface, "autocomplete", function () { return this.localName === "input" && NO_AUTOCOMPLETE.has(typeOf(this)) ? "" : autocompleteOf(this); },
+        function (v) { writeAttribute(this, "autocomplete", `${v}`); });
+    }
+    // showPicker(): the checks of HTMLInputElement::ShowPicker and HTMLSelectElement::ShowPicker, and the
+    // user activation they consume. The runtime has no picker to show.
+    const refuse = (iface, message, name) => new DOMException(`${iface}.showPicker: ${message}`, name);
+    const sameOriginWithTop = () => { try { return global.top.location.origin === global.location.origin && global.origin !== "null"; } catch (e) { return false; } };
+    const checkPicker = (iface, inert, anyOrigin) => {
+      if (inert) throw refuse(iface, inert, "InvalidStateError");
+      if (!anyOrigin && !sameOriginWithTop()) throw refuse(iface, "Call was blocked because the current origin isn't same-origin with top.", "SecurityError");
+      // (not navigation.input: the second call in one click is refused, the first one consumed it)
+      if (!(clockNow() - navigation.activatedAt < 5000)) throw refuse(iface, "Call was blocked due to lack of user activation.", "NotAllowedError");
+    };
+    // HTMLInputElement::DoesReadOnlyApply: not these types
+    const NO_READONLY = new Set(["hidden", "submit", "image", "reset", "button", "checkbox", "radio", "file", "range", "color"]);
+    lazyDefM("HTMLInputElement", "showPicker", function () {
+      const type = typeOf(this), inert = isDisabledControl(this) || (hasAttribute(this, "readonly") && !NO_READONLY.has(type));
+      checkPicker("HTMLInputElement", inert && "This input is either disabled or readonly.", type === "file" || type === "color");
+      navigation.activatedAt = -Infinity;
+    });
+    lazyDefM("HTMLSelectElement", "showPicker", function () {
+      checkPicker("HTMLSelectElement", isDisabledControl(this) && "This select is disabled.", false);
+      if (!this.isConnected || !hasFrame(this)) throw refuse("HTMLSelectElement", "This select isn't being rendered.", "NotSupportedError");
+      navigation.activatedAt = -Infinity;
+    });
+    // @END forms-autocomplete
+  };
   // Setting a script's async clears its force-async (HTMLScriptElement::SetAsync): inserted without
   // the attribute, it then runs in insertion order with the others like it (insertedScript). The
   // getter still reads the attribute only, not force-async.
@@ -6730,9 +6913,9 @@
   for (const name of ["UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "MessageEvent", "CloseEvent",
     "ErrorEvent", "PopStateEvent", "StorageEvent", "ProgressEvent", "PageTransitionEvent", "HashChangeEvent", "AnimationEvent", "TransitionEvent",
     "WheelEvent", "DragEvent", "TouchEvent", "InputEvent", "SubmitEvent", "FormDataEvent", "PromiseRejectionEvent", "TrackEvent", "AnimationPlaybackEvent",
-    "ToggleEvent", "SecurityPolicyViolationEvent"]) {
+    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent"]) {
     if (name === "TouchEvent" && !touchEnabled) continue;
-    if ((name === "DragEvent" || name === "FormDataEvent") && isWorker) continue;
+    if ((name === "DragEvent" || name === "FormDataEvent" || name === "CommandEvent") && isWorker) continue;
     const C = eventInterfaces[name] = global.__mrt.nativeInterface(name);
     if (name === "TransitionEvent" || name === "AnimationEvent") global.__mrt.setAnimationEventPrototype(name, C.prototype);
   }
@@ -7339,6 +7522,8 @@
   // the getters of the text in an input and textarea, by local name: not the page's `value`, which React
   // replaces on its controls
   const valueGetters = { __proto__: null };
+  // what sets that text without moving the caret, by local name (SetValueFromSetRangeText)
+  const valueSetters = { __proto__: null };
   // What of a control is kept while its document is left and given back when it is loaded again, by
   // local name: [its state as JSON, or null, given its KEYED_* flags; the giving back] (Gecko's SaveState
   // and RestoreState of the same classes; mrt_js.cpp's KEYED_*, GAPS B473). A button has only its
@@ -7361,6 +7546,10 @@
     LZ(HTMLTextAreaElement.prototype, "defaultValue", "accessor");
     LZ(HTMLTextAreaElement.prototype, "value", "accessor");
     valueGetters.textarea = objectGetOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").get;
+    valueSetters.textarea = (el, v) => {
+      textareaValues.set(el, normalizeLines(v));
+      setDirtyValue(el, textareaValues.get(el));
+    };
     LZ(HTMLTextAreaElement.prototype, "textLength", "getter");
     // HTMLOutputElement's value and defaultValue: its value is its text. The default value is its text
     // too until script sets the value; it is kept here from then until a reset (Gecko's
@@ -7433,9 +7622,10 @@
   const INPUT_TYPES = new Set(["hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time",
     "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button"]);
   const knownType = t => (INPUT_TYPES.has(t) ? t : "text"), inputType = el => knownType(typeOf(el));
-  // HTMLInputElement::SupportsTextSelection; select() works on the wider IsSingleLineTextControl
-  const SELECTION_TYPES = new Set(["text", "search", "url", "tel", "password"]);
-  const SINGLE_LINE_TYPES = new Set([...SELECTION_TYPES, "email", "number", "month", "week"]);
+  // HTMLInputElement::SupportsTextSelection (month and week are text inputs in Firefox); select()
+  // works on the wider IsSingleLineTextControl
+  const SELECTION_TYPES = new Set(["text", "search", "url", "tel", "password", "month", "week"]);
+  const SINGLE_LINE_TYPES = new Set([...SELECTION_TYPES, "email", "number"]);
   const hasTextSelection = el => el.localName === "textarea" || SELECTION_TYPES.has(inputType(el));
   // (an email or number input has a selection too, which select() makes, but does not show it)
   const keepsTextSelection = el => el.localName === "textarea" || SINGLE_LINE_TYPES.has(inputType(el));
@@ -7456,11 +7646,12 @@
     selectionChangePending.add(el);
     global.__mrt.queueTask(selectionChangeTask(el));
   };
-  const setTextSelection = (el, start, end, direction) => {
+  // (`old`: the selection the new one is compared with, when the text has changed since)
+  const setTextSelection = (el, start, end, direction, old = textSelection(el)) => {
     const length = controlText(el).length;
     end = mathMin(end, length);
     start = mathMin(start, end);
-    const old = textSelection(el), backward = direction === "backward";
+    const backward = direction === "backward";
     if (old.start === start && old.end === end && old.backward === backward) return;
     textSelections.set(el, { start, end, backward });
     global.__mrt.queueTask(eventTask(el, "select", { bubbles: true }, "Event"));
@@ -7485,6 +7676,7 @@
     LZ(proto, "selectionEnd", "accessor");
     LZ(proto, "selectionDirection", "accessor");
     LZ(proto, "setSelectionRange", "method", 2);
+    LZ(proto, "setRangeText", "method", 1);
     // HTMLInputElement::Select and HTMLTextAreaElement::Select: a focusable control takes the focus
     // without scrolling, then all its text is selected (an input that is not a single-line text
     // control does nothing)
@@ -7515,6 +7707,37 @@
       defM(iface, "setSelectionRange", function setSelectionRange(start, end, direction) {
             if (!hasTextSelection(this)) throw invalidState();
             setTextSelection(this, toUint32(start), toUint32(end), direction === undefined ? "forward" : String(direction));
+          });
+      // TextControlState::SetRangeText: replaces the text from `start` to `end` (the selection's when
+      // not given), then moves the selection as `mode` says
+      defM(iface, "setRangeText", function setRangeText(replacement, start, end, mode) {
+            const count = mathMin(arguments.length, 4);
+            if (count === 0 || count === 2) throw new TypeError(`${iface}.setRangeText: ${count} is not a valid argument count for any overload.`);
+            const text = `${replacement}`;
+            if (count > 1) {
+              start = toUint32(start);
+              end = toUint32(end);
+              mode = mode === undefined ? "preserve" : `${mode}`;
+              if (!["select", "start", "end", "preserve"].includes(mode))
+                throw new TypeError(`${iface}.setRangeText: '${mode}' (value of argument 4) is not a valid value for enumeration SelectionMode.`);
+            }
+            if (!hasTextSelection(this)) throw invalidState();
+            const s = textSelection(this);
+            if (count === 1) { start = s.start; end = s.end; mode = "preserve"; }
+            if (start > end) throw new DOMException("Index or size is negative or greater than the allowed amount", "IndexSizeError");
+            const old = controlText(this), newEnd = mathMin(start, old.length) + text.length;
+            start = mathMin(start, old.length);
+            end = mathMin(end, old.length);
+            valueSetters[this.localName](this, old.slice(0, start) + text + old.slice(end));
+            let from = start, to = newEnd;
+            if (mode === "start") to = start;
+            else if (mode === "end") from = newEnd;
+            else if (mode === "preserve") {
+              const moved = (at, inside) => (at > end ? at + text.length - (end - start) : at > start ? inside : at);
+              from = moved(s.start, start);
+              to = moved(s.end, newEnd);
+            }
+            setTextSelection(this, from, to, "forward", s);
           });
       defM(iface, "select", function select() {
             if (!keepsTextSelection(this)) return;
@@ -7723,6 +7946,10 @@
     LZ(HTMLInputElement.prototype, "value", "accessor");
     const inputValueOf = objectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "value").get;
     valueGetters.input = function () { return KEEPS_TEXT.has(typeOf(this)) && inputValues.has(this) ? inputValues.get(this) : reflectApply(inputValueOf, this, []); };
+    valueSetters.input = (el, v) => {
+      inputValues.set(el, sanitize(el, v));
+      setDirtyValue(el, inputValues.get(el));
+    };
     // The text in an input, for the MCP and test drivers' typing: read, or, given `text`, typed. `value`
     // would drop a "-" that starts a number.
     global.__mrt.inputText = (el, text) => {
@@ -11090,7 +11317,11 @@
   // ---- hyperlinks and form submission (HTMLAnchorElement's and HTMLFormElement's activation) ----
   const isHTMLElement = n => n && n.nodeType === 1 && n.namespaceURI === "http://www.w3.org/1999/xhtml";
   const isLink = n => isHTMLElement(n) && (n.localName === "a" || n.localName === "area") && hasAttribute(n, "href");
-  const isSubmitButton = n => isHTMLElement(n) && ((n.localName === "button" && !["reset", "button"].includes(typeOf(n))) ||
+  // A <button>'s type: one that names none submits, unless it has a command or commandfor attribute
+  // (HTMLButtonElement::ResolveAutoState)
+  const BUTTON_TYPES = new Set(["submit", "reset", "button"]);
+  const buttonType = n => (BUTTON_TYPES.has(typeOf(n)) ? typeOf(n) : hasAttribute(n, "command") || hasAttribute(n, "commandfor") ? "button" : "submit");
+  const isSubmitButton = n => isHTMLElement(n) && ((n.localName === "button" && buttonType(n) === "submit") ||
     (n.localName === "input" && ["submit", "image"].includes(typeOf(n))));
   const isResetButton = n => isHTMLElement(n) && (n.localName === "button" || n.localName === "input") && typeOf(n) === "reset";
   // (the element's localName through Element's getter: a form's named properties shadow its own)
@@ -11188,12 +11419,26 @@
       followHyperlink(el, user, e.ctrlKey || e.shiftKey || e.metaKey);
       return;
     }
-    if (!buttons || isDisabledControl(el)) return;
+    if (isDisabledControl(el)) return;
     const form = isSubmitButton(el) || isResetButton(el) ? formOwner(el) : null;
-    if (!form) return;
+    if (!form) {
+      // (in a form, a <button> that names no type has no command: Gecko's InAutoState)
+      if (el.localName === "button" && !BUTTON_TYPES.has(typeOf(el)) && formOwner(el)) return;
+      if (el.localName === "button" || (el.localName === "input" && BUTTON_INPUTS.has(typeOf(el)))) runButton(el, target);
+      return;
+    }
+    if (!buttons) return;
     // (a reset button does nothing in a document with no window: MaybeReset)
     if (isResetButton(el)) { if (stepsOf(form)) resetForm(form); }
     else submitForm(form, el, { request: true, user });
+  }
+  // What a click on a button that submits and resets no form does (GAPS B522): its command, or else
+  // the popover it is for. `target`: where the click was. The piece "forms-buttons" does it, made only
+  // for a button that has one of the attributes.
+  const BUTTON_INPUTS = new Set(["submit", "image", "reset", "button"]);
+  function runButton(button, target) {
+    if (!["popovertarget", "commandfor"].some(name => hasAttribute(button, name)) && !commandTargets.has(button)) return;
+    if (stepsOf(button)) reflectApply(global.__mrt.pieceMember(LAZY_BUTTONS, "activate"), button, [target]);
   }
   // A form's submissions while one of its controls is clicked (GAPS B468), as Gecko's
   // HTMLFormElement::OnSubmitClickBegin, OnSubmitClickEnd and FlushPendingSubmission.
@@ -11401,7 +11646,7 @@
       if (el.localName === "input" || el.localName === "button") {
         if (trusted && isDisabledControl(el)) continue;
         if (!first) first = el;
-        const type = typeOf(el), kind = el.localName === "button" ? (type === "reset" || type === "button" ? type : "submit") : type;
+        const kind = el.localName === "button" ? buttonType(el) : typeOf(el);
         if (kind === "checkbox" || kind === "radio" || ((kind === "submit" || kind === "reset" || kind === "image") && formOwner(el))) marked = true;
       } else if (el.localName === "label") {
         const control = marked || modified || path.slice(0, i).some(isInteractive) ? null : labelControl(el);

@@ -1,0 +1,191 @@
+<!doctype html>
+<!-- A button's popovertarget and commandfor, against release Firefox: bench/compare_bridge.py
+     button-commands (GAPS B522). The properties, a button's type, what a click does, and CommandEvent.
+     The runtime does not show a popover yet, so the page reads whether one is open with togglePopover()
+     and logs none of its events. -->
+<html><head><meta charset="utf-8"><title>button-commands</title></head><body><p>button commands</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const error = e => [e.name, e.message].join("/");
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", error(e)); } };
+  const name = f => { try { return f(); } catch (e) { return e.name; } };
+  const here = document.getElementById("here");
+  const $ = id => document.getElementById(id);
+  const put = html => { here.innerHTML = html; return here.firstElementChild; };
+  const show = v => v === null ? null : v === undefined ? "undefined" : v.id !== undefined ? "#" + v.id : String(v);
+  const isOpen = el => { const after = el.togglePopover(); el.togglePopover(); return !after; };
+
+  // CommandEvent
+  T("CommandEvent", () => [typeof CommandEvent, CommandEvent.name, CommandEvent.length, Object.getPrototypeOf(CommandEvent) === Event, Object.getOwnPropertyNames(CommandEvent.prototype).sort().join(),
+    ...["command", "source"].map(k => { const d = Object.getOwnPropertyDescriptor(CommandEvent.prototype, k); return [typeof d.get, d.set === undefined, d.enumerable, d.configurable].join(); })]);
+  const init = d => { const e = new CommandEvent("x", d); return [e.type, e.command, show(e.source), e.bubbles, e.cancelable, e.composed, String(e)]; };
+  for (const [t, d] of [["none", undefined], ["null", null], ["members", { command: "--a", source: document.body, bubbles: true, cancelable: true }], ["command null", { command: null }],
+    ["command 5", { command: 5 }], ["source null", { source: null }], ["source undefined", { source: undefined }]]) T("new CommandEvent " + t, () => init(d));
+  for (const [t, d] of [["document", { source: document }], ["object", { source: {} }], ["string", { source: "x" }]]) T("new CommandEvent source " + t, () => name(() => init(d)));
+  T("CommandEvent calls", () => [name(() => CommandEvent("x")), name(() => new CommandEvent()), name(() => document.createEvent("CommandEvent")), name(() => Object.getOwnPropertyDescriptor(CommandEvent.prototype, "source").get.call(new Event("x")))]);
+
+  // the properties
+  const VALUES = ["", "toggle", "SHOW", "Hide", "show ", "close", "Close", "hide-popover", "show-popover", "Toggle-Popover", "request-close", "SHOW-MODAL", "open", "--", "--Custom", "-x", " --x", "nonsense"];
+  for (const [tag, prop, attr] of [["button", "popoverTargetAction", "popovertargetaction"], ["input", "popoverTargetAction", "popovertargetaction"], ["button", "command", "command"]])
+    for (const v of [null, ...VALUES]) T(`${tag}.${prop} ${v}`, () => {
+      const a = document.createElement(tag), b = document.createElement(tag);
+      if (v !== null) a.setAttribute(attr, v);
+      b[prop] = v;
+      return [a[prop], b[prop], b.getAttribute(attr)];
+    });
+  for (const [tag, prop, attr] of [["button", "popoverTargetElement", "popovertarget"], ["input", "popoverTargetElement", "popovertarget"], ["button", "commandForElement", "commandfor"]]) {
+    const at = `${tag}.${prop}`;
+    const make = () => { put(`<${tag} id=b></${tag}><p id=one></p><p id=two></p>`.replace("</input>", "")); return [$("b"), $("one"), $("two")]; };
+    T(at + " attribute", () => {
+      const [b, one] = make(), out = [show(b[prop])];
+      for (const v of ["one", "ONE", "", " one", "none", "b", "two"]) { b.setAttribute(attr, v); out.push(show(b[prop])); }
+      b.setAttribute(attr, "one"); one.remove(); out.push(show(b[prop]));
+      here.append(one); b.remove(); out.push(show(b[prop]));
+      return out;
+    });
+    T(at + " set", () => {
+      const [b, one, two] = make(), out = [];
+      const now = () => out.push(show(b[prop]) + " " + b.getAttribute(attr));
+      b[prop] = one; now();
+      b[prop] = two; now();
+      b.setAttribute("title", "x"); now();
+      two.id = "three"; now();
+      two.remove(); now();
+      here.append(two); now();
+      b[prop] = null; now();
+      b[prop] = one; b[prop] = undefined; now();
+      return out;
+    });
+    for (const v of ["", "two", "one"]) T(`${at} set, then the attribute "${v}"`, () => {
+      const [b, one] = make();
+      b[prop] = one;
+      b.setAttribute(attr, v);
+      return [show(b[prop]), b.getAttribute(attr)];
+    });
+    T(at + " set, then the attribute removed", () => {
+      const [b, one, two] = make(), out = [];
+      b[prop] = one;
+      b.removeAttribute(attr); out.push(show(b[prop]));
+      b.setAttribute(attr, "two"); out.push(show(b[prop]));
+      b[prop] = one; b.toggleAttribute(attr); out.push(show(b[prop]));
+      b[prop] = one; b.getAttributeNode(attr).value = "two"; out.push(show(b[prop]));
+      return out;
+    });
+    T(at + " in no document", () => {
+      const b = document.createElement(tag), p = document.createElement("p"), box = document.createElement("div"), out = [];
+      p.id = "p";
+      b[prop] = p; out.push(show(b[prop]));
+      box.append(b); out.push(show(b[prop]));
+      box.append(p); out.push(show(b[prop]));
+      b.setAttribute(attr, "p"); out.push(show(b[prop]));
+      return out;
+    });
+    T(at + " and shadow trees", () => {
+      const [b, one] = make(), inner = document.createElement(tag), p = document.createElement("i"), root = one.attachShadow({ mode: "open" }), out = [];
+      p.id = "p"; root.append(inner, p);
+      inner[prop] = b; out.push(show(inner[prop]));
+      inner[prop] = p; out.push(show(inner[prop]));
+      b[prop] = p; out.push(show(b[prop]), b.getAttribute(attr));
+      inner.setAttribute(attr, "p"); out.push(show(inner[prop]));
+      inner.setAttribute(attr, "b"); out.push(show(inner[prop]));
+      return out;
+    });
+    T(at + " clone", () => { const [b, one] = make(); b[prop] = one; const c = b.cloneNode(true); here.append(c); return [show(c[prop]), c.getAttribute(attr)]; });
+    T(at + " wrong values", () => { const [b] = make(); return [name(() => { b[prop] = "one"; return "set"; }), name(() => { b[prop] = document; return "set"; }), name(() => { b[prop] = {}; return "set"; }), b.hasAttribute(attr)]; });
+    T(at + " wrong receivers", () => [name(() => Object.getOwnPropertyDescriptor(b.constructor.prototype, prop).get.call(document.body))]);
+    T(at + " attribute records", () => {
+      const [b, one] = make(), seen = new MutationObserver(() => {});
+      seen.observe(b, { attributes: true, attributeOldValue: true });
+      b[prop] = one; b[prop] = one; b[prop] = null; b[prop] = null;
+      return seen.takeRecords().map(r => r.attributeName + ":" + r.oldValue);
+    });
+  }
+
+  // a button's type
+  T("button.type", () => ["", "command=close", "commandfor=x", "command=", "type=submit command=close", "type=reset commandfor=x", "type=button", "type=bad command=x", "type=bad", "popovertarget=x"].map(a => {
+    const b = put(`<button ${a}></button>`), out = `${a}: ${b.type} ${b.willValidate}`;
+    b.removeAttribute("command"); b.removeAttribute("commandfor");
+    return out + ` ${b.type} ${b.willValidate}`;
+  }));
+
+  // clicks: the command event, then what it does
+  const watch = el => {
+    const seen = [];
+    for (const type of ["command", "submit", "reset", "click", "cancel", "close"]) el.addEventListener(type, e => {
+      seen.push(type === "command" ? ["command", e.command, show(e.source), show(e.target), e.isTrusted, e.bubbles, e.cancelable, e.composed, e.constructor.name].join() : type + "@" + (show(e.target)));
+      if (type === "submit") e.preventDefault();
+    }, true);
+    return seen;
+  };
+  const click = (title, html, act = b => b.click()) => T(title, () => {
+    put(html);
+    const box = document.createElement("div");
+    const seen = watch(here), b = $("b");
+    here.replaceWith(box); box.append(here);
+    act(b);
+    const d = $("d"), p = $("p"), out = [...seen];
+    if (d) out.push("open=" + d.open, "returnValue=" + d.returnValue);
+    if (p && p.popover) out.push("popover=" + isOpen(p));
+    return out;
+  });
+  const COMMANDS = ["show-modal", "close", "request-close", "show-popover", "hide-popover", "toggle-popover", "open", "toggle", "--custom", "nonsense", ""];
+  for (const c of COMMANDS) {
+    click(`${c} at a dialog`, `<button id=b commandfor=d command="${c}" value=v></button><dialog id=d></dialog>`);
+    click(`${c} at an open dialog`, `<button id=b commandfor=d command="${c}" value=v></button><dialog id=d open></dialog>`);
+    click(`${c} at a popover`, `<button id=b commandfor=p command="${c}"></button><div id=p popover=manual></div>`);
+    click(`${c} at an open popover`, `<button id=b commandfor=p command="${c}"></button><div id=p popover=manual></div>`, b => { $("p").showPopover(); b.click(); });
+    click(`${c} at a paragraph`, `<button id=b commandfor=p command="${c}"></button><p id=p></p>`);
+  }
+  click("close without a value", `<button id=b commandfor=d command=close></button><dialog id=d open></dialog>`);
+  click("close with an empty value", `<button id=b commandfor=d command=close value></button><dialog id=d open></dialog>`, b => { $("d").returnValue = "was"; b.click(); });
+  click("request-close canceled", `<button id=b commandfor=d command=request-close></button><dialog id=d open></dialog>`, b => { $("d").oncancel = e => e.preventDefault(); b.click(); });
+  click("command canceled", `<button id=b commandfor=d command=show-modal></button><dialog id=d></dialog>`, b => { $("d").addEventListener("command", e => e.preventDefault()); b.click(); });
+  click("the target removed in the listener", `<button id=b commandfor=d command=show-modal></button><dialog id=d></dialog>`, b => { const d = $("d"); d.addEventListener("command", () => d.remove()); b.click(); L("  then", d.open); });
+  click("click canceled", `<button id=b commandfor=d command=show-modal></button><dialog id=d></dialog>`, b => { b.addEventListener("click", e => e.preventDefault()); b.click(); });
+  click("a dispatched click", `<button id=b commandfor=d command=show-modal></button><dialog id=d></dialog>`, b => b.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+  click("a dispatched Event", `<button id=b commandfor=d command=show-modal></button><dialog id=d></dialog>`, b => b.dispatchEvent(new Event("click", { bubbles: true, cancelable: true })));
+  click("a click below the button", `<button id=b commandfor=d command=show-modal><i id=i>x</i></button><dialog id=d></dialog>`, () => $("i").click());
+  click("a label's click", `<label id=l for=b>x</label><button id=b commandfor=d command=show-modal></button><dialog id=d></dialog>`, () => $("l").click());
+  click("a disabled button", `<button id=b disabled commandfor=d command=show-modal></button><dialog id=d></dialog>`);
+  click("disabled in the listener", `<button id=b commandfor=d command=show-modal></button><dialog id=d></dialog>`, b => { b.onclick = () => { b.disabled = true; }; b.click(); });
+  click("no target", `<button id=b commandfor=none command=show-modal popovertarget=p></button><p id=p popover=manual></p>`);
+  click("a target and a popover target", `<button id=b commandfor=d command=nonsense popovertarget=p></button><p id=d></p><p id=p popover=manual></p>`);
+  click("commandForElement", `<button id=b command=--x></button><p id=p></p>`, b => { b.commandForElement = $("p"); b.click(); });
+  click("an input has no command", `<input id=b type=button commandfor=d command=show-modal><dialog id=d></dialog>`);
+  click("an SVG target", `<button id=b command=show-popover commandfor=s></button><svg id=s></svg>`);
+  click("an SVG target of a custom command", `<button id=b command=--x commandfor=s></button><svg id=s></svg>`);
+  for (const [t, a] of [["no type", ""], ["submit", "type=submit"], ["reset", "type=reset"], ["button", "type=button"], ["a bad type", "type=x"]]) {
+    click(`in a form, ${t}`, `<form id=f><button id=b ${a} commandfor=d command=show-modal></button></form><dialog id=d></dialog>`);
+    click(`in a form, ${t}, popovertarget`, `<form id=f><button id=b ${a} popovertarget=p></button></form><p id=p popover=manual></p>`);
+    click(`in a form, ${t}, command alone`, `<form id=f><button id=b ${a} command=nonsense></button></form>`);
+  }
+  click("source outside its shadow tree", `<p id=host></p><p id=p></p>`, () => {
+    const root = $("host").attachShadow({ mode: "open" }), b = document.createElement("button");
+    b.id = "inner"; root.append(b);
+    b.command = "--x"; b.commandForElement = $("p");
+    let event; $("p").addEventListener("command", e => { event = e; L("  source", show(e.source)); });
+    b.click();
+    L("  source after", show(event.source));
+  });
+
+  // popovertarget
+  for (const a of ["", "toggle", "show", "hide", "nonsense"]) for (const open of [false, true]) for (const html of ["<button id=b X></button>", "<input type=button id=b X>"])
+    click(`${html.slice(1, 7)} popovertargetaction=${a}, ${open ? "open" : "closed"}`, html.replace("X", `popovertarget=p popovertargetaction="${a}"`) + "<div id=p popover=manual></div>", b => { if (open) $("p").showPopover(); b.click(); });
+  for (const t of ["submit", "reset", "image", "text", "checkbox", "file", "color"]) if (t !== "file" && t !== "color")
+    click(`an input of type ${t}`, `<input id=b type=${t} popovertarget=p><div id=p popover=manual></div>`);
+  for (const t of ["submit", "reset", "image", "button"]) click(`an input of type ${t} in a form`, `<form id=f><input id=b type=${t} popovertarget=p></form><div id=p popover=manual></div>`);
+  click("a target that is no popover", `<button id=b popovertarget=p></button><div id=p></div>`);
+  click("a button in its popover", `<div id=p popover=manual><button id=b popovertarget=p></button></div>`, b => { $("p").showPopover(); b.click(); });
+  click("a popover in its button", `<button id=b popovertarget=p><span id=p popover=manual><i id=i>x</i></span></button>`, b => { $("p").showPopover(); $("i").click(); });
+  click("a popover in its button, the button clicked", `<button id=b popovertarget=p><span id=p popover=manual><i id=i>x</i></span></button>`);
+  click("popoverTargetElement", `<button id=b></button><div id=p popover=manual></div>`, b => { b.popoverTargetElement = $("p"); b.click(); });
+  click("a disabled button's popover", `<button id=b disabled popovertarget=p></button><div id=p popover=manual></div>`);
+  click("a canceled click's popover", `<button id=b popovertarget=p></button><div id=p popover=manual></div>`, b => { b.onclick = () => false; b.click(); });
+
+  await new Promise(r => setTimeout(r, 30));
+  log.push("done");
+})();
+</script></body></html>

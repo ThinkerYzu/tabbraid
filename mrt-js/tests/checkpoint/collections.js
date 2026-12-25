@@ -82,6 +82,11 @@ if (lists.bridged) {
   const file = document.getElementById("file");
   lists.files = file.files;
   lists.entries = file.webkitEntries;
+  // (the elements set for a button's popover and command, and an open popover)
+  const button = document.getElementById("button"), pop = document.getElementById("pop");
+  button.popoverTargetElement = pop;
+  button.commandForElement = document.getElementById("out");
+  pop.showPopover();
   select.selectedIndex = 2;
   lists.sheet = document.querySelector("style").sheet;
   lists.sheet.note = "sheet expando";

@@ -757,7 +757,11 @@ impl Dom {
         };
         match tag {
             "button" => {
-                if matches!(self.input_type(id).as_str(), "reset" | "button") {
+                // (with a command or commandfor, a button that names no type is not a submit button)
+                let kind = self.input_type(id);
+                if matches!(kind.as_str(), "reset" | "button")
+                    || (kind != "submit" && ["command", "commandfor"].iter().any(|name| self.attr_in(id, 0, name).is_some()))
+                {
                     return false;
                 }
             }

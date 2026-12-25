@@ -139,6 +139,7 @@ static bool Global_mrtEventHandlers(JSContext* cx, unsigned argc, JS::Value* vp)
 //             With "document", the document's URL when absent or empty (a form's action)
 //   bool      whether the attribute is present; the setter sets "" or removes it
 //   enum      the keyword the value matches ASCII case-insensitively, else `invalid`; `missing` when absent
+//             (both `otherDefault` when the element has one of the attributes `otherAttrs`: a button's type)
 //   long      Gecko's integer parse (ParseHTMLInteger and its non-negative, positive and dimension
 //             forms), else the default; the setter writes ToInt32(v), with the limited length checks
 //             (maxLength/minLength against `other`: IndexSizeError)
@@ -161,6 +162,8 @@ struct ReflectSpec {
   std::vector<std::string> keywords;    // (enum, lowercase; tokens: the supported tokens)
   bool hasSupported = false;            // (tokens: whether the attribute has supported tokens)
   std::string missing, invalid;         // (enum)
+  std::vector<std::string> otherAttrs;  // (enum: with any of these attributes, the default is `otherDefault`)
+  std::string otherDefault;
   ReflectParse parse = RP_INT;          // (long, unsigned)
   int32_t dflt = 0;
   bool clamp = false;
@@ -300,6 +303,9 @@ static bool Reflected_get(JSContext* cx, unsigned argc, JS::Value* vp) {
         for (const std::string& k : spec->keywords) {
           if (k == lower) return NewString(cx, k.data(), k.size(), args.rval());
         }
+      }
+      for (const std::string& name : spec->otherAttrs) {
+        if (NodeAttr(el, name.c_str())) return NewString(cx, spec->otherDefault.data(), spec->otherDefault.size(), args.rval());
       }
       const std::string& other = v ? spec->invalid : spec->missing;
       return NewString(cx, other.data(), other.size(), args.rval());
@@ -460,6 +466,13 @@ static int InternReflectSpec(JSContext* cx, JS::HandleObject arr) {
     }
     s.missing = part(3);
     s.invalid = parts.size() > 4 ? part(4) : s.missing;
+    k = part(5);
+    for (size_t at = 0; at < k.size();) {
+      size_t sp = std::min(k.find(' ', at), k.size());
+      s.otherAttrs.push_back(k.substr(at, sp - at));
+      at = sp + 1;
+    }
+    s.otherDefault = part(6);
   } else if (kind == "long" || kind == "unsigned") {
     s.kind = kind == "long" ? RK_LONG : RK_UNSIGNED;
     const std::string p = part(2);

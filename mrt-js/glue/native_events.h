@@ -530,6 +530,23 @@ static bool FillFields(JSContext* cx, int i, JS::HandleObject init, JS::HandleOb
         v.setObject(*array);
       }
     }
+    // CommandEventInit's command is a DOMString, its source an Element?
+    if (i == IFACE_CommandEvent) {
+      if (!strcmp(m->name, "command")) {
+        JSString* s = JS::ToString(cx, v);
+        if (!s) return false;
+        v.setString(s);
+      } else if (v.isNullOrUndefined()) {
+        v.setNull();
+      } else if (!v.isObject()) {
+        return ThrowTypeError(cx, "CommandEvent constructor: 'source' member of CommandEventInit is not an object.");
+      } else {
+        uint32_t id = NodeOf(v);
+        if (!id || mrt_dom_kind(tJs->host, id) != KIND_ELEMENT) {
+          return ThrowTypeError(cx, "CommandEvent constructor: 'source' member of CommandEventInit does not implement interface Element.");
+        }
+      }
+    }
     if (!JS_DefineProperty(cx, record, m->name, v, JSPROP_ENUMERATE)) return false;
   }
   if (i == IFACE_InputEvent && !InputEventTargetRanges(cx, init, record)) return false;
@@ -641,6 +658,8 @@ static bool EventConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
 
 // ---- Event's members ----
 
+static bool Retarget(JSContext* cx, JS::HandleValue a, JS::HandleValue b, JS::MutableHandleValue rval);  // (native_dispatch.h)
+
 // A field's getter: reserved slot 0 the member's name, 1 the interface (an index, or a name for an
 // interface the JS defines, defineAttributes).
 static bool EventField_get(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -652,6 +671,11 @@ static bool EventField_get(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::RootedString key(cx, js::GetFunctionNativeReserved(callee, 0).toString());
   JS::RootedId id(cx);
   if (!JS_StringToId(cx, key, &id) || !JS_GetPropertyById(cx, record, id, args.rval())) return false;
+  // (CommandEvent::GetSource: what the current target may see of a button in a shadow tree)
+  if (iface.isInt32() && iface.toInt32() == IFACE_CommandEvent && args.rval().isObject()) {
+    JS::RootedValue source(cx, args.rval()), current(cx);
+    if (!RecordGet(cx, record, "currentTarget", &current) || !Retarget(cx, source, current, args.rval())) return false;
+  }
   return JS_WrapValue(cx, args.rval());
 }
 static JSObject* NewFieldGetter(JSContext* cx, const char* name, JS::HandleValue iface) {
@@ -1392,6 +1416,8 @@ static const EventMember kDeviceOrientationEventMembers[] = {
 static const EventMember kDeviceMotionEventMembers[] = {
     EV_FIELD("acceleration", D_NULL), EV_FIELD("accelerationIncludingGravity", D_NULL), EV_FIELD("rotationRate", D_NULL),
     EV_FIELD("interval", D_NULL), EV_FN("initDeviceMotionEvent", DeviceMotionEvent_init, 1, 1), EV_END};
+
+static const EventMember kCommandEventMembers[] = {EV_FIELD("command", D_EMPTY), EV_FIELD("source", D_NULL), EV_END};
 
 static const EventMember* const kEventMemberTables[] = {
 #define MRT_EVENT_MEMBERS(name, parent, consts, constructible) k##name##Members,

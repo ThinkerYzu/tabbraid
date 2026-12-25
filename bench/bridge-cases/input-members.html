@@ -18,10 +18,8 @@
     "number", "range", "color", "date", "time", "month", "week", "datetime-local", "nonsense"];
   const show = v => v === null ? null : v === undefined ? "undefined" : v instanceof Date ? "Date " + v.getTime() : typeof v === "object" ? Object.prototype.toString.call(v) + (v.id ? "#" + v.id : "") : Object.is(v, -0) ? "-0" : typeof v === "number" ? String(v) : v;
 
-  // the members of each interface, without those the runtime does not have yet (GAPS B319, B334, B522)
-  const LATER = new Set(["Form checkValidity", "Form reportValidity", "Label control", ...["Input", "TextArea", "Select"].map(n => n + " autocomplete"),
-    ...["Input", "TextArea"].map(n => n + " setRangeText"), "Input showPicker", "Select showPicker", "Button command", "Button commandForElement",
-    ...["Input", "Button"].flatMap(n => [n + " popoverTargetAction", n + " popoverTargetElement"])]);
+  // the members of each interface, without those the runtime does not have yet (GAPS B319, B334)
+  const LATER = new Set(["Form checkValidity", "Form reportValidity", "Label control"]);
   for (const n of ["Input", "TextArea", "Select", "Button", "Form", "FieldSet", "Option", "OptGroup", "Label", "Legend", "Output", "DataList", "Meter", "Progress"]) {
     const proto = window[`HTML${n}Element`].prototype;
     for (const key of [...Object.getOwnPropertyNames(proto).sort(), Symbol.iterator, Symbol.toStringTag]) {
@@ -176,6 +174,81 @@
   });
   T("messages", () => ["text", "number step=any"].map(t => { try { put(`<input type=${t}>`).stepUp(); } catch (e) { return [e.name, e.message, e.code]; } }));
   T("other receivers", () => ["accept", "list", "files", "valueAsDate"].map(p => name(() => Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, p).get.call(document.createElement("div")))).concat(name(() => HTMLInputElement.prototype.stepUp.call({}))));
+
+  // autocomplete: the tokens in lower case, or "" when Firefox does not take them
+  const AUTOCOMPLETE = ["", " ", "on", "OFF", " on ", "on off", "name", "Given-Name", "cc-number", "cc-csc", "one-time-code", "bday", "url", "photo", "language",
+    "new-password", "username webauthn", "webauthn", "WebAuthn webauthn", "off webauthn", "on webauthn", "email webauthn", "tel", "home tel", "work\temail", "fax tel", "pager tel",
+    "mobile  name", "shipping name", "billing street-address", "shipping home tel", "home shipping tel", "section-A name", "Section-b shipping postal-code",
+    "section-c billing work tel", "section-c billing work tel webauthn", "x section-c billing work tel", "section-c work billing tel", "section- name", "section-d", "shipping",
+    "tel-extension", "impp", "tel-local-prefix", "nonsense", "name nonsense", "name name", "address-line1", "address-level4", "country-name", "section-\u00c9 name"];
+  for (const tag of ["input", "textarea", "select"]) for (const v of [null, ...AUTOCOMPLETE]) T(`${tag}.autocomplete ${v}`, () => {
+    const el = document.createElement(tag);
+    if (v !== null) el.setAttribute("autocomplete", v);
+    return el.autocomplete;
+  });
+  T("autocomplete by type", () => TYPES.map(t => { const i = document.createElement("input"); i.type = t; i.setAttribute("autocomplete", "Email"); return t + "=" + i.autocomplete; }));
+  T("autocomplete set", () => ["input", "textarea", "select"].map(t => { const e = document.createElement(t); e.autocomplete = "Shipping  NAME"; const a = [e.autocomplete, e.getAttribute("autocomplete")]; e.autocomplete = null; return [...a, e.autocomplete, e.getAttribute("autocomplete")]; }));
+
+  // setRangeText (all the controls at once: each waits for the events of what was done to it)
+  const settle = () => new Promise(r => setTimeout(r, 30));
+  const ranges = [];
+  const range = (title, html, before, ...args) => ranges.push({ title, html, before, args });
+  const runRanges = async () => {
+    here.innerHTML = "";
+    for (const r of ranges) {
+      const box = here.appendChild(document.createElement("p"));
+      box.innerHTML = r.html;
+      r.before(r.el = box.firstElementChild);
+    }
+    await settle();
+    for (const r of ranges) {
+      const { el, events = r.events = [] } = r;
+      for (const type of ["select", "selectionchange", "input", "change"]) el.addEventListener(type, () => events.push(type));
+      let threw = "";
+      try { el.setRangeText(...r.args); } catch (e) { threw = [e.name, e.message, e.code].join("/"); }
+      r.now = [el.value, el.defaultValue, el.selectionStart, el.selectionEnd, el.selectionDirection, threw];
+    }
+    await settle();
+    for (const r of ranges) L("setRangeText", r.title, JSON.stringify([...r.now, r.events.sort().join()]));
+  };
+  const select = (a, b, d) => el => { el.value = "0123456789"; el.setSelectionRange(a, b, d); };
+  for (const html of ["<input>", "<textarea></textarea>"]) {
+    const t = html.slice(1, 4);
+    for (const [a, b, d] of [[2, 5], [2, 5, "backward"], [0, 0], [10, 10], [4, 4]]) {
+      const from = `${t} ${a}-${b}${d || ""}`;
+      range(`${from} selection`, html, select(a, b, d), "ABC");
+      range(`${from} selection emptied`, html, select(a, b, d), "");
+      for (const mode of [undefined, "preserve", "select", "start", "end"]) for (const [s, e] of [[3, 4], [0, 10], [4, 4], [6, 8], [0, 1], [8, 99], [50, 60]]) range(`${from} ${s},${e} ${mode}`, html, select(a, b, d), "ABC", s, e, mode);
+    }
+    range(t + " start after end", html, select(1, 2), "x", 5, 3);
+    range(t + " bad mode", html, select(1, 2), "x", 1, 3, "nonsense");
+    range(t + " two arguments", html, select(1, 2), "x", 1);
+    range(t + " none", html, select(1, 2));
+    range(t + " converted", html, select(1, 2), null, "1", 3.9, "end");
+    range(t + " negative", html, select(1, 2), "x", -1, 3);
+    range(t + " line breaks", html, select(1, 2), "a\r\nb\rc", 1, 2, "end");
+    range(t + " the same text", html, select(1, 2), "1");
+    range(t + " a clean value", t === "inp" ? "<input value=default>" : "<textarea>default</textarea>", () => {}, "x", 1, 3);
+    range(t + " maxlength", html.replace(">", " maxlength=3>"), select(1, 2), "abcdef");
+    range(t + " readonly", html.replace(">", " readonly>"), select(1, 2), "abcdef");
+  }
+  for (const type of TYPES) range("type " + type, `<input type=${type || "text"}>`, () => {}, "a", 0, 0);
+  await runRanges();
+
+  // showPicker, without the user activation it needs
+  const picker = el => { try { return String(el.showPicker()); } catch (e) { return [e.name, e.message, e.code].join("/"); } };
+  T("input.showPicker", () => TYPES.map(t => t + " " + picker(put(`<input type="${t}">`))));
+  T("showPicker", () => ["<input disabled>", "<input readonly>", "<input type=checkbox readonly>", "<input type=color readonly>", "<fieldset disabled><input></fieldset>", "<select></select>",
+    "<select disabled></select>", "<select hidden></select>"].map(h => { const e = put(h); return picker(e.querySelector("input") || e); }).concat(picker(document.createElement("select"))));
+  // (in a frame of another origin only a file or color input gets as far as the activation)
+  L("showPicker in a sandbox", await new Promise(r => {
+    addEventListener("message", e => r(e.data), { once: true });
+    const frame = document.createElement("iframe");
+    frame.sandbox = "allow-scripts";
+    frame.srcdoc = `<input type=text><input type=date><input type=file><input type=color><select></select><script>
+      parent.postMessage([...document.querySelectorAll("input, select")].map(e => { try { e.showPicker(); } catch (x) { return x.name + "/" + x.message; } }).join(), "*")</` + "script>";
+    here.replaceChildren(frame);
+  }));
   log.push("done");
 })();
 </script></body></html>

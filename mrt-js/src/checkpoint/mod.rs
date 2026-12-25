@@ -544,6 +544,13 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js imageClickPoints", "nodes"),
     // (task 780bf) a file input's FileList and webkitEntries, and the length of each such list
     ("bridge.js fileLists", "nodes"),
+    // (task 0c418) the elements set as popoverTargetElement and commandForElement, and the open popovers
+    ("bridge.js popoverTargets", "nodes"),
+    ("bridge.js shared.popoverTargets", "nodes"),
+    ("bridge.js commandTargets", "nodes"),
+    ("bridge.js shared.commandTargets", "nodes"),
+    ("bridge.js openPopovers", "nodes"),
+    ("bridge.js shared.openPopovers", "nodes"),
     ("bridge.js fileEntries", "nodes"),
     ("bridge.js listLengths", "objects"),
     ("bridge.js textareaValues", "nodes"),
