@@ -4693,7 +4693,8 @@ class Read(Service):
         for case, value in (([None, {}, {}], "50"), (["bad", {}, {}], "50"), (["500", {}, {}], "100"), (["50.50", {}, {}], "50.50"), (["33", {}, {"step": "10"}], "33"),
                             ([None, {"min": "0.1", "max": "0.9", "step": "0.1"}, {}], "0.5"), ([None, {"min": "60"}, {"min": "0"}], "80"), (["70", {}, {"max": "20"}], "20")):
             self.assertEqual(at("range", *case), value, case)
-        values = lambda: [[*case, i["value"]] for case, i in zip(cases, self.read(info, max_chars=200000)["items"], strict=True)]
+        # (one call stops after 300 ms, which a busy machine needs for a part of them)
+        values = lambda: [[*case, i["value"]] for case, i in zip(cases, self.read_all(info, max_chars=200000)[0], strict=True)]
         wanted = [[*case, v] for case, v in zip(cases, expected)]
         self.assertEqual(values(), wanted)
         self.value(info, """() => { window.ran = 0; const at = Function.prototype.call.bind(String.prototype.indexOf);

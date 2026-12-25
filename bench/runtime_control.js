@@ -1855,9 +1855,13 @@
     if (lower(attr(el, "type") || "") === "range") return run.reads.range(el);
     const v = formState(el, 1);
     if (v !== undefined) return v;
-    let local = localNumber(el, formState(el, 2));
-    if (local === undefined) local = localNumber(el, formState(el, 4));
-    return local === undefined ? localNumber(el, "en") || "" : local;
+    for (let op = 2; op <= 4; op += 2) {
+      const language = formState(el, op);
+      // (English comes last anyway, and making a number format takes time)
+      const local = language === "en" ? undefined : localNumber(el, language);
+      if (local !== undefined) return local;
+    }
+    return localNumber(el, "en") || "";
   }
   function localNumber(el, language) {
     if (!language) return undefined;
