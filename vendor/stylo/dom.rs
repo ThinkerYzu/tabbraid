@@ -527,8 +527,8 @@ pub trait TElement:
     }
 
     /// Return the list of slotted nodes of this node.
-    fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
-        &[]
+    fn slotted_nodes(&self) -> Vec<Self::ConcreteNode> {
+        Vec::new()
     }
 
     /// Get this element's style attribute.

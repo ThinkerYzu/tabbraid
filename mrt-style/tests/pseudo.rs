@@ -73,7 +73,8 @@ fn styles_for_queries_of_pseudo_elements_layout_does_not_build() {
     assert_eq!(parse(":First-Letter"), Some(PseudoElement::FirstLetter));
     assert_eq!(parse("::-moz-range-thumb"), Some(PseudoElement::MozRangeThumb));
     for refused in ["", "placeholder", ":placeholder", "::placeholder ", " ::placeholder", ":: placeholder", "::placeholder:hover",
-        "::slider-thumb", "::-servo-anonymous-box", "::nosuch", "::part(p)", ":", "::"] {
+        "::slider-thumb", "::-servo-anonymous-box", "::nosuch", "::part(p)", ":", "::",
+        "::highlight()", "::highlight(*)", ":highlight(x)", "::highlight(x) ", "::view-transition-old(*)", "::view-transition-old(x.c)", "::-webkit-scrollbar", "::-webkit-nosuch"] {
         assert_eq!(parse(refused), None, "{refused:?}");
     }
     let sd = styled("<p>x</p><input placeholder=h><button>b</button>",
@@ -86,4 +87,23 @@ fn styles_for_queries_of_pseudo_elements_layout_does_not_build() {
     assert_eq!(display(PseudoElement::Placeholder), "inline-block");
     assert_eq!(display(PseudoElement::FileSelectorButton), "inline-block");
     assert_eq!(sd.computed(find(&sd, "button")).unwrap().get_box().clone_display().to_css_string(), "inline-block");
+}
+
+#[test]
+fn pseudo_elements_with_an_argument_or_after_another_one() {
+    // B534: a list naming one of these is kept, and a rule applies only to the argument it names.
+    let names = "::highlight(*), ::highlight(a), ::view-transition, ::view-transition-old(*.c), ::-webkit-nosuch:hover, ::-webkit-scrollbar, ::slotted(b)::before, ::before::marker";
+    let sd = styled("<p>x</p>", &format!("{names}, p {{ color: rgb(1, 2, 3) }} \
+        p::highlight(a) {{ color: rgb(4, 5, 6) }} p::highlight(*) {{ color: rgb(7, 8, 9) }} \
+        p::view-transition-new(\\*) {{ color: rgb(1, 1, 1) }} p::view-transition-new(n) {{ color: rgb(2, 2, 2) }} p::view-transition-new(*) {{ color: rgb(3, 3, 3) }}"));
+    let p = find(&sd, "p");
+    assert_eq!(sd.computed(p).unwrap().get_inherited_text().clone_color().to_css_string(), "rgb(1, 2, 3)");
+    let color = |argument| {
+        let pseudo = PseudoElement::parse_for_computed_style(argument).unwrap();
+        sd.pseudo_style_for_query(p, pseudo).unwrap().get_inherited_text().clone_color().to_css_string()
+    };
+    assert_eq!(color("::highlight(a)"), "rgb(4, 5, 6)");
+    assert_eq!(color("::highlight(b)"), "rgb(7, 8, 9)");
+    assert_eq!(color("::view-transition-new(n)"), "rgb(2, 2, 2)");
+    assert_eq!(color("::view-transition-new(m)"), "rgb(3, 3, 3)");
 }

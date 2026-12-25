@@ -551,6 +551,10 @@ impl<'a> TElement for H<'a> {
         let key = style::animation::AnimationSetKey::new_for_non_pseudo(style::dom::OpaqueNode(self.id as usize));
         context.animations.get_transition_declarations(&key, context.current_time_for_animations, &self.t().guard)
     }
+    // Where a change in a slot's shadow tree restyles what `::slotted()` rules match there.
+    fn slotted_nodes(&self) -> Vec<H<'a>> {
+        self.t().dom.assigned_nodes(self.id).into_iter().map(H::new).collect()
+    }
     fn shadow_root(&self) -> Option<H<'a>> {
         self.with(self.t().dom.shadow_root(self.id))
     }

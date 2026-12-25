@@ -917,9 +917,9 @@ impl ComputedStyleExt for ComputedValues {
         use mrt_style::style::servo::selector_parser::PseudoElement;
         match self.pseudo() {
             None => PseudoStyleType::NotPseudo,
-            Some(PseudoElement::Before) => PseudoStyleType::Before,
-            Some(PseudoElement::After) => PseudoStyleType::After,
-            Some(PseudoElement::Marker) => PseudoStyleType::Marker,
+            Some(kind) if kind.is(&PseudoElement::Before) => PseudoStyleType::Before,
+            Some(kind) if kind.is(&PseudoElement::After) => PseudoStyleType::After,
+            Some(kind) if kind.is_marker() => PseudoStyleType::Marker,
             Some(_) => PseudoStyleType::Other,
         }
     }

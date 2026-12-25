@@ -1686,6 +1686,7 @@ bench/wpt/tests/driver-slotted.html
 bench/wpt/tests/driver-submit.html
 bench/bridge-cases/lang-restyle.html
 bench/bridge-cases/pseudo-computed-style.html
+bench/bridge-cases/pseudo-names.html
 .gitattributes
 bench/bridge-cases/abspos.case.json
 bench/bridge-cases/ancestor-frame.case.json
@@ -1791,6 +1792,7 @@ bench/bridge-cases/permissions-profile.case.json
 bench/bridge-cases/permissions-storage.case.json
 bench/bridge-cases/plugins.case.json
 bench/bridge-cases/pseudo-computed-style.case.json
+bench/bridge-cases/pseudo-names.case.json
 bench/bridge-cases/reaction-order.case.json
 bench/bridge-cases/reflected-setters.case.json
 bench/bridge-cases/rejection-frames.case.json

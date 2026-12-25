@@ -293,12 +293,6 @@ impl RegisteredSpeculativePainters for NoPainters {
 /// 0, which gives the table and its cells their borders). Stylo's servo configuration names that
 /// pseudo-class `:-servo-nonzero-border`, so the sheet is rewritten to it (the match is in traits.rs).
 ///
-/// ua.css gives `::marker` its `white-space: pre`, `text-align: end` and `font-variant-numeric` in one rule
-/// for `::marker, ::before::marker, ::after::marker`. Stylo's servo configuration cannot parse a
-/// pseudo-element after another one, and a selector list with one bad selector is dropped whole,
-/// so every marker lost the rule. The two compound selectors are removed (a `::marker` of a
-/// generated box is not made here).
-///
 /// forms.css needs three more rewrites, because Stylo's servo configuration drops the whole rule or
 /// declaration that has these (and the button, input and select boxes lost their font, borders and
 /// padding):
@@ -317,7 +311,6 @@ impl RegisteredSpeculativePainters for NoPainters {
 fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     const HEADINGS: &str = r#"@media not (-moz-pref("dom.headingoffset.enabled")) {"#;
     const BORDER: &str = ":-moz-table-border-nonzero";
-    const MARKER: &str = "::marker,\n::before::marker,\n::after::marker {";
     const SYSTEM_FONTS: [&str; 3] = ["font: -moz-field;", "font: -moz-button;", "font: -moz-list;"];
     const PLACEHOLDER_LISTS: [(&str, &str); 6] = [
         ("\n::placeholder,\n::-moz-text-control-editing-root,\n::-moz-text-control-preview {", "\n::placeholder {"),
@@ -347,7 +340,6 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         || css.contains(SELECT_LIST_BOX)
         || css.contains(HEADINGS)
         || css.contains(BORDER)
-        || css.contains(MARKER)
         || SYSTEM_FONTS.iter().any(|f| css.contains(f))
         || PLACEHOLDER_LISTS.iter().any(|(l, _)| css.contains(l));
     if !needs_patch {
@@ -357,7 +349,7 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     for (from, to) in DIR_STATES {
         out = out.replace(from, to);
     }
-    let mut out = out.replace(BORDER, ":-servo-nonzero-border").replace(MARKER, "::marker {");
+    let mut out = out.replace(BORDER, ":-servo-nonzero-border");
     for f in SYSTEM_FONTS {
         out = out.replace(f, "font: 13.3333px system-ui;");
     }
@@ -1309,7 +1301,9 @@ impl StyleDom {
         let tree = &self.tree;
         let _scope = TreeScope::enter(tree);
         let guards = StylesheetGuards { author: &tree.guard.read(), ua_or_user: &UA_LOCK.read() };
-        self.stylist.lazily_compute_pseudo_element_style(&guards, tree.handle(id), &pseudo, style::stylist::RuleInclusion::All, &primary, false, None)
+        // (rules for the other arguments of `::highlight()` and the like are in the same map)
+        let matches = |selector: &style::selector_parser::PseudoElement| pseudo.matches(selector);
+        self.stylist.lazily_compute_pseudo_element_style(&guards, tree.handle(id), &pseudo, style::stylist::RuleInclusion::All, &primary, false, Some(&matches))
     }
 
     /// (elements with an eager pseudo-element style, `::before` styles, `::after` styles), for

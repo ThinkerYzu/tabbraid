@@ -1,0 +1,121 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pseudo-names</title>
+<!-- B534 (task b2426): ::highlight(), ::view-transition*, ::-webkit-* and pseudo-elements after ::slotted(),
+     ::before and ::after. Logged lines are compared with Firefox. -->
+<style>
+  body { margin: 8px; font: 16px/20px sans-serif; color: rgb(1, 1, 1); }
+  #p::highlight(one) { color: rgb(10, 0, 0); background-color: rgb(10, 1, 1); }
+  #p::highlight(two) { color: rgb(11, 0, 0); }
+  ::highlight(all) { color: rgb(12, 0, 0); }
+  #p::before { content: "b"; color: rgb(13, 0, 0); }
+  #p::before::marker { color: rgb(14, 0, 0); }
+  #p::-webkit-scrollbar { width: 9px; color: rgb(15, 0, 0); }
+  #p::-webkit-nosuch, #listed { color: rgb(16, 0, 0); }
+  :root::view-transition { color: rgb(17, 0, 0); }
+  :root::view-transition-group(*) { color: rgb(18, 0, 0); }
+  :root::view-transition-group(named) { background-color: rgb(19, 0, 0); }
+  :root::view-transition-old(named.cls) { color: rgb(20, 0, 0); }
+  #p::view-transition { color: rgb(21, 0, 0); }
+  x-s { display: block; }
+</style>
+<p id="p">text</p><p id="q">text</p><p id="listed">text</p>
+<x-s id="host"><b id="b" class="k"></b><i id="i" slot="n"></i><u id="u" slot="none"></u></x-s>
+<x-s id="lists"><li id="li" style="display: list-item">x</li><input id="hint" placeholder="hint"><input id="file" type="file"><details id="det" open><summary>s</summary>x</details></x-s>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const css = (el, pseudo, prop = "color") => getComputedStyle(el, pseudo).getPropertyValue(prop);
+
+// ---- what a rule, @supports and the selector APIs take ----
+const style = document.createElement("style"); document.head.append(style);
+const NAMES = ["before", "after", "marker", "backdrop", "selection", "first-letter", "first-line", "placeholder", "file-selector-button", "details-content",
+  "-moz-progress-bar", "-moz-range-track", "-moz-range-thumb", "-moz-meter-bar", "-moz-color-swatch", "cue", "target-text", "checkmark", "picker-icon", "nosuch",
+  "-webkit-scrollbar", "-webkit-nosuch", "view-transition", "highlight(x)", "view-transition-group(x)", "part(x)", "slotted(b)", "-moz-selection", "-moz-placeholder", "-moz-list-bullet", "-moz-list-number"];
+const take = s => {
+  let api;
+  try { api = document.querySelector(s) === null ? "null" : "found"; } catch (e) { api = e.name; }
+  style.textContent = `${s}, zz { color: red }`;
+  const text = style.sheet.cssRules.length ? style.sheet.cssRules[0].selectorText : "dropped";
+  log(`${s} | ${text} | supports ${CSS.supports(`selector(${s})`)} | ${api}`);
+};
+for (const n of NAMES) for (const before of ["", "::slotted(b)", "b::before", "b::after", "b::marker", "::part(x)", "::details-content", "::-webkit-foo", "::highlight(y)"]) take(`${before}::${n}`);
+for (const s of ["::slotted(b):before", "::slotted(b):after", "::slotted(b):first-letter", "::slotted(b):hover", "::slotted(b)::before:hover", "::slotted(b)::file-selector-button:hover", "::slotted(b)::file-selector-button:focus",
+  "::slotted(b)::before::marker", "::slotted(b)::after::marker", "::slotted(b)::before::before", "::slotted(b)::before b", "::slotted(b::before)", "::slotted(b).x", ":is(::slotted(b)::before)", "::before:marker", ":before::marker",
+  "::before::marker:hover", "::BEFORE::MARKER", "::slotted(b)::BEFORE",
+  "::highlight()", "::highlight( x )", "::highlight(x y)", "::highlight(x, y)", "::highlight(*)", "::highlight('x')", "::highlight(1x)", "::highlight(\\31 x)", "::HIGHLIGHT(Xy)", "::highlight(none)", "::highlight(initial)", "::highlight", ":highlight(x)", "::highlight(x):hover", "::highlight(x) b", ":not(::highlight(x))",
+  "::view-transition()", ":view-transition", "::view-transition:hover", "::view-transition:only-child", "::view-transition::before", "::view-transition b", "::VIEW-TRANSITION",
+  ...["group", "image-pair", "old", "new"].flatMap(k => ["", "*", "x", "x.c", "x.c.d", ".c", " .c", "*.c", "x .c", "x. c", " x ", "x y", "none", "initial", "default", "'x'", "\\*", "a\\.b"].map(a => `::view-transition-${k}(${a})`)),
+  "::view-transition-group", "::view-transition-nested(x)", "::view-transition-group(x):only-child", "::view-transition-group(x):first-child", "::view-transition-group(x):hover", "::view-transition-group(x):nth-child(1)", "::view-transition-group(x)::before", "::view-transition-group(x)::view-transition-old(y)", "::View-Transition-Group(X)", "b::view-transition-old(x)", "::view-transition-old(x):only-child:only-child",
+  "::-webkit-scrollbar:hover", "::-webkit-scrollbar-thumb", "::-webkit-scrollbar-thumb:hover", "::-webkit-scrollbar-thumb:horizontal", "::-webkit-scrollbar-thumb:first-child", "::-WEBKIT-Foo", "::-webkit-", "::-webkit-f\\ oo", "::-webkit-1a", "::-webkit-foo()", "::-webkit-foo(x)", ":-webkit-foo", "::-webkit-foo b", "::-webkit-foo.x", ":is(::-webkit-foo)", ":not(::-webkit-foo)", "::-webkit-slider-thumb", "::-webkit-input-placeholder", "::-webkit-file-upload-button", "::-webkit-details-marker", "::-webkit-search-cancel-button::before",
+  ...["selection", "slider-runnable-track", "progress-bar", "progress-value", "meter-bar", "inner-spin-button", "color-swatch", "calendar-picker-indicator", "scrollbar-track", "scrollbar-corner", "resizer", "INPUT-Placeholder"].map(n => `::-webkit-${n}`),
+  "::slotted(b)::-webkit-input-placeholder", "::-webkit-input-placeholder:hover", "::highlight(\\*)",
+  "::-moz-tree-row", "::-moz-tree-row(x)", "::-moz-reveal", "::-moz-number-spin-box", "::picker(select)", "::-moz-focus-inner", "::-moz-focus-outer", "::-ms-clear", "::-o-x", "& ::highlight(x)"]) take(s);
+
+// ---- computed style ----
+for (const a of ["::highlight(one)", "::highlight(two)", "::highlight(all)", "::highlight(other)", "::highlight( one )", "::highlight(ONE)", "::highlight(one", "::highlight()", "::highlight(one two)", "::highlight", ":highlight(one)", "::highlight(one) ", " ::highlight(one)", "::highlight(one):hover",
+  "::highlight(\\6f ne)", "::highlight(*)", "::before::marker", "::before", "::-webkit-scrollbar", "::-webkit-nosuch", "::-webkit-scrollbar-thumb", "::view-transition", "::view-transition()", "::view-transition-group(named)", "::view-transition-group(*)", "::view-transition-group(named.cls)", "::view-transition-group(.cls)",
+  "::view-transition-image-pair(named)", "::view-transition-old(named)", "::view-transition-new(named)", "::view-transition-new(none)", "::view-transition-new(default)", "::-moz-selection", "::-moz-placeholder", "::-moz-list-bullet", "::checkmark", "::picker(select)", "::-moz-tree-row(x)"])
+  for (const el of [$("p"), $("q"), document.documentElement]) { const s = getComputedStyle(el, a); log(`${JSON.stringify(a)} ${el.id || "root"}: ${s.color} ${s.backgroundColor} ${s.display} ${s.position} ${s.width.replace(/[\d.]+px/, "px")}${s.length > 200 ? "" : ` length ${s.length}`}`); }
+log(`a list with an unknown ::-webkit- name: ${css($("listed"))}`);
+
+// ---- ::before and ::after of slotted elements ----
+customElements.define("x-s", class extends HTMLElement {});
+const root = $("host").attachShadow({ mode: "open" });
+root.innerHTML = `<style>
+  slot { display: block }
+  ::slotted(*)::before { content: "BB"; color: rgb(30, 0, 0); display: inline-block; width: 40px }
+  ::slotted(.k)::after { content: "AA"; color: rgb(31, 0, 0); display: inline-block; width: 30px }
+  ::slotted(.wide)::before { width: 90px }
+  ::slotted(b):before { background-color: rgb(32, 0, 0) }
+  slot[name=n]::slotted(i)::before { color: rgb(33, 0, 0) }
+  :host(.on) ::slotted(b)::before { color: rgb(34, 0, 0) }
+  :host(.on) ::slotted(b) { letter-spacing: 3px }
+  .wrap ::slotted(i)::before { width: 66px } .wrap ::slotted(i) { letter-spacing: 4px }
+  ::slotted(b)::first-letter, zz { color: rgb(35, 0, 0) }
+</style><slot id=s1></slot><div id=around><slot id=s2 name=n></slot></div>`;
+const inner = root.querySelector("style");
+for (const id of ["b", "i", "u"]) $(id).style.display = "inline-block";
+const boxes = what => log(`${what}: ${["b", "i", "u"].map(id => { const e = $(id); return `${id} ${css(e, "::before")} ${css(e, "::before", "content")} ${css(e, "::before", "width")} ${css(e, "::before", "background-color")} after ${css(e, "::after", "content")} ${css(e, "::after")} box ${e.getBoundingClientRect().width} ${css(e, null, "letter-spacing")}`; }).join(" | ")}`);
+boxes("first");
+$("b").className = "k wide"; boxes("a class");
+$("b").className = ""; boxes("no class");
+$("host").className = "on"; boxes("the host's class");
+root.getElementById("around").className = "wrap"; boxes("a class around the slot");
+root.getElementById("around").className = ""; $("host").className = ""; boxes("neither");
+$("host").className = "on";
+$("i").slot = ""; boxes("another slot");
+$("i").slot = "none"; boxes("no slot");
+$("i").slot = "n"; $("u").slot = "n"; boxes("slots again");
+inner.textContent += "::slotted(u)::before { content: 'x'; width: 70px }"; boxes("one more rule");
+inner.textContent = inner.textContent.replace("width: 40px", "width: 44px"); boxes("a changed rule");
+const outer = document.createElement("style"); outer.textContent = "#b::before { width: 55px } i::before { width: 1px !important }"; document.head.append(outer); boxes("the document's rule");
+outer.remove(); inner.remove(); boxes("no rules");
+
+// ---- other pseudo-elements of slotted elements ----
+const lists = $("lists").attachShadow({ mode: "open" });
+lists.innerHTML = `<style>
+  ::slotted(li)::marker { color: rgb(40, 0, 0) } ::slotted(input)::placeholder { color: rgb(41, 0, 0) } ::slotted(input)::file-selector-button { color: rgb(42, 0, 0) }
+  ::slotted(details)::details-content { color: rgb(43, 0, 0) } ::slotted(li)::selection { color: rgb(44, 0, 0) } ::slotted(li)::highlight(h) { color: rgb(45, 0, 0) }
+</style><slot></slot>`;
+log(`marker ${css($("li"), "::marker")} placeholder ${css($("hint"), "::placeholder")} button ${css($("file"), "::file-selector-button")} content ${css($("det"), "::details-content")} selection ${css($("li"), "::selection")} highlight ${css($("li"), "::highlight(h)")}`);
+
+// ---- specificity and order ----
+const won = (what, sheet, el, pseudo) => { style.textContent = sheet; log(`${what}: ${css(el, pseudo)}`); };
+won("highlight counts as a type", "p::highlight(s) { color: rgb(50, 0, 0) } ::highlight(s) { color: rgb(51, 0, 0) }", $("q"), "::highlight(s)");
+won("the later one", "::highlight(s) { color: rgb(52, 0, 0) } ::highlight(s) { color: rgb(53, 0, 0) }", $("q"), "::highlight(s)");
+won("a name over *", ":root::view-transition-new(n) { color: rgb(54, 0, 0) } :root::view-transition-new(*) { color: rgb(55, 0, 0) }", document.documentElement, "::view-transition-new(n)");
+won("a class", ":root::view-transition-new(.c) { color: rgb(56, 0, 0) }", document.documentElement, "::view-transition-new(n)");
+won("on another element", "p::view-transition-new(n) { color: rgb(57, 0, 0) }", $("q"), "::view-transition-new(n)");
+won("nesting", "#q { &::highlight(s) { color: rgb(58, 0, 0) } &::-webkit-foo, & { color: rgb(59, 0, 0) } }", $("q"), "::highlight(s)");
+log(`nesting, the element: ${css($("q"))}`);
+won("highlight *", "#q::highlight(*) { color: rgb(62, 0, 0) }", $("q"), "::highlight(s)");
+won("highlight * specificity", "#q::highlight(*) { color: rgb(68, 0, 0) } #q::highlight(*) { color: rgb(69, 0, 0) } #q { color: red }", $("q"), "::highlight(s)");
+won("highlight * against no element", "::highlight(*) { color: rgb(70, 0, 0) } *::highlight(s) { color: rgb(71, 0, 0) } ::highlight(*) { color: rgb(72, 0, 0) }", $("q"), "::highlight(s)");
+won("highlight * and a name", "#q::highlight(s) { color: rgb(63, 0, 0) } #q::highlight(*) { color: rgb(64, 0, 0) }", $("q"), "::highlight(s)");
+won("the alias's style", "#q::placeholder { color: rgb(65, 0, 0) }", $("q"), "::-webkit-input-placeholder");
+won("view transition classes and *", ":root::view-transition-old(n) { color: rgb(66, 0, 0) } :root::view-transition-old(*.c) { color: rgb(67, 0, 0) } :root::view-transition-old(\\*) { opacity: 0 }", document.documentElement, "::view-transition-old(n)");
+won("inherits", "#q { color: rgb(60, 0, 0) } #q::highlight(t) { background-color: rgb(61, 0, 0) }", $("q"), "::highlight(t)");
+document.title = "done";
+</script>

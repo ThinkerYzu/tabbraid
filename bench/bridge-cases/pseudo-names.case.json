@@ -1,0 +1,3 @@
+{
+  "about": "Pseudo-elements with an argument, after another pseudo-element and with a ::-webkit- name (GAPS B534): which of them a style rule, @supports and the selector APIs take, their text and specificity, their computed style, and the boxes of ::before and ::after on slotted elements, also after changes"
+}

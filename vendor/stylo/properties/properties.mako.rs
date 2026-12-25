@@ -22,6 +22,8 @@ use cssparser::Parser;
 use crate::device::Device;
 use crate::parser::ParserContext;
 use crate::selector_parser::PseudoElement;
+#[cfg(feature = "servo")]
+use crate::selector_parser::PseudoKind;
 use crate::stylist::Stylist;
 use style_traits::{CssStringWriter, CssWriter, KeywordsCollectFn, ParseError, SpecifiedValueInfo, StyleParseErrorKind, ToCss};
 use crate::derives::*;
@@ -1636,14 +1638,14 @@ pub struct ComputedValues {
     /// casing.
     inner: ComputedValuesInner,
 
-    /// The pseudo-element that we're using.
-    pseudo: Option<PseudoElement>,
+    /// Which pseudo-element this style is for.
+    pseudo: Option<PseudoKind>,
 }
 
 impl ComputedValues {
-    /// Returns the pseudo-element that this style represents.
+    /// Returns which pseudo-element this style is for.
     #[cfg(feature = "servo")]
-    pub fn pseudo(&self) -> Option<PseudoElement> {
+    pub fn pseudo(&self) -> Option<PseudoKind> {
         self.pseudo
     }
 
@@ -1865,7 +1867,7 @@ impl ComputedValues {
                 ${style_struct.ident},
             % endfor
             },
-            pseudo: pseudo.cloned(),
+            pseudo: pseudo.map(PseudoElement::kind),
         })
     }
 
@@ -1981,7 +1983,7 @@ impl ops::DerefMut for ComputedValues {
 #[cfg(feature = "servo")]
 impl ComputedValuesInner {
     /// Share ComputedValues but with different flags.
-    pub fn clone_with_flags(&self, flags: ComputedValueFlags, pseudo: Option<&PseudoElement>) -> Arc<ComputedValues> {
+    pub fn clone_with_flags(&self, flags: ComputedValueFlags, pseudo: Option<&PseudoKind>) -> Arc<ComputedValues> {
         Arc::new(ComputedValues {
             inner: Self {
                 custom_properties: self.custom_properties.clone(),
@@ -1995,7 +1997,7 @@ impl ComputedValuesInner {
                 ${style_struct.ident}: self.${style_struct.ident}.clone(),
                 % endfor
             },
-            pseudo: pseudo.cloned(),
+            pseudo: pseudo.copied(),
         })
     }
 

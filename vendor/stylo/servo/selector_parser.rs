@@ -17,30 +17,28 @@ use crate::properties::{ComputedValues, PropertyFlags};
 use crate::selector_parser::AttrValue as SelectorAttrValue;
 use crate::selector_parser::{PseudoElementCascadeType, SelectorParser};
 use crate::servo::shadow_parts::ShadowParts;
-use crate::values::{AtomIdent, AtomString};
+use crate::str::starts_with_ignore_ascii_case;
+use crate::values::{serialize_atom_identifier, AtomIdent, AtomString, CustomIdent};
 use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
 use cssparser::{
-    match_ignore_ascii_case, CowRcStr, Parser as CssParser, ToCss,
+    match_ignore_ascii_case, CowRcStr, Parser as CssParser, ToCss, Token,
 };
 use dom::{DocumentState, ElementState};
 use rustc_hash::FxHashMap;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::parser::SelectorParseErrorKind;
 use std::fmt;
-use std::mem;
 use std::ops::{Deref, DerefMut};
 use style_traits::{ParseError, StyleParseErrorKind};
 
 /// A pseudo-element, both public and private.
 ///
 /// NB: If you add to this list, be sure to update `each_simple_pseudo_element` too.
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize, ToShmem,
-)]
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
 #[allow(missing_docs)]
 #[repr(u8)]
 pub enum PseudoElement {
-    // Eager pseudos. Keep these first so that eager_index() works.
+    // Eager pseudos. Keep these first, in the order of `EAGER_PSEUDOS`.
     After = 0,
     Before,
     Selection,
@@ -78,6 +76,19 @@ pub enum PseudoElement {
     MozMeterBar,
     Cue,
     TargetText,
+    // Those with an argument, and `::-webkit-` names, for the same uses (mini runtime,
+    // tab-hibernation B534). Layout never asks for their style either.
+    Highlight(AtomIdent),
+    ViewTransition,
+    ViewTransitionGroup(PtNameAndClassSelector),
+    ViewTransitionImagePair(PtNameAndClassSelector),
+    ViewTransitionOld(PtNameAndClassSelector),
+    ViewTransitionNew(PtNameAndClassSelector),
+    WebkitScrollbar,
+    /// `::-webkit-*` that Firefox does not know, by what follows the prefix. It parses, so that a
+    /// list naming it is not dropped, and matches nothing.
+    /// <https://github.com/whatwg/compat/issues/103>
+    UnknownWebkit(AtomIdent),
 
     // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
     ServoTextControlInnerContainer,
@@ -92,8 +103,119 @@ pub enum PseudoElement {
     ServoTableWrapper,
 }
 
+const LAST_PSEUDO: &PseudoElement = &PseudoElement::ServoTableWrapper;
+
 /// The count of all pseudo-elements.
-pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
+pub const PSEUDO_COUNT: usize = LAST_PSEUDO.index() + 1;
+
+/// Which pseudo-element a computed style is for, without its argument. A page has tens of thousands of
+/// computed styles, and an `Option` of this takes one byte in each, where a `PseudoElement` takes 16.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PseudoKind(std::num::NonZeroU8);
+
+impl PseudoKind {
+    /// Whether this is the kind of `pseudo`.
+    #[inline]
+    pub fn is(&self, pseudo: &PseudoElement) -> bool {
+        *self == pseudo.kind()
+    }
+
+    /// Whether this is ::before or ::after.
+    #[inline]
+    pub fn is_before_or_after(&self) -> bool {
+        self.is(&PseudoElement::Before) || self.is(&PseudoElement::After)
+    }
+
+    /// Whether this is ::marker.
+    #[inline]
+    pub fn is_marker(&self) -> bool {
+        self.is(&PseudoElement::Marker)
+    }
+}
+
+/// The empty name, which no identifier has, for the `*` that `::highlight()` and the view transition
+/// pseudo-elements take. (Gecko writes `*` there, which an escaped `\*` is too.)
+fn universal_name() -> AtomIdent {
+    AtomIdent::default()
+}
+
+fn is_universal_name(name: &AtomIdent) -> bool {
+    name.is_empty()
+}
+
+fn write_name<W: fmt::Write>(name: &AtomIdent, dest: &mut W) -> fmt::Result {
+    if is_universal_name(name) {
+        dest.write_char('*')
+    } else {
+        serialize_atom_identifier(&name.0, dest)
+    }
+}
+
+/// The argument of the named view transition pseudo-elements, as Gecko's type of the same name: the
+/// name, which is `*` when the selector gives none, then the classes.
+///
+/// <https://drafts.csswg.org/css-view-transitions-2/#typedef-pt-name-and-class-selector>
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
+pub struct PtNameAndClassSelector(thin_vec::ThinVec<AtomIdent>);
+
+impl PtNameAndClassSelector {
+    fn name(&self) -> &AtomIdent {
+        &self.0[0]
+    }
+
+    fn classes(&self) -> &[AtomIdent] {
+        &self.0[1..]
+    }
+
+    /// Parses `[ '*' | <custom-ident> ]? [ '.' <custom-ident> ]*`, not empty and with no white space
+    /// inside. `getComputedStyle`'s argument (`for_cssom`) takes only a name.
+    fn parse(input: &mut CssParser, for_cssom: bool) -> Result<Self, ParseError> {
+        let name = input.try_parse(|input| {
+            if !for_cssom && input.try_parse(|i| i.expect_delim('*')).is_ok() {
+                return Ok(universal_name());
+            }
+            CustomIdent::parse(input, &[]).map(|name| AtomIdent::from(&*name.0))
+        });
+        if for_cssom {
+            return name.map(|name| Self(thin_vec::thin_vec![name]));
+        }
+        if name.is_err() {
+            input.skip_whitespace();
+        }
+        let mut classes = thin_vec::ThinVec::new();
+        while let Ok(class) = input.try_parse(|input| {
+            if !matches!(input.next_including_whitespace()?, Token::Delim('.')) {
+                return Err(ParseError::unexpected_token());
+            }
+            if input.try_parse(|i| i.expect_whitespace().map(|_| ())).is_ok() {
+                return Err(ParseError::unexpected_token());
+            }
+            CustomIdent::parse(input, &[]).map(|class| AtomIdent::from(&*class.0))
+        }) {
+            classes.push(class);
+        }
+        if name.is_err() && classes.is_empty() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        let mut all = thin_vec::thin_vec![name.unwrap_or_else(|_| universal_name())];
+        all.append(&mut classes);
+        Ok(Self(all))
+    }
+}
+
+impl ToCss for PtNameAndClassSelector {
+    fn to_css<W>(&self, dest: &mut W) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        write_name(self.name(), dest)?;
+        for class in self.classes() {
+            dest.write_char('.')?;
+            serialize_atom_identifier(&class.0, dest)?;
+        }
+        Ok(())
+    }
+}
 
 impl ToCss for PseudoElement {
     fn to_css<W>(&self, dest: &mut W) -> fmt::Result
@@ -101,7 +223,33 @@ impl ToCss for PseudoElement {
         W: fmt::Write,
     {
         use self::PseudoElement::*;
-        dest.write_str(match *self {
+        let (name, argument) = match *self {
+            ViewTransitionGroup(ref argument) => ("::view-transition-group(", argument),
+            ViewTransitionImagePair(ref argument) => ("::view-transition-image-pair(", argument),
+            ViewTransitionOld(ref argument) => ("::view-transition-old(", argument),
+            ViewTransitionNew(ref argument) => ("::view-transition-new(", argument),
+            Highlight(ref name) => {
+                dest.write_str("::highlight(")?;
+                write_name(name, dest)?;
+                return dest.write_char(')');
+            },
+            UnknownWebkit(ref name) => {
+                dest.write_str("::-webkit-")?;
+                return serialize_atom_identifier(&name.0, dest);
+            },
+            _ => return dest.write_str(self.plain_text()),
+        };
+        dest.write_str(name)?;
+        argument.to_css(dest)?;
+        dest.write_char(')')
+    }
+}
+
+impl PseudoElement {
+    /// The text of one that takes no argument.
+    fn plain_text(&self) -> &'static str {
+        use self::PseudoElement::*;
+        match *self {
             After => "::after",
             Before => "::before",
             Selection => "::selection",
@@ -131,13 +279,60 @@ impl ToCss for PseudoElement {
             ServoAnonymousTableRow => "::-servo-anonymous-table-row",
             ServoTableGrid => "::-servo-table-grid",
             ServoTableWrapper => "::-servo-table-wrapper",
-        })
+            ViewTransition => "::view-transition",
+            WebkitScrollbar => "::-webkit-scrollbar",
+            Highlight(..)
+            | ViewTransitionGroup(..)
+            | ViewTransitionImagePair(..)
+            | ViewTransitionOld(..)
+            | ViewTransitionNew(..)
+            | UnknownWebkit(..) => unreachable!("written by to_css"),
+        }
     }
 }
 
 impl ::selectors::parser::PseudoElement for PseudoElement {
     fn parses_as_element_backed(&self) -> bool {
-        matches!(self, Self::DetailsContent)
+        matches!(self, Self::DetailsContent) || self.is_named_view_transition()
+    }
+
+    // What Firefox 162 takes: the tree-abiding ones and those backed by an element.
+    fn valid_after_slotted(&self) -> bool {
+        matches!(
+            self,
+            Self::Before
+                | Self::After
+                | Self::Marker
+                | Self::Placeholder
+                | Self::FileSelectorButton
+                | Self::DetailsContent
+        ) || self.is_named_view_transition()
+    }
+
+    fn valid_after_before_or_after(&self) -> bool {
+        matches!(self, Self::Marker)
+    }
+
+    fn is_before_or_after(&self) -> bool {
+        matches!(self, Self::Before | Self::After)
+    }
+
+    fn is_in_pseudo_element_tree(&self) -> bool {
+        self.is_named_view_transition()
+    }
+
+    // <https://drafts.csswg.org/css-view-transitions-2/#pseudo-element-class-additions>
+    fn specificity_count(&self) -> u32 {
+        match self {
+            Self::ViewTransitionGroup(argument)
+            | Self::ViewTransitionImagePair(argument)
+            | Self::ViewTransitionOld(argument)
+            | Self::ViewTransitionNew(argument) => {
+                (!is_universal_name(argument.name()) || !argument.classes().is_empty()) as u32
+            },
+            Self::Highlight(name) => !is_universal_name(name) as u32,
+            _ => 1,
+        }
     }
 
     // The `supports_user_action_state` ones of Gecko's pseudo_elements.toml.
@@ -156,7 +351,9 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
                 | Self::MozRangeProgress
                 | Self::MozRangeThumb
                 | Self::MozMeterBar
-        )
+                | Self::WebkitScrollbar
+                | Self::UnknownWebkit(..)
+        ) || self.is_named_view_transition()
     }
 }
 
@@ -180,6 +377,12 @@ impl PseudoElement {
             "placeholder" => (Placeholder, true),
             "cue" => (Cue, true),
             "target-text" => (TargetText, true),
+            "view-transition" => (ViewTransition, true),
+            "-webkit-scrollbar" => (WebkitScrollbar, true),
+            // Gecko's aliases, which read back under the standard name
+            "-moz-selection" => (Selection, true),
+            "-moz-placeholder" | "-webkit-input-placeholder" => (Placeholder, true),
+            "-moz-list-bullet" | "-moz-list-number" => (Marker, true),
             "-moz-color-swatch" => (ColorSwatch, true),
             "-moz-progress-bar" => (MozProgressBar, true),
             "-moz-range-track" => (MozRangeTrack, true),
@@ -202,13 +405,52 @@ impl PseudoElement {
         (for_pages || in_user_agent_stylesheet).then_some(pseudo)
     }
 
+    /// The unknown `::-webkit-` pseudo-element called `name`, or `None` without that prefix.
+    fn unknown_webkit_from_name(name: &str) -> Option<Self> {
+        const PREFIX: &str = "-webkit-";
+        starts_with_ignore_ascii_case(name, PREFIX)
+            .then(|| Self::UnknownWebkit(AtomIdent::from(&*name[PREFIX.len()..].to_ascii_lowercase())))
+    }
+
+    /// Parses the argument of the pseudo-element called `name`, for a selector or for
+    /// `getComputedStyle` (`for_cssom`).
+    ///
+    /// Gecko: `parse_functional_pseudo_element_with_name`.
+    fn parse_functional(
+        name: &str,
+        input: &mut CssParser,
+        for_cssom: bool,
+    ) -> Result<Self, ParseError> {
+        Ok(match_ignore_ascii_case! { name,
+            // (`*` is newer than Gecko's code in this crate; release Firefox takes it)
+            "highlight" => {
+                if !for_cssom && input.try_parse(|i| i.expect_delim('*')).is_ok() {
+                    Self::Highlight(universal_name())
+                } else {
+                    Self::Highlight(AtomIdent::from(input.expect_ident()?.as_ref()))
+                }
+            },
+            "view-transition-group" => {
+                Self::ViewTransitionGroup(PtNameAndClassSelector::parse(input, for_cssom)?)
+            },
+            "view-transition-image-pair" => {
+                Self::ViewTransitionImagePair(PtNameAndClassSelector::parse(input, for_cssom)?)
+            },
+            "view-transition-old" => {
+                Self::ViewTransitionOld(PtNameAndClassSelector::parse(input, for_cssom)?)
+            },
+            "view-transition-new" => {
+                Self::ViewTransitionNew(PtNameAndClassSelector::parse(input, for_cssom)?)
+            },
+            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
+        })
+    }
+
     /// Parses `getComputedStyle`'s pseudo-element argument; `None` for one that names no
     /// pseudo-element a page may use. White space around it or inside is refused, comments are not.
     ///
-    /// Gecko: `Servo_ParsePseudoElement` and `PseudoElement::parse_ignore_enabled_state`. Those
-    /// with an argument (`::highlight()`, `::view-transition-group()`) are not in this build.
+    /// Gecko: `Servo_ParsePseudoElement` and `PseudoElement::parse_ignore_enabled_state`.
     pub fn parse_for_computed_style(text: &str) -> Option<Self> {
-        use cssparser::Token;
         let mut input = CssParser::new(text);
         // (`expect_colon` below would skip it)
         if input.try_parse(|i| i.expect_whitespace().map(|_| ())).is_ok() {
@@ -220,48 +462,64 @@ impl PseudoElement {
         if !one_colon {
             next = input.next_including_whitespace().ok()?.clone();
         }
-        let Token::Ident(name) = next else {
-            return None;
+        let pseudo = match next {
+            Token::Ident(name) => {
+                if one_colon && !selectors::parser::is_css2_pseudo_element(&name) {
+                    return None;
+                }
+                Self::from_name(&name, false)?
+            },
+            Token::Function(name) if !one_colon => input
+                .parse_nested_block(|input| Self::parse_functional(&name, input, true))
+                .ok()?,
+            _ => return None,
         };
-        if one_colon && !selectors::parser::is_css2_pseudo_element(&name) {
+        if input.next_including_whitespace().is_ok() || pseudo == Self::WebkitScrollbar {
             return None;
         }
-        if input.next_including_whitespace().is_ok() {
-            return None;
-        }
-        Self::from_name(&name, false)
+        Some(pseudo)
     }
 }
 
-/// The number of eager pseudo-elements. Keep this in sync with cascade_type.
+/// The number of eager pseudo-elements.
 pub const EAGER_PSEUDO_COUNT: usize = 4;
+
+/// The eager pseudo-elements, each at its `index()`. Keep this in sync with cascade_type.
+const EAGER_PSEUDOS: [PseudoElement; EAGER_PSEUDO_COUNT] = [
+    PseudoElement::After,
+    PseudoElement::Before,
+    PseudoElement::Selection,
+    PseudoElement::FirstLetter,
+];
 
 impl PseudoElement {
     /// Gets the canonical index of this eagerly-cascaded pseudo-element.
     #[inline]
     pub fn eager_index(&self) -> usize {
         debug_assert!(self.is_eager());
-        self.clone() as usize
+        self.index()
     }
 
-    /// An index for this pseudo-element to be indexed in an enumerated array.
+    /// An index for this pseudo-element to be indexed in an enumerated array. Those that differ
+    /// only in their argument share it.
     #[inline]
-    pub fn index(&self) -> usize {
-        self.clone() as usize
+    pub const fn index(&self) -> usize {
+        // SAFETY: #[repr(u8)] puts the discriminant first, see
+        // https://doc.rust-lang.org/std/mem/fn.discriminant.html
+        unsafe { *(self as *const Self as *const u8) as usize }
     }
 
-    /// An array of `None`, one per pseudo-element.
-    pub fn pseudo_none_array<T>() -> [Option<T>; PSEUDO_COUNT] {
-        Default::default()
+    /// This pseudo-element without its argument.
+    #[inline]
+    pub fn kind(&self) -> PseudoKind {
+        PseudoKind(std::num::NonZeroU8::MIN.saturating_add(self.index() as u8))
     }
 
     /// Creates a pseudo-element from an eager index.
     #[inline]
     pub fn from_eager_index(i: usize) -> Self {
-        const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
-        assert!(i < EAGER_PSEUDO_COUNT);
-        let result: PseudoElement = unsafe { mem::transmute(i as u8) };
-        debug_assert!(result.is_eager());
+        let result = EAGER_PSEUDOS[i].clone();
+        debug_assert!(result.is_eager() && result.index() == i);
         result
     }
 
@@ -274,7 +532,40 @@ impl PseudoElement {
     /// Whether this is an unknown ::-webkit- pseudo-element.
     #[inline]
     pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
-        false
+        matches!(self, PseudoElement::UnknownWebkit(..))
+    }
+
+    /// Whether this is one of the view transition pseudo-elements that take a name.
+    #[inline]
+    pub fn is_named_view_transition(&self) -> bool {
+        matches!(
+            self,
+            Self::ViewTransitionGroup(..)
+                | Self::ViewTransitionImagePair(..)
+                | Self::ViewTransitionOld(..)
+                | Self::ViewTransitionNew(..)
+        )
+    }
+
+    /// Whether a rule for `selector` applies to this pseudo-element: the same one, or the same with
+    /// the name `*`. A selector with classes matches none, because only a running
+    /// view transition has them, and the runtime runs none.
+    ///
+    /// Gecko: `PseudoElement::matches`.
+    pub fn matches(&self, selector: &PseudoElement) -> bool {
+        match (self, selector) {
+            (Self::ViewTransitionGroup(own), Self::ViewTransitionGroup(wanted))
+            | (Self::ViewTransitionImagePair(own), Self::ViewTransitionImagePair(wanted))
+            | (Self::ViewTransitionOld(own), Self::ViewTransitionOld(wanted))
+            | (Self::ViewTransitionNew(own), Self::ViewTransitionNew(wanted)) => {
+                (is_universal_name(wanted.name()) || own.name() == wanted.name())
+                    && wanted.classes().is_empty()
+            },
+            (Self::Highlight(own), Self::Highlight(wanted)) => {
+                is_universal_name(wanted) || own == wanted
+            },
+            _ => self == selector,
+        }
     }
 
     /// Whether this pseudo-element is the ::marker pseudo.
@@ -381,6 +672,14 @@ impl PseudoElement {
             | PseudoElement::MozMeterBar
             | PseudoElement::Cue
             | PseudoElement::TargetText
+            | PseudoElement::Highlight(..)
+            | PseudoElement::ViewTransition
+            | PseudoElement::ViewTransitionGroup(..)
+            | PseudoElement::ViewTransitionImagePair(..)
+            | PseudoElement::ViewTransitionOld(..)
+            | PseudoElement::ViewTransitionNew(..)
+            | PseudoElement::WebkitScrollbar
+            | PseudoElement::UnknownWebkit(..)
             | PseudoElement::ServoTextControlInnerContainer
             | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
             PseudoElement::ServoAnonymousBox
@@ -434,13 +733,13 @@ impl PseudoElement {
 
     /// Whether this pseudo-element is the ::highlight pseudo.
     pub fn is_highlight(&self) -> bool {
-        false
+        matches!(self, PseudoElement::Highlight(..))
     }
 
     /// Whether this pseudo-element takes an argument.
     #[inline]
     pub fn has_argument(&self) -> bool {
-        false
+        self.is_highlight() || self.is_named_view_transition()
     }
 
     /// Whether this pseudo-element is the ::target-text pseudo.
@@ -478,7 +777,7 @@ impl PseudoElement {
                     | Self::MozMeterBar
                     | Self::ServoTextControlInnerContainer
                     | Self::ServoTextControlInnerEditor,
-            )
+            ) || self.is_named_view_transition()
     }
 }
 
@@ -816,8 +1115,22 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
     }
 
     fn parse_pseudo_element(&self, name: CowRcStr<'i>) -> Result<PseudoElement, ParseError> {
-        PseudoElement::from_name(&name, self.in_user_agent_stylesheet())
-            .ok_or_else(|| ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
+        let known = PseudoElement::from_name(&name, self.in_user_agent_stylesheet());
+        // `@supports` says no to every `::-webkit-` name that is not an alias
+        let pseudo = if self.for_supports_rule {
+            known.filter(|p| *p != PseudoElement::WebkitScrollbar)
+        } else {
+            known.or_else(|| PseudoElement::unknown_webkit_from_name(&name))
+        };
+        pseudo.ok_or_else(|| ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
+    }
+
+    fn parse_functional_pseudo_element(
+        &self,
+        name: CowRcStr<'i>,
+        parser: &mut CssParser<'i>,
+    ) -> Result<PseudoElement, ParseError> {
+        PseudoElement::parse_functional(&name, parser, false)
     }
 
     fn default_namespace(&self) -> Option<Namespace> {
