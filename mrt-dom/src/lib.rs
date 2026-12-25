@@ -9,7 +9,7 @@ mod lang;
 pub mod loaded;
 mod sink;
 mod xml;
-pub use dimension::{parse_html_dimension, HtmlDimension};
+pub use dimension::{parse_html_dimension, parse_html_integer, HtmlDimension};
 pub use forms::*;
 pub use images::ImageState;
 pub use lang::lang_matches;

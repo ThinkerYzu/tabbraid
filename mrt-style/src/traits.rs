@@ -620,15 +620,6 @@ impl<'a> TElement for H<'a> {
             HtmlDimension::Integer(v) | HtmlDimension::Pixels(v) => LengthPercentage::Length(NoCalcLength::from_px(v as f32)),
             HtmlDimension::Percent(v) => LengthPercentage::Percentage(style::values::specified::NoCalcPercentage::new(v as f32 / 100.0)),
         };
-        fn color(value: &str) -> Option<(u8, u8, u8)> {
-            let v = value.strip_prefix('#')?;
-            let h = |s: &str| u8::from_str_radix(s, 16).ok();
-            match v.len() {
-                3 => Some((h(&v[0..1])?, h(&v[1..2])?, h(&v[2..3])?)),
-                6 => Some((h(&v[0..2])?, h(&v[2..4])?, h(&v[4..6])?)),
-                _ => None,
-            }
-        }
 
         let tag = self.node().name;
         let tag = self.name_atom(tag);
@@ -744,9 +735,15 @@ impl<'a> TElement for H<'a> {
                     push_css(&format!("border-top-width:{n}px;border-right-width:{n}px;border-bottom-width:{n}px;border-left-width:{n}px"));
                 }
             }
-            // Gecko: HTMLTableCellElement::MapAttributesIntoRule (nowrap)
-            if *name == local_name!("nowrap") && [local_name!("td"), local_name!("th")].contains(tag) {
-                push_css("text-wrap-mode:nowrap");
+            // Gecko: HTMLTableCellElement::MapAttributesIntoRule (nowrap). In quirks mode a width that is a
+            // nonzero integer takes its place: the text wraps, and the width is the cell's least one
+            // (GetISizeInfo in BasicTableLayoutStrategy.rs).
+            if is_html && a.ns == 0 && *name == local_name!("nowrap") && matches!(&**tag, "td" | "th") {
+                let width = || self.attr(&local_name!("width")).and_then(mrt_dom::parse_html_dimension);
+                let wraps = quirks == QuirksMode::Quirks && width().is_some_and(|d| matches!(d, HtmlDimension::Integer(_)) && !d.is_zero());
+                if !wraps {
+                    push_css("text-wrap-mode:nowrap");
+                }
             }
             // The width and height attributes that are the CSS width and height (Gecko:
             // nsGenericHTMLElement::MapWidthAttributeInto, MapHeightAttributeInto and
@@ -823,14 +820,33 @@ impl<'a> TElement for H<'a> {
                 }
             }
             if *name == local_name!("bgcolor") {
-                if let Some((r, g, b)) = color(value) {
-                    use style::color::AbsoluteColor;
-                    use style::values::specified::Color;
-                    push(PropertyDeclaration::BackgroundColor(Color::from_absolute_color(AbsoluteColor::srgb_legacy(r, g, b, 1.0))));
+                if let Some(color) = crate::color_attribute::parse(value) {
+                    push(PropertyDeclaration::BackgroundColor(style::values::specified::Color::from_absolute_color(color)));
                 }
             }
             if *name == local_name!("hidden") {
                 push(PropertyDeclaration::Display(style::values::specified::Display::None));
+            }
+        }
+
+        // Gecko: HTMLHRElement::MapAttributesIntoRule (size, color, noshade)
+        //
+        // A plain rule has its size as height, inside the inset border of html.css. One with a color or
+        // noshade is only a border, half of the size on each side and round at the ends, or a single line at
+        // the top when half of the size is less than a pixel.
+        if is_html && *tag == local_name!("hr") {
+            let size = self.attr(&local_name!("size")).and_then(|v| mrt_dom::parse_html_integer(v, 1, 1000));
+            let color = self.attr(&local_name!("color")).and_then(crate::color_attribute::parse);
+            if color.is_some() || self.attr(&LocalName::from("noshade")).is_some() {
+                match size.map_or(1.0, |n| n as f32 / 2.0) {
+                    side if side < 1.0 => push_css("height:auto;border-top-width:1px;border-top-style:solid"),
+                    side => push_css(&format!("height:auto;border-width:{side}px;border-style:solid;border-radius:10000px")),
+                }
+            } else if let Some(n) = size {
+                push_css(&format!("height:{n}px"));
+            }
+            if let Some(color) = color {
+                push(PropertyDeclaration::Color(style::values::specified::ColorPropertyValue(style::values::specified::Color::from_absolute_color(color))));
             }
         }
 

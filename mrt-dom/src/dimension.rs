@@ -40,9 +40,31 @@ pub fn parse_html_dimension(value: &str) -> Option<HtmlDimension> {
     })
 }
 
+/// Parses an attribute that is an integer, brought into `min..=max` (Gecko: nsAttrValue::ParseIntWithBounds);
+/// None when it is no integer.
+///
+/// White space, a sign and digits; whatever follows is ignored. A number over i32 is no integer.
+pub fn parse_html_integer(value: &str, min: i32, max: i32) -> Option<i32> {
+    let v = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+    let signed = v.strip_prefix(['-', '+']).unwrap_or(v);
+    let digits = signed.bytes().take_while(u8::is_ascii_digit).count();
+    let end = v.len() - signed.len() + digits;
+    v[..end].parse::<i32>().ok().map(|n| n.clamp(min, max))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_html_dimension as parse, HtmlDimension::*};
+    use super::{parse_html_dimension as parse, parse_html_integer, HtmlDimension::*};
+
+    #[test]
+    fn html_integers() {
+        for (value, want) in [("5", 5), (" \n007x", 7), ("+5", 5), ("5.9", 5), ("0", 1), ("-3", 1), ("2000", 1000), ("2147483647", 1000)] {
+            assert_eq!(parse_html_integer(value, 1, 1000), Some(want), "{value:?}");
+        }
+        for value in ["", " ", "x", "-", "+-5", "- 5", ".5", "2147483648", "-2147483649", "\u{a0}5"] {
+            assert_eq!(parse_html_integer(value, 1, 1000), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn html_dimensions() {

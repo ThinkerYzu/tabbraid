@@ -6316,6 +6316,7 @@ impl nsCSSFrameConstructor {
         // content is its parent's). The frame is given the values (HTMLTableCellElement::ParseAttribute).
         if (aItem.mFCData.mBits & FCDATA_IS_WRAPPER_ANON_BOX) == 0 {
             cellFrame.SetSpans(self.ParseClampedNonNegativeInt(content, "rowspan", 1, 0, MAX_ROWSPAN), self.ParseClampedNonNegativeInt(content, "colspan", 1, 1, MAX_COLSPAN));
+            cellFrame.SetHasNowrapAttr(self.HasAttr(content, "nowrap"));
         }
 
         // Resolve pseudo style and initialize the body cell frame

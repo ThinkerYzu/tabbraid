@@ -67,6 +67,8 @@ pub struct nsTableCellFrame_Members {
     // ADAPTER: the parsed `rowspan` and `colspan` attributes (see the top of the file).
     pub mRowSpan: i32,
     pub mColSpan: i32,
+    // ADAPTER: whether the element has a `nowrap` attribute (see SetHasNowrapAttr).
+    pub mHasNowrapAttr: bool,
 }
 
 // (ids: this crate's own numbers, 7000..7019 belong to the table cell, row and row group frames.)
@@ -111,6 +113,7 @@ impl nsTableCellFrame {
                     mDesiredSize: LogicalSize::new__WritingMode(self.0.GetWritingMode()),
                     mRowSpan: 1,
                     mColSpan: 1,
+                    mHasNowrapAttr: false,
                 })) as usize;
                 self.0.SetOwnedPointerProperty::<nsTableCellFrame_Members>(CellMembersProperty(), p);
                 p
@@ -133,6 +136,16 @@ impl nsTableCellFrame {
         let members = self.Members();
         members.mRowSpan = aRowSpan;
         members.mColSpan = aColSpan;
+    }
+
+    // ADAPTER: whether the cell's element has a `nowrap` attribute, which Gecko's GetISizeInfo
+    // (BasicTableLayoutStrategy) asks the content for. The frame constructor sets it, as SetSpans.
+    pub fn SetHasNowrapAttr(&self, aHasNowrapAttr: bool) {
+        self.Members().mHasNowrapAttr = aHasNowrapAttr;
+    }
+
+    pub fn HasNowrapAttr(&self) -> bool {
+        self.Members().mHasNowrapAttr
     }
 
     // Gecko: layout/tables/nsTableCellFrame.h nsTableCellFrame::GetTableRowFrame

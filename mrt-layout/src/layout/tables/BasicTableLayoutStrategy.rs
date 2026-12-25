@@ -178,10 +178,9 @@ fn GetISizeInfo(aRenderingContext: Option<gfxContext>, aFrame: nsIFrame, aWM: Wr
         // that coord value as the minimum isize.
         // This is kept up-to-date with dynamic changes to nowrap by code in
         // nsTableCellFrame::AttributeChanged
-        // NOT PORTED: `aFrame->GetContent()->AsElement()->HasAttr(nsGkAtoms::nowrap)`; nsIContent
-        // keeps no attributes, so the quirk never applies (the condition below is `false`).
-        let hasNowrapAttr = false;
-        if aIsCell && c > minCoord && isQuirks && hasNowrapAttr {
+        // ADAPTER: `aFrame->GetContent()->AsElement()->HasAttr(nsGkAtoms::nowrap)`; nsIContent keeps no
+        // attributes, so the frame constructor gave the frame the answer.
+        if aIsCell && c > minCoord && isQuirks && nsTableCellFrame::from_frame(aFrame).HasNowrapAttr() {
             minCoord = c;
         }
         prefCoord = std::cmp::max(c, minCoord);

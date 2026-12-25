@@ -1,0 +1,3 @@
+{
+  "about": "nowrap on a cell in quirks mode (GAPS B591): with a width that is a nonzero integer the text wraps and the width is the cell's least one; other widths, CSS widths, changes by script"
+}

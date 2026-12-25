@@ -241,31 +241,13 @@ pub fn GetBorderWidth(aFrameborder: nsFrameborder, aBorder: Option<&str>, aParen
         return 0;
     }
     if let Some(attr) = aBorder {
-        let intVal = ParseHTMLIntegerWithBounds(attr, 0, 100).unwrap_or(0);
+        let intVal = mrt_style::mrt_dom::parse_html_integer(attr, 0, 100).unwrap_or(0);
         return intVal * AppUnitsPerCSSPixel();
     }
     if aParentBorderWidth >= 0 {
         return aParentBorderWidth;
     }
     DEFAULT_BORDER_WIDTH_PX * AppUnitsPerCSSPixel()
-}
-
-// Gecko: dom/base/nsAttrValue.cpp nsAttrValue::ParseIntWithBounds (nsContentUtils::ParseHTMLInteger:
-// leading ASCII whitespace, an optional sign, the digits; clamped to the bounds).
-fn ParseHTMLIntegerWithBounds(aValue: &str, aMin: i32, aMax: i32) -> Option<i32> {
-    let v = aValue.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
-    let (negative, v) = match v.chars().next() {
-        Some('-') => (true, &v[1..]),
-        Some('+') => (false, &v[1..]),
-        _ => (false, v),
-    };
-    let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let n = digits.parse::<i64>().unwrap_or(i64::MAX);
-    let n = if negative { -n } else { n };
-    Some(n.clamp(aMin as i64, aMax as i64) as i32)
 }
 
 // Gecko: layout/generic/nsFrameSetFrame.h nsHTMLFramesetFrame

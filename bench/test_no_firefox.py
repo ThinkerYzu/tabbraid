@@ -659,8 +659,9 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(lines[-1], want)
 
     def test_dimension_attributes(self):
-        """Task 656d923b (B563): width and height by HTML's dimension rules, and align on hr, caption and table, as
-        in Firefox 162 (dimension-attributes.firefox.json, the log of compare_bridge.py dimension-attributes)."""
+        """Tasks 656d923b and 4144a7b4 (B563, B591): width and height by HTML's dimension rules, align on hr, caption
+        and table, and size, color and noshade on hr, as in Firefox 162 (dimension-attributes.firefox.json, the
+        log of compare_bridge.py dimension-attributes)."""
         name = "dimension-attributes.html"
         self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
         result, data = self.run_page("dimension-attributes")
@@ -669,6 +670,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
         self.assertTrue(lines, log[-2000:])
         want = json.loads((HERE / "bridge-cases/dimension-attributes.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
+    def test_cell_nowrap_quirks(self):
+        """Task 4144a7b4 (B591): nowrap on a cell with a width, in quirks mode, as in Firefox 162
+        (cell-nowrap-quirks.firefox.json, the log of compare_bridge.py cell-nowrap-quirks)."""
+        name = "cell-nowrap-quirks.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("cell-nowrap-quirks")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "cell-nowrap-quirks.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/cell-nowrap-quirks.firefox.json").read_text())
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 

@@ -1854,7 +1854,7 @@ impl LayoutState {
 fn attribute_reframes(dom: &Dom, node: NodeId, name: &str) -> Option<NodeId> {
     let tag = dom.tag(node);
     let reframe = match name {
-        "colspan" | "rowspan" => matches!(tag, "td" | "th"),
+        "colspan" | "rowspan" | "nowrap" => matches!(tag, "td" | "th"),
         "span" => matches!(tag, "col" | "colgroup"),
         "alt" | "src" | "width" | "height" => matches!(tag, "img" | "video" | "audio" | "iframe" | "canvas" | "embed" | "object" | "svg" | "input"),
         "viewBox" | "viewbox" => tag == "svg",

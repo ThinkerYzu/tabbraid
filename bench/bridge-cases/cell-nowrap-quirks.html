@@ -1,0 +1,22 @@
+<meta charset="utf-8">
+<title>nowrap on a cell with a width, in quirks mode (GAPS B591)</title>
+<!-- No doctype: the page is in quirks mode. The words are boxes, so that no size depends on a font. -->
+<style>body { margin: 0 } td, th { padding: 0 } i { display: inline-block; width: 60px; height: 10px } td, th { font-size: 0 }</style>
+<div id="root"></div>
+<script>
+const L = window.__log = [document.compatMode], root = document.getElementById("root");
+const r = v => Math.round(v * 2) / 2, W = "<i></i> <i></i> <i></i> <i></i>";
+const cells = () => [...root.querySelectorAll("td, th")].map(e => { const b = e.getBoundingClientRect(); return `${getComputedStyle(e).whiteSpace} ${r(b.width)}x${r(b.height)}`; }).join(", ");
+// The table is as narrow as its cells allow, so that the least width of a cell shows.
+const row = html => { root.innerHTML = `<table cellspacing=0 cellpadding=0 width=10><tr>${html}</table>`; return cells(); };
+for (const width of ["", "width=100", "width=' 100px'", "width=100.5", "width=100.", "width=0", "width=-5", "width=x", "width='50%'", "width=1", "width=500", "style='width: 100px'", "width=100 style='width: 150px'", "width=100 style='white-space: nowrap'", "width=100 style='width: auto'"]) {
+  for (const tag of ["td", "th"]) L.push(`<${tag} ${width}>: ${row(`<${tag} ${width}>${W}</${tag}><td>${W}</td>`)}; nowrap: ${row(`<${tag} nowrap ${width}>${W}</${tag}><td>${W}</td>`)}`);
+}
+L.push(`colspan: ${row(`<td nowrap colspan=2 width=130>${W}</td></tr><tr><td><i></i></td><td></td>`)}`);
+// changes by script
+row(`<td width=100>${W}</td><td>${W}</td>`);
+const c = root.querySelector("td"), say = what => L.push(`${what}: ${cells()}`);
+say("made"); c.setAttribute("nowrap", ""); say("nowrap"); c.setAttribute("width", "50%"); say("50%"); c.setAttribute("width", "110"); say("110"); c.removeAttribute("width"); say("no width");
+c.width = "90"; say("90"); c.removeAttribute("nowrap"); say("no nowrap");
+L.push("end");
+</script>

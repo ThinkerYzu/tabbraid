@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <meta charset="utf-8">
-<title>The width and height attributes, and align on hr, caption and table (GAPS B563)</title>
+<title>The width and height attributes, align on hr, caption and table, and size, color and noshade on hr (GAPS B563, B591)</title>
 <!-- Computed values are read in a container that is not displayed, so that they are the mapped ones and not
      the sizes of the boxes. The width of a <marquee> without one, -moz-available, is read as auto: the
      runtime's Stylo does not have that keyword. -->
@@ -54,6 +54,31 @@ for (const v of ["top", "bottom", "left", ""]) {
 }
 root.innerHTML = `<table cellpadding=0 cellspacing=0><colgroup width="60abc"><col><col width=" 90"></colgroup><tr><td><td></table>`;
 L.push(`box cols: ${[...root.querySelectorAll("td")].map(e => r(e.getBoundingClientRect().width))}`);
+
+// size, color and noshade on hr
+const line = e => { const s = getComputedStyle(e); return `${s.height}, ${s.borderTopWidth} ${s.borderRightWidth} ${s.borderBottomWidth} ${s.borderLeftWidth}, ${s.borderTopStyle} ${s.borderRightStyle} ${s.borderBottomStyle} ${s.borderLeftStyle}, ${s.borderTopLeftRadius} ${s.borderBottomRightRadius}, ${s.color} ${s.borderTopColor}`; };
+for (const v of [null, "5", "1", "2", "3", "0", "-4", "+6", " 7x", "8.9", "50%", "1000", "2000", "2147483648", "", "x"]) {
+  for (const extra of [{}, { noshade: "" }, { color: "green" }]) { const e = make("hr", v === null ? extra : { size: v, ...extra }); hidden.append(e); L.push(`hr size=${JSON.stringify(v)} ${Object.keys(extra)}: ${line(e)}`); }
+}
+const COLORS = ["red", " ReD\n", "#0f8", "#00FF80", "00ff80", "chucknorris", "#", "#12", "f", "#ff00ff80", "000012000034000056", "\u00e9", "light  blue", "lightblue", "transparent", "Transparent", "", " ", "currentcolor", "ButtonText", "inherit",
+  "rgb(1, 2, 3)", "#ggg", "#0f08", "\u{1f600}ff", "123456789abcdef0123456789abcdef0", "f".repeat(130) + "0"];
+for (const v of COLORS) {
+  const e = make("hr", { color: v }), t = make("table", { bgcolor: v }); hidden.append(e, t);
+  L.push(`color ${JSON.stringify(v)}: ${getComputedStyle(e).color} ${getComputedStyle(e).borderTopStyle}; bgcolor ${getComputedStyle(t).backgroundColor}`);
+}
+{ const e = make("hr", { size: 9, noshade: "" }, "http://www.w3.org/2000/svg"); hidden.append(e); L.push(`svg hr: ${line(e)}`); }
+{ const e = make("hr"); e.setAttributeNS("urn:x", "x:size", "9"); e.setAttributeNS("urn:x", "x:noshade", ""); hidden.append(e); L.push(`x:size: ${line(e)}`); }
+for (const attrs of [{}, { size: 5 }, { size: 1 }, { size: 5, noshade: "" }, { size: 1, noshade: "" }, { size: 20, color: "red", width: 100 }]) {
+  const h = make("hr", attrs), after = make("div"); root.replaceChildren(h, after); const b = h.getBoundingClientRect();
+  L.push(`box ${JSON.stringify(attrs)}: ${r(b.width)}x${r(b.height)} next ${r(after.getBoundingClientRect().top - root.getBoundingClientRect().top)}`);
+}
+{ const h = make("hr"); root.replaceChildren(h); const say = what => L.push(`hr ${what}: ${r(h.getBoundingClientRect().height)} ${line(h)}`);
+  h.setAttribute("size", 10); say("size=10"); h.setAttribute("noshade", ""); say("noshade"); h.setAttribute("color", "blue"); say("blue"); h.removeAttribute("noshade"); say("no noshade"); h.setAttribute("size", 4); say("size=4"); h.removeAttribute("color"); say("no color"); h.removeAttribute("size"); say("no size"); }
+{ const d = make("div"); d.innerHTML = `<style>.own { height: 4px; border: 3px dotted lime; border-radius: 1px; color: navy }</style><hr class=own size=30><hr class=own size=30 color=red>`; hidden.append(d);
+  for (const h of d.querySelectorAll("hr")) L.push(`css hr: ${line(h)}`); }
+
+// nowrap is not kept from a cell with a width here (cell-nowrap-quirks.html has the quirk)
+for (const v of [null, "100", "0", "50%"]) { const e = make("td", v === null ? { nowrap: "" } : { nowrap: "", width: v }); hidden.append(e); L.push(`nowrap width=${v}: ${getComputedStyle(e).whiteSpace}`); }
 
 // author CSS wins over the attributes
 { const d = make("div", { id: "css" }); d.innerHTML = `<hr width=50 align=right><table width=50 height=50><caption align=bottom></table>`; hidden.append(d);
