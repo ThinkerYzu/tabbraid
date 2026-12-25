@@ -1115,6 +1115,104 @@ class Headless(Service):
                 self.assertEqual(sorted(f["url"].rpartition("?")[2] for f in frames.values() if f["url"].startswith(other)), ["new", "newer"], frames)
         self.run_async(flow())
 
+    def test_slow_written_scripts_do_not_hold_the_page(self):
+        """B554: a script written into a frame blocks that document's parser only: the page runs on, the
+        load events wait, later writes and close() keep their order; a frame opened again, navigated or
+        removed meanwhile does not run it and holds no load"""
+        held = threading.Event()
+        page = """<!doctype html><title>slow written scripts</title><body><script>
+            const log = [], loads = [];
+            const ids = doc => [...doc.querySelectorAll('[id]')].map(e => e.id).join('');
+            const ext = name => '<script src="/s/' + name + '.js"></scr' + 'ipt>';
+            window.ran = (win, name) => {
+              log.push(name + ' ' + win.document.readyState + ' ' + ids(win.document));
+              if (name === 'one') { win.document.write(ext('two') + '<i id=x></i>'); win.document.write('<i id=y></i>'); }
+            };
+            onload = () => loads.push('page');
+            const frame = (name, html) => {
+              const f = document.createElement('iframe');
+              f.onload = () => loads.push(name);
+              document.body.append(f);
+              loads.length = 0;
+              f.contentDocument.write(html);
+              return f;
+            };
+            const kept = frame('kept', '<i id=a></i>' + ext('one') + '<i id=b></i>');
+            kept.contentDocument.write('<i id=c></i>');
+            kept.contentDocument.close();
+            const again = frame('again', ext('never'));
+            again.contentDocument.open();
+            again.contentDocument.write('<i id=n></i>');
+            again.contentDocument.close();
+            const gone = frame('gone', ext('never'));
+            gone.contentDocument.close();
+            gone.remove();
+            const moved = frame('moved', ext('never'));
+            moved.contentDocument.close();
+            moved.srcdoc = '<i id=s></i>';
+            const state = () => [ids(kept.contentDocument), kept.contentDocument.readyState, ids(again.contentDocument),
+              ids(moved.contentDocument), log.join(), loads.slice().sort().join(), document.readyState];
+            </script>"""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.removeprefix("/s/").partition(".")[0]
+                if self.path.startswith("/s/"):
+                    held.wait(20)
+                text = page if self.path == "/page" else f"parent.ran(window, '{name}');" if self.path.startswith("/s/") else ""
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html" if self.path == "/page" else "text/javascript")
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text.encode())
+                except OSError:
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.addCleanup(held.set)
+        self.start(f"http://a.localhost:{site.server_port}/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                end = time.monotonic() + 20
+                while True:
+                    main = next((f for f in (await self.ok(client, "page.info", runtime_id=rid))["frames"] if f.get("document_id")), None)
+                    if main or time.monotonic() > end:
+                        break
+                    await asyncio.sleep(0.1)
+                doc = main["document_id"]
+
+                async def until(want):
+                    end = time.monotonic() + 20
+                    while True:
+                        value = await self.value_of(client, rid, doc, "() => state()")
+                        if value == want or time.monotonic() > end:
+                            self.assertEqual(value, want)
+                            return
+                        await asyncio.sleep(0.1)
+
+                waiting = ["a", "loading", "n", "s", "", "again,moved", "interactive"]
+                await until(waiting)
+                await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
+                    window.beat = setInterval(() => { gap = Math.max(gap, Date.now() - last); last = Date.now(); }, 50); }""")
+                # (longer than the 5 s after which the page's own waits give up)
+                await asyncio.sleep(6)
+                self.assertLess(await self.value_of(client, rid, doc, "() => { clearInterval(beat); return gap; }"), 1000)
+                await until(waiting)
+                held.set()
+                await until(["axybc", "complete", "n", "s", "one loading a,two loading a", "again,kept,moved,page", "complete"])
+                self.assertEqual(await self.value_of(client, rid, doc, "() => loads.slice(-2)"), ["kept", "page"])
+        self.run_async(flow())
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")

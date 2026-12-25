@@ -54,7 +54,7 @@ unsafe extern "C" {
     ) -> *mut MrtParser;
     fn mrt_parser_begin_document(sink: *const MrtSink, text: *const u16, len: u32) -> *mut MrtParser;
     fn mrt_parser_begin_script_created(sink: *const MrtSink, declarative_shadow_roots: i32) -> *mut MrtParser;
-    fn mrt_parser_insert(p: *mut MrtParser, text: *const u16, len: u32);
+    fn mrt_parser_insert(p: *mut MrtParser, text: *const u16, len: u32, after: u32);
     fn mrt_parser_end(p: *mut MrtParser);
     fn mrt_parser_chunks(p: *mut MrtParser) -> u32;
     fn mrt_parser_done(p: *mut MrtParser) -> i32;
@@ -133,19 +133,25 @@ impl DocumentParser {
         DocumentParser { parser, xml: None, _sink: sink, ctx, done: false }
     }
 
-    /// document.write's text, at the insertion point (before the input not parsed yet). Returns the
-    /// `limit` to resume with so that only this text is parsed (and what its scripts write); None for
-    /// an XML document's parser, which takes no writes.
-    pub fn insert(&mut self, html: &str) -> Option<u32> {
+    /// document.write's text, at the insertion point: before the input not parsed yet, or, with
+    /// `after`, before its last `after` pieces only (a parser that waits for a script keeps the text
+    /// written meanwhile in order). Returns the `limit` to resume with so that only this text is
+    /// parsed (and what its scripts write); None for an XML document's parser, which takes no writes.
+    pub fn insert(&mut self, html: &str, after: Option<u32>) -> Option<u32> {
         if self.parser.is_null() || self.done {
             return None;
         }
         let units: Vec<u16> = crate::private_form_to_utf16(html);
         unsafe {
             let limit = mrt_parser_chunks(self.parser);
-            mrt_parser_insert(self.parser, units.as_ptr(), units.len() as u32);
+            mrt_parser_insert(self.parser, units.as_ptr(), units.len() as u32, after.unwrap_or(u32::MAX));
             Some(limit)
         }
+    }
+
+    /// How many pieces of input are not parsed yet (`insert`'s `after`).
+    pub fn pieces(&self) -> u32 {
+        if self.parser.is_null() { 0 } else { unsafe { mrt_parser_chunks(self.parser) } }
     }
 
     /// The input is complete (document.close's explicit EOF).

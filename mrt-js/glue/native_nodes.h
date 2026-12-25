@@ -1966,10 +1966,13 @@ static bool Global_mrtSerialize(JSContext* cx, unsigned argc, JS::Value* vp) {
 // write inserts its text and parses it at once, up to the end of that text, as nsHtml5Parser::Parse
 // does: the nodes are in the document when write returns, and each script in it runs where it is,
 // through the document's window's scripts service (__mrt.parserScript; no script runs in a document
-// without a window). Elsewhere a write is ignored while an external or module script runs (Gecko's
-// ignore-destructive-writes counter, which bridge.js's runScriptElement counts), else it stops that
-// parser and opens the document. An external script in the written text runs at once (the bridge
-// fetches it at once), where Gecko waits for the script that wrote it to finish (GAPS B54).
+// without a window). An external classic script in the written text blocks the parser instead (Gecko's
+// pending parsing-blocking script): the write returns with the rest of its text not parsed, text
+// written meanwhile is kept in order, and bridge.js's blockParser runs the script in a task of its own
+// once it has loaded, after which the parser goes on (ResumeBlockedParser). In the load's parser it
+// runs when the writing script has returned (mrt_js_parser_blocked_script). Elsewhere a write is
+// ignored while an external or module script runs (Gecko's ignore-destructive-writes counter, which
+// bridge.js's runScriptElement counts), else it stops that parser and opens the document.
 
 enum WriteParserOp { WP_HAS, WP_BEGIN, WP_INSERT, WP_RESUME, WP_END, WP_STOP };
 static const int32_t kMaxWriteDepth = 20;  // (Gecko's NS_MAX_DOCUMENT_WRITE_DEPTH)
@@ -1981,12 +1984,26 @@ static MrtJs::WriteState WriteStateOf(uint32_t doc) {
   auto it = tJs->writeStates.find(doc);
   return it == tJs->writeStates.end() ? MrtJs::WriteState() : it->second;
 }
+// Document `doc`'s parser is blocked at script element `script`, or with 0 no longer.
+static void SetParserBlocked(uint32_t doc, uint32_t script) {
+  if (script) tJs->writeStates[doc].blocked = script;
+  else if (auto it = tJs->writeStates.find(doc); it != tJs->writeStates.end()) it->second.blocked = 0;
+  EraseIdleWriteState(doc);
+}
+// Stops document `doc`'s parser, if it has one, and forgets the script it is blocked at (Gecko's
+// Terminate, which cancels the pending parsing-blocking script).
+static void StopParser(uint32_t doc) {
+  WriteParser(WP_STOP, doc);
+  SetParserBlocked(doc, 0);
+}
 // The window of document `doc` (its defaultView), or null.
 static JSObject* WindowOfDocument(uint32_t doc) { return IsScriptingDocument(doc) ? WindowGlobalForDoc(doc) : nullptr; }
 
 // Parses document `doc`'s input down to `limit` pieces (what the insert returned, 0 for all of it),
-// running each script the parser pops before going on.
+// running each script the parser pops before going on, until one blocks the parser. Nothing while the
+// parser is blocked.
 static bool ParseWritten(JSContext* cx, uint32_t doc, uint32_t limit) {
+  if (WriteStateOf(doc).blocked) return true;
   if (WriteStateOf(doc).level > kMaxWriteDepth) {
     JS_ReportErrorASCII(cx, "document.write: too much recursion");
     return false;
@@ -1998,11 +2015,21 @@ static bool ParseWritten(JSContext* cx, uint32_t doc, uint32_t limit) {
     ParserStopped(tJs, parserGlobal, tJs->callbackDepth == 0);
     if (script <= 0) break;
     JS::RootedObject window(cx, WindowOfDocument(doc));
-    if (window) CallNodeHook(cx, window, "parserScript", uint32_t(script));
+    if (window) CallNodeHook(cx, window, "writtenScript", uint32_t(script));
+    if (WriteStateOf(doc).blocked) break;
   }
-  MrtJs::WriteState& st = tJs->writeStates[doc];
-  st.level--;
-  if (!st.nesting && !st.ignore && !st.level) tJs->writeStates.erase(doc);
+  tJs->writeStates[doc].level--;
+  EraseIdleWriteState(doc);
+  return true;
+}
+// The script that blocked document `doc`'s script-created parser has run: the parser goes on, unless
+// that script blocked it again; at the end of a closed document's input, what document.close does.
+static bool ResumeBlockedParser(JSContext* cx, uint32_t doc) {
+  if (WriteParser(WP_HAS, doc) != 2 || WriteStateOf(doc).blocked) return true;
+  if (!ParseWritten(cx, doc, 0)) return false;
+  if (WriteParser(WP_HAS, doc)) return true;
+  JS::RootedObject window(cx, WindowOfDocument(doc));
+  if (window) CallNodeHook(cx, window, "writtenDocumentClosed", doc);
   return true;
 }
 static bool CheckHTMLDocument(JSContext* cx, uint32_t doc) {
@@ -2015,10 +2042,12 @@ static bool OpenDocument(JSContext* cx, uint32_t doc) {
   if (!CheckHTMLDocument(cx, doc)) return false;
   int64_t kind = WriteParser(WP_HAS, doc);
   if (kind && WriteStateOf(doc).nesting > 0) return true;
-  if (kind) WriteParser(WP_STOP, doc);
+  if (kind) StopParser(doc);
   AutoCEReaction ceReaction(cx);
   while (uint32_t first = FirstChild(doc)) RemoveChildInternal(cx, doc, first);
   WriteParser(WP_BEGIN, doc);
+  JS::RootedObject window(cx, WindowOfDocument(doc));
+  if (window) CallNodeHook(cx, window, "documentOpened", doc);
   return true;
 }
 NATIVE(Document_open) {
@@ -2044,7 +2073,7 @@ static bool DocumentWrite(JSContext* cx, JS::CallArgs& args, uint32_t doc, const
   if (kind == 1 && WriteStateOf(doc).nesting == 0) {
     // the insertion point is undefined
     if (WriteStateOf(doc).ignore) return true;
-    WriteParser(WP_STOP, doc);
+    StopParser(doc);
     kind = 0;
   }
   if (!kind) {
@@ -2052,7 +2081,10 @@ static bool DocumentWrite(JSContext* cx, JS::CallArgs& args, uint32_t doc, const
     if (!OpenDocument(cx, doc)) return false;
     if (WriteParser(WP_HAS, doc) != 2) return true;
   }
-  int64_t limit = WriteParser(WP_INSERT, doc, text);
+  // (a blocked parser's text not parsed yet comes first, up to the insertion point of the script that
+  // runs; from outside the parser's scripts, all of it)
+  const MrtJs::WriteState st = WriteStateOf(doc);
+  int64_t limit = WriteParser(WP_INSERT, doc, text, !st.blocked ? UINT32_MAX : st.points.empty() ? 0 : st.points.back());
   return limit < 0 || ParseWritten(cx, doc, uint32_t(limit));
 }
 NATIVE(Document_write) {
@@ -2063,8 +2095,8 @@ NATIVE(Document_writeln) {
   THIS_NODE;
   return DocumentWrite(cx, args, self, "\n");
 }
-// Document::Close: the end of a script-created parser's input parsed; then the window's side
-// (prelude.js's writtenDocumentClosed: its deferred scripts and load events, in a task).
+// Document::Close: the end of a script-created parser's input parsed, once no script blocks it; then
+// the window's side (prelude.js's writtenDocumentClosed: its deferred scripts and load events, in a task).
 NATIVE(Document_close) {
   THIS_NODE;
   JS::RootedObject global(cx, MemberGlobal(args));

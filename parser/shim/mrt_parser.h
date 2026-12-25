@@ -79,8 +79,9 @@ MrtParser* mrt_parser_begin_document(const MrtSink* sink, const char16_t* text, 
 // A script-created parser (document.open): no input yet, scripting on, and its input is not complete
 // until mrt_parser_end (document.close's explicit EOF).
 MrtParser* mrt_parser_begin_script_created(const MrtSink* sink, int declarative_shadow_roots);
-// document.write's text, at the insertion point: before what is left of the input.
-void mrt_parser_insert(MrtParser* p, const char16_t* text, uint32_t len);
+// document.write's text, at the insertion point: before what is left of the input (`after` UINT32_MAX),
+// or, while the parser is blocked at a script, before its last `after` pieces only.
+void mrt_parser_insert(MrtParser* p, const char16_t* text, uint32_t len, uint32_t after);
 // The input is complete.
 void mrt_parser_end(MrtParser* p);
 // How many pieces of input are left: a write passes the count before its insert as the `limit` of

@@ -646,10 +646,14 @@ struct MrtJs {
   std::unordered_map<std::string, ListEntry> lists;
   // document.write's state of each document while it has one (native_nodes.h): its parser's script
   // nesting level and ignore-destructive-writes counter, which bridge.js's script runner moves
-  // (__mrtWriteParser ops 6 and 7), and the depth of nested writes. An entry is erased when all three
-  // are back at zero, so between tasks the table is empty; it holds node ids only meanwhile.
+  // (__mrtWriteParser ops 6 and 7), and the depth of nested writes; for each of those nested scripts its
+  // insertion point, as how many pieces of the parser's input came after it when it started; and the
+  // script the parser is blocked at (Gecko's pending parsing-blocking script), or 0. An entry is erased
+  // when all are back at zero, so between tasks only a blocked parser has one; it holds node ids.
   struct WriteState {
     int32_t nesting = 0, ignore = 0, level = 0;
+    std::vector<uint32_t> points;
+    uint32_t blocked = 0;
   };
   std::unordered_map<uint32_t, WriteState> writeStates;
   // the symbol the targets' listener lists are kept under (native_listeners.h)
@@ -6970,6 +6974,15 @@ NATIVE(Global_mrtParseDocument) {
 }
 
 static void ParserStopped(MrtJs* js, JS::HandleObject global, bool checkpoint);
+// Drops document `doc`'s write state once nothing uses it.
+static void EraseIdleWriteState(uint32_t doc) {
+  auto it = tJs->writeStates.find(doc);
+  if (it == tJs->writeStates.end()) return;
+  const MrtJs::WriteState& st = it->second;
+  if (!st.nesting && !st.ignore && !st.level && !st.blocked) tJs->writeStates.erase(it);
+}
+static void SetParserBlocked(uint32_t doc, uint32_t script);
+static bool ResumeBlockedParser(JSContext* cx, uint32_t doc);
 
 // __mrtWriteParser(op, doc, arg): document `doc`'s active parser, for prelude.js's document.open,
 // write and close (host.rs's mrt_dom_write_parser has the ops). Op 2 takes the written text as `arg`
@@ -6984,14 +6997,33 @@ NATIVE(Global_mrtWriteParser) {
   if (op == 6 || op == 7) {
     if (doc) {
       MrtJs::WriteState& st = tJs->writeStates[doc];
-      (op == 6 ? st.nesting : st.ignore) += args.get(2).isNumber() ? int32_t(args.get(2).toNumber()) : 0;
-      if (!st.nesting && !st.ignore && !st.level) tJs->writeStates.erase(doc);
+      int32_t delta = args.get(2).isNumber() ? int32_t(args.get(2).toNumber()) : 0;
+      (op == 6 ? st.nesting : st.ignore) += delta;
+      if (op == 6 && delta > 0) st.points.push_back(uint32_t(mrt_dom_write_parser(tJs->host, 6, doc, "", 0, 0)));
+      if (op == 6 && delta < 0 && !st.points.empty()) st.points.pop_back();
+      EraseIdleWriteState(doc);
     }
     args.rval().setUndefined();
     return true;
   }
+  // ops 8 to 10 (doc[, script]): the document's parser is blocked at `script`, or no longer with null;
+  // the script it is blocked at, or null; the parser goes on unless it is blocked (bridge.js's
+  // blockParser)
+  if (op == 8) {
+    if (doc) SetParserBlocked(doc, NodeOf(args.get(2)));
+    args.rval().setUndefined();
+    return true;
+  }
+  if (op == 9) {
+    auto it = tJs->writeStates.find(doc);
+    return Wrap(cx, it == tJs->writeStates.end() ? 0 : it->second.blocked, args.rval());
+  }
+  if (op == 10) {
+    args.rval().setUndefined();
+    return !doc || ResumeBlockedParser(cx, doc);
+  }
   std::string html;
-  uint32_t limit = 0;
+  uint32_t limit = op == 2 ? UINT32_MAX : 0;
   if (op == 2 && !ArgDOMString(cx, args.get(2), html)) return false;
   if (op == 3 && args.get(2).isNumber()) limit = uint32_t(args.get(2).toNumber());
   int64_t r = mrt_dom_write_parser(tJs->host, op, doc, html.data(), html.size(), limit);
@@ -11885,6 +11917,7 @@ static void CloseWindow(size_t aIndex) {
   if (js->windows[aIndex].closed) return;
   js->windows[aIndex].closed = true;
   uint32_t doc = js->windows[aIndex].doc;
+  StopParser(doc);  // (Document::StopDocumentLoad, from the document viewer's Stop)
   mrt_dom_window_closed(js->host, doc);
   for (size_t i = 0; i < js->windows.size(); i++) {
     if (!js->windows[i].closed && js->windows[i].frame && mrt_dom_node_document(js->host, js->windows[i].frame) == doc) CloseWindow(i);
@@ -12066,6 +12099,7 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
                                             JS::ToBoolean(args.get(5)) ? mrt_dom_node_document(js->host, el) : 0)
                     : mrt_dom_parse_typed_document(js->host, html.data(), html.size(), type.data(), type.size(), url.data(),
                                                    url.size(), true, false);
+      StopParser(w->doc);
       mrt_dom_window_document_changed(js->host, w->doc, doc);
       // (window.document reads w->doc: Window_getDocument)
       w->doc = doc;
@@ -12734,6 +12768,24 @@ extern "C" void mrt_js_parser_script(uint32_t aScript) {
   if (Wrap(cx, aScript, &el)) CallWindowHook(cx, global, "parserScript", JS::HandleValueArray(el));
   MicrotaskCheckpoint(js);
   FlushRejections(js);
+}
+
+// The script that the text a parser-blocking script wrote stopped the page's load parser at: it runs now
+// that the writing script has returned (Gecko's pending parsing-blocking script), and so does the one
+// it stops the parser at in turn. No task runs during the page's parse, so its load is waited for.
+extern "C" void mrt_js_parser_blocked_script() {
+  MrtJs* js = tJs;
+  if (!js) return;
+  while (js->writeStates.count(1) && js->writeStates[1].blocked && mrt_dom_write_parser(js->host, 0, 1, "", 0, 0) == 1) {
+    SlowScriptTask task(js);
+    const uint32_t script = js->writeStates[1].blocked;
+    JS::RootedObject global(js->cx, *js->global);
+    CallWindowHook(js->cx, global, "runBlockedScript", JS::HandleValueArray::empty());
+    // (a hook that failed must not stop the load here for good)
+    if (js->writeStates.count(1) && js->writeStates[1].blocked == script) SetParserBlocked(1, 0);
+    MicrotaskCheckpoint(js);
+    FlushRejections(js);
+  }
 }
 
 int mrt_js_eval(MrtJs* js, const char* src, size_t len, const char* filename) {

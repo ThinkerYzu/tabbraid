@@ -1,4 +1,5 @@
 // Drives Firefox's tokenizer and tree builder over a UTF-16 document and reports the tree to an MrtSink.
+#include <algorithm>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -73,15 +74,16 @@ extern "C" void mrt_parser_init(void) {
 // for <style>, RCDATA for <textarea>, table modes for table elements, ...). The fragment's nodes
 // are the children of the root element the tree builder makes (Gecko gives it the DocumentFragment
 // as context node instead).
-// Put `len` units of text at the parser's insertion point, the front of what is left to parse.
-static void Insert(MrtParser* p, const char16_t* text, uint32_t len) {
+// Put `len` units of text into what is left to parse, before its last `after` chunks (at the front when
+// it has no more than those).
+static void Insert(MrtParser* p, const char16_t* text, uint32_t len, size_t after = SIZE_MAX) {
   if (!len) return;
   MrtChunk chunk;
   chunk.text.reset(new char16_t[len + 1]);
   for (uint32_t i = 0; i < len; ++i) chunk.text[i] = text[i];
   chunk.text[len] = 0;
   chunk.buffer.reset(new MrtBuffer(chunk.text.get(), (int32_t)len));
-  p->chunks.push_front(std::move(chunk));
+  p->chunks.insert(p->chunks.end() - std::min(after, p->chunks.size()), std::move(chunk));
 }
 
 static MrtParser* Begin(const MrtSink* sink, const char16_t* text, uint32_t len, int declarative_shadow_roots,
@@ -186,8 +188,8 @@ extern "C" MrtParser* mrt_parser_begin_script_created(const MrtSink* sink, int d
   return p;
 }
 
-extern "C" void mrt_parser_insert(MrtParser* p, const char16_t* text, uint32_t len) {
-  if (!p->atEof) Insert(p, text, len);
+extern "C" void mrt_parser_insert(MrtParser* p, const char16_t* text, uint32_t len, uint32_t after) {
+  if (!p->atEof) Insert(p, text, len, after == UINT32_MAX ? SIZE_MAX : after);
 }
 
 extern "C" void mrt_parser_end(MrtParser* p) { p->ended = true; }

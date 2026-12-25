@@ -1,0 +1,88 @@
+<!doctype html>
+<!-- External scripts in document.write's text, against release Firefox: bench/compare_bridge.py
+     document-write-scripts (GAPS B554, B342). Such a script blocks its document's parser: the write
+     returns, the text after it is parsed once it has run, and text written meanwhile keeps its order.
+     In the page's own load, in a frame's document that is closed, left open, reopened, navigated or
+     removed while the script is awaited, and with scripts that write scripts. -->
+<html><head><title>document-write-scripts</title><meta charset="utf-8">
+<script>
+  window.__log = [];
+  const log = (...a) => window.__log.push(a.join(" "));
+  const close = "</scr" + "ipt>";
+  const ext = (name, more = "") => `<script src="document-write-scripts.js?${name}"${more}>${close}`;
+  // what document-write-scripts.js calls, in the window it runs in
+  window.ran = (win, name) => {
+    const ids = [...win.document.querySelectorAll("[id]")].map(e => e.id).join(",");
+    log("ran", name, "readyState", win.document.readyState, "ids", ids, "current", !!win.document.currentScript);
+    if (name === "writer") win.document.write(`<i id=w1></i>${ext("written")}<i id=w2></i>`);
+    if (name === "writer") win.document.write("<i id=w3></i>");
+  };
+</script></head>
+<body>
+<p id="p0"></p>
+<script>
+  document.write(`<b id=l1></b>${ext("load")}<b id=l2></b>`);
+  log("load: after the write", !!document.getElementById("l1"), !!document.getElementById("l2"));
+  document.write("<b id=l3></b>");
+  Promise.resolve().then(() => log("load: microtask", !!document.getElementById("l3")));
+</script>
+<script>log("load: next script", ["l1", "l2", "l3"].map(i => !!document.getElementById(i)).join());</script>
+<script>document.write(ext("writer")); log("load: writer written");</script>
+<p id="p1"></p>
+<script>log("load: order", [...document.body.querySelectorAll("[id]")].map(e => e.id).join());</script>
+<script>
+const ids = doc => [...doc.querySelectorAll("[id]")].map(e => e.id).join(",");
+const frame = () => document.body.appendChild(document.createElement("iframe"));
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const until = async f => { for (let i = 0; i < 100 && !f(); i++) await wait(20); };
+addEventListener("load", async () => {
+  log("window load");
+  let f = frame(), doc = f.contentDocument, loads = 0;
+  f.addEventListener("load", () => { loads++; log("closed frame: load", doc.readyState, ids(doc)); });
+  doc.open();
+  log("opened:", doc.readyState);
+  doc.write(`<!doctype html><body><i id=a></i>${ext("first")}<i id=b></i><script>parent.log("inline after", document.readyState)${close}`);
+  log("closed frame: after write", ids(doc));
+  doc.write(`<i id=c></i>${ext("writer")}<i id=d></i>`);
+  doc.close();
+  log("closed frame: after close", doc.readyState, ids(doc), "loads", loads);
+  await until(() => loads);
+  log("closed frame: end", doc.readyState, ids(doc), "loads", loads);
+
+  // left open: goes on, and takes writes after the script
+  f = frame(); doc = f.contentDocument;
+  doc.write(`${ext("open")}<i id=a></i>`);
+  log("open frame:", doc.readyState, ids(doc));
+  await until(() => doc.getElementById("a"));
+  doc.write("<i id=b></i>");
+  log("open frame: end", doc.readyState, ids(doc));
+
+  // reopened: the script does not run
+  f = frame(); doc = f.contentDocument;
+  doc.write(`${ext("dropped")}<i id=a></i>`);
+  doc.open();
+  doc.write("<i id=n></i>");
+  doc.close();
+  await wait(300);
+  log("reopened frame:", doc.readyState, ids(doc));
+
+  // navigated and removed: neither does
+  f = frame(); f.contentDocument.write(`${ext("dropped")}<i id=a></i>`); f.contentDocument.close();
+  f.srcdoc = "<i id=s></i>";
+  await until(() => f.contentDocument && f.contentDocument.getElementById("s"));
+  const g = frame(); g.contentDocument.write(`${ext("dropped")}<i id=a></i>`); g.contentDocument.close();
+  g.remove();
+  await wait(300);
+  log("navigated frame:", f.contentDocument.readyState, ids(f.contentDocument));
+
+  // a script that is not there, and ones that do not block
+  f = frame(); doc = f.contentDocument;
+  doc.write(`<script src="no-such-script.js" onerror="parent.log('missing: error event', document.readyState)">${close}<i id=a></i>` +
+    `<script src="document-write-scripts.js?never" type="text/plain">${close}<script src="document-write-scripts.js?never" nomodule>${close}<i id=b></i>`);
+  log("missing: after write", ids(doc));
+  await until(() => doc.getElementById("b"));
+  log("missing: end", ids(doc));
+  log("done");
+});
+</script>
+</body></html>

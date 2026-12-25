@@ -1,0 +1,3 @@
+{
+  "about": "external scripts in document.write's text (GAPS B554, B342): they block the document's parser and run after the script that wrote them; writes, close, open, navigation and removal while one is awaited; scripts that write scripts; a missing one"
+}

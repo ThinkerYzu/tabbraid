@@ -2885,12 +2885,13 @@
     prefetched.set(el, f);
     return f;
   }
-  // An inserted script's source as a live fetch job of the API process (the HTTP viewer), settled
-  // with { name, r } in the task that sees its answer (r null for a network error), as
+  // A written or inserted script's source as a live fetch job of the API process (the HTTP viewer),
+  // settled with { name, r } in the task that sees its answer (r null for a network error), as
   // ScriptLoader's load completes beside the page's other work; false when no job could start, and
   // the source is fetched as before. Fetched synchronously, each of Yahoo's script-inserted chunks
   // and ad scripts held the page's thread 100-450 ms while the viewer's owner scrolled (B366).
-  function startScriptJob(el, settle) {
+  // (`aborted`: says that the script is no longer wanted; the job is then cancelled)
+  function startScriptJob(el, settle, aborted) {
     if (!env.fetchAsync) return false;
     const src = readAttribute(el, "src");
     if (src === null) return false;
@@ -2899,7 +2900,7 @@
     try { job = bridge("fetch", { ...scriptRequest(el, name), call: "start" }); } catch (e) { job = null; }
     if (!(job && job.job)) return false;
     const done = r => { const f = { name, r }; prefetched.set(el, f); settle(f); };
-    receiveResponse(job).then(done, e => { report("console", "error", ["script fetch:", name, e]); done(null); });
+    receiveResponse(job, aborted).then(done, e => { report("console", "error", ["script fetch:", name, e]); done(null); });
     return true;
   }
   // a script's source: its child text content (HTML #prepare-the-script-element, step 4: the
@@ -4566,6 +4567,71 @@
   let parserDeferred = [];
   const deferredScript = el => (isModule(el) ? !hasAttribute(el, "async")
     : hasAttribute(el, "defer") && hasAttribute(el, "src") && !hasAttribute(el, "async"));
+  // Runs a script the parser reached, where the parser is.
+  const runParserScript = el => {
+    fireParsedLinkEvents();
+    // a parser-blocking script raises the parser's script nesting level, which defines the
+    // insertion point of its document.write (prelude.js); an async one does not
+    const blocking = !isModule(el) && !(hasAttribute(el, "src") && hasAttribute(el, "async"));
+    if (blocking) global.__mrt.scriptNesting(document, 1);
+    try { runScriptElement(el, false); } finally { if (blocking) global.__mrt.scriptNesting(document, -1); }
+  };
+  // An external classic script in document.write's text blocks the document's parser (Gecko's pending
+  // parsing-blocking script, ScriptLoader::mParserBlockingRequest): the write returns, the script loads
+  // beside the page's other work and runs in a task, and the parser goes on in the next one (B554).
+  // Meanwhile the load events of this document and of those it is embedded in wait for it.
+  //
+  // { unblock }: the script the script-created parser waits for, or has just run; null when it goes on
+  let parserBlock = null;
+  const blocksParser = el => !isModule(el) && hasAttribute(el, "src") && !hasAttribute(el, "async") && !hasAttribute(el, "defer")
+    && !hasAttribute(el, "nomodule") && !ran.has(el) && CLASSIC.has((readAttribute(el, "type") || "").trim().toLowerCase())
+    && !__mrtScriptsBlocked();
+  function blockParser(el) {
+    global.__mrt.setBlockedScript(document, el);
+    // (the load's parser runs it itself: Page::parse_step)
+    if (!global.__mrt.scriptCreatedParser(document)) return;
+    // (one script after another: the load events wait on)
+    const block = { unblock: parserBlock ? parserBlock.unblock : blockLoads("script " + readAttribute(el, "src")) };
+    parserBlock = block;
+    const run = () => {
+      if (parserBlock !== block) return;
+      try { runBlockedScript(); } finally { global.__mrt.queueTask(() => { if (parserBlock === block) resumeParser(block); }); }
+    };
+    if (startScriptJob(el, run, () => parserBlock !== block)) return;
+    // no live jobs: fetched now, run when its answer arrives (SPEC decision 20)
+    afterNetwork(fetchScriptSource(el).r, run);
+  }
+  function runBlockedScript() {
+    const el = global.__mrt.blockedScript(document);
+    global.__mrt.setBlockedScript(document, null);
+    if (el !== null && el.ownerDocument === document) runParserScript(el);
+  }
+  function resumeParser(block) {
+    try { global.__mrt.resumeParser(document); }
+    finally { if (parserBlock === block) dropParserBlock(); }
+  }
+  // The parser goes on, or was stopped: another document.open, a navigation, or its frame was removed
+  // (the script then does not run, and its load is cancelled).
+  function dropParserBlock() {
+    if (parserBlock === null) return;
+    const { unblock } = parserBlock;
+    parserBlock = null;
+    unblock();
+  }
+  // blockOnload for this document and for each one it is embedded in, as far as this window reaches
+  // (a frame that loads keeps its embedder busy: nsDocLoader::IsBusy asks its children)
+  function blockLoads(what) {
+    const unblocks = [blockOnload(what)];
+    try {
+      for (let el = global.frameElement; el; ) {
+        const win = el.ownerDocument.defaultView;
+        if (!win) break;
+        unblocks.push(win.__mrt.blockOnload(what));
+        el = win.frameElement;
+      }
+    } catch (e) {}
+    return () => { for (const unblock of unblocks) unblock(); };
+  }
   // The fetches of the scripts and stylesheets the document's source asks for, started together
   // before it is parsed, as Firefox's speculative parser starts them (realsite.rs's preload scan,
   // preload_scan.rs, B415): request JSON -> its job ids, oldest first. The parser takes an element's
@@ -16526,6 +16592,7 @@
       setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
       readyState = "loading";
+      dropParserBlock();
       loadGeneration++;
       onloadBlockCount = 0;
       onloadBlockers.clear();
@@ -16581,17 +16648,28 @@
       // (ScriptLoader::ProcessScriptElement needs it in the composed document)
       if (!el.isConnected || el.ownerDocument !== document) return;
       if (deferredScript(el)) { parserDeferred.push(el); return; }
-      fireParsedLinkEvents();
-      // a parser-blocking script raises the parser's script nesting level, which defines the
-      // insertion point of its document.write (prelude.js); an async one does not
-      const blocking = !isModule(el) && !(hasAttribute(el, "src") && hasAttribute(el, "async"));
-      if (blocking) global.__mrt.scriptNesting(document, 1);
-      try { runScriptElement(el, false); } finally { if (blocking) global.__mrt.scriptNesting(document, -1); }
+      runParserScript(el);
+    },
+    // the parser popped `el` from document.write's text
+    writtenScript(el) {
+      // (blocked already: a reaction to what the parser inserted before `el` wrote a script too)
+      if (el.isConnected && el.ownerDocument === document && blocksParser(el) && global.__mrt.blockedScript(document) === null) blockParser(el);
+      else this.parserScript(el);
+    },
+    runBlockedScript,
+    // document.open made a script-created parser: what the parser before it left is dropped
+    // (Document::Open, which fires no readystatechange)
+    documentOpened(doc) {
+      if (doc !== document) return;
+      dropParserBlock();
+      parserDeferred = [];
+      readyState = "loading";
     },
     // A script-created parser finished document `doc` (document.close): the deferred scripts it met
-    // (HTML's "the end" step 3).
+    // (HTML's "the end" step 3), readyState "interactive" before them.
     writtenParsingDone(doc) {
       if (doc !== document) return;
+      this.setReadyState("interactive");
       const list = parserDeferred;
       parserDeferred = [];
       for (const el of list) runScriptElement(el, false);
@@ -17849,7 +17927,8 @@
     // (the C++ layer's CloseWindow) this window is gone, a removed frame's or a navigated one's: the
     // cross-origin frames it opened go with it
     windowClosed() {
-      // (first: the releases may go over the document's direct channel)
+      dropParserBlock();
+      // (before the document's channel closes: the releases may go over the document's direct channel)
       if (idbRelease.run) idbRelease.run();
       if (wsRelease.run) wsRelease.run();
       if (fetchDocument) {

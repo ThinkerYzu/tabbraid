@@ -4438,10 +4438,11 @@ extern "C" fn mrt_dom_parse_written_document(h: *mut c_void, doc: u32, html: *co
 /// Document `doc`'s active parser (document.open, write and close; HTML #dynamic-markup-insertion):
 /// `op` 0, what it has: 0 none, 1 the load's parser, 2 a script-created one; 1, a new script-created
 /// parser (the caller removed the children), replacing the one it has; 2, `html` inserted at the
-/// insertion point, returning the limit to resume with (-1 with no parser); 3, parse on to `limit`
+/// insertion point (`limit` u32::MAX) or before the last `limit` pieces of the input, returning the
+/// limit to resume with (-1 with no parser); 3, parse on to `limit`
 /// (`DocumentParser::resume_to`), returning the `<script>` it popped or 0, and dropping the parser
 /// once the document is parsed; 4, the input is complete (document.close); 5, the parser is dropped
-/// (stopped, Gecko's Terminate).
+/// (stopped, Gecko's Terminate); 6, how many pieces of input it has left.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_write_parser(h: *mut c_void, op: i32, doc: u32, html: *const c_char, len: usize, limit: u32) -> i64 {
     let h = unsafe { host(h) };
@@ -4459,7 +4460,7 @@ extern "C" fn mrt_dom_write_parser(h: *mut c_void, op: i32, doc: u32, html: *con
         }
         2 => {
             let html = unsafe { text(html, len) };
-            match h.parsers.get_mut(&doc).and_then(|(p, _)| p.insert(html)) {
+            match h.parsers.get_mut(&doc).and_then(|(p, _)| p.insert(html, (limit != u32::MAX).then_some(limit))) {
                 Some(limit) => limit as i64,
                 None => -1,
             }
@@ -4485,6 +4486,7 @@ extern "C" fn mrt_dom_write_parser(h: *mut c_void, op: i32, doc: u32, html: *con
             h.parsers.remove(&doc);
             0
         }
+        6 => h.parsers.get(&doc).map_or(0, |(p, _)| p.pieces() as i64),
         _ => -1,
     }
 }

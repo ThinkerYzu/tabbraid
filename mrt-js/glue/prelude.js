@@ -3300,11 +3300,11 @@
   // script nesting level, which bridge.js's parserScript counts). There a write inserts its text and
   // parses it at once, up to the end of that text, as nsHtml5Parser::Parse does: the nodes are in
   // the document when write returns, and each script in it runs where it is, through the
-  // document's window's bridge.js (no script runs in a document without a window). Elsewhere a
+  // document's window's bridge.js (no script runs in a document without a window); an external
+  // classic one blocks the parser until it has loaded and run (bridge.js's blockParser). Elsewhere a
   // write is ignored while an external or module script runs (Gecko's ignore-destructive-writes
   // counter, which bridge.js's runScriptElement counts), else it stops that parser and opens the
-  // document. An external script in the written text runs at once (the bridge fetches it at once),
-  // where Gecko waits for the script that wrote it to finish (GAPS B54).
+  // document.
   // They are the C++ layer's (native_nodes.h, task 13f40), with the write state of each document;
   // bridge.js's script runner moves its counters through __mrt.scriptNesting and ignoreWrites below,
   // and a closed written document's window side is __mrt.writtenDocumentClosed.
@@ -4206,6 +4206,12 @@
     // bridge.js runs scripts (document.write above)
     scriptNesting(doc, delta) { writeParser(6, doc, delta); },
     ignoreWrites(doc, delta) { writeParser(7, doc, delta); },
+    // the script a document's parser is blocked at: set (null: no longer), read, and the parser going on
+    // after it; whether the parser is one document.open made
+    setBlockedScript(doc, el) { writeParser(8, doc, el); },
+    blockedScript: doc => writeParser(9, doc),
+    resumeParser(doc) { writeParser(10, doc); },
+    scriptCreatedParser: doc => writeParser(0, doc) === 2,
     writtenDocumentClosed,
     // the receiver checks (bridge.js registers its objects and guards its interfaces), and the
     // interfaces made on first use (bridge.js's pieces, task 4c904)

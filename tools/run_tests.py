@@ -63,7 +63,8 @@ TIMING = {
                          "test_page_tools_keep_page_visible"],
     # answers within 2 s, or often enough, while a page's script never ends; a whole page read in one
     # call, which stops after 0.3 s and leaves the rest for the next
-    "test_mcp": ["test_flow"],
+    # (and no pause of 1 s in a page's 50 ms timer while a server holds its scripts back)
+    "test_mcp": ["test_flow", "test_slow_written_scripts_do_not_hold_the_page"],
     # (and a 100 ms timer's ticks while page tools keep the page visible)
     "test_mcp_service": ["test_runaway_script_terminates_only_the_runtime", "test_read", "test_page_tools_keep_page_visible"],
     # a turn's limit within 0.5 s; loops over a page within 500 ms; whole pages read in one call; a

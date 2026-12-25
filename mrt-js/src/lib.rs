@@ -217,6 +217,7 @@ unsafe extern "C" {
     fn mrt_js_checkpoint_fixture_members(js: *mut MrtJs) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
+    fn mrt_js_parser_blocked_script();
     fn mrt_js_gc(js: *mut MrtJs);
     fn mrt_js_idle_gc(js: *mut MrtJs) -> usize;
     fn mrt_js_shrink_gc(js: *mut MrtJs);
@@ -853,9 +854,11 @@ impl Page {
     /// stopped (a document.open). The changes the parser makes are notified as a script's are
     /// (host.rs's ParserNotifier); what they start (custom element reactions, frames' windows, sheet
     /// loads) runs when the parser stops, before the script. A document.write of the script inserts
-    /// its text at the parser's place and parses it then (prelude.js).
+    /// its text at the parser's place and parses it then (native_nodes.h), up to an external script,
+    /// which runs here once the script that wrote it has returned, before the parser goes on.
     pub fn parse_step(&mut self) -> bool {
         let doc = mrt_style::mrt_dom::DOCUMENT;
+        unsafe { mrt_js_parser_blocked_script() };
         let Some((mut parser, false)) = self.host.parsers.remove(&doc) else { return false };
         let mut notifier = host::ParserNotifier { host: &mut *self.host as *mut Host };
         let dom: *mut Dom = &mut self.host.dom;
