@@ -1403,9 +1403,10 @@ def returned_referrer(kept, entries, index):
 
 
 def posted_answer(ok, url):
-    """A Runtime's `posted` for the document of the reply `ok`, which has the URL `url`."""
+    """A Runtime's `posted` for the document of the reply `ok`, which has the URL `url`: (the answer's
+    id, the URL without its fragment, whether a reload sends the form again: reload_sends_form)."""
     ident = ok.get("postedAnswer")
-    return (ident, url.partition("#")[0]) if ident else None
+    return (ident, url.partition("#")[0], not ok.get("redirected")) if ident else None
 
 
 def answer_at(posted, url):
@@ -1414,6 +1415,17 @@ def answer_at(posted, url):
     is asked for with GET. Another fragment is the same document (GAPS B526, as Firefox)."""
     return posted[0] if posted and str(url).partition("#")[0] == posted[1] else None
 
+
+def reload_sends_form(posted, url, rewritten):
+    """Whether Firefox would send a form again to reload the history entry with the URL `url` of a
+    document (`posted`: its Runtime's), and so asks the user first (nsDocShell::ConfirmRepost). Not
+    after a redirect, nor when pushState or replaceState made or changed the entry (`rewritten`),
+    even with the same URL: Firefox asks for those with GET, without a question (3c740)."""
+    return bool(answer_at(posted, url) and all(posted[2:]) and not rewritten)
+
+
+# why such a reload is not made. bridge.js has the same text, for a frame's.
+FORM_NOT_SENT_AGAIN = "this is the answer to a form, and a reload would send the form again"
 
 # what the API process answers for a form's answer that it did not keep, or no longer has (posted.rs)
 ANSWER_NOT_KEPT = "the form's answer was not kept"
@@ -2418,7 +2430,8 @@ class Runtime:
         self.navigation = None
         self.no_store = False       # its document came with Cache-Control: no-store
         # its document is the answer to a form's POST: (the kept answer's id, the document's URL without
-        # its fragment), else None (posted_answer, GAPS B526). No runtime is told the id of another's.
+        # its fragment, whether a reload sends the form again), else None (posted_answer, GAPS B526). No
+        # runtime is told the id of another's.
         self.posted = None
         # which of the tab's documents it is, for the page: a reload or a Back loads the same one again
         # (left_entries)
@@ -2806,7 +2819,7 @@ class Frames:
         self.context_owner[cid] = (rt, origin)
         return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "referrer": doc["ok"].get("referrer") or "", "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
                        "noStore": no_store(doc["ok"].get("headers")),
-                       **({"postedAnswer": doc["ok"]["postedAnswer"]} if doc["ok"].get("postedAnswer") else {}),
+                       **({"postedAnswer": doc["ok"]["postedAnswer"], "redirected": bool(doc["ok"].get("redirected"))} if doc["ok"].get("postedAnswer") else {}),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
     def open_standalone(self, parent, req):
@@ -5320,7 +5333,8 @@ def run(name, url, app=None):
             if answer and ANSWER_NOT_KEPT in str(reply.get("err")):
                 # (its id stays with it: a later Back to it does not ask the server either)
                 got = {"url": url, "status": 200, "headers": [["content-type", "text/html;charset=utf-8"], ["cache-control", "no-store"]],
-                       "body": EXPIRED_PAGE.decode(), "raw": EXPIRED_PAGE, "referrer": "", "postedAnswer": answer}
+                       "body": EXPIRED_PAGE.decode(), "raw": EXPIRED_PAGE, "referrer": "", "postedAnswer": answer,
+                       "redirected": True}     # (its text says that a reload asks with GET)
                 return start_destination(rt, req, new_api, n, got, entries, index, kind)
             if "err" in reply:
                 return None, reply["err"]
@@ -5421,6 +5435,11 @@ def run(name, url, app=None):
             the page unloaded, else its `navigateDone`. If the new runtime fails after that, the old
             document stays too, with its pagehide and unload run."""
             viewer = frames.viewer
+            hist = req.get("history") or {}
+            current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
+            if rt is page and req.get("reload") and reload_sends_form(rt.posted, current, req.get("rewritten")):
+                # as if the user had answered Firefox's question with Cancel: the viewer has no question
+                req = {"url": req.get("url"), "refused": FORM_NOT_SENT_AGAIN}
             if req.get("refused"):
                 if len(navigations) < 200:
                     navigations.append({"url": req.get("url"), "refused": req["refused"]})
@@ -5433,8 +5452,6 @@ def run(name, url, app=None):
                 if kept.get("origin"):
                     tab_session[kept["origin"]] = kept.get("items") or []
             keep_session(req)
-            hist = req.get("history") or {}
-            current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
             leaving = int(hist.get("index") or 0)
             entry_controls[leaving] = (current, kept_controls(req.get("controls"), rt.no_store), {})
             # (`own`: which entries are this document's; the others' answers are known from when they were left)

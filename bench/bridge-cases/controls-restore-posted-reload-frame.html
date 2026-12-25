@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>@REQUEST@</title>
+<!-- the frames of controls-restore-posted-reload.html -->
+<input id="t" value="d">
+<script>
+const tell = (what, more = "") => parent.postMessage([what, `${location.href.replace(/^http:\/\/([^:/]*):\d+\/controls-restore-posted-/, "$1 ")}, ${document.title}, ${t.value}${more}`], "*");
+const events = [];
+for (const type of ["beforeunload", "pagehide", "unload"]) addEventListener(type, () => events.push(type));
+addEventListener("load", () => tell("load"));
+onmessage = e => {
+  t.value = "set";
+  if (e.data === "pushed") history.pushState(null, "", "?pushedOn");
+  if (e.data === "pushedSame" || e.data === "pushedHash") history.pushState(null, "");
+  if (e.data === "replaced") history.replaceState(null, "", "?replacedOn");
+  if (e.data === "fragment" || e.data === "pushedHash") location.hash = "there";
+  events.length = 0;
+  setTimeout(() => tell("stays", ", " + events), 700);
+  location.reload();
+};
+</script>

@@ -2690,6 +2690,37 @@ START
         """The same for a page that is a form's answer itself."""
         self.assertEqual(self.restored_log("controls-restore-posted-page.html"), firefox_log("controls-restore-posted-page"))
 
+    def test_posted_page_reloaded(self):
+        """A reload of a page that is a form's answer, which Firefox asks the user about, is not made,
+        as after Cancel: the document stays and the server is asked for nothing. After a redirect, or
+        with a history entry that script made or changed, the URL is asked for with GET (3c740)."""
+        self.assertEqual(self.restored_log("controls-restore-posted-reload-page.html"), firefox_log("controls-restore-posted-reload-page"))
+
+    def test_posted_frames_reloaded(self):
+        """The same for frames that reload themselves."""
+        self.assertEqual(self.restored_log("controls-restore-posted-reload.html"), firefox_log("controls-restore-posted-reload"))
+
+    def test_refused_reload_is_told(self):
+        """page.navigate's reload of a form's answer fails and says why; the page still works, and can be
+        left and gone back to."""
+        name = "posted-form.html"
+        (self.root / "site" / name).write_text('<!doctype html><title>@REQUEST@</title><form id=f method=post><input name=a value=x></form>')
+        info = self.open(name)
+        self.value(info, f"() => {{ f.action = '{name}?in'; setTimeout(() => f.submit()); }}", "post")
+        now = self.wait_info(info, lambda i: i["frames"] and i["frames"][0]["url"].endswith("?in"))
+        doc = now["frames"][0]["document_id"]
+        out = self.control("page.navigate", {"operation_id": "reload", "runtime_id": now["runtime_id"], "document_id": doc, "action": "reload"})
+        status = out.get("error") or self.wait_state("reload", ("failed", "completed"))
+        self.assertIn("navigation_refused", json.dumps(status))
+        self.assertIn("would send the form again", json.dumps(status))
+        now = self.info(now)
+        self.assertEqual(now["frames"][0]["document_id"], doc)
+        self.assertEqual(self.value(now, "() => document.title", "stays")["value"], "POST 1 a=x")
+        self.navigate(now, "away", "goto", url=self.base + "second.html")
+        now = self.navigate(self.info(now), "back", "back")
+        self.assertEqual(self.value(now, "() => document.title", "kept")["value"], "POST 1 a=x")
+        self.assertEqual({k[1]: n for k, n in self.answers.items()}, {"/" + name: 1, f"/{name}?in": 1})
+
     def kept_answers(self):
         return [p for folder in (self.root / "logs").glob("*-posted") for p in folder.iterdir()]
 

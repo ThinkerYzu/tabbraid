@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-posted-reload</title>
+<!-- 3c740: a frame that shows a form's POST answer reloads itself. Firefox asks whether to send the
+     form again; the log is that of "Cancel". One after another: the answer, what is there after the
+     reload, and the answer to the same form sent again, which has the number of requests its URL had
+     (posted_pages.py). The page is on localhost.
+     Not here: a frame of another origin whose reload Firefox makes with GET. TabBraid makes none
+     (GAPS B52). -->
+<form id="f" method="post"><input id="a" name="a"></form>
+<script>
+const lines = [], F = "controls-restore-posted-reload-frame.html";
+const FRAMES = { plain: F, nostore: F, see303: F, keep307: F, pushed: F, pushedSame: F, replaced: F, fragment: F, pushedHash: F, again: F,
+  port: "http://localhost:@OTHER_PORT@/" + F, far: "http://127.0.0.1:@PAGE_PORT@/" + F };
+// (el.contentWindow now: a reload gives a frame a new window in TabBraid, B262)
+const from = el => new Promise(done => {
+  const late = setTimeout(() => finish(["no answer", ""]), 3000);
+  const heard = e => { if (e.source === el.contentWindow) finish(e.data); };
+  const finish = data => { clearTimeout(late); removeEventListener("message", heard); done(data.join(": ")); };
+  addEventListener("message", heard);
+});
+const post = (el, name, url) => {
+  f.target = name; f.action = `${url}?${name}`; a.value = name;
+  const answer = from(el);
+  f.submit();
+  return answer;
+};
+addEventListener("load", async () => {
+  for (const [name, url] of Object.entries(FRAMES)) {
+    const el = document.createElement("iframe");
+    el.name = name;
+    document.body.append(el);
+    lines.push(`${name}: ${await post(el, name, url)}`);
+    if (name === "again") {
+      // (the entry that script changed was the document's before)
+      el.contentWindow.history.replaceState(1, "");
+      lines.push(`${name}: ${await post(el, name, url)}`);
+    }
+    const then = from(el);
+    el.contentWindow.postMessage(name, "*");
+    lines.push(`${name}: ${await then}`);
+    lines.push(`${name}: sent again: ${await post(el, name, url)}`);
+  }
+  window.__log = lines;
+});
+</script>

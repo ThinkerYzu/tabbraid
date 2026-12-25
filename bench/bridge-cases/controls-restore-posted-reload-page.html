@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>@REQUEST@</title>
+<!-- 3c740: a page that is a form's POST answer itself, and reloads itself. Firefox asks whether to send
+     the form again; the log is that of "Cancel". For each of WAYS: the document that is there 0.7 s
+     after the reload, the events it had, and the title after the same form is sent again, which has
+     the number of requests its URL had (posted_pages.py). -->
+<input id="t" value="d">
+<form id="f" method="post"><input name="a" value="x"></form>
+<script>
+const WAYS = ["plain", "nostore", "see303", "keep307", "pushed", "pushedSame", "replaced", "stateOnly", "fragment",
+  "pushedHash", "pushedBack", "backPlain", "backKeep307", "backPushed", "backState"];
+const kept = key => JSON.parse(sessionStorage.getItem(key)), keep = (key, value) => sessionStorage.setItem(key, JSON.stringify(value));
+const lines = kept("lines") || [], turn = kept("turn") || 0, way = WAYS[(turn / 3) | 0];
+const log = s => { lines.push(s); keep("lines", lines); };
+const next = () => keep("turn", turn + 1);
+const post = () => { f.action = "controls-restore-posted-reload-page.html?" + way.replace("backKeep", "back,keep"); f.elements.a.value = way; f.submit(); };
+const shortened = url => url.replace(/^.*\/controls-restore-posted-/, "");
+const events = [];
+for (const type of ["beforeunload", "pagehide", "unload"]) addEventListener(type, () => { events.push(type); keep("events", events); });
+addEventListener("load", () => setTimeout(() => {
+  if (!way) { window.__log = lines; return; }
+  if (turn % 3 === 0) { next(); post(); return; }
+  if (turn % 3 === 2) { log(`${way}: sent again: ${document.title}`); next(); post(); return; }
+  if (kept("reloading")) {
+    // (another document came: the reload was made)
+    keep("reloading", false);
+    log(`${way}: reloaded: ${shortened(location.href)}, ${document.title}, ${t.value}, ${kept("events")}`);
+    next(); post();
+    return;
+  }
+  // ("back...": the answer is left and gone back to first)
+  const back = way.startsWith("back"), returned = back && kept("away");
+  if (!returned) log(`${way}: ${document.title}`);
+  t.value = "set";
+  if (way === "pushed" || way === "backPushed" && !returned) history.pushState(null, "", "?pushedOn");
+  if (way === "pushedSame" || way === "pushedHash" || way === "pushedBack") history.pushState(null, "");
+  if (way === "replaced") history.replaceState(null, "", "?replacedOn");
+  if (way === "stateOnly" || way === "backState" && !returned) history.replaceState(1, "");
+  if (way === "fragment" || way === "pushedHash") location.hash = "there";
+  if (back) keep("away", !returned);
+  if (back && !returned) { location.href = "controls-restore-away.html"; return; }
+  const reload = () => {
+    keep("reloading", true);
+    events.length = 0;
+    setTimeout(() => {
+      keep("reloading", false);
+      log(`${way}: stays: ${shortened(location.href)}, ${document.title}, ${t.value}, ${events}`);
+      next(); post();
+    }, 700);
+    location.reload();
+  };
+  if (way !== "pushedBack") { reload(); return; }
+  onpopstate = () => setTimeout(reload);
+  history.back();
+}, 100));
+</script>

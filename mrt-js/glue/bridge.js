@@ -8927,12 +8927,26 @@
   // frame shows that one, and the POST is not sent again. A URL script gave the document since has no
   // answer: it is asked for with GET, as in Firefox.
   let documentAnswer = null;
+  // whether that answer came after a redirect (frameNavigated)
+  let answerRedirected = false;
+  // a frame document's answer `r` as frameNavigated takes it: the id, with " redirected" after a redirect
+  const answerOf = r => (r.postedAnswer ? r.postedAnswer + (r.redirected ? " redirected" : "") : null);
   const withoutFragment = url => url.replace(/#.*$/s, "");
   const keptAnswer = () => {
     if (documentAnswer === null) return undefined;
     const at = documentAnswer.indexOf(" ");
     return documentAnswer.slice(at + 1) === withoutFragment(pageURL.href) ? documentAnswer.slice(0, at) : undefined;
   };
+  // the current history entry as an earlier document of this frame's window left it, until this one
+  // changes it (GAPS B400); else null
+  let staleEntry = null;
+  // Whether this document's pushState or replaceState made or changed the history entry (setEntry). After
+  // a Back only its state tells.
+  const rewrittenEntry = entry => entry !== staleEntry && (entry.state !== null || !!entry.rewritten);
+  // Whether a reload of this frame would send a form again. Firefox then asks the user first
+  // (nsDocShell::ConfirmRepost). Not for an answer after a redirect or an entry that script made or
+  // changed, which it asks for with GET. The driver decides the same for the page (reload_sends_form).
+  const reloadSendsForm = () => keptAnswer() !== undefined && !answerRedirected && !rewrittenEntry(historyEntries()[historyState.index]);
   const packValue = v => {
     if (v === null || typeof v === "string") return v;
     if (implementsInterface(v, "FormData")) return { entries: v._list.map(([name, value]) => [name, packValue(value)]) };
@@ -8993,6 +9007,7 @@
   // Give this document's current history entry the state encodedState gave, before its scripts run.
   const restoreState = encoded => {
     const entry = historyEntries()[historyState.index];
+    staleEntry = null;
     entry.url = pageURL.href;
     entry.state = bridgeEncode(encoded);
     historyState.made = null;
@@ -10947,6 +10962,8 @@
       if (!url || !canRewriteURL(url)) throw new DOMException(`Cannot use '${url ? url.href : spec}' as a URL from '${pageURL.href}'.`, "SecurityError");
     }
     entry.state = clone;
+    entry.rewritten = true;
+    if (staleEntry === entry) staleEntry = null;
     historyState.made = null;
     setPageURL(url);
     entry.url = url.href;
@@ -11454,10 +11471,11 @@
   // and, when the fragment changed, hashchange in a task. Repeated links still scroll.
   function navigateFragment(url, replace) {
     const entries = historyEntries(), old = pageURL.href;
+    const entry = { url: url.href, state: null, rewritten: rewrittenEntry(entries[historyState.index]) };
     saveHistoryScroll();
-    if (replace) entries[historyState.index] = { url: url.href, state: null };
+    if (replace) entries[historyState.index] = entry;
     else {
-      entries.splice(historyState.index + 1, entries.length, { url: url.href, state: null });
+      entries.splice(historyState.index + 1, entries.length, entry);
       historyState.index = entries.length - 1;
     }
     historyState.made = null;
@@ -11506,6 +11524,9 @@
     if (before.defaultPrevented || (typeof before.returnValue === "string" && before.returnValue !== "")) {
       return refuseNavigation(nav.url ?? nav.frame, "beforeunload canceled");
     }
+    // (Firefox asks the user here; the viewer has no question, and does what Cancel does)
+    if (nav.reload && nav.frame !== undefined && reloadSendsForm())
+      return refuseNavigation(nav.frame, "this is the answer to a form, and a reload would send the form again");
     // a frame's window: the frame element in its parent's window loads the URL, which blocks the
     // parent's load event until the frame's (nsFrameLoader's load of the frame's docshell). A parent
     // of another origin hides the element (frameElement is null): not loaded (GAPS B52).
@@ -11541,7 +11562,7 @@
     const controls = controlStates(), state = encodedState(), url = pageURL.href;
     const own = f => entries.map(e => (e.other ? null : f(e) ?? null));
     try {
-      reply = bridge("navigate", { ...nav, origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
+      reply = bridge("navigate", { ...nav, rewritten: rewrittenEntry(entries[historyState.index]), origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
         metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index, own: entries.map(e => !e.other),
           states: own(encodeState), scrolls: own(e => e.scroll) },
         sessionStorage: { origin: pageURL.origin, items }, controls });
@@ -18332,7 +18353,7 @@
     // a frame's window after its document changed (prelude.js's loadFrame): the document's URL
     // (about:srcdoc, or the src resolved against the parent's), and readyState back to loading
     // (`noStore`: its response had Cache-Control: no-store; `source`: an about:srcdoc document's text
-    // that is not its element's attribute, else null; `answer`: the id of a form's answer, documentAnswer)
+    // that is not its element's attribute, else null; `answer`: a form's answer, as answerOf gives it)
     frameNavigated(url, referrer = "", noStore = false, source = null, answer = null) {
       documentReferrer = referrer;
       documentNoStore = noStore;
@@ -18340,7 +18361,9 @@
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
       setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
-      documentAnswer = answer ? answer + " " + withoutFragment(pageURL.href) : null;
+      staleEntry = historyState.entries ? historyState.entries[historyState.index] : null;
+      answerRedirected = !!answer && answer.endsWith(" redirected");
+      documentAnswer = answer ? answer.replace(" redirected", "") + " " + withoutFragment(pageURL.href) : null;
       readyState = "loading";
       dropParserBlock();
       dropWrittenLoads();
@@ -18939,8 +18962,8 @@
         arrived(() => {
           closeRemoteFrame(el);
           const noStore = hasNoStore(r.headers);
-          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, r.postedAnswer, language);
-          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, r.postedAnswer, language);
+          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, answerOf(r), language);
+          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, answerOf(r), language);
         });
       });
       return;
@@ -19398,7 +19421,7 @@
     // the browsing context keeps its name
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
-    win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, r.postedAnswer);
+    win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, answerOf(r));
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
