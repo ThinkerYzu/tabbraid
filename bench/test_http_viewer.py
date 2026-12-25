@@ -1114,6 +1114,45 @@ setTimeout(() => setTimeout(() => {
         v.detach(v.attach([800, 600])["session"])
         self.assertTrue(v.wait({"now": 0, "until": 0})["ok"]["hidden"])
 
+    def test_page_tools_keep_page_visible(self):
+        """Task d71c6: with tools_keep_visible, a page with no viewer is visible while a page tool
+        runs and for a lease after it, its frames with it; an attached viewer's tab still decides"""
+        def hidden(v):
+            page = v.wait({"now": 0, "until": 0})["ok"]["hidden"]
+            self.assertEqual(v.wait_frame("f1", {"now": 0, "until": 0})["ok"]["hidden"], page)
+            return page
+
+        def viewer(**kw):
+            v = Viewer("demo", "http://example.test/", [800, 600], lease=0.3, first_attach=0, **kw)
+            v.add_frame("f1")
+            return v
+        v = viewer()
+        with v.tool_use():
+            self.assertTrue(hidden(v), "without the option, use does not count")
+        self.assertTrue(hidden(v))
+        v = viewer(tools_keep_visible=True)
+        self.assertTrue(hidden(v), "not used yet")
+        with v.tool_use():
+            with v.tool_use():
+                pass
+            time.sleep(0.4)
+            self.assertFalse(hidden(v), "a call longer than the lease")
+        self.assertFalse(hidden(v), "within a lease of the last call")
+        time.sleep(0.4)
+        self.assertTrue(hidden(v), "idle for a lease")
+        with self.assertRaises(ValueError), v.tool_use():
+            raise ValueError()
+        self.assertEqual(v.tools_running, 0)
+        # a viewer whose tab is hidden: the page is, in use or not, until that viewer goes
+        session = v.attach([800, 600])["session"]
+        v.input(session, 0, [], visible=False)
+        with v.tool_use():
+            self.assertTrue(hidden(v))
+            v.detach(session)
+            self.assertFalse(hidden(v))
+        time.sleep(0.4)
+        self.assertTrue(hidden(v))
+
     def test_media_types_kept_for_the_next_document(self):
         # (task 9a0d7, GAPS B216) a viewer browser's capability answer is kept in the profile's file;
         # a later document asking before any viewer has attached gets it at once, an unknown type waits

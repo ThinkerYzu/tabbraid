@@ -62,7 +62,7 @@ class Driver(unittest.TestCase):
         self.proc = None
         self.counter = 0
 
-    def start(self, url=None):
+    def start(self, url=None, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MRT_", "API_", "REALSITE", "REPLAY", "BRIDGE_", "MINI_", "VIEWER_"))
                and k not in ("ONLY", "EXTRA_SITES", "NO_FIREFOX", "INTERACTIVE", "INTERACTIVE_S", "RENDER", "HEAP_SCAN", "DISPLAY", "WAYLAND_DISPLAY")}
@@ -71,7 +71,7 @@ class Driver(unittest.TestCase):
                 env[key] = os.environ[key]
         env.update(VIEWER_HTTP="127.0.0.1:0", VIEWER_MCP=str(self.root / "token"), FIREFOX_BIN="/nonexistent/firefox",
                    REALSITES_PROFILE=str(self.root / "profile"), MINI_OUT=str(self.root / "result.json"),
-                   MINI_DIR=str(self.root / "logs"), MRT_CONSOLE_DIR=str(self.root / "console"))
+                   MINI_DIR=str(self.root / "logs"), MRT_CONSOLE_DIR=str(self.root / "console"), **extra)
         if url:
             env.update(ONLY="page", EXTRA_SITES=json.dumps({"page": url}))
         self.stderr = open(self.root / "driver.log", "w")
@@ -675,6 +675,60 @@ class Endpoint(Driver):
         self.assertNotIn("error", poll)
         self.assertTrue(poll.get("batches") is not None, poll)
 
+    VISIBILITY = """<!doctype html><title>visibility</title><script>
+        var t0 = performance.now(), ticks = 0, changes = [];
+        setInterval(() => ticks++, 100);
+        document.addEventListener("visibilitychange", () => changes.push(document.visibilityState));
+        </script>"""
+
+    async def used_after_navigation(self, client):
+        """Navigate to the visibility page, then call page.info for 8 s, past the lease of 5 s a
+        navigated page has: (the page.info, its document's id, what the page saw)"""
+        (self.root / "site" / "visibility.html").write_text(self.VISIBILITY)
+        info, doc = await self.open(client)
+        moved = await self.ok(client, "page.navigate", runtime_id=info["runtime_id"], document_id=doc,
+                              operation_id=self.op("goto"), action="goto", url=self.base + "visibility.html")
+        doc = moved["result"]["value"]["document_id"]
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            await self.ok(client, "page.info", runtime_id=info["runtime_id"])
+            await asyncio.sleep(0.5)
+        return info, doc, await self.seen(client, info, doc)
+
+    async def seen(self, client, info, doc):
+        out, error = await self.evaluate(client, info, doc, "() => ({ticks, changes, age: performance.now() - t0})")
+        self.assertFalse(error, out)
+        return out["result"]["value"]
+
+    def test_page_tools_keep_page_visible(self):
+        """Task d71c6: with VIEWER_MCP_KEEP_VISIBLE and no viewer, a navigated page stays visible
+        while page tools are called, a call longer than the lease included, and hides once idle"""
+        self.start(VIEWER_MCP_KEEP_VISIBLE="1")
+
+        async def flow():
+            async with self.client() as client:
+                info, doc, seen = await self.used_after_navigation(client)
+                self.assertEqual(seen["changes"], [])
+                self.assertGreater(seen["ticks"], 60, seen)
+                out, error = await self.evaluate(client, info, doc, "() => new Promise(done => { const from = ticks;"
+                                                 " setTimeout(() => done(ticks - from), 7000); })", timeout_ms=30000)
+                self.assertFalse(error, out)
+                self.assertGreater(out["result"]["value"], 50)
+                self.assertEqual((await self.seen(client, info, doc))["changes"], [])
+                await asyncio.sleep(7)
+                self.assertEqual((await self.seen(client, info, doc))["changes"][:1], ["hidden"])
+        self.run_async(flow())
+
+    def test_page_tools_do_not_keep_page_visible_by_default(self):
+        """Task d71c6: without the option, a navigated page with no viewer hides after the lease"""
+        self.start()
+
+        async def flow():
+            async with self.client() as client:
+                _, _, seen = await self.used_after_navigation(client)
+                self.assertEqual(seen["changes"][:1], ["hidden"])
+        self.run_async(flow())
+
     @unittest.skipUnless(os.environ.get("MCP_LEGACY_PYTHON"), "set MCP_LEGACY_PYTHON to a Python with mcp 1.x")
     def test_older_sdk_client(self):
         """A client of an earlier SDK release (1.x, 2025-11-25) lists and calls tools"""
@@ -756,6 +810,27 @@ class Launcher(unittest.TestCase):
                     proc.kill()
                     proc.wait()
                 proc.stdout.close()
+
+    def test_keep_visible_option(self):
+        """Task d71c6: --mcp-keep-visible reaches the driver with --mcp; an inherited variable does not"""
+        for option in (True, False):
+            with self.subTest(option=option), tempfile.TemporaryDirectory(prefix="mrt-mcp-view-") as tmp:
+                tmp = Path(tmp)
+                cmd = [sys.executable, str(ROOT / "tools/view.py"), "--mcp", "--profile", str(tmp / "profile")]
+                proc = subprocess.Popen(cmd + ["--mcp-keep-visible"] * option, env=dict(self.env(tmp), VIEWER_MCP_KEEP_VISIBLE="1"),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                try:
+                    while not (line := proc.stdout.readline()).startswith("MCP "):
+                        self.assertTrue(line, "the service did not start")
+                    env = Path(f"/proc/{proc.pid}/environ").read_bytes().split(b"\0")
+                    self.assertEqual(b"VIEWER_MCP_KEEP_VISIBLE=1" in env, option)
+                    proc.send_signal(signal.SIGINT)
+                    self.assertEqual(proc.wait(timeout=30), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdout.close()
 
     def test_missing_packages(self):
         """A Python without the MCP packages: --mcp says what to install; a URL-only run does not care"""

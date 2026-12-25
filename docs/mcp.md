@@ -71,6 +71,21 @@ The pinned SDK supports the 2026-07-28 per-request protocol and the 2025-11-25 i
 
 For a built TabBraid wheel, use `uvx` as the command and `["--from", "/absolute/path/to/wheel.whl", "tabbraid", "--mcp-stdio"]` as the arguments. [Build the viewer wheel](build.md#build-a-viewer-wheel-for-uvx)
 
+## Keep a page visible while tools use it
+
+A page with no viewer attached becomes hidden: 5 seconds after a navigation, or 60 seconds after it was opened if it has not navigated. A hidden page gets its timers late (a 100 ms timer fires about once a second) and hibernates. A tool call wakes it, and it hibernates again after the call. A sign-in or another page that works on its own between your calls can stall this way.
+
+Add `--mcp-keep-visible` to `--mcp` or `--mcp-stdio` to keep the page visible while you use it:
+
+```sh
+~/.local/share/mini-runtime/mcp-venv/bin/python tools/view.py --mcp --mcp-keep-visible
+```
+
+- The page and its frames stay visible while a `page.*` call for it runs, however long it takes, and for 5 seconds after the last one ends. Then the page hides and hibernates as before, so poll at least every 5 seconds (`page.info` is enough) while you wait for the page to do something.
+- `runtime.*` and `operation.*` calls do not count.
+- While a viewer is attached, its browser tab decides: if that tab is hidden, so is the page.
+- The option is off by default, and a launcher without it refuses it as an unknown argument.
+
 ## Subscribe to new tabs
 
 The resource `mini-runtime://viewer/windows` lists the current page's open child tabs. Each entry has an `id`, the destination `url` from opening the tab, and `state` (`opening` or `ready`). A ready tab includes a tokenized `viewer_url` you can open in a browser. Closed and failed tabs disappear from the snapshot.

@@ -6,6 +6,7 @@ applies it. Overrun requests another snapshot rather than retaining history.
 """
 import base64
 from collections import OrderedDict, deque
+import contextlib
 import hashlib
 from webgl_dummy import DummyWebGL
 import hmac
@@ -191,7 +192,7 @@ def load_media_cache(path):
 
 
 class Viewer:
-    def __init__(self, name, page_url, viewport, *, lease=5, first_attach=60, media_cache=None, max_batches=JOURNAL_BATCHES,
+    def __init__(self, name, page_url, viewport, *, lease=5, first_attach=60, tools_keep_visible=False, media_cache=None, max_batches=JOURNAL_BATCHES,
                  max_bytes=JOURNAL_BYTES, gl_max_bytes=32 * 1024 * 1024, gl_max_batches=10000):
         self.name, self.page_url = name, page_url
         self.viewport = list(viewport)
@@ -201,6 +202,10 @@ class Viewer:
         # its work for the visible document (Instagram's post-load scrollTo(0, 0)) until the viewer
         # had shown the feed and taken the owner's first scroll, which it then undid.
         self.started_at, self.first_attach = time.monotonic(), first_attach
+        # The MCP page tools' use of the page (tool_use, task d71c6): with `tools_keep_visible`, the
+        # page is visible without a viewer while it is in use. Off, use does not count.
+        self.tools_keep_visible = tools_keep_visible
+        self.tools_running, self.tool_ended_at = 0, None
         # The frame runtimes' waits (wait_frame) each have a condition of their own on this lock: a
         # page's update woke every waiting frame thread, ~100 on Yahoo, which then took the lock and
         # the GIL from the page's (B368, task d8d08). The page's updates wake the viewer's poll only.
@@ -1214,6 +1219,39 @@ class Viewer:
             self.lock.notify_all()
             return {}
 
+    @contextlib.contextmanager
+    def tool_use(self):
+        """An MCP page tool is at work on the page, for the length of the `with` block (`_hidden`).
+
+        Only the MCP service's event loop calls this, so the count needs no lock; taking `lock` there
+        would hold up every client while a wait has it."""
+        self.tools_running += 1
+        try:
+            yield
+        finally:
+            # (the time first: a wait between the two must not see the page unused)
+            self.tool_ended_at = time.monotonic()
+            self.tools_running -= 1
+
+    def _hidden(self):
+        """Whether the page is hidden, and so may hibernate; its frames are hidden with it (held lock).
+
+        With a viewer attached, its tab's visibility decides. Without one the page is hidden, except
+        in the cases below."""
+        if self.session:
+            return not self.visible
+        now = time.monotonic()
+        # In use by MCP page tools, or within a lease of it, where the option is on. `visible` does not
+        # count here: it is what the last viewer's tab said before it went, possibly hidden.
+        if self.tools_keep_visible and (self.tools_running or
+                                        self.tool_ended_at is not None and now - self.tool_ended_at < self.lease):
+            return False
+        # a just navigated page waits a lease for its viewer to attach again before hibernating
+        reattaching = self.committed_at is not None and now - self.committed_at < self.lease
+        # the started page, before any viewer has attached: see first_attach
+        awaited = not self.document_attached and self.committed_at is None and now - self.started_at < self.first_attach
+        return not (reattaching or awaited) or not self.visible
+
     def wait(self, req, pending=None):
         with self.lock:
             self._expire()
@@ -1223,13 +1261,8 @@ class Viewer:
                 self.lock.wait(min(due, 0.1))
                 self._expire()
             events, self.events = self.events, []
-            # (a just navigated page waits a lease for its viewer to attach again before hibernating)
-            reattaching = self.committed_at is not None and time.monotonic() - self.committed_at < self.lease
-            # (the started page, before any viewer has attached: see first_attach)
-            awaited = (not self.document_attached and self.committed_at is None and
-                       time.monotonic() - self.started_at < self.first_attach)
             state = {"stop": self.stop_requested, "events": events,
-                     "hidden": (not self.session and not reattaching and not awaited) or not self.visible, "mirror": bool(self.session),
+                     "hidden": self._hidden(), "mirror": bool(self.session),
                      "viewport": self.viewport, "webgl": self.gl_state(),
                      "mediaBackend": {"epoch": self.media_epoch, "attached": bool(self.session)}, "media": self.media_events}
             self.media_events = []
@@ -1259,16 +1292,13 @@ class Viewer:
                 ch["cond"].wait(min(due, 0.1))
                 self._expire()
             events, ch["events"] = ch["events"], []
-            reattaching = self.committed_at is not None and time.monotonic() - self.committed_at < self.lease
-            awaited = (not self.document_attached and self.committed_at is None and
-                       time.monotonic() - self.started_at < self.first_attach)
             if self.session and ch["needed"]:
                 ch["needed"], ch["asked"] = False, True
             # (its mirror is on from the snapshot the session asked of it: a flush before that would be
             # dropped, and its media sources with it, which the snapshot would then not replay)
             mirrored = bool(self.session) and (not ch["awaiting"] or ch.get("asked", False))
             state = {"stop": self.stop_requested, "events": events,
-                     "hidden": (not self.session and not reattaching and not awaited) or not self.visible, "mirror": mirrored,
+                     "hidden": self._hidden(), "mirror": mirrored,
                      "mediaBackend": {"epoch": self.media_epoch, "attached": bool(self.session)}, "media": ch["media"]}
             ch["media"] = []
             if ch.get("viewport"):

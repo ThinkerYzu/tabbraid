@@ -23,7 +23,7 @@ session; stdin EOF stops the viewer and runtime.
 """
 import asyncio
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import json
 import logging
 import threading
@@ -359,7 +359,8 @@ class ToolServer:
             if error is not None:
                 where = "/".join(map(str, error.absolute_path)) or "arguments"
                 raise ControlError("invalid_request", f"{where}: {error.message}"[:500])
-            result = await self.run(name, args)
+            with self.page_use(name, args):
+                result = await self.run(name, args)
             out, size = self.result(result, False)
             return out
         except ControlError as e:
@@ -402,6 +403,15 @@ class ToolServer:
 
     def blocking(self, fn, *args, limiter=None):
         return anyio.to_thread.run_sync(fn, *args, limiter=limiter or self.quick, abandon_on_cancel=True)
+
+    def page_use(self, name, args):
+        """A context manager that counts a page.* call as use of the open page while the call runs
+        (Viewer.tool_use); entered before the call reaches the page, so a visible page does not
+        hibernate under it. Any other call, or one for a runtime that is not open, counts as nothing."""
+        slot = self.broker.slot
+        if not name.startswith("page.") or slot is None or slot["id"] != args["runtime_id"] or slot["viewer"] is None:
+            return nullcontext()
+        return slot["viewer"].tool_use()
 
     async def run(self, name, args):
         app, broker = self.app, self.broker

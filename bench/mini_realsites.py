@@ -101,6 +101,9 @@ VIEWER_MCP=FILE     with VIEWER_HTTP: runtime control served as MCP at /mcp (ben
                     no /control/<op>. Needs tools/requirements-mcp.txt (tools/view.py --mcp).
 VIEWER_MCP_STDIO=1  with VIEWER_HTTP: serve MCP over the client's pipes (tools/view.py --mcp-stdio).
                     The viewer stays on loopback; closing stdin ends the driver and the page.
+VIEWER_MCP_KEEP_VISIBLE=1  with VIEWER_MCP or VIEWER_MCP_STDIO: page.* tool calls keep a page with no viewer
+                    attached visible, until 5 s after the last one (task d71c6, tools/view.py
+                    --mcp-keep-visible). Off without it: such a page hibernates between the calls.
 VIEWER_FRONTEND=asgi  serve the viewer on the ASGI frontend (bench/viewer_asgi.py) without MCP, for
                     checks; the standard library's serves it otherwise.
 VIEWER_PARENT_ORIGIN=ORIGIN  allow this exact HTTP(S) origin to embed the viewer for transport=parent.
@@ -4569,6 +4572,7 @@ def run(name, url, app=None):
         if VIEWER_HTTP:
             import http_viewer
             frames.viewer = http_viewer.Viewer(name, document_url(doc["ok"]["url"], final), [view_w, view_h],
+                                               tools_keep_visible=os.environ.get("VIEWER_MCP_KEEP_VISIBLE") == "1",
                                                media_cache=os.path.join(VIEWER_STORE, "media-types.json") if VIEWER_STORE else None,
                                                **({"gl_max_batches": int(os.environ["VIEWER_GL_MAX_BATCHES"])} if os.environ.get("VIEWER_GL_MAX_BATCHES") else {}))
             frames.viewer.runtime_pid = proc.pid
