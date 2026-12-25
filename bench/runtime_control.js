@@ -523,6 +523,7 @@
   const lastIndexOf = String.prototype.lastIndexOf, regexpTest = RegExp.prototype.test;
   const lower = s => apply(toLower, s, []);
   const parseNumber = global.parseFloat;
+  const floor = global.Math.floor;
   const fromCodePoint = String.fromCodePoint, codePointAt = String.prototype.codePointAt;
   const test = (re, s) => apply(regexpTest, re, [s]);
   const inList = (list, x) => { for (let i = 0; i < list.length; i++) if (list[i] === x) return true; return false; };
@@ -741,18 +742,21 @@
     return cancelled;
   }
   const modifierFields = m => ({ ctrlKey: !!m.ctrl, shiftKey: !!m.shift, altKey: !!m.alt, metaKey: !!m.meta });
+  // A mouse or pointer event at the point `p`. The mouse is at whole pixels, as Firefox's is.
   function mouse(run, target, type, p, extra) {
     const pointer = sliceOf(type, 0, 7) === "pointer";
     const bubbles = !test(/(enter|leave)$/, type);
+    const x = floor(p.x), y = floor(p.y);
     const fields = assign(modifierFields(run.modifiers), {
-      clientX: p.x, clientY: p.y, screenX: p.screenX, screenY: p.screenY, x: p.x, y: p.y,
-      pageX: p.x + call(on.prim.scrollX, on.win), pageY: p.y + call(on.prim.scrollY, on.win),
+      clientX: x, clientY: y, screenX: floor(p.screenX), screenY: floor(p.screenY), x, y,
+      pageX: floor(x + call(on.prim.scrollX, on.win) + 0.5), pageY: floor(y + call(on.prim.scrollY, on.win) + 0.5),
       button: run.button, buttons: 0, detail: 0, view: on.win,
     }, extra || {});
-    // (a click is a PointerEvent too, whose pointer id is 0 in Firefox)
-    const click = type === "click";
-    if (pointer || click) assign(fields, { pointerId: click ? 0 : 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: fields.buttons ? 0.5 : 0 });
-    if (click) fields.mozInputSource = 1;
+    fields.mozInputSource = 1;
+    fields.mozPressure = fields.buttons ? 0.5 : 0;
+    // (a click is a PointerEvent too, whose pointer id is 0 in Firefox; so are auxclick and contextmenu)
+    const click = type === "click" || type === "auxclick" || type === "contextmenu";
+    if (pointer || click) assign(fields, { pointerId: click ? 0 : 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: fields.mozPressure });
     return fire(run, target, pointer || click ? "PointerEvent" : "MouseEvent", type, { bubbles, cancelable: bubbles, composed: true, view: on.win }, fields);
   }
   // The click that Enter or Space makes at a focused button or link: no pointer (id -1), and

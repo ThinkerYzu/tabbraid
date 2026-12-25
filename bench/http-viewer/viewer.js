@@ -962,7 +962,7 @@ function apply(batch) {
 }
 const OWN = {
   UIEvent: [null, ["detail", "which"]],
-  MouseEvent: ["UIEvent", ["screenX", "screenY", "clientX", "clientY", "pageX", "pageY", "button", "buttons", "ctrlKey", "shiftKey", "altKey", "metaKey"]],
+  MouseEvent: ["UIEvent", ["screenX", "screenY", "clientX", "clientY", "pageX", "pageY", "button", "buttons", "ctrlKey", "shiftKey", "altKey", "metaKey", "mozPressure", "mozInputSource"]],
   PointerEvent: ["MouseEvent", ["pointerId", "width", "height", "pressure", "pointerType", "isPrimary"]],
   WheelEvent: ["MouseEvent", ["deltaX", "deltaY", "deltaZ", "deltaMode"]],
   KeyboardEvent: ["UIEvent", ["key", "code", "keyCode", "charCode", "location", "repeat", "isComposing", "ctrlKey", "shiftKey", "altKey", "metaKey"]],

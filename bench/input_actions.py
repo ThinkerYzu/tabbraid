@@ -5,7 +5,8 @@ steps, each a list:
 
   ["move", SELECTOR]          the mouse to the centre of the element (the first match wholly in the
                               viewport, for "click" too)
-  ["click", SELECTOR]         move there, press and release the left button
+  ["click", SELECTOR]         move there, press and release the left button (["click", SELECTOR, BUTTON]:
+                              1 the middle one, 2 the right one)
   ["down"] / ["up"]           press or release the left button where the mouse is
   ["type", TEXT]              a key press and release for each character (WebDriver's key values
                               for Tab, Enter and the others: "\\ue004", "\\ue007")
@@ -129,7 +130,7 @@ class Steps:
                     m.actions.sequence("wheel", "wheel").scroll(0, 0, args[1], args[2], origin=element).perform()
                 else:
                     seq = m.actions.sequence("pointer", "mouse", MOUSE)
-                    (seq.pointer_move(0, 0, origin=element) if kind == "move" else seq.click(element=element)).perform()
+                    (seq.pointer_move(0, 0, origin=element) if kind == "move" else seq.click(element=element, button=args[1] if len(args) > 1 else 0)).perform()
             else:
                 raise ValueError(f"input_actions: unknown step {step!r}")
             self.done += 1

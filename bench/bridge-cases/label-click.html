@@ -3,9 +3,7 @@
      bench/compare_bridge.py label-click (GAPS B521). Gecko makes that event from the first one
      (Element::DispatchClickEvent): it keeps its screen position, detail, pressure, pointer id and
      input source, and the client position of a real click. label-click.actions.json clicks labels
-     with the mouse and presses Enter in a text field, whose form's default button is then clicked.
-     Not logged, since the runtime does not have them yet: the first event of a script's click (parts
-     of pixels, mozPressure and mozInputSource) and mozInputSource of the owner's input. -->
+     with the mouse and presses Enter in a text field, whose form's default button is then clicked. -->
 <html><head><meta charset="utf-8"><title>label-click</title>
 <style>
   body { margin: 0; height: 3000px; position: relative; }
@@ -30,21 +28,20 @@
     "shiftKey", "bubbles", "cancelable", "composed", "isTrusted"];
   const POINTS = ["screen", "client", "page", "offset"];
   const point = (e, k) => `${e[k + "X"]},${e[k + "Y"]}`;
-  const kind = (e, keys = KEYS) => `${e.constructor.name} ` + keys.map(k => `${k} ${e[k]}`).join(" ") + ` view ${e.view === window} own ${Object.keys(e)}`;
+  const kind = e => `${e.constructor.name} ` + KEYS.map(k => `${k} ${e[k]}`).join(" ") + ` view ${e.view === window} own ${Object.keys(e)}`;
   const describe = e => POINTS.map(k => `${k} ${point(e, k)}`).join(" ") + ` x,y ${e.x},${e.y} ${kind(e)}`;
   $("form").addEventListener("submit", e => e.preventDefault());
   await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
 
-  // Runs `act` and logs each click after the first that reaches the window, in the listener and after
-  // the dispatch
-  function step(title, act, first = 1) {
+  // Runs `act` and logs each click that reaches the window, in the listener and after the dispatch
+  function step(title, act) {
     const seen = [];
-    const listen = e => { if (seen.push(e) > first) log.push(`${title}: at ${e.target.id}: ${describe(e)}`); };
+    const listen = e => { seen.push(e); log.push(`${title}: at ${e.target.id}: ${describe(e)}`); };
     addEventListener("click", listen);
     try { act(); } catch (e) { log.push(`${title}: threw ${e.name}`); }
     removeEventListener("click", listen);
     log.push(`${title}: ${seen.length} clicks`);
-    for (const e of seen.slice(first)) log.push(`${title}: afterwards: ${describe(e)}`);
+    for (const e of seen) log.push(`${title}: afterwards: ${describe(e)}`);
     return seen;
   }
   const base = { bubbles: true, cancelable: true, composed: true, view: window };
@@ -53,7 +50,7 @@
   for (const [x, y] of [[0, 0], [0, 130]]) {
     scrollTo(x, y);
     log.push(`scrolled to ${scrollX},${scrollY}`);
-    step("label.click()", () => $("label").click(), 0);
+    step("label.click()", () => $("label").click());
     step("a MouseEvent", send(MouseEvent, at));
     step("a MouseEvent at a label around", send(MouseEvent, at, "around"));
     step("a MouseEvent of parts of pixels", send(MouseEvent, { ...at, clientX: 10.75, clientY: 11.25, screenX: 12.75, screenY: -3.25 }));
@@ -65,20 +62,19 @@
     step("without a view", send(MouseEvent, { bubbles: true, screenX: 5, screenY: 6 }));
     // a click passed on is sent again by the page
     const passed = step("before the second dispatch", send(MouseEvent, at))[1];
-    step("dispatched again", () => $("push").dispatchEvent(passed), 0);
+    step("dispatched again", () => $("push").dispatchEvent(passed));
   }
   scrollTo(0, 100);
 
   // The owner's input (label-click.actions.json): where the click a label passes on is, by the first
   // one's place, since the window's place on the screen is not the same on each side
-  const INPUT_KEYS = KEYS.filter(k => k !== "mozInputSource");
   let first = null;
   addEventListener("keydown", () => { first = null; }, true);
   addEventListener("mousedown", () => { first = null; }, true);
   addEventListener("click", e => {
     const same = first ? ["screen", "client", "page"].map(k => `${k} ${point(e, k) === point(first, k) ? "the first's" : point(e, k)}`).join(" ") : "";
     const place = first ? same : e.detail ? "the first" : POINTS.map(k => `${k} ${point(e, k)}`).join(" ");
-    log.push(`input: at ${e.target.id}: ${place} ${kind(e, INPUT_KEYS)}`);
+    log.push(`input: at ${e.target.id}: ${place} ${kind(e)}`);
     first = first || e;
   });
   log.push("ready");

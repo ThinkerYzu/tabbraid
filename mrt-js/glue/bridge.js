@@ -5791,8 +5791,15 @@
   const newClick = (members = null, inputSource = 0) => {
     const click = new eventInterfaces.PointerEvent("click", { bubbles: true, cancelable: true, composed: true, view: global,
       pointerId: -1, pointerType: "", isPrimary: true, ...members });
-    return events.setFields(click, { mozInputSource: inputSource, mozPressure: click.pressure });
+    return browserEvent(events.setFields(click, { mozInputSource: inputSource }));
   };
+  // Marks `e` as an event the browser makes, not a script (Gecko's has a widget event behind it), and
+  // returns it: initNSMouseEvent gives it the pointerType of its input source (native_events.h).
+  const browserEvent = e => { events.recordOf(e)._widget = true; return e; };
+  // Gecko keeps the page position of an event the browser made once it was dispatched
+  // (MouseEvent::DuplicatePrivateData), however the page scrolls or initializes it later: call this
+  // after the dispatch.
+  const keepPagePoint = e => events.setFields(e, { pageX: e.pageX, pageY: e.pageY });
   // (HTMLElement's member, as in Gecko's HTMLElement.webidl: an SVG element has none)
   // (a native stand-in over the piece "html-misc", at the end of this file: native_html.h, task bd9f6)
   if (!isWorker) lazyMember(HTMLElement.prototype, "click", "method", 0, LAZY_MISC);
@@ -11708,6 +11715,7 @@
   function keyClick(el, user = true) {
     const click = trustEvent(newClick(null, eventInterfaces.MouseEvent.MOZ_SOURCE_KEYBOARD));
     dispatchUnmeasured(click, () => el.dispatchEvent(click));
+    keepPagePoint(click);
     activate(el, click, user, true);
   }
   // A form control that is disabled (Gecko's IsDisabled): its disabled attribute, or a disabled
@@ -11857,16 +11865,14 @@
   //
   // That is the screen position, detail, pressure, pointer id and input source, from which the pointer
   // type follows. The client position is only that of a trusted click: Gecko computes it from the
-  // widget, which a script's event does not have, so a script's click is passed on at 0, 0. A click's
-  // coordinates are whole pixels.
+  // widget, which a script's event does not have, so a script's click is passed on at 0, 0.
   const POINTER_TYPES = ["", "mouse", "pen", "", "", "touch"];   // by input source (MOZ_SOURCE_*)
   function passedOnClick(event) {
     const pointer = typeof event.pointerId === "number";
-    // (a script's PointerEvent has its input source only as its pointerType: mozInputSource is 0)
-    const inputSource = event.mozInputSource || (pointer && event.pointerType ? mathMax(POINTER_TYPES.indexOf(event.pointerType), 0) : 0);
-    const members = { screenX: mathFloor(event.screenX), screenY: mathFloor(event.screenY), detail: event.detail,
-      pressure: pointer ? event.pressure : event.mozPressure, pointerId: pointer ? event.pointerId : 0, pointerType: POINTER_TYPES[inputSource] || "" };
-    if (event.isTrusted === true) { members.clientX = mathFloor(event.clientX); members.clientY = mathFloor(event.clientY); }
+    const inputSource = event.mozInputSource;
+    const members = { screenX: event.screenX, screenY: event.screenY, detail: event.detail, pressure: event.mozPressure,
+      pointerId: pointer ? event.pointerId : 0, pointerType: POINTER_TYPES[inputSource] || "" };
+    if (event.isTrusted === true) { members.clientX = event.clientX; members.clientY = event.clientY; }
     return newClick(members, inputSource);
   }
   // A label's activation behavior: click its control (see above)
@@ -11881,6 +11887,7 @@
     if (event.isTrusted === true) trustEvent(click);
     labelForwarded.add(click);
     dispatchUnmeasured(click, () => clickDispatch.call(control, click));
+    keepPagePoint(click);
     activate(control, click, false, true);
   }
   // The details whose summary this <summary> is, or null
@@ -17591,7 +17598,7 @@
     if ("submitter" in ev) extra.submitter = node(ev.submitter);
     // the tab's values (Firefox's own: pageX, which, charCode, ...) in the event's record, over the
     // prototype's computed ones (prelude.js's setEventFields)
-    events.setFields(e, { ...ev.fields, ...extra });
+    browserEvent(events.setFields(e, { ...ev.fields, ...extra }));
     // (the tab made a label's click of its control: clickDispatch makes none)
     replayedInput.add(e);
     // (the activation-triggering input events of HTML's user activation: keydown but for Escape,
@@ -17878,9 +17885,13 @@
         cancelable: opts.cancelable ?? !noBubble, composed: true, skip: opts.skip, after: opts.after };
     };
     // the fields of a mouse or pointer event at the pointer's position
-    const pointerFields = (p, extra) => ({ clientX: p.x, clientY: p.y, screenX: p.x + global.screenX, screenY: p.y + global.screenY,
-      button: -1, buttons: p.buttons, detail: 0, pointerId: p.pointerId, pointerType: p.type, isPrimary: true,
-      width: 1, height: 1, pressure: p.buttons ? 0.5 : 0, ...extra });
+    const pointerFields = (p, extra) => {
+      const fields = { clientX: p.x, clientY: p.y, screenX: p.x + global.screenX, screenY: p.y + global.screenY,
+        button: -1, buttons: p.buttons, detail: 0, pointerId: p.pointerId, pointerType: p.type, isPrimary: true,
+        width: 1, height: 1, pressure: p.buttons ? 0.5 : 0, mozInputSource: mathMax(POINTER_TYPES.indexOf(p.type), 0), ...extra };
+      fields.mozPressure = fields.pressure;
+      return fields;
+    };
     // Gecko's boundary events from `from` to `to`: out at the old node, leave from it out to the
     // common ancestor, over at the new node, enter from the common ancestor in
     const boundary = (prefix, iface, from, to, fields) => {
@@ -17981,7 +17992,7 @@
         record("pointerdown", "PointerEvent", node, fields, { after: e => { if (e.defaultPrevented) p.canceled = true; } }),
         record("mousedown", "MouseEvent", node, pointerFields(p, mouse), { skip: () => p.canceled || disabledForEvents(node),
           after: e => { if (!e.defaultPrevented) focusFromPress(node); } }),
-        ...(button === 2 ? [record("contextmenu", "MouseEvent", node, pointerFields(p, mouse), { skip: () => disabledForEvents(node) })] : []),
+        ...(button === 2 ? [record("contextmenu", "PointerEvent", node, pointerFields(p, mouse), { skip: () => disabledForEvents(node) })] : []),
       ]);
     }
     async function pointerUp(p, a) {

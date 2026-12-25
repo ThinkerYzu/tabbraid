@@ -865,7 +865,7 @@ const TYPES = ["pointerover", "pointerenter", "pointerdown", "pointermove", "poi
 const OWN = {
   UIEvent: [null, ["detail", "which"]],
   MouseEvent: ["UIEvent", ["screenX", "screenY", "clientX", "clientY", "pageX", "pageY", "x", "y", "offsetX", "offsetY", "movementX", "movementY",
-    "layerX", "layerY", "button", "buttons", "ctrlKey", "shiftKey", "altKey", "metaKey"]],
+    "layerX", "layerY", "button", "buttons", "ctrlKey", "shiftKey", "altKey", "metaKey", "mozPressure", "mozInputSource"]],
   PointerEvent: ["MouseEvent", ["pointerId", "width", "height", "pressure", "tangentialPressure", "tiltX", "tiltY", "twist", "altitudeAngle",
     "azimuthAngle", "pointerType", "isPrimary"]],
   WheelEvent: ["MouseEvent", ["deltaX", "deltaY", "deltaZ", "deltaMode"]],

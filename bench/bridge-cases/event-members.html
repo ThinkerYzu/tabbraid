@@ -30,7 +30,7 @@ let threw = "no"; try { m.getModifierState(); } catch (e) { threw = e.name; }
 log(`modifier no argument: ${threw}`);
 const c = document.createEvent("MouseEvents");
 c.initNSMouseEvent("mousedown", true, true, window, 0, 1, 2, 3, 4, false, false, true, false, 2, null, 0.5, 2);
-log(`initNSMouseEvent: ${c.type} ${c.clientX} ${c.shiftKey} ${c.button} ${c.which}`);
+log(`initNSMouseEvent: ${c.type} ${c.clientX} ${c.shiftKey} ${c.button} ${c.which} ${c.mozPressure} ${c.mozInputSource} ${c.composed}`);
 dump("ui", new UIEvent("x", { detail: 2 }));
 dump("keypress", new KeyboardEvent("keypress", { key: "a", keyCode: 0 }));
 dump("keydown", new KeyboardEvent("keydown", { key: "a", keyCode: 65 }));

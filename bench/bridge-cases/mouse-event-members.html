@@ -1,0 +1,168 @@
+<!doctype html>
+<!-- What a script's mouse and pointer events hold, against release Firefox:
+     bench/compare_bridge.py mouse-event-members (GAPS B568). Gecko keeps parts of pixels only in a
+     PointerEvent that is no click, auxclick or contextmenu (DOMEventShouldUseFractionalCoords), gives a
+     script's PointerEvent the input source of its pointerType, and sets composed by the type when an
+     event is initialized by a method. An event Gecko makes itself keeps its page position once it was
+     dispatched, also when a script initializes it anew. mouse-event-members.actions.json clicks with each button. -->
+<html><head><meta charset="utf-8"><title>mouse-event-members</title>
+<style>
+  body { margin: 0; height: 3000px; position: relative; }
+  #box, #push { position: absolute; box-sizing: border-box; margin: 0; width: 100px; height: 40px; }
+  #box { left: 40.25px; top: 60.5px; border: 3px solid; }
+  #push { left: 40px; top: 400px; }
+  #label { position: absolute; left: 200px; top: 300px; }
+</style></head><body>
+<div id="box"></div>
+<label id="label">label <input id="control" type="checkbox"></label>
+<button id="push" type="button">push</button>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  const point = (e, k) => `${k} ${e[k + "X"]},${e[k + "Y"]}`;
+  const POINTS = ["screen", "client", "page", "offset", "movement"];
+  const place = e => POINTS.map(k => point(e, k)).join(" ") + ` x,y ${e.x},${e.y}`;
+  const source = e => `mozInputSource ${e.mozInputSource} mozPressure ${e.mozPressure} pressure ${e.pressure} pointerType ${e.pointerType} composed ${e.composed}`;
+  const all = e => `${place(e)} ${source(e)} button ${e.button} detail ${e.detail} own ${Object.keys(e)}`;
+  await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
+  // Logs the event before, during and after its dispatch at the box
+  function send(title, e, to = $("box")) {
+    log.push(`${title}: before: ${all(e)}`);
+    const listen = () => log.push(`${title}: during: ${all(e)}`);
+    to.addEventListener(e.type, listen);
+    to.dispatchEvent(e);
+    to.removeEventListener(e.type, listen);
+    log.push(`${title}: after: ${all(e)}`);
+    return e;
+  }
+  const parts = { bubbles: true, cancelable: true, view: window, clientX: 110.75, clientY: 111.25, screenX: 12.75, screenY: -3.25, movementX: 1.5, movementY: -1.5 };
+  const TYPES = { MouseEvent: ["click", "auxclick", "contextmenu", "dblclick", "mousedown", "mousemove", "pointermove", "other"],
+    PointerEvent: ["click", "auxclick", "contextmenu", "pointerdown", "pointermove", "pointerenter", "mousedown", "other"],
+    WheelEvent: ["wheel", "click"], DragEvent: ["dragover", "click"] };
+  for (const y of [0, 130]) {
+    scrollTo(0, y);
+    for (const [name, types] of Object.entries(TYPES)) for (const type of types) send(`${name} ${type} at ${y}`, new window[name](type, parts));
+  }
+  scrollTo(0, 0);
+  // the input source and pressure
+  for (const pointerType of ["mouse", "pen", "touch", "keyboard", "eraser", "cursor", "Mouse", "other", ""])
+    for (const type of ["click", "pointerdown"]) {
+      const e = new PointerEvent(type, { ...parts, pointerType, pressure: 0.3 });
+      send(`${type} of ${pointerType}`, e);
+      e.initMouseEvent("click", true, true, window, 1, 2, 3, 4, 5, false, false, false, false, 0, null);
+      log.push(`${type} of ${pointerType}: initialized: ${all(e)}`);
+    }
+  // the initializers: on a new event, one already dispatched, and one being dispatched
+  const NS = (e, type = "click", tail = [0.3, 2]) => e.initNSMouseEvent(type, true, true, window, 3, 11.75, 12.75, 13.75, -14.75, false, false, true, false, 1, null, ...tail);
+  const plain = (e, type = "click") => e.initMouseEvent(type, true, true, window, 3, 21, 22, 23, 24, false, false, false, false, 0, null);
+  for (const y of [0, 130]) {
+    scrollTo(0, y);
+    for (const init of [NS, plain]) {
+      const name = `${init === NS ? "initNSMouseEvent" : "initMouseEvent"} at ${y}`;
+      const e = document.createEvent("MouseEvent");
+      init(e);
+      send(`${name}, created`, e);
+      init(e, "mousemove");
+      log.push(`${name}, again: ${all(e)}`);
+      scrollTo(0, y + 50);
+      log.push(`${name}, scrolled: ${all(e)}`);
+      send(`${name}, sent again`, e);
+      scrollTo(0, y);
+      send(`${name}, sent again after scrolling`, e);
+      const p = new PointerEvent("pointermove", { ...parts, pointerType: "pen", pressure: 0.6 });
+      send(`${name}, of a pointer event`, p);
+      init(p, "pointermove");
+      send(`${name}, of a pointer event, again`, p);
+      const busy = new MouseEvent("click", parts);
+      $("box").addEventListener("click", () => init(busy, "x"), { once: true });
+      send(`${name}, while dispatched`, busy);
+    }
+    // a new event scrolled before its dispatch, and one no element gets
+    const moved = new MouseEvent("click", parts);
+    scrollTo(0, y + 20);
+    log.push(`scrolled before the dispatch: ${all(moved)}`);
+    send("scrolled before the dispatch", moved);
+    scrollTo(0, y);
+    log.push(`scrolled after the dispatch: ${all(moved)}`);
+    send("at the document", new MouseEvent("click", parts), document);
+    send("at the window", new MouseEvent("click", parts), window);
+    send("at a detached element", new MouseEvent("click", parts), document.createElement("p"));
+  }
+  scrollTo(0, 0);
+  for (const tail of [[], [2], [NaN, 70000], ["0.5", "3"], [0.1, -1]]) {
+    const e = document.createEvent("MouseEvent");
+    try { NS(e, "click", tail); } catch (x) { log.push(`initNSMouseEvent of ${tail}: threw ${x.name} ${x.message}`); }
+    log.push(`initNSMouseEvent of ${tail}: ${all(e)}`);
+  }
+  // composed by type, for each initializer
+  const INITS = { MouseEvent: e => t => e.initMouseEvent(t, true, true), UIEvent: e => t => e.initUIEvent(t, true, true), Event: e => t => e.initEvent(t, true, true),
+    KeyboardEvent: e => t => e.initKeyboardEvent(t, true, true), CustomEvent: e => t => e.initCustomEvent(t, true, true), DragEvent: e => t => e.initDragEvent(t, true, true),
+    CompositionEvent: e => t => e.initCompositionEvent(t, true, true) };
+  const NAMES = ["click", "auxclick", "contextmenu", "dblclick", "mousedown", "mouseup", "mouseover", "mouseout", "mousemove", "mouseenter", "mouseleave", "pointermove",
+    "wheel", "keydown", "keyup", "keypress", "focus", "blur", "focusin", "focusout", "input", "beforeinput", "compositionstart", "compositionupdate", "compositionend",
+    "dragstart", "drag", "drop", "DOMActivate", "DOMFocusIn", "DOMFocusOut", "copy", "touchstart", "other"];
+  for (const [name, init] of Object.entries(INITS)) {
+    const composed = [], again = [];
+    for (const type of NAMES) {
+      const e = document.createEvent(name);
+      init(e)(type);
+      if (e.composed) composed.push(type);
+    }
+    log.push(`composed ${name}: ${composed}`);
+    const e = new window[name]("other", { composed: true });
+    init(e)("other2");
+    log.push(`composed ${name}, was composed: ${e.composed}`);
+  }
+  for (const [name, types] of Object.entries({ PointerEvent: NAMES, WheelEvent: NAMES, FocusEvent: NAMES, InputEvent: NAMES }))
+    log.push(`composed ${name} by initEvent: ${types.filter(type => { const e = new window[name]("x"); e.initEvent(type, true, true); return e.composed; })}`);
+
+  // an event the browser makes itself, after its dispatch: scrolled, initialized anew and sent again.
+  // (`owner`: the owner's, without its place on the screen, which differs by side, and its offset once
+  // scrolled, which the runtime keeps as the tab gave it)
+  function reuse(title, e, y, owner = false) {
+    const show = e => owner ? all(e).replace(/screen \S+ /, "") : all(e);
+    const log2 = what => log.push(`${title}: ${what}: ${show(e)}`);
+    log2("dispatched");
+    scrollTo(0, y + 50);
+    if (!owner) log2("scrolled");
+    plain(e);
+    log2("initialized");
+    send(`${title}: again`, e);
+    NS(e, "mousemove");
+    scrollTo(0, y);
+    log2("initialized again");
+    send(`${title}: a third time`, e);
+  }
+  for (const y of [0, 130]) {
+    scrollTo(0, y);
+    for (const [name, act] of [["a label's click", () => $("label").dispatchEvent(new PointerEvent("click", { ...parts, pointerType: "pen", pressure: 0.3 }))], ["click()", () => $("control").click()]]) {
+      let made = null;
+      $("control").addEventListener("click", e => { made = e; }, { once: true });
+      act();
+      reuse(`${name} at ${y}`, made, y);
+    }
+  }
+  scrollTo(0, 0);
+
+  // the owner's input (mouse-event-members.actions.json)
+  // (the last click's event is used again)
+  let clicks = 0;
+  $("push").addEventListener("click", e => {
+    if (++clicks !== 3) return;
+    setTimeout(() => {
+      reuse("the owner's click", e, 0, true);
+      log.push("end");
+    }, 100);
+  });
+  for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "auxclick", "contextmenu", "dblclick", "mousemove", "pointermove"])
+    $("push").addEventListener(type, e => {
+      if (type.endsWith("move") && $("push").seen?.has(type)) return;
+      ($("push").seen ??= new Set()).add(type);
+      const whole = ["screenX", "screenY", "clientX", "clientY", "pageX", "pageY", "offsetX", "offsetY"].every(k => Number.isInteger(e[k]));
+      log.push(`input: ${e.constructor.name} ${type} button ${e.button} buttons ${e.buttons} detail ${e.detail} pointerId ${e.pointerId} isPrimary ${e.isPrimary} whole ${whole} ${source(e)}`);
+      if (type === "contextmenu") e.preventDefault();
+    });
+  log.push("ready");
+})();
+</script></body></html>

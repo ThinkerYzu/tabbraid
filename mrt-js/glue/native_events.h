@@ -146,6 +146,13 @@ static JSObject* ReceiverRecord(const JS::CallArgs& args) {
   return EventRecord(obj);
 }
 
+// The interface of a member's receiver.
+static int ReceiverLeaf(const JS::CallArgs& args) {
+  JSObject* obj = &args.thisv().toObject();
+  if (js::IsCrossCompartmentWrapper(obj)) obj = js::CheckedUnwrapStatic(obj);
+  return EventLeaf(obj);
+}
+
 // The UTF-8 of the member's own name ("get type"), for messages.
 static std::string CalleeLabel(JSContext* cx, JSObject* callee) {
   JS::RootedString fid(cx, JS_GetMaybePartialFunctionId(JS_GetObjectFunction(callee)));
@@ -498,9 +505,84 @@ static bool InputEvent_getTargetRanges(JSContext* cx, unsigned argc, JS::Value* 
   return true;
 }
 
+// ---- what Gecko keeps of a mouse event ----
+
+// Converts the member `name` of a MouseEventInit or PointerEventInit as Web IDL does: the coordinates
+// (double), movementX and movementY (long), pressure (float) and pointerType (DOMString). The other
+// members stay as they are. `what` names the constructor.
+static bool ConvertMouseMember(JSContext* cx, const char* what, int i, const char* name, JS::MutableHandleValue v) {
+  auto is = [&](std::initializer_list<const char*> names) {
+    for (const char* n : names) if (!strcmp(name, n)) return true;
+    return false;
+  };
+  if (i == IFACE_PointerEvent && is({"pointerType"})) {
+    JSString* s = JS::ToString(cx, v);
+    if (!s) return false;
+    v.setString(s);
+    return true;
+  }
+  if (i == IFACE_MouseEvent && is({"movementX", "movementY"})) {
+    int32_t n;
+    if (!JS::ToInt32(cx, v, &n)) return false;
+    v.setInt32(n);
+    return true;
+  }
+  bool pressure = i == IFACE_PointerEvent && is({"pressure"});
+  if (!pressure && !(i == IFACE_MouseEvent && is({"clientX", "clientY", "screenX", "screenY"}))) return true;
+  double d;
+  if (!JS::ToNumber(cx, v, &d)) return false;
+  if (pressure) d = static_cast<float>(d);
+  if (!std::isfinite(d)) {
+    return ThrowTypeError(cx, "%s: '%s' member of %sInit is not a finite floating-point value.", what, name, kEventNames[i - IFACE_Event]);
+  }
+  v.setNumber(d);
+  return true;
+}
+
+// Whether the event's coordinates may have parts of pixels: only a PointerEvent's that is no click,
+// auxclick or contextmenu (Gecko's WidgetMouseEventBase::DOMEventShouldUseFractionalCoords).
+static bool UsesFractions(JSContext* cx, int leaf, JS::HandleString type, bool* yes) {
+  *yes = false;
+  if (!EventIfaceInherits(leaf, IFACE_PointerEvent)) return true;
+  JSLinearString* s = JS_EnsureLinearString(cx, type);
+  if (!s) return false;
+  *yes = !JS_LinearStringEqualsAscii(s, "click") && !JS_LinearStringEqualsAscii(s, "auxclick") && !JS_LinearStringEqualsAscii(s, "contextmenu");
+  return true;
+}
+
+// The rest of a new mouse event's record, once its members are there: whole coordinates where Gecko
+// has them, and what mozPressure and mozInputSource give (a PointerEvent's pressure, and the source its
+// pointerType names).
+static bool FinishMouseEvent(JSContext* cx, int leaf, JS::HandleString type, JS::HandleObject record) {
+  JS::RootedValue v(cx), pressure(cx, JS::Int32Value(0));
+  bool fractions;
+  if (!UsesFractions(cx, leaf, type, &fractions)) return false;
+  if (!fractions) {
+    for (const char* key : {"screenX", "screenY", "clientX", "clientY"}) {
+      if (!JS_GetProperty(cx, record, key, &v)) return false;
+      v.setNumber(std::floor(v.toNumber()));
+      if (!JS_SetProperty(cx, record, key, v)) return false;
+    }
+  }
+  int source = 0;
+  if (EventIfaceInherits(leaf, IFACE_PointerEvent)) {
+    if (!JS_GetProperty(cx, record, "pressure", &pressure) || !JS_GetProperty(cx, record, "pointerType", &v)) return false;
+    JSLinearString* s = JS_EnsureLinearString(cx, v.toString());
+    if (!s) return false;
+    source = JS_LinearStringEqualsAscii(s, "mouse") ? 1 : JS_LinearStringEqualsAscii(s, "pen") ? 2 : JS_LinearStringEqualsAscii(s, "touch") ? 5 : 0;
+  }
+  v.setInt32(source);
+  if (!JS_DefineProperty(cx, record, "mozPressure", pressure, JSPROP_ENUMERATE) ||
+      !JS_DefineProperty(cx, record, "mozInputSource", v, JSPROP_ENUMERATE)) {
+    return false;
+  }
+  v.setBoolean(fractions);
+  return JS_DefineProperty(cx, record, "_fractions", v, JSPROP_ENUMERATE);
+}
+
 // Sets the record's members of interface `i`'s fields from `init` (each as it is; undefined: the
 // default), as the JS constructors did.
-static bool FillFields(JSContext* cx, int i, JS::HandleObject init, JS::HandleObject record) {
+static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject init, JS::HandleObject record) {
   const EventMember* m = EventMembersOf(i);
   JS::RootedValue v(cx);
   for (; m && m->kind != EM_END; m++) {
@@ -530,6 +612,7 @@ static bool FillFields(JSContext* cx, int i, JS::HandleObject init, JS::HandleOb
         v.setObject(*array);
       }
     }
+    if ((i == IFACE_MouseEvent || i == IFACE_PointerEvent) && !ConvertMouseMember(cx, what, i, m->name, &v)) return false;
     // CommandEventInit's command is a DOMString, its source an Element?
     if (i == IFACE_CommandEvent) {
       if (!strcmp(m->name, "command")) {
@@ -628,8 +711,9 @@ static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleStr
     n = 0;
   }
   while (n > 0) {
-    if (!FillFields(cx, chain[--n], init, record)) return false;
+    if (!FillFields(cx, chain[--n], what, init, record)) return false;
   }
+  if (EventIfaceInherits(i, IFACE_MouseEvent) && !FinishMouseEvent(cx, i, type, record)) return false;
   rval.set(event);
   return true;
 }
@@ -823,18 +907,49 @@ static bool Event_preventDefault(JSContext* cx, unsigned argc, JS::Value* vp) {
   return PreventDefault(cx, callee, record);
 }
 
+// What an init method makes `composed`: true for the types Gecko knows of the event's interface
+// (WidgetEvent::SetDefaultComposed; a constructor takes it from its dictionary instead).
+static bool DefaultComposed(JSContext* cx, int leaf, JS::HandleString type, bool* composed) {
+  static const struct {
+    int iface;   // the first one the event's inherits from decides
+    std::initializer_list<const char*> types;
+  } kComposed[] = {
+      {IFACE_PointerEvent, {"pointerrawupdate", "pointermove", "click", "auxclick", "contextmenu", "pointerdown", "pointerup", "pointercancel",
+                            "pointerover", "pointerout", "gotpointercapture", "lostpointercapture"}},
+      {IFACE_WheelEvent, {"wheel"}},
+      {IFACE_DragEvent, {"drag", "dragend", "dragenter", "dragexit", "dragleave", "dragover", "dragstart", "drop"}},
+      {IFACE_MouseEvent, {"dblclick", "mousedown", "mouseup", "mouseover", "mouseout", "mousemove", "click", "auxclick", "contextmenu"}},
+      {IFACE_KeyboardEvent, {"keydown", "keyup", "keypress"}},
+      {IFACE_CompositionEvent, {"compositionstart", "compositionupdate", "compositionend"}},
+      {IFACE_FocusEvent, {"blur", "focus", "focusout", "focusin"}},
+      {IFACE_InputEvent, {"input", "beforeinput"}},
+      {IFACE_TouchEvent, {"touchstart", "touchend", "touchmove", "touchcancel"}},
+      {IFACE_TextEvent, {}},
+      {IFACE_UIEvent, {"DOMFocusIn", "DOMFocusOut", "DOMActivate"}}};
+  *composed = false;
+  JSLinearString* s = JS_EnsureLinearString(cx, type);
+  if (!s) return false;
+  for (const auto& c : kComposed) {
+    if (!EventIfaceInherits(leaf, c.iface)) continue;
+    for (const char* t : c.types) if (JS_LinearStringEqualsAscii(s, t)) *composed = true;
+    break;
+  }
+  return true;
+}
+
 // Event::InitEvent: nothing while the event is being dispatched; otherwise the type and flags anew,
 // the stop and canceled flags cleared and the target forgotten. False with *done when dispatching.
-static bool InitEventSteps(JSContext* cx, JS::HandleObject record, JS::HandleValue type, JS::HandleValue bubbles,
+static bool InitEventSteps(JSContext* cx, int leaf, JS::HandleObject record, JS::HandleValue type, JS::HandleValue bubbles,
                            JS::HandleValue cancelable) {
   bool dispatching;
   if (!RecordTruthy(cx, record, "_dispatching", &dispatching)) return false;
   if (dispatching) return true;
   JS::RootedValue v(cx);
   JS::RootedString typeString(cx, JS::ToString(cx, type));
-  if (!typeString) return false;
+  bool composed;
+  if (!typeString || !DefaultComposed(cx, leaf, typeString, &composed)) return false;
   v.setString(typeString);
-  if (!RecordSetBool(cx, record, "_initialized", true) || !RecordSet(cx, record, "type", v) ||
+  if (!RecordSetBool(cx, record, "_initialized", true) || !RecordSetBool(cx, record, "composed", composed) || !RecordSet(cx, record, "type", v) ||
       !RecordSetBool(cx, record, "bubbles", JS::ToBoolean(bubbles)) ||
       !RecordSetBool(cx, record, "cancelable", JS::ToBoolean(cancelable)) ||
       !RecordSetBool(cx, record, "defaultPrevented", false) || !RecordSetBool(cx, record, "_stop", false) ||
@@ -848,7 +963,7 @@ static bool Event_initEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject record(cx, ReceiverRecord(args));
   args.rval().setUndefined();
-  return InitEventSteps(cx, record, args.get(0), args.get(1), args.get(2));
+  return InitEventSteps(cx, ReceiverLeaf(args), record, args.get(0), args.get(1), args.get(2));
 }
 
 // Whether the event is being dispatched (the init methods do nothing then).
@@ -942,13 +1057,13 @@ static bool CustomEvent_initCustomEvent(JSContext* cx, unsigned argc, JS::Value*
   if (!Dispatching(cx, record, &dispatching)) return false;
   if (dispatching) return true;
   JS::RootedValue detail(cx, OrNull(args.get(3)));
-  return InitEventSteps(cx, record, args.get(0), args.get(1), args.get(2)) && RecordSet(cx, record, "detail", detail);
+  return InitEventSteps(cx, ReceiverLeaf(args), record, args.get(0), args.get(1), args.get(2)) && RecordSet(cx, record, "detail", detail);
 }
 
 // UIEvent::InitUIEvent: the WebIDL long argument ToInt32
 static bool InitUIEventSteps(JSContext* cx, JS::HandleObject record, const JS::CallArgs& args, JS::HandleValue detailArg) {
   JS::RootedValue view(cx, OrNull(args.get(3))), detail(cx);
-  return Int32Arg(cx, detailArg, 0, &detail) && InitEventSteps(cx, record, args.get(0), args.get(1), args.get(2)) &&
+  return Int32Arg(cx, detailArg, 0, &detail) && InitEventSteps(cx, ReceiverLeaf(args), record, args.get(0), args.get(1), args.get(2)) &&
          RecordSet(cx, record, "view", view) && RecordSet(cx, record, "detail", detail);
 }
 static bool UIEvent_initUIEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -984,7 +1099,19 @@ static bool InitMouseEventSteps(JSContext* cx, JS::HandleObject record, const JS
   v.setInt32(int16_t(v.toInt32()));
   if (!RecordSet(cx, record, "button", v)) return false;
   v.set(OrNull(args.get(14)));
-  return RecordSet(cx, record, "relatedTarget", v);
+  if (!RecordSet(cx, record, "relatedTarget", v) || !RecordGet(cx, record, "type", &v)) return false;
+  JS::RootedString type(cx, v.toString());
+  bool fractions;
+  if (!UsesFractions(cx, ReceiverLeaf(args), type, &fractions) || !RecordSetBool(cx, record, "_fractions", fractions)) return false;
+  // (a tab's value of what the getters compute from the members above no longer holds. Its pageX and
+  // pageY do: Gecko keeps the page point of an event it dispatched, MouseEvent::DuplicatePrivateData)
+  if (!RecordGet(cx, record, "fixed", &v)) return false;
+  if (!v.isObject()) return true;
+  JS::RootedObject fixed(cx, &v.toObject());
+  for (const char* key : {"x", "y", "offsetX", "offsetY", "which"}) {
+    if (!JS_DeleteProperty(cx, fixed, key)) return false;
+  }
+  return true;
 }
 static bool MouseEvent_initMouseEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -994,8 +1121,35 @@ static bool MouseEvent_initMouseEvent(JSContext* cx, unsigned argc, JS::Value* v
   if (!Dispatching(cx, record, &dispatching)) return false;
   return dispatching || InitMouseEventSteps(cx, record, args);
 }
-// initNSMouseEvent: initMouseEvent with the first 15 arguments
-static bool MouseEvent_initNSMouseEvent(JSContext* cx, unsigned argc, JS::Value* vp) { return MouseEvent_initMouseEvent(cx, argc, vp); }
+// initNSMouseEvent: initMouseEvent with the first 15 arguments, then the pressure (a float) and the
+// input source (an unsigned short). The pointerType of an event the browser made (`_widget`, bridge.js)
+// follows the source; a script's keeps the one it was given.
+static bool MouseEvent_initNSMouseEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  args.rval().setUndefined();
+  double pressure = 0;
+  int32_t source = 0;
+  if (!args.get(15).isUndefined() && !JS::ToNumber(cx, args.get(15), &pressure)) return false;
+  pressure = static_cast<float>(pressure);
+  if (!std::isfinite(pressure)) return ThrowTypeError(cx, "MouseEvent.initNSMouseEvent: Argument 16 is not a finite floating-point value.");
+  if (!args.get(16).isUndefined() && !JS::ToInt32(cx, args.get(16), &source)) return false;
+  source = uint16_t(source);
+  bool dispatching, widget;
+  if (!Dispatching(cx, record, &dispatching)) return false;
+  if (dispatching) return true;
+  JS::RootedValue v(cx, JS::NumberValue(pressure));
+  if (!InitMouseEventSteps(cx, record, args) || !RecordSet(cx, record, "mozPressure", v)) return false;
+  bool pointer = EventIfaceInherits(ReceiverLeaf(args), IFACE_PointerEvent);
+  if (pointer && !RecordSet(cx, record, "pressure", v)) return false;
+  v.setInt32(source);
+  if (!RecordSet(cx, record, "mozInputSource", v) || !RecordTruthy(cx, record, "_widget", &widget)) return false;
+  if (!pointer || !widget) return true;
+  JSString* s = JS_NewStringCopyZ(cx, source == 1 ? "mouse" : source == 2 ? "pen" : source == 5 ? "touch" : "");
+  if (!s) return false;
+  v.setString(s);
+  return RecordSet(cx, record, "pointerType", v);
+}
 
 // KeyboardEvent::InitKeyboardEventJS (the location an unsigned long)
 static bool KeyboardEvent_initKeyboardEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -1115,7 +1269,7 @@ static bool DeviceOrientationEvent_init(JSContext* cx, unsigned argc, JS::Value*
                                  &values)) {
     return false;
   }
-  return InitEventSteps(cx, record, args.get(0), args.get(1), args.get(2)) &&
+  return InitEventSteps(cx, ReceiverLeaf(args), record, args.get(0), args.get(1), args.get(2)) &&
          AssignFields(cx, IFACE_DeviceOrientationEvent, record, values);
 }
 static bool DeviceMotionEvent_init(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -1132,7 +1286,7 @@ static bool DeviceMotionEvent_init(JSContext* cx, unsigned argc, JS::Value* vp) 
   bool dispatching;
   if (!Dispatching(cx, record, &dispatching)) return false;
   if (dispatching) return true;
-  return InitEventSteps(cx, record, args.get(0), args.get(1), args.get(2)) && AssignFields(cx, IFACE_DeviceMotionEvent, record, values);
+  return InitEventSteps(cx, ReceiverLeaf(args), record, args.get(0), args.get(1), args.get(2)) && AssignFields(cx, IFACE_DeviceMotionEvent, record, values);
 }
 
 // ---- UIEvent's and MouseEvent's computed members ----
@@ -1176,6 +1330,14 @@ static bool GetMember(JSContext* cx, JS::HandleValue obj, const char* key, JS::M
   return JS_GetProperty(cx, o, key, rval);
 }
 
+// A computed coordinate as Gecko gives it: rounded, unless the event's may have parts of pixels.
+static bool RoundPoint(JSContext* cx, JS::HandleObject record, JS::MutableHandleValue rval) {
+  bool fractions;
+  if (!RecordTruthy(cx, record, "_fractions", &fractions)) return false;
+  if (!fractions && rval.isDouble()) rval.setNumber(std::floor(rval.toDouble() + 0.5));
+  return true;
+}
+
 // page(e, axis): e.clientX + the view's scrollX (the view when it has one, else the member's window);
 // 0 for a click with no position
 static bool PagePoint(JSContext* cx, const JS::CallArgs& args, bool x, JS::MutableHandleValue rval) {
@@ -1194,7 +1356,7 @@ static bool PagePoint(JSContext* cx, const JS::CallArgs& args, bool x, JS::Mutab
     useView = !scroll.isUndefined();
   }
   if (!useView) view.setObject(*JS::CurrentGlobalOrNull(cx));
-  return GetMember(cx, view, x ? "scrollX" : "scrollY", &scroll) && JsAdd(cx, client, scroll, rval);
+  return GetMember(cx, view, x ? "scrollX" : "scrollY", &scroll) && JsAdd(cx, client, scroll, rval) && RoundPoint(cx, record, rval);
 }
 
 template <bool X>
@@ -1220,11 +1382,18 @@ static bool UIEvent_getLayer(JSContext* cx, unsigned argc, JS::Value* vp) {
   }
   return PagePoint(cx, args, X, args.rval());
 }
+// mozPressure and mozInputSource: the record's, set as the event was made or initialized
+template <bool Pressure>
+static bool MouseEvent_getSource(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  return RecordGet(cx, record, Pressure ? "mozPressure" : "mozInputSource", args.rval());
+}
 // a getter returning a constant, unless the event has a fixed value
 template <int Kind>
 static bool UIEvent_getConstant(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  static const char* const kKeys[] = {"which", "rangeParent", "rangeOffset", "mozPressure", "mozInputSource"};
+  static const char* const kKeys[] = {"which", "rangeParent", "rangeOffset"};
   bool found;
   if (!FixedValue(cx, args, kKeys[Kind], &found)) return false;
   if (!found) {
@@ -1267,8 +1436,8 @@ static bool ParseFloatOrZero(JSContext* cx, JS::HandleValue v, double* d) {
   return true;
 }
 
-// Event::GetOffsetCoords: from the target's padding box when it is a connected element, else the
-// page point; 0 for a click with no position
+// Event::GetOffsetCoords: from the target's padding box, or the page point while the event has no
+// target; 0 for a target that is no connected element, and for a click with no position
 template <bool X>
 static bool MouseEvent_getOffset(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -1294,7 +1463,11 @@ static bool MouseEvent_getOffset(JSContext* cx, unsigned argc, JS::Value* vp) {
     if (!GetMember(cx, target, "isConnected", &connected)) return false;
     element = JS::ToBoolean(connected);
   }
-  if (!element) return PagePoint(cx, args, X, args.rval());
+  if (target.isNullOrUndefined()) return PagePoint(cx, args, X, args.rval());
+  if (!element) {
+    args.rval().setInt32(0);
+    return true;
+  }
   JS::RootedObject t(cx, &target.toObject()), global(cx, JS::CurrentGlobalOrNull(cx));
   JS::RootedValue rect(cx), style(cx), client(cx), edge(cx), border(cx);
   JS::RootedValueArray<1> styleArgs(cx);
@@ -1308,7 +1481,7 @@ static bool MouseEvent_getOffset(JSContext* cx, unsigned argc, JS::Value* vp) {
   double c, e, b;
   if (!JS::ToNumber(cx, client, &c) || !JS::ToNumber(cx, edge, &e) || !ParseFloatOrZero(cx, border, &b)) return false;
   args.rval().setNumber(c - e - b);
-  return true;
+  return RoundPoint(cx, record, args.rval());
 }
 
 // getModifierState over the four modifier flags
@@ -1353,8 +1526,8 @@ static const EventMember kMouseEventMembers[] = {
     EV_ACCESSOR("which", MouseEvent_getWhich, nullptr), EV_ACCESSOR("pageX", MouseEvent_getPage<true>, nullptr),
     EV_ACCESSOR("pageY", MouseEvent_getPage<false>, nullptr), EV_ACCESSOR("x", MouseEvent_getXY<true>, nullptr),
     EV_ACCESSOR("y", MouseEvent_getXY<false>, nullptr), EV_ACCESSOR("offsetX", MouseEvent_getOffset<true>, nullptr),
-    EV_ACCESSOR("offsetY", MouseEvent_getOffset<false>, nullptr), EV_ACCESSOR("mozPressure", UIEvent_getConstant<3>, nullptr),
-    EV_ACCESSOR("mozInputSource", UIEvent_getConstant<4>, nullptr),
+    EV_ACCESSOR("offsetY", MouseEvent_getOffset<false>, nullptr), EV_ACCESSOR("mozPressure", MouseEvent_getSource<true>, nullptr),
+    EV_ACCESSOR("mozInputSource", MouseEvent_getSource<false>, nullptr),
     EV_FN("getModifierState", MouseEvent_getModifierState, 1, 1), EV_FN("initNSMouseEvent", MouseEvent_initNSMouseEvent, 15, 1),
     EV_CONST("MOZ_SOURCE_UNKNOWN", 0), EV_CONST("MOZ_SOURCE_MOUSE", 1), EV_CONST("MOZ_SOURCE_PEN", 2),
     EV_CONST("MOZ_SOURCE_ERASER", 3), EV_CONST("MOZ_SOURCE_CURSOR", 4), EV_CONST("MOZ_SOURCE_TOUCH", 5),

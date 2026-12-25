@@ -2293,8 +2293,8 @@ class Actions(Evaluate):
         first, passed = clicks("c1")
         mouse = ["PointerEvent", True, 1, 0, "mouse", True, 0, 1]
         self.assertEqual((first[:-1], passed[:-1]), (["lab", *mouse], ["cb", *mouse]))
-        # (a click's coordinates are whole pixels)
-        self.assertEqual(passed[-1][:4], [int(v) for v in first[-1][:4]])
+        self.assertEqual(passed[-1], first[-1])
+        self.assertTrue(all(isinstance(v, int) for v in first[-1]), first)
         self.assertTrue(all(passed[-1][2:]), passed)
         self.assertEqual(passed[-1][5], passed[-1][3] + 20)
         keyboard = ["PointerEvent", True, 0, -1, "", True, 0, 6]
@@ -2303,6 +2303,27 @@ class Actions(Evaluate):
             (click,) = clicks("c" + op)
             self.assertEqual(click[:-1], [hit, *keyboard], op)
             self.assertEqual(click[-1][:4], [0, 0, 0, 0], op)
+
+    def test_members_of_mouse_events(self):
+        """page.click's events have whole coordinates, their pressure and the mouse as input source, and
+        auxclick and contextmenu are PointerEvents (GAPS B568; Firefox 162's, bridge case
+        mouse-event-members)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            window.events = [];
+            document.getElementById('keep').style.cssText = 'position: absolute; left: 20.3px; top: 30.7px; width: 51.5px; height: 21.5px';
+            for (const type of ['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'contextmenu'])
+              document.getElementById('keep').addEventListener(type, e => events.push([type, e.constructor.name, e.mozInputSource, e.mozPressure,
+                [e.screenX, e.screenY, e.clientX, e.clientY, e.pageX, e.pageY, e.x, e.y].every(Number.isInteger)]));
+        }""", "listen")
+        for button, last in (("left", ["click"]), ("middle", ["auxclick"]), ("right", ["auxclick", "contextmenu"])):
+            self.value(info, "() => { events.length = 0; }", "clear-" + button)
+            self.done(info, "page.click", button, target={"selector": "#keep"}, button=button)
+            events = self.value(info, "() => events", "events-" + button)["value"]
+            self.assertEqual([e for e in events if e[0] != "pointermove"],
+                             [["pointerdown", "PointerEvent", 1, 0.5, True], ["mousedown", "MouseEvent", 1, 0.5, True],
+                              ["pointerup", "PointerEvent", 1, 0, True], ["mouseup", "MouseEvent", 1, 0, True]]
+                             + [[type, "PointerEvent", 1, 0, True] for type in last], button)
 
     def test_label_of_a_delegating_host(self):
         """A click on the label of a form-associated custom element whose shadow root delegates focus
