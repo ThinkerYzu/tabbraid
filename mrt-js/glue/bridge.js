@@ -2460,9 +2460,13 @@
       // a relative URL against the document's (WebSocketImpl::ParseURL); the rest is Firefox's to check
       if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) { try { url = resolve(url, currentPageURL().href); } catch (e) {} }
       const list = protocols === undefined ? undefined : typeof protocols === "string" ? [protocols] : arrayFrom(protocols, String);
+      // The connection's start, taken before the open: an event that came while the open waited is
+      // due now. Taken after it, that event waited here as long again (task 75cea: a refusal Firefox
+      // held back 445 ms reached the page 445 ms late).
+      const madeAt = clockNow(), blockedAt = global.__mrt.bridgeWaitMs();
       const r = wsBridge("open", list === undefined ? { url } : { url, protocols: list });
       const st = { id: r.id, url: r.url, readyState: CONNECTING, protocol: "", extensions: "", binaryType: "blob",
-                   bufferedAmount: 0, madeAt: clockNow(), blockedAt: global.__mrt.bridgeWaitMs(), closedInFirefox: false, closeDispatched: false, failed: false, origin: "" };
+                   bufferedAmount: 0, madeAt, blockedAt, closedInFirefox: false, closeDispatched: false, failed: false, origin: "" };
       // a message event's origin is the connection URL's (WebSocketImpl::mUTF16Origin)
       try { st.origin = parseURL(r.url).origin; } catch (e) {}
       wsStates.set(this, st);
