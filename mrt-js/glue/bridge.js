@@ -2160,7 +2160,7 @@
       this.response = "";
       this.responseType = "";
       this.responseURL = "";
-      this.responseXML = null;
+      if (!isWorker) this.responseXML = null; // [Exposed=Window]
       this.withCredentials = false;
       this.timeout = 0;
       this._headers = new Headers();
@@ -2264,7 +2264,7 @@
           else if (this.responseType === "blob") this.response = bodyBlob(bytes || bodyAsBytes(this.responseText), this._blobType());
           else if (this.responseType === "document") this.response = this.responseXML = this._documentResponse();
           else this.response = this.responseText;
-          if (this.responseType === "") this.responseXML = this._documentResponse();
+          if (this.responseType === "" && !isWorker) this.responseXML = this._documentResponse();
         }
         for (const type of ["readystatechange", r ? "load" : "error", "loadend"]) {
           this.dispatchEvent(trustEvent(new Event(type)));
@@ -2277,7 +2277,7 @@
         if (this._aborted || this._fetchGeneration !== generation) return;
         this._fetchGeneration = null;
         const text = this.responseType === "" || this.responseType === "text";
-        objectAssign(this, { readyState: 4, status: 0, statusText: "", responseURL: "", responseText: "", response: text ? "" : null, responseXML: null,
+        objectAssign(this, { readyState: 4, status: 0, statusText: "", responseURL: "", responseText: "", response: text ? "" : null, ...(isWorker ? {} : { responseXML: null }),
           _responseHeaders: new Headers(), _rawHeaders: null, _responseBytes: null });
         for (const type of nested ? ["readystatechange", "abort", "loadend"] : ["readystatechange", "loadend"]) {
           this.dispatchEvent(trustEvent(new Event(type)));
@@ -2298,6 +2298,12 @@
     }
   }
   global.__mrt.defineEventHandlers(XMLHttpRequest.prototype, ["onreadystatechange"]);
+  // XMLHttpRequestWorker::SetResponseType: a worker has no documents, so "document" is ignored there
+  // and the type stays what it was
+  if (isWorker) {
+    getter(XMLHttpRequest.prototype, "responseType", function () { return this._responseType; },
+           function (type) { if (String(type) !== "document") this._responseType = type; });
+  }
   const xhrStates = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
   for (const [name, value] of objectEntries(xhrStates)) {
     for (const target of [XMLHttpRequest, XMLHttpRequest.prototype]) {

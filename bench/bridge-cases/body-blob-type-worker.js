@@ -106,12 +106,42 @@ self.bodyBlobTypeCases = async (log, base) => {
       await sent(`XHR blob: ${kind} ${show(type)} override`, u, "C/D; e=F");
     }
   }
-  // the overriding type is parsed when it is given: text and documents follow it too (in the page: a
-  // worker has no responseXML)
-  if (typeof document === "undefined") return;
+  // the overriding type is parsed when it is given: text and documents follow it too (a worker has no
+  // responseXML: undefined)
   for (const override of ["", "x", "text/plain;charset", "TEXT/XML; charset=windows-1252", "text/xml;charset=\"windows-1252\"", "text/plain, text/xml;charset=windows-1252", "x;charset=windows-1252"]) {
     const x = await xhr(base + "?acao=*&type=text/xml&body64=" + encodeURIComponent(btoa("<a>\u00c3\u00a9</a>")), override, "").catch(error);
     log.push(`XHR text, override ${show(override)}: ${typeof x === "string" ? x : show(x.responseText) + " " + (x.responseXML && x.responseXML.documentElement.localName)}`);
+  }
+  // an XML answer's text and events (GAPS B515): in a worker no document is made, and responseType
+  // "document" is ignored
+  const xml = (type, body) => url(type).replace("body=abc", "body=" + encodeURIComponent(body));
+  for (const [type, body] of [["text/xml", "<a>b</a>"], ["application/xml", "<a>b</a>"], ["image/svg+xml", "<a>b</a>"], ["", "<a>b</a>"], ["text/xml", "<a>"], ["text/html", "<p>b"]]) {
+    for (const responseType of ["", "text", "document"]) {
+      for (const async of [true, false]) {
+        // (a window's synchronous request may have no responseType, and setting one throws)
+        if (!async && responseType !== "" && typeof document !== "undefined") continue;
+        const x = new XMLHttpRequest(), events = [];
+        // (the events at the end only: those of the earlier states are another matter)
+        for (const name of ["readystatechange", "load", "error", "loadend"]) x.addEventListener(name, () => { if (x.readyState === 4) events.push(name); });
+        const end = new Promise(resolve => x.addEventListener("loadend", resolve));
+        let r;
+        try {
+          x.open("GET", xml(type, body), async);
+          if (responseType !== "") x.responseType = responseType;
+          x.send();
+          await end;
+          const root = d => d && d.documentElement ? "document " + d.documentElement.localName : show(d);
+          r = `${show(x.responseType)} ${x.status} ${root(x.response)} ${x.responseType === "document" ? "" : show(x.responseText)} ${"responseXML" in x} ${x.responseType === "text" ? "" : root(x.responseXML)} ${events}`;
+        } catch (e) { r = error(e); }
+        log.push(`XHR ${async ? "async" : "sync"} ${show(type)} ${show(body)} as ${show(responseType)}: ${r}`);
+      }
+    }
+  }
+  {
+    const x = new XMLHttpRequest();
+    x.responseType = "json";
+    x.responseType = "document";
+    log.push("responseType document after json: " + x.responseType);
   }
 };
 if (typeof document === "undefined") onmessage = async e => {
