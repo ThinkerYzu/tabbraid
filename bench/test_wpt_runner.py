@@ -105,6 +105,14 @@ class WptRunner(unittest.TestCase):
         r = self.run_test("/mrt-tests/driver-slotted.html")
         self.assertEqual((r["status"], len(passed(r))), ("OK", 2), r)
 
+    def test_driver_submits_forms(self):
+        """The driver's click on a submit, image or reset button and its Enter in a field submit or
+        reset the form, once (B520, task 076b7)."""
+        for url, count in (("/mrt-tests/driver-submit.html", 9), ("/xhr/formdata/submitter-coordinate-value.html", None)):
+            r = self.run_test(url)
+            self.assertEqual((r["status"], len(passed(r))), ("OK", count or len(r["subtests"])), r)
+            self.assertTrue(r["subtests"], r)
+
     def test_https(self):
         """An .https. file loads over https with wptserve's own certificate (API_CA)."""
         r = self.run_test("/dom/nodes/Document-createEvent.https.html")

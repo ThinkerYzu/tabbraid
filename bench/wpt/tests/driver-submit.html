@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>076b7: the driver's click on a form's button and its Enter in a field submit or reset the form</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-actions.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<div id=box></div>
+<script>
+const ENTER = "\uE007";
+// A form with `html`, the events it gets while `act` runs, in order: [type, submitter's id, trusted]
+async function eventsOf(html, act) {
+  const box = document.getElementById("box");
+  box.innerHTML = `<form>${html}</form>`;
+  const form = box.firstChild, seen = [];
+  for (const type of ["submit", "reset"]) form.addEventListener(type, e => {
+    if (type === "submit") e.preventDefault();
+    seen.push([type, e.submitter ? e.submitter.id : null, e.isTrusted]);
+  });
+  await act(form);
+  return seen;
+}
+const clickOn = id => () => test_driver.click(document.getElementById(id));
+const enterIn = id => () => test_driver.send_keys(document.getElementById(id), ENTER);
+const IMAGE = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'/>";
+
+for (const [name, html] of [["<button>", "<button id=b>go</button>"], ["<input type=submit>", "<input type=submit id=b>"],
+  ["<input type=image>", `<input type=image id=b width=40 height=40 src="${IMAGE}">`]])
+  promise_test(async () => {
+    assert_object_equals(await eventsOf(html, clickOn("b")), [["submit", "b", true]]);
+  }, `a click on ${name} submits once`);
+
+promise_test(async () => {
+  let value;
+  const seen = await eventsOf("<input id=t value=a><button type=reset id=b>reset</button>", async form => {
+    form.t.value = "changed";
+    await clickOn("b")();
+    value = form.t.value;
+  });
+  assert_object_equals(seen, [["reset", null, true]]);
+  assert_equals(value, "a");
+}, "a click on a reset button resets");
+
+promise_test(async () => {
+  assert_object_equals(await eventsOf("<button id=b>go</button>", async form => {
+    form.b.addEventListener("click", e => e.preventDefault());
+    await clickOn("b")();
+  }), []);
+}, "a canceled click submits nothing");
+
+promise_test(async () => {
+  assert_object_equals(await eventsOf("<button id=b type=button>no</button>", clickOn("b")), []);
+}, "a click on a plain button submits nothing");
+
+promise_test(async () => {
+  let clicks = 0;
+  const seen = await eventsOf("<input id=t><input id=u><button id=b>go</button>", async form => {
+    form.b.addEventListener("click", () => clicks++);
+    await enterIn("t")();
+  });
+  assert_object_equals(seen, [["submit", "b", true]]);
+  assert_equals(clicks, 1, "clicks at the default button");
+}, "Enter in a field clicks the default button");
+
+promise_test(async () => {
+  assert_object_equals(await eventsOf("<input id=t>", enterIn("t")), [["submit", null, true]]);
+}, "Enter in a form's only field submits it without a button");
+
+promise_test(async () => {
+  assert_object_equals(await eventsOf("<input id=t><button id=b>go</button>", async form => {
+    form.t.addEventListener("keydown", e => e.preventDefault());
+    await enterIn("t")();
+  }), []);
+}, "a canceled Enter submits nothing");
+</script>

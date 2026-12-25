@@ -11166,8 +11166,8 @@
   // activation target recorded there, from the path as it was at dispatch (null when the click was
   // canceled); any other click (the owner's input the tab replays, which made its own label clicks
   // and toggles) has it worked out here from the tree as it is now. `buttons`: submit and reset
-  // buttons too (the HTTP viewer's frame has no forms; the bridge tab fires submit itself). A link
-  // or a submission in a frame's window navigates that frame (B427).
+  // buttons too (the HTTP viewer's frame has no forms, the WPT runner has no tab; the bridge tab
+  // fires submit itself). A link or a submission in a frame's window navigates that frame (B427).
   // (the clicks activate has run for: a page's dispatched click is activated by dispatchEvent, and
   // its caller's own activate, el.click()'s or the driver's, is then not a second one)
   const activatedClicks = share("activatedClicks", () => new WeakSet());
@@ -17060,7 +17060,8 @@
     }
     // the default actions the tab cancelled or could not make (DESIGN "Top-level navigation in the
     // HTTP viewer"): a submit the page let through is the form's submission; a click follows a link,
-    // and in the HTTP viewer (whose frame has no forms) submits; Enter there submits implicitly
+    // and in the HTTP viewer (whose frame has no forms) submits; Enter there submits implicitly.
+    // The WPT runner's input (ev.driver) has no tab at all: both are made here (B520)
     if (ev.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: true });
     else if (ev.type === "reset" && target.localName === "form") resetFormControls(target);
     else if (ev.type === "click") {
@@ -17069,12 +17070,13 @@
       const path = !env.httpViewer && hasCustomControls() && e.button === 0 ? clickPath(target, e) : [];
       const label = path.find(n => isHTMLElement(n) && n.localName === "label"), control = label && labelControl(label);
       if (control && isCustomControl(control)) activateLabel(label, path, e);
-      activate(target, e, true, !!env.httpViewer);
+      activate(target, e, true, !!env.httpViewer || ev.driver === true);
     }
     else if (ev.type === "keypress" && env.httpViewer) {
       if (enterKey && enterKey.field === target) enterKey.submits = true;
       implicitSubmit(target, e, true, true);
-    } else if (ev.type === "keydown" && e.key === "Escape") closeRequest();
+    } else if (ev.type === "keypress" && ev.driver === true) implicitSubmit(target, e);
+    else if (ev.type === "keydown" && e.key === "Escape") closeRequest();
   }
   // A close request (PresShell's Escape keydown the page did not cancel, Document::ProcessCloseRequest):
   // the topmost close watcher, the modal dialog opened last, is asked to close (requestClose: a
