@@ -1,0 +1,5 @@
+{
+  "about": ":lang() with the document's language (GAPS B533): from the Content-Language header and <meta http-equiv=content-language>, in the page, frames and an XMLHttpRequest's document; lists, wildcards, tags that are not well-formed, and the selector's text",
+  "doc": true,
+  "url_suffix": "?other={ws2}"
+}

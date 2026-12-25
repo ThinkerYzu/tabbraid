@@ -20,7 +20,7 @@ use crate::servo::shadow_parts::ShadowParts;
 use crate::values::{AtomIdent, AtomString};
 use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
 use cssparser::{
-    match_ignore_ascii_case, serialize_identifier, CowRcStr, Parser as CssParser, ToCss,
+    match_ignore_ascii_case, CowRcStr, Parser as CssParser, ToCss,
 };
 use dom::{DocumentState, ElementState};
 use rustc_hash::FxHashMap;
@@ -482,8 +482,10 @@ impl PseudoElement {
     }
 }
 
-/// The type used for storing `:lang` arguments.
-pub type Lang = Box<str>;
+/// The type used for storing `:lang` arguments: a list, as Gecko's (mini runtime, tab-hibernation B533).
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
+#[css(comma)]
+pub struct Lang(#[css(iterable)] pub Box<[AtomIdent]>);
 
 /// The type used to store the state argument to the `:state` pseudo-class.
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
@@ -561,7 +563,7 @@ impl ToCss for NonTSPseudoClass {
         use self::NonTSPseudoClass::*;
         if let Lang(ref lang) = *self {
             dest.write_str(":lang(")?;
-            serialize_identifier(lang, dest)?;
+            style_traits::ToCss::to_css(lang, &mut style_traits::CssWriter::new(dest))?;
             return dest.write_char(')');
         }
 
@@ -794,11 +796,14 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         &self,
         name: CowRcStr<'i>,
         parser: &mut CssParser<'i>,
-        after_part: bool,
+        _after_part: bool,
     ) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
-            "lang" if !after_part => {
-                NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
+            "lang" => {
+                let ranges = parser.parse_comma_separated(|input| {
+                    Ok(AtomIdent::from(input.expect_ident_or_string()?.as_ref()))
+                })?;
+                NonTSPseudoClass::Lang(Lang(ranges.into()))
             },
             "state" => {
                 let result = AtomIdent::from(parser.expect_ident()?.as_ref());

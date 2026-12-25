@@ -259,6 +259,7 @@ bool mrt_dom_script_started(void* host, uint32_t id, bool set);
 void mrt_dom_doctype_id(void* host, uint32_t id, int32_t which, const char** out, size_t* len);
 uint32_t mrt_dom_load_document(void* host, const uint8_t* bytes, size_t len, const char* type, size_t type_len, const char* url,
                                size_t url_len, uint32_t parent);
+void mrt_dom_set_language_from_header(void* host, uint32_t doc, const char* value, size_t len);
 uint32_t mrt_dom_load_response_document(void* host, const uint8_t* bytes, size_t len, const char* type, size_t type_len,
                                         const char* url, size_t url_len, bool html, bool nullOnError);
 void mrt_dom_document_charset(void* host, uint32_t doc, const char** out, size_t* len);

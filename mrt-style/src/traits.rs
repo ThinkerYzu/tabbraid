@@ -563,10 +563,12 @@ impl<'a> TElement for H<'a> {
     }
     // Gecko: Gecko_MatchLang. Stylo's invalidation gives `override_lang`, the language from before a
     // change of `lang`: without it, a sibling that a :lang() rule no longer reaches keeps the style.
-    fn match_element_lang(&self, override_lang: Option<Option<AttrValue>>, range: &Lang) -> bool {
+    fn match_element_lang(&self, override_lang: Option<Option<AttrValue>>, ranges: &Lang) -> bool {
+        let dom = &self.t().dom;
         match override_lang {
-            Some(lang) => lang.is_some_and(|lang| lang_matches(&lang, range)),
-            None => self.t().dom.language(self.id).is_some_and(|lang| lang_matches(lang, range)),
+            Some(Some(lang)) => ranges.0.iter().any(|range| mrt_dom::lang_matches(&lang, range)),
+            Some(None) => ranges.0.iter().any(|range| dom.content_language_matches(dom.node_document(self.id), range)),
+            None => ranges.0.iter().any(|range| dom.matches_lang(self.id, range)),
         }
     }
     fn is_html_document_body_element(&self) -> bool {
@@ -906,16 +908,6 @@ impl<'a> TElement for H<'a> {
 
 #[allow(dead_code)]
 fn _unused(_: &ComputedValues, _: VisitedHandlingMode) {}
-
-/// Whether a language is in the range of a `:lang()` (Selectors 4 #lang-pseudo, as Gecko's
-/// nsStyleUtil::LangTagCompare): it is the range, or starts with it and a hyphen, ASCII
-/// case-insensitive.
-fn lang_matches(lang: &str, range: &str) -> bool {
-    !range.is_empty()
-        && lang.len() >= range.len()
-        && lang.as_bytes()[..range.len()].eq_ignore_ascii_case(range.as_bytes())
-        && (lang.len() == range.len() || lang.as_bytes()[range.len()] == b'-')
-}
 
 /// `case_sensitivity.eq_atom` of an attribute's text and an atom, without interning the text (an
 /// atom of the servo build is its string): querySelectorAll tests every element's classes, and an

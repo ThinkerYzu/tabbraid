@@ -3885,9 +3885,10 @@
   // `sameOrigin`: the response is same-origin with the frame's parent document.
   // `noStore`: the response had Cache-Control: no-store.
   // `answer`: the id of a form's kept answer, when the document is one (bridge.js's documentAnswer).
-  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false, referrer = "", noStore = false, answer = null) {
+  // `language`: the response's Content-Language.
+  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false, referrer = "", noStore = false, answer = null, language = "") {
     if (html === null) { unblock(); return; }
-    const doc = __mrtWindows(WINDOWS.navigate, el, html, type, url, sameOrigin);
+    const doc = __mrtWindows(WINDOWS.navigate, el, html, type, url, sameOrigin, language);
     const win = el.contentWindow;
     if (!doc || !win) { unblock(); return; }
     win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url), answer);

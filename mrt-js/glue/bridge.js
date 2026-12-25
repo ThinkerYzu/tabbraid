@@ -2261,13 +2261,13 @@
       const essence = mime.split(";")[0].trim().toLowerCase();
       const url = this.responseURL || this._url;
       // from the response's bytes, decoded by XHR's rules (B282); from its text when there are none
-      const bytes = this._responseBytes;
+      const bytes = this._responseBytes, language = this._responseHeaders.get("content-language");
       if (essence === "text/html") {
         if (this.responseType !== "document") return null;
-        return bytes ? __mrtResponseDocument(bytes, mime, url, true, false) : __mrtParseDocument(this.responseText);
+        return bytes ? __mrtResponseDocument(bytes, mime, url, true, false, language) : __mrtParseDocument(this.responseText);
       }
       if (!(essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml"))) return null;
-      return bytes ? __mrtResponseDocument(bytes, mime, url, false, true) : __mrtParseXML(this.responseText, mime, url, true);
+      return bytes ? __mrtResponseDocument(bytes, mime, url, false, true, language) : __mrtParseXML(this.responseText, mime, url, true);
     }
     // A Blob's type (OnStopRequest): the overriding type with its parameters, else the response's
     // without them, "text/xml" when it has none. (A blob: URL's channel may have no type.)
@@ -3307,7 +3307,7 @@
     onHTMLInterface("HTMLOptGroupElement", ({ prototype: proto }) => nativeReflect(proto, "label", ["string", "label"]));
   }
   const STRING_ATTRS = { type: "type", rel: "rel", charset: "charset", crossOrigin: "crossorigin", integrity: "integrity",
-    nonce: "nonce", name: "name", content: "content", media: "media", alt: "alt", title: "title", lang: "lang",
+    nonce: "nonce", name: "name", content: "content", httpEquiv: "http-equiv", media: "media", alt: "alt", title: "title", lang: "lang",
     target: "target", value: "value", placeholder: "placeholder", width: "width", height: "height", as: "as", referrerPolicy: "referrerpolicy",
     loading: "loading", dir: "dir", slot: "slot", srcdoc: "srcdoc" };
   // (crossOrigin: null without the attribute, removed when set to null)
@@ -18545,7 +18545,7 @@
         let docURL = r.url || abs;
         if (abs.includes("#") && !docURL.includes("#")) docURL += abs.slice(abs.indexOf("#"));
         // loaded when its answer arrives (SPEC decision 20)
-        const type = ((r.headers || []).find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
+        const type = headerOf(r.headers, "content-type"), language = headerOf(r.headers, "content-language");
         // (a reply without bytes, from a bridge that sent text, is parsed as that text)
         const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body || "";
         // the parent's encoding is the fallback of a same-origin response's (TryParentCharset)
@@ -18554,8 +18554,8 @@
         arrived(() => {
           closeRemoteFrame(el);
           const noStore = hasNoStore(r.headers);
-          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, r.postedAnswer);
-          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, r.postedAnswer);
+          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, r.postedAnswer, language);
+          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, r.postedAnswer, language);
         });
       });
       return;
@@ -18644,6 +18644,10 @@
       fetched ? { method: "GET", body: null, headers: [], user: false, postedAnswer: kept.answer, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
         referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : undefined);
   };
+  // The value of header `name`, in lower case, of a response's `headers`; "" when it has none
+  function headerOf(headers, name) {
+    return ((headers || []).find(([k]) => k.toLowerCase() === name) || [, ""])[1];
+  }
   // Whether a response's Cache-Control has no-store (nsHttpResponseHead::NoStore)
   function hasNoStore(headers) {
     return (headers || []).some(([name, value]) => name.toLowerCase() === "cache-control" &&
@@ -18658,9 +18662,9 @@
   }
   // A frame's document in a new window of `origin` in this runtime, which takes the place of the
   // window the frame had; the browsing context keeps its name
-  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null) {
+  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null, language = "") {
     const before = frameWindowOf(el);
-    const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url);
+    const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url, language);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer);
@@ -19004,7 +19008,7 @@
     const before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
     const body = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body;
-    const win = __mrtWindows(10, el, body, r.origin, r.secure, r.isolated, r.type || "", r.url);
+    const win = __mrtWindows(10, el, body, r.origin, r.secure, r.isolated, r.type || "", r.url, r.language || "");
     if (!win) { unblock(); return; }
     // the browsing context keeps its name
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
@@ -19023,7 +19027,7 @@
     try { r = bridge("fetch", { url, method: "GET", bytes: true, headers: [] }); } catch (e) { unblock(); return; }
     afterNetwork(r, () => {
       if (!r || r.status === undefined) { unblock(); return; }
-      const type = ((r.headers || []).find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
+      const type = headerOf(r.headers, "content-type");
       const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body || "";
       openFrameWindow(el, bytes, "null", type, url, "", unblock);
     });
@@ -19292,7 +19296,7 @@
   function openRootWindow(m) {
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
     const body = m.bodyBase64 != null ? fromBase64(m.bodyBase64) : m.html;
-    const win = __mrtWindows(14, body, m.origin, m.secure, m.isolated, m.width, m.height, m.type || "", m.url);
+    const win = __mrtWindows(14, body, m.origin, m.secure, m.isolated, m.width, m.height, m.type || "", m.url, m.language || "");
     if (!win) return;
     share("rootWindows", () => new Map()).set(m.frame, win);
     // its browsing context's name, from its embedder (B390)

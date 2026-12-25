@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>b:lang(de) { color: rgb(1, 1, 1) } b:lang("*-CH") { background: rgb(2, 2, 2) } b:lang(fr) { color: rgb(3, 3, 3) }</style>
+<b>b</b>
+<script>
+const b = document.querySelector("b"), s = getComputedStyle(b);
+const answer = [s.color, s.backgroundColor, ...["de", "it", "it-CH", "fr", "de-it"].map(l => l + "=" + b.matches(`:lang(${l})`))].join(" ");
+parent.postMessage(location.search + " " + answer, "*");
+</script>

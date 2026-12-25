@@ -4,11 +4,13 @@
 pub mod encoding;
 mod forms;
 mod images;
+mod lang;
 pub mod loaded;
 mod sink;
 mod xml;
 pub use forms::*;
 pub use images::ImageState;
+pub use lang::lang_matches;
 pub use sink::{DocumentParser, ParserObserver};
 pub use xml::XmlParser;
 
@@ -387,6 +389,10 @@ pub struct Dom {
     /// Each document's character encoding other than UTF-8 (`Document::mCharacterSet`): a document
     /// decoded from a response in another (loaded.rs, B282). Page state, kept through hibernation.
     pub document_encodings: HashMap<NodeId, &'static encoding_rs::Encoding>,
+    /// The content language of each document that has one, as its `Content-Language` header or its
+    /// last `<meta http-equiv=content-language>` gave it (lang.rs, Gecko's `mContentLanguage`): a
+    /// language tag or a list of them with commas. Kept through hibernation.
+    pub(crate) content_languages: HashMap<NodeId, Box<str>>,
     /// The `background` attribute of each element that maps it to style, as written, and its URL as it
     /// was resolved when the attribute was set; None for an invalid one (mrt-style's background.rs,
     /// GAPS B511). Not saved: a restored document resolves them again.
@@ -576,6 +582,7 @@ impl Dom {
             custom_states: HashMap::new(),
             image_states: HashMap::new(),
             document_encodings: HashMap::new(),
+            content_languages: HashMap::new(),
             background_urls: HashMap::new(),
             base_urls: HashMap::new(),
             document_content_types: HashMap::new(),
@@ -989,6 +996,7 @@ impl Dom {
         }
         self.nodes[parent as usize].last_child = child;
         self.parser_forms_follow_insertion(child);
+        self.content_language_follows_insertion(child);
     }
 
     /// Put `child` just before `before`, which must have a parent.
@@ -1010,6 +1018,7 @@ impl Dom {
             self.nodes[parent as usize].first_child = child;
         }
         self.parser_forms_follow_insertion(child);
+        self.content_language_follows_insertion(child);
     }
 
     /// Add text at the end of `prev` (a text node): in place when its bytes are the last in the
@@ -1924,6 +1933,10 @@ impl Dom {
         let doc = self.node_document(id);
         self.place_in(copy, doc);
         self.copy_background_urls(id, copy, deep);
+        // (Document::CloneDocHelper; a <meta> that was copied has set the copy's already)
+        if let Some(language) = self.content_languages.get(&id).cloned() {
+            self.content_languages.entry(copy).or_insert(language);
+        }
         (copy, values)
     }
 
@@ -2625,6 +2638,14 @@ impl Dom {
                 string(&mut out, name);
             }
         }
+        // documents' content languages (format 17): count, then document and language
+        let mut languages: Vec<_> = self.content_languages.iter().collect();
+        languages.sort_by_key(|&(&d, _)| d);
+        u32s(&mut out, languages.len() as u32);
+        for (&doc, language) in languages {
+            u32s(&mut out, doc);
+            string(&mut out, language);
+        }
         out
     }
 
@@ -2831,6 +2852,15 @@ impl Dom {
             }
             custom_states.insert(e, names);
         }
+        let nlanguages = r.u32()? as usize;
+        let mut content_languages = HashMap::with_capacity(nlanguages.min(1 << 16));
+        for _ in 0..nlanguages {
+            let doc = r.u32()?;
+            let language = r.string()?.into_boxed_str();
+            if !is_doc(doc) || language.is_empty() || content_languages.insert(doc, language).is_some() {
+                return None;
+            }
+        }
         // an owner is its own owner
         if template_owners.values().any(|o| template_owners.get(o) != Some(o)) {
             return None;
@@ -2901,7 +2931,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, image_states, document_encodings, background_urls: HashMap::new(), base_urls: HashMap::new(), document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -3022,7 +3052,7 @@ fn ops_bytes(ops: &Vec<RuleOp>) -> usize {
 }
 
 /// The first bytes of a saved DOM (`Dom::to_bytes`): a name and a format version.
-const SAVE_MAGIC: &[u8; 8] = b"MRTDOM16";
+const SAVE_MAGIC: &[u8; 8] = b"MRTDOM17";
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -3880,8 +3910,8 @@ mod tests {
         let mut bytes = d.to_bytes();
         let back = Dom::from_bytes(&bytes).expect("restores");
         assert_eq!((back.image_states.len(), &back.image_states), (3, &d.image_states));
-        // (the last image's status, before its size and the count of the parser's form owners and of the custom states)
-        let status = bytes.len() - 20;
+        // (the last image's status, before its size and the counts of the parser's form owners, the custom states and the languages)
+        let status = bytes.len() - 24;
         bytes[status..status + 4].copy_from_slice(&9u32.to_le_bytes());
         assert!(Dom::from_bytes(&bytes).is_none());
     }

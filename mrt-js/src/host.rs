@@ -4416,6 +4416,16 @@ extern "C" fn mrt_dom_load_document(h: *mut c_void, bytes: *const u8, len: usize
     h.dom.load_document(bytes, ty, url, parent).0
 }
 
+/// The `Content-Language` header of the response that document `doc` was loaded from
+/// (mrt_dom::Dom::set_language_from_header).
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_set_language_from_header(h: *mut c_void, doc: u32, value: *const c_char, len: usize) {
+    let h = unsafe { host(h) };
+    if valid(h, doc) {
+        h.dom.set_language_from_header(doc, unsafe { text(value, len) });
+    }
+}
+
 /// An `XMLHttpRequest` response's document from its bytes (mrt_dom::Dom::load_response_document):
 /// HTML when `html`, else XML of type `ty`; 0 for an XML one that is not well-formed when
 /// `null_on_error`.

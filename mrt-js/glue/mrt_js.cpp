@@ -7091,6 +7091,16 @@ NATIVE(Global_mrtWriteParser) {
   return Wrap(cx, uint32_t(r), args.rval());
 }
 
+// Gives document `doc`, just loaded, the language of its response's Content-Language header `value`, if
+// that is a string.
+static bool SetLanguageFromHeader(JSContext* cx, uint32_t doc, JS::HandleValue value) {
+  std::string language;
+  if (!doc || !value.isString()) return true;
+  if (!ArgUTF8(cx, value, language)) return false;
+  mrt_dom_set_language_from_header(tJs->host, doc, language.data(), language.size());
+  return true;
+}
+
 // __mrtParseXML(src, type, url, nullOnError): `src` as an XML document of MIME type `type` (DOMParser's
 // XML types, XMLHttpRequest's responseXML), scripts not run; with `nullOnError`, null when it is not
 // well-formed, else Gecko's error document.
@@ -7107,9 +7117,10 @@ NATIVE(Global_mrtParseXML) {
   return Wrap(cx, doc, args.rval());
 }
 
-// __mrtResponseDocument(bytes, type, url, html, nullOnError): an XMLHttpRequest response's document
+// __mrtResponseDocument(bytes, type, url, html, nullOnError, language): an XMLHttpRequest response's document
 // from its bytes, decoded by XHR's rules (B282): HTML when `html`, else XML of MIME type `type`; null
-// for an XML one that is not well-formed with `nullOnError`.
+// for an XML one that is not well-formed with `nullOnError`. `language`: the response's
+// Content-Language header, if it has one.
 NATIVE(Global_mrtResponseDocument) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   std::vector<uint8_t> bytes;
@@ -7121,6 +7132,7 @@ NATIVE(Global_mrtResponseDocument) {
   if (!ArgUTF8(cx, args.get(1), type) || !ArgUTF8(cx, args.get(2), url)) return false;
   uint32_t doc = mrt_dom_load_response_document(tJs->host, bytes.data(), bytes.size(), type.data(), type.size(), url.data(),
                                                 url.size(), JS::ToBoolean(args.get(3)), JS::ToBoolean(args.get(4)));
+  if (!SetLanguageFromHeader(cx, doc, args.get(5))) return false;
   if (!doc) {
     args.rval().setNull();
     return true;
@@ -12172,11 +12184,12 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       return true;
     }
     case 6: {
-      // (element, html or bytes, type, url, sameOrigin): the frame's new document at `url`. From a
+      // (element, html or bytes, type, url, sameOrigin, language): the frame's new document at `url`. From a
       // string (srcdoc, about:blank): parsed as the MIME type says (an XML one is an XML document).
       // From a response's bytes (a Uint8Array): decoded and made into the document its type makes
       // (mrt_dom::Dom::load_document, B282); `sameOrigin` when the response is same-origin with the
-      // frame's parent document, whose encoding it then inherits as a fallback (TryParentCharset)
+      // frame's parent document, whose encoding it then inherits as a fallback (TryParentCharset);
+      // `language` is the response's Content-Language header
       uint32_t el = NodeOf(args.get(1));
       MrtJs::FrameWindow* w = el ? OpenWindowOfFrame(el) : nullptr;
       std::string html, type, url;
@@ -12192,6 +12205,7 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
                                             JS::ToBoolean(args.get(5)) ? mrt_dom_node_document(js->host, el) : 0)
                     : mrt_dom_parse_typed_document(js->host, html.data(), html.size(), type.data(), type.size(), url.data(),
                                                    url.size(), true, false);
+      if (!SetLanguageFromHeader(cx, doc, args.get(6))) return false;
       StopParser(w->doc);
       mrt_dom_window_document_changed(js->host, w->doc, doc);
       // (window.document reads w->doc: Window_getDocument)
@@ -12224,7 +12238,7 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       return true;
     }
     case 10: {
-      // (element, html or bytes, origin, secure, isolated, type, url): the frame navigates to a
+      // (element, html or bytes, origin, secure, isolated, type, url, language): the frame navigates to a
       // document of another origin of this runtime's site, or to a data: URL's (an opaque origin, in
       // its creator's process as Firefox runs it), in a new window of that origin (Gecko makes a new
       // inner window for a cross-origin navigation; SPEC decision 19): returns the new window. From
@@ -12243,6 +12257,7 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       size_t index = size_t(w - js->windows.data());
       uint32_t doc = fromBytes ? mrt_dom_load_document(js->host, bytes.data(), bytes.size(), type.data(), type.size(), url.data(), url.size(), 0)
                                : mrt_dom_parse_frame_document(js->host, html.data(), html.size());
+      if (!SetLanguageFromHeader(cx, doc, args.get(8))) return false;
       uint64_t creation = w->creation;
       JS::RootedObject global(cx, CreateWindowGlobal(cx, el, doc, origin, JS::ToBoolean(args.get(4)), JS::ToBoolean(args.get(5))));
       if (!global) return false;
@@ -12293,7 +12308,7 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       return ViewOfWindow(cx, *frames[size_t(index)]->global, args.rval());
     }
     case 14: {
-      // (html or bytes, origin, secure, isolated, width, height, type, url): a root window, a frame
+      // (html or bytes, origin, secure, isolated, width, height, type, url, language): a root window, a frame
       // whose embedder is in another runtime, of this runtime's site (Firefox runs all the tab's frames
       // of a site in its process, SPEC decision 19): a document parsed from `html`, or loaded from a
       // response's bytes as its `type` makes it (B282), in a new window of `origin`, laid out at the
@@ -12308,6 +12323,7 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       }
       uint32_t doc = fromBytes ? mrt_dom_load_document(js->host, bytes.data(), bytes.size(), type.data(), type.size(), url.data(), url.size(), 0)
                                : mrt_dom_parse_frame_document(js->host, html.data(), html.size());
+      if (!SetLanguageFromHeader(cx, doc, args.get(9))) return false;
       int32_t width = args.get(5).isNumber() ? int32_t(args.get(5).toNumber()) : 300;
       int32_t height = args.get(6).isNumber() ? int32_t(args.get(6).toNumber()) : 150;
       JS::RootedObject global(cx, CreateWindowGlobal(cx, 0, doc, origin, JS::ToBoolean(args.get(3)), JS::ToBoolean(args.get(4)), width, height));

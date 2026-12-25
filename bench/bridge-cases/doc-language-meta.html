@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Language" content="pt-BR">
+<style>b:lang(pt) { color: rgb(1, 1, 1) } b:lang(ja) { color: rgb(3, 3, 3) }</style>
+<b>b</b>
+<script>
+const b = document.querySelector("b");
+parent.postMessage(location.search + " " + getComputedStyle(b).color + " " + b.matches(":lang(pt)") + " " + b.matches(":lang(ja)"), "*");
+</script>

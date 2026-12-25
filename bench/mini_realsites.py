@@ -2097,17 +2097,34 @@ def document_bytes(reply):
     return reply
 
 
+def header_of(ok, name):
+    """The value of header `name`, in lower case, of a fetched document, "" when it has none."""
+    return next((v for k, v in ok.get("headers") or [] if k.lower() == name), "")
+
+
 def document_fields(ok):
-    """What a runtime needs to load a fetched document itself (B282): its bytes and Content-Type,
-    when it was fetched as bytes; nothing for a document that came as text."""
-    if ok.get("bodyBase64") is None:
-        return {}
-    return {"bodyBase64": ok["bodyBase64"], "type": next((v for k, v in ok.get("headers") or [] if k.lower() == "content-type"), "")}
+    """What a runtime needs to load a fetched document itself: its Content-Language and, when it was
+    fetched as bytes, those and its Content-Type (B282)."""
+    fields = {"language": header_of(ok, "content-language")}
+    if ok.get("bodyBase64") is not None:
+        fields.update(bodyBase64=ok["bodyBase64"], type=header_of(ok, "content-type"))
+    return fields
+
+
+def header_args(ok):
+    """realsite's arguments for the response headers its document needs. (A value that looks like an
+    option is left out: the server chose it, and it is neither a type nor a language.)"""
+    args = []
+    for name in ("content-type", "content-language"):
+        value = header_of(ok, name)
+        if value and not value.startswith("--"):
+            args += ["--" + name, value]
+    return args
 
 
 def write_document(path, ok):
     """Write a fetched document for realsite: its bytes when it has them, else its text; returns
-    realsite's arguments for it (--bytes, and --content-type with the response's type)."""
+    realsite's arguments for it (--bytes, and header_args)."""
     args = []
     if ok.get("raw") is not None:
         with open(path, "wb") as f:
@@ -2116,10 +2133,7 @@ def write_document(path, ok):
     else:
         with open(path, "w") as f:
             f.write(ok.get("body") or "")
-    content_type = next((v for k, v in ok.get("headers") or [] if k.lower() == "content-type"), "")
-    if content_type:
-        args += ["--content-type", content_type]
-    return args
+    return args + header_args(ok)
 
 
 def held_document_args(api, site, ok, env, gen):
@@ -2134,8 +2148,7 @@ def held_document_args(api, site, ok, env, gen):
     if refused and refused in (ok.get("url") or ""):
         held = "0" * 32     # (bench/test_http_viewer.py: the take is refused)
     env["MRT_DOCUMENT_GRANT"] = json.dumps(grant)
-    content_type = next((v for k, v in ok.get("headers") or [] if k.lower() == "content-type"), "")
-    return ["--held-document", held] + (["--content-type", content_type] if content_type else []), None
+    return ["--held-document", held] + header_args(ok), None
 
 
 def held_document_ready(proc, ready, log_path, limit=60):

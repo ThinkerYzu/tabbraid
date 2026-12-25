@@ -972,7 +972,7 @@ fn parse_on(page: &mut Page, interactive: bool) -> bool {
 const READY_WITHIN: Duration = Duration::from_secs(2);
 
 #[allow(clippy::too_many_arguments)]
-fn run(html: String, encoding: String, url: String, content_type: Option<String>, global: GlobalOptions, echo: bool, timer_limit: u32, max_flushes: usize, render: bool, frame: Option<f64>, interactive: bool, checkpoints: Option<Checkpoints>) {
+fn run(html: String, encoding: String, url: String, content_type: Option<String>, content_language: Option<String>, global: GlobalOptions, echo: bool, timer_limit: u32, max_flushes: usize, render: bool, frame: Option<f64>, interactive: bool, checkpoints: Option<Checkpoints>) {
     let t0 = Instant::now();
     let mut steps = vec![step("start")];
     let restore = checkpoints.as_ref().and_then(|c| c.restore.clone());
@@ -997,6 +997,7 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
     if let Some(e) = mrt_js::mrt_style::mrt_dom::encoding::by_name(&encoding) {
         dom.set_encoding(mrt_js::mrt_style::mrt_dom::DOCUMENT, e);
     }
+    dom.set_language_from_header(mrt_js::mrt_style::mrt_dom::DOCUMENT, content_language.as_deref().unwrap_or_default());
     let essence = content_type.as_deref().map(mrt_js::mrt_style::mrt_dom::loaded::essence).unwrap_or_default();
     if mrt_js::mrt_style::mrt_dom::xml_document_flags(&essence).is_some_and(|f| mrt_js::mrt_style::mrt_dom::CONTENT_TYPES[(f >> 1) as usize & 7] != essence) {
         dom.set_content_type(mrt_js::mrt_style::mrt_dom::DOCUMENT, &essence);
@@ -1430,6 +1431,8 @@ fn main() {
         && (frame.is_none() || std::env::var_os("VIEWER_HTTP").is_some() || std::env::var_os("MRT_FRAME_REAL_CLOCK").is_some());
     // the document response's Content-Type: an XML MIME type makes an XML document
     let content_type = text_opt("--content-type");
+    // (its response's Content-Language, for :lang())
+    let content_language = text_opt("--content-language");
     // --bytes: the file holds the response's bytes, decoded here as Gecko decodes a document (BOM,
     // the Content-Type's charset, a <meta>, chardetng's guess; B282); without it, UTF-8 text
     // --held-document ID: the API process holds the response's bytes (a viewer document,
@@ -1487,7 +1490,7 @@ fn main() {
     // a thread with a big stack, as jscount: the page nests deeply, and the JS context belongs to it
     std::thread::Builder::new()
         .stack_size(2 << 30)
-        .spawn(move || run(html, encoding, url, content_type, global, echo, timer_limit, max_flushes, render, frame, interactive, checkpoints))
+        .spawn(move || run(html, encoding, url, content_type, content_language, global, echo, timer_limit, max_flushes, render, frame, interactive, checkpoints))
         .unwrap()
         .join()
         .unwrap();

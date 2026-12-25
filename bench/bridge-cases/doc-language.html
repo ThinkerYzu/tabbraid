@@ -1,0 +1,142 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>doc-language</title>
+<!-- B533 (task 5422cd9f): the language of an element that no lang is around is its document's
+     (Gecko_MatchLang, Document::GetContentLanguage); :lang() takes a list, and ranges match as RFC 4647's
+     extended filtering does (nsStyleUtil::LangTagCompare). -->
+<style>
+  b { color: rgb(7, 7, 7); }
+  b:lang(fr) { color: rgb(8, 8, 8); }
+  b:lang(es, nl) { color: rgb(9, 9, 9); }
+  b:lang("*-CH") { background: rgb(10, 10, 10); }
+  .sib:lang(fr) + u { color: rgb(12, 12, 12); }
+</style>
+<body>
+<p id="top"><b id="el">e</b></p><p lang=""><b id="none">n</b></p><p id="sib" class="sib">s</p><u id="next">u</u>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const style = el => { const s = getComputedStyle(el); return `${s.color} ${s.backgroundColor}`; };
+const LANGS = ["fr", "FR-ch", "de", "es", "nl", "pt", "zz"];
+const is = (el, langs = LANGS) => langs.filter(l => el.matches(`:lang(${l})`)).join(",");
+const show = what => log(`${what}: ${is($("el"))} | ${style($("el"))} | none: ${is($("none"))} ${style($("none"))} | ${style($("next"))}`);
+const meta = (content, equiv = "content-language") => {
+  const m = document.createElement("meta");
+  if (equiv !== null) m.httpEquiv = equiv;
+  if (content !== null) m.content = content;
+  return m;
+};
+const fresh = what => { const b = document.createElement("b"); $("top").append(b); log(`${what}, a new element: ${is(b)} ${style(b)}`); b.remove(); };
+
+show("the header");
+
+// ---- siblings and lang over the document's language ----
+$("sib").lang = "de"; show("a sibling with lang=de");
+$("sib").removeAttribute("lang"); show("and without");
+$("top").lang = "es"; show("lang=es");
+$("top").removeAttribute("lang"); show("lang removed");
+
+// ---- ranges ----
+const el = document.createElement("i");
+const TAGS = ["de", "de-CH", "de-Latn-CH", "de-Latn-DE-1996", "de-x-CH", "de-a-foo-CH", "en_US", "en-US", "x-private", "i-klingon", "french", "de-", "-de", "de--CH", "a", "a-b", "de CH", "toolonglang", "de-toolongsubtag", "zh-min-nan", "zh-cmn-Hans-CN", "abcd-efg", "de-DE-u-co-phonebk", "de-x", "de-1996", "de-CH-CH", "d\u00e9", "sl-rozaj-biske", "en-GB-oed", "X-A", "*", "", " de"];
+const RANGES = ['de', 'DE', '"*-CH"', '\\*-CH', 'de-CH', '"de-*-CH"', '"de-*"', '"*"', '\\*', '"*-1996"', 'de-DE', '"de-"', '"-de"', '""', '"en_US"', 'en', 'x-private', '"x"', 'i-klingon', 'i', 'french', 'fr', 'zh-min', 'zh-Hans', 'zh-CN', '"*-x"', 'de-u', 'de-phonebk', 'a', '"de, fr"', '" de"', '"*-*-CH"', 'sl-biske', '"*-GB"'];
+for (const t of TAGS) {
+  el.lang = t;
+  log(`lang=${JSON.stringify(t)}: ` + RANGES.filter(r => el.matches(`:lang(${r})`)).join(" "));
+}
+
+// ---- lists, and what does not parse ----
+el.lang = "it-IT";
+for (const sel of [":lang(de, it)", ":lang(it,de)", ":lang( it )", ":lang('it')", ':lang("de", it-IT)', ":lang(de,)", ":lang(,de)", ":lang()", ":lang(de it)", ":lang(*)", ":lang(*-IT)", ":lang(1)", ":lang(de, 1)", ":lang(de;it)", ":not(:lang(de, fr))", ":is(:lang(de, it), b)", ":lang('it', 'it')", ":lang", "::part(x):lang(it)", ":host(:lang(it))", ":LANG(it)", ":lang(\\69t)"]) {
+  let r;
+  try { r = el.matches(sel); } catch (e) { r = e.name; }
+  log(`${sel}: ${r} ${CSS.supports(`selector(${sel})`)}`);
+}
+
+// ---- the text in the CSSOM ----
+const sheet = document.head.appendChild(document.createElement("style")).sheet;
+for (const sel of [":lang(de,it)", ':lang("de", \'it\')', ':lang("*-CH")', ":lang(\\*-CH , fr )", ':lang("")', ':lang("a b", "1x", "-", "\u00e9")', ":LANG(DE)", ":not(:lang(a,b))"]) {
+  sheet.insertRule(`${sel} { }`, 0);
+  const text = sheet.cssRules[0].selectorText;
+  sheet.cssRules[0].selectorText = text;
+  log(`text of ${sel}: ${text} ${sheet.cssRules[0].selectorText === text}`);
+}
+sheet.ownerNode.remove();
+
+// ---- the meta element, after the page has its styles ----
+//
+// Firefox keeps the rules an element matched when its document's language changes
+// (nsPresContext::ContentLanguageChanged recascades only). A change of an attribute of the element is
+// left out: the runtime then matches its rules again, whatever the attribute, and Firefox does not.
+show("before the meta");
+let m = meta("es"); log(`meta.httpEquiv: ${m.httpEquiv} ${m.getAttribute("http-equiv")} ${JSON.stringify(document.createElement("meta").httpEquiv)}`);
+log("not in the document: " + is($("el")));
+document.head.append(m); show("meta es"); fresh("meta es");
+$("top").style.color = "red"; show("a style above");
+m.content = "nl"; show("its content changed"); fresh("its content changed");
+m.remove(); show("removed"); fresh("removed");
+document.head.append(m); show("put back"); fresh("put back");
+m.httpEquiv = "x"; m.content = "de"; m.httpEquiv = "content-language"; show("its http-equiv changed");
+document.body.append(m); show("moved to the body"); fresh("moved to the body");
+document.head.append(meta("")); show("an empty one");
+document.head.append(meta(null)); show("one without content");
+document.head.append(meta("es", null)); show("one without http-equiv");
+document.head.append(meta("es", " content-language")); show("a space in http-equiv");
+document.head.append(meta("es", "CONTENT-Language")); show("in capitals");
+document.head.append(meta(" p t , nl-CH ,,")); show("a list with spaces"); fresh("a list with spaces");
+document.head.append(meta("pt_BR")); show("an underscore");
+document.head.append(meta("not a tag!")); show("not a tag");
+document.head.append(meta("fr"), meta("de")); show("two at once");
+$("top").insertAdjacentHTML("beforeend", "<span><meta http-equiv=content-language content=es></span>"); show("by innerHTML, deeper");
+const t = document.createElement("template"); t.innerHTML = "<meta http-equiv=content-language content=nl>";
+document.body.append(t); show("in a template");
+const host = document.createElement("div"); document.body.append(host);
+host.attachShadow({ mode: "open" }).innerHTML = "<meta http-equiv=content-language content=nl><b>x</b>"; log("in a shadow tree: " + is($("el")));
+log("inside the shadow tree: " + is(host.shadowRoot.querySelector("b")));
+const svgMeta = document.createElementNS("http://www.w3.org/2000/svg", "meta");
+svgMeta.setAttribute("http-equiv", "content-language"); svgMeta.setAttribute("content", "nl");
+document.body.append(svgMeta); log("an SVG element named meta: " + is($("el")));
+log("not in the tree: " + is(document.createElement("b")));
+
+// ---- other documents ----
+const parsed = new DOMParser().parseFromString("<meta http-equiv=content-language content=pt><b>", "text/html");
+log("DOMParser: " + is(parsed.querySelector("b")));
+const made = document.implementation.createHTMLDocument("");
+log("createHTMLDocument: " + is(made.body));
+made.head.append(meta("nl")); log("and a meta: " + is(made.body));
+const copy = made.cloneNode(true); log("its clone: " + is(copy.body));
+made.querySelector("meta").remove(); log("a clone without the meta: " + is(made.cloneNode(true).body));
+made.body.append(document.createElement("b")); log("adopted: " + is(made.body.lastChild));
+const xml = new DOMParser().parseFromString('<html xmlns="http://www.w3.org/1999/xhtml"><head><meta http-equiv="content-language" content="pt"/></head><body/></html>', "application/xhtml+xml");
+log("XHTML: " + is(xml.documentElement));
+
+const xhr = new XMLHttpRequest();
+xhr.open("GET", "doc-language-data.xml", false); xhr.overrideMimeType("text/xml"); xhr.send();
+log("XMLHttpRequest: " + is(xhr.responseXML.documentElement, ["ko", "fr"]));
+
+// ---- frames ----
+const other = new URLSearchParams(location.search).get("other");
+const frames = ["doc-language-child.html?same", `http://localhost:${other}/doc/doc-language-child.html?site`, `http://127.0.0.1:${other}/doc/doc-language-child.html?cross`, "doc-language-meta.html?meta"];
+const next = () => {
+  const src = frames.shift();
+  if (!src) { written(); return; }
+  const f = document.createElement("iframe");
+  onmessage = e => { log("frame " + e.data); f.remove(); next(); };
+  f.src = src; document.body.append(f);
+};
+const written = () => {
+  const f = document.createElement("iframe");
+  document.body.append(f);
+  const d = f.contentDocument;
+  log("about:blank: " + is(d.body));
+  d.head.append(d.importNode(meta("nl"))); log("and a meta: " + is(d.body));
+  d.open(); d.write("<b>w</b>"); d.close(); log("document.open: " + is(d.body));
+  d.open(); d.write("<meta http-equiv=content-language content=pt><b>w</b>"); d.close(); log("written: " + is(d.body));
+  const g = document.createElement("iframe");
+  g.onload = () => { log("srcdoc: " + is(g.contentDocument.body)); window.__done = true; };
+  g.srcdoc = "<b>s</b>";
+  document.body.append(g);
+};
+next();
+</script>
