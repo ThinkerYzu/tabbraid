@@ -842,6 +842,8 @@ class Viewer:
                 return {"ok": [*self.media_cache[kind], self.media_epoch, True]}
             if not self.document_attached and not self.stop_requested:
                 self.stats["media_attach_waits"] += 1
+                # (said as it starts: with no viewer it has no end, so the runtime's own line never comes)
+                print(f"bridge-slow {time.time():.3f} page waits for the first viewer: mediaType {kind[:200]!r}", file=sys.stderr, flush=True)
                 while not self.document_attached and not self.stop_requested:
                     self.lock.wait(1)
             epoch, session = self.media_epoch, self.session

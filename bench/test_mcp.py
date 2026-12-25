@@ -748,6 +748,30 @@ class Headless(Service):
         async with self.client("legacy") as client:
             self.assertEqual((await self.ok(client, "runtime.list"))["runtimes"], [])
 
+    def test_slow_bridge_wait_is_logged(self):
+        """What holds the page's thread for a second is named in its log, without the URL's query (task e680d)"""
+        mute = socket.create_server(("127.0.0.1", 0))  # takes the connection and never answers
+        self.addCleanup(mute.close)
+        port = mute.getsockname()[1]
+        self.start(self.base + "whole.html")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+                # (from a timer: a command whose own turn passes 1 s ends the runtime)
+                script = f"""() => {{ setTimeout(() => {{ const r = new XMLHttpRequest();
+                    r.open('GET', 'http://127.0.0.1:{port}/slow?token=secret', false); try {{ r.send(); }} catch (e) {{}} }}, 100); return 'set'; }}"""
+                self.assertEqual(await self.value_of(client, rid, doc, script), "set")
+        self.run_async(flow())
+
+        def slow():
+            logs = (self.root / "cache").glob("mini-runtime/sessions/*/*.log")
+            return [line for log in logs for line in log.read_text(errors="replace").splitlines() if line.startswith("bridge-slow ")]
+        lines = wait_for(slow, what="a bridge-slow line")
+        self.assertTrue(any("longest fetch" in line and line.endswith(f" http://127.0.0.1:{port}/slow") for line in lines), lines)
+        self.assertNotIn("secret", "".join(lines))
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")

@@ -3366,6 +3366,74 @@ extern "C" fn mrt_checkpoint_heap_out(h: *mut c_void, data: *const u8, len: usiz
     unsafe { host(h) }.checkpoint_heap = Some(bytes);
 }
 
+/// What this thread waited for the bridge lately, for the `bridge-slow` line (BridgeWaits::add).
+struct BridgeWaits {
+    since: std::time::Instant,
+    total_ms: f64,
+    /// by kind ("fetch", "idb-result"): the requests and their time, ms
+    kinds: std::collections::BTreeMap<String, (u32, f64)>,
+    /// the longest one: its time, kind and URL (without its query)
+    longest: (f64, String, String),
+}
+
+/// The waits that make a `bridge-slow` line, ms, when they come within BRIDGE_SLOW_SPAN
+const BRIDGE_SLOW_MS: f64 = 1000.0;
+const BRIDGE_SLOW_SPAN: std::time::Duration = std::time::Duration::from_secs(5);
+/// A `wait` is the idle page's sleep, at most this long; only what is over it held the page up
+const IDLE_WAIT_MS: f64 = 250.0;
+
+impl BridgeWaits {
+    fn new(since: std::time::Instant) -> Self {
+        Self { since, total_ms: 0.0, kinds: Default::default(), longest: (0.0, String::new(), String::new()) }
+    }
+
+    /// Counts one request of this thread, sent at `sent` and answered after `ms`; the line to log once
+    /// the thread's waits reach BRIDGE_SLOW_MS within BRIDGE_SLOW_SPAN, one long or many short ones
+    /// (task e680d). Timers, input and IndexedDB events stand still during them, and the page clock
+    /// leaves them out, so the page itself cannot tell what held it up. `job`: the request's marker.
+    fn add(&mut self, job: Option<&str>, req: &str, sent: std::time::Instant, ms: f64) -> Option<String> {
+        let kind = job.unwrap_or_else(|| req.strip_prefix(r#"{"op":""#).and_then(|r| r.split('"').next()).unwrap_or("other"));
+        // (a `step` waits for the other runtimes' turns, on the merged clock)
+        let ms = match kind { "step" => return None, "wait" => ms - IDLE_WAIT_MS, _ => ms };
+        if sent.duration_since(self.since) > BRIDGE_SLOW_SPAN {
+            *self = Self::new(sent);
+        }
+        if ms <= 0.0 {
+            return None;
+        }
+        self.total_ms += ms;
+        // (a live job's calls are marked by the call alone)
+        let kind = if matches!(kind, "start" | "poll" | "cancel") { format!("fetch-{kind}") } else { kind.to_string() };
+        let of_kind = self.kinds.entry(kind.clone()).or_default();
+        *of_kind = (of_kind.0 + 1, of_kind.1 + ms);
+        if ms > self.longest.0 {
+            // (parsed only for a wait worth naming: most requests take under a millisecond)
+            let url = if ms < 100.0 { String::new() } else {
+                serde_json::from_str::<serde_json::Value>(req).ok()
+                    .and_then(|r| ::url::Url::parse(r["url"].as_str()?).ok())
+                    .filter(|u| u.has_host())
+                    .map(|u| format!(" {}{}", u.origin().ascii_serialization(), u.path()).chars().take(200).collect())
+                    .unwrap_or_default()
+            };
+            self.longest = (ms, kind, url);
+        }
+        if self.total_ms < BRIDGE_SLOW_MS {
+            return None;
+        }
+        let mut kinds: Vec<_> = self.kinds.iter().collect();
+        kinds.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+        let kinds = kinds.iter().take(5).map(|(k, (n, ms))| format!("{k} {ms:.0} ms in {n}")).collect::<Vec<_>>().join(", ");
+        let line = format!("waited {:.0} ms of {:.0} ms: {kinds}; longest {} {:.0} ms{}", self.total_ms,
+            sent.duration_since(self.since).as_secs_f64() * 1000.0 + ms, self.longest.1, self.longest.0, self.longest.2);
+        *self = Self::new(std::time::Instant::now());
+        Some(line)
+    }
+}
+
+thread_local! {
+    static BRIDGE_WAITS: std::cell::RefCell<BridgeWaits> = std::cell::RefCell::new(BridgeWaits::new(std::time::Instant::now()));
+}
+
 /// The connection `env` is asked on (MRT_DIRECT_ENV, task 3ff29), one for the runtime's windows and
 /// workers (each worker has a host of its own).
 struct EnvChannel {
@@ -3501,6 +3569,14 @@ impl Host {
                 job.strip_prefix("image-").map_or(("fetch", job), |call| ("image", call))
             };
             eprintln!("mrt-{api}-rtt {} {operation} {ms:.3}", if direct { "direct" } else { "driver" });
+        }
+        // the HTTP viewer's runtimes only: beside a bridge tab each request is a slow Marionette call
+        static VIEWER: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VIEWER_HTTP").is_some());
+        if *VIEWER {
+            if let Some(line) = BRIDGE_WAITS.with_borrow_mut(|waits| waits.add(job, req, t, ms)) {
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                eprintln!("bridge-slow {at:.3} {} {line}", std::thread::current().name().unwrap_or("page"));
+            }
         }
         add_task_times(|tt| {
             tt.bridge += 1;
@@ -4544,5 +4620,39 @@ extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize
         6 => h.tree_generation() as f64,
         64..128 => h.named_generation(op as u32 - 64) as f64,
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod bridge_wait_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn many_short_waits_make_a_line() {
+        let start = Instant::now();
+        let mut waits = BridgeWaits::new(start);
+        let lines: Vec<_> = (0..500).filter_map(|i| waits.add(Some("idb-result"), "{}", start + Duration::from_millis(i * 2), 2.0)).collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("idb-result 1000 ms in 500"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn spread_out_and_idle_waits_make_none() {
+        let start = Instant::now();
+        let mut waits = BridgeWaits::new(start);
+        for i in 0..20 {
+            let at = start + Duration::from_secs(i * 6);
+            assert_eq!(waits.add(Some("cookie-get"), "{}", at, 300.0), None);
+            assert_eq!(waits.add(None, r#"{"op":"wait","until":null}"#, at, 250.0), None);
+        }
+    }
+
+    #[test]
+    fn a_long_wait_names_its_address_without_the_query() {
+        let start = Instant::now();
+        let mut waits = BridgeWaits::new(start);
+        let line = waits.add(None, r#"{"op":"fetch","url":"https://u:p@a.test/doc?token=1#x"}"#, start, 8000.0).unwrap();
+        assert!(line.ends_with("longest fetch 8000 ms https://a.test/doc"), "{line}");
     }
 }
