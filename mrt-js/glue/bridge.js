@@ -1866,8 +1866,8 @@
   // when a poll ran, the next one came after a timeout the page had set with the request: Yahoo
   // Finance's search suggestions give their fetch 1.5 s, and the answer was dropped though it had
   // arrived long before (task 79471).
-  const nextPoll = (started, due) => {
-    const step = mathMin(100, mathMax(8, (due - started) / 4));
+  const nextPoll = (started, due, longest) => {
+    const step = mathMin(longest, mathMax(8, (due - started) / 4));
     return due + mathMax(step, (clockNow() - due) / 2);
   };
   function receiveResponse(initial, aborted = () => false, op = "fetch") {
@@ -1883,11 +1883,11 @@
   // Polls live job `id` of kind `op` to its end, then calls `done` with its answer, or with null when
   // `aborted` says so first (the job is canceled), or `failed` with the error.
   //
-  // `args`: what each of its requests carries besides. `done` runs in the timer task that saw the
+  // `args`: what each of its requests carries besides. `longest`: the most ms between two polls. `done` runs in the timer task that saw the
   // answer, as Firefox's response task does. One more task queued at the clock's now would run after
   // every task overdue by then, a timeout the page set with the request included (task 79471); a
   // replayed answer still waits its recorded network time.
-  function pollJob(op, id, args, aborted, done, failed) {
+  function pollJob(op, id, args, aborted, done, failed, longest = 100) {
     const started = clockNow();
     let due = started;
     const poll = () => {
@@ -1896,7 +1896,7 @@
         if (aborted()) bridge(op, {...args, call: "cancel", id});
         else response = bridge(op, {...args, call: "poll", id});
       } catch (error) { failed(error); return; }
-      if (response?.job) { due = nextPoll(started, due); global.__mrt.queueNetworkPoll(poll, due); return; }
+      if (response?.job) { due = nextPoll(started, due, longest); global.__mrt.queueNetworkPoll(poll, due); return; }
       if (response?.pending) return;
       // (a frame document's `ms` is the time its server took, which has passed)
       if (!response?.ms || args.frame) done(response);
@@ -2867,12 +2867,12 @@
   global.__mrt.startImport = (url, moduleType, task, closure) => {
     const loading = !isWorker && !loadFired;
     let unblock = null;
-    if (env.fetchAsync && loadModuleGraph(url, null, () => {
+    if (env.fetchAsync && loadModuleGraph(url, null, () => runLoadedScript(() => {
       if (!loading) { task(closure); return; }
       unblock();
       // (queued a task later: other imports that end with this answer unblock the load first)
       global.__mrt.queueTask(() => global.__mrt.queueTask(task, closure));
-    }, moduleType)) {
+    }), moduleType)) {
       if (loading) unblock = blockOnload("import " + url);
       return;
     }
@@ -3032,8 +3032,8 @@
     while (orderedScripts.length && orderedScripts[0].ready <= clockNow()) orderedScripts.shift().run();
     if (orderedScripts.length && orderedScripts[0].ready !== Infinity) global.__mrt.queueAt(runOrderedScripts, orderedScripts[0].ready);
   };
-  // While a script blocks the script-created parser, an async or inserted script that has loaded waits
-  // for it (ScriptLoader::ProcessPendingRequests; B560), at most 2.5 s after the latest script loaded:
+  // While a script blocks the document's parser (a script-created one, or the load's: B560), an async or
+  // inserted script or an import() that has loaded waits for it (ScriptLoader::ProcessPendingRequests; B560), at most 2.5 s after the latest script loaded:
   // the blocking one's server may wait for what an async one does.
   //
   // the runs that wait; the ordered inserted scripts wait in orderedScripts
@@ -3043,7 +3043,7 @@
   // Whether a script that has just loaded must wait; the time then starts again
   function holdsScripts() {
     holdTimer = null;
-    if (parserBlock === null || parserBlock.ran) return false;
+    if ((parserBlock === null || parserBlock.ran) && !loadParserWaits()) return false;
     const timer = holdTimer = {};
     global.__mrt.queueAt(() => { if (holdTimer === timer) runHeldScripts(); }, clockNow() + 2500);
     return true;
@@ -3081,7 +3081,8 @@
   // (`block`: what holds the load events back, blockOnload or, for an async script in document.write's
   // text, blockWrittenLoads, whose `dropped` says that the script must no longer run)
   function loadInsertedScript(node, block) {
-    if (ran.has(node)) return;
+    // (one a parser reached stays the parser's when a script moves it: it is already started)
+    if (ran.has(node) || parserStarted.has(node)) return;
     const ordered = !hasAttribute(node, "async") && nonAsync.has(node);
     if (isModule(node)) {
       const unblock = block("script module"), runModule = insertedModuleTask(node, unblock);
@@ -4655,28 +4656,128 @@
       return false;
     }
     const unblock = blockOnload("script module");
-    if (startModuleScript(el, insertedModuleTask(el, unblock))) return true;
+    const run = insertedModuleTask(el, unblock);
+    if (startModuleScript(el, () => runLoadedScript(run))) return true;
     unblock();
     return false;
   };
-  // The end of the parse, from the first deferred script to the load step: { scripts, steps }, the
-  // deferred scripts still to run and what follows them (afterDeferredScripts); null when it is over.
+  // The classic scripts with a src that a parser reached and whose answer is not taken yet, with live jobs
+  // (B560): element -> { name, id, polling }, the URL, the fetch job, whether pollJob waits for it.
+  const parsedScripts = new Map();
+  // every script that was in it, or runs once it has loaded: started, whatever the page does with it
+  const parserStarted = new WeakSet();
+  const isParsedAsync = el => hasAttribute(el, "async");
+  // Gives the parser's script `el` its fetch job: the one the preload scan started, or a new one.
+  // Nothing without live jobs, or when the script loads nothing: it is then fetched where it runs.
+  const startParsedScript = el => {
+    if (!env.fetchAsync || parserStarted.has(el) || isModule(el) || !loadsScript(el) || global.__mrt.scriptCreatedParser(document)) return;
+    const name = scriptURLOf(el, readAttribute(el, "src")), request = scriptRequest(el, name);
+    let id = parsedPrefetchJob(request);
+    if (id === undefined) {
+      try { id = bridge("fetch", { ...request, call: "start" })?.job; } catch (e) { return; }
+      if (!id) return;
+    }
+    parserStarted.add(el);
+    parsedScripts.set(el, { name, id, polling: false });
+  };
+  // Whether the parser's script `el` still waits for its source; `arrived` is then called in the task
+  // that sees the answer. An answer that is there already is taken at once.
+  const awaitsSource = (el, arrived) => {
+    const load = parsedScripts.get(el);
+    if (load === undefined) return false;
+    if (load.polling) return true;
+    const settle = r => { parsedScripts.delete(el); prefetched.set(el, { name: load.name, r }); };
+    const failed = e => { report("console", "error", ["script fetch:", load.name, e]); settle(null); };
+    let r;
+    try { r = bridge("fetch", { call: "poll", id: load.id }); } catch (e) { failed(e); return false; }
+    if (!r?.job) { settle(r); return false; }
+    load.polling = true;
+    // (polled often: what the page loads next waits for each of these in turn)
+    const dropped = () => parsedScripts.get(el) !== load;
+    pollJob("fetch", load.id, {}, dropped, r => { if (!dropped()) { settle(r); arrived(); } },
+      e => { if (!dropped()) { failed(e); arrived(); } }, 16);
+    return true;
+  };
+  // Runs an async classic script the parser reached in the task that sees its answer; the load event
+  // waits for it. False when it has no job, and runs where the parser is.
+  const startParsedAsync = el => {
+    const load = isParsedAsync(el) ? parsedScripts.get(el) : undefined;
+    if (load === undefined) return false;
+    parsedScripts.delete(el);
+    const unblock = blockOnload("script " + load.name);
+    const run = () => {
+      try { if (el.ownerDocument === document) runScriptElement(el, false); } finally { unblock(); }
+    };
+    // (one that failed to load has its error event at once, as an inserted one)
+    const loaded = r => {
+      prefetched.set(el, { name: load.name, r });
+      if (r && r.status >= 200 && r.status < 300) runLoadedScript(run); else run();
+    };
+    pollJob("fetch", load.id, {}, () => false, loaded, e => { report("console", "error", ["script fetch:", load.name, e]); loaded(null); });
+    return true;
+  };
+  // The script the load's parser waits for: { el, ready }, `ready` once its answer is there; null when it
+  // waits for none. The driver's loop runs the script and parses on (realsite.rs parse_on).
+  let parserWait = null;
+  // Whether the load's parser waits, or the scripts of a frame's parsed document do
+  const loadParserWaits = () => {
+    const ahead = parseEnd?.ahead?.[0];
+    return parserWait !== null || !!(ahead && parsedScripts.get(ahead)?.polling);
+  };
+  // The load's parser is at `el`, a script that blocks it: whether it has to wait there.
+  const parserWaitsFor = el => {
+    startParsedScript(el);
+    const wait = { el, ready: false };
+    if (!awaitsSource(el, () => { wait.ready = true; })) { checkHeldScripts(); return false; }
+    parserWait = wait;
+    return true;
+  };
+  // document.open came while the load's parser, or the end of its parse, waited for a script: the written
+  // document's end brings the load events, and the load's own steps only tell the embedder (documentLoaded).
+  let loadStopped = false;
+  // The end of the parse, from the first deferred script to the load step; null when it is over.
+  //
+  // `ahead`: what a frame's parsed document still has to load and run in tree order before that end
+  // (loadScripts). `scripts`: the deferred scripts still to run. `steps`: what follows them
+  // (afterDeferredScripts). `running`: whether runParseEnd is on the stack, so that it does not wait.
   let parseEnd = null;
-  const endParse = scripts => {
-    parseEnd = { scripts, steps: [] };
+  const endParse = (scripts, ahead = null) => {
+    parseEnd = { ahead, scripts, steps: [], running: false };
     runParseEnd(parseEnd);
   };
-  // Runs the deferred scripts in tree order. At a module whose graph is still loading it returns, and
-  // that graph's last answer calls it again; the page's tasks run meanwhile, as in Firefox.
+  // Runs those scripts in order. At one that is still loading it returns, and its last answer calls it
+  // again; the page's tasks run meanwhile, as in Firefox.
   function runParseEnd(end) {
+    end.running = true;
+    try { runParsedScripts(end); } finally { end.running = false; }
+  }
+  function runParsedScripts(end) {
+    const goOn = () => { if (parseEnd === end) runParseEnd(end); };
+    while (parseEnd === end && end.ahead?.length) {
+      if (blocksParser(end.ahead[0])) {
+        if (awaitsSource(end.ahead[0], goOn)) return;
+        checkHeldScripts();
+      }
+      runAhead(end.ahead.shift());
+    }
+    if (parseEnd === end && end.ahead) {
+      end.ahead = null;
+      checkHeldScripts();
+      if (!loadStopped) global.__mrt.setReadyState("interactive");
+    }
     while (parseEnd === end && end.scripts.length) {
-      if (loadingModules.has(end.scripts[0])) return;
+      if (loadingModules.has(end.scripts[0]) || awaitsSource(end.scripts[0], goOn)) return;
       runScriptElement(end.scripts.shift(), false);
     }
     if (parseEnd !== end) return;
     parseEnd = null;
     cancelParsedPrefetches();
     for (const step of end.steps) step();
+  }
+  // A link or a script of a frame's parsed document that is not deferred
+  function runAhead(el) {
+    if (el.localName === "link") loadParsedLink(el);
+    else if (!startParsedModule(el) && !startParsedAsync(el) && !deferredScript(el)) { fireParsedLinkEvents(); runScriptElement(el, false); }
   }
   // Whether `step` has to wait for the deferred scripts; it is then called after them.
   const afterDeferredScripts = step => {
@@ -4707,8 +4808,8 @@
     && !__mrtScriptsBlocked();
   function blockParser(el) {
     global.__mrt.setBlockedScript(document, el);
-    // (the load's parser runs it itself: Page::parse_step)
-    if (!global.__mrt.scriptCreatedParser(document)) return;
+    // (the load's parser runs it itself, once it has loaded: Page::parse_step)
+    if (!global.__mrt.scriptCreatedParser(document)) { startParsedScript(el); return; }
     // (one script after another: the load events wait on)
     const block = { waiting: null, ran: false, unblock: parserBlock ? parserBlock.unblock : blockLoads("script " + readAttribute(el, "src")) };
     parserBlock = block;
@@ -4730,7 +4831,9 @@
   function runBlockedScript() {
     const el = global.__mrt.blockedScript(document);
     global.__mrt.setBlockedScript(document, null);
-    if (el !== null && el.ownerDocument === document) runParserScript(el);
+    if (el === null || el.ownerDocument !== document) return;
+    if (!global.__mrt.scriptCreatedParser(document) && parserWaitsFor(el)) return;
+    runParserScript(el);
   }
   function resumeParser(block) {
     try { global.__mrt.resumeParser(document); }
@@ -4922,18 +5025,31 @@
   };
   // The prefetched answer for `request`; undefined when there is none or its job failed.
   const takeParsedPrefetch = request => {
+    const id = parsedPrefetchJob(request);
+    return id === undefined ? undefined : waitForJob(id);
+  };
+  // The job of the preload scan for `request`, taken from the list; undefined when there is none.
+  const parsedPrefetchJob = request => {
     if (parsedPrefetches.size === 0) return undefined;
     const key = JSON.stringify(request), ids = parsedPrefetches.get(key);
     if (!ids) return undefined;
     const id = ids.shift();
     if (ids.length === 0) parsedPrefetches.delete(key);
-    return waitForJob(id);
+    return id;
   };
-  // once the document is parsed and its deferred scripts ran: the loads no element took (a scan's
-  // mistake) are cancelled
+  const cancelJob = id => { try { bridge("fetch", { call: "cancel", id }); } catch (e) {} };
+  // once the document is parsed and its deferred scripts ran, or its parser was stopped: the loads no
+  // element took (a scan's mistake), or whose script no longer runs, are cancelled
   const cancelParsedPrefetches = () => {
-    for (const ids of parsedPrefetches.values()) for (const id of ids) try { bridge("fetch", { call: "cancel", id }); } catch (e) {}
+    for (const ids of parsedPrefetches.values()) for (const id of ids) cancelJob(id);
     parsedPrefetches.clear();
+    for (const el of [...parsedScripts.keys()]) cancelParsedScript(el);
+  };
+  const cancelParsedScript = el => {
+    const load = parsedScripts.get(el);
+    parsedScripts.delete(el);
+    // (one that is polled is cancelled by its next poll)
+    if (load && !load.polling) cancelJob(load.id);
   };
   const loadParsedLink = el => {
     if (!linkLoadsSheet(el)) return;
@@ -16909,6 +17025,8 @@
       holdTimer = null;
       writtenParsing = writtenEnded = false;
       parseEnd = null;
+      loadStopped = false;
+      cancelParsedPrefetches();
       loadGeneration++;
       onloadBlockCount = 0;
       onloadBlockers.clear();
@@ -16937,11 +17055,19 @@
     // cross-origin frame's runtime tells the driver, which passes the load on to its embedder.
     documentLoaded(loaded) {
       if (afterDeferredScripts(() => this.documentLoaded(loaded))) return;
-      loadArmed = true;
-      onLoaded = () => {
+      const told = () => {
         if (isFrameRuntime) bridge("frameLoaded", { frame: rootFrameId });
         if (loaded) loaded();
       };
+      if (loadStopped) {
+        // (the load events are the written document's: writtenLoadTold)
+        loadStopped = false;
+        if (loadFired) told();
+        else onLoaded = told;
+        return;
+      }
+      loadArmed = true;
+      onLoaded = told;
       fireLoad();
     },
     // as Document::SetReadyStateInternal: every change fires readystatechange on the document (not
@@ -16956,20 +17082,40 @@
     // parser-blocking or async script runs where the parser is, after the events of the sheets
     // before it; a deferred one (a classic script with defer and src, a module script without
     // async) waits for the end of the document (ScriptLoader's mDeferRequests); then readyState
-    // "interactive" and the deferred scripts in tree order, before DOMContentLoaded. An async script
-    // runs where the parser is, not when its fetch completes as in Firefox (the bridge's fetches
-    // complete at once). With live jobs a module script's graph loads beside the page's other work
-    // (startParsedModule): an async one runs once it is there, and what follows the parse waits for a
-    // deferred one (runParseEnd).
+    // "interactive" and the deferred scripts in tree order, before DOMContentLoaded.
+    //
+    // With live jobs what a script loads, its source or a module's graph, loads beside the page's other
+    // work (startParsedScript, startParsedModule): an async one runs once it is there, what follows the
+    // parse waits for a deferred one (runParseEnd), and the parser itself for one that blocks it
+    // (parserWait). Without them the bridge's fetches complete at once: an async script runs where the
+    // parser is, not when its fetch completes as in Firefox.
     parsedLink(el) { loadParsedLink(el); },
     parserScript(el) {
       // a script in a template's contents, or one a script took out of the document, does not run
       // (ScriptLoader::ProcessScriptElement needs it in the composed document)
       if (!el.isConnected || el.ownerDocument !== document) return;
+      this.runParsedScript(el, true);
+    },
+    // (`mayWait`: the load's parser is at the script, and can stop there)
+    runParsedScript(el, mayWait) {
       if (startParsedModule(el)) return;
-      if (deferredScript(el)) { parserDeferred.push(el); return; }
+      if (deferredScript(el)) { startParsedScript(el); parserDeferred.push(el); return; }
+      if (isParsedAsync(el)) {
+        startParsedScript(el);
+        if (startParsedAsync(el)) return;
+      } else if (mayWait && blocksParser(el) && parserWaitsFor(el)) return;
       runParserScript(el);
     },
+    // for the driver: whether the load's parser waits for a script; the script it waited for run, now
+    // that it has loaded; whether the document is still parsed or its deferred scripts still to run
+    parserWaits: () => parserWait !== null && !parserWait.ready,
+    runAwaitedScript() {
+      if (parserWait === null) return;
+      const { el } = parserWait;
+      parserWait = null;
+      if (el.ownerDocument === document) runParserScript(el);
+    },
+    documentParsing: () => parserWait !== null || parseEnd !== null,
     // the parser popped `el` from document.write's text
     writtenScript(el) {
       // (blocked already: a reaction to what the parser inserted before `el` wrote a script too)
@@ -16977,7 +17123,7 @@
       else if (writtenParsing && el.isConnected && el.ownerDocument === document && deferredScript(el)) deferWrittenScript(el);
       else if (writtenParsing && el.isConnected && el.ownerDocument === document && hasAttribute(el, "async") && (isModule(el) || hasAttribute(el, "src")) && loadsScript(el)) {
         loadInsertedScript(el, what => blockWrittenLoads(what, el));
-      } else this.parserScript(el);
+      } else if (el.isConnected && el.ownerDocument === document) this.runParsedScript(el, false);
     },
     runBlockedScript,
     // document.open made a script-created parser: what the parser before it left is dropped
@@ -16990,11 +17136,30 @@
       if (writtenParsing) dropWrittenLoads();
       writtenSheets.clear();
       parserDeferred = [];
-      if (parseEnd) {
+      if (parserWait !== null) {
+        // (the driver then finds no parser and goes on with the load's steps)
+        parserWait = null;
+        loadStopped = true;
+        cancelParsedPrefetches();
+      }
+      // (a script of a frame's parsed document that opens it, as its document.write does here, stops nothing)
+      if (parseEnd && !(parseEnd.running && parseEnd.ahead)) {
         const end = parseEnd;
-        // As in Firefox, a module whose graph is still loading is dropped and the other deferred scripts
-        // run. The steps after them still come: the embedder waits for the load.
-        end.scripts = end.scripts.filter(el => !loadingModules.has(el));
+        if (!end.running) loadStopped = true;
+        if (end.ahead?.length && parsedScripts.get(end.ahead[0])?.polling) {
+          // a frame's document that waits for a script: as the load's parser above
+          end.ahead = end.scripts = [];
+          cancelParsedPrefetches();
+        } else {
+          // As in Firefox, a script that is still loading is dropped and the other deferred scripts
+          // run. The steps after them still come: the embedder waits for the load.
+          end.scripts = end.scripts.filter(el => {
+            if (loadingModules.has(el)) return false;
+            if (!awaitsSource(el, () => {})) return true;
+            cancelParsedScript(el);
+            return false;
+          });
+        }
         global.__mrt.queueTask(() => { if (parseEnd === end) runParseEnd(end); });
       }
       readyState = "loading";
@@ -17023,8 +17188,19 @@
       if (!loadArmed) loadFired = true;
       return true;
     },
+    // After those events: whether this tells the embedder, as the load that document.open stopped would
+    // have (documentLoaded)
+    writtenLoadTold() {
+      if (loadArmed || !onLoaded) return false;
+      const told = onLoaded;
+      onLoaded = null;
+      told();
+      return true;
+    },
     parsingDone() {
       formControlNative(14);
+      if (loadStopped) return;
+      checkHeldScripts();
       this.setReadyState("interactive");
       const list = parserDeferred;
       parserDeferred = [];
@@ -17044,18 +17220,16 @@
       const all = ordered.filter(el => html(el, "script"));
       // (the prolog's <?xml-stylesheet?> PIs come before every element)
       for (const n of document.childNodes) if (n.nodeType === 7) loadParsedLink(n);
-      for (const el of ordered) {
-        if (html(el, "link")) loadParsedLink(el);
-        else if (!startParsedModule(el) && !deferredScript(el)) { fireParsedLinkEvents(); runScriptElement(el, false); }
-      }
-      this.setReadyState("interactive");
-      endParse(all.filter(deferredScript));
+      // (with live jobs they load together, as Firefox's speculative parser starts them)
+      for (const el of all) startParsedScript(el);
+      endParse(all.filter(deferredScript), ordered);
     },
     // realsite's DOMContentLoaded step: the events of the parsed links after the last script,
     // DOMContentLoaded, then the events of the links whose media does not match (before the window's
     // load, the driver's next step)
     domContentLoaded() {
       if (afterDeferredScripts(() => this.domContentLoaded())) return;
+      // (Firefox fires it for a load that document.open stopped too)
       fireParsedLinkEvents();
       scrollInitialFragment();
       document.dispatchEvent(trustEvent(new Event("DOMContentLoaded", { bubbles: true })));
@@ -18290,6 +18464,7 @@
       parseEnd = null;
       heldScripts.length = 0;
       holdTimer = null;
+      cancelParsedPrefetches();
       // (before the document's channel closes: the releases may go over the document's direct channel)
       if (idbRelease.run) idbRelease.run();
       if (wsRelease.run) wsRelease.run();

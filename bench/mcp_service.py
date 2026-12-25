@@ -100,7 +100,7 @@ TOOLS = {
                      "became of the previous one.", obj({}), obj({"runtimes": {"type": "array", "items": RUNTIME_INFO},
                                                                    "previous": {"type": "object"}}, ("runtimes",)), READ_ONLY),
     "runtime.open": ("Open an http(s) page in the empty runtime slot; returns once its document is ready (parsed, "
-                     "DOMContentLoaded) with the runtime, frame and document ids and the viewer URL a person can open. Fails "
+                     "DOMContentLoaded; after 2 s even if one of its scripts is still loading) with the runtime, frame and document ids and the viewer URL a person can open. Fails "
                      "with runtime_exists while a runtime is open. Not cancelled when the request goes away.",
                      obj({"url": {"type": "string", "format": "uri", "pattern": "^https?://", "maxLength": 8192},
                           "viewport": dict(PAIR, items={"type": "integer", "minimum": 1, "maximum": 8192},
@@ -159,7 +159,7 @@ TOOLS = {
                     "and after.", dict(document_tool({"target": TARGET, "to": PAIR, "by": PAIR}),
                                        oneOf=[{"required": ["to"]}, {"required": ["by"]}]), OUTCOME, MUTATING),
     "page.navigate": ("Navigate the main frame: goto a URL, reload, back or forward. Returns the new document_id once the new "
-                      "document is ready, or the same one for a navigation within the document.",
+                      "document is ready (as runtime.open), or the same one for a navigation within the document.",
                       document_tool({"action": {"enum": ["goto", "reload", "back", "forward"]},
                                      "url": {"type": "string", "pattern": "^https?://", "maxLength": 8192}}, ("action",)),
                       OUTCOME, MUTATING),

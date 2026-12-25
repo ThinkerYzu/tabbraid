@@ -3325,6 +3325,7 @@
     if (global.__mrt.writtenLoadStarts && !global.__mrt.writtenLoadStarts()) return;
     global.__mrt.setReadyState("complete");
     fireWindowLoad();
+    if (global.__mrt.writtenLoadTold && global.__mrt.writtenLoadTold()) return;
     const frame = global.frameElement;
     if (frame) frame.dispatchEvent(trustEvent(new Event("load")));
   };

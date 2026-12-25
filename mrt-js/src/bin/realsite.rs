@@ -377,21 +377,39 @@ fn run_tasks(page: &mut Page, limit: u32, frame: bool, checkpoints: Option<&Chec
 /// The answer also says whether the tab is hidden (task e83d): the page hibernates while it is and
 /// wakes when it is shown (see `Hibernation`). Returns how many tasks ran, and the hibernations and
 /// wakes as JSON objects.
-fn run_interactive(page: &mut Page, checkpoints: Option<&Checkpoints>) -> (usize, Vec<String>, String) {
+fn run_interactive(page: &mut Page, checkpoints: Option<&Checkpoints>, parsing: bool) -> (usize, Vec<String>, String) {
     let mut hib = Hibernation::default();
     let mut upkeep = Upkeep::from_env();
     let mut profile = LoopProfile::from_env(page);
-    let (ran, stopped) = run_interactive_loop(page, &mut hib, &mut upkeep, &mut profile, checkpoints);
+    let (ran, stopped) = run_interactive_loop(page, &mut hib, &mut upkeep, &mut profile, checkpoints, parsing);
     eprintln!("interactive: stopped after {ran} tasks, at {stopped:.0} ms");
     (ran, hib.log, format!("{{\"runs\":[{}],\"profile\":{}}}", upkeep.log.join(","), profile.to_json()))
 }
 
-fn run_interactive_loop(page: &mut Page, hib: &mut Hibernation, upkeep: &mut Upkeep, profile: &mut LoopProfile, checkpoints: Option<&Checkpoints>) -> (usize, f64) {
+fn run_interactive_loop(page: &mut Page, hib: &mut Hibernation, upkeep: &mut Upkeep, profile: &mut LoopProfile, checkpoints: Option<&Checkpoints>, mut parsing: bool) -> (usize, f64) {
     let mut ran = 0;
     let mut warned_frames = false;
     let mut asked = Instant::now();
+    let started = Instant::now();
+    let mut ready = false;
     loop {
+        if parsing && !page.parser_waits() {
+            parsing = !parse_on(page, true);
+        }
+        ready = ready || started.elapsed() >= READY_WITHIN || page.eval_number("__mrt.documentParsing() ? 1 : 0", "driver") != 1.0;
         let now = page.eval_number("__mrt.clockNow()", "driver");
+        if !ready {
+            if profile.task(page, now as u32) {
+                ran += 1;
+                profile.flush(page, false);
+            } else {
+                // (what it waits for is polled at least every 16 ms)
+                let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+                let ms = if next < 0.0 { 5.0 } else { (next - now).clamp(1.0, 5.0) };
+                profile.wait(|| std::thread::sleep(Duration::from_secs_f64(ms / 1000.0)));
+            }
+            continue;
+        }
         if asked.elapsed().as_millis() >= 50 {
             profile.flush(page, false);
             let reply = profile.wait(|| page.bridge_raw(&format!("{{\"op\":\"wait\",\"until\":{now},\"now\":{now},\"busy\":true}}")));
@@ -923,6 +941,36 @@ fn take_checkpoint(page: &mut Page, reply: &str, _checkpoints: Option<&Checkpoin
     true
 }
 
+/// Parse the page's document on, with its scripts, up to a script that is still loading (false: the
+/// interactive loop goes on from there, B560) or to its end, then what follows the parse.
+fn parse_on(page: &mut Page, interactive: bool) -> bool {
+    page.run_awaited_script();
+    while !page.parser_waits() {
+        if page.parse_step() {
+            if interactive {
+                page.eval("__mrt.mirrorFlush(false)", "driver");
+            }
+            continue;
+        }
+        page.eval("__mrt.parsingDone()", "driver");
+        // (parsingDone set readyState "interactive" before the deferred scripts, as Firefox does)
+        // DOMContentLoaded, with the stylesheet links' events around it (bridge.js)
+        page.eval("__mrt.domContentLoaded()", "driver");
+        // readyState complete and load, now or once what the document started loading is done (bridge.js
+        // documentLoaded: Gecko's onload blockers); a frame runtime's load then reaches its frame element
+        // in the parent (bridge.js tells the driver, which passes it on)
+        // (the load event's time on the clock: run_tasks counts its limit from it)
+        page.eval("__mrt.documentLoaded(() => { __mrt.shared.loadedAt = __mrt.clockNow(); })", "driver");
+        return true;
+    }
+    false
+}
+
+/// How long a document that waits for its scripts keeps the driver waiting for the loop's first
+/// `wait`, which the driver takes as "the document is ready": page.navigate and runtime.open answer then,
+/// and the viewer shows the new page. The page's tasks run meanwhile.
+const READY_WITHIN: Duration = Duration::from_secs(2);
+
 #[allow(clippy::too_many_arguments)]
 fn run(html: String, encoding: String, url: String, content_type: Option<String>, global: GlobalOptions, echo: bool, timer_limit: u32, max_flushes: usize, render: bool, frame: Option<f64>, interactive: bool, checkpoints: Option<Checkpoints>) {
     let t0 = Instant::now();
@@ -961,6 +1009,8 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         },
         _ => Page::with_global(dom, &global),
     };
+    // whether the parser stopped at a script that is still loading
+    let mut parsing = false;
     if restore.is_none() {
         // (a page prepared for checkpoints gets its parser once its baseline is recorded: the census
         // refuses a page whose parser is active)
@@ -1024,24 +1074,12 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
             let src = std::fs::read_to_string(&path).expect("MRT_EVAL_BEFORE: cannot read the file");
             page.eval(&src, "eval-before");
         }
-        while page.parse_step() {
-            if interactive {
-                page.eval("__mrt.mirrorFlush(false)", "driver");
-            }
-        }
-        page.eval("__mrt.parsingDone()", "driver");
+        // (with live jobs, only in the interactive loop, the parser may stop at a script that is loading)
+        parsing = !parse_on(&mut page, interactive);
         steps.push(step("scripts_run"));
-        // (parsingDone set readyState "interactive" before the deferred scripts, as Firefox does)
-        // DOMContentLoaded, with the stylesheet links' events around it (bridge.js)
-        page.eval("__mrt.domContentLoaded()", "driver");
-        // readyState complete and load, now or once what the document started loading is done (bridge.js
-        // documentLoaded: Gecko's onload blockers); a frame runtime's load then reaches its frame element
-        // in the parent (bridge.js tells the driver, which passes it on)
-        // (the load event's time on the clock: run_tasks counts its limit from it)
-        page.eval("__mrt.documentLoaded(() => { __mrt.shared.loadedAt = __mrt.clockNow(); })", "driver");
     }
     let (timers, interactive_hibernations) = if interactive {
-        let (ran, log, idle) = run_interactive(&mut page, checkpoints.as_ref());
+        let (ran, log, idle) = run_interactive(&mut page, checkpoints.as_ref(), parsing);
         (ran, format!(",\"interactive_hibernations\":[{}],\"interactive_idle\":{idle}", log.join(",")))
     } else {
         (run_tasks(&mut page, timer_limit, frame.is_some(), checkpoints.as_ref()), String::new())

@@ -164,7 +164,7 @@ Every page tool takes `runtime_id`, `frame_id` (default `main`) and the frame's 
 | Tool | What it does |
 |---|---|
 | `runtime.list` | The open runtime (none or one): id, state, URL, PID, whether a viewer tab is attached; what became of the previous one |
-| `runtime.open` | Open an http(s) URL into the empty slot (`runtime_exists` otherwise); returns once the document is parsed and DOMContentLoaded ran, with its ids and the `viewer_url` a person can open |
+| `runtime.open` | Open an http(s) URL into the empty slot (`runtime_exists` otherwise); returns once the document is parsed and DOMContentLoaded ran, or after 2 s when a script it waits for is still loading, with its ids and the `viewer_url` a person can open |
 | `runtime.close` | Close the page and its frames; the endpoint and viewer URL stay |
 | `page.info` | URL, state, viewport, viewer state; each frame's id, document id, and last-read URL, title and Back/Forward availability; and `injected`, whether a script was sent into the page ([below](#whether-a-script-was-sent-into-the-page)). While a URL given to the launcher is still opening, the state is `starting` and the frame list may be empty: ask again until it is `ready` (`runtime.open` waits for this itself) |
 | `page.read` | The document as a person sees it: text, links, buttons, form fields and child frames in page order, without running any script of yours ([below](#reading-a-page)) |

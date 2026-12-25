@@ -217,7 +217,7 @@ unsafe extern "C" {
     fn mrt_js_checkpoint_fixture_members(js: *mut MrtJs) -> i32;
     fn mrt_js_parser_stopped();
     fn mrt_js_parser_script(script: u32);
-    fn mrt_js_parser_blocked_script();
+    fn mrt_js_parser_blocked_script() -> i32;
     fn mrt_js_gc(js: *mut MrtJs);
     fn mrt_js_idle_gc(js: *mut MrtJs) -> usize;
     fn mrt_js_shrink_gc(js: *mut MrtJs);
@@ -856,10 +856,19 @@ impl Page {
     /// loads) runs when the parser stops, before the script. A document.write of the script inserts
     /// its text at the parser's place and parses it then (native_nodes.h), up to an external script,
     /// which runs here once the script that wrote it has returned, before the parser goes on.
+    ///
+    /// With live fetch jobs a script that blocks the parser may still be loading when this returns true:
+    /// ask `parser_waits` before the next step, and call `run_awaited_script` once it no longer does.
     pub fn parse_step(&mut self) -> bool {
         let doc = mrt_style::mrt_dom::DOCUMENT;
-        unsafe { mrt_js_parser_blocked_script() };
-        let Some((mut parser, false)) = self.host.parsers.remove(&doc) else { return false };
+        if unsafe { mrt_js_parser_blocked_script() } != 0 && self.parser_waits() {
+            return true;
+        }
+        // (one a document.open made is the page's own, and stays)
+        if !matches!(self.host.parsers.get(&doc), Some((_, false))) {
+            return false;
+        }
+        let Some((mut parser, _)) = self.host.parsers.remove(&doc) else { return false };
         let mut notifier = host::ParserNotifier { host: &mut *self.host as *mut Host };
         let dom: *mut Dom = &mut self.host.dom;
         let script = parser.resume(unsafe { &mut *dom }, Some(&mut notifier));
@@ -874,6 +883,17 @@ impl Page {
             }
             None => false,
         }
+    }
+
+    /// Whether the load's parser waits for a script that is still loading (bridge.js's parserWait). The
+    /// page's tasks see its answer.
+    pub fn parser_waits(&mut self) -> bool {
+        self.eval_number("__mrt.parserWaits() ? 1 : 0", "driver") == 1.0
+    }
+
+    /// Run the script the load's parser waited for, if any, where the parser is.
+    pub fn run_awaited_script(&mut self) {
+        self.eval("__mrt.runAwaitedScript()", "driver");
     }
 
     pub fn dom(&self) -> &Dom {

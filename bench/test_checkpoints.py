@@ -452,7 +452,13 @@ class Driver(unittest.TestCase):
         self.pending_module("", """<script type=module>import {next} from "./graph.js"; value = next();</script>
           <script type=module>console.log("import " + value);</script>""")
 
-    def pending_module(self, script, html=""):
+    def test_pending_parsed_script(self):
+        """B560: the same for a classic script in the page's HTML, at which the parser waits; what comes after it
+        is parsed once it has loaded"""
+        self.pending_module("", """<script src=leaf.js></script><script>console.log("import " + value);</script>""",
+                            leaf="value = 42;", refusal="parser-active")
+
+    def pending_module(self, script, html="", leaf="export const base = 41;", refusal="in-flight network request"):
         held, asked = threading.Event(), threading.Event()
 
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -478,14 +484,14 @@ class Driver(unittest.TestCase):
           setInterval(() => console.log("tick " + ++n + " " + value), 100);
         </script>%s""" % (script, html))
         (self.root / "site" / "graph.js").write_text("import {base} from './leaf.js'; let count = base; export const next = () => ++count;")
-        (self.root / "site" / "leaf.js").write_text("export const base = 41;")
+        (self.root / "site" / "leaf.js").write_text(leaf)
         saved = self.root / "saved"
         save = {"CHECKPOINT_SAVE": str(saved), "CHECKPOINT_SAVE_AFTER": "2", "CHECKPOINT_EXIT": "1"}
         out, top, _ = self.drive("pending", RUN_SECONDS="5", **save)
         self.assertTrue(asked.is_set(), out[-3000:])
         result = [json.loads(l.split(" ", 1)[1]) for l in out.splitlines() if l.startswith("CHECKPOINT ")]
         self.assertEqual(len(result), 1, out[-3000:])
-        self.assertIn("in-flight network request", result[0].get("error", ""), result[0])
+        self.assertIn(refusal, result[0].get("error", ""), result[0])
         self.assertFalse(saved.exists())
         self.assertIn("tick 10 none", top)
         held.set()

@@ -12777,12 +12777,15 @@ extern "C" void mrt_js_parser_script(uint32_t aScript) {
 
 // The script that the text a parser-blocking script wrote stopped the page's load parser at: it runs now
 // that the writing script has returned (Gecko's pending parsing-blocking script), and so does the one
-// it stops the parser at in turn. No task runs during the page's parse, so its load is waited for.
-extern "C" void mrt_js_parser_blocked_script() {
+// it stops the parser at in turn. One that is still loading does not run: bridge.js then says that the
+// parser waits for it (parserWaits). Returns how many it handled.
+extern "C" int32_t mrt_js_parser_blocked_script() {
   MrtJs* js = tJs;
-  if (!js) return;
+  int32_t handled = 0;
+  if (!js) return handled;
   while (js->writeStates.count(1) && js->writeStates[1].blocked && mrt_dom_write_parser(js->host, 0, 1, "", 0, 0) == 1) {
     SlowScriptTask task(js);
+    handled++;
     const uint32_t script = js->writeStates[1].blocked;
     JS::RootedObject global(js->cx, *js->global);
     CallWindowHook(js->cx, global, "runBlockedScript", JS::HandleValueArray::empty());
@@ -12791,6 +12794,7 @@ extern "C" void mrt_js_parser_blocked_script() {
     MicrotaskCheckpoint(js);
     FlushRejections(js);
   }
+  return handled;
 }
 
 int mrt_js_eval(MrtJs* js, const char* src, size_t len, const char* filename) {

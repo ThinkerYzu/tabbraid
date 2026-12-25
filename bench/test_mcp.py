@@ -1612,6 +1612,192 @@ class Headless(Service):
                 await until([errors, "complete", True])
         self.run_async(flow())
 
+    PARSED_SCRIPTS = {
+        "first": "say('first ' + document.readyState + ' ' + !!document.getElementById('one'));"
+                 "document.write('<script src=/s/written.js><\\/script><p id=w></p>'); say('wrote ' + !!document.getElementById('w'));",
+        "written": "say('written ' + !!document.getElementById('w') + ' ' + !!document.getElementById('one'));",
+        "second": "say('second ' + !!document.getElementById('w') + ' ' + !!document.getElementById('one') + ' ' + !!document.getElementById('two'));",
+        "deferred": "say('deferred ' + document.readyState);",
+        "quick": "say('quick');",
+        "async": "say('async');",
+        "module": "say('module');",
+        "wrong": "say('wrong src');",
+    }
+    PARSED_SCRIPT_SAY = """<!doctype html><title>parsed scripts</title><script>
+            const log = window.log = [];
+            onmessage = e => log.push(e.data);
+            const say = parent === window ? m => log.push(m) : m => parent.postMessage(location.search.slice(1) + ' ' + m, '*');</script>"""
+    PARSED_SCRIPT_START = PARSED_SCRIPT_SAY + """<script>
+            document.addEventListener('DOMContentLoaded', () => say('content loaded'));
+            addEventListener('load', () => say('load'));
+            </script>"""
+    PARSED_SCRIPT_PAGES = {
+        # (each held script has a file of its own; `moved`, which a script moves and changes, still runs once)
+        "/page": PARSED_SCRIPT_START + """<script>
+            setTimeout(() => { say('timer ' + document.readyState + ' ' + !!document.getElementById('one'));
+              moved.src = '/s/wrong.js'; document.head.append(moved); }, 100);
+            const opened = indexedDB.open('probe', 1);
+            opened.onupgradeneeded = () => opened.result.createObjectStore('s');
+            opened.onsuccess = () => { opened.result.transaction('s').objectStore('s').get('x').onsuccess = () => say('idb'); };
+            </script>
+            <script async src=/s/async.js onload="say('async loaded')"></script>
+            <script src=/s/first.js id=moved onload="say('first loaded')"></script><p id=one></p>
+            <script src=/s/second.js></script><p id=two></p>
+            <script>say('inline');</script>
+            <script defer src=/s/deferred.js onload="say('deferred loaded')"></script>
+            <script type=module src=/s/module.js></script>
+            <script defer src=/s/quick.js></script>
+            <script src=/s/missing.js onerror="say('missing failed')"></script>
+            <script>say('end');</script>""",
+        "/frames": PARSED_SCRIPT_START + """<iframe src=/frame?same onload="say('same loaded')"></iframe>
+            <iframe src=http://b.test.localhost:PORT/frame?cross onload="say('cross loaded')"></iframe><script>say('end');</script>""",
+        "/frame": PARSED_SCRIPT_START + """<script>setTimeout(() => say('timer'), 100);</script>
+            <script async src=/s/async.js></script><script src=/s/second.js></script><script>say('inline');</script>
+            <script defer src=/s/deferred.js></script><script defer src=/s/quick.js></script>""",
+        # a script opens the document while its parser (or, in the second, the end of its parse) waits
+        "/opens": PARSED_SCRIPT_START + """<iframe src=/open?same onload="say('same loaded')"></iframe>
+            <iframe src=http://b.test.localhost:PORT/open?cross onload="say('cross loaded')"></iframe><script>say('end');</script>""",
+        "/opens-deferred": PARSED_SCRIPT_START + """<iframe src=/open-deferred?same onload="say('same loaded')"></iframe>
+            <script>say('end');</script>""",
+        # (no listeners of its own: document.open does not remove them here, B342)
+        "/open": PARSED_SCRIPT_SAY + """<script>OPEN</script><script defer src=/s/quick.js></script><script src=/s/second.js></script>
+            <script>say('never');</script>""",
+        "/open-deferred": PARSED_SCRIPT_SAY + """<script>OPEN</script><script defer src=/s/deferred.js></script><script defer src=/s/quick.js></script>""",
+    }
+    PARSED_SCRIPT_OPEN = """setTimeout(() => { document.open(); document.write("<script>say('written'); addEventListener('load', () => say('written load'));"
+              + "document.addEventListener('DOMContentLoaded', () => say('written content'));<\\/script><p>w</p>"); document.close(); }, 300);"""
+
+    def held_site(self, pages, scripts, held):
+        """A server of `pages` and the scripts `/s/NAME.js`; those in `held` (name: event) answer once theirs
+        is set. Returns its port and the paths of the scripts asked for."""
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.removeprefix("/s/").partition(".")[0]
+                page = pages.get(self.path.partition("?")[0])
+                text = scripts.get(name) if page is None else page.replace("OPEN", Headless.PARSED_SCRIPT_OPEN).replace("PORT", str(self.server.server_port))
+                if page is None:
+                    asked.append(self.path)
+                    if name in held:
+                        held[name].wait(150)
+                try:
+                    self.send_response(404 if text is None else 200)
+                    self.send_header("Content-Type", "text/javascript" if page is None else "text/html")
+                    self.send_header("Content-Length", str(len(text or "")))
+                    self.end_headers()
+                    self.wfile.write((text or "").encode())
+                except OSError:
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        for event in held.values():
+            self.addCleanup(event.set)
+        return site.server_port, asked
+
+    def parsed_scripts(self, path, held, steps, beat=0):
+        """Open `path` with the scripts `held` held back, then for each of `steps` release scripts (or
+        none) and wait for what the page and its frames say: {who: [messages in order]}"""
+        self.maxDiff = None
+        held = {name: threading.Event() for name in held}
+        port, asked = self.held_site(self.PARSED_SCRIPT_PAGES, self.PARSED_SCRIPTS, held)
+        self.start(f"http://a.localhost:{port}{path}")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid))["main"]["document_id"]
+                want = {}
+
+                async def said():
+                    out = {}
+                    for message in await self.value_of(client, rid, doc, "() => log"):
+                        who, _, what = message.partition(" ")
+                        frame = who in ("same", "cross") and what != "loaded"
+                        out.setdefault(who if frame else "page", []).append(what if frame else message)
+                    # (either order: what comes from different processes, a timer and the database, and an
+                    # async script held back until the parser goes on and the inline script it goes on to)
+                    for list_ in out.values():
+                        for one, other in (("timer loading false", "idb"), ("cross loaded", "same loaded"), ("inline", "async")):
+                            if one in list_ and other in list_ and abs(list_.index(one) - list_.index(other)) == 1:
+                                at = sorted((list_.index(one), list_.index(other)))
+                                list_[at[0]], list_[at[1]] = one, other
+                    return out
+
+                for i, (release, more) in enumerate(steps):
+                    for name in release:
+                        held[name].set()
+                    released = time.monotonic()
+                    for who, messages in more.items():
+                        want.setdefault(who, []).extend(messages)
+                    end = time.monotonic() + 20
+                    while (now := await said()) != want and time.monotonic() < end:
+                        await asyncio.sleep(0.1)
+                    self.assertEqual(now, want, f"after {release}")
+                    if release == ("async",):
+                        # (a parser that waits holds it back for 2.5 s)
+                        self.assertGreater(time.monotonic() - released, 2)
+                    if i == 0 and beat:
+                        # (longer than the 5 s after which the page's own waits give up)
+                        await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
+                            window.beat = setInterval(() => { gap = Math.max(gap, Date.now() - last); last = Date.now(); }, 50); }""")
+                        await asyncio.sleep(beat)
+                        self.assertLess(await self.value_of(client, rid, doc, "() => { clearInterval(beat); return gap; }"), 1000)
+                await asyncio.sleep(0.5)
+                self.assertEqual(await said(), want)
+        self.run_async(flow())
+        return asked
+
+    # (the orders below are Firefox's for the same pages and the same releases)
+    def test_slow_parsed_scripts_do_not_hold_the_page(self):
+        """B560: while classic scripts in the page's HTML are fetched, its timers and IndexedDB run; the parser
+        waits at a plain one, which holds an async one back for 2.5 s; the deferred ones run after the parse"""
+        asked = self.parsed_scripts("/page", ("async", "first", "written", "second", "deferred"), [
+            ((), {"page": ["timer loading false", "idb"]}),
+            (("async",), {"page": ["async", "async loaded"]}),
+            (("second",), {}),
+            (("first",), {"page": ["first loading false", "wrote false", "first loaded"]}),
+            (("written",), {"page": ["written false false", "second true true false", "inline", "missing failed", "end"]}),
+            (("deferred",), {"page": ["deferred interactive", "deferred loaded", "module", "quick", "content loaded", "load"]}),
+        ], beat=6)
+        for name, count in {"async": 1, "first": 1, "written": 1, "second": 1, "deferred": 1, "quick": 1, "missing": 1, "wrong": 0}.items():
+            self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
+
+    def test_slow_parsed_scripts_in_frames(self):
+        """B560: the same in a frame of the page's origin and in one of another site"""
+        frame = lambda *messages: {"same": list(messages), "cross": list(messages)}
+        self.parsed_scripts("/frames", ("async", "second", "deferred"), [
+            ((), dict(frame("timer"), page=["end", "content loaded"])),
+            (("async", "second"), frame("second false false false", "inline", "async")),
+            (("deferred",), dict(frame("deferred interactive", "quick", "content loaded", "load"),
+                                 page=["cross loaded", "same loaded", "load"])),
+        ])
+
+    def test_document_opened_while_a_parsed_script_loads(self):
+        """B560: document.open while the parser waits for a script: the script and the rest of the document are
+        dropped, and the written document's load is the frame's. (Firefox fires DOMContentLoaded twice, for the
+        load that was stopped and for the written document: B342)"""
+        written = ["written", "written content", "written load"]
+        self.parsed_scripts("/opens", ("second",), [
+            ((), {"page": ["end", "content loaded", "cross loaded", "same loaded", "load"], "same": written, "cross": written}),
+            (("second",), {}),
+        ])
+
+    def test_document_opened_while_a_deferred_script_loads(self):
+        """B560: the same while the end of the parse waits: only the script that is still loading is dropped.
+        (Firefox never fires the load events after that; here they come)"""
+        self.parsed_scripts("/opens-deferred", ("deferred",), [
+            ((), {"page": ["end", "content loaded", "same loaded", "load"], "same": ["written", "quick", "written content", "written load"]}),
+            (("deferred",), {}),
+        ])
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")
