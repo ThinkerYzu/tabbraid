@@ -713,8 +713,13 @@
     get search() { return pageURL.search; },
     set search(v) { navigateToPart("search", v); },
     get hash() { return pageURL.hash; },
-    // (Location::SetHash: a fragment navigation, also to the same fragment)
-    set hash(h) { h = String(h); navigateTo(pageURL.href.replace(/#.*$/s, "") + "#" + (h.startsWith("#") ? h.slice(1) : h), { location: true }); },
+    // (Location::SetHash: a fragment navigation. Setting the fragment the URL has, or none where it has
+    // none, does nothing, for pages that set it as they scroll)
+    set hash(h) {
+      h = String(h);
+      const href = pageURL.href.replace(/#.*$/s, "") + "#" + (h.startsWith("#") ? h.slice(1) : h);
+      if (parseURL(href).hash !== pageURL.hash) navigateTo(href, { location: true });
+    },
     assign: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { location: true }), "assign", 1),
     replace: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { replace: true }), "replace", 1),
     reload() { navigateTo(pageURL.href, { replace: true, reload: true }); },
@@ -11681,10 +11686,15 @@
   function scrollInitialFragment() {
     if (!initialFragmentScrolled && rootScroll.seq === 0) initialFragmentScrolled = scrollToFragment(pageURL);
   }
-  // The fragment navigation: history and URL update synchronously, followed by the target scroll
-  // and, when the fragment changed, hashchange in a task. Repeated links still scroll.
+  // Navigate within the document, to a URL that differs at most in its fragment.
+  //
+  // All but hashchange happens before this returns, so inside the page's call or click: the history
+  // entry and the URL, the scroll, then popstate with the new entry's state, null. popstate also
+  // fires when the fragment is the current one. hashchange fires in a task, only when the fragment's
+  // text changed ("" and "#" are the same), and is queued first: a popstate listener may navigate
+  // again, and its hashchange comes second (nsDocShell::HandleSameDocumentNavigation; GAPS B582).
   function navigateFragment(url, replace) {
-    const entries = historyEntries(), old = pageURL.href;
+    const entries = historyEntries(), old = pageURL;
     const entry = { url: url.href, state: null, rewritten: rewrittenEntry(entries[historyState.index]) };
     saveHistoryScroll();
     if (replace) entries[historyState.index] = entry;
@@ -11695,9 +11705,11 @@
     historyState.made = null;
     setPageURL(url);
     scrollToFragment(url);
-    if (old !== url.href) {
-      global.__mrt.queueTask(eventTask(global, "hashchange", { oldURL: old, newURL: url.href }, "HashChangeEvent"));
+    if (old.hash !== url.hash) {
+      global.__mrt.queueTask(eventTask(global, "hashchange", { oldURL: old.href, newURL: url.href }, "HashChangeEvent"));
     }
+    // (not made with the window's PopStateEvent, which a page may have replaced: it would throw here)
+    global.dispatchEvent(trustEvent(events.create("PopStateEvent", "popstate", { state: null })));
   }
   // The page's sessionStorage, as the driver keeps it for the tab's next document: [[key, value]...]
   const sessionItems = () => __mrtSessionStorage(pageURL.origin, "names").map(k => [k, __mrtSessionStorage(pageURL.origin, "getItem", k)]);

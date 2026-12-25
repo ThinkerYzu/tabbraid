@@ -1,0 +1,3 @@
+{
+  "about": "popstate and hashchange of fragment navigations: their order with the scroll and the call's return, the state, and when neither fires (B582)"
+}

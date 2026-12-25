@@ -1,0 +1,106 @@
+<!doctype html>
+<!-- The events of a fragment navigation against release Firefox (B582, task 8a021386): popstate with
+     a null state, its order with the scroll, hashchange and the return of the call that navigated,
+     for each way to navigate, and the navigations that fire neither. The case ends at the URL it was
+     loaded at, as history.html does. -->
+<html><head><title>fragment-popstate</title><meta charset="utf-8">
+<style>body { margin: 0; height: 6000px; } .at { position: absolute; left: 0; height: 20px; }</style></head>
+<body>
+<div class="at" id="a" style="top:1000px">a</div>
+<div class="at" id="b" style="top:2000px">b</div>
+<a id="link-a" href="#a">to a</a> <a id="link-b" href="#b"><span id="in-link">to b</span></a> <a id="link-empty" href="#">to the top</a>
+<script>
+  window.__log = [];
+  const log = (...a) => window.__log.push(a.join(" "));
+  const tail = u => String(u).replace(/^.*\//, "");
+  const watch = (win, name) => {
+    win.addEventListener("popstate", e => log(" ", name + "popstate", e.constructor.name, "state", JSON.stringify(e.state), "history.state", JSON.stringify(win.history.state),
+      "at", tail(win.location.href), "y", win.scrollY, "trusted", e.isTrusted, "bubbles", e.bubbles, "cancelable", e.cancelable, "on window", e.target === win));
+    win.addEventListener("hashchange", e => log(" ", name + "hashchange", tail(e.oldURL), ">", tail(e.newURL), "y", win.scrollY));
+  };
+  watch(window, "");
+  // while the page is parsed
+  log("parsing");
+  location.hash = "a";
+  log("  returned", tail(location.href));
+
+  const settle = () => new Promise(resolve => setTimeout(resolve, 60));
+  const step = async (what, act) => {
+    log(what);
+    Promise.resolve().then(() => log("  microtask"));
+    setTimeout(() => log("  timer"), 30);
+    act();
+    log("  returned", tail(location.href), "state", JSON.stringify(history.state), "y", scrollY);
+    await settle();
+  };
+  const $ = id => document.getElementById(id);
+
+  addEventListener("load", () => setTimeout(async () => {
+    await step("hash = b", () => { location.hash = "b"; });
+    await step("hash = b again", () => { location.hash = "b"; });
+    scrollTo(0, 300);
+    await step("hash = b again, scrolled away", () => { location.hash = "#b"; });
+    await step("link to b again, scrolled away", () => { scrollTo(0, 300); $("link-b").click(); });
+    await step("href = #a", () => { location.href = "#a"; });
+    await step("assign(#b)", () => location.assign("#b"));
+    await step("replace(#a)", () => location.replace("#a"));
+    await step("replace(#a) again", () => location.replace("#a"));
+    await step("link to b", () => $("link-b").click());
+    await step("link to b again", () => $("link-b").click());
+    await step("dispatched click in the link to a", () => $("link-a").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+    await step("a missing target", () => { location.hash = "none"; });
+    await step("link to an empty fragment", () => $("link-empty").click());
+    await step("link to an empty fragment again", () => $("link-empty").click());
+
+    // from no fragment to an empty one: another URL, the same fragment
+    history.replaceState(null, "", "fragment-popstate.html");
+    await step("no fragment to an empty one", () => $("link-empty").click());
+    history.replaceState(null, "", "fragment-popstate.html");
+    await step("hash = '' without a fragment", () => { location.hash = ""; });
+
+    await step("hash = a", () => { location.hash = "a"; });
+    await step("hash = '' with a fragment", () => { location.hash = ""; });
+    await step("hash = '' at an empty fragment", () => { location.hash = ""; });
+
+    // the state of the entry left, and of the one it is replaced by
+    history.replaceState({ kept: 1 }, "");
+    await step("hash = a, from an entry with a state", () => { location.hash = "a"; });
+    await step("back", () => history.back());
+    await step("forward", () => history.forward());
+    history.replaceState({ kept: 2 }, "");
+    await step("the current fragment, at an entry with a state", () => { location.hash = "a"; });
+    history.pushState({ kept: 3 }, "", "#b");
+    await step("the current fragment's link, at an entry with a state", () => $("link-b").click());
+
+    // a listener that navigates, one that throws, and the handler property
+    addEventListener("popstate", () => { log("  navigates on"); location.hash = "b"; log("  navigated on"); }, { once: true });
+    await step("a listener navigates", () => { location.hash = "a"; });
+    addEventListener("popstate", () => { throw new Error("from popstate"); }, { once: true });
+    addEventListener("error", e => { log("  error", e.message); e.preventDefault(); }, { once: true });
+    await step("a listener throws", () => { location.hash = "a"; });
+    window.onpopstate = e => log("  onpopstate", e.state === null);
+    await step("onpopstate", () => { location.hash = "b"; });
+    window.onpopstate = null;
+    await step("two at once", () => { location.hash = "a"; location.hash = "b"; });
+
+    // a page that replaced the interface
+    const { PopStateEvent } = window;
+    window.PopStateEvent = function () { throw new Error("the page's PopStateEvent"); };
+    await step("PopStateEvent replaced", () => { location.hash = "a"; });
+    window.PopStateEvent = PopStateEvent;
+
+    // a frame's window
+    const f = document.createElement("iframe");
+    f.srcdoc = "<a id=l href='about:srcdoc#y'>y</a>";
+    await new Promise(resolve => { f.onload = resolve; document.body.appendChild(f); });
+    const w = f.contentWindow;
+    watch(w, "frame's ");
+    await step("frame's hash", () => { w.location.hash = "x"; });
+    await step("frame's hash again", () => { w.location.hash = "x"; });
+    await step("frame's link", () => w.document.getElementById("l").click());
+    f.remove();
+    history.replaceState(null, "", "fragment-popstate.html");
+    log("end", tail(location.href));
+  }, 0));
+</script>
+</body></html>
