@@ -54,6 +54,8 @@ fn seed(store: &Store, origin: &str, first_party: bool) -> Result<(), String> {
                     let source =
                         Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)
                             .map_err(|e| e.to_string())?;
+                    // (a copy to throw away: no sync while the stores are locked)
+                    source.execute_batch("PRAGMA synchronous=OFF").map_err(|e| e.to_string())?;
                     let mut stmt = source.prepare("SELECT type, permission, CASE WHEN expireType=1 THEN expireTime ELSE 0 END FROM moz_perms WHERE origin=?1 AND expireType IN (0,1) AND permission IN (1,2,3)").map_err(|e| e.to_string())?;
                     stmt.query_map([origin], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .map_err(|e| e.to_string())?

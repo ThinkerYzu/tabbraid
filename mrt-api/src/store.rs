@@ -121,9 +121,11 @@ impl Store {
         // two process sets share the files while an HTTP viewer navigates (the old document's and
         // the new one's): a write waits for the other's instead of failing
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| format!("mrt-api: store {path:?}: {e}"))?;
-        // the stores outlive the bridge, not a crash of the machine: no fsync per write
+        // the stores outlive the bridge, not a crash of the machine: no fsync per write. Set before
+        // the change to WAL, which syncs a new file four times otherwise: the caller holds the lock of
+        // every partition, so on a busy disk the page's document.cookie waited seconds (task b1aa9)
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
+            "PRAGMA synchronous=OFF; PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS cookies (
                bucket INTEGER NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, host TEXT NOT NULL,
                path TEXT NOT NULL, expiry INTEGER NOT NULL, last_accessed INTEGER NOT NULL,
@@ -194,6 +196,7 @@ impl Store {
         let _ = std::fs::copy(profile.join("cookies.sqlite-wal"), tmp.with_extension("sqlite-wal"));
         let rows = (|| -> rusqlite::Result<Vec<SeedRow>> {
             let db = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.execute_batch("PRAGMA synchronous=OFF")?; // (a copy to throw away)
             let mut st = db.prepare(
                 "SELECT originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure,
                         isHttpOnly, sameSite, schemeMap, isPartitionedAttributeSet FROM moz_cookies",
@@ -355,4 +358,52 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static SYNCS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    // The test binary's own fsync and fdatasync, which SQLite then calls: they count and sync nothing
+    #[unsafe(no_mangle)]
+    extern "C" fn fsync(_fd: i32) -> i32 {
+        SYNCS.set(SYNCS.get() + 1);
+        0
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn fdatasync(fd: i32) -> i32 {
+        fsync(fd)
+    }
+
+    #[test]
+    fn a_new_store_syncs_nothing_to_disk() {
+        // (task b1aa9) every partition's calls wait while a store is made
+        let dir = std::env::temp_dir().join(format!("mrt-store-sync-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // the counter sees SQLite's syncs
+        Connection::open(dir.join("control.sqlite")).unwrap().execute_batch("CREATE TABLE t (a)").unwrap();
+        assert!(SYNCS.replace(0) > 0);
+        // a profile whose cookies are still in its WAL, as a running Firefox has them
+        let profile = dir.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let cookies = Connection::open(profile.join("cookies.sqlite")).unwrap();
+        cookies.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE moz_cookies (originAttributes TEXT, name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER,
+               lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER,
+               schemeMap INTEGER, isPartitionedAttributeSet INTEGER);
+             INSERT INTO moz_cookies VALUES ('','a','1','a.test','/',99999999999999,1,1,1,0,0,2,0);").unwrap();
+        SYNCS.set(0);
+        let store = Store::open(&dir.join("store"), "https://a.test", "https://a.test", false, Some(&profile)).unwrap();
+        let seeded: i64 = store.conn.query_row("SELECT count(*) FROM cookies", [], |r| r.get(0)).unwrap();
+        let mode: String = store.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!((seeded, mode.as_str(), SYNCS.get()), (1, "wal", 0));
+        drop((store, cookies));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

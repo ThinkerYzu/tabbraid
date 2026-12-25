@@ -65,6 +65,8 @@ fn read_database(path: &Path) -> Result<Value, String> {
     let _ = std::fs::copy(wal(path), wal(&tmp));
     let result = (|| {
         let db = Connection::open(&tmp).map_err(|e| e.to_string())?;
+        // (a copy to throw away: no sync while the stores are locked)
+        db.execute_batch("PRAGMA synchronous=OFF").map_err(|e| e.to_string())?;
         read_tables(&db, &path.with_extension("files"))
     })();
     for p in [tmp.clone(), wal(&tmp), PathBuf::from(format!("{}-shm", tmp.display()))] {
