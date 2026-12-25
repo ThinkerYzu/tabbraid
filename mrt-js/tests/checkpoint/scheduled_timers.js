@@ -13,6 +13,8 @@
     if (loads !== "200:text/plain:hello blob!|200:text/x-only:only in the table|0:null:|0:null:") {
       throw Error("scheduled fixture: blob URL loads " + loads);
     }
+    const files = s.files.join("|");
+    if (files !== "File:a.txt:1234567:text/plain:11|Blob:undefined:undefined:text/x-only:17") throw Error("scheduled fixture: blob URL files " + files);
   }
   // (task 30f05) the module script inserted at the save ran once, after the restore
   const modules = s.log.filter(entry => /^module:/.test(entry)).join(",");

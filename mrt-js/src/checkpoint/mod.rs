@@ -64,7 +64,7 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 36;
+pub const FORMAT_VERSION: u64 = 37;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 45;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -5116,11 +5116,15 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         item[2].as_u64().filter(|&f| f <= 7).ok_or_else(invalid)?;
     }
 
-    // The window's blob: URLs (task e39c6): [url, bytes, type, origin], each URL once.
+    // The window's blob: URLs (task e39c6): [url, bytes, type, origin], each URL once, a File's with its
+    // name and lastModified (task b34d8).
     let urls = graph["blobURLs"].as_array().filter(|u| u.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut seen = HashSet::new();
     for entry in urls {
-        let e = entry.as_array().filter(|e| e.len() == 4).ok_or_else(invalid)?;
+        let e = entry.as_array().filter(|e| e.len() == 4 || e.len() == 6).ok_or_else(invalid)?;
+        if e.len() == 6 && !(e[4].as_str().is_some_and(|n| n.len() <= MAX_NAME_BYTES * 3) && e[5].is_number()) {
+            return Err(invalid());
+        }
         let url = e[0].as_str().filter(|u| u.starts_with("blob:") && u.len() <= MAX_STRING_BYTES && seen.insert(*u)).ok_or_else(invalid)?;
         let _ = url;
         let bytes = e[1].as_array().filter(|b| b.len() <= MAX_BUFFER_BYTES).ok_or_else(invalid)?;

@@ -3811,12 +3811,14 @@
     if (customElements.elements.length > limits.entries || customElements.keyed.length > limits.entries) throw new Error("too many entries");
     // The window's live blob: URLs (task e39c6): the process table's entries this window made.
     const blobURLs = Array.from(blobURLState(), entry => {
-      const [url, bytes, type, origin] = Array.from(entry);
+      // (a File's name and lastModified, none for a Blob)
+      const [url, bytes, type, origin, ...file] = Array.from(entry);
       const view = Array.from(bytes);
-      if (view.length > limits.buffer || url.length > limits.string || type.length > limits.name || origin.length > limits.name) {
+      if (view.length > limits.buffer || url.length > limits.string || type.length > limits.name || origin.length > limits.name ||
+          (file.length && file[0].length > limits.name)) {
         throw new Error("blob URL too large");
       }
-      return [url, view, type, origin];
+      return [url, view, type, origin, ...file];
     });
     if (blobURLs.length > limits.entries) throw new Error("too many entries");
     // The mutation observers the runtime holds (they observe a node), which the page may not reach.

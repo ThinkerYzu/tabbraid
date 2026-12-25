@@ -10057,14 +10057,18 @@ static bool IsWorkerGlobalObject(JSObject* obj) {
 // The process's blob: URLs (Gecko's BlobURLProtocolHandler gDataTable): one table for the page's and
 // the workers' threads, behind a mutex, as Gecko's sMutex. An entry keeps a copy of the Blob's bytes
 // (Gecko keeps a reference to its BlobImpl; here a Blob's bytes live in one thread's JS heap), its
-// type, the origin that made it and, for a worker's URL, the worker's tag, so the worker's end revokes
-// it (WorkerGlobalScope::UnregisterHostObjectURI). A revoked entry is found only by a load that
+// type, a File's name and lastModified, the origin that made it and, for a worker's URL, the worker's
+// tag, so the worker's end revokes it (WorkerGlobalScope::UnregisterHostObjectURI). A revoked entry is found only by a load that
 // parsed the URL before the revoke (GetDataEntry's aAlsoIfRevoked), for RELEASING_TIMER (5 s) on the
 // virtual clock; then it is dropped, at the table's next change.
 struct BlobURLEntry {
   std::vector<uint8_t> bytes;
   std::string type, origin, owner;
   double revokedAt = -1;
+  // a File's (BlobImpl::IsFile)
+  bool isFile = false;
+  std::string name;
+  double lastModified = 0;
 };
 static std::mutex sBlobURLMutex;
 static std::unordered_map<std::string, BlobURLEntry> sBlobURLs;
@@ -10083,9 +10087,11 @@ static void ReleaseRevokedBlobURLs(double now) {
 
 // __mrtBlobURL(op, ...): bridge.js's URL.createObjectURL and revokeObjectURL, and the loads of blob:
 // URLs (fetch, XHR, worker scripts, importScripts, modules):
-//   0 (url, bytes, type, origin, owner, now): add an entry (AddDataEntry); `bytes` a Uint8Array
+//   0 (url, bytes, type, origin, owner, now, name, lastModified): add an entry (AddDataEntry); `bytes` a
+//     Uint8Array, `name` a File's, undefined for a Blob
 //   1 (url, origin, now): revoke it, when `origin` made it (RemoveDataEntry); whether it did
-//   2 (url, origin, alsoIfRevoked, now): [bytes, type] for a load from `origin`, or null (GetDataEntry)
+//   2 (url, origin, alsoIfRevoked, now): [bytes, type] for a load from `origin`, with a File's name and
+//     lastModified after them, or null (GetDataEntry)
 //   3 (url): whether it is there and not revoked (CreateNewURI's revoked flag, taken when parsed)
 //   4 (owner, now): revoke every entry of a worker that ended
 //   5 (): the bytes the table holds
@@ -10100,6 +10106,9 @@ NATIVE(Global_mrtBlobURL) {
       std::string type, origin, owner;
       if (!ArgUTF8(cx, args.get(3), type) || !ArgUTF8(cx, args.get(4), origin) || !ArgUTF8(cx, args.get(5), owner)) return false;
       BlobURLEntry entry{{}, type, origin, owner};
+      entry.isFile = args.get(7).isString();
+      if (entry.isFile && !ArgUTF8(cx, args.get(7), entry.name)) return false;
+      entry.lastModified = number(8);
       {
         JS::AutoCheckCannotGC nogc;
         JSObject* array = JS::Uint8Array::unwrap(args.get(2).isObject() ? &args.get(2).toObject() : nullptr).asObject();
@@ -10137,7 +10146,9 @@ NATIVE(Global_mrtBlobURL) {
       bool alsoIfRevoked = JS::ToBoolean(args.get(3));
       double now = number(4);
       std::vector<uint8_t> bytes;
-      std::string type;
+      std::string type, name;
+      bool isFile;
+      double lastModified;
       {
         std::lock_guard<std::mutex> lock(sBlobURLMutex);
         auto it = sBlobURLs.find(BlobURLKey(url));
@@ -10149,6 +10160,9 @@ NATIVE(Global_mrtBlobURL) {
         }
         bytes = it->second.bytes;
         type = it->second.type;
+        isFile = it->second.isFile;
+        name = it->second.name;
+        lastModified = it->second.lastModified;
       }
       JS::RootedObject array(cx, JS::Uint8Array::create(cx, bytes.size()).asObject());
       if (!array) return false;
@@ -10158,10 +10172,11 @@ NATIVE(Global_mrtBlobURL) {
         uint8_t* data = JS_GetUint8ArrayData(array, &shared, nogc);
         if (!bytes.empty()) memcpy(data, bytes.data(), bytes.size());
       }
-      JS::RootedValueArray<2> pair(cx);
-      pair[0].setObject(*array);
-      if (!NewString(cx, type.data(), type.size(), pair[1])) return false;
-      JSObject* result = JS::NewArrayObject(cx, pair);
+      JS::RootedValueArray<4> entry(cx);
+      entry[0].setObject(*array);
+      if (!NewString(cx, type.data(), type.size(), entry[1]) || !NewString(cx, name.data(), name.size(), entry[2])) return false;
+      entry[3].setNumber(lastModified);
+      JSObject* result = JS::NewArrayObject(cx, JS::HandleValueArray::subarray(entry, 0, isFile ? 4 : 2));
       if (!result) return false;
       args.rval().setObject(*result);
       return true;

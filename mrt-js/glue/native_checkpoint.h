@@ -999,11 +999,12 @@ static bool DebuggerGlobal_checkpointWindows(JSContext* cx, unsigned argc, JS::V
 // ---- blob: URLs (task e39c6) ----
 //
 // The process's blob: URL table holds a copy of each Blob's bytes. The page window's entries (owner
-// "": no worker's) that are not revoked are saved with their URL, bytes, type and origin; a revoked
+// "": no worker's) that are not revoked are saved with their URL, bytes, type and origin, and a File's
+// name and lastModified (task b34d8); a revoked
 // one, findable for 5 s only by a load that parsed the URL before, is dropped.
 
 // blobURLState() in the debugger global: [[url, bytes (a Uint8Array), type, origin]...] of the window's
-// live entries, by URL. Reads only.
+// live entries, by URL, a File's with its name and lastModified too. Reads only.
 static bool DebuggerGlobal_blobURLState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   std::vector<std::pair<std::string, BlobURLEntry>> entries;
@@ -1016,7 +1017,7 @@ static bool DebuggerGlobal_blobURLState(JSContext* cx, unsigned argc, JS::Value*
   std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a.first < b.first; });
   JS::RootedValueVector list(cx);
   for (auto& [url, entry] : entries) {
-    JS::RootedValueArray<4> item(cx);
+    JS::RootedValueArray<6> item(cx);
     JS::RootedObject bytes(cx, JS_NewUint8Array(cx, entry.bytes.size()));
     if (!bytes) return false;
     {
@@ -1029,10 +1030,12 @@ static bool DebuggerGlobal_blobURLState(JSContext* cx, unsigned argc, JS::Value*
     }
     item[1].setObject(*bytes);
     if (!NewString(cx, url.data(), url.size(), item[0]) || !NewString(cx, entry.type.data(), entry.type.size(), item[2]) ||
-        !NewString(cx, entry.origin.data(), entry.origin.size(), item[3])) {
+        !NewString(cx, entry.origin.data(), entry.origin.size(), item[3]) ||
+        !NewString(cx, entry.name.data(), entry.name.size(), item[4])) {
       return false;
     }
-    JSObject* array = JS::NewArrayObject(cx, item);
+    item[5].setNumber(entry.lastModified);
+    JSObject* array = JS::NewArrayObject(cx, JS::HandleValueArray::subarray(item, 0, entry.isFile ? 6 : 4));
     if (!array || !list.append(JS::ObjectValue(*array))) return false;
   }
   JSObject* array = JS::NewArrayObject(cx, list);
@@ -2659,8 +2662,9 @@ static bool CheckpointNatives_keyedElement(JSContext* cx, unsigned argc, JS::Val
   return true;
 }
 
-// blobURL(url, bytes, type, origin): a live entry of the window's in the process's blob: URL table
-// (a "blob:" URL of `origin`, without a fragment; bytes an array of byte values).
+// blobURL(url, bytes, type, origin, name, lastModified): a live entry of the window's in the process's
+// blob: URL table (a "blob:" URL of `origin`, without a fragment; bytes an array of byte values; the last
+// two a File's, undefined for a Blob).
 static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   args.rval().setUndefined();
@@ -2674,6 +2678,11 @@ static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* v
   uint32_t length;
   if (!JS::GetArrayLength(cx, array, &length)) return false;
   BlobURLEntry entry{{}, type, origin, ""};
+  if (!args.get(4).isUndefined()) {
+    if (!args[4].isString() || !args.get(5).isNumber() || !ArgUTF8(cx, args[4], entry.name)) return CheckpointFail(cx, "blob URL file");
+    entry.isFile = true;
+    entry.lastModified = args[5].toNumber();
+  }
   entry.bytes.reserve(length);
   JS::RootedValue v(cx);
   for (uint32_t i = 0; i < length; i++) {

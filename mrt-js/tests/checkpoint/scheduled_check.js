@@ -95,6 +95,11 @@
         return xhr.status + ":" + xhr.getResponseHeader("content-type") + ":" + xhr.responseText;
       };
       s.loads = [load(s.url), load(s.urlOnly), load(s.revoked)];
+      // (task b34d8) the File itself, with its name and date; a Blob is none
+      s.files = [];
+      for (const url of [s.url, s.urlOnly]) {
+        fetch(url).then(r => r.blob()).then(b => s.files.push(`${b.constructor.name}:${b.name}:${b.lastModified}:${b.type}:${b.size}`));
+      }
       URL.revokeObjectURL(s.url);
       s.loads.push(load(s.url));
     }

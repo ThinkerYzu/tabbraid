@@ -1197,7 +1197,7 @@
     if (entry.port && entry.port[3] && !entry.port[4]) realmOf(entry).__mrt.resumePort(cells[id]);
   });
   // The window's blob: URLs (task e39c6), in the process's table.
-  for (const [url, bytes, type, origin] of graph.blobURLs) natives.blobURL(url, bytes, type, origin);
+  for (const [url, bytes, type, origin, name, lastModified] of graph.blobURLs) natives.blobURL(url, bytes, type, origin, name, lastModified);
   // The tab's sessionStorage (task 0f662).
   for (const [origin, items] of graph.session) natives.sessionStorage(origin, items);
   // Recover external services after the page's objects and listeners exist. Keys are checked

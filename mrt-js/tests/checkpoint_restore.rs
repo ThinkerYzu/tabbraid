@@ -3373,6 +3373,9 @@ mod linux {
                 assert_eq!(changed("/graph/blobURLs", json!([["blob:http://other/x", [1], "", "http://localhost:8000"]])), "invalid graph");
                 assert_eq!(changed("/graph/blobURLs", json!([["blob:http://localhost:8000/x", [256], "", "http://localhost:8000"]])), "invalid graph");
                 assert_eq!(changed("/graph/blobURLs", json!([url, url])), "invalid graph");
+                // (task b34d8) a File's URL with a name that is no string, or without its date
+                assert_eq!(changed("/graph/blobURLs", json!([["blob:http://localhost:8000/x", [1], "", "http://localhost:8000", 1, 5]])), "invalid graph");
+                assert_eq!(changed("/graph/blobURLs", json!([["blob:http://localhost:8000/x", [1], "", "http://localhost:8000", "a.txt"]])), "invalid graph");
             }
         };
         if std::env::var("CHECKPOINT_ONLY").as_deref() == Ok("scheduled") {

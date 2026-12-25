@@ -1492,11 +1492,51 @@
     }
     return found;
   };
+  // A channel's content type and charset after nsBaseChannel::SetContentType(value) (net_ParseContentType):
+  // [type, charset]. `type` and `charset` are what it had: a new channel's type is the unknown one. It is
+  // laxer than parseMimeType: any word with a "/" is a type, and the last one of a list counts.
+  const channelContentType = (value, type = "application/x-unknown-content-type", charset = "") => {
+    const n = value.length, isSpace = c => c === " " || c === "\t";
+    // the end of the quoted string that starts at `at`
+    const stringEnd = at => {
+      for (at++; at < n && value[at] !== '"'; at++) if (value[at] === "\\") at++;
+      return mathMin(at, n);
+    };
+    // the next `delimiter` before `end` that is not in quotes
+    const find = (at, end, delimiter) => {
+      while (at < end && value[at] !== delimiter) at = value[at] === '"' ? stringEnd(at) + 1 : at + 1;
+      return mathMin(at, end);
+    };
+    let hadCharset = false;
+    for (let start = 0, end; start < n; start = end + 1) {
+      end = find(start, n, ",");
+      let at = start;
+      while (at < end && isSpace(value[at])) at++;
+      let typeEnd = at;
+      while (typeEnd < end && !isSpace(value[typeEnd]) && value[typeEnd] !== ";") typeEnd++;
+      const found = value.slice(at, typeEnd).toLowerCase();
+      let own = null;
+      for (at = value.indexOf(";", typeEnd); at >= 0 && at < end; ) {
+        const paramEnd = find(++at, end, ";");
+        while (at < paramEnd && isSpace(value[at])) at++;
+        if (value.slice(at, paramEnd).toLowerCase().startsWith("charset=")) {
+          at += 8;
+          while (at < paramEnd && isSpace(value[at])) at++;
+          own = value[at] === '"' && at < paramEnd ? value.slice(at + 1, mathMin(stringEnd(at), end)).replace(/\\([^])/g, "$1") : value.slice(at, paramEnd).replace(/[\t ][^]*$/, "");
+        }
+        at = paramEnd;
+      }
+      // (a part of "*/*" is no type either)
+      if (!found.includes("/") || "*/*".startsWith(found)) continue;
+      const same = type.toLowerCase() === found;
+      if (!same) type = found;
+      if ((!same && hadCharset) || own !== null) { hadCharset = true; charset = own ?? ""; }
+    }
+    return [type, charset];
+  };
   // The type a body is read with, as text, or null: taken when the read starts, so a header the page
-  // changes later does not count. fetch's answer for a blob: URL gives that Blob's own type
-  // (BodyConsumer's mBodyBlobImpl), which is not parsed.
-  const bodyMimeType = (headers, url = "") => {
-    if (isBlobURL(url)) return headers.get("content-type");
+  // changes later does not count.
+  const bodyMimeType = headers => {
     const type = headersMimeType(headers);
     return type && serializeMimeType(type);
   };
@@ -1640,6 +1680,9 @@
       // (B416) a Response the page makes is of type "default", as Gecko's; fetch passes its own
       this.type = init.type || "default";
       this._bodyUsed = false;
+      // fetch's answer for a blob: URL: its Blob or File, which blob() gives (InternalResponse's
+      // mBodyBlobImpl); a clone has none
+      this._bodyBlob = null;
     }
     get bodyUsed() { return this._bodyUsed || !!(this._stream && this._stream._disturbed); }
     get ok() { return this.status >= 200 && this.status < 300; }
@@ -1655,9 +1698,10 @@
     }
     _consume(method) {
       if (bodyUnusable(this)) return promiseReject(bodyConsumed(`Response.${method}`));
-      const mimeType = bodyMimeType(this.headers, this.type === "basic" ? this.url : "");
+      const mimeType = bodyMimeType(this.headers), blob = method === "blob" ? this._bodyBlob : null;
       const held = hasNoBody(this) ? this._body : takeBody(this);
-      return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, mimeType) : promiseResolve(held).then(b => bodyAs(method, b, mimeType));
+      this._bodyBlob = null;
+      return this._fromStream ? global.__mrt.readAllBytes(this._stream, method, mimeType) : promiseResolve(held).then(b => blob || bodyAs(method, b, mimeType));
     }
     text() { return this._consume("text"); }
     json() { return this._consume("json"); }
@@ -1834,13 +1878,20 @@
   let blobURLOwner = "";
   // A blob: URL loaded from this global (BlobURLChannel): GET only, from the origin that made it; a
   // URL revoked since it was parsed loads for RELEASING_TIMER more (`parsedLive`, the URL's revoked
-  // flag when its Request or XHR was made). A response {status, headers, bytes, ...} or null.
-  const blobResponse = (url, method, parsedLive) => {
+  // flag when its Request or XHR was made). A response {status, headers, bytes, blob, ...} or null: `blob`
+  // is the URL's Blob or File, with its own type, while the Content-Type is the channel's, parsed from it
+  // and then from `overrideMimeType`, an XHR's.
+  const blobResponse = (url, method, parsedLive, overrideMimeType) => {
     if (method !== "GET") return null;
     const entry = __mrtBlobURL(2, url, global.origin, !!parsedLive, clockNow());
     if (!entry) return null;
-    const [bytes, type] = entry, length = String(bytes.length);
+    const [bytes, blobType, name, lastModified] = entry, length = String(bytes.length);
+    // (a Blob without a type leaves the channel without one: BlobURLChannel::SetContentType)
+    let parsed = blobType === "" ? ["", ""] : channelContentType(blobType);
+    if (overrideMimeType) parsed = channelContentType(overrideMimeType, ...parsed);
+    const type = parsed[0] && parsed[1] ? `${parsed[0]};charset=${parsed[1]}` : parsed[0];
     return { status: 200, statusText: "OK", url: url.replace(/#[^]*$/, ""), type: "basic", bytes,
+      blob: global.__mrt.makeBlob(bytes, blobType, name, lastModified),
       headers: [["content-type", type], ["content-length", length]], rawHeaders: [["Content-Type", type], ["Content-Length", length]] };
   };
   const isBlobURL = url => /^blob:/i.test(url);
@@ -1911,7 +1962,11 @@
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
         if (!r) throw new TypeError("NetworkError when attempting to fetch resource.");
-        return new Promise(resolve => afterNetwork(r, () => resolve(new Response(r.bytes, r))));
+        return new Promise(resolve => afterNetwork(r, () => {
+          const response = new Response(r.bytes, r);
+          response._bodyBlob = r.blob;
+          resolve(response);
+        }));
       }
       const r = forward(req.url, req.method, req.headers, req.body, req.credentials,
         { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive });
@@ -2214,18 +2269,19 @@
       return bytes ? __mrtResponseDocument(bytes, mime, url, false, true) : __mrtParseXML(this.responseText, mime, url, true);
     }
     // A Blob's type (OnStopRequest): the overriding type with its parameters, else the response's
-    // without them, "text/xml" when it has none. A blob: URL gives its Blob's own.
+    // without them, "text/xml" when it has none. (A blob: URL's channel may have no type.)
     _blobType() {
       const headers = this._responseHeaders;
-      if (isBlobURL(this._url)) return headers.get("content-type");
-      return this._overrideMimeType || headersMimeType(headers)?.essence || "text/xml";
+      if (this._overrideMimeType) return this._overrideMimeType;
+      if (isBlobURL(this._url)) return headers.get("content-type").split(";")[0];
+      return headersMimeType(headers)?.essence || "text/xml";
     }
     abort() { this._aborted = true; }
     send(body = null) {
       // the request goes out at send(), as in Firefox; an async one completes when its answer arrives
       // (afterNetwork), a sync one at once
       const request = () => {
-        if (isBlobURL(this._url)) return blobResponse(this._url, this._method, this._blobLive);
+        if (isBlobURL(this._url)) return blobResponse(this._url, this._method, this._blobLive, this._overrideMimeType);
         // Keep bytes until the final response type and charset are known.
         try { return forward(this._url, this._method, this._headers, body, this.withCredentials ? "include" : "same-origin", { bytes: true, async: this._async }); }
         catch (e) { report("console", "error", ["XMLHttpRequest:", e]); return null; }
@@ -2261,7 +2317,8 @@
           this.responseText = bytes ? this._decodeText(bytes) : r.body == null ? "" : r.body;
           if (this.responseType === "json") { try { this.response = jsonParse(this.responseText); } catch (e) { this.response = null; } }
           else if (this.responseType === "arraybuffer") this.response = freshBuffer(bytes || bodyAsBytes(this.responseText));
-          else if (this.responseType === "blob") this.response = bodyBlob(bytes || bodyAsBytes(this.responseText), this._blobType());
+          // (a blob: URL's own Blob or File, taken when its first bytes come: OnDataAvailable)
+          else if (this.responseType === "blob") this.response = r.blob && bytes.length ? r.blob : bodyBlob(bytes || bodyAsBytes(this.responseText), this._blobType());
           else if (this.responseType === "document") this.response = this.responseXML = this._documentResponse();
           else this.response = this.responseText;
           if (this.responseType === "" && !isWorker) this.responseXML = this._documentResponse();
@@ -9997,7 +10054,10 @@
     const impl = blobImplOf(obj);
     if (!impl && !(obj instanceof MediaSource)) throw new TypeError("URL.createObjectURL: Argument 1 could not be converted to any of: Blob, MediaSource.");
     const url = `blob:${global.origin}/${crypto.randomUUID()}`;
-    if (impl) __mrtBlobURL(0, url, readBlobImpl(impl), impl.contentType, global.origin, blobURLOwner, clockNow());
+    if (impl) {
+      const file = impl.isFile ? [impl.name, impl.getLastModified()] : [];
+      __mrtBlobURL(0, url, readBlobImpl(impl), impl.contentType, global.origin, blobURLOwner, clockNow(), ...file);
+    }
     else objectURLs.set(url, obj);
     return url;
   });

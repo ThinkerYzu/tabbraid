@@ -73,8 +73,7 @@ self.bodyBlobTypeCases = async (log, base) => {
   for (const u of ["data:,abc", "data:x,abc", "data:x;charset=gbk,abc", "data:A/B; c=D,abc", 'data:a/b;c="d e",abc', "data:text/html;charset=GBK;base64,YWJj", "data:;charset=utf-8,abc"]) {
     log.push(`fetch ${u}: ${await fetch(u).then(r => r.blob()).then(typed, error)}`);
   }
-  // a blob: URL gives its Blob's own type. (Not here: a File, which Firefox gives back as a File, and the
-  // Response's header and clone(), which have a parsed type)
+  // a blob: URL gives its Blob's own type
   const blobs = { Blob: type => new Blob(["abc"], { type }), slice: type => new Blob(["xabcx"]).slice(1, 4, type) };
   for (const type of ["", "x", 'A/B; X=Y; z="q"', "text/html, a/b;c=D", "text/html;charset=gbk, text/html"]) {
     for (const [kind, make] of Object.entries(blobs)) {
@@ -82,6 +81,40 @@ self.bodyBlobTypeCases = async (log, base) => {
       log.push(`fetch blob: ${kind} ${show(type)}: ${await fetch(u).then(r => r.blob()).then(typed, error)}`);
     }
   }
+
+  // A blob: URL gives back its File or Blob itself, and a Content-Type parsed as a channel's (B516)
+  const file = b => `${typed(b)}${b instanceof File ? ` ${show(b.name)} ${b.lastModified}` : ""}`;
+  const urlOf = (type, bytes = "abc", name = "f.bin") => URL.createObjectURL(name === null ? new Blob([bytes], { type }) : new File([bytes], name, { type, lastModified: 12345 }));
+  const headerLines = r => show([...r.headers]);
+  const BLOB_TYPES = ["", "x", "a/b", "A/B; X=Y; z=\"q\"", " a/b ", " ", "a /b", "a/b c", "/", "a/", "/b", "a/b/c", ";", "a/b;", "a/b,", ",a/b", "a/b, x", "x, a/b", "*/*", "*", "*/", "*/*;charset=gbk", "a/b, */*", "text/html, a/b;c=d",
+    "text/html;charset=gbk", "text/html; charset=GBK", "text/html;x=y;charset=gbk;z=w", "text/html;charset=gbk, text/html", "text/html;charset=gbk, a/b", "text/html, text/html;charset=gbk", "text/html;charset=gbk, text/html;charset=utf-8", "text/html;charset=gbk, a/b, text/html",
+    "text/html;charset=\"gbk\"", "text/html;charset=\"g\\bk\"", "text/html;charset=\"gbk", "text/html;charset=\"g;b\"", "text/html;charset=\"g,b\", a/b", "text/html;charset=", "text/html;charset=, text/html", "text/html;charset= gbk x", "text/html;charset =gbk", "text/html;charset='g;b'", "text/html;charset=gbk;charset=utf-8", "text/html;charset=\"\"",
+    "a/b;c=\"d, e/f\"", "a/b;c=\"d;charset=gbk\"", "a/b;c=d\";charset=gbk\"", "a/b;c='d;charset=gbk'", "a/b;c=\"d\\\";charset=gbk\"", "x;charset=gbk", "x;charset=gbk, a/b", "application/x-unknown-content-type", "application/x-unknown-content-type;charset=gbk"];
+  for (const type of BLOB_TYPES) {
+    const r = await fetch(urlOf(type)), copy = r.clone();
+    log.push(`blob: header ${show(type)}: ${headerLines(r)} ${show(r.headers.get("content-type"))}, clone ${show(copy.headers.get("content-type"))}`);
+    log.push(`blob: blob() ${show(type)}: ${await copy.blob().then(file, error)}, of the first ${await r.blob().then(file, error)}`);
+  }
+  for (const [title, u] of [["a File", urlOf("x/y")], ["a Blob", urlOf("x/y", "abc", null)], ["an empty File", urlOf("x/y;c=d", "")], ["an empty File without a type", urlOf("", "")], ["an empty Blob", urlOf("x/y;c=d", "", null)], ["a File without a name", urlOf("x/y", "abc", "")],
+    ["a File with another name", urlOf("x/y", "abc", "d/\u00e9\u3042\ud83d\ude00 \u0000.txt")], ["a File with an old date", URL.createObjectURL(new File(["abc"], "f", { lastModified: -5 }))], ["a File's slice", URL.createObjectURL(new File(["abc"], "f").slice(1))],
+    ["a File of parts", URL.createObjectURL(new File(["abc", new Blob(["def"]), new Uint8Array(3)], "f", { type: "a/b", lastModified: 1 }))]]) {
+    log.push(`fetch ${title}: ${await fetch(u).then(r => r.blob()).then(file, error)}`);
+    log.push(`fetch ${title}, text: ${await fetch(u).then(r => r.blob()).then(b => b.text()).then(show, error)} ${await fetch(u).then(r => r.text()).then(show, error)}`);
+    log.push(`fetch ${title}, after body: ${await fetch(u).then(r => { r.body; return r.blob(); }).then(file, error)}`);
+    log.push(`fetch ${title}, read twice: ${await fetch(u).then(async r => { await r.blob(); return r.blob(); }).then(file, error)}`);
+    log.push(`fetch ${title}, new Response(body): ${await fetch(u).then(r => new Response(r.body, r).blob()).then(file, error)}`);
+    log.push(`fetch ${title}, clone of a clone: ${await fetch(u).then(r => r.clone().clone().blob()).then(file, error)}`);
+    log.push(`fetch ${title}, fragment: ${await fetch(u + "#a").then(r => r.blob()).then(file, error)}`);
+    log.push(`fetch ${title}, a Request: ${await fetch(new Request(u)).then(r => r.blob()).then(file, error)}`);
+  }
+  {
+    const u = urlOf("a/b"), [a, b] = [await fetch(u).then(r => r.blob()), await fetch(u).then(r => r.blob())];
+    log.push(`blob: two loads give one object: ${a === b}`);
+    log.push(`blob: a File again: ${await fetch(URL.createObjectURL(a)).then(r => r.blob()).then(file, error)}`);
+  }
+  // formData() goes by the header
+  for (const [type, body] of [["application/x-www-form-urlencoded", "a=1"], ["application/x-www-form-urlencoded;charset=gbk", "a=1"], ["multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"]])
+    log.push(`blob: formData() ${show(type)}: ${await fetch(urlOf(type, body)).then(r => r.formData()).then(f => show([...f]), error)}`);
 
   // XMLHttpRequest
   const xhr = (u, override, responseType = "blob") => new Promise((resolve, reject) => {
@@ -104,6 +137,19 @@ self.bodyBlobTypeCases = async (log, base) => {
       const u = URL.createObjectURL(make(type));
       await sent(`XHR blob: ${kind} ${show(type)}`, u);
       await sent(`XHR blob: ${kind} ${show(type)} override`, u, "C/D; e=F");
+    }
+  }
+  const loaded = async (u, responseType, override) => {
+    const x = await xhr(u, override, responseType);
+    return `${show(x.getResponseHeader("content-type"))} ${show(x.getResponseHeader("content-length"))} ${show(x.getAllResponseHeaders())} ${x.response instanceof Blob ? file(x.response) : typeof x.response}`;
+  };
+  for (const type of BLOB_TYPES) log.push(`XHR blob: header ${show(type)}: ${await loaded(urlOf(type), "blob").catch(error)}`);
+  for (const [title, bytes, name] of [["a File", "abc", "f.bin"], ["an empty File", "", "f.bin"], ["an empty Blob", "", null], ["a File without a name", "abc", ""]]) {
+    for (const type of ["", "x", "a/b;c=d", "text/html;charset=gbk"]) {
+      for (const override of [undefined, "C/D; e=F", "c/d;charset=utf-8", "x"]) {
+        log.push(`XHR blob: ${title} ${show(type)} override ${show(override)}: ${await loaded(urlOf(type, bytes, name), "blob", override).catch(error)}`);
+        log.push(`XHR blob: ${title} ${show(type)} override ${show(override)}, as a buffer: ${await loaded(urlOf(type, bytes, name), "arraybuffer", override).catch(error)}`);
+      }
     }
   }
   // the overriding type is parsed when it is given: text and documents follow it too (a worker has no
@@ -142,6 +188,11 @@ self.bodyBlobTypeCases = async (log, base) => {
     x.responseType = "json";
     x.responseType = "document";
     log.push("responseType document after json: " + x.responseType);
+  }
+  // a blob: URL's text and document by its parsed type
+  for (const type of ["", "x", "text/xml;charset=windows-1252", "text/xml;charset=\"windows-1252\"", "text/xml, text/plain;charset=windows-1252", "a/b", "text/plain, text/xml"]) {
+    const x = await xhr(urlOf(type, "<a>\u00e9</a>"), undefined, "").catch(error);
+    log.push(`XHR blob: text ${show(type)}: ${typeof x === "string" ? x : show(x.responseText) + " " + (x.responseXML && x.responseXML.documentElement.localName)}`);
   }
 };
 if (typeof document === "undefined") onmessage = async e => {
