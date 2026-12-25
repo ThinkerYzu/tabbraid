@@ -1579,6 +1579,7 @@
   const FORM = { __proto__: null, DIRTY: 1, EMPTY: 2, CHECKED_SET: 4, CHECKED: 8, SELECTED_SET: 32, SELECTED: 64, SELECT_NONE: 128, DEFAULT_PICK: 256 };
   const setPrototypeOf = Reflect.setPrototypeOf, charCodeAt = String.prototype.charCodeAt, parseInteger = global.parseInt;
   const frameWindows = global.__mrtWindows, formState = global.__mrtFormState, computed = global.__mrtComputed;
+  const NumberFormatCtor = Intl.NumberFormat, numberFormatOf = getDescriptor(NumberFormatCtor.prototype, "format").get;
   const newList = () => { const list = []; setPrototypeOf(list, null); return list; };
   const push = (list, v) => { list[list.length] = v; };
   // (a table's own entry: its prototype is null)
@@ -1842,6 +1843,21 @@
     if (!text) add(squeeze(attr(el, "title") || ""));
     return text;
   }
+  // An input's value from its value attribute, as its value getter gives it (bridge.js cleanValue). The
+  // arena sanitizes it; a number that is none in HTML is read as the input's language writes numbers,
+  // then as English does ("1,5" in a German page is 1.5). A range's is still the attribute.
+  function defaultValue(el) {
+    const v = formState(el, 1);
+    if (v !== undefined) return v;
+    const local = localNumber(el, formState(el, 2));
+    return local === undefined ? localNumber(el, "en") || "" : local;
+  }
+  function localNumber(el, language) {
+    if (!language) return undefined;
+    let sample;
+    try { sample = call(call(numberFormatOf, new NumberFormatCtor(language)), undefined, 1.5); } catch (e) { return undefined; } // (not a language tag)
+    return formState(el, 1, sample);
+  }
   // A text control's value as its value getter gives it (bridge.js forms-input, forms-textarea)
   function controlValue(run, el, name, type) {
     if (name === "textarea") {
@@ -1856,12 +1872,12 @@
     }
     if (type === "checkbox" || type === "radio") { const v = attr(el, "value"); return v === null ? "on" : v; }
     const edited = run.reads.input(el);
-    return edited === undefined ? attr(el, "value") || "" : edited;
+    return edited === undefined ? defaultValue(el) : edited;
   }
   // Whether a password is there, without reading it when the page or the owner put it there
   function isFilled(el) {
     const state = formState(el);
-    return state & FORM.DIRTY ? !(state & FORM.EMPTY) : (attr(el, "value") || "") !== "";
+    return state & FORM.DIRTY ? !(state & FORM.EMPTY) : defaultValue(el) !== "";
   }
   // A password field: by its type, or by what the page says goes in it (a "show password" button
   // makes the same field a text input)

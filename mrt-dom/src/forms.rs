@@ -130,6 +130,83 @@ fn is_valid_time(v: &str) -> bool {
         && (b.len() <= 8 || b[8] == b'.' && b[9..].iter().all(u8::is_ascii_digit))
 }
 
+/// A number input's default value `v` read as a number of a language (ICUUtils::ParseNumber), as the value
+/// it is: bridge.js's `localNumber` for one language. `sample` is 1.5 as that language writes it, which
+/// gives its decimal separator; `digit` is the value of a decimal digit of any script.
+pub fn local_number(v: &str, sample: &str, digit: &dyn Fn(char) -> Option<u32>) -> Option<String> {
+    let point: String = sample.chars().filter(|&c| digit(c).is_none()).collect();
+    if point.is_empty() || point != "." && v.contains('.') {
+        return None;
+    }
+    let after_mark = v.strip_prefix(['\u{61c}', '\u{200e}', '\u{200f}']).unwrap_or(v);
+    let (sign, unsigned) = after_mark.strip_prefix(['-', '\u{2212}']).map_or(("", v), |rest| ("-", rest));
+    // (an Arabic number may have a comma for its own separator)
+    let unsigned = if point == "\u{66b}" { unsigned.replace([',', '\u{66b}'], ".") } else { unsigned.replace(&point, ".") };
+    let mut text = String::from(sign);
+    for c in unsigned.chars() {
+        text.push(if c == '.' { c } else { char::from_digit(digit(c)?, 10)? });
+    }
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    if digits == 0 || text.matches('.').count() > 1 {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|n| n.is_finite()).map(decimal_text)
+}
+
+/// A finite number as Gecko's Decimal::toString writes it (bridge.js's `decimalText` of `decimalOf`):
+/// at most 18 digits, and 15 or so where there is a fraction.
+fn decimal_text(n: f64) -> String {
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    // the shortest digits that give `n`, as c * 10^e
+    let shortest = format!("{:e}", n.abs());
+    let (mantissa, exponent) = shortest.split_once('e').unwrap();
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut c: u128 = format!("{whole}{fraction}").parse().unwrap();
+    let mut e = exponent.parse::<i32>().unwrap() - fraction.len() as i32;
+    // (JavaScript writes an integer below 1e21 in full, so its digits count)
+    if e > 0 && n.abs() < 1e21 {
+        c *= 10u128.pow(e as u32);
+        e = 0;
+    }
+    while c >= 1_000_000_000_000_000_000 {
+        c /= 10;
+        e += 1;
+    }
+    let mut last = 0;
+    while e < 0 && c >= 1_000_000_000_000_000 {
+        last = c % 10;
+        c /= 10;
+        e += 1;
+    }
+    c += (last >= 5) as u128;
+    while e < 0 && c % 10 == 0 {
+        c /= 10;
+        e += 1;
+    }
+    let (sign, digits) = (if n < 0.0 { "-" } else { "" }, c.to_string());
+    let top = e + digits.len() as i32 - 1;
+    if e == 0 {
+        return format!("{sign}{digits}");
+    }
+    if e < 0 && top >= 0 {
+        let (whole, fraction) = digits.split_at(top as usize + 1);
+        return format!("{sign}{whole}.{fraction}");
+    }
+    if e < 0 && top >= -6 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-top - 1) as usize));
+    }
+    let (first, rest) = digits.split_at(1);
+    let rest = rest.trim_end_matches('0');
+    let point = if rest.is_empty() { "" } else { "." };
+    match top {
+        0 => format!("{sign}{first}{point}{rest}"),
+        1.. => format!("{sign}{first}{point}{rest}e+{top}"),
+        _ => format!("{sign}{first}{point}{rest}e{top}"),
+    }
+}
+
 /// Whether a number input reads its default value `v` as a number of its language (Gecko's
 /// ICUUtils::ParseNumber): any digits, and a comma for the fraction in a language other than English.
 /// The arena has no locale data; bridge.js's `localNumber` has the value itself.
@@ -344,6 +421,41 @@ impl Dom {
         std::iter::from_fn(move || {
             cur = self.next_in_subtree(cur, root);
             (cur != NONE).then_some(cur)
+        })
+    }
+
+    /// The value an input has from its value attribute, sanitized for its type (bridge.js's `sanitizeFor`,
+    /// for a reader that must run no code a page can replace). None for a number input whose attribute is no
+    /// HTML number: its language decides (`local_number`). A range's or color's attribute is given as it is.
+    pub fn default_input_value(&self, id: NodeId) -> Option<String> {
+        let v = self.attr_in(id, 0, "value").unwrap_or("");
+        let t = self.input_type(id);
+        let trim = |s: &str| s.trim_matches(['\t', '\n', '\x0c', '\r', ' ']).to_string();
+        Some(match t.as_str() {
+            "range" | "color" => v.to_string(),
+            "number" if !v.is_empty() && !input_value_is_valid(&t, v) => return None,
+            "number" => v.to_string(),
+            "date" | "time" | "datetime-local" if !input_value_is_valid(&t, v) => String::new(),
+            // (NormalizeDateTimeLocal: a "T", and no seconds or fraction of 0)
+            "datetime-local" => {
+                let v = v.replace(' ', "T");
+                let v = match v.split_once('.') {
+                    Some((whole, fraction)) if fraction.bytes().all(|b| b == b'0') => whole,
+                    _ => &v,
+                };
+                // (hh:mm:00, not hh:00)
+                let seconds = v.split_once('T').is_some_and(|(_, time)| time.len() == 8 && time.ends_with(":00"));
+                if seconds { v[..v.len() - 3].to_string() } else { v.to_string() }
+            }
+            "date" | "time" => v.to_string(),
+            _ => {
+                let v = v.replace(['\r', '\n'], "");
+                match t.as_str() {
+                    "email" if self.attr_in(id, 0, "multiple").is_some() => trim(&v).split(',').map(trim).collect::<Vec<_>>().join(","),
+                    "email" | "url" => trim(&v),
+                    _ => v,
+                }
+            }
         })
     }
 
@@ -1151,6 +1263,62 @@ mod tests {
 
     fn id(d: &Dom, id: &str) -> NodeId {
         d.descendants(DOCUMENT).find(|&n| d.node(n).kind == Kind::Element && d.get_attribute(n, "id") == Some(id)).unwrap()
+    }
+
+    #[test]
+    fn default_values_are_sanitized() {
+        let value = |attrs: &str| {
+            let d = Dom::parse(&format!("<!doctype html><body><input id=i {attrs}>"));
+            d.default_input_value(id(&d, "i"))
+        };
+        for (attrs, expected) in [
+            ("type=date value=bad", ""),
+            ("type=date value=2024-02-29", "2024-02-29"),
+            ("type=time value=24:00", ""),
+            ("type=time value=12:00:00", "12:00:00"),
+            ("type=datetime-local value='2024-02-29 12:30'", "2024-02-29T12:30"),
+            ("type=datetime-local value='2024-02-29T12:00'", "2024-02-29T12:00"),
+            ("type=datetime-local value='2024-02-29T12:30:00.00'", "2024-02-29T12:30"),
+            ("type=datetime-local value='2024-02-29T12:30:45.000'", "2024-02-29T12:30:45"),
+            ("type=datetime-local value='2024-02-29T12:30:00.100'", "2024-02-29T12:30:00.100"),
+            ("type=email value=' a@b , c@d '", "a@b , c@d"),
+            ("type=email multiple value=' a@b , c@d '", "a@b,c@d"),
+            ("type=URL value=' x\n y '", "x y"),
+            ("value=' x\ny '", " xy "),
+            ("type=number value=1.50", "1.50"),
+            ("type=number", ""),
+            ("type=range value=bad", "bad"),
+        ] {
+            assert_eq!(value(attrs).as_deref(), Some(expected), "{attrs}");
+        }
+        assert_eq!(value("type=number value=1,5"), None);
+    }
+
+    #[test]
+    fn numbers_of_a_language() {
+        let digit = |c: char| c.to_digit(10).or_else(|| ('\u{660}'..='\u{669}').contains(&c).then(|| c as u32 - 0x660));
+        for (v, sample, expected) in [
+            ("1,5", "1,5", Some("1.5")),
+            ("1.5", "1,5", None),
+            ("1,5", "1.5", None),
+            ("1.", "1.5", Some("1")),
+            (".", "1.5", None),
+            ("1..5", "1.5", None),
+            ("\u{2212}2,50", "1,5", Some("-2.5")),
+            ("--1", "1.5", None),
+            ("\u{200e}1", "1.5", None),
+            ("-0,0", "1,5", Some("0")),
+            ("\u{661}\u{66b}\u{665}", "\u{661}\u{66b}\u{665}", Some("1.5")),
+            ("\u{661},\u{665}", "\u{661}\u{66b}\u{665}", Some("1.5")),
+            ("0,0000001", "1,5", Some("1e-7")),
+            ("0,000001", "1,5", Some("0.000001")),
+            ("1000000000000000000000,", "1,5", Some("1e+21")),
+            ("12345678901234567890,", "1,5", Some("1.2345678901234567e+19")),
+            ("1000,", "1,5", Some("1000")),
+            ("bad", "1.5", None),
+        ] {
+            assert_eq!(local_number(v, sample, &digit).as_deref(), expected, "{v} {sample}");
+        }
     }
 
     #[test]

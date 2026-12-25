@@ -4923,9 +4923,23 @@ NATIVE(Global_mrtSetTarget) {
 
 // __mrtFormState(element): the arena's form state of a control (mrt_dom_form_state: the FORM_* bits
 // bridge.js wrote, willValidate as 1 << 16, valueMissing as 1 << 17), -1 for anything else.
+// With a second argument, for MCP's page.read, which must run no code that a page can replace:
+//   1 (sample) an input's value from its value attribute (mrt_dom_default_input_value), or undefined
+//   2 an element's language, or undefined when nothing says
 NATIVE(Global_mrtFormState) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   uint32_t id = NodeOf(args.get(0));
+  if (args.get(1).isInt32()) {
+    int32_t op = args[1].toInt32();
+    std::string sample;
+    if (args.get(2).isString() && !ArgUTF8(cx, args.get(2), sample)) return false;
+    args.rval().setUndefined();
+    const char* s;
+    size_t len;
+    bool found = id && (op == 1 ? mrt_dom_default_input_value(tJs->host, id, sample.empty() ? nullptr : sample.data(), sample.size(), &s, &len)
+                                : mrt_dom_language(tJs->host, id, &s, &len));
+    return !found || NewString(cx, s, len, args.rval());
+  }
   args.rval().setInt32(id ? mrt_dom_form_state(tJs->host, id) : -1);
   return true;
 }

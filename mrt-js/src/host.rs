@@ -3117,6 +3117,43 @@ extern "C" fn mrt_dom_input_value_is_valid(t: *const c_char, t_len: usize, v: *c
     unsafe { mrt_style::mrt_dom::input_value_is_valid(text(t, t_len), text(v, v_len)) as i32 }
 }
 
+/// The value of a decimal digit of any script: the digits of each are ten characters in a row.
+fn digit_value(c: char) -> Option<u32> {
+    use mrt_layout::{GeneralCategory, UnicodeProperties};
+    let is_digit = |c: u32| UnicodeProperties::CharType(c) == GeneralCategory::Decimal_Number;
+    let mut first = c as u32;
+    if !is_digit(first) {
+        return None;
+    }
+    while is_digit(first - 1) {
+        first -= 1;
+    }
+    Some((c as u32 - first) % 10)
+}
+
+/// The value input `id` has from its value attribute (`Dom::default_input_value`; a color's here). 0 for a
+/// number that only its language can read: then the caller asks again with `sample`, 1.5 as a language
+/// writes it (`local_number`), and 0 says that this language cannot either. `sample` is null at first.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_default_input_value(h: *mut c_void, id: u32, sample: *const c_char, sample_len: usize, out: *mut *const c_char, len: *mut usize) -> i32 {
+    let h = unsafe { host(h) };
+    if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
+        return 0;
+    }
+    let attribute = |name| h.dom.get_attribute(id, name);
+    let value = if !sample.is_null() {
+        mrt_style::mrt_dom::local_number(attribute("value").unwrap_or(""), unsafe { text(sample, sample_len) }, &digit_value)
+    } else if attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("color")) {
+        let display_p3 = attribute("colorspace").is_some_and(|c| c.eq_ignore_ascii_case("display-p3"));
+        Some(color_value(&h.dom, id, attribute("alpha").is_some(), display_p3, attribute("value").unwrap_or("")))
+    } else {
+        h.dom.default_input_value(id)
+    };
+    let Some(value) = value else { return 0 };
+    h.give(value, out, len);
+    1
+}
+
 /// An element's language (`Dom::language`): 0 when nothing says. `out` stays valid until the DOM changes.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_language(h: *mut c_void, id: u32, out: *mut *const c_char, len: *mut usize) -> i32 {
@@ -3129,14 +3166,19 @@ extern "C" fn mrt_dom_language(h: *mut c_void, id: u32, out: *mut *const c_char,
     1
 }
 
-/// The value of the `<input type=color>` `id` for the string `value` (`cssom::color_well_value`): `flags`
-/// 1 for an `alpha` attribute, 2 for colorspace=display-p3. The colors are those of its node document.
+/// The value of the `<input type=color>` `id` for the string `value` (`cssom::color_well_value`). The
+/// colors are those of its node document.
+fn color_value(dom: &Dom, id: NodeId, alpha: bool, display_p3: bool, value: &str) -> String {
+    let (width, height) = crate::viewport();
+    let scheme = mrt_style::document_color_scheme(dom, dom.node_document(id));
+    mrt_style::cssom::color_well_value(value, alpha, display_p3, (width as f32, height as f32), scheme)
+}
+
+/// `color_value` for bridge.js: `flags` 1 for an `alpha` attribute, 2 for colorspace=display-p3.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_color_value(h: *mut c_void, id: u32, flags: i32, value: *const c_char, value_len: usize, out: *mut *const c_char, out_len: *mut usize) {
     let h = unsafe { host(h) };
-    let (width, height) = crate::viewport();
-    let scheme = mrt_style::document_color_scheme(&h.dom, h.dom.node_document(id));
-    let color = mrt_style::cssom::color_well_value(unsafe { text(value, value_len) }, flags & 1 != 0, flags & 2 != 0, (width as f32, height as f32), scheme);
+    let color = color_value(&h.dom, id, flags & 1 != 0, flags & 2 != 0, unsafe { text(value, value_len) });
     h.give(color, out, out_len);
 }
 

@@ -4118,6 +4118,43 @@ class Read(Service):
             self.assertGreater(seen["calls"], 0)
             self.assertEqual(seen["rest"], "{}", page)
 
+    def test_default_values_are_sanitized(self):
+        """An input nobody has set reads as its value getter gives it, not as its value attribute is
+        written, also when the page has replaced what that getter runs (task bb2b7, B525)"""
+        info = self.open("second.html")
+        cases = [[kind, value, lang, more] for kind, values in {
+            "number": ["bad", "", "5", "1.50", "1.", "1,5", "-1,50", "1,000", "1e3", "\u0661\u066b\u0665", "\uff11", "--1", "12345678901234567890."],
+            "date": ["bad", "2024-02-29", "2023-02-29", " 2024-01-01"],
+            "time": ["bad", "12:30", "24:00", "12:30:00"],
+            "datetime-local": ["bad", "2024-02-29 12:30", "2024-02-29T12:00", "2024-02-29T12:30:00.0", "2024-02-29T12:30:45.50"],
+            "email": [" a@b , c@d ", "a@b"], "url": [" https://a.example/ "], "text": [" a\nb "], "month": ["bad"], "week": ["bad"],
+            "color": ["", "bad", "RED", "#ABCDEF", "buttonface"],
+        }.items() for value in values for lang in (["", "de", "ja", "ar-EG", "x"] if kind == "number" else [""])
+            for more in (["", "multiple"] if kind == "email" else ["", "alpha"] if kind == "color" else [""])]
+        expected = self.value(info, """cases => { document.body.replaceChildren(...cases.map(([type, value, lang, more], i) => {
+            const div = document.createElement('div'), input = document.createElement('input');
+            if (lang) div.lang = lang;
+            input.type = type; input.name = 'n' + i; input.setAttribute('value', value); if (more) input.setAttribute(more, '');
+            div.append(input); return div; }));
+            document.head.insertAdjacentHTML('beforeend', '<meta name=color-scheme content=dark>');
+            return [...document.querySelectorAll('input')].map(i => i.value); }""", "make", args=cases)["value"]
+        at = lambda *case: expected[cases.index(list(case))]
+        self.assertEqual((at("date", "bad", "", ""), at("number", "bad", "", ""), at("number", "1,5", "de", ""), at("number", "1,5", "", "")), ("", "", "1.5", ""))
+        self.assertEqual((at("datetime-local", "2024-02-29 12:30", "", ""), at("email", " a@b , c@d ", "", "multiple")), ("2024-02-29T12:30", "a@b,c@d"))
+        self.assertNotEqual(at("color", "buttonface", "", ""), "#e9e9ed")   # (the page is dark)
+        values = lambda: [[*case, i["value"]] for case, i in zip(cases, self.read(info)["items"], strict=True)]
+        wanted = [[*case, v] for case, v in zip(cases, expected)]
+        self.assertEqual(values(), wanted)
+        self.value(info, """() => { window.ran = 0; const at = Function.prototype.call.bind(String.prototype.indexOf);
+            // (the calls under the reader only: page.evaluate and page.info make some of their own)
+            const lie = () => { if (at(new Error().stack, 'fieldItem@') >= 0) ran++; return 'LIE'; };
+            for (const [C, keys] of [[RegExp, ['exec', 'test', Symbol.replace]], [String, ['replace', 'split', 'trim', 'includes']], [Array, ['map', 'join']]])
+                for (const k of keys) Object.defineProperty(C.prototype, k, {value: lie, configurable: true, writable: true});
+            Object.defineProperty(Intl.NumberFormat.prototype, 'format', {get: lie, configurable: true});
+            Intl.NumberFormat = lie; window.Intl = {NumberFormat: lie}; window.__mrtFormState = lie; ran = 0; }""", "lie")
+        self.assertEqual(values(), wanted)
+        self.assertEqual(self.value(info, "() => ran", "ran")["value"], 0)
+
     def test_lying_getters_change_nothing(self):
         info = self.open("read-form.html")
         self.value(info, "() => { document.getElementById('user').value = 'set'; document.getElementById('pw').value = 'SECRET'; }", "set")
