@@ -8935,14 +8935,19 @@
     }
     return out;
   };
-  // This document's history.state as clone_codec.js encodes it, or undefined for null.
+  // The state of a history entry of this document as clone_codec.js encodes it, or undefined for null.
   //
-  // An about:blank document's is not kept (Firefox gives none back). Nor is that of an entry an earlier
-  // document of this window left (GAPS B400), or one the page put something in that cannot be cloned.
+  // An about:blank document's is not kept (Firefox gives none back), nor one the page put something in
+  // that cannot be cloned.
+  const encodeState = entry => {
+    if (entry.state === null || /^about:blank([?#]|$)/i.test(entry.url)) return undefined;
+    try { return CODEC.encode(entry.state, cloneOptions); } catch (e) { return undefined; }
+  };
+  // This document's history.state, encoded; undefined also when the current entry is one that an earlier
+  // document of this window left (GAPS B400).
   const encodedState = () => {
     const entry = historyState.entries && historyState.entries[historyState.index];
-    if (!entry || entry.state === null || entry.url !== pageURL.href || /^about:blank([?#]|$)/i.test(entry.url)) return undefined;
-    try { return CODEC.encode(entry.state, cloneOptions); } catch (e) { return undefined; }
+    return entry && entry.url === pageURL.href ? encodeState(entry) : undefined;
   };
   // Give this document's current history entry the state encodedState gave, before its scripts run.
   const restoreState = encoded => {
@@ -10838,6 +10843,8 @@
   // clone. go(0) does nothing. A navigated document (DESIGN "Top-level navigation in the HTTP
   // viewer") starts with the tab's entries from the driver, those of other documents marked
   // `other`: going to one of them is a navigation that loads its URL again (navigateTo `traverse`).
+  // A document that was reloaded or gone back to has all the entries it had (`own`), with their states
+  // and scroll offsets, and moves between them without a load, as in Gecko (GAPS B579).
   const historyState = { entries: null, index: 0, scrollRestoration: "auto" };
   const saveHistoryScroll = () => {
     historyEntries()[historyState.index].scroll = [rootScroll.x, rootScroll.y];
@@ -10846,8 +10853,18 @@
     if (historyState.entries) return historyState.entries;
     const given = !isFrameWindow && env.navigation && env.navigation.history;
     if (!given) return (historyState.entries = [{ url: pageURL.href, state: null }]);
-    historyState.index = given.index;
-    return (historyState.entries = given.entries.map((url, i) => (i === given.index ? { url: pageURL.href, state: null } : { url, state: null, other: true })));
+    const { index, own = [], states = [], scrolls = [] } = given;
+    historyState.index = index;
+    historyState.entries = given.entries.map((url, i) => {
+      if (i !== index && !own[i]) return { url, state: null, other: true };
+      const entry = { url: i === index ? pageURL.href : url, state: null };
+      if (scrolls[i]) entry.scroll = scrolls[i];
+      try { entry.state = CODEC.decode(states[i] ?? null, global, makeFileList); } catch (e) {}
+      return entry;
+    });
+    delete given.states;
+    delete given.scrolls;
+    return historyState.entries;
   };
   const cloneState = state => (state === undefined || state === null ? null : global.structuredClone(state));
   // Whether pushState and replaceState may give the document the URL `url` (Document::CanRewriteURL).
@@ -11463,10 +11480,12 @@
     const entries = historyEntries();
     const items = sessionItems();
     let reply;
-    const controls = controlStates();
+    const controls = controlStates(), state = encodedState(), url = pageURL.href;
+    const own = f => entries.map(e => (e.other ? null : f(e) ?? null));
     try {
       reply = bridge("navigate", { ...nav, origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
-        metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index, own: entries.map(e => !e.other) },
+        metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index, own: entries.map(e => !e.other),
+          states: own(encodeState), scrolls: own(e => e.scroll) },
         sessionStorage: { origin: pageURL.origin, items }, controls });
     } catch (e) {
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigate: /, "")]);
@@ -11482,6 +11501,9 @@
     const changed = {}, states = controlStates(), stored = sessionItems();
     if (jsonStringify(states) !== jsonStringify(controls)) changed.controls = states;
     if (jsonStringify(stored) !== jsonStringify(items)) changed.sessionStorage = { origin: pageURL.origin, items: stored };
+    // The entry's history.state too, but not over a reload, as in Firefox (GAPS B579)
+    const leftState = encodedState();
+    if (!nav.reload && pageURL.href === url && jsonStringify(leftState) !== jsonStringify(state)) changed.state = leftState ?? null;
     // The new document loads only now, with these, and the driver then ends this runtime. If it does
     // not load after all, this document stays.
     try {
@@ -18166,6 +18188,9 @@
         restoreState(env.navigation.state);
         delete env.navigation.state;
       }
+      // (a page that was reloaded or gone back to: its states are made before its scripts run, and a
+      // checkpoint, which leaves out entries never made, has them)
+      if (!isFrameWindow && env.navigation && env.navigation.history && env.navigation.history.own) historyEntries();
       principalURL = pageURL.href;
       // the runtime's first window: its site is the runtime's (SPEC decision 19)
       shared.rootURL = u;

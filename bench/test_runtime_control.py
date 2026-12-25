@@ -2481,6 +2481,11 @@ class Injected(Actions):
         """A reload gives the controls what the page's pagehide and unload listeners set, too (GAPS B497)."""
         self.assertEqual(self.restored_log("controls-restore-unload.html"), firefox_log("controls-restore-unload"))
 
+    def test_history_state_restored(self):
+        """The page has its history.state again after a Back or a reload, and moves between the entries it had
+        without a load, each with its state and scroll offset (GAPS B579)."""
+        self.assertEqual(self.restored_log("controls-restore-state.html"), firefox_log("controls-restore-state"))
+
     UNLOADING = """<!doctype html><title>unloading</title><input id=t value=d><script>
 window.ran = [];
 addEventListener("pagehide", () => { ran.push("pagehide"); t.value += " pagehide"; });

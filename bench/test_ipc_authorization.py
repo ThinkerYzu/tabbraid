@@ -39,6 +39,7 @@ def load(names, **settings):
 
 
 NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window", "answer_at",
+           "same_origin", "left_entries", "returned_entries",
            "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
 
@@ -321,6 +322,28 @@ class Authorization(unittest.TestCase):
         for ask in (6, 7):
             f.handle(self.b, {"op": "frameControls", "ask": ask, "states": {"url": str(ask)}, "frame": 2})
         self.assertEqual(f.controls_ask[2], {1: {"url": "7"}})
+
+    def test_history_entries_of_a_page(self):
+        # what a page says of the tab's history as it is left, and what a page loaded again gets (B579):
+        # only the entries of its own document, and only while that is of the same origin
+        left, returned = NS["left_entries"], NS["returned_entries"]
+        entry = lambda url, document, state, scroll=None: {"url": url, "document": document, "state": state, "scroll": scroll}
+        a, a2, b = "http://a.test/", "http://a.test/2", "http://b.test/"
+        first = left({}, {"entries": [a, a2], "own": [True, True], "states": ["s0", None], "scrolls": [None, [0, 9]]}, a2, 0)
+        self.assertEqual(first, {0: entry(a, 0, "s0"), 1: entry(a2, 0, None, [0, 9])})
+        # the next document speaks for its own entries only: neither for the others' nor for another origin's
+        second = left(first, {"entries": [a, a2, b, a], "own": [False, False, True, True], "states": ["x", "x", "s2", "x"], "scrolls": []}, b, 1)
+        self.assertEqual(second, dict(first) | {2: entry(b, 1, "s2")})
+        # one that names another URL there, or a shorter history, ends the kept entry
+        self.assertEqual(left(second, {"entries": [a, b], "own": [False, False]}, b, 1), {0: first[0]})
+        self.assertEqual(left(second, {}, b, 1), {})
+        entries = [a, a2, b]
+        self.assertEqual(returned(second, entries, 1, a2 + "#f"),
+                         (0, {"own": [True, True, False], "states": ["s0", None, None], "scrolls": [None, [0, 9], None]}))
+        self.assertEqual(returned(second, entries, 2, b), (1, {"own": [False, False, True], "states": [None, None, "s2"], "scrolls": [None] * 3}))
+        # redirected to another origin, or an entry the driver knows nothing of
+        self.assertEqual(returned(second, entries, 1, b), (None, {}))
+        self.assertEqual(returned({}, entries, 1, a2), (None, {}))
 
     def test_kept_frame_documents(self):
         # a page gone back to names a frame it had (B496): the driver opens the URL it kept for it, once,

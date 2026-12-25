@@ -217,6 +217,28 @@ onload = () => setTimeout(tick, 20);
         self.assertEqual(restored.code, 0, restored.stderr[-2000:])
         self.assertEqual({t.split(" ", 1)[1] for t in restored.ticks()}, {"second 7"})
 
+    def test_page_with_its_history_entries(self):
+        """(task d66028a3) A page gone back to, which has the entries its document had, with their states:
+        saved and restored, it still has them, and names them when it is left."""
+        (self.root / "page.html").write_text("""<!doctype html><script>
+let n = 0; const tick = () => { console.log("TICK " + n++ + " " + history.length); if (n === 45) history.back(); setTimeout(tick, 20); };
+onload = () => setTimeout(tick, 20);
+onpopstate = e => { console.log("TICK popped " + e.state.n + " " + location.search); location.href = "away.html"; };
+</script>""")
+        image, url = self.root / "page.ckpt", "https://example.test/page.html"
+        history = {"entries": [url + "?first", url, "https://example.test/later.html"], "index": 1, "own": [True, True, False],
+                   "states": [["o", 0, {"n": 7}], ["o", 0, {"n": 8}], None], "scrolls": [[0, 0], None, None]}
+        with unittest.mock.patch.dict(globals(), ENV=dict(ENV, httpViewer=True, navigation={"type": 2, "history": history})):
+            source = Runtime(self.args(), stop_after(40, save=30, path=image)).run()
+        self.assertEqual(source.code, 0, source.stderr[-2000:])
+        self.assertNotIn("error", source.saved[0], source.saved[0])
+        with unittest.mock.patch.dict(globals(), ENV=dict(ENV, httpViewer=True)):
+            restored = Runtime(self.args() + ["--restore", str(image)], stop_after(60)).run()
+        self.assertEqual(restored.code, 0, restored.stderr[-2000:])
+        self.assertIn("popped 7 ?first", restored.ticks())
+        left = restored.left[0]["history"]
+        self.assertEqual((left["index"], left["own"], left["states"]), (0, history["own"], history["states"]))
+
     def test_page_with_a_forms_answer(self):
         """(task b2333) A page gone back to, whose frame shows the kept answer to a form: saved and
         restored, the frame still names that answer when the page is left."""

@@ -1357,6 +1357,42 @@ def kept_controls(controls, dropped):
     return {k: v for k, v in controls.items() if k.startswith("=frame>")} if dropped else controls
 
 
+def same_origin(a, b):
+    """Whether the documents of two URLs have the same origin, as far as the URLs tell."""
+    return document_global(a, [])[0] == document_global(b, [])[0]
+
+
+def left_entries(kept, history, page_url, document):
+    """What the driver keeps of the tab's history entries as a page is left (GAPS B579): index ->
+    {url, document, state, scroll}.
+
+    `history` is the page's own account (bridge.js startNavigation), `document` its Runtime's. The page
+    speaks only for its own entries, which must have its origin; what the others had is in `kept`, from
+    when their documents were left."""
+    out = {}
+    of = lambda name, i: (history.get(name) or [])[i:i + 1]
+    for i, url in enumerate(history.get("entries") or []):
+        if of("own", i) == [True]:
+            if same_origin(url, page_url):
+                out[i] = {"url": url, "document": document, "state": (of("states", i) or [None])[0], "scroll": (of("scrolls", i) or [None])[0]}
+        elif i in kept and kept[i]["url"] == url:
+            out[i] = kept[i]
+    return out
+
+
+def returned_entries(kept, entries, index, dest):
+    """For a page loaded again at the history entry `index` and shown at `dest`: (its document, what its
+    env's `history` gets for the entries of that document), else (None, {}).
+
+    A page never gets the states of another document's entries, nor any after a redirect to another origin."""
+    entry = kept.get(index)
+    if not entry or entry["url"] != entries[index] or not same_origin(entry["url"], dest):
+        return None, {}
+    own = [i in kept and kept[i]["document"] == entry["document"] for i in range(len(entries))]
+    return entry["document"], {"own": own, "states": [kept[i]["state"] if o else None for i, o in enumerate(own)],
+                               "scrolls": [kept[i]["scroll"] if o else None for i, o in enumerate(own)]}
+
+
 def posted_answer(ok, url):
     """A Runtime's `posted` for the document of the reply `ok`, which has the URL `url`."""
     ident = ok.get("postedAnswer")
@@ -2375,6 +2411,9 @@ class Runtime:
         # its document is the answer to a form's POST: (the kept answer's id, the document's URL without
         # its fragment), else None (posted_answer, GAPS B526). No runtime is told the id of another's.
         self.posted = None
+        # which of the tab's documents it is, for the page: a reload or a Back loads the same one again
+        # (left_entries)
+        self.document = 0
         self.asked_at = 0.0         # when its document was asked for (time.time(); a navigation's)
         # the control states kept for the frames its document opens in runtimes of their own, by the
         # id each frame had when its page was left (Frames.kept_frames)
@@ -5207,6 +5246,8 @@ def run(name, url, app=None):
         # left (kept_controls), those of its frames of other sites (Frames.kept_frames)), given back
         # when a reload or a traversal loads that URL there again
         entry_controls = {}
+        # a history entry's index -> its document, history.state and scroll offsets (left_entries)
+        entry_states = {}
         page.url = document_url(doc["ok"]["url"], final)
         page.no_store = no_store(doc["ok"].get("headers"))
         # a history entry's index -> the id of the form's answer its document is (answer_at)
@@ -5311,6 +5352,7 @@ def run(name, url, app=None):
             kept_url, controls, kept_frames = entry_controls.get(index, (None, None, {}))
             if kind == 0 or kept_url != entries[index]:
                 controls = None
+            document, returned = returned_entries(entry_states, entries, index, dest) if kind else (None, {})
             entries[index] = dest
             width, height = frames.viewer.viewport
             args = [REALSITE, html, dest, "--origin", origin, "--secure-context", str(int(bool(secure))),
@@ -5328,11 +5370,12 @@ def run(name, url, app=None):
             new.api, new.top, new.url = new_api, site_of(dest) or origin, dest
             new.no_store = no_store(got.get("headers"))
             new.posted = posted_answer(got, dest)
+            new.document = n if document is None else document
             entry_referrer[dest] = got.get("referrer") or ""
-            new.navigation = {"referrer": got.get("referrer") or "", "history": {"entries": entries, "index": index}, "type": kind,
+            new.navigation = {"referrer": got.get("referrer") or "", "history": {"entries": entries, "index": index, **returned}, "type": kind,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
             # (a redirect can lead to another origin than the one the states are from)
-            if controls and document_global(kept_url, [])[0] == document_global(dest, [])[0]:
+            if controls and same_origin(kept_url, dest):
                 new.navigation["controls"] = controls
                 # (a reload loads the frames anew: bridge.js names none of these then)
                 new.kept_frames = dict(kept_frames)
@@ -5383,6 +5426,9 @@ def run(name, url, app=None):
             for i, entry_url in enumerate(hist.get("entries") or []):
                 if i == leaving or own_entries[i:i + 1] == [True]:
                     entry_posted[i] = answer_at(rt.posted, entry_url)
+            states = left_entries(entry_states, hist, rt.url, rt.document)
+            entry_states.clear()
+            entry_states.update(states)
             record = {"from": current, "url": req["url"], "method": req.get("method") or "GET",
                       "how": "traverse" if req.get("traverse") is not None else "reload" if req.get("reload") else "replace" if req.get("replace") else "push"}
             t = time.time()
@@ -5391,6 +5437,8 @@ def run(name, url, app=None):
             def left(done):
                 # what the old document's pagehide and unload listeners changed (its navigateDone)
                 keep_session(done)
+                if "state" in done and leaving in entry_states:
+                    entry_states[leaving] = dict(entry_states[leaving], state=done["state"])
                 if isinstance(done.get("controls"), dict) and leaving in entry_controls:
                     entry_controls[leaving] = (current, kept_controls(done["controls"], rt.no_store), entry_controls[leaving][2])
             frames.on_left = left
@@ -5530,6 +5578,7 @@ def run(name, url, app=None):
             tab_session.clear()
             entry_referrer.clear()
             entry_controls.clear()
+            entry_states.clear()
             entry_posted.clear()
             # (what the page now shown and its frames are made from was used since it was asked for)
             api.forget_posted(before=page.asked_at)

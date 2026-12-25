@@ -1,0 +1,65 @@
+load, at first null:  length 1 state null
+-- three entries, then away and Back
+load, at first three true: ?two#three length 4 state three true
+-- Back to an entry of the same document
+popstate two true: ?two length 4 state two true
+hashchange
+-- Back again
+popstate one true:  length 4 state one true
+-- Forward by two
+popstate three true: ?two#three length 4 state three true
+-- reload
+load, at first three true: ?two#three length 4 state three true
+-- Back after the reload
+popstate two true: ?two length 4 state two true
+hashchange
+-- reload in the middle
+load, at first two true: ?two length 4 state two true
+-- Forward after it
+popstate three true: ?two#three length 4 state three true
+hashchange
+-- another origin and Back
+load, at first three true: ?two#three length 4 state three true
+-- Back after another origin
+popstate two true: ?two length 4 state two true
+hashchange
+-- pushState there, which cuts the last entry, and reload
+load, at first new true: ?new length 3 state new true
+-- a second document
+load, at first null: ?second length 4 state null
+-- its state, and Back to the first document
+load, at first new true: ?new length 4 state new true
+-- Back in the first document
+popstate two true: ?two length 4 state two true
+-- Forward by two, to the second document
+load, at first second true: ?second length 4 state second true
+-- a fragment, then away and Back
+hashchange
+load, at first null: ?second#f length 6 state null
+-- Back to before the fragment
+popstate second true: ?second length 6 state second true
+hashchange
+-- replaced by another document
+load, at first null: ?replaced length 6 state null
+-- Back past it
+load, at first new true: ?new length 6 state new true
+-- Forward to it
+load, at first null: ?replaced length 6 state null
+-- states set while leaving, by beforeunload, pagehide and unload, and reload
+beforeunload: state null
+pagehide: state reload beforeunload true
+unload: state reload pagehide true
+load, at first reload beforeunload true: ?replaced length 6 state reload beforeunload true
+-- the same, away and Back
+beforeunload: state reload beforeunload true
+pagehide: state away beforeunload true
+unload: state away pagehide true
+load, at first away unload true: ?replaced length 5 state away unload true
+-- scrolled entries, and reload
+load, at first at 500 true: ?more length 6 state at 500 true
+-- Back to the scrolled one
+popstate at 300 true: ?scrolled length 6 state at 300 true
+scrolled to 300
+-- Back to the first scrolled one
+popstate at 100 true: ?replaced length 6 state at 100 true
+scrolled to 100

@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-state</title>
+<!-- B579 (task d66028a3): the page's own history.state over Back, Forward and reloads, for the entry it
+     returns to and for the other entries of the same document. Each step moves once; the next one runs
+     50 ms after the load or popstate that this makes, and the log tells which of them it was. Its driver
+     is that of controls-restore-native.html (test_runtime_control.py Injected.test_history_state_restored). -->
+<script>
+// (no back-forward cache: every return to another document loads it)
+addEventListener("unload", () => {});
+const stateText = s => (s === null ? "null" : `${s.name} ${s.map instanceof Map && s.map.get("self") === s}`);
+const newState = name => { const s = { name, map: new Map() }; s.map.set("self", s); return s; };
+const lines = JSON.parse(sessionStorage.getItem("lines") || "[]"), atStart = history.state;
+let base;
+const log = s => { lines.push(s); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+const where = () => `${location.search}${location.hash} length ${history.length - base}`;
+const other = "http://localhost:@OTHER_PORT@/controls-restore-away.html";
+const steps = [
+  ["three entries, then away and Back", () => {
+    history.replaceState(newState("one"), "");
+    history.pushState(newState("two"), "", "?two");
+    history.pushState(newState("three"), "", "?two#three");
+    location.href = "controls-restore-away.html";
+  }],
+  ["Back to an entry of the same document", () => history.back()],
+  ["Back again", () => history.back()],
+  ["Forward by two", () => history.go(2)],
+  ["reload", () => location.reload()],
+  ["Back after the reload", () => history.back()],
+  ["reload in the middle", () => location.reload()],
+  ["Forward after it", () => history.forward()],
+  ["another origin and Back", () => { location.href = other; }],
+  ["Back after another origin", () => history.back()],
+  ["pushState there, which cuts the last entry, and reload", () => { history.pushState(newState("new"), "", "?new"); location.reload(); }],
+  ["a second document", () => { location.href = "?second"; }],
+  ["its state, and Back to the first document", () => { history.replaceState(newState("second"), ""); history.back(); }],
+  ["Back in the first document", () => history.back()],
+  ["Forward by two, to the second document", () => history.go(2)],
+  ["a fragment, then away and Back", () => { location.hash = "f"; setTimeout(() => { location.href = "controls-restore-away.html"; }, 50); }],
+  ["Back to before the fragment", () => history.back()],
+  ["replaced by another document", () => location.replace("?replaced")],
+  ["Back past it", () => history.back()],
+  ["Forward to it", () => history.forward()],
+  ["states set while leaving, by beforeunload, pagehide and unload, and reload", () => { leaving = "reload"; location.reload(); }],
+  ["the same, away and Back", () => { leaving = "away"; location.href = "controls-restore-away.html"; }],
+  ["scrolled entries, and reload", () => {
+    history.replaceState(newState("at 100"), "");
+    scrollTo(0, 100);
+    history.pushState(newState("at 300"), "", "?scrolled");
+    scrollTo(0, 300);
+    history.pushState(newState("at 500"), "", "?more");
+    scrollTo(0, 500);
+    setTimeout(() => location.reload(), 50);
+  }],
+  ["Back to the scrolled one", () => history.back()],
+  ["Back to the first scrolled one", () => history.back()],
+];
+let leaving = null;
+for (const type of ["beforeunload", "pagehide", "unload"]) {
+  addEventListener(type, () => {
+    if (!leaving) return;
+    log(`${type}: state ${stateText(history.state)}`);
+    history.replaceState(newState(`${leaving} ${type}`), "");
+  });
+}
+const arrived = what => {
+  const step = Number(sessionStorage.getItem("step") || 0);
+  if (step === 0) sessionStorage.setItem("base", history.length - 1);
+  base = Number(sessionStorage.getItem("base"));
+  log(`${what}: ${where()} state ${stateText(history.state)}`);
+  setTimeout(() => {
+    if (what.startsWith("popstate at")) log(`scrolled to ${scrollY}`);
+    if (step === steps.length) { window.__log = lines; return; }
+    sessionStorage.setItem("step", step + 1);
+    log(`-- ${steps[step][0]}`);
+    steps[step][1]();
+  }, 50);
+};
+addEventListener("popstate", e => { if (e.state) arrived(`popstate ${stateText(e.state)}`); });
+addEventListener("hashchange", () => log("hashchange"));
+addEventListener("load", () => arrived(`load, at first ${stateText(atStart)}`));
+</script>
+<div style="height: 5000px"></div>
