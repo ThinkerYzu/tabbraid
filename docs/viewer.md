@@ -103,7 +103,7 @@ Standalone and HTTP viewer modes require `API_PROCESS=all`, which is their defau
 | Images | PNG, JPEG, GIF, WebP, BMP, ICO, AVIF metadata and SVG intrinsic sizes are supported. Raster sizing uses metadata rather than decoding all pixels. Displayed images still load separately in the viewer browser, unless the launcher has [`--proxy-resources`](#fetch-display-resources-through-tabbraid-opt-in). Some intrinsic-size and painted-image behavior remains incomplete. |
 | Permissions | Saved profile decisions, inherited host decisions and relevant default preferences seed API answers. Queries do not create grants or display original-site prompts in the viewer. Storage estimates cover localStorage payloads, not total browser quota usage. Frame policies, permission-change events and quota accounting remain incomplete; the origin-private file system (OPFS) is unavailable. |
 | WebGL | Real OpenGL ES contexts execute in the API process, including while detached. The viewer replays a bounded command journal to display the result. Native calls do not depend on viewer attachment; detached execution is not a black-pixel dummy in this mode. |
-| Media | Plain standalone mode has no playback decoder and reports negative media capabilities. HTTP viewer mode uses the attached browser's codecs, media elements and MediaSource backend. A document's capability checks made before any viewer has attached to it are answered from the native profile's `store/media-types.json` (the answers its viewers' browser gave before) or, for a type not there, wait for the first viewer, which answers them; after that, capabilities are negative while detached. A wait holds the page's script, so its whole startup waits with it (Instagram's, task 9a0d7). Backend changes invalidate runtime caches. A media element outside the document (an `Audio()` object, or a detached clone a player uses to test the autoplay policy) plays in a detached element of the viewer's copy document, so the browser's autoplay policy settles its `play()`; one with a MediaSource does not play until it is in the document. |
+| Media | Plain standalone mode has no playback decoder and reports negative media capabilities. HTTP viewer mode uses the attached browser's codecs, media elements and MediaSource backend. A document's capability checks made before any viewer has attached to it are answered from the native profile's `store/media-types.json` (the answers its viewers' browser gave before) or, for a type not there, wait for the first viewer, which answers them, [for a limited time](#media-type-queries-before-a-viewer); after that, capabilities are negative while detached. A wait holds the page's script, so its whole startup waits with it (Instagram's, task 9a0d7). Backend changes invalidate runtime caches. A media element outside the document (an `Audio()` object, or a detached clone a player uses to test the autoplay policy) plays in a detached element of the viewer's copy document, so the browser's autoplay policy settles its `play()`; one with a MediaSource does not play until it is in the document. |
 
 ## Local demo service
 
@@ -127,7 +127,13 @@ A page's thread that waited 1 s in all for TabBraid's other processes, within ab
 bridge-slow 1766620000.123 page waited 8004 ms of 8004 ms: fetch 8004 ms in 1; longest fetch 8004 ms https://example.com/data.json
 ```
 
-A media type query (`canPlayType`, `isTypeSupported`) made before any viewer has attached waits for the first viewer with no limit, unless the profile has the answer from an earlier one. The launcher says so when that wait starts: `bridge-slow ... page waits for the first viewer: mediaType ...`.
+<a id="media-type-queries-before-a-viewer"></a>A media type query (`canPlayType`, `isTypeSupported`) made before any viewer has attached waits for the first viewer, unless the profile has the answer from an earlier one. The page runs nothing else meanwhile. The wait ends without a viewer:
+
+- after 60 seconds;
+- 5 seconds after an MCP command, such as `page.evaluate`, `page.navigate` or `runtime.open`, began to wait for the page;
+- at once if the query comes from a command's own script.
+
+The page then hears that the type does not play. After either of the first two, later queries and later pages do not wait until a viewer attaches. A page that asked before the viewer came may need **Reload** to play. The launcher says when a wait starts, `bridge-slow ... page waits for the first viewer: mediaType ...`, and when it gives up, `bridge-slow ... no viewer came: ...`.
 
 Click, type and scroll in the viewer. Close its tab or use Disconnect, then open the same URL again: the current document's runtime, JavaScript state, form state and scroll position survive. Each attachment replaces the previous active viewer. A disconnected viewer's lease expires within five seconds; the runtime hibernates under its existing timer rules and wakes on attachment. A started page is visible while its first viewer comes, for up to 60 seconds, as a tab opened to be seen: hidden from the start, a page puts off the work it does for a visible document until the viewer has already shown it (Instagram's post-load reset to the top then undid the owner's first scroll, task 9a0d7). With `--mcp-keep-visible`, MCP page tools also keep a page without a viewer visible while they use it ([MCP service](mcp.md#keep-a-page-visible-while-tools-use-it)).
 
@@ -255,7 +261,7 @@ Longer playback stops once the default media replay retention quota (32 MiB, 10,
 
 Reloading the viewer tab, or opening the viewer URL in a new tab, while a YouTube video plays keeps it playing on the same live page. The sound stays off until you click the page (see [Media and replay quota](#media-and-replay-quota)).
 
-Starting the viewer directly at a YouTube watch URL plays after one click on the player: the page's codec checks wait for the first viewer instead of hearing that nothing plays. After a search the results appear, but the status line and Back still show the home page.
+Starting the viewer directly at a YouTube watch URL plays after one click on the player: the page's codec checks wait for the first viewer ([up to 60 seconds](#media-type-queries-before-a-viewer)) instead of hearing that nothing plays. After a search the results appear, but the status line and Back still show the home page.
 
 ### Navigation and history
 

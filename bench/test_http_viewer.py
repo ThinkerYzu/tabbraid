@@ -1375,6 +1375,65 @@ setTimeout(() => setTimeout(() => {
         thread.start(); v.stop(); thread.join(2); self.assertFalse(thread.is_alive())
         self.assertEqual(results[2]["ok"][:2], [False, ""])
 
+    def test_media_query_wait_is_bounded_without_a_viewer(self):
+        # GAPS B432: in a page driven only over MCP no viewer ends the wait
+        class Commands:
+            need = None
+
+            def page_needed(self):
+                return self.need
+
+            def document_replaced(self, *args):
+                pass
+        ask = lambda v, kind="video/mp4": v.media_type({"type": kind})["ok"]
+
+        def timed(v):
+            began = time.monotonic()
+            self.assertEqual(ask(v), [False, "", v.media_epoch, False])  # (False: the runtime does not keep it)
+            return time.monotonic() - began
+        # no command: for first_attach; the next query and document do not wait
+        v = Viewer("demo", "http://example.test/", [800, 600], first_attach=0.5)
+        self.assertGreater(timed(v), 0.3)
+        self.assertLess(timed(v), 0.1)
+        v.navigation_committed("http://example.test/next", 2)
+        self.assertLess(timed(v), 0.1)
+        self.assertEqual(v.stats["media_attach_waits"], 1)
+        # a viewer that attaches after all answers, and the document after it waits again
+        session = v.attach([800, 600])["session"]
+        results = []
+        thread = threading.Thread(target=lambda: results.append(ask(v)))
+        thread.start()
+        v.media_type_reply(session, v.poll(session, 0)["mediaType"]["id"], [True, "probably"])
+        thread.join(1)
+        self.assertEqual(results[0][:2], [True, "probably"])
+        v.navigation_committed("http://example.test/last", 3)
+        self.assertGreater(timed(v), 0.3)
+        # a command waits for the page: a lease from then on
+        v = Viewer("demo", "http://example.test/", [800, 600], lease=0.5)
+        v.observer = Commands()
+        v.observer.need = "waiting"
+        took = timed(v)
+        self.assertGreater(took, 0.4)
+        self.assertLess(took, 3)
+        # a command's own turn asks: no wait, and a later query still waits for the viewer
+        v = Viewer("demo", "http://example.test/", [800, 600])
+        v.observer = Commands()
+        v.observer.need = "now"
+        self.assertLess(timed(v), 0.1)
+        self.assertTrue(v.viewer_expected)
+        # a viewer that attaches while a command waits is asked
+        v = Viewer("demo", "http://example.test/", [800, 600], lease=5)
+        v.observer = Commands()
+        v.observer.need = "waiting"
+        thread = threading.Thread(target=lambda: results.append(ask(v)))
+        thread.start()
+        thread.join(0.3)
+        self.assertTrue(thread.is_alive())
+        session = v.attach([800, 600])["session"]
+        v.media_type_reply(session, v.poll(session, 0)["mediaType"]["id"], [True, "maybe"])
+        thread.join(1)
+        self.assertEqual(results[1][:2], [True, "maybe"])
+
     def test_media_capabilities_and_event_epochs(self):
         v = Viewer("demo", "http://example.test/", [800, 600])
         session = v.attach([800, 600])["session"]

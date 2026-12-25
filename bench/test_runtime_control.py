@@ -80,6 +80,16 @@ class BrokerChecks(unittest.TestCase):
         self.assertEqual(self.broker.status("a")["result"], {"kind": "value", "value": "a"})
         self.assertEqual(self.viewer.session, session)
 
+    def test_page_needed(self):
+        # (GAPS B432) the page-state read sent at readiness is no command
+        self.assertIsNone(self.broker.page_needed())
+        self.execute("a")
+        self.assertEqual(self.broker.page_needed(), "waiting")
+        events = self.rt.take()
+        self.assertEqual(self.broker.page_needed(), "now")
+        self.rt.answer(events[0], '"a"')
+        self.assertIsNone(self.broker.page_needed())
+
     def test_queue_bound_and_control_ops_stay_available(self):
         for i in range(runtime_control.MAX_QUEUED):
             self.execute(f"q{i}")

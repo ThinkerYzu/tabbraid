@@ -86,6 +86,10 @@ Add `--mcp-keep-visible` to `--mcp` or `--mcp-stdio` to keep the page visible wh
 - While a viewer is attached, its browser tab decides: if that tab is hidden, so is the page.
 - The option is off by default, and a launcher without it refuses it as an unknown argument.
 
+## Media in a page without a viewer
+
+The viewer's browser decides which media types play. With no viewer attached, the first page that asks holds your command for about 5 seconds, in case a viewer is opening, and then hears that nothing plays. Later pages do not wait. To play media, open the viewer at the `VIEWER_URL` that the launcher printed before or while you open the page. If you open it later, reload the page. [Details](viewer.md#media-type-queries-before-a-viewer)
+
 ## Subscribe to new tabs
 
 The resource `mini-runtime://viewer/windows` lists the current page's open child tabs. Each entry has an `id`, the destination `url` from opening the tab, and `state` (`opening` or `ready`). A ready tab includes a tokenized `viewer_url` you can open in a browser. Closed and failed tabs disappear from the snapshot.

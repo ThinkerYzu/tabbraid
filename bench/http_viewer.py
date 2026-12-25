@@ -248,6 +248,9 @@ class Viewer:
         # whether a viewer has attached since this document began: until one has, a capability
         # query waits for it instead of answering negative (task 6416e)
         self.document_attached = False
+        # whether a query may still wait like that: not after a wait that no viewer ended, for this
+        # document or a later one, until a viewer attaches (_await_first_viewer)
+        self.viewer_expected = True
         # the viewer browsers' capability answers, by media type, kept in the native profile's store
         # (task 9a0d7, GAPS B216): a query before the first viewer gets the answer the profile's
         # browser gave before, at once, as Firefox answers from its own codecs; the wait froze
@@ -469,7 +472,7 @@ class Viewer:
             self.viewport = viewport
             self.visible = True
             self._resync()
-            self.document_attached = True
+            self.document_attached = self.viewer_expected = True
             self.stats["attachments"] += 1
             self.committed_at = None
             self.windows_floor = self.windows_seq
@@ -831,7 +834,8 @@ class Viewer:
         for the first one: a page opened at its URL checks its codecs while it loads, before anyone
         opens the viewer, and a player that hears "nothing plays" then never asks again (YouTube,
         task 6416e), unless the profile kept that type's answer from an earlier viewer (media_cache).
-        Once a viewer has attached, a detached query is answered negative at once."""
+        The wait is bounded (_await_first_viewer). With no viewer after it, or once a viewer has
+        attached and gone, the answer is negative, and the runtime does not keep it."""
         kind = req.get("type", "")
         if not isinstance(kind, str) or len(kind) > 4096:
             return {"err": "Invalid media type"}
@@ -840,12 +844,9 @@ class Viewer:
             if not self.document_attached and kind in self.media_cache:
                 self.stats["media_cache_answers"] += 1
                 return {"ok": [*self.media_cache[kind], self.media_epoch, True]}
-            if not self.document_attached and not self.stop_requested:
-                self.stats["media_attach_waits"] += 1
-                # (said as it starts: with no viewer it has no end, so the runtime's own line never comes)
-                print(f"bridge-slow {time.time():.3f} page waits for the first viewer: mediaType {kind[:200]!r}", file=sys.stderr, flush=True)
-                while not self.document_attached and not self.stop_requested:
-                    self.lock.wait(1)
+        self._await_first_viewer(kind)
+        with self.lock:
+            self._expire()
             epoch, session = self.media_epoch, self.session
             if not session or self.stop_requested:
                 return {"ok": [False, "", epoch, False]}
@@ -870,6 +871,36 @@ class Viewer:
                 return {"ok": [False, "", self.media_epoch, False]}
             self._remember_media_type(kind, query["reply"])
             return {"ok": [*query["reply"], epoch, True]}
+
+    def _await_first_viewer(self, kind):
+        """Hold a media type query until the document's first viewer attaches, or none is expected.
+
+        The page's thread and the driver's main thread stand still meanwhile, so no command of an
+        MCP client reaches the page (GAPS B432). The wait ends without a viewer:
+        - after `first_attach` seconds;
+        - a lease after a command was first seen waiting for the page: a client is driving it, and
+          a viewer that opens at the same time still has those seconds;
+        - at once while a command's own turn asks, since a turn over a second ends the runtime.
+        Call it without the lock: the broker's lock is never taken under it."""
+        began, waiting_since, waited = time.monotonic(), None, False
+        while True:
+            need = self.observer.page_needed() if self.observer else None
+            with self.lock:
+                if self.document_attached or self.stop_requested or not self.viewer_expected or need == "now":
+                    return
+                now = time.monotonic()
+                if need and waiting_since is None:
+                    waiting_since = now
+                if now - began >= self.first_attach or waiting_since is not None and now - waiting_since >= self.lease:
+                    self.viewer_expected = False
+                    print(f"bridge-slow {time.time():.3f} no viewer came: media types are answered negative until one attaches", file=sys.stderr, flush=True)
+                    return
+                if not waited:
+                    waited = True
+                    self.stats["media_attach_waits"] += 1
+                    # (said as it starts: the runtime's own line comes only when the wait ends)
+                    print(f"bridge-slow {time.time():.3f} page waits for the first viewer: mediaType {kind[:200]!r}", file=sys.stderr, flush=True)
+                self.lock.wait(0.1)
 
     def _remember_media_type(self, kind, reply):
         """Keeps a viewer browser's answer in the profile's capability file (media_cache)."""

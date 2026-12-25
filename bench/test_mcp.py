@@ -772,6 +772,42 @@ class Headless(Service):
         self.assertTrue(any("longest fetch" in line and line.endswith(f" http://127.0.0.1:{port}/slow") for line in lines), lines)
         self.assertNotIn("secret", "".join(lines))
 
+    def test_media_type_query_without_a_viewer(self):
+        """B432: with no viewer, a page that asks for media types answers commands, also one whose own
+        script asks; the page hears that nothing plays"""
+        (self.root / "site" / "media.html").write_text("""<!doctype html><title>media</title><script>
+            const video = document.createElement('video');
+            window.answers = ['video/mp4', 'video/webm', 'audio/mp4'].map(t => [video.canPlayType(t), MediaSource.isTypeSupported(t)]);
+            </script>""")
+        self.start(self.base + "whole.html")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+                # (in the command's own turn, which may take a second)
+                self.assertEqual(await self.value_of(client, rid, doc, "() => document.createElement('video').canPlayType('video/mp4')"), "")
+                for name in ("media.html?1", "media.html?2"):
+                    began = time.monotonic()
+                    await self.ok(client, "page.navigate", runtime_id=rid, document_id=doc, action="goto", url=self.base + name,
+                                  operation_id=self.op("go"))
+                    doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+                    self.assertEqual(await self.value_of(client, rid, doc, "() => answers"), [["", False]] * 3)
+                    took.append(time.monotonic() - began)
+                # runtime.open waits for a page that asks while it loads; the new runtime may get a viewer
+                await self.ok(client, "runtime.close", runtime_id=rid, operation_id=self.op("close"))
+                began = time.monotonic()
+                opened = await self.ok(client, "runtime.open", url=self.base + "media.html", operation_id=self.op("open"))
+                took.append(time.monotonic() - began)
+                doc = next(f for f in opened["frames"] if f["frame_id"] == "main")["document_id"]
+                self.assertEqual(await self.value_of(client, opened["runtime_id"], doc, "() => answers"), [["", False]] * 3)
+        took = []
+        self.run_async(flow())
+        self.assertLess(took[0], 9)
+        self.assertGreater(took[2], 4)
+        self.assertLess(took[2], 15)
+        self.assertLess(took[1], 3, "no viewer came for the document before: this one does not wait")
+
     def test_slow_frame_documents_do_not_hold_the_page(self):
         """B550: while the documents of frames of the page's origin and site are fetched, the page runs its
         timers and IndexedDB; its load waits for them; a replaced or removed frame drops its document"""

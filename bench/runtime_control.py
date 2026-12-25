@@ -375,6 +375,7 @@ class Broker:
                       "cancelled_queued": 0, "cancelled_running": 0, "deadlines": 0, "document_changes": 0, "runtime_exits": 0,
                       "sync_turns": 0, "cancel_acks": 0, "terminations": 0}
         self.stopping = False
+        self.open_calls = 0         # Application.open calls that wait for their document
         self.supervisor = threading.Thread(target=self._supervise, name="runtime-control", daemon=True)
         self.supervisor.start()
 
@@ -500,6 +501,17 @@ class Broker:
                 self._finish(op, "done")
             self._probe(doc)
             self.lock.notify_all()
+
+    def page_needed(self):
+        """What the operations need of a page whose thread is held up: "now" when a runtime took a
+        record, or was sent a cancel record, and is killed if it does not answer within a second;
+        "waiting" when a record is not taken yet, or a page.navigate or runtime.open waits for its page
+        to load; None. The broker's own page-state reads do not count."""
+        with self.lock:
+            ops = [op for op in self.ops.values() if op.state != "terminating"]
+            if any(op.ack is not None or op.record is not None and op.record.get("taken") for op in ops):
+                return "now"
+            return "waiting" if self.open_calls or any(op.record is not None or op.state == "navigating" for op in ops) else None
 
     def navigation_outcome(self, kind, url, message):
         """The viewer's navigation did not commit (`kind` failed: its load failed; refused: the runtime
@@ -1433,17 +1445,21 @@ class Application:
         runtime_id = self.request_open(url, viewport)
         end = time.monotonic() + OPEN_TIMEOUT_S
         with broker.lock:
-            while True:
-                slot = broker.slot
-                if slot is None or slot["id"] != runtime_id:
-                    prev = broker.previous or {}
-                    raise ControlError("runtime_exited", f"the runtime ended while opening: {prev.get('error') or prev.get('state')}",
-                                       "open", "unknown")
-                if slot["state"] == "ready":
-                    break
-                if time.monotonic() >= end:
-                    raise ControlError("deadline_exceeded", "the document did not become ready in time; the runtime stays open", "open", "started")
-                broker.lock.wait(0.2)
+            broker.open_calls += 1
+            try:
+                while True:
+                    slot = broker.slot
+                    if slot is None or slot["id"] != runtime_id:
+                        prev = broker.previous or {}
+                        raise ControlError("runtime_exited", f"the runtime ended while opening: {prev.get('error') or prev.get('state')}",
+                                           "open", "unknown")
+                    if slot["state"] == "ready":
+                        break
+                    if time.monotonic() >= end:
+                        raise ControlError("deadline_exceeded", "the document did not become ready in time; the runtime stays open", "open", "started")
+                    broker.lock.wait(0.2)
+            finally:
+                broker.open_calls -= 1
             out = broker.info(runtime_id)
         out["viewer_url"] = self.service.url
         return out
