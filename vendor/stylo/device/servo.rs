@@ -390,9 +390,12 @@ impl Device {
                 | SystemColor::Buttonshadow
                 | SystemColor::Field
                 | SystemColor::Menu
+                | SystemColor::MozCombobox
                 | SystemColor::Selecteditemtext
                 | SystemColor::Threedface => srgb(43, 42, 51),
-                SystemColor::Threeddarkshadow => srgb(34, 33, 40),
+                SystemColor::MozButtondisabledface
+                | SystemColor::MozDisabledfield
+                | SystemColor::Threeddarkshadow => srgb(34, 33, 40),
                 SystemColor::Activecaption
                 | SystemColor::Appworkspace
                 | SystemColor::Background
@@ -408,6 +411,7 @@ impl Device {
                 | SystemColor::Inactivecaptiontext
                 | SystemColor::Infotext
                 | SystemColor::Menutext
+                | SystemColor::MozComboboxtext
                 | SystemColor::Windowtext => srgb(251, 251, 254),
                 SystemColor::Graytext
                 | SystemColor::Windowframe => srgb(117, 116, 122),
@@ -438,7 +442,10 @@ impl Device {
                 SystemColor::Buttonface
                 | SystemColor::Buttonhighlight
                 | SystemColor::Buttonshadow
+                | SystemColor::MozCombobox
                 | SystemColor::Threedface => srgb(233, 233, 237),
+                SystemColor::MozButtondisabledface => AbsoluteColor::srgb_legacy(233, 233, 237, 128. / 255.),
+                SystemColor::MozDisabledfield => AbsoluteColor::srgb_legacy(255, 255, 255, 128. / 255.),
                 SystemColor::Activecaption
                 | SystemColor::Appworkspace
                 | SystemColor::Background
@@ -456,6 +463,7 @@ impl Device {
                 | SystemColor::Infotext
                 | SystemColor::Marktext
                 | SystemColor::Menutext
+                | SystemColor::MozComboboxtext
                 | SystemColor::Windowtext => srgb(0, 0, 0),
                 SystemColor::Graytext
                 | SystemColor::Inactivecaptiontext => srgb(109, 109, 109),

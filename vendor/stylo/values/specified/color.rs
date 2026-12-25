@@ -515,6 +515,14 @@ pub enum SystemColor {
     Menutext,
     Windowtext,
     Inactivecaptiontext,
+
+    // Gecko's own, which its sheets give form controls. Only the combobox's are for pages too.
+    MozCombobox,
+    MozComboboxtext,
+    #[parse(condition = "ParserContext::chrome_rules_enabled")]
+    MozDisabledfield,
+    #[parse(condition = "ParserContext::chrome_rules_enabled")]
+    MozButtondisabledface,
 }
 
 #[cfg(feature = "servo")]
@@ -580,7 +588,7 @@ impl Color {
                         return Ok(Color::System(system));
                     }
                     #[cfg(feature = "servo")]
-                    if let Ok(system) = input.try_parse(SystemColor::parse) {
+                    if let Ok(system) = input.try_parse(|i| SystemColor::parse(context, i)) {
                         return Ok(Color::System(system));
                     }
                 }

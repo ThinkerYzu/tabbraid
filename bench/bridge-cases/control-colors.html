@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>control-colors</title>
+<!-- B535 (task ec50932e): the system colors Firefox's own sheets give form controls, enabled and
+     disabled, in light and dark, and which of them a page may name. Buttons under the mouse or pressed are
+     left out: the runtime has no :hover or :active state (B302). -->
+<style>
+  body { margin: 8px; font: 16px sans-serif; }
+  .box { padding: 6px; }
+  #dark { color-scheme: dark; background: canvas; }
+  .own button { border-color: rgb(1, 2, 3); background-color: rgb(4, 5, 6); }
+</style>
+<div class="box" id="light"></div>
+<div class="box" id="dark"></div>
+<div class="box own"><button id="own">own</button> <button id="ownoff" disabled>own</button></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const SIDES = ["top", "right", "bottom", "left"];
+const read = (el, pseudo) => {
+  const s = getComputedStyle(el, pseudo), borders = SIDES.map(d => ["width", "style", "color"].map(p => s.getPropertyValue(`border-${d}-${p}`)).join(" "));
+  return `${s.color} on ${s.backgroundColor}, border ${borders.every(b => b === borders[0]) ? borders[0] : borders.join(" / ")}`;
+};
+const CONTROLS = {
+  button: "<button>b</button>", submit: "<input type=submit value=s>", reset: "<input type=reset value=r>", inputbutton: "<input type=button value=i>",
+  color: "<input type=color>", file: "<input type=file>", text: "<input size=4>", date: "<input type=date>", number: "<input type=number>", checkbox: "<input type=checkbox>", radio: "<input type=radio>",
+  range: "<input type=range>", image: "<input type=image>", textarea: "<textarea cols=4 rows=1></textarea>", select: "<select><option>o</option></select>",
+  multiple: "<select multiple size=2><option>o</option></select>", listbox: "<select size=2><option>o</option><optgroup label=g></optgroup></select>",
+  fieldset: "<fieldset>f</fieldset>", progress: "<progress value=1 max=2></progress>", meter: "<meter value=1 max=2></meter>",
+};
+
+for (const scheme of ["light", "dark"]) {
+  const box = document.getElementById(scheme);
+  for (const [name, html] of Object.entries(CONTROLS)) {
+    const span = document.createElement("span");
+    span.innerHTML = html;
+    const el = span.firstChild, off = el.cloneNode(true);
+    el.id = `${scheme}-${name}`; off.id = `${el.id}-off`;
+    if ("disabled" in off) off.disabled = true;
+    box.append(el, " ", off, " ");
+    log(`${el.id}: ${read(el)}`);
+    if (off.disabled) log(`${off.id}: ${read(off)}`);
+    if (name === "file") log(`${el.id} button: ${read(el, "::file-selector-button")}`), log(`${off.id} button: ${read(off, "::file-selector-button")}`);
+    if (name === "select" || name === "listbox") {
+      const option = el.querySelector("option"), was = read(option);
+      option.disabled = true;
+      log(`${el.id} option: ${was}; disabled: ${read(option)}`);
+      option.disabled = false;
+    }
+  }
+}
+log(`own: ${read(own)}; disabled: ${read(ownoff)}`);
+const button = document.getElementById("light-button");
+button.disabled = true; log(`disabled later: ${read(button)}`);
+button.disabled = false; log(`enabled again: ${read(button)}`);
+
+// what a page may name: the combobox's colors, but not those of buttons and disabled fields
+const probe = document.createElement("i");
+document.body.append(probe);
+for (const name of ["-moz-Combobox", "-moz-ComboboxText", "-moz-ButtonDisabledFace", "-moz-DisabledField", "-moz-ButtonHoverFace", "-moz-ButtonHoverText", "-moz-ButtonHoverBorder",
+  "-moz-ButtonActiveFace", "-moz-ButtonActiveText", "-moz-ButtonActiveBorder"]) {
+  probe.style.color = ""; probe.style.color = name;
+  const light = getComputedStyle(probe).color;
+  probe.style.colorScheme = "dark";
+  log(`${name}: ${CSS.supports("color", name)} ${JSON.stringify(probe.style.color)} ${light} ${getComputedStyle(probe).color}`);
+  probe.style.colorScheme = "";
+}
+probe.remove();
+</script>

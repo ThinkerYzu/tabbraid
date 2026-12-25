@@ -68,15 +68,14 @@ for (const n of NAMES) {
 }
 
 // ---- the controls' own ----
-const FORM = ["color", "background-color", "display", "opacity", "width", "height", "white-space", "overflow-x", "padding-left", "margin-left", "border-top-width", "border-top-style", "box-sizing", "font-size", "cursor", "user-select"];
+const FORM = ["color", "background-color", "display", "opacity", "width", "height", "white-space", "overflow-x", "padding-left", "margin-left", "border-top-width", "border-top-style", "border-top-color", "box-sizing", "font-size", "cursor", "user-select"];
 for (const [id, n] of [["text", "placeholder"], ["textr", "placeholder"], ["area", "placeholder"], ["file", "file-selector-button"], ["filer", "file-selector-button"],
   ["range", "-moz-range-track"], ["range", "-moz-range-progress"], ["range", "-moz-range-thumb"], ["ranger", "-moz-range-track"],
   ["ranger", "-moz-range-progress"], ["ranger", "-moz-range-thumb"], ["color", "-moz-color-swatch"], ["colorr", "-moz-color-swatch"], ["progress", "-moz-progress-bar"],
   ["progressr", "-moz-progress-bar"], ["meter", "-moz-meter-bar"], ["meterr", "-moz-meter-bar"], ["closed", "details-content"], ["open", "details-content"],
   ["detailsr", "details-content"], ["dialog", "backdrop"]])
   log(`#${id}::${n}: ${read($(id), "::" + n, FORM)}`);
-// (a button's border color and a disabled one's background are not Firefox's yet, here as on <button>)
-log(`disabled: ${read($("fileoff"), "::file-selector-button", ["color", "border-top-style", "cursor"])}`);
+log(`disabled: ${read($("fileoff"), "::file-selector-button", ["color", "background-color", "border-top-style", "border-top-color", "cursor"])}`);
 log(`content-visibility: ${read($("closed"), "::details-content", ["content-visibility"])} ${read($("open"), "::details-content", ["content-visibility"])}`);
 log(`marker: ${read($("li"), "::marker", ["color", "white-space", "font-size"])}`);
 log(`important: ${read($("imp"), "::first-letter", ["color"])}`);

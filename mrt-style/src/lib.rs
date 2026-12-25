@@ -299,17 +299,16 @@ impl RegisteredSpeculativePainters for NoPainters {
 /// so every marker lost the rule. The two compound selectors are removed (a `::marker` of a
 /// generated box is not made here).
 ///
-/// forms.css needs four more rewrites (the pseudo-class one is last), because Stylo's servo configuration drops the whole rule or
+/// forms.css needs three more rewrites, because Stylo's servo configuration drops the whole rule or
 /// declaration that has these (and the button, input and select boxes lost their font, borders and
 /// padding):
 ///   - `font: -moz-field`, `-moz-button` and `-moz-list` (system fonts) become `13.3333px system-ui`,
 ///     which is what Gecko's GTK look-and-feel gives them when no GTK font is set: 10pt in the
 ///     system UI font. The rest of the `font` shorthand resets (line-height, weight, style) as for
 ///     a system font. (`-moz-fixed` is understood and stays.)
-///   - the system colors in `border` shorthands (`ButtonBorder`, `ThreeDFace`, `ThreeDShadow`) become
-///     a plain gray: a `border` with an invalid color is dropped whole, and the border width with it.
-///   - the pseudo-class `:-moz-select-list-box` becomes the attribute test of a list box: `select:is([multiple], [size]:not([size="0"], [size="1"], [size=""]))`
-///     (HTMLSelectElement::Size is the `size` attribute as an unsigned integer, 0 when missing or malformed).
+///   - the pseudo-class `:-moz-select-list-box` becomes the attribute test of a list box: `select:is([multiple], [size]:where(:not([size="0"], [size="1"], [size=""])))`
+///     (the `:where()` keeps the specificity of one pseudo-class, so `select:disabled` still wins;
+///     HTMLSelectElement::Size is the `size` attribute as an unsigned integer, 0 when missing or malformed).
 ///     The rules for it had `padding-inline: 0` and the forced `line-height: normal` of the options.
 ///   - the selectors of a text control's and a select's inner boxes (`::-moz-text-control-editing-root`,
 ///     `::-moz-text-control-preview`, `::-moz-select-content`; unknown here) are removed from the
@@ -320,12 +319,6 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     const BORDER: &str = ":-moz-table-border-nonzero";
     const MARKER: &str = "::marker,\n::before::marker,\n::after::marker {";
     const SYSTEM_FONTS: [&str; 3] = ["font: -moz-field;", "font: -moz-button;", "font: -moz-list;"];
-    const SYSTEM_COLOR_BORDERS: [(&str, &str); 4] = [
-        ("border: 2px inset ButtonBorder;", "border: 2px inset gray;"),
-        ("border: 2px outset ButtonBorder;", "border: 2px outset gray;"),
-        ("border: 2px groove ThreeDFace;", "border: 2px groove gray;"),
-        ("border: 1px solid ThreeDShadow;", "border: 1px solid gray;"),
-    ];
     const PLACEHOLDER_LISTS: [(&str, &str); 6] = [
         ("\n::placeholder,\n::-moz-text-control-editing-root,\n::-moz-text-control-preview {", "\n::placeholder {"),
         ("\n::placeholder,\n::-moz-text-control-preview {", "\n::placeholder {"),
@@ -336,7 +329,7 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     ];
     // A select with `multiple` or a size above 1 is a list box (the pseudo-class :-moz-select-list-box).
     const SELECT_LIST_BOX: &str = ":-moz-select-list-box";
-    const SELECT_LIST_BOX_SELECTOR: &str = ":is([multiple], [size]:not([size=\"0\"], [size=\"1\"], [size=\"\"]))";
+    const SELECT_LIST_BOX_SELECTOR: &str = ":is([multiple], [size]:where(:not([size=\"0\"], [size=\"1\"], [size=\"\"])))";
     // The states of a dir attribute (Gecko: nsGenericHTMLElement::AfterSetAttr, HTMLElement::HTMLElement):
     // HAS_DIR_ATTR for any dir attribute (valid or not), HAS_DIR_ATTR_LTR and _RTL for dir=ltr and
     // dir=rtl (any case), HAS_DIR_ATTR_LIKE_AUTO for dir=auto and for a bdi without a valid dir. Stylo
@@ -356,7 +349,6 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         || css.contains(BORDER)
         || css.contains(MARKER)
         || SYSTEM_FONTS.iter().any(|f| css.contains(f))
-        || SYSTEM_COLOR_BORDERS.iter().any(|(b, _)| css.contains(b))
         || PLACEHOLDER_LISTS.iter().any(|(l, _)| css.contains(l));
     if !needs_patch {
         return std::borrow::Cow::Borrowed(css);
@@ -368,10 +360,6 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     let mut out = out.replace(BORDER, ":-servo-nonzero-border").replace(MARKER, "::marker {");
     for f in SYSTEM_FONTS {
         out = out.replace(f, "font: 13.3333px system-ui;");
-    }
-    // only the `border:` shorthands (a `border-color: ButtonBorder` only loses its color)
-    for (from, to) in SYSTEM_COLOR_BORDERS {
-        out = out.replace(from, to);
     }
     for (from, to) in PLACEHOLDER_LISTS {
         out = out.replace(from, to);
