@@ -37,13 +37,13 @@ async function box(style = "") {
   events = [];
   return s;
 }
-// (`kinds`: only which events came: Firefox sends a second scrollend after a scroll anchoring move)
-async function step(name, el, change, kinds = false) {
+// (a read between frames, as here: scroll anchoring gives a second scrollend, APZ's, GAPS B585)
+async function step(name, el, change) {
   const before = at(el);
   change();
   const now = at(el);
   await frames();
-  log(`${name}: ${before} -> ${now}, later ${at(el)} [${kinds ? [...new Set(events)] : events}]`);
+  log(`${name}: ${before} -> ${now}, later ${at(el)} [${events}]`);
   events = [];
 }
 (async () => {
@@ -87,7 +87,34 @@ async function step(name, el, change, kinds = false) {
     s.scrollTop = 999;
     await frames(); events = [];
     const rows = [...s.children];
-    await step(`rows removed ${name}`, s, () => gone.forEach(i => rows[i].remove()), true);
+    await step(`rows removed ${name}`, s, () => gone.forEach(i => rows[i].remove()));
+  }
+  // which moves get APZ's scrollend (GAPS B585): by when the layout is read, by what else the page
+  // does before the paint, and by where the container is
+  const many = async (style = "") => {
+    s = await box(style);
+    s.innerHTML = Array.from({ length: 40 }, () => '<i style="display:block;height:50px"></i>').join("");
+    s.scrollTop = 500;
+    await frames(); await frames(); events = [];
+    return s;
+  };
+  const cut = () => s.firstChild.remove(), end = () => { while (s.scrollHeight > 500) s.lastChild.remove(); };
+  const frame = () => new Promise(r => requestAnimationFrame(r));
+  for (const [name, change, style] of [
+    ["", cut], ["twice", () => { cut(); s.scrollTop; cut(); }],
+    ["and put back", () => { const i = s.firstChild; i.remove(); s.scrollTop; s.prepend(i); }],
+    ["then scrolled", () => { cut(); s.scrollTop; s.scrollTop = 300; }],
+    ["after a scroll", () => { s.scrollTop = 600; cut(); }],
+    ["overflow hidden", cut, "overflow: hidden"], ["overflow hidden on x", cut, "overflow: hidden auto"],
+    ["invisible", cut, "visibility: hidden"], ["opacity 0", cut, "opacity: 0"],
+    ["above the page", cut, "position: absolute; top: -200px"], ["just below the viewport", cut, "position: absolute; top: calc(100vh + 50px)"],
+    ["far below", cut, "position: absolute; top: 2800px"], ["far below, clamped", end, "position: absolute; top: 2800px"],
+  ]) {
+    s = await many(style);
+    await step(`anchored ${name}`, s, change);
+    s = await many(style);
+    await frame();
+    await step(`anchored ${name}, in a frame`, s, change);
   }
   // a flex container, and one inside another
   s = await box("display: flex; flex-direction: column");
@@ -142,6 +169,13 @@ async function step(name, el, change, kinds = false) {
   await pageStep("made shorter", () => { $("tail").style.height = "500px"; });
   await pageStep("made narrower", () => { $("tail").style.width = "3500px"; });
   await pageStep("hidden", () => { $("tail").style.display = "none"; });
+  // scroll anchoring in the document
+  $("page").innerHTML = "<div style='height:200px'></div><div style='height:200px'></div><div style='height:2000px'></div>";
+  scrollTo(0, 1000); await frames(); events = [];
+  await step("page anchored", page, () => $("page").firstChild.remove());
+  await frame();
+  await step("page anchored, in a frame", page, () => $("page").firstChild.remove());
+  $("page").innerHTML = "";
   page.style.overflow = "hidden";
   await pageStep("overflow hidden, made shorter", () => { $("page").style.height = "2500px"; });
   page.style.overflow = "";

@@ -1084,7 +1084,7 @@
   // (the wall clock as the runtime found it: a page may replace Date, as the replay's deterministic
   // script does)
   const wallNow = share("wallNow", () => Date.now);
-  const clock = share("clock", () => ({ now: 0, next: 1, nesting: 0, ranFrame: false, realFrom: wallNow(), blocked: 0, taskAt: 0 }));
+  const clock = share("clock", () => ({ now: 0, next: 1, nesting: 0, ranFrame: false, inFrame: false, realFrom: wallNow(), blocked: 0, taskAt: 0 }));
   // The time now (task 8586b, GAPS B56): the wall clock since the runtime started, less the time its
   // global waited for the bridge's answers (__mrt.bridgeTime). Firefox answers those calls in
   // process, so the bridge's slowness stays out of the page's timing; the wait is reported apart
@@ -1485,6 +1485,8 @@
       rescheduleOrDelete(id, t);
       ranTask(t);
       clock.ranFrame = !!t.frame;
+      // (an animation frame callback or the refresh tick is running, up to the frame's paint)
+      clock.inFrame = clock.ranFrame || t.callback === refreshTick;
       ran++;
       const outer = clock.nesting;
       clock.nesting = t.timeout ? nesting : 0;
@@ -1492,6 +1494,7 @@
       if (typeof t.callback === "function") invokeReporting(timerRealm(t), t.callback, undefined, t.args, "uncaught exception in a timer:");
       if (t.page) leaveCallback();
       clock.nesting = outer;
+      clock.inFrame = false;
     }
   }
 
@@ -1508,6 +1511,7 @@
     rescheduleOrDelete(id, t);
     ranTask(t);
     clock.ranFrame = !!t.frame;
+    clock.inFrame = clock.ranFrame || t.callback === refreshTick;
     const outer = clock.nesting;
     clock.nesting = t.timeout ? nesting : 0;
     // A page's timer is a callback of its own; the runtime's own tasks are not, the page code they
@@ -1518,6 +1522,7 @@
     if (typeof t.callback === "function") invokeReporting(timerRealm(t), t.callback, undefined, t.args, "uncaught exception in a timer:");
     if (t.page) leaveCallback();
     clock.nesting = outer;
+    clock.inFrame = false;
     return 1;
   }
 

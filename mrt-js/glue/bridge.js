@@ -1002,7 +1002,7 @@
   // Reading x or y first takes what scroll anchoring moved (takeScrollAdjustments, below).
   // `anchors`: the numbers scroll anchoring took since the page's last own scroll (anchorDelta).
   const rootScroll = {
-    _x: 0, _y: 0, seq: 0, sent: 0, posted: false, anchors: [],
+    _x: 0, _y: 0, seq: 0, sent: 0, posted: false, end: false, anchors: [],
     get x() { syncScrollAdjustments(false); return this._x; },
     get y() { syncScrollAdjustments(false); return this._y; },
   };
@@ -1032,20 +1032,26 @@
     setRootScroll(x, y);
     rootScroll.seq++;
     rootScroll.anchors.length = 0;
+    apzScrollEnds.own.add(rootScroll);
     postRootScrollEvents();
   }
+  // a WidgetGUIEvent: a UIEvent, cancelable; scrollend is not cancelable
+  function fireRootScrollEvent(type) {
+    const e = new UIEvent(type, { bubbles: true, cancelable: type === "scroll", view: global });
+    trustEvent(e);
+    document.dispatchEvent(e);
+  }
   // one scroll and scrollend at the document for the next refresh tick, for a change of the root offset
-  function postRootScrollEvents() {
+  // (`end` false: without the scrollend, unless another change of this tick asks for it)
+  function postRootScrollEvents(end = true) {
+    if (end) rootScroll.end = true;
     if (rootScroll.posted) return;
     rootScroll.posted = true;
     global.__mrt.requestScroll(() => {
-      rootScroll.posted = false;
-      // a WidgetGUIEvent: a UIEvent, cancelable; scrollend is not cancelable
-      for (const [type, cancelable] of [["scroll", true], ["scrollend", false]]) {
-        const e = new UIEvent(type, { bubbles: true, cancelable, view: global });
-        trustEvent(e);
-        document.dispatchEvent(e);
-      }
+      const ends = rootScroll.end;
+      rootScroll.posted = rootScroll.end = false;
+      fireRootScrollEvent("scroll");
+      if (ends) fireRootScrollEvent("scrollend");
     });
   }
   // the arguments of scroll(), scrollTo() and scrollBy() (window's and Element's): (x, y) or
@@ -1100,6 +1106,7 @@
     state.seq = ++elementScroll.seq;
     elementScroll.changed = true;
     elementScroll.anchors.delete(el);
+    apzScrollEnds.own.add(state);
     return state;
   };
   // ScrollContainerFrame::ScrollToCSSPixels on an element's, instant: clamped to its scroll range.
@@ -1111,6 +1118,11 @@
     if (x === old.x && y === old.y) return;
     postElementScrollEvents(el, moveElementScroll(el, x, y));
   }
+  function fireElementScrollEvent(el, type) {
+    const e = new UIEvent(type, { bubbles: false, cancelable: type === "scroll", view: null });
+    trustEvent(e);
+    el.dispatchEvent(e);
+  }
   // one scroll and scrollend at element `el` (scroll state `state`) for the next refresh tick (`end`
   // false: without the scrollend, unless another change of this tick asks for it)
   function postElementScrollEvents(el, state, end = true) {
@@ -1120,12 +1132,8 @@
     global.__mrt.requestScroll(() => {
       const ends = state.end;
       state.posted = state.end = false;
-      for (const [type, cancelable] of [["scroll", true], ["scrollend", false]]) {
-        if (type === "scrollend" && !ends) continue;
-        const e = new UIEvent(type, { bubbles: false, cancelable, view: null });
-        trustEvent(e);
-        el.dispatchEvent(e);
-      }
+      fireElementScrollEvent(el, "scroll");
+      if (ends) fireElementScrollEvent(el, "scrollend");
     });
   }
   // CSS scroll anchoring (GAPS B429, task f8bfa): the layout keeps each scroll container's anchor node
@@ -1149,8 +1157,7 @@
   // back to the new end (GAPS B532, task c715e; mrt-layout ClampScrollPositions), and it is taken here
   // the same way. That is no movement but a limit: an owner's offset within the new range stays. So an
   // adjustment is {from, dx, dy, mx, my}: the offset with dx and dy added, then at most mx and my
-  // (null: no limit). Such a scroll gets its scrollend from APZ in Gecko, which an element with
-  // `overflow: hidden` on both axes has none of (the document has it even then).
+  // (null: no limit). Its scrollend comes from APZ alone (apzScrollEnds, below).
   const anchorSync = share("anchorSync", () => ({ take: null, taking: false }));
   const ANCHORS_KEPT = 64;
   // (from offset (x, y) to (toX, toY); `clamped`: the axes limited to the range's end, 1: x, 2: y)
@@ -1161,10 +1168,52 @@
   };
   // an offset on one axis with an adjustment `d` and its limit `m` (null or undefined: none)
   const adjusted = (v, d, m) => (m === null || m === undefined ? v + d : mathMin(v + d, m));
-  const hiddenOverflow = el => {
-    const style = el.ownerDocument.defaultView?.getComputedStyle(el);
-    return !!style && style.overflowX === "hidden" && style.overflowY === "hidden";
+  // APZ's scrollend (GAPS B585, task 74a28). Gecko's compositor takes such a move with the next
+  // paint, and then posts a scrollend of its own (AsyncPanZoomController::NotifyLayersUpdated's
+  // SendTransformBeginAndEnd, ScrollContainerFrame::SetTransformingByAPZ). Scroll anchoring posts one
+  // on the main thread too, with its scroll; a clamp does not. An event waiting is not posted twice, so:
+  // - moved by a read in a task between frames: the scroll events come before the paint, and APZ's
+  //   scrollend after it. Scroll anchoring then gives scroll, scrollend, scrollend.
+  // - moved in a frame (an animation frame callback, or the paint's own layout): the paint comes
+  //   first, and there is one scrollend.
+  // APZ posts none when the page also scrolled the container before the paint (`own`: the scroll
+  // states), or when the moves add up to nothing. `moved`: by scroll state, what was moved between
+  // frames: its element (null: the root) and the offset before.
+  const apzScrollEnds = share("apzScrollEnds", () => ({ own: new Set(), moved: new Map() }));
+  // Whether APZ scrolls the element: one that shows, does not hide its overflow on both axes, and is
+  // in the part of the page that Firefox paints in advance. ADAPTER: that part is taken as one
+  // viewport and a half around the viewport, within the page; Gecko's follows the scroll velocity.
+  const PAINTED_AHEAD = 1.5;
+  const apzScrolls = el => {
+    const style = el.isConnected && el.ownerDocument.defaultView?.getComputedStyle(el);
+    if (!style || style.visibility !== "visible" || (style.overflowX === "hidden" && style.overflowY === "hidden")) return false;
+    const v = viewportSize(), w = v.width * PAINTED_AHEAD, h = v.height * PAINTED_AHEAD;
+    // (IntersectionObserver's rootMargin, in px: top, right, bottom, left; then no scrollMargin)
+    const margins = [mathMin(h, rootScroll._y), 0, w, 0, h, 0, mathMin(w, rootScroll._x), 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    return __mrtIntersections(document, null, margins, [el])[9] === 1;
   };
+  // The scroll events of a move that scroll anchoring, or a clamp (`clamped`), made; (x, y): the
+  // offset before it
+  function postAdjustmentEvents(el, state, x, y, clamped) {
+    let end = !clamped;
+    if (shared.clock.inFrame) end = end || el === null || apzScrolls(el);
+    else if (!apzScrollEnds.moved.has(state)) apzScrollEnds.moved.set(state, { el, x, y });
+    if (el === null) postRootScrollEvents(end); else postElementScrollEvents(el, state, end);
+  }
+  // after a refresh tick's paint: APZ's scrollends for what was moved before the frame
+  function fireApzScrollEnds() {
+    const { own, moved } = apzScrollEnds;
+    const ends = [...moved].filter(([state, { el, x, y }]) =>
+      !own.has(state) && (el === null ? state._x !== x || state._y !== y : (state.x !== x || state.y !== y) && apzScrolls(el)));
+    own.clear();
+    moved.clear();
+    for (const [state, { el }] of ends) {
+      // (one that waits for the next tick is the same event)
+      if (state.posted) state.end = true;
+      else if (el === null) fireRootScrollEvent("scrollend");
+      else fireElementScrollEvent(el, "scrollend");
+    }
+  }
   // What the adjustments in `list` did after number `seq`: [dx, dy], or [dx, dy, mx, my] when one
   // limited the offset; null when something else changed the offset since (the page's own scroll), or
   // nothing did
@@ -1193,23 +1242,25 @@
       const el = moved[i], x = moved[i + 1], y = moved[i + 2], clamped = moved[i + 3];
       if (el === null) {
         if (x === rootScroll._x && y === rootScroll._y) continue;
-        keepAnchor(rootScroll.anchors, rootScroll.seq, rootScroll._x, rootScroll._y, x, y, clamped);
+        const fromX = rootScroll._x, fromY = rootScroll._y;
+        keepAnchor(rootScroll.anchors, rootScroll.seq, fromX, fromY, x, y, clamped);
         rootScroll._x = x;
         rootScroll._y = y;
         rootScroll.seq++;
-        postRootScrollEvents();
+        postAdjustmentEvents(null, rootScroll, fromX, fromY, clamped);
       } else {
         let state = elementScroll.byElement.get(el);
         if (!state) elementScroll.byElement.set(el, state = { x: 0, y: 0, seq: 0, sent: 0, posted: false });
         if (x === state.x && y === state.y) continue;
         let anchors = elementScroll.anchors.get(el);
         if (!anchors) elementScroll.anchors.set(el, anchors = []);
-        keepAnchor(anchors, state.seq, state.x, state.y, x, y, clamped);
+        const fromX = state.x, fromY = state.y;
+        keepAnchor(anchors, state.seq, fromX, fromY, x, y, clamped);
         state.x = x;
         state.y = y;
         state.seq = ++elementScroll.seq;
         elementScroll.changed = true;
-        postElementScrollEvents(el, state, !clamped || !hiddenOverflow(el));
+        postAdjustmentEvents(el, state, fromX, fromY, clamped);
       }
       if (shared.intersectionObservers) shared.intersectionObservers.scheduled = true;
     }
@@ -1222,9 +1273,11 @@
     shared.refresh.scrollSync = {
       wanted: () => scrolled() && __mrtRefresh(1) !== syncedGeneration,
       run() {
-        if (!scrolled()) return;
-        syncedGeneration = __mrtRefresh(1);
-        takeScrollAdjustments(true);
+        if (scrolled()) {
+          syncedGeneration = __mrtRefresh(1);
+          takeScrollAdjustments(true);
+        }
+        fireApzScrollEnds();
       },
     };
   }
