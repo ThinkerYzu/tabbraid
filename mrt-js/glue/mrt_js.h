@@ -310,8 +310,9 @@ void mrt_dom_color_value(void* host, uint32_t id, int32_t flags, const char* v, 
 // The value an input has from its value attribute, valid until the next call; 0 for a number input whose
 // attribute is a number at most in its language: ask with `sample`, 1.5 as that language writes it.
 int32_t mrt_dom_default_input_value(void* host, uint32_t id, const char* sample, size_t sample_len, const char** out, size_t* len);
-// An element's language, valid until the DOM changes; 0 when nothing says.
-int32_t mrt_dom_language(void* host, uint32_t id, const char** out, size_t* len);
+// The language `nth` of those a number input reads numbers in (it writes them in the first), valid until
+// the next call; 0 when there are no more.
+int32_t mrt_dom_number_language(void* host, uint32_t id, uint32_t nth, const char** out, size_t* len);
 // createHTMLDocument: a new document (with a title element if has_title).
 uint32_t mrt_dom_create_html_document(void* host, const char* title, size_t len, int32_t has_title);
 // DOMParser's parseFromString for text/html: a new document (scripting off, no declarative shadow

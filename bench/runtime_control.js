@@ -1848,14 +1848,15 @@
     return text;
   }
   // An input's value from its value attribute, as its value getter gives it (bridge.js cleanValue). The
-  // arena sanitizes it; a number that is none in HTML is read as the input's language writes numbers,
-  // then as English does ("1,5" in a German page is 1.5). A range's comes from the bridge: it needs exact
-  // decimals, and depends on what the value was before min, max or step changed.
+  // arena sanitizes it; a number that is none in HTML is read as the language around the input writes
+  // numbers, then as its document's does, then as English does ("1,5" in a German page is 1.5). A range's
+  // comes from the bridge: it needs exact decimals, and depends on what the value was before min, max or step changed.
   function defaultValue(run, el) {
     if (lower(attr(el, "type") || "") === "range") return run.reads.range(el);
     const v = formState(el, 1);
     if (v !== undefined) return v;
-    const local = localNumber(el, formState(el, 2));
+    let local = localNumber(el, formState(el, 2));
+    if (local === undefined) local = localNumber(el, formState(el, 4));
     return local === undefined ? localNumber(el, "en") || "" : local;
   }
   function localNumber(el, language) {

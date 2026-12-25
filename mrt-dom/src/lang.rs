@@ -1,8 +1,10 @@
-//! Languages for `:lang()`: whether a language tag is in a range, and each document's content
-//! language, which counts for an element that no `lang` is around.
+//! Languages for `:lang()` and number inputs: whether a language tag is in a range, and each document's
+//! content language, which counts for an element that no `lang` is around.
 //!
 //! Gecko: nsStyleUtil::LangTagCompare, the `oxilangtag` crate it parses tags with, and
 //! Document::GetContentLanguage.
+
+use std::borrow::Cow;
 
 use crate::{Dom, Kind, NodeId, NONE, NS_HTML};
 
@@ -93,6 +95,25 @@ pub fn lang_matches(tag: &str, range: &str) -> bool {
     hyphens != tag && is_well_formed(&hyphens) && in_range(&hyphens, range)
 }
 
+/// The language tag for the locale that ICU makes of `tag`, any text, for a number input.
+///
+/// ICU takes an underscore for a hyphen, and does not know a list: of one it keeps the language before
+/// the first hyphen (`de-CH, fr` is `de`), and for `de, fr` or an empty text it has its root locale, whose
+/// numbers are as the English ones.
+fn number_locale(tag: &str) -> Cow<'_, str> {
+    if is_well_formed(tag) {
+        return tag.into();
+    }
+    let hyphens = tag.replace('_', "-");
+    if is_well_formed(&hyphens) {
+        return hyphens.into();
+    }
+    match hyphens.split_once('-') {
+        Some((language, _)) if matches!(language.len(), 2 | 3) && is_well_formed(language) => language.to_string().into(),
+        _ => "en".into(),
+    }
+}
+
 /// RFC 4647's extended filtering (section 3.3.2).
 fn in_range(tag: &str, range: &str) -> bool {
     let (mut tag, mut range) = (tag.split('-'), range.split('-'));
@@ -124,6 +145,15 @@ impl Dom {
             Some(tag) => lang_matches(tag, range),
             None => self.content_language_matches(self.node_document(id), range),
         }
+    }
+
+    /// The languages a number input `id` reads numbers in, in turn: the nearest `lang` around it, also an
+    /// empty one, then its document's content language. It writes them in the first. When neither
+    /// says, or no language reads the text, it is the browser's language.
+    // Gecko: ICUUtils::LanguageTagIterForContent
+    pub fn number_languages(&self, id: NodeId) -> impl Iterator<Item = Cow<'_, str>> {
+        let document = self.content_languages.get(&self.node_document(id));
+        self.language(id).into_iter().chain(document.map(|l| &**l)).map(number_locale)
     }
 
     /// Whether one of the languages of document `doc`, a list with commas, is in `range`.
@@ -216,6 +246,13 @@ mod tests {
     }
 
     #[test]
+    fn number_locales() {
+        for (tag, locale) in [("de", "de"), ("de_DE", "de-DE"), ("de-CH, fr", "de"), ("de, fr", "en"), ("de,fr-CH", "en"), (" de", "en"), ("", "en"), ("hi-u-nu-deva", "hi-u-nu-deva")] {
+            assert_eq!(number_locale(tag), locale, "{tag}");
+        }
+    }
+
+    #[test]
     fn document_language() {
         let mut dom = Dom::parse("<!DOCTYPE html><meta http-equiv=Content-Language content='pt, nl-CH'><body><p lang=''><b></b></p>");
         let find = |dom: &Dom, tag: &str| (1..dom.nodes.len() as NodeId).find(|&n| dom.is_html_element(n, tag)).unwrap();
@@ -224,6 +261,10 @@ mod tests {
         assert_eq!((dom.content_language(DOCUMENT), dom.content_language(body)), ("pt, nl-CH", ""));
         assert!(dom.matches_lang(body, "pt") && dom.matches_lang(body, "*-CH") && !dom.matches_lang(body, "fr"));
         assert!(!dom.matches_lang(b, "pt"));
+        dom.set_attribute(body, "lang", "de_CH");
+        assert_eq!(dom.number_languages(body).collect::<Vec<_>>(), ["de-CH", "en"]);
+        dom.remove_attribute(body, "lang");
+        assert_eq!(dom.number_languages(body).collect::<Vec<_>>(), ["en"]);
 
         // kept with the page, and by a clone
         let saved = Dom::from_bytes(&dom.to_bytes()).unwrap();

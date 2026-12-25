@@ -13,6 +13,7 @@
 //! and `required` with no value; the type, pattern, length, range and step checks are not made
 //! (GAPS B27).
 use crate::{Dom, Kind, NodeId, NONE, NS_HTML};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -140,8 +141,8 @@ pub fn local_number(v: &str, sample: &str, digit: &dyn Fn(char) -> Option<u32>) 
     }
     let after_mark = v.strip_prefix(['\u{61c}', '\u{200e}', '\u{200f}']).unwrap_or(v);
     let (sign, unsigned) = after_mark.strip_prefix(['-', '\u{2212}']).map_or(("", v), |rest| ("-", rest));
-    // (an Arabic number may have a comma for its own separator)
-    let unsigned = if point == "\u{66b}" { unsigned.replace([',', '\u{66b}'], ".") } else { unsigned.replace(&point, ".") };
+    // (ICU takes a comma and the Arabic separator for each other)
+    let unsigned = if matches!(&*point, "," | "\u{66b}") { unsigned.replace([',', '\u{66b}'], ".") } else { unsigned.replace(&point, ".") };
     let mut text = String::from(sign);
     for c in unsigned.chars() {
         text.push(if c == '.' { c } else { char::from_digit(digit(c)?, 10)? });
@@ -207,11 +208,11 @@ fn decimal_text(n: f64) -> String {
     }
 }
 
-/// Whether a number input reads its default value `v` as a number of its language (Gecko's
+/// Whether a number input reads its default value `v` as a number of one of its languages (Gecko's
 /// ICUUtils::ParseNumber): any digits, and a comma for the fraction in a language other than English.
 /// The arena has no locale data; bridge.js's `localNumber` has the value itself.
-fn may_be_local_number(v: &str, language: Option<&str>) -> bool {
-    let english = language.is_none_or(|l| l.is_empty() || l.get(..2).is_some_and(|l| l.eq_ignore_ascii_case("en")));
+fn may_be_local_number<'a>(v: &str, mut languages: impl Iterator<Item = Cow<'a, str>>) -> bool {
+    let english = languages.all(|l| l.get(..2).is_some_and(|l| l.eq_ignore_ascii_case("en")));
     let unsigned = v.strip_prefix(['-', '\u{2212}']).unwrap_or(v);
     let mut points = 0;
     unsigned.chars().any(char::is_numeric)
@@ -951,7 +952,7 @@ impl Dom {
                     _ if DEFAULT_MODE.contains(&t.as_str()) => false,
                     // (a default value such as "1." or "1,5": Gecko's input counts as empty for the
                     // placeholder, but its value is the number)
-                    "number" if self.form_state(id) & FORM_VALUE_DIRTY == 0 && may_be_local_number(self.attr_in(id, 0, "value").unwrap_or(""), self.language(id)) => false,
+                    "number" if self.form_state(id) & FORM_VALUE_DIRTY == 0 && may_be_local_number(self.attr_in(id, 0, "value").unwrap_or(""), self.number_languages(id)) => false,
                     _ => mutable(id) && self.value_is_empty(id),
                 }
             }
@@ -1312,6 +1313,8 @@ mod tests {
             ("-0,0", "1,5", Some("0")),
             ("\u{661}\u{66b}\u{665}", "\u{661}\u{66b}\u{665}", Some("1.5")),
             ("\u{661},\u{665}", "\u{661}\u{66b}\u{665}", Some("1.5")),
+            ("1\u{66b}5", "1,5", Some("1.5")),
+            ("1\u{66b}5", "1.5", None),
             ("0,0000001", "1,5", Some("1e-7")),
             ("0,000001", "1,5", Some("0.000001")),
             ("1000000000000000000000,", "1,5", Some("1e+21")),

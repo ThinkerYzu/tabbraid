@@ -4926,7 +4926,7 @@ NATIVE(Global_mrtSetTarget) {
 // With a second argument, for MCP's page.read, which must run no code that a page can replace, and
 // for the viewer's copy:
 //   1 (sample) an input's value from its value attribute (mrt_dom_default_input_value), or undefined
-//   2 an element's language, or undefined when nothing says
+//   2, 4 the first and the second language a number input reads numbers in, or undefined when there is none
 //   3 a document's content language (mrt_dom_content_language), "" for none
 NATIVE(Global_mrtFormState) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -4943,7 +4943,7 @@ NATIVE(Global_mrtFormState) {
       return NewString(cx, s, len, args.rval());
     }
     bool found = id && (op == 1 ? mrt_dom_default_input_value(tJs->host, id, sample.empty() ? nullptr : sample.data(), sample.size(), &s, &len)
-                                : mrt_dom_language(tJs->host, id, &s, &len));
+                                : mrt_dom_number_language(tJs->host, id, op == 4 ? 1 : 0, &s, &len));
     return !found || NewString(cx, s, len, args.rval());
   }
   args.rval().setInt32(id ? mrt_dom_form_state(tJs->host, id) : -1);
@@ -5152,7 +5152,7 @@ NATIVE(Global_mrtFormControl) {
     case 21: {
       const char* s;
       size_t len;
-      return !mrt_dom_language(tJs->host, id, &s, &len) || NewString(cx, s, len, args.rval());
+      return !mrt_dom_number_language(tJs->host, id, args.get(2).isInt32() ? args[2].toInt32() : 0, &s, &len) || NewString(cx, s, len, args.rval());
     }
     case 23: {
       std::string text = OwnText(id);

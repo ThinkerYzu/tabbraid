@@ -1,0 +1,4 @@
+{
+  "about": "a number input's value in its document's language (GAPS B584): from the Content-Language header and <meta http-equiv=content-language>, one tag, lists and tags that are none; from script, the attribute and typing, with lang around the input, and in other documents",
+  "doc": true
+}

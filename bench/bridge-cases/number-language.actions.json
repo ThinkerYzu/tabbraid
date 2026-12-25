@@ -1,0 +1,1 @@
+[["click", "#typed"], ["type", "1,5"], ["click", "#english"], ["type", "2,5"], ["click", "#end"], ["waitfor", "#finished", 5000]]

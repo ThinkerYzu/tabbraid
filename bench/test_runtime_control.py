@@ -4646,6 +4646,17 @@ class Read(Service):
             self.assertGreater(seen["calls"], 0)
             self.assertEqual(seen["rest"], "{}", page)
 
+    def test_numbers_in_the_language_of_the_document(self):
+        """page.read tries the language around a number input, then its document's, as the value getter
+        does (task 84bdb, B584)"""
+        info = self.open("second.html")
+        make = """content => { const meta = document.createElement('meta'); meta.httpEquiv = 'content-language'; meta.content = content;
+            document.head.append(meta); document.body.innerHTML = '<input type=number name=a value="1,5"><input type=number name=b lang=en value="1,5">';
+            return [...document.querySelectorAll('input')].map(i => i.value); }"""
+        for i, (content, value) in enumerate((("en", ""), ("de", "1.5"), ("de, fr", ""), ("de_DE", "1.5"), ("de-DE, en", "1.5"))):
+            self.assertEqual(self.value(info, make, f"m{i}", args=[content])["value"], [value] * 2, content)
+            self.assertEqual([item["value"] for item in self.read(info)["items"]], [value] * 2, content)
+
     def test_default_values_are_sanitized(self):
         """An input nobody has set reads as its value getter gives it, not as its value attribute is
         written, also when the page has replaced what that getter runs (task bb2b7, B525)"""

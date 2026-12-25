@@ -8036,13 +8036,13 @@
       while (/^\p{Nd}$/u.test(String.fromCodePoint(first - 1))) first--;
       return (at - first) % 10;
     };
-    // ICUUtils::ParseNumber: `v` read as a number of the input's language, else of English, as the value
-    // it is ("" for none)
+    // ICUUtils::ParseNumber: `v` read as a number of the language around the input, else of its document's,
+    // else of English, as the value it is ("" for none)
     const localNumber = (el, v) => {
-      for (const lang of [formControlNative(21, el), "en"]) {
+      for (const lang of [formControlNative(21, el, 0), formControlNative(21, el, 1), "en"]) {
         const format = lang && numberFormatOf(lang);
         if (!format) continue;
-        const text = v.replace(/^[\u061c\u200e\u200f]?[-\u2212]/, "-").replace(format.point === "\u066b" ? /[,\u066b]/ : format.point, ".").replace(/\p{Nd}/gu, digitValue);
+        const text = v.replace(/^[\u061c\u200e\u200f]?[-\u2212]/, "-").replace(/^[,\u066b]$/.test(format.point) ? /[,\u066b]/ : format.point, ".").replace(/\p{Nd}/gu, digitValue);
         const number = (format.point === "." || !v.includes(".")) && /^-?(\d+\.?\d*|\.\d+)$/.test(text) ? decimalOf(text.replace(/\.$/, "")) : null;
         if (number) return decimalText(number.c, number.e);
       }
@@ -8054,7 +8054,7 @@
     const sanitizeNumber = (el, v, read) => {
       if (v === "") return v;
       if (!formControlNative(20, el, "number", v)) return read ? localNumber(el, v) : "";
-      const lang = read ? undefined : formControlNative(21, el), format = lang && !/^en\b/i.test(lang) ? numberFormatOf(lang) : null;
+      const lang = read ? undefined : formControlNative(21, el, 0), format = lang && !/^en\b/i.test(lang) ? numberFormatOf(lang) : null;
       if (!format || decimalOf(format.format(Number(v)))) return v;
       const { c, e } = decimalOf(numberFormatOf("en").format(Number(v)));
       return decimalText(c, e);

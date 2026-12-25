@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>number-language</title>
+<!-- B584 (task 84bdb24d): a number input reads and writes its text in the language around it, else in its
+     document's (ICUUtils::LanguageTagIterForContent), else in the browser's. -->
+<style>input:invalid { color: rgb(255, 0, 0) } input:valid { color: rgb(0, 128, 0) }</style>
+<body>
+<p><input id="typed" type="number" step="any"> <span lang="en"><input id="english" type="number" step="any"></span> <button id="end">end</button></p>
+<div id="here"></div>
+<script>
+window.__log = [];
+const ascii = s => String(s).replace(/[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+const log = s => window.__log.push(ascii(s));
+const $ = id => document.getElementById(id);
+const DEFAULTS = ["1,5", "1.5", "1.", "1,", "1.000,5", "\u0661\u066b\u0665", "\u0967.\u096b", "1\u066b5", "bad"];
+const SET = ["1.50", "1e3", "1,5", "-2.50", "1000000.250"];
+const number = (doc, value) => {
+  const i = doc.createElement("input");
+  i.type = "number"; i.step = "any";
+  if (value !== undefined) i.setAttribute("value", value);
+  return i;
+};
+// the values read from the attribute, and those kept of what script sets
+const values = (doc, parent) => {
+  const read = DEFAULTS.map(v => { const i = number(doc, v); if (parent) parent.append(i); const r = i.value; i.remove(); return r; });
+  const i = number(doc); if (parent) parent.append(i);
+  const set = SET.map(v => { i.value = v; return i.value; });
+  i.remove();
+  return JSON.stringify(read) + " " + JSON.stringify(set);
+};
+const show = what => log(`${what}: ${values(document, $("here"))}`);
+const meta = (content, doc = document) => {
+  const m = doc.createElement("meta");
+  m.setAttribute("http-equiv", "content-language"); m.setAttribute("content", content);
+  return m;
+};
+
+show("the header");
+log("not in the tree: " + values(document, null));
+{
+  const i = number(document, "1,5"); i.required = true; $("here").append(i);
+  log(`required: ${i.valueAsNumber} ${i.validity.valueMissing} ${i.validity.badInput} ${i.matches(":invalid")} ${getComputedStyle(i).color}`);
+  i.step = "0.5"; i.stepUp(); log("stepUp: " + i.value);
+  i.remove();
+  const f = document.createElement("form"); f.innerHTML = "<input type=number name=a value='1,5'><input type=number name=b lang=en value='1,5'>";
+  $("here").append(f); log("a form: " + new URLSearchParams(new FormData(f))); f.remove();
+}
+
+// ---- lang around the input counts first ----
+for (const lang of ["en", "fr", "", "nonsense-tag", "x", "de, fr", "de_DE", "en, de"]) { $("here").lang = lang; show(`lang=${JSON.stringify(lang)}`); }
+$("here").removeAttribute("lang"); show("lang removed");
+
+// ---- a meta element ----
+const TAGS = ["en", "fr", "de, fr", "de,fr", "fr, de", "en, de", "de,", ",de", " de", "de ", "de_DE", "de-CH", "ar-EG", "ar-EG, de", "hi", "hi-u-nu-deva", "nonsense-tag", "x", "not a tag!", "*", "de;q=1", "DE", "de-DE, en-US", "en-US, de", "de_AT, de", "de-DE,de;q=0.9", "pt-BR"];
+for (const t of TAGS) { document.head.append(meta(t)); show(`meta ${JSON.stringify(t)}`); }
+{
+  // An input whose value was read before its document's language changes. Its validity is left out:
+  // Firefox keeps what it found when the value was set, and the runtime finds it when asked.
+  document.head.append(meta("en"));
+  const a = number(document, "1,5"), b = number(document); a.required = true; $("here").append(a, b);
+  b.value = "1.50";
+  const state = () => `${a.value} ${b.value}`;
+  log(`in English: ${a.validity.valueMissing}`);
+  log("before a change: " + state());
+  document.head.append(meta("de")); log("after it: " + state());
+  a.remove(); b.remove();
+}
+
+// ---- other documents ----
+const made = document.implementation.createHTMLDocument("");
+log("createHTMLDocument: " + values(made, made.body));
+made.head.append(meta("de", made)); log("and a meta: " + values(made, made.body));
+document.head.append(meta("en"));
+const moved = made.body.appendChild(number(made, "1,5"));
+const there = moved.value; $("here").append(moved); log(`adopted: ${there} ${moved.value}`); moved.remove();
+const host = $("here").appendChild(document.createElement("div"));
+document.head.append(meta("de"));
+log("in a shadow tree: " + values(document, host.attachShadow({ mode: "open" })));
+host.lang = "en"; log("and lang on its host: " + values(document, host.shadowRoot)); host.remove();
+
+// ---- typing ----
+$("end").onclick = () => {
+  for (const id of ["typed", "english"]) log(`${id}: ${JSON.stringify($(id).value)} ${$(id).valueAsNumber} ${$(id).validity.badInput} ${getComputedStyle($(id)).color}`);
+  const p = document.createElement("p"); p.id = "finished"; p.textContent = "finished"; document.body.append(p);
+  window.__done = true;
+};
+</script>

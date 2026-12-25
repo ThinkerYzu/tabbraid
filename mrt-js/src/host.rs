@@ -3227,15 +3227,14 @@ extern "C" fn mrt_dom_default_input_value(h: *mut c_void, id: u32, sample: *cons
     1
 }
 
-/// An element's language (`Dom::language`): 0 when nothing says. `out` stays valid until the DOM changes.
+/// The language `nth` of those a number input reads numbers in (`Dom::number_languages`; it writes them in
+/// the first): 0 when there are no more. `out` stays valid until the next call.
 #[unsafe(no_mangle)]
-extern "C" fn mrt_dom_language(h: *mut c_void, id: u32, out: *mut *const c_char, len: *mut usize) -> i32 {
+extern "C" fn mrt_dom_number_language(h: *mut c_void, id: u32, nth: u32, out: *mut *const c_char, len: *mut usize) -> i32 {
     let h = unsafe { host(h) };
-    let Some(language) = valid(h, id).then(|| h.dom.language(id)).flatten() else { return 0 };
-    unsafe {
-        *out = language.as_ptr() as *const c_char;
-        *len = language.len();
-    }
+    let language = valid(h, id).then(|| h.dom.number_languages(id).nth(nth as usize)).flatten();
+    let Some(language) = language.map(|l| l.into_owned()) else { return 0 };
+    h.give(language, out, len);
     1
 }
 
