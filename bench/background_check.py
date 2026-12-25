@@ -47,11 +47,18 @@ With MRT_ADB=1 the runtime is on the phone and the bridge is Fenix (use SCRATCH_
 the app's data); the server is reached there through adb reverse. Run with the Python that has
 marionette_driver (a Firefox tree's mach virtualenv), MRT_PHONE_SUPPORT set, FIREFOX_BIN on desktop.
 
+It runs under eatmydata where that is installed, as compare_bridge.py does: on a busy hard disk
+Firefox's syncs made a fresh profile's first IndexedDB delete take 21 s, and bg-idb then measured the
+disk (task 4f02afb1).
+
 usage: background_check.py OUT.json   (ONLY=bg-long,bg-frame; PORT=8799; BG_WAIT=10)
 """
 import functools, http.server, json, os, subprocess, sys, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+import run_tests
+
 FIXTURES = os.path.join(HERE, "background-fixtures")
 PORT = int(os.environ.get("PORT", "8799"))
 PHONE = os.environ.get("MRT_ADB") == "1"
@@ -286,7 +293,7 @@ def main():
         # the reverse forward is removed by mrt_phone.close_bridge after each site: set again each time
         env["MRT_REVERSE_PORTS"] = str(PORT)
     try:
-        subprocess.run([sys.executable, os.path.join(HERE, "mini_realsites.py")], env=env, check=False)
+        subprocess.run([*run_tests.NO_FSYNC, sys.executable, os.path.join(HERE, "mini_realsites.py")], env=env, check=False)
     finally:
         server.shutdown()
     results = json.load(open(out))

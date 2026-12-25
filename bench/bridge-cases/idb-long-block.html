@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><title>An IndexedDB open and delete blocked for a long time</title>
+<script>
+// Two databases, each held for HOLD ms by a connection that ignores versionchange. The upgrade of one and
+// the delete of the other wait for it and succeed once it closes: a request has no time limit (task 4f02afb1).
+window.__log = [];
+const L = (...a) => __log.push(a.map(x => JSON.stringify(x)).join(" "));
+const HOLD = Number(new URLSearchParams(location.search).get("hold")) || 10000;
+const P = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+async function held(name) {
+  await P(indexedDB.deleteDatabase(name));
+  const first = indexedDB.open(name, 1);
+  first.onupgradeneeded = () => first.result.createObjectStore("s");
+  return P(first);
+}
+async function blockedBy(db, request) {
+  const t0 = performance.now(), order = [];
+  request.onupgradeneeded = () => order.push("upgradeneeded");
+  setTimeout(() => { order.push("close"); db.close(); }, HOLD);
+  const result = await P(request);
+  return { result, seen: [order.join(" "), "waited", performance.now() - t0 >= HOLD - 50] };
+}
+(async () => {
+  const a = await held("mrt-long-block-open"), b = await held("mrt-long-block-delete");
+  const [opened, deleted] = await Promise.all([
+    blockedBy(a, indexedDB.open("mrt-long-block-open", 2)),
+    blockedBy(b, indexedDB.deleteDatabase("mrt-long-block-delete")),
+  ]);
+  L("open", ...opened.seen, "version", opened.result.version);
+  L("delete", ...deleted.seen);
+  L("done");
+})().catch(e => L("uncaught", e.name, e.message));
+</script>

@@ -14413,12 +14413,13 @@
   }
 
   // An open or delete request's states, as Firefox fires them, each delivered as a task
-  function openStep(request, fid, state, isDelete, waits = 0) {
+  function openStep(request, fid, state, isDelete) {
     afterIdb(() => {
       switch (state.kind) {
         case "pending":
-          // still running in Firefox (blocked by another connection): ask again, for a while
-          if (waits < 30) idbRetry(() => openWait(request, fid, isDelete, waits + 1));
+          // not done yet (blocked by another connection, or a slow disk): asked again until it is, as
+          // Firefox leaves the request pending for as long as that takes
+          idbRetry(() => openWait(request, fid, isDelete));
           return;
         case "blocked": {
           // Firefox's side cannot close a connection for the page, so it reports blocked; Gecko fires
@@ -14426,7 +14427,7 @@
           const open = [...versionChangeSent].some(db => !db._closed);
           versionChangeSent.clear();
           if (open) request.dispatchEvent(trustEvent(new IDBVersionChangeEvent("blocked", { oldVersion: state.oldVersion, newVersion: state.newVersion })));
-          openWait(request, fid, isDelete, waits);
+          openWait(request, fid, isDelete);
           return;
         }
         case "error":
@@ -14459,7 +14460,7 @@
           request._setResult(db);
           tx._onFinish = () => {
             request._transaction = null;
-            openWait(request, fid, false, 0);
+            openWait(request, fid, false);
           };
           const event = new IDBVersionChangeEvent("upgradeneeded", { oldVersion: state.oldVersion, newVersion: state.newVersion });
           request.dispatchEvent(trustEvent(event));
@@ -14469,8 +14470,8 @@
       }
     });
   }
-  function openWait(request, fid, isDelete, waits) {
-    openStep(request, fid, idb("openWait", { req: fid }).state, isDelete, waits);
+  function openWait(request, fid, isDelete) {
+    openStep(request, fid, idb("openWait", { req: fid }).state, isDelete);
   }
 
   class IDBFactory {

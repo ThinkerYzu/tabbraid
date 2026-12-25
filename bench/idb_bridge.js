@@ -163,8 +163,7 @@ function inTx(rec, inactive, fn) {
 // blocked for two minutes on answers that waited on that thread).
 const QUICK = 25;
 // The retry delay of a pending open, growing with each ask up to 2 s: an ask holds the runtime's thread
-// for a round trip (about 12 ms on the phone, task 80d08). The runtime's limit of 30 asks (bridge.js)
-// spans at least 44 s
+// for a round trip (about 12 ms on the phone, task 80d08)
 const retry = o => (o.asks = Math.min(2000, (o.asks || 5) * 2));
 // Waits up to `ms` for `done()`, through message-port turns: a hidden tab's timers run at most once a
 // second (and under budget throttling far later), but a port's messages are not delayed

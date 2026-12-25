@@ -1,0 +1,5 @@
+{
+  "about": "an IndexedDB upgrade and a delete that another connection blocks for 10 s each, in the native store: both succeed once it closes, however long that takes (4f02afb1)",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 14
+}
