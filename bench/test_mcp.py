@@ -1549,6 +1549,69 @@ class Headless(Service):
         for name, count in {"top": 1, "b": 1, "c": 1, "shared": 1, "missing": 1, "wrong": 0, "framed": 1}.items():
             self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
 
+    def test_written_scripts_wait_or_are_cancelled(self):
+        """B560: while a script written into a frame blocks its parser, the async ones that have loaded wait
+        for it, at most 2.5 s; a navigation of the frame cancels what its written document loads, with an
+        error event at each element, before the new document has come"""
+        names = ["async", "moduleasync", "blocking", "early", "late", "sheet", "cancelled", "next"]
+        held = {name: threading.Event() for name in names}
+        page = """<!doctype html><title>written scripts wait</title><body><script>
+            const log = [];
+            const events = name => ` onload="parent.ran(window, '${name} load')" onerror="parent.ran(window, '${name} error')"`;
+            const ext = (kind, name, label = name) => '<script ' + kind + ' src="/s/' + name + '.js"' + (label === name ? '' : events(label)) + '></scr' + 'ipt>';
+            window.ran = (win, name) => log.push(name + ' ' + win.document.readyState);
+            const frame = html => {
+              const f = document.body.appendChild(document.createElement('iframe'));
+              f.contentDocument.write(html);
+              f.contentDocument.close();
+              return f;
+            };
+            frame(ext('async', 'async') + ext('type=module async', 'moduleasync') + ext('', 'blocking') + '<i></i>');
+            frame(ext('async', 'early') + ext('', 'late'));
+            const moved = frame('<link rel=stylesheet href="/s/sheet.css"' + events('sheet') + '>' + ext('async', 'cancelled', 'async') +
+              ext('defer', 'cancelled', 'defer') + ext('type=module', 'cancelled', 'module') + ext('type=module async', 'cancelled', 'moduleasync'));
+            const state = () => [log.join(), moved.contentDocument.readyState, !!moved.contentDocument.getElementById('next')];
+            </script>"""
+        types = {"sheet": ("text/css", "i { width: 50px }"), "next": ("text/html", "<i id=next></i>")}
+        self.held_page(page, held.get, lambda name: types.get(name) or ("text/javascript", f"parent.ran(window, '{name}');"))
+
+        async def flow():
+            async with self.client() as client:
+                rid, doc, until = await self.page_state(client)
+                await until(["", "interactive", False])
+                # the answers that come wait for the script that blocks the parser
+                held["async"].set()
+                held["moduleasync"].set()
+                await asyncio.sleep(0.7)
+                await until(["", "interactive", False])
+                held["blocking"].set()
+                for _ in range(100):
+                    ran = (await self.value_of(client, rid, doc, "() => log.join()")).split(",")
+                    if len(ran) == 3:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(ran[0], "blocking loading")
+                self.assertEqual(sorted(ran[1:]), ["async interactive", "moduleasync interactive"])
+                # one that waits for longer than 2.5 s runs before it
+                await self.value_of(client, rid, doc, "() => { log.length = 0; }")
+                held["early"].set()
+                await asyncio.sleep(1)
+                await until(["", "interactive", False])
+                await until(["early loading", "interactive", False])
+                held["late"].set()
+                await until(["early loading,late loading", "interactive", False])
+                # the navigation cancels the loads when it starts, not when its answer comes
+                await self.value_of(client, rid, doc, "() => { log.length = 0; moved.src = '/s/next.html'; }")
+                errors = ",".join(f"{name} error interactive" for name in ["sheet", "async", "defer", "module", "moduleasync"])
+                await until([errors, "interactive", False])
+                held["sheet"].set()
+                held["cancelled"].set()
+                await asyncio.sleep(0.5)
+                await until([errors, "interactive", False])
+                held["next"].set()
+                await until([errors, "complete", True])
+        self.run_async(flow())
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")

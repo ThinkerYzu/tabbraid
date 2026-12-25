@@ -4212,6 +4212,8 @@
     setBlockedScript(doc, el) { writeParser(8, doc, el); },
     blockedScript: doc => writeParser(9, doc),
     resumeParser(doc) { writeParser(10, doc); },
+    // stops a document's parser before its end (native_nodes.h's StopParser)
+    stopParser(doc) { writeParser(5, doc); writeParser(8, doc, null); },
     scriptCreatedParser: doc => writeParser(0, doc) === 2,
     writtenDocumentClosed,
     // the receiver checks (bridge.js registers its objects and guards its interfaces), and the

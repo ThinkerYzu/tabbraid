@@ -1,7 +1,8 @@
 {
-  "about": "async, deferred and module scripts and stylesheets in document.write's text (GAPS B557): the write and close return before they load; their order, what a stylesheet holds back, the load events, a document opened again, navigated or removed meanwhile, missing ones",
+  "about": "async, deferred and module scripts and stylesheets in document.write's text (GAPS B557, B560): the write and close return before they load; their order, what a stylesheet holds back, the load events, a document opened again, navigated or removed meanwhile, missing ones; what waits for a script that blocks the parser; the error events of what a navigation cancels",
   "url_suffix": "?ws={ws}",
   "env": {
     "API_PROCESS": "all"
-  }
+  },
+  "probe_every": 17
 }

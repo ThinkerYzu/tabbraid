@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- Async, deferred and module scripts and stylesheets in document.write's text, against release
-     Firefox: bench/compare_bridge.py document-write-loads (GAPS B557). They load beside the page, so
+     Firefox: bench/compare_bridge.py document-write-loads (GAPS B557, B560). They load beside the page, so
      the write and the close return first. ws_echo.py's /h answers after the delay the URL asks for. The
      frames run in pairs, each URL is asked for once and a pair needs at most 6 connections (Firefox's
      limit for a host), so that the delays decide the order. Each frame keeps its own log, printed in the
@@ -14,7 +14,7 @@ let urls = 0;
 const url = (delay, type, body, status = 200) => `${base}&id=${++urls}&delay=${delay}&status=${status}&type=${type}&body=${encodeURIComponent(body)}`;
 const close = "</scr" + "ipt>";
 const js = (name, delay) => url(delay, "text/javascript", `parent.ran(window,"${name}")`);
-const ext = (kind, name, delay) => `<script ${kind} src='${js(name, delay)}' onload='parent.ran(window,"${name} load event")'>${close}`;
+const ext = (kind, name, delay) => `<script ${kind} src='${js(name, delay)}' onload='parent.ran(window,"${name} load event")' onerror='parent.ran(window,"${name} error event")'>${close}`;
 const css = (width, delay, more = "") => `<link rel=stylesheet href='${url(delay, "text/css", `#w{width:${width}px}`)}' onload='parent.ran(window,"sheet load event")' onerror='parent.ran(window,"sheet error event")' ${more}>`;
 const inline = name => `<script>parent.ran(window,"${name}")${close}`;
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -35,9 +35,15 @@ const frame = (name, html, then = f => f.el.contentDocument.close()) => {
   el.contentDocument.write(html);
   say(f.win, "written");
   then(f);
-  if (el.contentWindow) say(el.contentWindow, "then");
+  if (el.contentWindow && !f.quiet) say(el.contentWindow, "then");
   return f;
 };
+// closes the document, then loads another one in the frame
+const navigate = f => { f.el.contentDocument.close(); f.el.srcdoc = "<i id=s></i>"; };
+// a script or stylesheet that an inline script inserts
+const inserted = (name, delay, set = "") => `<script>{ const s = document.createElement("script"); s.src = ${JSON.stringify(js(name, delay))}; ${set} document.documentElement.append(s); }${close}`;
+// the same without closing it (Firefox stops the parser at once, the runtime when the load starts: no "then" line)
+const leave = f => { f.quiet = true; f.el.srcdoc = "<i id=s></i>"; };
 const div = "<div id=w style='height:1px'>w</div>";
 addEventListener("load", async () => {
   frame("async", `<i id=a></i>${ext("async", "async slow", 500)}${ext("async", "async fast", 200)}<i id=b></i>${inline("inline")}`);
@@ -56,16 +62,45 @@ addEventListener("load", async () => {
     const doc = f.el.contentDocument;
     doc.open(); doc.write(`${div}<i id=n></i>`); doc.close();
   });
-  // (Firefox also fires error at the sheet's link when the navigation cancels its load)
-  frame("navigated", `${css(50, 300).replace(/onerror='[^']*'/, "")}${ext("async", "async", 300)}${ext("defer", "defer", 300)}<i id=a></i>`, f => {
-    f.el.contentDocument.close();
-    f.el.srcdoc = "<i id=s></i>";
-  });
+  // (what the navigation cancels fires error, once the parser has ended the scripts too)
+  frame("navigated", `${css(50, 300)}${ext("async", "async", 300)}${ext("defer", "defer", 300)}<i id=a></i>`, navigate);
   await wait(900);
   frame("removed", `${css(50, 300)}${ext("async", "async", 300)}${ext("defer", "defer", 300)}<i id=a></i>`, f => { f.el.contentDocument.close(); f.el.remove(); });
   frame("inserted by an inline script", `<i id=a></i><script>
     const s = document.createElement("script"); s.src = ${JSON.stringify(js("inserted", 400))}; document.documentElement.append(s);${close}`);
   await wait(900);
+  // a script that blocks the parser holds back those that have loaded (B560)
+  frame("held back", `${ext("async", "async 1", 100)}${ext("async", "async 2", 200)}${ext("", "blocking", 500)}<i id=a></i>${inline("inline")}`);
+  frame("inserted held back", `${inserted("inserted", 100)}${inserted("ordered", 200, "s.async = false;")}${ext("", "blocking", 500)}<i id=a></i>`);
+  await wait(900);
+  frame("held back by two", `${ext("async", "async", 100)}${ext("", "blocking 1", 300)}${ext("", "blocking 2", 600)}<i id=a></i>${ext("defer", "defer", 100)}`);
+  frame("module held back", `${ext("type=module async", "module async", 100)}${ext("", "blocking", 500)}<i id=a></i>`);
+  await wait(1200);
+  frame("held back by a sheet", `${css(50, 500)}${div}${ext("async", "async", 200)}${ext("", "blocking", 100)}<i id=a></i>`);
+  frame("missing, not held back", `<script async src='${url(200, "text/javascript", "", 404)}' onerror='parent.ran(window,"async error event")'>${close}${ext("", "blocking", 500)}<i id=a></i>`);
+  await wait(900);
+  // what a navigation cancels
+  frame("navigated, scripts first", `${ext("defer", "defer", 300)}${ext("async", "async", 300)}${css(50, 300)}<i id=a></i>`, navigate);
+  await wait(600);
+  frame("navigated, sheet of other media", `${css(50, 300, "media=print")}<i id=a></i>`, navigate);
+  frame("navigated, sheets of both media", `${css(50, 300)}${css(60, 300, "media=print")}<i id=a></i>`, navigate);
+  frame("navigated, left open", `${css(50, 300)}${ext("async", "async", 300)}<i id=a></i>`, leave);
+  frame("navigated, blocked", `${css(50, 300)}${ext("", "blocking", 300)}<i id=a></i>`, leave);
+  await wait(600);
+  // (an answer without content: the written document stays)
+  frame("no content", `${css(50, 600)}${ext("async", "async", 600)}<i id=a></i>`, f => {
+    f.el.contentDocument.close();
+    f.el.src = url(100, "text/html", "", 204);
+    setTimeout(() => say(f.win, "later"), 500);
+  });
+  // (2.5 s after the latest script loaded, those held back run all the same)
+  frame("held back too long", `${ext("async", "async 1", 100)}${ext("async", "async 2", 700)}${ext("", "blocking", 4000)}<i id=a></i>`);
+  await wait(4300);
+  // (Firefox cancels the loads of a document in no fixed order: their error events are sorted)
+  for (const f of frames) for (let i = 0, end; i < f.log.length; i = end + 1) {
+    for (end = i; end < f.log.length && f.log[end].includes(" error event: "); ) end++;
+    f.log.splice(i, end - i, ...f.log.slice(i, end).sort());
+  }
   for (const f of frames) for (const line of f.log) __log.push(`${f.name}: ${line}`);
   __log.push("done");
 });
