@@ -13550,6 +13550,14 @@
     idbWaiters.delete(id);
     then(value);
   }
+  // The answer `id` is not needed any more: `value` stands in for it, and what the store sends is
+  // dropped when it comes. One lost with the bridge tab is answered already (`bridgeLostHooks`).
+  function idbAbandon(id, value) {
+    if (idbLostPending.has(id) || idbAnswers.delete(id)) return;
+    const then = idbWaiters.get(id);
+    if (then) queueTask(idbTask(() => then(value)));
+    idbWaiters.set(id, () => {});
+  }
   // Each answer in a task of its own, in the order they came (`idbArrived`). A transaction's `complete`
   // or `abort` comes before the results of the transaction that waited for it, so no answer is
   // delivered while such an event is due (`idbFinishEvents` counts them). Their times on the clock do
@@ -13796,6 +13804,9 @@
       this._responses = [];
       this._heldDeliveries = 0;
       this._finishEventDue = false;
+      this._answered = false; // a request's answer was delivered: the transaction has started
+      this._fireAbort = null; // fires `abort`, once the requests' error events have fired
+      this._abortAnswer = undefined; // the id of a queued abort's answer
       // IDBDatabase::RegisterTransaction, and the pending list cleaned up after this task
       // (nsContentUtils::AddPendingIDBTransaction; IDBTransaction::Run)
       db._transactions.add(this);
@@ -13840,8 +13851,6 @@
       this._pending++;
       this._responses.push({ request, reply, apply });
       afterIdb(() => this._deliverNext());
-      // read after the delivery was queued, so never before the time it is due
-      this._lastDeliveryAt = mathMax(this._lastDeliveryAt || 0, clockNow() + idbLastMs);
     }
     // The oldest response not delivered yet: Firefox answers a transaction's requests in order. One it
     // has not answered (the transaction waits for an earlier one on the same stores, which may finish
@@ -13865,7 +13874,12 @@
     _whenAnswered(reply, then, polls = 0) {
       if (reply.pending !== undefined) {
         if (idbNative) return idbAwait(reply.pending, then);
-        const r = idb("result", { id: reply.pending });
+        let r;
+        try { r = idb("result", { id: reply.pending }); } catch (e) {
+          // Firefox refused the request when its turn came: its transaction was aborted meanwhile
+          const refused = { name: e.name, message: e.message };
+          r = { error: refused, aborted: refused };
+        }
         if (r.pending !== undefined) {
           if (polls < 300) return idbRetry(() => this._whenAnswered(reply, then, polls + 1));
           const none = { name: "UnknownError", message: "bridge: no answer from Firefox" };
@@ -13877,6 +13891,9 @@
       then(reply);
     }
     _deliver(request, reply, apply) {
+      this._answered = true;
+      // aborted while it waited, and its turn has come
+      if (this._fireAbort && !this._finishEventDue) this._failRest();
       const committing = this._finishedOrCommitting();
       if (!committing) this._state = "active";
       let event;
@@ -13901,6 +13918,10 @@
       idbCleanup.push(() => {
         if (this._state === "active") this._state = "inactive";
         this._onRequestFinished();
+        if (this._fireAbort && !this._responses.length) {
+          queueTask(this._fireAbort);
+          this._fireAbort = null;
+        }
       });
     }
     _onRequestFinished() {
@@ -13928,13 +13949,34 @@
       this._sentCommitOrAbort = true;
       let result = { aborted: null };
       try { result = idb("abort", { tx: this._id }); } catch (e) {}
-      // after the requests' error events already on their way (AbortInternal fires them first)
-      const fire = () => this._whenAnswered(result, r => this._fireCompleteOrAbort(r));
-      if (!sent) {
+      if (sent) return; // the commit's answer fires it
+      const fire = () => this._fireCompleteOrAbort({ aborted: null });
+      if (!this._responses.length) {
+        // one that still waits for an earlier transaction aborts in its turn (B559)
+        if (result.pending !== undefined) return this._whenAnswered(result, fire);
         this._holdAnswers();
-        if ((this._lastDeliveryAt || 0) > clockNow()) global.__mrt.queueAt(() => queueTask(fire), this._lastDeliveryAt);
-        else queueTask(fire);
+        queueTask(fire);
+        return;
       }
+      // The requests' error events come first. Those of a transaction that has not started wait for
+      // its first answer, which comes after the earlier transaction's `complete` (B559).
+      this._fireAbort = fire;
+      this._abortAnswer = result.pending;
+      if (this._answered || (result.pending === undefined && this._responses[0].reply.pending === undefined)) this._failRest();
+    }
+    // The aborted transaction's turn: its requests' errors and `abort` are due, before any other
+    // transaction's answers. Those are held from here on, and this transaction's own would be held
+    // with them, so its requests fail without theirs.
+    _failRest() {
+      this._holdAnswers();
+      if (!idbNative) return;
+      const failed = { error: LOST_ANSWER };
+      for (const response of this._responses) {
+        const id = response.reply.pending;
+        response.reply = failed;
+        if (id !== undefined) idbAbandon(id, failed);
+      }
+      if (this._abortAnswer !== undefined) idbAbandon(this._abortAnswer, failed);
     }
     // The transaction has finished and its event is due: other transactions' answers wait for it.
     _holdAnswers() {

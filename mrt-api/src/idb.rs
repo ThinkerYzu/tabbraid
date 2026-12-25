@@ -263,6 +263,8 @@ impl State {
                 json!({"complete":true})
             });
         }
+        // a commit queued before the abort of its waiting transaction aborts too
+        let abort = abort || t.aborted;
         let (name, mode, scope, db, open) = (
             t.name.clone(),
             t.mode.clone(),
@@ -450,6 +452,8 @@ impl State {
                 let req = self.pending.remove(&id).unwrap();
                 let result = match text(&req, "call") {
                     "commit" => self.finish(number(&req, "tx"), false, store, origin),
+                    "abort" => self.finish(number(&req, "tx"), true, store, origin),
+                    _ if self.txs[&number(&req, "tx")].aborted => fail("AbortError"),
                     _ => self.execute(&req, store, origin),
                 };
                 self.answers.push(Answer {
@@ -727,7 +731,25 @@ impl State {
                     self.finish(id, false, store, origin)
                 }
             }
-            "abort" => self.finish(number(r, "tx"), true, store, origin),
+            // A transaction that still waits aborts in its turn: Firefox fires its requests' errors
+            // and `abort` after the earlier transaction's `complete`, and keeps later ones behind it
+            // (B559). A commit queued already gives the answer.
+            "abort" => {
+                let id = number(r, "tx");
+                if self.tx(id)?.finished || self.ready(id) {
+                    return self.finish(id, true, store, origin);
+                }
+                self.txs.get_mut(&id).unwrap().aborted = true;
+                let committing = self
+                    .pending
+                    .values()
+                    .any(|p| text(p, "call") == "commit" && number(p, "tx") == id);
+                Ok(if committing {
+                    json!({"aborted":null})
+                } else {
+                    self.enqueue(r.clone())
+                })
+            }
             _ => Err(Error::new(
                 "UnknownError",
                 format!("IndexedDB: unknown call {}", text(r, "call")),

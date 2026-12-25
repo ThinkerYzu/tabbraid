@@ -68,6 +68,45 @@ const end = tx => new Promise(r => { tx.oncomplete = () => r("complete"); tx.ona
     L("abort order", order.join(" "));
   }
   {
+    // abort() on a transaction that still waits: the one ahead completes, then the requests fail,
+    // then abort, then the results of the transaction behind it (B559)
+    const order = [], first = db.transaction("s", "readwrite");
+    first.objectStore("s").put("ahead", "k").onsuccess = () => order.push("put");
+    const d1 = end(first).then(x => order.push(x + 1));
+    const second = db.transaction("s", "readwrite"), s = second.objectStore("s");
+    for (let i = 0; i < 3; i++) s.get("k").onerror = e => { e.preventDefault(); order.push(e.target.error.name + i); };
+    const d2 = end(second).then(x => order.push(x + 2));
+    const third = db.transaction("s", "readwrite"), d3 = end(third).then(x => order.push(x + 3));
+    third.objectStore("s").get("k").onsuccess = e => order.push("get " + e.target.result);
+    second.abort();
+    await Promise.all([d1, d2, d3]);
+    L("abort waiting", order.join(" "));
+  }
+  {
+    // abort() from the first result of a transaction that waited, its other requests not delivered
+    const order = [], first = db.transaction("s", "readwrite");
+    first.objectStore("s").put("ahead", "k");
+    const d1 = end(first).then(x => order.push(x + 1));
+    const second = db.transaction("s", "readwrite"), s = second.objectStore("s");
+    s.put("undone", "k").onsuccess = () => { order.push("put"); second.abort(); };
+    for (let i = 0; i < 3; i++) s.get("k").onerror = e => { e.preventDefault(); order.push("error" + i); };
+    const d2 = end(second).then(x => order.push(x + 2));
+    const third = db.transaction("s", "readwrite"), d3 = end(third).then(x => order.push(x + 3));
+    third.objectStore("s").get("k").onsuccess = e => order.push("get " + e.target.result);
+    await Promise.all([d1, d2, d3]);
+    L("abort at first result", order.join(" "));
+  }
+  {
+    // abort() on a waiting transaction with no request
+    const order = [], first = db.transaction("s", "readwrite");
+    first.objectStore("s").put("ahead", "k").onsuccess = () => order.push("put");
+    const d1 = end(first).then(x => order.push(x + 1));
+    const second = db.transaction("s", "readwrite"), d2 = end(second).then(x => order.push(x + 2));
+    second.abort();
+    await Promise.all([d1, d2]);
+    L("abort waiting, no request", order.join(" "));
+  }
+  {
     // many, and the database closed while they wait
     const ends = [];
     for (let i = 0; i < 60; i++) {

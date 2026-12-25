@@ -179,6 +179,20 @@ class IndexedDB(unittest.TestCase):
         self.call('commit',tx=first,client='page')
         self.assertEqual(self.reply('poll',client='worker')['answers'],[])
 
+    def test_abort_of_a_waiting_transaction_waits_its_turn(self):
+        db=self.open()
+        first,second,third=(self.tx(db) for _ in range(3))
+        self.request(first,'put',('kept',1))
+        behind=self.request(third,'get',(1,))['pending']      # asked before the second transaction's
+        dropped=self.request(second,'put',('dropped',1))['pending']
+        abort=self.call('abort',tx=second)['pending']
+        self.assertEqual(self.answers,{})
+        answers=self.reply('commit',tx=first)['answers']
+        self.assertEqual([a['id'] for a in answers],[dropped,abort,behind])
+        self.assertEqual(answers[0]['value']['throw']['name'],'AbortError')
+        self.assertEqual(answers[1]['value'],{'aborted':None})
+        self.assertEqual(answers[2]['value']['result'],'kept')
+
     def test_versionchange_blocking_and_upgrade_rollback(self):
         db=self.open();other=self.open()
         reply=self.reply('open',name='db',version=2)
