@@ -519,7 +519,7 @@ impl nsIFrame {
 
     // Gecko: layout/generic/nsIFrame.cpp nsIFrame::AlignmentBaseline
     // ADAPTER: Stylo's servo configuration has only part of the keywords (no alphabetic, central,
-    // ideographic, mathematical, hanging, -moz-middle-with-baseline). NOT PORTED: dominant-baseline
+    // ideographic, mathematical, hanging). NOT PORTED: dominant-baseline
     // and the SVG text and table cell special cases.
     pub fn AlignmentBaseline(&self) -> StyleAlignmentBaseline {
         use mrt_style::style::values::computed::AlignmentBaseline;
@@ -528,6 +528,7 @@ impl nsIFrame {
             AlignmentBaseline::TextBottom => StyleAlignmentBaseline::TextBottom,
             AlignmentBaseline::Middle => StyleAlignmentBaseline::Middle,
             AlignmentBaseline::TextTop => StyleAlignmentBaseline::TextTop,
+            AlignmentBaseline::MozMiddleWithBaseline => StyleAlignmentBaseline::MozMiddleWithBaseline,
         }
     }
 

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>The align, border, hspace and vspace attributes (GAPS B519)</title>
+<!-- Where an image sits on its line is measured from a second box on that line, not from the text, whose
+     height is that of the machine's font. -->
+<style>body { margin: 0; width: 400px; font: 20px/40px monospace } .line { display: flow-root } #css img { float: none; margin: 1px; border: 2px dashed red; vertical-align: super }</style>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root");
+const SRC = "images-size.png", r = v => Math.round(v * 2) / 2;
+const style = e => { const s = getComputedStyle(e); return `float ${s.float} valign ${s.verticalAlign} text ${s.textAlign} margin ${s.margin} border ${s.borderWidth} ${s.borderStyle} ${s.borderColor}`; };
+const box = e => { const b = e.getBoundingClientRect(), p = e.parentNode.getBoundingClientRect(); return `${r(b.left - p.left)} ${r(b.width)}x${r(b.height)}`; };
+const add = html => { const d = document.createElement("div"); d.className = "line"; d.innerHTML = html; root.append(d); return d.firstElementChild; };
+const IMG = ["img", `src=${SRC} width=30 height=20`], BUTTON = ["input", `type=image src=${SRC} width=30 height=20`];
+const ALIGN = ["left", "right", "top", "middle", "bottom", "center", "baseline", "texttop", "absmiddle", "abscenter", "absbottom", "RIGHT", "AbsMiddle", "justify", "text-top", " left", "", "bogus"];
+const LENGTHS = ["10", "0", "007", " 12", "+5", "-5", "5.5", "5.", ".5", "10%", "2.5%", "10px", "10abc", "1e2", "", "abc", "99999999999"];
+const BORDERS = ["3", "0", " 4", "+5", "-5", "2.9", "6px", "7%", "", "abc", "99999999999"];
+
+for (const [tag, rest] of [IMG, BUTTON]) {
+  for (const v of ALIGN) { const e = add(`<${tag} ${rest} align="${v}">`); L.push(`${tag} align=${v}: ${style(e)} box ${box(e)}`); }
+  for (const v of LENGTHS) { const e = add(`<${tag} ${rest} hspace="${v}">`); L.push(`${tag} hspace=${v}: ${getComputedStyle(e).margin} box ${box(e)}`); }
+  for (const v of LENGTHS) L.push(`${tag} vspace=${v}: ${getComputedStyle(add(`<${tag} ${rest} vspace="${v}">`)).margin}`);
+  for (const v of BORDERS) { const e = add(`<${tag} ${rest} style="color:green" border="${v}">`), s = getComputedStyle(e); L.push(`${tag} border=${v}: ${s.borderWidth} ${s.borderStyle} ${s.borderColor} box ${box(e)}`); }
+  const e = add(`<${tag} ${rest} align=left hspace=10 vspace=5 border=3>`);
+  L.push(`${tag} all: ${style(e)} box ${box(e)} line ${r(e.parentNode.getBoundingClientRect().height)}`);
+}
+
+// where the attribute puts the image: its middle against the baseline, which an empty inline-block sits on
+for (const v of ["middle", "center", "bottom", "baseline"]) {
+  const e = add(`<img ${IMG[1]} align=${v}><span style="display:inline-block"></span>`);
+  const b = e.getBoundingClientRect(), base = e.nextSibling.getBoundingClientRect().bottom;
+  L.push(`place ${v}: top ${r(b.top - base)} bottom ${r(b.bottom - base)}`);
+}
+for (const v of ["top", "absbottom"]) {
+  const e = add(`<img ${IMG[1]} align=${v}><span style="display:inline-block;height:90px;width:1px"></span>`);
+  const b = e.getBoundingClientRect(), p = e.parentNode.getBoundingClientRect();
+  L.push(`place ${v}: ${v === "top" ? r(b.top - p.top) : r(b.bottom - p.bottom)}`);
+}
+{ const e = add(`<img ${IMG[1]} align=right hspace=10><img ${IMG[1]} align=left vspace=6>`); L.push(`floats: ${box(e)}, ${box(e.nextSibling)} line ${r(e.parentNode.getBoundingClientRect().height)}`); }
+
+// the other elements: which of the attributes each of them maps
+const OTHERS = { object: "<object A></object>", embed: "<embed A>", iframe: "<iframe A></iframe>", select: "<select A></select>", marquee: "<marquee A></marquee>", text: "<input A>", submit: "<input type=submit A>", checkbox: "<input type=checkbox A>",
+  video: "<video A></video>", canvas: "<canvas A></canvas>", textarea: "<textarea A></textarea>", button: "<button A></button>", div: "<div A></div>", p: "<p A></p>", h2: "<h2 A></h2>" };
+for (const k in OTHERS) {
+  const plain = style(add(OTHERS[k].replace("A", "")));
+  for (const a of ["align=right", "align=middle", "align=top", "hspace=7", "vspace=7", "border=3"]) {
+    const s = style(add(OTHERS[k].replace("A", a)));
+    L.push(`${k} ${a}: ${s === plain ? "nothing" : s}`);
+  }
+}
+
+// align on the elements that map it to text-align, or to the float or margins of a table
+for (const v of ["left", "right", "center", "middle", "justify", "absmiddle", "top"]) {
+  const t = add(`<table align=${v}><colgroup align=${v}><col align=${v}><thead align=${v}><tr align=${v}><th align=${v}>x<td align=${v}>x</table>`), s = getComputedStyle(t);
+  L.push(`table align=${v}: float ${s.float} text ${[...t.querySelectorAll("*")].map(e => e.localName + " " + getComputedStyle(e).textAlign).join(", ")}`);
+  L.push(`div align=${v}: ${["div", "p", "h1", "h6", "span", "li", "section"].map(k => k + " " + getComputedStyle(add(`<${k} align=${v}></${k}>`)).textAlign).join(", ")}`);
+}
+
+// author CSS wins over the attributes
+{ const d = document.createElement("div"); d.id = "css"; d.innerHTML = `<img ${IMG[1]} align=left hspace=10 vspace=5 border=3>`; root.append(d); L.push(`css: ${style(d.firstChild)}`); }
+
+// changes by script
+for (const [tag, rest] of [IMG, BUTTON]) {
+  const e = add(`<${tag} ${rest}>`);
+  L.push(`${tag} made: ${style(e)} box ${box(e)}`);
+  e.align = "right"; L.push(`${tag} align set: ${style(e)} box ${box(e)}`);
+  e.setAttribute("hspace", 10); L.push(`${tag} hspace set: ${style(e)} box ${box(e)}`);
+  e.setAttribute("border", 3); L.push(`${tag} border set: ${style(e)} box ${box(e)}`);
+  e.setAttribute("align", "middle"); L.push(`${tag} align changed: ${style(e)} box ${box(e)}`);
+  for (const a of ["align", "hspace", "border"]) e.removeAttribute(a);
+  L.push(`${tag} removed: ${style(e)} box ${box(e)}`);
+}
+{ const e = add(`<input type=submit align=right hspace=10 vspace=5 border=3 src=${SRC}>`), before = style(e);
+  e.type = "image"; L.push(`type image: ${style(e)}`);
+  e.type = "submit"; L.push(`type submit: ${style(e) === before}`); }
+{ const e = document.createElementNS("http://www.w3.org/2000/svg", "img"); for (const a of ["align", "hspace", "border"]) e.setAttribute(a, a === "align" ? "left" : "4"); root.append(e); L.push(`svg img: ${style(e)}`); }
+L.push("end");
+</script>

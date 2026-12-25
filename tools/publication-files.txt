@@ -1850,3 +1850,6 @@ bench/bridge-cases/frame-navigation-order.case.json
 bench/bridge-cases/frame-navigation-sites.html
 bench/bridge-cases/frame-navigation-sites.case.json
 bench/bridge-cases/frame-navigation-order.js
+bench/bridge-cases/image-attributes.html
+bench/bridge-cases/image-attributes.case.json
+bench/bridge-cases/image-attributes.firefox.json

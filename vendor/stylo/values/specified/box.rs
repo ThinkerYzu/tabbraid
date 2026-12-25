@@ -803,7 +803,7 @@ pub enum AlignmentBaseline {
     /// Use the text-over baseline.
     TextTop,
     /// Used to implement the deprecated "align=middle" attribute for HTML img elements.
-    #[cfg(feature = "gecko")]
+    // mrt: in the Servo build too (README-mrt.md)
     MozMiddleWithBaseline,
 }
 

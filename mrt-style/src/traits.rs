@@ -608,6 +608,22 @@ impl<'a> TElement for H<'a> {
             }
             Some(digits.parse::<u32>().unwrap_or(u32::MAX).min(1_000_000))
         }
+        // HTML's rules for parsing dimension values, as CSS (Gecko: nsAttrValue::ParseHTMLDimension and
+        // nsGenericHTMLElement::MapDimensionAttributeInto): digits after white space, a fraction, and a
+        // percent sign; whatever follows is ignored. An integer part over i32 is no value.
+        fn html_dimension(value: &str) -> Option<String> {
+            let v = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+            let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let (whole, mut rest) = v.split_at(digits(v));
+            let whole: i32 = whole.parse().ok()?;
+            let mut fraction = "";
+            if let Some(after) = rest.strip_prefix('.') {
+                (fraction, rest) = after.split_at(digits(after));
+            }
+            let fraction = if fraction.is_empty() { "0" } else { fraction };
+            let unit = if rest.starts_with('%') { "%" } else { "px" };
+            Some(format!("{whole}.{fraction}{unit}"))
+        }
         let size = |value: &str, keep: &dyn Fn(f32) -> bool| -> Option<LengthPercentage> {
             if let Some(v) = value.strip_suffix("px") {
                 return Some(LengthPercentage::Length(NoCalcLength::from_px(v.parse().ok()?)));
@@ -632,12 +648,53 @@ impl<'a> TElement for H<'a> {
         let tag = self.node().name;
         let tag = self.name_atom(tag);
         let is_image_input = || *tag == local_name!("input") && self.t().dom.get_attribute(self.id, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
+        // The elements whose mapping functions call MapImageAlignAttributeInto, MapImageMarginAttributeInto
+        // and MapImageBorderAttributeInto (Gecko: MapAttributesIntoRule of HTMLImageElement,
+        // HTMLObjectElement, HTMLEmbedElement, HTMLIFrameElement and HTMLMarqueeElement, and
+        // HTMLInputElement::ImageInputMapAttributesIntoRule). HTMLSelectElement calls the first too, but
+        // never parses its `align`, so that maps to nothing.
+        let is_html = self.is_html_element();
+        let is_image = is_html && (*tag == local_name!("img") || *tag == local_name!("object") || is_image_input());
+        let is_embed = is_html && *tag == local_name!("embed");
+        let maps_image_align = is_image || is_embed || is_html && *tag == local_name!("iframe");
+        let maps_cell_align = is_html && matches!(&**tag, "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "col" | "colgroup");
+        let maps_div_align = is_html && matches!(&**tag, "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+        let maps_image_margin = is_image || is_embed || is_html && &**tag == "marquee";
         for a in self.t().dom.attrs_of(self.id) {
             let name = self.name_atom(a.name);
             let value = self.t().dom.attr_value(a);
+            // Gecko: nsGenericHTMLElement::MapImageMarginAttributeInto
+            if maps_image_margin && a.ns == 0 && (&**name == "hspace" || &**name == "vspace") {
+                if let Some(d) = html_dimension(value) {
+                    let (start, end) = if &**name == "hspace" { ("left", "right") } else { ("top", "bottom") };
+                    push_css(&format!("margin-{start}:{d};margin-{end}:{d}"));
+                }
+            }
+            // Gecko: nsGenericHTMLElement::MapImageBorderAttributeInto. A value that does not parse is a
+            // border of 0px, still solid.
+            if is_image && a.ns == 0 && *name == local_name!("border") {
+                let v = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+                let v = v.strip_prefix('+').unwrap_or(v);
+                let n: i32 = v.split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse().ok()).unwrap_or(0);
+                push_css(&format!("border-width:{n}px;border-style:solid;border-color:currentcolor"));
+            }
             if *name == local_name!("align") {
                 let lower = value.to_ascii_lowercase();
-                if *tag == local_name!("table") {
+                if maps_image_align {
+                    // Gecko: nsGenericHTMLElement::MapImageAlignAttributeInto (ParseAlignValue)
+                    match lower.as_str() {
+                        "left" => push_css("float:left"),
+                        "right" => push_css("float:right"),
+                        "texttop" => push_css("alignment-baseline:text-top"),
+                        "top" => push_css("baseline-shift:top"),
+                        "middle" | "center" => push_css("alignment-baseline:-moz-middle-with-baseline"),
+                        "absmiddle" | "abscenter" => push_css("alignment-baseline:middle"),
+                        "absbottom" => push_css("baseline-shift:bottom"),
+                        // (`bottom` is the baseline on purpose)
+                        "bottom" | "baseline" => push_css("alignment-baseline:baseline"),
+                        _ => {}
+                    }
+                } else if *tag == local_name!("table") {
                     // Gecko: nsGenericHTMLElement::MapTableHAlignAttributeInto
                     match lower.as_str() {
                         "center" | "middle" => push_css("margin-left:auto;margin-right:auto"),
@@ -645,7 +702,7 @@ impl<'a> TElement for H<'a> {
                         "right" => push_css("float:right"),
                         _ => {}
                     }
-                } else {
+                } else if maps_div_align || maps_cell_align {
                     // Gecko: nsGenericHTMLElement::MapDivAlignAttributeInto and
                     // MapTableCellHAlignAttributeInto
                     use style::values::computed::text::TextAlign as Keyword;
@@ -655,6 +712,7 @@ impl<'a> TElement for H<'a> {
                         "right" => Some(Keyword::MozRight),
                         "center" | "middle" => Some(Keyword::MozCenter),
                         "justify" => Some(Keyword::Justify),
+                        "absmiddle" if maps_cell_align => Some(Keyword::Center),
                         _ => None,
                     };
                     if let Some(k) = k {
