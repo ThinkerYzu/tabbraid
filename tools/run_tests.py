@@ -58,11 +58,14 @@ TIMING = {
     # an answer within 0.5 s; keys sent within 8 ms; a policy script's budget of a few ms
     "test_http_viewer": ["test_one_poll_waits_while_other_calls_answer", "test_browser_keydown_sent_at_once",
                          "test_frame_ad_policy_script", "test_frame_ad_policy_script_overrun",
-                         "test_frame_ad_policy_script_setup_loop"],
+                         "test_frame_ad_policy_script_setup_loop",
+                         # a page still visible 0.3 s after a page tool's call
+                         "test_page_tools_keep_page_visible"],
     # answers within 2 s, or often enough, while a page's script never ends; a whole page read in one
     # call, which stops after 0.3 s and leaves the rest for the next
     "test_mcp": ["test_flow"],
-    "test_mcp_service": ["test_runaway_script_terminates_only_the_runtime", "test_read"],
+    # (and a 100 ms timer's ticks while page tools keep the page visible)
+    "test_mcp_service": ["test_runaway_script_terminates_only_the_runtime", "test_read", "test_page_tools_keep_page_visible"],
     # a turn's limit within 0.5 s; loops over a page within 500 ms; whole pages read in one call; a
     # script that never ends stopped within 15 s, with answers within 1 s meanwhile
     "test_runtime_control": ["test_synchronous_turn_limit", "test_reading_selected_of_each_option",

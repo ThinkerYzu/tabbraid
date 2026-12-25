@@ -700,6 +700,10 @@ class Endpoint(Driver):
         self.assertFalse(error, out)
         return out["result"]["value"]
 
+    def hibernations(self):
+        """How often the page's runtimes have hibernated, by their logs"""
+        return sum(log.read_text(errors="replace").count("hibernated at") for log in (self.root / "logs").glob("page*.log"))
+
     def test_page_tools_keep_page_visible(self):
         """Task d71c6: with VIEWER_MCP_KEEP_VISIBLE and no viewer, a navigated page stays visible
         while page tools are called, a call longer than the lease included, and hides once idle"""
@@ -715,7 +719,9 @@ class Endpoint(Driver):
                 self.assertFalse(error, out)
                 self.assertGreater(out["result"]["value"], 50)
                 self.assertEqual((await self.seen(client, info, doc))["changes"], [])
+                self.assertEqual(self.hibernations(), 0)
                 await asyncio.sleep(7)
+                self.assertEqual(self.hibernations(), 1)
                 self.assertEqual((await self.seen(client, info, doc))["changes"][:1], ["hidden"])
         self.run_async(flow())
 
@@ -727,6 +733,7 @@ class Endpoint(Driver):
             async with self.client() as client:
                 _, _, seen = await self.used_after_navigation(client)
                 self.assertEqual(seen["changes"][:1], ["hidden"])
+                self.assertGreater(self.hibernations(), 0)
         self.run_async(flow())
 
     @unittest.skipUnless(os.environ.get("MCP_LEGACY_PYTHON"), "set MCP_LEGACY_PYTHON to a Python with mcp 1.x")
