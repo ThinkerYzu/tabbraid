@@ -26,6 +26,7 @@ from urllib.request import Request, urlopen
 
 import http_viewer
 import runtime_control
+from posted_pages import PostedPages
 from runtime_control import Broker, ControlError
 
 HERE = Path(__file__).resolve().parent
@@ -747,7 +748,9 @@ class Service(unittest.TestCase):
         site = self.root / "site"
         site.mkdir()
 
-        class Quiet(http.server.SimpleHTTPRequestHandler):
+        class Quiet(PostedPages, http.server.SimpleHTTPRequestHandler):
+            counts = {}
+
             def log_message(self, *args):
                 pass
 
@@ -757,6 +760,8 @@ class Service(unittest.TestCase):
                 super().end_headers()
 
             def do_GET(handler):
+                if handler.posted_page():
+                    return
                 if not handler.path.startswith("/slow?"):
                     return super().do_GET()
                 slow.append(handler.path.partition("?")[2])
@@ -767,9 +772,12 @@ class Service(unittest.TestCase):
                 handler.wfile.write(b"<!doctype html><title>slow</title><p>slow</p>")
 
             def do_POST(handler):
+                if handler.posted_page():
+                    return
                 posted.append((handler.path, handler.headers["Content-Type"], handler.rfile.read(int(handler.headers["Content-Length"]))))
                 handler.do_GET()
 
+        self.answers = Quiet.counts     # the requests each page of posted_pages.py had
         self.posted = posted = []   # (path, content type, body) of each form posted
         self.slow = slow = []       # the queries of /slow, which answers after half a second
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(site)))
@@ -2550,6 +2558,75 @@ const x = new XMLHttpRequest(); x.open("GET", "/slow?unloading", false); x.send(
         embedding page into it: its history entry has the URL document.open() gave the document."""
         self.assertEqual(self.restored_log("controls-restore-moved-written.html").splitlines()[-2:],
                          ["1: written: about:blank, no control", "1: writtenOver: moved-frame.html?0, d"])
+
+    def test_posted_frames_restored(self):
+        """After Back a frame that showed the answer to a form's POST shows that answer again, and the
+        server is asked for nothing: frames of the page's site, another port and another site, and those
+        in them. One sent with no-store is not kept, and a URL script gave is asked for with GET (GAPS B526)."""
+        self.assertEqual(self.restored_log("controls-restore-posted.html"), firefox_log("controls-restore-posted"))
+
+    def test_posted_page_restored(self):
+        """The same for a page that is a form's answer itself."""
+        self.assertEqual(self.restored_log("controls-restore-posted-page.html"), firefox_log("controls-restore-posted-page"))
+
+    def kept_answers(self):
+        return [p for folder in (self.root / "logs").glob("*-posted") for p in folder.iterdir()]
+
+    def test_posted_page_that_was_not_kept(self):
+        """A Back to a no-store answer shows a page that says so, and the form is not sent again; a further
+        Back goes on from there, and a reload asks with GET."""
+        name = "posted-form.html"
+        (self.root / "site" / name).write_text('<!doctype html><title>@REQUEST@</title><form id=f method=post><input name=a value=x></form>')
+        info = self.open(name)
+        there = lambda url: self.wait_info(info, lambda i: i["frames"] and i["frames"][0]["url"].endswith(url))
+        self.value(info, f"() => {{ f.action = '{name}?nostore'; setTimeout(() => f.submit()); }}", "post")
+        now = there("?nostore")
+        self.assertEqual(self.value(now, "() => document.title", "posted")["value"], "POST 1 a=x")
+        self.assertEqual(self.kept_answers(), [])
+        self.navigate(now, "away", "goto", url=self.base + "second.html")
+        for n in range(2):
+            now = self.navigate(self.info(info), f"back{n}", "back")
+            self.assertEqual(self.value(now, "() => [document.title, location.search]", f"expired{n}")["value"], ["Document expired", "?nostore"])
+            if n == 0:
+                self.navigate(now, "forward", "forward")
+        now = self.navigate(now, "further", "back")
+        self.assertEqual(self.value(now, "() => document.title", "first")["value"], "GET")
+        now = self.navigate(now, "again", "forward")
+        self.assertEqual(self.value(now, "() => document.title", "expired")["value"], "Document expired")
+        now = self.navigate(now, "reload")
+        self.assertEqual(self.value(now, "() => document.title", "reloaded")["value"], "GET")
+        self.assertEqual({k[1]: n for k, n in self.answers.items()}, {"/" + name: 2, f"/{name}?nostore": 2})
+
+    def test_kept_answers_are_dropped(self):
+        """page.clear_history drops the answers of earlier documents and keeps the page's own and its
+        frames'; none is left when the driver ends."""
+        for name in ("posted-one.html", "posted-two.html"):
+            (self.root / "site" / name).write_text('<!doctype html><title>@REQUEST@</title><iframe name=in></iframe><form id=f method=post><input name=a value=x></form>')
+        info = self.open("posted-one.html")
+        def post(now, page, target, key):
+            self.value(now, f"() => {{ f.action = '{page}'; f.target = '{target}'; setTimeout(() => f.submit()); }}", key)
+        def answers(n):
+            end = time.monotonic() + 20
+            while len(self.kept_answers()) != n:
+                self.assertLess(time.monotonic(), end, self.kept_answers())
+                time.sleep(0.05)
+        post(info, "posted-one.html?in", "in", "one")
+        answers(1)
+        post(info, "posted-two.html?top", "", "two")
+        now = self.wait_info(info, lambda i: i["frames"] and i["frames"][0]["url"].endswith("?top"))
+        answers(2)
+        post(now, "posted-two.html?in", "in", "three")
+        answers(3)
+        for p in self.kept_answers():
+            self.assertEqual((p.stat().st_mode & 0o777, p.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        out = self.control("page.clear_history", {"runtime_id": now["runtime_id"], "document_id": self.info(now)["frames"][0]["document_id"]})
+        self.assertNotIn("error", out)
+        answers(2)
+        self.navigate(self.info(now), "away", "goto", url=self.base + "second.html")
+        now = self.navigate(self.info(now), "back", "back")
+        self.assertEqual(self.value(now, "() => document.title", "kept")["value"], "POST 1 a=x")
+        self.stop()
+        self.assertEqual(self.kept_answers(), [])
 
     def test_busy_frame_does_not_hold_a_navigation(self):
         """A frame of another site whose script runs is not waited for as the page is left: it gets

@@ -29,6 +29,7 @@ mod idb;
 mod media;
 mod permissions;
 mod policy;
+mod posted;
 mod js;
 mod prims;
 mod prtime;

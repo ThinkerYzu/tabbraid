@@ -1,0 +1,27 @@
+plain 1: posted-page.html?plain, from posted-page.html, POST 1 a=plain, d, frame GET
+plain 2: posted-page.html?plain, from posted-page.html, POST 1 a=plain, set 1, frame GET
+plain 3: posted-page.html?plain, from posted-page.html, POST 1 a=plain, set 2, frame GET
+nocache 1: posted-page.html?nocache, from posted-page.html?next3, POST 1 a=nocache, d, frame GET
+nocache 2: posted-page.html?nocache, from posted-page.html?next3, POST 1 a=nocache, set 1, frame GET
+nocache 3: posted-page.html?nocache, from posted-page.html?next3, POST 1 a=nocache, set 2, frame GET
+see303 1: posted-page.html?after303, GET, d, frame GET
+see303 2: posted-page.html?after303, GET, set 1, frame GET
+see303 3: posted-page.html?after303, GET, set 2, frame GET
+keep307 1: posted-page.html?after307, from posted-page.html?next11, POST 1 a=keep307, d, frame GET
+keep307 2: posted-page.html?after307, from posted-page.html?next11, POST 1 a=keep307, set 1, frame GET
+keep307 3: posted-page.html?after307, from posted-page.html?next11, POST 1 a=keep307, set 2, frame GET
+pushed 1: posted-page.html?pushed, from posted-page.html?next15, POST 1 a=pushed, d, frame GET
+pushed 2: posted-page.html?pushedOn, GET, set 1, frame GET
+pushed 3: posted-page.html?pushedOn, GET, set 2, frame GET
+pushedSame 1: posted-page.html?pushedSame, from posted-page.html?next19, POST 1 a=pushedSame, d, frame GET
+pushedSame 2: posted-page.html?pushedSame, from posted-page.html?next19, POST 1 a=pushedSame, set 1, frame GET
+pushedSame 3: posted-page.html?pushedSame, from posted-page.html?next19, POST 1 a=pushedSame, set 2, frame GET
+replaced 1: posted-page.html?replaced, from posted-page.html?next23, POST 1 a=replaced, d, frame GET
+replaced 2: posted-page.html?replacedOn, GET, set 1, frame GET
+replaced 3: posted-page.html?replacedOn, GET, set 2, frame GET
+stateOnly 1: posted-page.html?stateOnly, from posted-page.html?next27, POST 1 a=stateOnly, d, frame GET
+stateOnly 2: posted-page.html?stateOnly, from posted-page.html?next27, POST 1 a=stateOnly, set 1, frame GET
+stateOnly 3: posted-page.html?stateOnly, from posted-page.html?next27, POST 1 a=stateOnly, set 2, frame GET
+fragment 1: posted-page.html?fragment, from posted-page.html?next31, POST 1 a=fragment, d, frame GET
+fragment 2: posted-page.html?fragment#there, from posted-page.html?next31, POST 1 a=fragment, set 1, frame GET
+fragment 3: posted-page.html?fragment#there, from posted-page.html?next31, POST 1 a=fragment, set 2, frame GET

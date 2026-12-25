@@ -820,6 +820,8 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     ("bridge.js documentNoStore", "save"),
     // (task 06cc7) an about:srcdoc document's text when its element's attribute has another
     ("bridge.js documentSource", "save"),
+    // (task b2333) the id and URL of a form's answer, when the document is one
+    ("bridge.js documentAnswer", "save"),
 ];
 
 /// The most frame windows an image may have (task 5da5c).

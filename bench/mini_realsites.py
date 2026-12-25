@@ -1357,6 +1357,31 @@ def kept_controls(controls, dropped):
     return {k: v for k, v in controls.items() if k.startswith("=frame>")} if dropped else controls
 
 
+def posted_answer(ok, url):
+    """A Runtime's `posted` for the document of the reply `ok`, which has the URL `url`."""
+    ident = ok.get("postedAnswer")
+    return (ident, url.partition("#")[0]) if ident else None
+
+
+def answer_at(posted, url):
+    """The id of the kept form's answer that a history entry of a document shows (`posted`: its
+    Runtime's), or None. An entry with another URL, given by pushState or replaceState, shows none: it
+    is asked for with GET. Another fragment is the same document (GAPS B526, as Firefox)."""
+    return posted[0] if posted and str(url).partition("#")[0] == posted[1] else None
+
+
+# what the API process answers for a form's answer that it did not keep, or no longer has (posted.rs)
+ANSWER_NOT_KEPT = "the form's answer was not kept"
+
+# The page shown after a Back to such a document, in place of Firefox's "Document Expired" error page.
+# It is a document of the entry, so that a further Back goes on from it.
+EXPIRED_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Document expired</title>
+<body style="font: 16px sans-serif; max-width: 40em; margin: 4em auto"><h1>Document expired</h1>
+<p>This page was the answer to a form that you sent, and it was not kept.
+<p>The form was not sent again. Reload asks for the page without the form's data.
+"""
+
+
 def document_url(response_url, requested):
     """The URL a document loaded from `requested` has: the response's URL with the fragment.
 
@@ -1739,6 +1764,11 @@ class ApiProcesses:
         # (a navigation's set shares the page's store: its cookies, localStorage and databases)
         if not keep_store and not VIEWER_STORE:
             shutil.rmtree(self.store, ignore_errors=True)
+        # the answers to forms the tab's documents were made from (mrt-api posted.rs, GAPS B526): for
+        # this run only, whatever store it has
+        self.posted = os.path.abspath(os.path.join(OUT_DIR, f"{name}-posted"))
+        if not keep_store:
+            self.forget_posted()
         # while fetch is the tab's: Firefox's jar copied back (syncs, rows that differed) and the
         # page's writes made in the tab too
         self.cookie_sync = {"syncs": 0, "changed": 0, "ms": 0.0, "writes_to_tab": 0}
@@ -1752,6 +1782,17 @@ class ApiProcesses:
         # Order: a site's lock before `lock`, never the reverse.
         self.lock = threading.RLock()
         self.site_locks = {}
+
+    def forget_posted(self, before=None):
+        """Remove the kept answers to forms: all, or those last used before the time `before`."""
+        if before is None:
+            shutil.rmtree(self.posted, ignore_errors=True)
+            return
+        with contextlib.suppress(FileNotFoundError), os.scandir(self.posted) as files:
+            for f in files:
+                with contextlib.suppress(FileNotFoundError):
+                    if f.stat().st_mtime < before:
+                        os.unlink(f.path)
 
     def site_lock(self, site):
         """The lock of `site`'s process: held for each of its requests (made at its first call)."""
@@ -1779,7 +1820,7 @@ class ApiProcesses:
             if proc is None:
                 log = open(os.path.join(OUT_DIR, f"{self.logs}-api-{self.started}.log"), "w")
                 try:
-                    env = dict(os.environ, API_STORE=self.store, API_PROFILE=PROFILE, **self.net_env)
+                    env = dict(os.environ, API_STORE=self.store, API_POSTED=self.posted, API_PROFILE=PROFILE, **self.net_env)
                     env.pop("API_FETCH_SOCKET", None)
                     fetch_socket = None
                     if DIRECT_FETCH:
@@ -2228,9 +2269,11 @@ FRAME_CONTROLS_S = 0.25
 # the driver's ops between the runtimes of a page's frames, answered empty however they end
 def frame_submission(req, headers=()):
     """The method, body and headers of a frame's document request: a form's submission into the frame
-    (frameOpen's or frameContext's `method`, `body` or `bodyBase64`, and `headers`; GAPS B462), else a GET."""
+    (frameOpen's or frameContext's `method`, `body` or `bodyBase64`, and `headers`; GAPS B462), else a GET;
+    `postedAnswer`: the kept answer to one, taken in place of a request (GAPS B526)."""
     return {"method": "POST" if req.get("method") == "POST" else "GET", "body": req.get("body"), "bodyBase64": req.get("bodyBase64"),
-            "headers": [*headers, *(req.get("headers") or [])], **({"initiator": req["initiator"]} if req.get("initiator") else {})}
+            "headers": [*headers, *(req.get("headers") or [])], **({"initiator": req["initiator"]} if req.get("initiator") else {}),
+            **({"postedAnswer": req["postedAnswer"]} if req.get("postedAnswer") else {})}
 
 
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls")
@@ -2316,6 +2359,10 @@ class Runtime:
         self.top = None
         self.navigation = None
         self.no_store = False       # its document came with Cache-Control: no-store
+        # its document is the answer to a form's POST: (the kept answer's id, the document's URL without
+        # its fragment), else None (posted_answer, GAPS B526). No runtime is told the id of another's.
+        self.posted = None
+        self.asked_at = 0.0         # when its document was asked for (time.time(); a navigation's)
         # the control states kept for the frames its document opens in runtimes of their own, by the
         # id each frame had when its page was left (Frames.kept_frames)
         self.kept_frames = {}
@@ -2697,6 +2744,7 @@ class Frames:
         self.context_owner[cid] = (rt, origin)
         return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "referrer": doc["ok"].get("referrer") or "", "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
                        "noStore": no_store(doc["ok"].get("headers")),
+                       **({"postedAnswer": doc["ok"]["postedAnswer"]} if doc["ok"].get("postedAnswer") else {}),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
     def open_standalone(self, parent, req):
@@ -2721,7 +2769,7 @@ class Frames:
                 if kept is None:
                     return {"ok": {"missing": True}}
                 req = dict(req, url=kept["url"], initiator={"origin": req.get("origin") or parent.origin, "referrer": kept["referrer"],
-                           "referrerPolicy": "unsafe-url" if kept["referrer"] else "no-referrer", "metaReferrer": ""})
+                           "referrerPolicy": "unsafe-url" if kept["referrer"] else "no-referrer", "metaReferrer": ""}, postedAnswer=kept.get("posted"))
             fid = self.next_frame
             self.next_frame += 1
             self.frame_parent[fid] = parent
@@ -2786,6 +2834,10 @@ class Frames:
             return
         if "err" in doc:
             self.refused.append(req["url"])
+            if kept and kept.get("posted"):
+                # (the frame stays that document's: the next Back finds no answer either)
+                with self.serving:
+                    parent.kept_frames[fid] = kept
             gone()
             return
         url = document_url(doc["ok"]["url"], req["url"])
@@ -2805,6 +2857,7 @@ class Frames:
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
         rt.no_store = no_store(doc["ok"].get("headers"))
+        rt.posted = posted_answer(doc["ok"], url)
         # (a redirect can lead to another document than the one the states are from)
         if kept and kept["url"] == url:
             rt.navigation.update(controls=kept["controls"], traversed=True)
@@ -3208,7 +3261,7 @@ class Frames:
         def entry(rt):
             e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
-                 "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time}
+                 "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time, "posted": rt.posted}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
                 e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store,
@@ -3278,6 +3331,7 @@ class Frames:
             rt.frames = [tuple(f) for f in e["frames"]]
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
             rt.no_store = bool(e.get("noStore"))
+            rt.posted = tuple(e["posted"]) if e.get("posted") else None
             rt.queue = list(e["queue"])
             rt.time = e.get("time", 0.0)
             rt.loaded = e["loaded"]
@@ -3389,7 +3443,8 @@ class Frames:
     def kept_frames(self, owner, controls, answers):
         """What to keep of the frames that `controls`, the states of runtime `owner`'s document, names by
         id: {id: {url, referrer, controls, state: its history.state if it has one (bridge.js
-        encodedState), frames: the same for the frames in it}}.
+        encodedState), frames: the same for the frames in it, and `posted` when the document is the
+        answer to a form: its kept answer's id}}.
 
         A runtime is untrusted: only a frame it embeds counts, and an answer only for a URL of the
         origin that runtime has; without one, the frame's document is kept as it was opened, with no
@@ -3407,6 +3462,9 @@ class Frames:
                 continue
             with self.serving:
                 host = self.frame_host.get(fid) if self.frame_parent.get(fid) is owner else None
+                if host is None and fid in owner.kept_frames:
+                    # (a form's answer that was gone at the Back before, _start_standalone)
+                    kept[fid] = owner.kept_frames[fid]
             if host is None:
                 continue
             answer = answers.get(fid)
@@ -3418,6 +3476,8 @@ class Frames:
             if "state" in answer:
                 # (no-store drops the controls' states only)
                 kept[fid]["state"] = answer["state"]
+            if answer_at(host.posted, answer["url"]):
+                kept[fid]["posted"] = host.posted[0]
         return kept
 
     def take_messages(self, rt):
@@ -5129,6 +5189,10 @@ def run(name, url, app=None):
         entry_controls = {}
         page.url = document_url(doc["ok"]["url"], final)
         page.no_store = no_store(doc["ok"].get("headers"))
+        # a history entry's index -> the id of the form's answer its document is (answer_at)
+        entry_posted = {}
+        saved_posted = CHECKPOINT_MANIFEST["page"].get("posted") if CHECKPOINT_MANIFEST is not None else None
+        page.posted = tuple(saved_posted) if saved_posted else posted_answer(doc["ok"], page.url)
 
         def load_destination(rt, req, new_api, n):
             """The destination of runtime `rt`'s navigation `req`, fetched through `new_api` (a set of
@@ -5163,8 +5227,12 @@ def run(name, url, app=None):
                          "initiatorSite": api_site(rt), "user": bool(req.get("user")), "cache": "reload" if req.get("reload") else "default", "bytes": True}
             if rt.doc:
                 fetch_req["doc"] = rt.doc
+            answer = None
             if req.get("traverse") is not None:
                 fetch_req.update(referrer=entry_referrer.get(url, ""), referrerPolicy="", metaReferrer="")
+                answer = entry_posted.get(index)
+                if answer:
+                    fetch_req["postedAnswer"] = answer
             if DIRECT_DOCUMENT:
                 # (the bytes stay in the API process; the reply has the <head> for the policy scan)
                 fetch_req["hold"] = True
@@ -5172,6 +5240,11 @@ def run(name, url, app=None):
             reply = document_bytes(fetch_reply(new_api.call(dest_site, dest_site, fetch_req)))
             fetch_ms = (time.perf_counter() - t) * 1000
             log_fetch(rt, fetch_req, reply)
+            if answer and ANSWER_NOT_KEPT in str(reply.get("err")):
+                # (its id stays with it: a later Back to it does not ask the server either)
+                got = {"url": url, "status": 200, "headers": [["content-type", "text/html;charset=utf-8"], ["cache-control", "no-store"]],
+                       "body": EXPIRED_PAGE.decode(), "raw": EXPIRED_PAGE, "referrer": "", "postedAnswer": answer}
+                return start_destination(rt, req, new_api, n, got, entries, index, kind)
             if "err" in reply:
                 return None, reply["err"]
             got = reply["ok"]
@@ -5234,6 +5307,7 @@ def run(name, url, app=None):
                 new.doc = doc_policies(got.get("headers"), got.get("body"), dest)
             new.api, new.top, new.url = new_api, site_of(dest) or origin, dest
             new.no_store = no_store(got.get("headers"))
+            new.posted = posted_answer(got, dest)
             entry_referrer[dest] = got.get("referrer") or ""
             new.navigation = {"referrer": got.get("referrer") or "", "history": {"entries": entries, "index": index}, "type": kind,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
@@ -5282,6 +5356,11 @@ def run(name, url, app=None):
             current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
             leaving = int(hist.get("index") or 0)
             entry_controls[leaving] = (current, kept_controls(req.get("controls"), rt.no_store), {})
+            # (`own`: which entries are this document's; the others' answers are known from when they were left)
+            own_entries = hist.get("own") or []
+            for i, entry_url in enumerate(hist.get("entries") or []):
+                if i == leaving or own_entries[i:i + 1] == [True]:
+                    entry_posted[i] = answer_at(rt.posted, entry_url)
             record = {"from": current, "url": req["url"], "method": req.get("method") or "GET",
                       "how": "traverse" if req.get("traverse") is not None else "reload" if req.get("reload") else "replace" if req.get("replace") else "push"}
             t = time.time()
@@ -5309,13 +5388,15 @@ def run(name, url, app=None):
                 navigations.append(record)
                 viewer.navigation_failed(req["url"], why)
                 return {"err": why}
+            new.asked_at = t
             record.update(url=new.url, origin=new.origin, pid=new.proc.pid, document=new.document_route)
             navigations.append(record)
             frames.pending_page = new
             # (the entries a new document replaced or cut off are gone)
             if record["how"] in ("push", "replace"):
-                for i in [i for i in entry_controls if i > leaving or (i == leaving and record["how"] == "replace")]:
-                    del entry_controls[i]
+                for entry_table in (entry_controls, entry_posted):
+                    for i in [i for i in entry_table if i > leaving or (i == leaving and record["how"] == "replace")]:
+                        del entry_table[i]
             if asked and leaving in entry_controls:
                 own = entry_controls[leaving][1]
                 entry_controls[leaving] = (current, own, frames.kept_frames(rt, own, frames.collect_controls(asked)))
@@ -5426,6 +5507,9 @@ def run(name, url, app=None):
             tab_session.clear()
             entry_referrer.clear()
             entry_controls.clear()
+            entry_posted.clear()
+            # (what the page now shown and its frames are made from was used since it was asked for)
+            api.forget_posted(before=page.asked_at)
             for r in list(frames.runtimes):
                 r.kept_frames = {}
 
@@ -5569,6 +5653,7 @@ def run(name, url, app=None):
                     stream.close()
         if api is not None:
             api.close()
+            api.forget_posted()
         if m is not None:
             if PHONE:
                 mrt_phone.close_bridge(m)

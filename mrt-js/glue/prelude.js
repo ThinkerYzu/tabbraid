@@ -3884,12 +3884,13 @@
   // `type`: the response's Content-Type (an XML MIME type makes an XML document); none for srcdoc.
   // `sameOrigin`: the response is same-origin with the frame's parent document.
   // `noStore`: the response had Cache-Control: no-store.
-  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false, referrer = "", noStore = false) {
+  // `answer`: the id of a form's kept answer, when the document is one (bridge.js's documentAnswer).
+  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false, referrer = "", noStore = false, answer = null) {
     if (html === null) { unblock(); return; }
     const doc = __mrtWindows(WINDOWS.navigate, el, html, type, url, sameOrigin);
     const win = el.contentWindow;
     if (!doc || !win) { unblock(); return; }
-    win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url));
+    win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url), answer);
     // (`stopped`: another navigation cancelled this load, bridge.js cancelLoads)
     win.__mrt.runDocument(stopped => {
       if (!stopped) {

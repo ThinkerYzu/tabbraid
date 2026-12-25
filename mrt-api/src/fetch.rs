@@ -29,6 +29,7 @@ use url::Url;
 
 use crate::cookie;
 use crate::policy::{self, Doc, trustworthy};
+use crate::posted;
 use crate::store::{Store, Stores, site_of};
 use std::sync::{Arc, Mutex};
 
@@ -660,8 +661,17 @@ pub fn handle(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Res
         _ => "empty",
     };
     // a document load has no runtime waiting to poll it: it ends with an answer or an error
-    let timeout = if matches!(dest, "document" | "iframe") { NAVIGATION_LIMIT } else { PENDING };
-    handle_with_destination(req, net, stores, dest, timeout)
+    let navigate = matches!(dest, "document" | "iframe");
+    let timeout = if navigate { NAVIGATION_LIMIT } else { PENDING };
+    // (a Back to the answer of a form: posted.rs)
+    if let Some(id) = req["postedAnswer"].as_str().filter(|_| navigate) {
+        return posted::kept(req, id);
+    }
+    let mut reply = handle_with_destination(req, net, stores, dest, timeout)?;
+    if reply.as_object_mut().is_some_and(|r| r.remove("_posted").is_some()) {
+        posted::keep(req, &mut reply);
+    }
+    Ok(reply)
 }
 
 /// Live page requests finish with a response or an error, including deadline expiry. Of the
@@ -1254,6 +1264,10 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                            "headers": listed, "body": text, "bodyBase64": text64, "took": total_ms });
         if r.navigation.is_some() {
             reply["referrer"] = json!(sent_referrer.unwrap_or_default());
+            // (the document is a POST's answer, after any redirects: `handle` keeps it)
+            if !matches!(r.method.as_str(), "GET" | "HEAD") {
+                reply["_posted"] = json!(true);
+            }
         }
         return Ok(reply);
     }

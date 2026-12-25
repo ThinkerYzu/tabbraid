@@ -8755,6 +8755,17 @@
   // the text of this frame's about:srcdoc document when its element's attribute has another one or none:
   // after a Back to a page that had changed it; else null
   let documentSource = null;
+  // "<id> <URL without its fragment>" when this frame's document is the answer to a form's POST, else
+  // null (GAPS B526). The id is the API process's for the answer it kept (posted.rs): after a Back the
+  // frame shows that one, and the POST is not sent again. A URL script gave the document since has no
+  // answer: it is asked for with GET, as in Firefox.
+  let documentAnswer = null;
+  const withoutFragment = url => url.replace(/#.*$/s, "");
+  const keptAnswer = () => {
+    if (documentAnswer === null) return undefined;
+    const at = documentAnswer.indexOf(" ");
+    return documentAnswer.slice(at + 1) === withoutFragment(pageURL.href) ? documentAnswer.slice(0, at) : undefined;
+  };
   const packValue = v => {
     if (v === null || typeof v === "string") return v;
     if (implementsInterface(v, "FormData")) return { entries: v._list.map(([name, value]) => [name, packValue(value)]) };
@@ -8788,6 +8799,10 @@
           if (isSrcdocURL(state.url)) state.srcdoc ??= readAttribute(el, "srcdoc") ?? "";
           // (a blob: URL ends with the page that made it)
           else if (!/^(https?|data):|^about:blank([?#]|$)/i.test(state.url)) state = null;
+        } else if (win) {
+          // (a form's answer that was not kept, at the Back before: the frame is still its document's)
+          const kept = keptFrameOf(el);
+          if (kept && kept.answer) state = kept;
         }
       } else if (!documentNoStore) {
         if (controlKeeps[tag]) state = controlKeeps[tag][0](el, flags);
@@ -8814,7 +8829,7 @@
   };
   // this window's document's URL, referrer, history.state and states, as JSON: another window's __mrt is
   // asked for them
-  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, referrer: documentReferrer, state: encodedState(), controls: controlStates(), srcdoc: documentSource ?? undefined });
+  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, referrer: documentReferrer, state: encodedState(), controls: controlStates(), srcdoc: documentSource ?? undefined, answer: keptAnswer() });
   // whether a document was loaded into this frame's window: false at its initial about:blank, also while
   // its src loads or waits, or when that failed
   if (!isWorker) global.__mrt.holdsDocument = () => loadGeneration > 0;
@@ -11326,7 +11341,7 @@
     const controls = controlStates();
     try {
       reply = bridge("navigate", { ...nav, origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
-        metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index },
+        metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index, own: entries.map(e => !e.other) },
         sessionStorage: { origin: pageURL.origin, items }, controls });
     } catch (e) {
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigate: /, "")]);
@@ -17928,14 +17943,15 @@
     // a frame's window after its document changed (prelude.js's loadFrame): the document's URL
     // (about:srcdoc, or the src resolved against the parent's), and readyState back to loading
     // (`noStore`: its response had Cache-Control: no-store; `source`: an about:srcdoc document's text
-    // that is not its element's attribute, else null)
-    frameNavigated(url, referrer = "", noStore = false, source = null) {
+    // that is not its element's attribute, else null; `answer`: the id of a form's answer, documentAnswer)
+    frameNavigated(url, referrer = "", noStore = false, source = null, answer = null) {
       documentReferrer = referrer;
       documentNoStore = noStore;
       documentSource = source;
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
       setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
+      documentAnswer = answer ? answer + " " + withoutFragment(pageURL.href) : null;
       readyState = "loading";
       dropParserBlock();
       dropWrittenLoads();
@@ -18533,8 +18549,8 @@
         arrived(() => {
           closeRemoteFrame(el);
           const noStore = hasNoStore(r.headers);
-          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore);
-          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore);
+          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, r.postedAnswer);
+          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, r.postedAnswer);
         });
       });
       return;
@@ -18594,7 +18610,10 @@
   //
   // Gecko's child session history entry (nsDocShell::MaybeHandleSubframeHistory, GAPS B496), for the
   // element's first load only: a src set by a script before it, or another navigation of the frame,
-  // drops the kept document (dropKeptFrame). It is asked for with the referrer it had.
+  // drops the kept document (dropKeptFrame). It is asked for with the referrer it had, or, if it was
+  // the answer to a form's POST, taken from the answers kept (GAPS B526). One that was not kept leaves
+  // the frame without a document or a load event, where Firefox shows an error page, and the frame
+  // keeps naming it for the next Back.
   global.__mrt.loadAttributeFrame = (el, html, url, unblock) => {
     const kept = keptFrameOf(el);
     if (kept === undefined) { global.__mrt.loadFrame(el, html, url, unblock); return; }
@@ -18613,10 +18632,11 @@
       });
       return;
     }
+    if (kept.answer) keptFrames[key] = kept;
     reloadedFrames.set(el, { url: kept.url, controls: kept.controls, state: kept.state, traversed: true });
     const srcdoc = isSrcdocURL(kept.url), fetched = /^https?:/i.test(kept.url), referrer = kept.referrer || "";
     global.__mrt.loadFrame(el, srcdoc ? kept.srcdoc : /^about:/i.test(kept.url) ? "" : null, kept.url, unblock,
-      fetched ? { method: "GET", body: null, headers: [], user: false, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
+      fetched ? { method: "GET", body: null, headers: [], user: false, postedAnswer: kept.answer, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
         referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : undefined);
   };
   // Whether a response's Cache-Control has no-store (nsHttpResponseHead::NoStore)
@@ -18633,12 +18653,12 @@
   }
   // A frame's document in a new window of `origin` in this runtime, which takes the place of the
   // window the frame had; the browsing context keeps its name
-  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false) {
+  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null) {
     const before = frameWindowOf(el);
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
-    win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url));
+    win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer);
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
@@ -18984,7 +19004,7 @@
     // the browsing context keeps its name
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
-    win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore);
+    win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, r.postedAnswer);
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();

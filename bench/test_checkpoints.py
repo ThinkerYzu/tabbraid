@@ -83,6 +83,7 @@ class Runtime:
     def __init__(self, args, plan):
         self.args, self.plan = args, plan
         self.saved, self.posted, self.code, self.stderr = [], [], None, ""
+        self.fetched, self.left = [], []    # the frame documents it asked for and its navigations
 
     def run(self):
         with subprocess.Popen([REALSITE] + self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -115,6 +116,12 @@ class Runtime:
                     self.saved.append(request)
                 elif op == "frameMessage":
                     self.posted.append(request)
+                elif op == "fetch" and request.get("frame"):
+                    self.fetched.append(request)
+                    reply = {"ok": {"status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": "<p>answer",
+                                    "referrer": "", "postedAnswer": request.get("postedAnswer")}}
+                elif op == "navigate":
+                    self.left.append(request)
                 p.stdin.write(json.dumps(reply) + "\n")
                 p.stdin.flush()
         finally:
@@ -209,6 +216,28 @@ onload = () => setTimeout(tick, 20);
         restored = Runtime(self.args() + ["--restore", str(image)], stop_after(20)).run()
         self.assertEqual(restored.code, 0, restored.stderr[-2000:])
         self.assertEqual({t.split(" ", 1)[1] for t in restored.ticks()}, {"second 7"})
+
+    def test_page_with_a_forms_answer(self):
+        """(task b2333) A page gone back to, whose frame shows the kept answer to a form: saved and
+        restored, the frame still names that answer when the page is left."""
+        (self.root / "page.html").write_text("""<!doctype html><iframe id=f src="first.html"></iframe><script>
+let n = 0; const tick = () => { console.log("TICK " + n++ + " " + f.contentDocument.body.textContent.trim());
+  if (n === 45) location.href = "away.html"; setTimeout(tick, 20); };
+onload = () => setTimeout(tick, 20);
+</script>""")
+        image, answer = self.root / "page.ckpt", "ab" * 16
+        kept = {"url": "https://example.test/post", "referrer": "", "controls": {}, "answer": answer}
+        env = dict(ENV, httpViewer=True, navigation={"type": 2, "controls": {"=frame>0": kept}})
+        with unittest.mock.patch.dict(globals(), ENV=env):
+            source = Runtime(self.args(), stop_after(40, save=30, path=image)).run()
+        self.assertEqual(source.code, 0, source.stderr[-2000:])
+        self.assertNotIn("error", source.saved[0], source.saved[0])
+        self.assertEqual([(r["url"], r["method"], r.get("postedAnswer")) for r in source.fetched], [(kept["url"], "GET", answer)])
+        with unittest.mock.patch.dict(globals(), ENV=dict(ENV, httpViewer=True)):
+            restored = Runtime(self.args() + ["--restore", str(image)], stop_after(60)).run()
+        self.assertEqual(restored.code, 0, restored.stderr[-2000:])
+        self.assertEqual({t.split(" ", 1)[1] for t in restored.ticks()}, {"answer"})
+        self.assertEqual([r["controls"]["=frame>0"].get("answer") for r in restored.left], [answer])
 
     def test_frame_runtime(self):
         """A frame runtime (--frame) saved and restored: its embedder's proxy keeps its identity and

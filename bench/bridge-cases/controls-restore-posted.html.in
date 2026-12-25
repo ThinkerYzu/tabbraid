@@ -1,0 +1,111 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-posted</title>
+<!-- B526 (task b2333): frames that show a form's POST answer when the page is left, over two Backs to
+     it and a reload. Each POST's answer has the number of requests its URL had, so that one that was
+     kept can be told from one the server gave again. The page is on localhost. Driven as
+     controls-restore-native.html, by a server with posted_pages.py. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+const F = "controls-restore-posted-frame.html", FAR = "http://127.0.0.1:@PAGE_PORT@/" + F, PORT = "http://localhost:@OTHER_PORT@/" + F;
+const loads = {};
+document.addEventListener("load", e => { if (e.target.localName === "iframe") loads[e.target.id] = (loads[e.target.id] || 0) + 1; }, true);
+</script>
+<iframe id="post" name="post" src="controls-restore-posted-frame.html?post0"></iframe>
+<iframe id="same" name="same" src="controls-restore-posted-frame.html?same"></iframe>
+<iframe id="twice" name="twice" src="controls-restore-posted-frame.html?twice0"></iframe>
+<iframe id="multipart" name="multipart" src="controls-restore-posted-frame.html?multipart0"></iframe>
+<iframe id="nostore" name="nostore" src="controls-restore-posted-frame.html?ns0"></iframe>
+<iframe id="nocache" name="nocache" src="controls-restore-posted-frame.html?nc0"></iframe>
+<iframe id="see303" name="see303" src="controls-restore-posted-frame.html?303"></iframe>
+<iframe id="keep307" name="keep307" src="controls-restore-posted-frame.html?307"></iframe>
+<iframe id="pushed" name="pushed" src="controls-restore-posted-frame.html?pushed0"></iframe>
+<iframe id="pushedSame" name="pushedSame" src="controls-restore-posted-frame.html?pushedSame0"></iframe>
+<iframe id="replaced" name="replaced" src="controls-restore-posted-frame.html?replaced0"></iframe>
+<iframe id="stateOnly" name="stateOnly" src="controls-restore-posted-frame.html?stateOnly0"></iframe>
+<iframe id="fragment" name="fragment" src="controls-restore-posted-frame.html?fragment0"></iframe>
+<iframe id="pushedHash" name="pushedHash" src="controls-restore-posted-frame.html?pushedHash0"></iframe>
+<iframe id="missing" name="missing" src="controls-restore-posted-frame.html?missing0"></iframe>
+<iframe id="failed" name="failed" src="controls-restore-posted-frame.html?failed0"></iframe>
+<iframe id="then" name="then" src="controls-restore-posted-frame.html?then0"></iframe>
+<iframe id="port" name="port" src="controls-restore-posted-frame.html?port0"></iframe>
+<iframe id="far" name="far" src="controls-restore-posted-frame.html?far0"></iframe>
+<iframe id="farFar" name="farFar" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-posted-frame.html?farFar0"></iframe>
+<iframe id="farStore" name="farStore" src="controls-restore-posted-frame.html?farStore0"></iframe>
+<iframe id="outer" src="controls-restore-posted-outer.html?0"></iframe>
+<iframe id="farOuter" src="http://127.0.0.1:@PAGE_PORT@/controls-restore-posted-outer.html?0"></iframe>
+<iframe id="nosrc" name="nosrc"></iframe>
+<form id="f" method="post"><input id="a" name="a"></form>
+<script>
+const $ = id => document.getElementById(id);
+const shortened = url => url.replace(/^http:\/\/([^:/]*):\d+\/(controls-restore-)?/, (all, host) => `${host} `);
+const ask = (win, data) => new Promise(done => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = e => done(e.data);
+  win.postMessage(data, "*", [port2]);
+  setTimeout(() => done(["no answer"]), 3000);
+});
+const all = async (what, value) => {
+  for (const f of document.querySelectorAll("iframe")) {
+    // (an answer that could not be kept: Firefox shows its error page, which has no load event)
+    if (!loads[f.id]) { if (what === "show") log(`${f.id}: no document`); continue; }
+    let d = null;
+    try { d = f.contentDocument; } catch (e) {}
+    if (d && d.URL === "about:blank") { if (what === "show") log(`${f.id}: about:blank`); continue; }
+    const got = await ask(f.contentWindow, { what, value: `${value} ${f.id}` });
+    if (what === "show") for (const line of got) log(`${f.id}: ${line}, loads ${loads[f.id]}`);
+  }
+};
+const moved = (id, how) => new Promise(done => { $(id).addEventListener("load", done, { once: true }); how($(id)); });
+const post = (id, action, value = id, enctype = "") => moved(id, () => {
+  const f = $("f");
+  f.target = id; f.action = action; f.enctype = enctype; $("a").value = value;
+  f.submit();
+});
+const move = async () => {
+  await post("post", F + "?post1");
+  // (the URL the frame had: its GET and POST answers are two)
+  await post("same", F + "?same");
+  await post("twice", F + "?twice1", "first");
+  await post("twice", F + "?twice1", "second");
+  await post("multipart", F + "?multipart1", "multi", "multipart/form-data");
+  await post("nostore", F + "?nostore1");
+  await post("nocache", F + "?nocache1");
+  await post("see303", F + "?see303");
+  await post("keep307", F + "?keep307");
+  await post("pushed", F + "?pushed1");
+  $("pushed").contentWindow.history.pushState(null, "", F + "?pushed2");
+  await post("pushedSame", F + "?pushedSame1");
+  $("pushedSame").contentWindow.history.pushState(1, "");
+  await post("replaced", F + "?replaced1");
+  $("replaced").contentWindow.history.replaceState(null, "", F + "?replaced2");
+  await post("stateOnly", F + "?stateOnly1");
+  $("stateOnly").contentWindow.history.replaceState(1, "");
+  await post("fragment", F + "?fragment1");
+  $("fragment").contentWindow.location.hash = "there";
+  await post("pushedHash", F + "?pushedHash1");
+  $("pushedHash").contentWindow.history.pushState(null, "", "#there");
+  // (error answers)
+  await post("missing", F + "?status404");
+  await post("failed", F + "?status500");
+  await post("then", F + "?then1");
+  await moved("then", f => { f.contentWindow.location.href = F + "?then2"; });
+  await post("port", PORT + "?port1");
+  await post("far", FAR + "?far1");
+  await post("farFar", FAR + "?farFar1");
+  await post("farStore", FAR + "?nostoreFar1");
+  for (const id of ["outer", "farOuter"]) await ask($(id).contentWindow, { what: "move" });
+  await post("nosrc", F + "?nosrc1");
+};
+addEventListener("load", () => setTimeout(async () => {
+  if (load === 0) await move();
+  await all("show", "");
+  await all("set", `set ${load}`);
+  if (load < 2) location.href = "controls-restore-away.html";
+  else if (load === 2) location.reload();
+  else window.__log = lines;
+}, 200));
+</script>

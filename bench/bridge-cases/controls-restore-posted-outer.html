@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>@REQUEST@</title>
+<!-- A frame of controls-restore-posted.html.in with a frame in it, into which it posts when told. -->
+<input id="t" value="d">
+<iframe id="in" name="in" src="controls-restore-posted-frame.html?in0"></iframe>
+<form id="f" method="post" target="in" action="controls-restore-posted-frame.html?in1"><input name="a" value="in"></form>
+<script src="controls-restore-posted.js"></script>

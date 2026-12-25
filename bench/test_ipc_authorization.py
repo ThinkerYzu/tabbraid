@@ -38,7 +38,7 @@ def load(names, **settings):
     return namespace
 
 
-NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window",
+NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window", "answer_at",
            "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
 
@@ -305,6 +305,17 @@ class Authorization(unittest.TestCase):
         self.assertEqual(kept(self.page, 1), opened)
         del answers[1]
         self.assertEqual(kept(self.page, 1), opened)
+        # the answer to a form (B526): by the id the driver has for it, never one the runtime names, and
+        # not for a URL script gave the document since
+        self.b.posted = ("d" * 32, "http://b.test/x")
+        for url, ident in (("http://b.test/x", "d" * 32), ("http://b.test/x#y", "d" * 32), ("http://b.test/pushed", None)):
+            answers[1] = {"url": url, "controls": {}, "answer": "e" * 32, "posted": "e" * 32}
+            self.assertEqual(kept(self.page, 1)[1].get("posted"), ident)
+        # and one that was gone at the Back before, whose frame has no runtime
+        self.page.kept_frames = {8: {"url": "http://b.test/x", "posted": "d" * 32}}
+        f.frame_parent[8] = self.page
+        self.assertEqual(kept(self.page, 8), self.page.kept_frames)
+        self.assertEqual(kept(self.b, 8), {})
         # an answer counts for the last question only, and for the runtime that gives it
         f.controls_ask = (7, 0.0, {})
         for ask in (6, 7):
@@ -330,6 +341,11 @@ class Authorization(unittest.TestCase):
         (req, got), = opened
         self.assertIs(got, kept)
         self.assertEqual((req["url"], req["initiator"]["referrer"], req["initiator"]["origin"]), ("http://c.test/secret", "http://a.test/p", "http://a.test"))
+        self.assertIsNone(req["postedAnswer"])
+        self.page.kept_frames = {5: dict(kept, posted="d" * 32)}
+        ask(self.page, 5)
+        f.threads[-1].join()
+        self.assertEqual(opened[-1][0]["postedAnswer"], "d" * 32)
 
     def test_restored_contexts(self):
         # a checkpoint's manifest names each context's runtime; a restore gives each its own again,

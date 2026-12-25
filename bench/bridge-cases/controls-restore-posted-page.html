@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>@REQUEST@</title>
+<!-- B526 (task b2333): a page that is a form's POST answer itself, left and gone back to twice. Its
+     title says how it was asked for (posted_pages.py). Once for each of WAYS: the answer's headers,
+     a redirect, and a new URL or state given to it by script. (With no-store Firefox shows its own
+     page after Back, "Document Expired", whose script cannot go on: that is not here.) -->
+<input id="t" value="d">
+<iframe src="controls-restore-posted-frame.html?inPage"></iframe>
+<form id="f" method="post"><input name="a" value="x"></form>
+<script>
+const WAYS = ["plain", "nocache", "see303", "keep307", "pushed", "pushedSame", "replaced", "stateOnly", "fragment"];
+const step = Number(sessionStorage.getItem("step") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("step", step + 1);
+addEventListener("unload", () => {});
+addEventListener("load", () => setTimeout(() => {
+  const way = WAYS[(step / 4) | 0], turn = step % 4;
+  if (!way) { window.__log = lines; return; }
+  if (turn === 0) {
+    const f = document.getElementById("f");
+    f.action = "controls-restore-posted-page.html?" + way;
+    f.elements.a.value = way;
+    f.submit();
+    return;
+  }
+  const short = url => url.replace(/^.*\/controls-restore-/, "");
+  // (the referrer only of an answer: after Back TabBraid has none for a URL pushState gave)
+  const from = document.title === "GET" ? "" : `, from ${short(document.referrer)}`;
+  lines.push(`${way} ${turn}: ${short(location.href)}${from}, ${document.title}, ${t.value}, frame ${document.querySelector("iframe").contentDocument.title.split(" ")[0]}`);
+  sessionStorage.setItem("lines", JSON.stringify(lines));
+  t.value = `set ${turn}`;
+  if (turn === 1 && way === "pushed") history.pushState(null, "", "?pushedOn");
+  if (turn === 1 && way === "pushedSame") history.pushState(1, "");
+  if (turn === 1 && way === "replaced") history.replaceState(null, "", "?replacedOn");
+  if (turn === 1 && way === "stateOnly") history.replaceState(1, "");
+  if (turn === 1 && way === "fragment") location.hash = "there";
+  // (the next way starts from a page asked for with GET)
+  location.href = turn < 3 ? "controls-restore-away.html" : "controls-restore-posted-page.html?next" + step;
+}, 100));
+</script>
