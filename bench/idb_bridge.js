@@ -69,8 +69,8 @@ const VALUE_ARG = { put: 0, add: 0, update: 0 };
 // raises its own DataCloneError for a function)
 const arg = (a, isValue) => {
   if (a.fail) return () => {};
-  if (!a.range) return CODEC.decode(a.v, isValue ? W : KEY_G, makeFileList);
-  const [lower, upper, lowerOpen, upperOpen] = a.range.map((x, i) => (i < 2 ? CODEC.decode(x, KEY_G, makeFileList) : x));
+  if (!a.range) return CODEC.decode(a.v, isValue ? W : KEY_G, { makeFileList });
+  const [lower, upper, lowerOpen, upperOpen] = a.range.map((x, i) => (i < 2 ? CODEC.decode(x, KEY_G, { makeFileList }) : x));
   if (lower === undefined) return window.IDBKeyRange.upperBound(upper, upperOpen);
   if (upper === undefined) return window.IDBKeyRange.lowerBound(lower, lowerOpen);
   return window.IDBKeyRange.bound(lower, upper, lowerOpen, upperOpen);

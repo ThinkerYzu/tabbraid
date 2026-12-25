@@ -1,0 +1,69 @@
+<!doctype html>
+<!-- FileSystemEntry and DataTransferItem.webkitGetAsEntry, against release Firefox:
+     bench/compare_bridge.py file-entries (task ef9bb084). Only files a page adds to a DataTransfer: a page
+     has no folder of its own (test_runtime_control.py has a dropped one). -->
+<html><head><meta charset="utf-8"><title>file-entries</title></head><body>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const E = e => `${e.name}: ${e.message}`;
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", E(e)); } };
+  const A = async (title, f) => { try { L(title, JSON.stringify(await f())); } catch (e) { L(title, "throws", E(e)); } };
+  // what a member with callbacks calls: [which, what with], or "none"
+  const call = (o, name, ...args) => Promise.race([new Promise(r => o[name](...args, v => r(["found", v]), e => r(["failed", E(e), e instanceof DOMException]))),
+    new Promise(r => setTimeout(() => r(["none"]), 500))]);
+  const show = v => Array.isArray(v) ? v.map(show) : v instanceof FileSystemEntry ? [String(v), v.name, v.fullPath, v.isFile, v.isDirectory] : v instanceof File ? [v.name, v.size, v.type, v.lastModified, v.webkitRelativePath] : v;
+  const names = ["FileSystem", "FileSystemEntry", "FileSystemFileEntry", "FileSystemDirectoryEntry", "FileSystemDirectoryReader"];
+
+  for (const name of names) {
+    T(name, () => { const C = window[name], d = Object.getOwnPropertyDescriptor(window, name); return [typeof C, C.name, C.length, d.enumerable, d.writable, d.configurable, Object.getPrototypeOf(C).name, String(C.prototype), Object.keys(C.prototype)]; });
+    T(name + " new", () => new window[name]());
+    T(name + " members", () => Object.entries(Object.getOwnPropertyDescriptors(window[name].prototype)).map(([k, d]) => [k, d.enumerable, typeof (d.value ?? d.get), typeof d.set, (d.value ?? d.get).length, (d.value ?? d.get).name]));
+  }
+  T("webkitGetAsEntry", () => { const d = Object.getOwnPropertyDescriptor(DataTransferItem.prototype, "webkitGetAsEntry"); return [d.enumerable, d.value.length, d.value.name, Object.keys(DataTransferItem.prototype)]; });
+
+  const dt = new DataTransfer(), file = new File(["one"], "o\u00e9 a.txt", { type: "text/plain", lastModified: 5 });
+  dt.items.add("text", "text/plain"); dt.items.add(file); dt.items.add(new File([], ""));
+  T("of a string", () => dt.items[0].webkitGetAsEntry());
+  const entry = dt.items[1].webkitGetAsEntry(), root = entry.filesystem.root;
+  T("of a file", () => [show(entry), entry === dt.items[1].webkitGetAsEntry(), entry.filesystem === entry.filesystem, entry.filesystem === dt.items[1].webkitGetAsEntry().filesystem]);
+  T("of a file without a name", () => show(dt.items[2].webkitGetAsEntry()));
+  T("filesystem", () => [String(entry.filesystem), /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(entry.filesystem.name), show(root), root === entry.filesystem.root, root.filesystem === entry.filesystem]);
+  await A("file", async () => { const [w, a] = await call(entry, "file"), [, b] = await call(entry, "file"); return [w, show(a), a !== file, a !== b, await a.text()]; });
+  await A("getParent", async () => [(await call(entry, "getParent"))[1] === entry, (await call(root, "getParent"))[1] === root]);
+  await A("readEntries", async () => { const r = root.createReader(), a = await call(r, "readEntries"), b = await call(r, "readEntries"); return [String(r), show(a), a[1][0] === entry, Array.isArray(a[1]), show(b), root.createReader() === r]; });
+  await A("after a change", async () => { const d = new DataTransfer(); const i = d.items.add(new File(["x"], "x", { lastModified: 3 })), e = i.webkitGetAsEntry(); d.items.clear(); return [show(e), show(i.webkitGetAsEntry()), show(await call(e, "file"))]; });
+  for (const member of ["getFile", "getDirectory"]) {
+    for (const path of [file.name, "no", "", undefined, null, "/" + file.name, file.name + "/x", file.name + "/", "./" + file.name, "..", " " + file.name, {}]) await A(`${member} ${path}`, async () => show(await call(root, member, path, {})));
+    for (const flags of [{ create: true }, { create: false, exclusive: true }, { create: 1 }, null, undefined, 5]) await A(`${member} flags ${JSON.stringify(flags)}`, async () => show(await call(root, member, file.name, flags)));
+    T(`${member} without callbacks`, () => [root[member]() === undefined, root[member]("no", { create: true }) === undefined]);
+  }
+  await A("order", async () => { const seen = []; const done = new Promise(r => { entry.file(() => seen.push("file")); root.getFile("no", {}, undefined, () => seen.push("failed")); root.createReader().readEntries(() => { seen.push("read"); r(); }); });
+    Promise.resolve().then(() => seen.push("microtask")); seen.push("end"); await done; return seen; });
+  T("file()", () => entry.file());
+  T("file(undefined)", () => entry.file(undefined));
+  T("file(null)", () => entry.file(null));
+  T("file({})", () => entry.file({}));
+  T("file(f, null)", () => entry.file(() => {}, null));
+  T("file(f, {})", () => entry.file(() => {}, {}));
+  T("readEntries()", () => root.createReader().readEntries());
+  T("readEntries(1)", () => root.createReader().readEntries(1));
+  T("getParent(null)", () => entry.getParent(null));
+  T("getParent({})", () => entry.getParent({}));
+  T("getFile(.., .., null)", () => root.getFile("", {}, null));
+  T("getFile(.., .., undefined, 3)", () => root.getFile("", {}, undefined, 3));
+  T("a wrong this", () => Object.getOwnPropertyDescriptor(FileSystemEntry.prototype, "name").get.call({}));
+  T("a wrong this of file", () => FileSystemFileEntry.prototype.file.call(root, () => {}));
+  T("a root's name", () => Object.getOwnPropertyDescriptor(FileSystemEntry.prototype, "name").get.call(root));
+  T("clone an entry", () => structuredClone(entry));
+  T("clone a filesystem", () => structuredClone({ a: root.filesystem }));
+  T("clone a reader", () => structuredClone(root.createReader()));
+  T("clone a file", () => show(structuredClone(file)));
+
+  // (only a drop fills webkitEntries)
+  T("webkitEntries", () => { const i = document.createElement("input"); i.type = "file"; const before = i.webkitEntries; i.files = dt.files; return [before.length, i.files.length, i.webkitEntries.length, Object.isFrozen(i.webkitEntries), i.webkitEntries === i.webkitEntries, i.webkitEntries !== before]; });
+  T("webkitEntries of a text input", () => document.createElement("input").webkitEntries);
+  window.__done = true;
+})();
+</script></body></html>

@@ -25,14 +25,16 @@
   };
   const classOf = v => Object.prototype.toString.call(v).slice(8, -1);
   // A Blob or File made by `g`'s own constructors, from arrays and options of its realm: its bytes, its
-  // type, and a File's name and lastModified (a null name for a Blob)
-  const makeBlob = (g, [b64, type, name, lastModified]) => {
+  // type, and a File's name and lastModified (a null name for a Blob), and its webkitRelativePath if it has one
+  const makeBlob = (g, [b64, type, name, lastModified, path], setPath) => {
     const parts = new g.Array(), opts = new g.Object();
     parts.push(fromB64(b64, g.Uint8Array));
     opts.type = type;
     if (name === null) return new g.Blob(parts, opts);
     opts.lastModified = lastModified;
-    return new g.File(parts, name, opts);
+    const file = new g.File(parts, name, opts);
+    if (path && setPath) setPath(file, path);
+    return file;
   };
 
   // `unwrap(v)` gives the object to read (Firefox's side waives Xrays); `bytes(buffer, offset, length)`
@@ -41,19 +43,21 @@
   // `readBlob(v, set)` is false when `v` is not a real Blob, else true, and calls `set` with its
   // bytes, now or later (Firefox reads a Blob only asynchronously: the caller waits before it sends
   // the encoding); `readFileList(v)` is a FileList's files in an array, or null when `v` is not a real
-  // one; `exceptionKind(v, cls)` is the interface of an object whose class string is
+  // one; `readPath(v)` is a File's webkitRelativePath, "" to leave it out; `exceptionKind(v, cls)` is the interface of an object whose class string is
   // DOMException or QuotaExceededError, "DOMException" for a plain one, or null when `v` is not an
   // exception at all (the default trusts the class string). Throws `fail` for what cannot be cloned, after calling `onFail` with it.
   function encode(value, { unwrap = v => v, bytes = (b, o, l) => new Uint8Array(b, o, l), isPlatform = () => false,
-                           readBlob = () => false, readFileList = () => null, readKey = null, fail, onFail = () => {}, transferIndex = () => -1,
+                           readBlob = () => false, readFileList = () => null, readPath = () => "", readKey = null, fail, onFail = () => {}, transferIndex = () => -1,
                            exceptionKind = (v, cls) => cls }) {
     const seen = new Map();
-    // makeBlob's four items for a Blob or File, added to `out`; false when it is not a real one
+    // makeBlob's items for a Blob or File, added to `out`; false when it is not a real one
     const putBlob = (out, v, isFile) => {
       const at = out.length;
       if (!readBlob(v, u8 => { out[at] = toB64(u8); })) return false;
       out[at] ??= null; // (the bytes may come later)
       out.push(String(v.type), isFile ? String(v.name) : null, isFile ? v.lastModified : null);
+      const path = isFile ? readPath(v) : "";
+      if (path) out.push(path);
       return true;
     };
     const enc = v => {
@@ -79,7 +83,7 @@
       }
       const cls = classOf(v);
       if (cls === "Blob" || cls === "File") {
-        // ["bl", id, bytes, type, a File's name and lastModified or null]
+        // ["bl", id, bytes, type, a File's name and lastModified or null, its webkitRelativePath if any]
         const out = ["bl", seen.size];
         if (putBlob(out, v, cls === "File")) {
           seen.set(v, out[1]);
@@ -87,7 +91,7 @@
         }
       }
       if (cls === "FileList") {
-        // ["fl", id, its files' bytes, type, name and lastModified]. The files get no id, as in Gecko's
+        // ["fl", id, the same for each of its files]. The files get no id, as in Gecko's
         // WriteFileList: one that is also elsewhere in the value comes back as another object
         const files = readFileList(v);
         if (files) {
@@ -138,8 +142,9 @@
   }
 
   // `g` is the global whose constructors make the objects (Firefox's side: the page's window, so the
-  // values are the page's own); `makeFileList(files)` makes a FileList of it from an array of its Files.
-  function decode(json, g, makeFileList, transferred = []) {
+  // values are the page's own); `makeFileList(files)` makes a FileList of it from an array of its Files, and
+  // `setPath(file, path)`, if given, sets a File's webkitRelativePath.
+  function decode(json, g, { makeFileList, setPath }, transferred = []) {
     const refs = [];
     const dec = x => {
       if (x === null || typeof x !== "object") return x;
@@ -184,8 +189,8 @@
           const u8 = fromB64(x[3], g.Uint8Array), T = g[x[2]];
           return (refs[x[1]] = x[2] === "DataView" ? new T(u8.buffer) : new T(u8.buffer, 0, u8.byteLength / T.BYTES_PER_ELEMENT));
         }
-        case "bl": return (refs[x[1]] = makeBlob(g, x.slice(2)));
-        case "fl": return (refs[x[1]] = makeFileList(x[2].map(file => makeBlob(g, file))));
+        case "bl": return (refs[x[1]] = makeBlob(g, x.slice(2), setPath));
+        case "fl": return (refs[x[1]] = makeFileList(x[2].map(file => makeBlob(g, file, setPath))));
         case "o": {
           const o = new g.Object();
           refs[x[1]] = o;

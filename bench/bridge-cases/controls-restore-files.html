@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-files</title>
+<!-- Task ef9bb084: a file input gets its files back after a reload and Back, before the scripts after it
+     run and without events; not its webkitEntries. The page gives its inputs files, reloads, goes to another
+     document and comes back, and logs what each load has (test_runtime_control.py
+     Injected.test_file_inputs_restored). The unload listener keeps it out of Firefox's back/forward cache. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+const $ = id => document.getElementById(id);
+const events = [];
+for (const type of ["input", "change", "cancel"]) addEventListener(type, e => events.push(`${type} ${e.target.id}`), true);
+const names = e => JSON.stringify([e.value, [...e.files].map(f => f.name)]);
+</script>
+<form id="f">
+  <input id="one" type="file" name="one" required><script>log("at parse " + names($("one")));</script>
+  <input id="many" type="file" name="many" multiple>
+  <input id="none" type="file" name="none" required>
+  <input id="cleared" type="file"><input id="off" type="file" autocomplete="off"><input id="dis" type="file" disabled>
+  <input id="live" type="file"><input id="totext" type="file"><input id="tofile"><input id="late" type="file" multiple>
+</form>
+<iframe id="frame" srcdoc="<input id=inner type=file>"></iframe>
+<script>
+addEventListener("unload", () => { if (load === 0) $("late").files = list(new File(["at unload"], "unload", { lastModified: 2 })); });
+const list = (...files) => { const t = new DataTransfer(); for (const f of files) t.items.add(f); return t.files; };
+const describe = async e => JSON.stringify([e.id, e.value, e.webkitEntries && e.webkitEntries.length, e.validity.valid, await Promise.all([...e.files || []].map(async f =>
+  [f.name, f.type, f.size, f.lastModified, f.webkitRelativePath, f instanceof (e.ownerDocument.defaultView.File), [...new Uint8Array(await f.arrayBuffer())].slice(-6)]))]);
+addEventListener("load", () => setTimeout(async () => {
+  for (const e of document.querySelectorAll("input")) log(await describe(e));
+  log(await describe($("frame").contentDocument.getElementById("inner")));
+  log(`data ${JSON.stringify([...new FormData($("f"))].map(([k, v]) => [k, v.name, v.size]))}`);
+  log(`disabled ${$("dis").disabled} same ${$("one").files === $("one").files} events ${events}`);
+  if (load === 0) {
+    const big = new Uint8Array(1500000).map((v, i) => i % 251);
+    $("one").files = list(new File(["one"], "o\u00e9.txt", { type: "text/plain", lastModified: 5 }));
+    $("many").files = list(new File([big], "big", { type: "Image/PNG", lastModified: 1700000000000 }), new File([], "empty", { lastModified: 7 }), new File(["x"], "big", { lastModified: -8 }));
+    $("cleared").files = $("one").files; $("cleared").value = "";
+    $("off").files = $("dis").files = $("one").files;
+    $("dis").disabled = false;
+    const t = new DataTransfer(); t.items.add(new File(["a"], "a", { lastModified: 1 })); $("live").files = t.files; t.items.add(new File(["b"], "b"));
+    $("totext").files = $("one").files; $("totext").type = "text";
+    $("tofile").type = "file"; $("tofile").files = $("one").files;
+    const inner = $("frame").contentDocument.getElementById("inner"); inner.files = $("one").files;
+    // (after an idle moment: runtime.open waits for one)
+    setTimeout(() => location.reload(), 300);
+  } else if (load === 1) {
+    $("frame").contentDocument.getElementById("inner").files = list(new File(["in a frame"], "inner", { lastModified: 4 }));
+    $("none").files = list(new File(["later"], "later", { lastModified: 9 }));
+    location.href = "controls-restore-away.html";
+  } else if (load === 2) {
+    // (left again with what it was given)
+    location.href = "controls-restore-away.html";
+  } else {
+    $("f").reset();
+    log("reset " + names($("one")));
+    window.__log = lines;
+  }
+}));
+</script>

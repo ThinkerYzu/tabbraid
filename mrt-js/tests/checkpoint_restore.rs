@@ -1852,6 +1852,11 @@ mod linux {
                 const deep = lists.folderFile;
                 if (deep.webkitRelativePath !== "docs/deep.bin" || deep.name !== "deep.bin" || deep.size !== 2 || deep.lastModified !== 5 ||
                     sent[0].webkitRelativePath !== "") fail("webkitRelativePath");
+                const { entry, entryReader, dropped, droppedEntry } = lists;
+                if (!(entry instanceof FileSystemFileEntry) || !(entry instanceof FileSystemEntry) || entry.fullPath !== "/one.txt" || entry.filesystem.root.fullPath !== "/" ||
+                    !(entryReader instanceof FileSystemDirectoryReader) || !entry.filesystem.name) fail("a FileSystemEntry");
+                if (dropped.webkitEntries.length !== 1 || dropped.webkitEntries[0] !== droppedEntry || droppedEntry.fullPath !== "/docs" || !droppedEntry.isDirectory ||
+                    dropped.files.length !== 1 || dropped.files[0].name !== "docs") fail("webkitEntries");
                 const { pasted, typed } = lists;
                 if (!(pasted instanceof ClipboardEvent) || pasted.clipboardData.getData("text") !== "pasted" || pasted.clipboardData.effectAllowed !== "uninitialized" ||
                     typed.dataTransfer !== transfer || new ClipboardEvent("x", { dataType: "a", data: "b" }).clipboardData.getData("a") !== "b") fail("ClipboardEvent");

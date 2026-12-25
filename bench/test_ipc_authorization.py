@@ -13,6 +13,7 @@ The direct API channel's check is tested in mrt-api (direct_fetch.rs,
 calls_naming_another_site_are_refused).
 """
 import ast
+import base64
 import copy
 import os
 from pathlib import Path
@@ -21,8 +22,11 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import kept_files
 
 
 def load(names, **settings):
@@ -425,6 +429,62 @@ class Authorization(unittest.TestCase):
         restored.restore_frames(dict(manifest, frames=[], frameTable=[], framePorts=[]) | {"contextOwners": manifest["contextOwners"]})
         self.assertEqual(restored.window_origin(page, "mrt-ctx-0"), "http://x.a.test")
         self.assertIsNone(restored.window_origin(page, "mrt-ctx-1"))
+
+
+class KeptFiles(unittest.TestCase):
+    """The bytes of file inputs' files while their page is left (kept_files.py, task ef9bb084)."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name) / "kept"
+        self.kept = kept_files.KeptFiles(self.folder)
+
+    def ask(self, call, origin="http://a.test", **req):
+        return self.kept.handle(origin, dict(req, call=call))
+
+    def keep(self, data, origin="http://a.test"):
+        ident = self.ask("start", origin, size=len(data))["ok"]
+        for at in range(0, len(data), 4):
+            self.assertEqual(self.ask("write", origin, id=ident, bytes=base64.b64encode(data[at:at + 4]).decode()), {"ok": None})
+        self.assertEqual(self.ask("end", origin, id=ident), {"ok": True})
+        return ident
+
+    def test_kept_and_read(self):
+        first, empty = self.keep(b"0123456789"), self.keep(b"")
+        with patch.object(kept_files, "READ_BYTES", 6):
+            self.assertEqual([base64.b64decode(self.ask("read", id=first, at=at)["ok"]) for at in (0, 6, 10)], [b"012345", b"6789", b""])
+        self.assertEqual([self.ask("has", id=i)["ok"] for i in (first, empty, "0" * 32, None, "../x")], [True, True, False, False, False])
+        self.kept.clear()
+        self.assertEqual((self.ask("has", id=first), self.folder.exists()), ({"ok": False}, False))
+
+    def test_only_for_their_origin(self):
+        ident = self.keep(b"secret")
+        self.assertEqual(self.ask("has", "http://b.test", id=ident), {"ok": False})
+        self.assertIn("err", self.ask("read", "http://b.test", id=ident, at=0))
+
+    def test_incomplete_and_invalid(self):
+        ident = self.ask("start", size=3)["ok"]
+        self.assertEqual(self.ask("has", id=ident), {"ok": False})
+        self.assertIn("err", self.ask("read", id=ident, at=0))
+        self.assertEqual(self.ask("end", id=ident), {"ok": False})
+        ident = self.ask("start", size=3)["ok"]
+        self.assertIn("err", self.ask("write", id=ident, bytes=base64.b64encode(b"four").decode()))
+        self.assertEqual(list(self.folder.iterdir()), [])
+        ident = self.keep(b"done")
+        self.assertIn("err", self.ask("write", id=ident, bytes=""))
+        for at in (-1, None, "0"):
+            self.assertIn("err", self.ask("read", id=ident, at=at))
+        for size in (-1, None, 1.5, kept_files.MAX_SET_BYTES + 1):
+            self.assertEqual(self.ask("start", size=size), {"ok": None})
+
+    def test_least_recently_used_goes_first(self):
+        with patch.object(kept_files, "MAX_BYTES", 10):
+            first, second = self.keep(b"four"), self.keep(b"4444")
+            self.ask("has", id=first)
+            third = self.keep(b"more")
+            self.assertEqual([self.ask("has", id=i)["ok"] for i in (first, second, third)], [True, False, True])
+            self.assertEqual(len(list(self.folder.iterdir())), 2)
 
 
 if __name__ == "__main__":

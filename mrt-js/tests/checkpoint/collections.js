@@ -103,6 +103,16 @@ if (lists.bridged) {
   lists.transferTypes = transfer.types;
   // (task 7e1656e7: a file a person chose with its folder)
   lists.folderFile = __mrt.makeBlob(Uint8Array.of(1, 2), "a/b", "deep.bin", 5, "docs/deep.bin");
+  // (task ef9bb084: entries, one read; and an input as a drop of a folder leaves it, whose entries are one table's)
+  lists.entry = transfer.items[1].webkitGetAsEntry();
+  lists.entryReader = lists.entry.filesystem.root.createReader();
+  lists.entryReader.readEntries(() => {});
+  const dropped = lists.dropped = document.createElement("input");
+  dropped.type = "file";
+  __mrt.filePiece(1, "ZGVlcA==");
+  __mrt.filesChosen(dropped, [{ name: "docs", type: "", lastModified: 0, path: "docs", size: 0, folder: true },
+    { name: "deep.txt", type: "text/plain", lastModified: 5, path: "docs/deep.txt", size: 4 }], 1, true);
+  lists.droppedEntry = dropped.webkitEntries[0];
   // (task 9d122: events with a DataTransfer, one made with the event)
   lists.pasted = new ClipboardEvent("paste", { dataType: "text", data: "pasted" });
   lists.typed = new InputEvent("input", { dataTransfer: transfer });

@@ -577,6 +577,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js inputFiles", "nodes"),
     ("bridge.js shared.inputFiles", "nodes"),
     ("bridge.js shared.dataTransfers", "objects"),
+    // (task ef9bb084) a FileSystem, its entries and their readers; and what makes them, with their piece
+    ("bridge.js shared.fileSystemEntries", "objects"),
+    ("bridge.js entryHooks", "rebuild"),
     // (task 7e1656e7) the bytes of files a person chose, until all of them are here
     ("bridge.js filePieces", "busy:files on their way from the viewer"),
     // (task 9d122) what the piece data-transfer gives makeClipboardData: made again with the piece
@@ -958,6 +961,11 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("DataTransfer", "save"),
     ("DataTransferItemList", "save"),
     ("DataTransferItem", "save"),
+    // (task ef9bb084) their state is in bridge.js's shared.fileSystemEntries
+    ("FileSystem", "save"),
+    ("FileSystemFileEntry", "save"),
+    ("FileSystemDirectoryEntry", "save"),
+    ("FileSystemDirectoryReader", "save"),
     // (task fddfa) their state is in bridge.js's internalsStates and customStates
     ("ElementInternals", "save"),
     ("CustomStateSet", "save"),

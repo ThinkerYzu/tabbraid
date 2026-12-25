@@ -2566,6 +2566,33 @@ class Injected(Actions):
         """The same for inputs, textareas, selects and buttons (GAPS B473)."""
         self.assertEqual(self.restored_log("controls-restore-native.html"), firefox_log("controls-restore-native"))
 
+    def test_file_inputs_restored(self):
+        """A file input has its files again after a reload and a Back, before the page's scripts run (task
+        ef9bb084). Their bytes wait in files that end with the page's history and with the driver."""
+        self.assertEqual(self.restored_log("controls-restore-files.html"), firefox_log("controls-restore-files"))
+        folders = list(self.root.rglob("*-kept-files"))
+        self.assertEqual(len(folders), 1)
+        kept = list(folders[0].iterdir())
+        self.assertIn(1500001, [f.stat().st_size for f in kept])
+        self.assertEqual({f.stat().st_mode & 0o777 for f in [*kept, *folders]}, {0o600, 0o700})
+        info = self.info(self.ok("runtime.list")["runtimes"][0])
+        self.ok("page.clear_history", {"runtime_id": info["runtime_id"], "document_id": info["frames"][0]["document_id"]})
+        self.assertFalse(folders[0].exists())
+
+    def test_other_site_frame_files_restored(self):
+        """A frame of another origin has its input's files again after a Back (task ef9bb084)."""
+        (self.root / "site" / "picker.html").write_text("<!doctype html><title>picker</title><input type=file id=pick>")
+        (self.root / "site" / "picker-outer.html").write_text(f'<!doctype html><title>outer</title><iframe src="http://127.0.0.1:{self.server.server_port}/picker.html"></iframe>')
+        info = self.open("picker-outer.html")
+        info, child = self.wait_frame(info["runtime_id"])
+        self.value(info, """() => { const t = new DataTransfer(); t.items.add(new File(['deep'], 'c.txt', { lastModified: 5 })); pick.files = t.files; }""",
+                   "set", frame=child["frame_id"])
+        now = self.navigate(info, "away", "goto", url=self.base + "second.html")
+        now = self.navigate(now, "back", "back")
+        now, child = self.wait_frame(now["runtime_id"])
+        self.assertEqual(self.value(now, "async () => [pick.value, await pick.files[0]?.text(), pick.files[0]?.lastModified]", "read", frame=child["frame_id"])["value"],
+                         ["C:\\fakepath\\c.txt", "deep", 5])
+
     def test_controls_changed_while_unloading(self):
         """A reload gives the controls what the page's pagehide and unload listeners set, too (GAPS B497)."""
         self.assertEqual(self.restored_log("controls-restore-unload.html"), firefox_log("controls-restore-unload"))
@@ -3278,13 +3305,13 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
                 {"type": "click", "iface": "MouseEvent", "target": node, "active": node, "task": 1, "bubbles": True,
                  "cancelable": True, "composed": True, "fields": {"button": 0}}]})
 
-        def give(session, ack, target, choice, *files):
+        def give(session, ack, target, choice, *files, dropped=False):
             data = b"".join(f["data"] for f in files)
             for at in range(0, len(data), 500000):
                 self.api("file-data", {"session": session, "choice": choice, "target": target, "data": base64.b64encode(data[at:at + 500000]).decode()})
             self.api("input", {"session": session, "ack": ack, "events": [{"type": "viewer-files", "target": target, "choice": choice,
                 "files": [{"name": f["name"], "type": f.get("type", ""), "lastModified": 1700000000000, "path": f.get("path", ""),
-                           "size": len(f["data"])} for f in files] or None}]})
+                           "size": len(f["data"]), **({"folder": True} if f.get("folder") else {})} for f in files] or None, **({"dropped": True} if dropped else {})}]})
 
         def seen(name, count, **where):
             """The page's log once it has `count` events."""
@@ -3357,6 +3384,58 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         # files dropped on the copy's input
         give(session, ack, ids[True, "pick"], 3, {"name": "d", "data": b""})
         self.assertEqual([s[0] for s in seen("drop", 3, **in_child)], ["cancel", "input", "change"])
+        # a picker fills no webkitEntries; a drop does, with its folders, whose files the input does not list
+        self.assertEqual(self.value(info, "() => [pick.webkitEntries.length, made.webkitEntries.length]", "picked-entries")["value"], [0, 0])
+        dropped = [{"name": "docs", "data": b"", "path": "docs", "folder": True}, {"name": "sub", "data": b"", "path": "docs/sub", "folder": True},
+                   {"name": "c.txt", "type": "text/plain", "data": b"deep", "path": "docs/sub/c.txt"}, {"name": "top.txt", "data": b"top", "path": "docs/top.txt"},
+                   {"name": "a.txt", "data": b"first"}]
+        give(session, ack, ids[False, "pick"], 4, *dropped, dropped=True)
+        self.assertEqual([f[:3] for f in seen("folders", 6)[-1][3]], [["docs", "", 0], ["a.txt", "", 5]])
+        self.assertEqual(self.value(info, self.ENTRIES, "entries")["value"], [
+            [["/docs", False], ["/a.txt", True]],
+            [["/docs/sub", False], ["/docs/top.txt", True]], 0,
+            [["/docs/sub/c.txt", True]], "deep", "docs/sub/c.txt", [["/docs", False], ["/docs/sub", False]],
+            ["/c.txt", "", "deep"], "/docs/sub", "TypeMismatchError", "TypeMismatchError", "NotFoundError", "NotFoundError",
+            ["/c.txt", ""], "NotFoundError", "SecurityError", True])
+        # with webkitdirectory the input has every file in the folder
+        self.value(info, "() => { pick.webkitdirectory = true; }", "directory")
+        give(session, ack, ids[False, "pick"], 5, *dropped[:-1], dropped=True)
+        self.assertEqual([[f[0], f[4]] for f in seen("directory-drop", 8)[-1][3]], [["c.txt", "docs/sub/c.txt"], ["top.txt", "docs/top.txt"]])
+        self.assertEqual(self.value(info, "() => pick.webkitEntries.length", "directory-entries")["value"], 1)
+        # a clone keeps the path; IndexedDB does not, as in Firefox
+        self.assertEqual(self.value(info, """async () => {
+            const f = pick.files[0], path = v => v.webkitRelativePath, c = new MessageChannel();
+            const port = new Promise(r => c.port1.onmessage = e => r(path(e.data)));
+            c.port2.postMessage(f);
+            const w = new Worker(URL.createObjectURL(new Blob(['onmessage = e => postMessage([e.data.webkitRelativePath, e.data])'])));
+            const worker = new Promise(r => w.onmessage = e => r([e.data[0], path(e.data[1])]));
+            w.postMessage(f);
+            history.replaceState({ f }, '');
+            const state = path(history.state.f);
+            history.replaceState(null, '');
+            const done = r => new Promise((y, n) => { r.onsuccess = () => y(r.result); r.onerror = () => n(r.error); });
+            const open = indexedDB.open('paths');
+            open.onupgradeneeded = () => open.result.createObjectStore('s');
+            const store = (await done(open)).transaction('s', 'readwrite').objectStore('s');
+            store.put(f, 1);
+            return [path(structuredClone(f)), path(structuredClone(pick.files)[1]), await port, await worker, state, path(await done(store.get(1)))];
+        }""", "clones")["value"], ["docs/sub/c.txt", "docs/top.txt", "docs/sub/c.txt", ["docs/sub/c.txt", "docs/sub/c.txt"], "docs/sub/c.txt", ""])
+
+    # (what the page can read of the entries of a drop: as Firefox 162 has it for the same folder)
+    ENTRIES = """async () => {
+        const call = (o, name, ...args) => new Promise(r => o[name](...args, r, e => r(e.name))), show = e => [e.fullPath, e.isFile];
+        const entries = pick.webkitEntries, docs = entries[0], root = docs.filesystem.root, reader = docs.createReader();
+        const inside = await call(reader, 'readEntries'), again = await call(reader, 'readEntries');
+        const sub = inside.find(e => e.isDirectory), deep = await call(sub.createReader(), 'readEntries'), file = await call(deep[0], 'file');
+        const found = await call(docs, 'getFile', 'sub/c.txt', {}), bare = await call(found, 'file');
+        const fromRoot = await call(root, 'getFile', 'docs/sub/c.txt', {});
+        return [[...entries].map(show), inside.map(show), again.length, deep.map(show), await file.text(), file.webkitRelativePath,
+            [await call(sub, 'getParent'), await call(deep[0], 'getParent')].map(show),
+            [found.fullPath, bare.webkitRelativePath, await bare.text()], (await call(docs, 'getDirectory', 'sub', {})).fullPath,
+            await call(docs, 'getFile', 'sub', {}), await call(docs, 'getFile', 'top.txt/x', {}), await call(docs, 'getFile', 'no', {}), await call(docs, 'getFile', '../docs', {}),
+            [fromRoot.fullPath, (await call(fromRoot, 'file')).webkitRelativePath], await call(root, 'getFile', 'a.txt/x', {}), await call(docs, 'getFile', 'x', { create: true }),
+            (await call(root, 'getDirectory', 'docs', {})) === docs];
+    }"""
 
     def test_click_submits_once(self):
         """form.submit() in a click's listener is dropped when the click submits the form too, and made

@@ -7515,7 +7515,7 @@
   // an envelope's value and ports, made in this realm; throws when it cannot be decoded
   const decodeEnvelope = env => {
     const ports = receivePorts(env);
-    return { value: CODEC.decode(env.d, global, makeFileList, ports), ports: objectFreeze(ports) };
+    return { value: CODEC.decode(env.d, global, cloneMakers, ports), ports: objectFreeze(ports) };
   };
   // a message from the other side, dispatched at `target` (MessageEventRunnable::DispatchDOMEvent,
   // PostMessageRunnable::DispatchMessage): a messageerror when it cannot be decoded
@@ -8152,10 +8152,15 @@
     };
     // (for page.read: the value of a range that has none of script's or the owner's)
     global.__mrt.controlRead.range = el => (listLengthHas(rangeValues, el) ? listLengthOf(rangeValues, el) : sanitizeRange(el, readAttribute(el, "value") ?? ""));
-    // A file input's files and webkitEntries, by the input, made when first read. webkitEntries is
-    // always empty: a choice of the owner's does not fill it yet. A
+    // A file input's files and webkitEntries, by the input, made when first read. Only a drop fills
+    // webkitEntries (MozSetDndFilesAndDirectories, UpdateEntries): not a picker, the page or a kept state. A
     // change of the files or of the type drops both (HTMLInputElement::AfterSetFilesOrDirectories).
     const fileLists = new WeakMap(), fileEntries = new WeakMap();
+    const keepFor = (table, el, made) => {
+      table.set(el, made);
+      formControlNative(5, el);
+      return made;
+    };
     const dropFiles = el => {
       fileLists.delete(el);
       fileEntries.delete(el);
@@ -8168,6 +8173,11 @@
     // cancel. A choice counts as user activation, and it is made even of the files the input has already.
     // `files`: [{ name, type, lastModified, path (webkitRelativePath), size }], whose bytes, in a row, came
     // before in pieces, by their number `data`: filePiece takes the next one, or null to forget them.
+    //
+    // `dropped`: they were dropped on the input, which fills its webkitEntries. A folder among them has
+    // `folder` true, its path and no bytes, and comes before what is in it. The input's files are then, as
+    // in nsFileControlFrame's DnDListener, every file in it with webkitdirectory, and otherwise only what was
+    // dropped itself, a folder as an empty File.
     const filePieces = new Map();
     if (!isWorker) global.__mrt.filePiece = (data, b64) => {
       if (b64 === null) filePieces.delete(data);
@@ -8185,7 +8195,8 @@
       }
       return bytes;
     };
-    if (!isWorker) global.__mrt.filesChosen = (el, files, data) => {
+    const filesOver = (files, pieces) => arrayFrom(files, f => global.__mrt.makeBlob(takeBytes(pieces, f.size), f.type, f.name, f.lastModified, f.path));
+    if (!isWorker) global.__mrt.filesChosen = (el, files, data, dropped = false) => {
       const pieces = filePieces.get(data) || [];
       filePieces.delete(data);
       // (a piece that did not come: no file rather than a wrong one)
@@ -8197,9 +8208,11 @@
       try {
         if (!files) { fire("cancel", false); return; }
         navigation.activatedAt = clockNow();
-        const chosen = arrayFrom(files, f => global.__mrt.makeBlob(takeBytes(pieces, f.size), f.type, f.name, f.lastModified, f.path));
+        const made = filesOver(files, pieces), whole = hasAttribute(el, "webkitdirectory");
+        const chosen = !dropped ? made : made.filter((file, i) => (whole ? !files[i].folder : !files[i].path.includes("/")));
         dropFiles(el);
         setInputFiles(el, chosen);
+        if (dropped) keepFor(fileEntries, el, objectFreeze(makeEntries(made.map((file, i) => (files[i].folder ? files[i] : file)))));
         fire("input", true);
         fire("change", false);
       } finally { navigation.input--; }
@@ -8372,9 +8385,51 @@
         else if (!checkedSet(other)) setChecked(other, isChecked(other));
       }
     };
+    // A file input's files while its document is left (SaveFileContentData, RestoreFileContentData): the
+    // driver keeps their bytes, in a row, under an id (the op "keptFiles", bench/kept_files.py), and
+    // the state has only the id and what else a File has. null when they cannot be kept: too large, or
+    // no such driver.
+    //
+    // The bytes are sent once: a page asks for its states twice as it is left, and one gone back to
+    // may be left again. The id stays on the array of files, which no page sees.
+    const KEPT_PIECE = 3 * 0x55555;
+    const keepFiles = files => {
+      const impls = files.map(blobImpl), size = impls.reduce((n, impl) => n + impl.size, 0);
+      const state = () => ({ files: { id: files.keptId, list: impls.map(impl => ({ name: impl.name, type: impl.contentType, lastModified: impl.getLastModified(),
+        path: impl.relativePath, size: impl.size })) } });
+      try {
+        if (files.keptId !== undefined && bridge("keptFiles", { call: "has", id: files.keptId })) return state();
+        const id = bridge("keptFiles", { call: "start", size });
+        if (typeof id !== "string") return null;
+        for (const impl of impls) {
+          const bytes = impl.size ? readBlobImpl(impl) : null;
+          for (let at = 0; at < impl.size; at += KEPT_PIECE) bridge("keptFiles", { call: "write", id, bytes: toBase64(bytes.subarray(at, at + KEPT_PIECE)) });
+        }
+        if (!bridge("keptFiles", { call: "end", id })) return null;
+        files.keptId = id;
+        return state();
+      } catch (e) { return null; }
+    };
+    // the Files of such a state, or null when the driver has them no more
+    const keptFiles = ({ id, list }) => {
+      const size = list.reduce((n, f) => n + f.size, 0), pieces = [];
+      try {
+        for (let at = 0; at < size;) {
+          const piece = fromBase64(bridge("keptFiles", { call: "read", id, at }));
+          if (!piece.length) return null;
+          pieces.push(piece);
+          at += piece.length;
+        }
+        if (!size && !bridge("keptFiles", { call: "has", id })) return null;
+      } catch (e) { return null; }
+      const files = filesOver(list, pieces);
+      files.keptId = id;
+      return files;
+    };
     controlKeeps.input = [
       (el, flags) => {
         const mode = valueMode(el);
+        if (mode === "filename") return inputFiles.has(el) ? keepFiles(inputFiles.get(el)) : null;
         if (mode === "default/on") return checkedSet(el) ? { checked: isChecked(el) } : null;
         if (flags & KEYED_WAS_PASSWORD) return null;
         if (mode === "value") return inputValues.has(el) ? { value: dirtyValue(el, typeOf(el)) } : null;
@@ -8384,6 +8439,12 @@
         const mode = valueMode(el);
         if (mode === "default/on") {
           if (kept.checked !== undefined) checkInput(el, kept.checked, true);
+        } else if (mode === "filename") {
+          const files = kept.files && keptFiles(kept.files);
+          if (files) {
+            dropFiles(el);
+            setInputFiles(el, files);
+          }
         } else if (kept.value === undefined) return;
         else if (mode === "value") {
           inputValues.set(el, sanitize(el, kept.value));
@@ -8427,11 +8488,6 @@
             const target = reflectApply(nodeGetRootNode, this, []).getElementById(id);
             return target && isHTMLTag(target, "datalist") ? target : null;
           });
-      const keepFor = (table, el, made) => {
-        table.set(el, made);
-        formControlNative(5, el);
-        return made;
-      };
       def("HTMLInputElement", "files", function () {
             if (typeOf(this) !== "file") return null;
             return fileLists.get(this) || keepFor(fileLists, this, makeFileList(inputFiles.get(this) || []));
@@ -9144,12 +9200,12 @@
   const packValue = v => {
     if (v === null || typeof v === "string") return v;
     if (implementsInterface(v, "FormData")) return { entries: v._list.map(([name, value]) => [name, packValue(value)]) };
-    const [bytes, type, name, lastModified] = global.__mrt.blobState(v);
-    return { file: name, type, lastModified, bytes: toBase64(bytes) };
+    const [bytes, type, name, lastModified, path] = global.__mrt.blobState(v);
+    return { file: name, type, lastModified, path, bytes: toBase64(bytes) };
   };
   const unpackValue = v => {
     if (v === null || typeof v === "string") return v;
-    if (!v.entries) return global.__mrt.makeBlob(fromBase64(v.bytes), v.type, v.file, v.lastModified);
+    if (!v.entries) return global.__mrt.makeBlob(fromBase64(v.bytes), v.type, v.file, v.lastModified, v.path);
     const data = new FormData();
     for (const [name, value] of v.entries) data._list.push([name, unpackValue(value)]);
     return data;
@@ -11127,7 +11183,7 @@
   // The current entry's state as the page sees it, made now if it was not since the entry became current.
   const currentState = () => {
     const { state } = historyEntries()[historyState.index];
-    historyState.made ??= { state: state === null ? null : CODEC.decode(jsonParse(state), global, makeFileList) };
+    historyState.made ??= { state: state === null ? null : CODEC.decode(jsonParse(state), global, cloneMakers) };
     return historyState.made.state;
   };
   // Whether pushState and replaceState may give the document the URL `url` (Document::CanRewriteURL).
@@ -14475,13 +14531,163 @@
   //   a list              { transfer }, its DataTransfer
   //   an item             { file, type, data }: `data` a string, or for a `file` the File
   // The list and the FileList are live: their members are written again at each change (syncTransfer).
-  // webkitGetAsEntry is not there, so that a page takes getAsFile: the runtime has no FileSystemEntry.
   const TRANSFER_INTERFACES = ["DataTransfer", "DataTransferItemList", "DataTransferItem"];
   global.__mrt.isDataTransfer = v => implementsInterface(v, "DataTransfer");
   // The clipboardData of a new ClipboardEvent (native_events.h; ClipboardEvent::Constructor): a
   // DataTransfer with `data` as its string of type `dataType`, or empty when that is "". Throws what
   // setData throws for Gecko's internal types.
   const transferHooks = { __proto__: null, forEvent: null };
+  // ---- FileSystem, FileSystemEntry and its kinds, FileSystemDirectoryReader (dom/filesystem/compat) ----
+  //
+  // What a drop on a file input gives its webkitEntries, and webkitGetAsEntry a File a page added to a
+  // DataTransfer. A dropped folder is here whole, so nothing waits for a disk; each answer is still
+  // a task, as Gecko's. The state of all of them is in one table:
+  //   a FileSystem   { name, root }
+  //   an entry       { system, parent, name, path, file, nodes }: `parent` its folder's entry, null for one
+  //                  that was dropped itself; `file` a file's File, else null; `nodes` what is in a folder,
+  //                  each { name, path, file, nodes }, or, in the root, the dropped entries themselves
+  //   a reader       { folder, read }: its folder's entry, and whether it was read: a second read gives nothing
+  const ENTRY_INTERFACES = ["FileSystem", "FileSystemEntry", "FileSystemFileEntry", "FileSystemDirectoryEntry", "FileSystemDirectoryReader"];
+  const entryHooks = { __proto__: null, make: null };
+  const makeEntryInterfaces = isWorker ? null : lazyGlobals(ENTRY_INTERFACES, () => {
+    // @PIECE file-entries
+    const states = share("fileSystemEntries", () => new WeakMap());
+    const [FileSystem, FileSystemEntry, FileSystemFileEntry, FileSystemDirectoryEntry, FileSystemDirectoryReader] =
+      ENTRY_INTERFACES.map(name => ({ [name]: function () { throw new TypeError("Illegal constructor."); } })[name]);
+    for (const C of [FileSystemFileEntry, FileSystemDirectoryEntry]) {
+      objectSetPrototypeOf(C, FileSystemEntry);
+      objectSetPrototypeOf(C.prototype, FileSystemEntry.prototype);
+    }
+    const make = (C, st) => {
+      const made = brand(objectCreate(C.prototype));
+      states.set(made, st);
+      return made;
+    };
+    const makeEntry = (system, parent, node) => make(node.file ? FileSystemFileEntry : FileSystemDirectoryEntry, { ...node, system, parent });
+    // the entries of the dropped `nodes`, in a new FileSystem whose root holds them
+    entryHooks.make = nodes => {
+      const system = make(FileSystem, { name: crypto.randomUUID(), root: null });
+      const entries = nodes.map(node => makeEntry(system, null, node));
+      states.get(system).root = makeEntry(system, null, { name: "", path: "/", file: null, nodes: entries });
+      return entries;
+    };
+    // the entries of what is in the folder `folder`; the root has them already
+    const entriesIn = folder => {
+      const { system, nodes, path } = states.get(folder);
+      return path === "/" ? nodes : nodes.map(node => makeEntry(system, folder, node));
+    };
+    const answer = (callback, ...args) => { if (callback) global.__mrt.queueTask(callTask(callback, args)); };
+    const callbackArg = (args, i, member) => {
+      const v = args[i];
+      if (v !== undefined && typeof v !== "function") throw new TypeError(`${member}: Argument ${i + 1} is not ${v !== null && typeof v === "object" ? "callable" : "an object"}.`);
+      return v;
+    };
+    const neededCallback = (args, member) => {
+      if (args.length < 1) throw missingArgument(member);
+      if (args[0] === undefined) throw new TypeError(`${member}: Argument 1 is not an object.`);
+      return callbackArg(args, 0, member);
+    };
+    const ERRORS = {
+      NotFoundError: "Node was not found",
+      SecurityError: "The operation is insecure.",
+      TypeMismatchError: "The type of an object is incompatible with the expected type of the parameter associated to the object",
+    };
+    // a File as Gecko finds it by its path: without its webkitRelativePath
+    const withoutPath = file => {
+      const impl = blobImpl(file), found = new MultipartBlobImpl([impl], impl.contentType, impl.name);
+      found.setLastModified(impl.getLastModified());
+      return newBlob(found);
+    };
+    // FileSystemDirectoryEntry::GetInternal and GetEntryHelper, for getFile and getDirectory
+    //
+    // The root looks its own entries up by their exact names (FileSystemRootDirectoryEntry::GetInternal), and
+    // only there is a path through a file one that is not found.
+    const find = (folder, args, wantsFile, member) => {
+      const path = args[0] === undefined || args[0] === null ? "" : toUSVString(args[0]);
+      const create = !!toDictionary(args[1], `${member}: Argument 2`).create;
+      const found = callbackArg(args, 2, member), failed = callbackArg(args, 3, member);
+      if (!found && !failed) return;
+      const fail = name => answer(failed, new DOMException(ERRORS[name], name));
+      if (create) return fail("SecurityError");
+      const parts = path.split("/");
+      if (parts.some(part => part === "" || part === "." || part === "..")) return fail("NotFoundError");
+      let at = folder;
+      for (let i = 0; i < parts.length; i++) {
+        const st = states.get(at), inRoot = st.path === "/";
+        if (st.file) return fail(i === 1 && states.get(folder).path === "/" ? "NotFoundError" : "TypeMismatchError");
+        const name = inRoot ? parts[i] : parts[i].replace(/^[\b\t\r\n ]+|[\b\t\r\n ]+$/g, "");
+        const node = st.nodes.find(item => (inRoot ? states.get(item) : item).name === name);
+        if (!node) return fail("NotFoundError");
+        at = inRoot ? node : makeEntry(st.system, at, node.file ? { ...node, path: "/" + node.name, file: withoutPath(node.file) } : node);
+      }
+      if (!!states.get(at).file !== wantsFile) return fail("TypeMismatchError");
+      answer(found, at);
+    };
+    // (`constructor` comes after the members, as Firefox has it)
+    const members = (C, name, own) => {
+      delete C.prototype.constructor;
+      for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors(own))) defineOwn(C.prototype, key, { ...desc, enumerable: true });
+      defineOwn(C.prototype, "constructor", { value: C, writable: true, configurable: true });
+      defineOwn(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      define(global, name, C);
+    };
+    const withLength = (f, length) => defineOwn(f, "length", { value: length, configurable: true });
+    members(FileSystem, "FileSystem", {
+      get name() { return states.get(this).name; },
+      get root() { return states.get(this).root; },
+    });
+    members(FileSystemEntry, "FileSystemEntry", {
+      // (one that was dropped itself is its own parent, as Gecko has it)
+      getParent() {
+        const found = callbackArg(arguments, 0, "FileSystemEntry.getParent");
+        callbackArg(arguments, 1, "FileSystemEntry.getParent");
+        answer(found, states.get(this).parent || this);
+      },
+      get isFile() { return states.get(this).file !== null; },
+      get isDirectory() { return states.get(this).file === null; },
+      get name() { return states.get(this).name; },
+      get fullPath() { return states.get(this).path; },
+      get filesystem() { return states.get(this).system; },
+    });
+    members(FileSystemFileEntry, "FileSystemFileEntry", {
+      // (each time a new File over the same bytes)
+      file(successCallback) {
+        const found = neededCallback(arguments, "FileSystemFileEntry.file");
+        callbackArg(arguments, 1, "FileSystemFileEntry.file");
+        answer(found, newBlob(blobImpl(states.get(this).file)));
+      },
+    });
+    members(FileSystemDirectoryEntry, "FileSystemDirectoryEntry", {
+      createReader() { return make(FileSystemDirectoryReader, { folder: this, read: false }); },
+      getFile() { find(this, arguments, true, "FileSystemDirectoryEntry.getFile"); },
+      getDirectory() { find(this, arguments, false, "FileSystemDirectoryEntry.getDirectory"); },
+    });
+    members(FileSystemDirectoryReader, "FileSystemDirectoryReader", {
+      readEntries(successCallback) {
+        const found = neededCallback(arguments, "FileSystemDirectoryReader.readEntries");
+        callbackArg(arguments, 1, "FileSystemDirectoryReader.readEntries");
+        const st = states.get(this), entries = st.read ? [] : entriesIn(st.folder);
+        st.read = true;
+        answer(found, arrayFrom(entries));
+      },
+    });
+    withLength(FileSystemFileEntry.prototype.file, 1);
+    // @END file-entries
+  }, ENTRY_INTERFACES);
+  // The entries of dropped files and folders. `list`: a file's File, or { name, path } for a folder, in an
+  // order that has each folder before what is in it. One without a folder path was dropped itself.
+  const makeEntries = list => {
+    makeEntryInterfaces();
+    const top = [], folders = new Map();
+    for (const item of list) {
+      const impl = blobImpl(item), name = (impl || item).name, path = impl ? impl.relativePath : item.path;
+      const node = { name, path: "/" + (path || name), file: impl ? item : null, nodes: impl ? null : [] };
+      const at = path.lastIndexOf("/"), within = at < 0 ? null : folders.get(path.slice(0, at));
+      (within || top).push(node);
+      if (!impl) folders.set(path, node.nodes);
+    }
+    return entryHooks.make(top);
+  };
   const makeTransfers = isWorker ? null : lazyGlobals(TRANSFER_INTERFACES, () => {
     // @PIECE data-transfer
     const states = share("dataTransfers", () => new WeakMap());
@@ -14664,6 +14870,10 @@
       getAsFile() {
         const item = states.get(this);
         return item.file ? item.data : null;
+      },
+      webkitGetAsEntry() {
+        const item = states.get(this);
+        return item.file ? makeEntries([item.data])[0] : null;
       },
       get kind() { return states.get(this).file ? "file" : "string"; },
       get type() { return states.get(this).type; },
@@ -15583,7 +15793,7 @@
   const idbClient = String(Date.now()) + ":" + String(mathRandom());
   // (task 3ccb9: and the streams, JS objects of data here, platform objects that never clone in Gecko)
   const isPlatform = v => (!isWorker && v instanceof Node) || v instanceof EventTarget || isPort(v) || keyStates.has(v) ||
-    global.__mrt.isStreamObject(v) || TRANSFER_INTERFACES.some(name => implementsInterface(v, name)) ||
+    global.__mrt.isStreamObject(v) || TRANSFER_INTERFACES.some(name => implementsInterface(v, name)) || ENTRY_INTERFACES.some(name => implementsInterface(v, name)) ||
     highlightStates.has(v) || highlightRegistryStates.has(v) || viewTransitionStates.has(v) || viewTransitionTypeSets.has(v);
   // a Blob's bytes for the codec; an object that only claims to be a Blob is cloned as an object
   const readBlob = (v, set) => {
@@ -15594,6 +15804,7 @@
   // a FileList's files for the codec, null for an object that only claims to be one; and a new FileList
   const readFileList = v => (implementsInterface(v, "FileList") ? itemsOf(v) : null);
   const makeFileList = files => brand(makeList(FileList, files));
+  const cloneMakers = { makeFileList, setPath: (file, path) => { blobImplOf(file).relativePath = path; } };
   // which exception an object with DOMException's or QuotaExceededError's class string is, by their
   // native getters, which accept only real ones (of any window): null when it is neither
   const exceptionGetter = (C, key) => objectGetOwnPropertyDescriptor(C.prototype, key).get;
@@ -15602,7 +15813,9 @@
     try { reflectApply(exceptionName, v, []); } catch { return null; }
     try { reflectApply(exceptionQuota, v, []); return "QuotaExceededError"; } catch { return "DOMException"; }
   };
-  const cloneOptions = { isPlatform, readBlob, readFileList, fail: CLONE_FAIL, exceptionKind };
+  // a File's webkitRelativePath, for the codec
+  const readPath = v => blobImplOf(v).relativePath;
+  const cloneOptions = { isPlatform, readBlob, readFileList, readPath, fail: CLONE_FAIL, exceptionKind };
   // IndexedDB itself is a piece (task 4c904), made when the page first names one of its interfaces
   // or reads indexedDB. Until then the hooks stand in: with no database open there is nothing to
   // clean up after the microtasks, to report or to lose.
@@ -15617,7 +15830,9 @@
   const idbDatabases = new Map(); // Firefox's id -> IDBDatabase, while open
   // The record owns the material, never a runtime id or checkpoint handle.
   // Keep the page policy even for keys generated internally as extractable.
-  const idbOptions = { ...cloneOptions, readKey(v) {
+  // (Firefox's IndexedDB does not keep a File's webkitRelativePath)
+  const idbCloneOptions = { ...cloneOptions, readPath: () => "" };
+  const idbOptions = { ...idbCloneOptions, readKey(v) {
     const st = keyStates.get(v);
     if (!st) return null;
     if (!st.material || !st.material.data) throw CLONE_FAIL;
@@ -15641,14 +15856,14 @@
   const encodeArg = a => {
     if (a instanceof IDBKeyRange) return { range: [encodeKey(a._lower), encodeKey(a._upper), a._lowerOpen, a._upperOpen] };
     try {
-      return { v: CODEC.encode(a, idbNative ? idbOptions : cloneOptions) };
+      return { v: CODEC.encode(a, idbNative ? idbOptions : idbCloneOptions) };
     } catch (e) {
       if (e === CLONE_FAIL) return { fail: true };
       throw e;
     }
   };
   const encodeKey = k => CODEC.encode(k, { fail: CLONE_FAIL });
-  const decodeValue = j => CODEC.decode(j, global, makeFileList);
+  const decodeValue = j => CODEC.decode(j, global, cloneMakers);
   const idbException = e => (e.name === "TypeError" ? new TypeError(e.message) : new DOMException(e.message, e.name));
   const IDB_MSG = {
     InvalidStateError: "An attempt was made to use an object that is not, or is no longer, usable",
@@ -18315,7 +18530,7 @@
       // (no input: the page asked for another picker meanwhile, or the input is gone)
       if (!win || (ev.files && ev.data !== null && holder !== win)) { input.missed++; return; }
       input.events++;
-      win.__mrt.filesChosen(el, ev.files, ev.data);
+      win.__mrt.filesChosen(el, ev.files, ev.data, !!ev.dropped);
       return;
     }
     // a driver control command (bench/runtime_control.py, or the background driver's probes in a
@@ -20095,7 +20310,7 @@
     if (m.kind === "windowNavigate") { navigateTo(m.url, { referrer: m.referrer || "" }); return; }
     const source = auxiliaryWindow(m.from);
     let data;
-    try { data = CODEC.decode(m.data, global, makeFileList); } catch (e) {
+    try { data = CODEC.decode(m.data, global, cloneMakers); } catch (e) {
       global.dispatchEvent(trustEvent(new global.MessageEvent("messageerror", { origin: m.origin, source })));
       return;
     }

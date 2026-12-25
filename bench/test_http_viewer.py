@@ -338,6 +338,13 @@ class Protocol(unittest.TestCase):
         # a picker closed without a choice, and files without bytes
         v.input(session, 1, [{"type": "viewer-files", "target": 7, "files": None}, event(9, meta("empty", 0))])
         self.assertEqual([(e["files"], e.get("data")) for e in taken()], [(None, None), ([meta("empty", 0)], None)])
+        # a drop, with a folder; no folder in a choice, none with bytes or without a path
+        folder = dict(meta("d", 0), path="d", folder=True)
+        v.input(session, 1, [dict(event(9, folder, meta("empty", 0)), dropped=True)])
+        self.assertEqual([(e["files"], e["dropped"]) for e in taken()], [([folder, meta("empty", 0)], True)])
+        for files, more in (([folder], {}), ([dict(folder, size=1)], {"dropped": True}), ([dict(folder, path="")], {"dropped": True}), ([dict(folder, folder=1)], {"dropped": True})):
+            with self.assertRaises(ValueError):
+                v.input(session, 1, [dict(event(9, *files), **more)])
         # sizes that do not add up, and what is no file
         v.file_data(session, 2, 7, one)
         for bad in ([meta("a", 2)], [meta("a", 4)], [], [{"name": "a"}], [meta("a", -1)], "files"):
@@ -7888,7 +7895,9 @@ onmessage = e => {{
         for f in (files / "a.txt", files / "b.bin", files / "docs" / "sub" / "c.txt"):
             os.utime(f, (1700000000, 1700000000))
         browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
-            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False, "security.dialog_enable_delay": 0})
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False, "security.dialog_enable_delay": 0,
+            # (the test names the dropped folder itself: Firefox knows only those of its own drops and pickers)
+            "dom.filesystem.pathcheck.disabled": True})
         browser.start_session()
         status = 'return document.getElementById("status").textContent'
         def chrome(script, *args):
@@ -7959,6 +7968,14 @@ onmessage = e => {{
             self.assertEqual(chrome("return mrtPicker.asked.length"), 0)
             browser.find_element("id", "plain").send_keys(str(files / "a.txt"))
             chosen("plain", "C:\\fakepath\\a.txt", first)
+            # a folder and a file dropped on the copy's input, as Firefox's drop sets them (DnDListener)
+            browser.execute_async_script("""const [name, folder, file, done] = arguments, input = document.getElementById(name);
+                File.createFromFileName(file).then(f => { input.mozSetDndFilesAndDirectories([new Directory(folder), f]); done(); });""",
+                script_args=("plain", str(files / "docs"), str(files / "a.txt")), sandbox="system")
+            self.until(lambda: "ENTRIES plain" in log.read_text())
+            self.assertIn('ENTRIES plain ["/docs","/docs/sub","/docs/sub/c.txt=deep","/a.txt=the first"] docs,a.txt', log.read_text())
+            self.until(lambda: shown("plain") == ["docs", "a.txt"])
+            seen = len(lines())
             # (a click too long ago opens none, as in Firefox)
             click("late")
             self.until(lambda: "LATE" in log.read_text())

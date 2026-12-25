@@ -285,6 +285,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import replay
 import heap_compress
+import kept_files
 import firefox_process_files
 HEAP_SCAN = os.environ.get("HEAP_SCAN") == "1"
 BRIDGE_MEMORY = os.environ.get("BRIDGE_MEMORY") == "1"
@@ -2599,6 +2600,8 @@ class Frames:
         self.on_switch = None
         # (the old page's navigateDone): what its pagehide and unload listeners changed
         self.on_left = None
+        # the files in the inputs of documents that were left (KeptFiles), with the HTTP viewer
+        self.kept_files = None
         # the last question to the frame runtimes for their controls' states (ask_controls): its
         # number, when it was sent, and the answers by frame id
         self.controls_ask = (0, 0.0, {})
@@ -3958,7 +3961,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "navigate", "navigateDone",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
             kind = req["op"]
@@ -3981,6 +3984,10 @@ class Frames:
             return self.window_op(rt, req)
         if req["op"] == "frameControls":
             return self.frame_controls(rt, req)
+        if req["op"] == "keptFiles":
+            if self.kept_files is None:
+                return {"err": "no document is loaded again without the HTTP viewer"}
+            return self.kept_files.handle(self.window_origin(rt, req.get("ctx")), req)
         if req["op"] == "frameOpen":
             return self.open(rt, req)
         if req["op"] == "frameClose":
@@ -4534,7 +4541,7 @@ def run(name, url, app=None):
     listener; the runtime is served through it and the listener stays when the run ends."""
     os.makedirs(OUT_DIR, exist_ok=True)
     proxy = replay.start(name, "mini")
-    m = api = viewer_service = None
+    m = api = viewer_service = frames = None
     proc = None
     if PHONE:
         m = mrt_phone.bridge(proxy)
@@ -5579,6 +5586,7 @@ def run(name, url, app=None):
 
         if frames.viewer:
             frames.navigate, frames.on_switch = navigate, switch
+            frames.kept_files = kept_files.KeptFiles(os.path.join(OUT_DIR, f"{name}-kept-files"))
 
         # ---- top-level windows (DESIGN "Top-level windows in the HTTP viewer", GAPS B188) ----
         windows = None
@@ -5669,6 +5677,7 @@ def run(name, url, app=None):
             entry_controls.clear()
             entry_states.clear()
             entry_posted.clear()
+            frames.kept_files.clear()
             # (what the page now shown and its frames are made from was used since it was asked for)
             api.forget_posted(before=page.asked_at)
             for r in list(frames.runtimes):
@@ -5805,6 +5814,8 @@ def run(name, url, app=None):
     finally:
         if viewer_service is not None:
             viewer_service.close()
+        if frames is not None and frames.kept_files is not None:
+            frames.kept_files.clear()
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()

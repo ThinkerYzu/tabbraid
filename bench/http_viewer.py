@@ -941,16 +941,20 @@ class Viewer:
 
     def _chosen_files(self, ev):
         """The "viewer-files" event for the runtime, checked against the bytes sent before it (held
-        lock): `data` is their number there. One without files is a closed picker."""
+        lock): `data` is their number there. One without files is a closed picker. `dropped` ones can have
+        folders among them: `folder`, with a path and no bytes."""
         files, target = ev.get("files"), ev.get("target")
         out = {"type": ev["type"], "target": target, "files": files, "task": ev.get("task")}
+        if ev.get("dropped"):
+            out["dropped"] = True
         if files is None:
             return out
         held = self.choices.get(ev.get("choice")) or {"data": None, "target": target, "size": 0}
         if not isinstance(files, list) or not 0 < len(files) <= MAX_CHOICE_FILES or held["target"] != target or any(
                 not isinstance(f, dict) or type(f.get("size")) is not int or f["size"] < 0
                 or type(f.get("lastModified")) not in (int, float)
-                or any(not isinstance(f.get(k), str) for k in ("name", "type", "path")) for f in files):
+                or any(not isinstance(f.get(k), str) for k in ("name", "type", "path"))
+                or ("folder" in f and (f["folder"] is not True or f["size"] or not f["path"] or not ev.get("dropped"))) for f in files):
             raise ValueError("invalid file choice")
         if sum(f["size"] for f in files) != held["size"]:
             raise ValueError("the chosen files are incomplete")

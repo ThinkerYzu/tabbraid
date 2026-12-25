@@ -14,6 +14,18 @@ const watch = (input, name) => {
       [f.name, f.size, f.type, f.webkitRelativePath, f.lastModified, ...(texts.length ? [texts[i].slice(0, 20)] : [])])));
   });
 };
+// (task ef9bb084) the entries of a drop, each folder's after it
+const $entries = async entries => {
+  const out = [], call = (o, name) => new Promise((yes, no) => o[name](yes, no));
+  for (const e of entries) {
+    out.push(e.fullPath + (e.isFile ? "=" + await (await call(e, "file")).text() : ""));
+    if (e.isDirectory) out.push(...await $entries(await call(e.createReader(), "readEntries")));
+  }
+  return out;
+};
+document.getElementById("plain").addEventListener("change", async e => {
+  if (e.target.webkitEntries.some(entry => entry.isDirectory)) console.log("ENTRIES plain", JSON.stringify(await $entries(e.target.webkitEntries)), [...e.target.files].map(f => f.name).join());
+});
 const $ = id => document.getElementById(id);
 watch($("plain"), "plain");
 watch($("folder"), "folder");

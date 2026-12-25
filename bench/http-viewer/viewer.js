@@ -95,15 +95,43 @@ function showPicker() { try { picker.input.showPicker(); } catch (e) {} }
 chooseFiles.onclick = () => { if (picker) showPicker(); };
 // Send files to the runtime for `target`, a "pick" op's id or an input of the copy: their bytes in
 // pieces, each within the service's request limit, then the event that names them. null: none chosen.
-function giveFiles(target, files) {
+// `entries`: the FileSystemEntry objects of what was dropped, [] when the browser has none; null for a choice
+function giveFiles(target, files, entries = null) {
   const current = session;
-  sendingFiles = sendingFiles.then(() => sendFiles(current, target, files)).catch(e => failed(e, current));
+  sendingFiles = sendingFiles.then(() => sendFiles(current, target, files, entries)).catch(e => failed(e, current));
 }
-async function sendFiles(current, target, files) {
+// The files and folders in dropped `entries`, each folder before what is in it, as [{file or null, name,
+// path}]; `path` is "" for a dropped file. Stops once there are more than a choice may have.
+async function readDropped(entries, out = []) {
+  for (const entry of entries) {
+    if (out.length > MAX_CHOICE_FILES) break;
+    const path = entry.fullPath.slice(1);
+    if (entry.isFile) {
+      out.push({file: await new Promise((resolve, reject) => entry.file(resolve, reject)), name: entry.name, path: path.includes("/") ? path : ""});
+      continue;
+    }
+    out.push({file: null, name: entry.name, path});
+    const reader = entry.createReader();
+    // (some browsers give a part at a time, and end with none)
+    for (let more; (more = await new Promise((resolve, reject) => reader.readEntries(resolve, reject))).length;) await readDropped(more, out);
+  }
+  return out;
+}
+async function sendFiles(current, target, files, entries) {
   if (!current || session !== current) return;
   const say = text => { notice = text; connectedStatus(); };
   const choice = ++choices;
   let list = files && files.map(f => ({name: f.name, type: f.type, lastModified: f.lastModified, path: f.webkitRelativePath, size: f.size}));
+  if (entries?.length) {
+    try {
+      const items = await readDropped(entries);
+      list = items.map(({file: f, name, path}) => f ? {name, type: f.type, lastModified: f.lastModified, path, size: f.size}
+        : {name, type: "", lastModified: 0, path, size: 0, folder: true});
+      files = items.map(item => item.file ?? new File([], item.name));
+    } catch (e) { files = list = null; }
+    if (session !== current) return;
+    if (!files) say("a file could not be read, so none was given to the page");
+  }
   const total = files ? files.reduce((n, f) => n + f.size, 0) : 0;
   if (files && (total > MAX_CHOICE_BYTES || files.length > MAX_CHOICE_FILES || JSON.stringify(list).length > FILE_CHUNK)) {
     say(`the files were not given to the page: the limit is ${MAX_CHOICE_BYTES / 1048576} MB and ${MAX_CHOICE_FILES} files at a time`);
@@ -122,7 +150,7 @@ async function sendFiles(current, target, files) {
     }
     say(list ? "" : "a file could not be read, so none was given to the page");
   }
-  chosenFiles.push({type: "viewer-files", target, choice, files: list, task: ++task});
+  chosenFiles.push({type: "viewer-files", target, choice, files: list, ...(entries && list ? {dropped: true} : {}), task: ++task});
   sendChosenFiles();
 }
 const base64Of = blob => new Promise((resolve, reject) => {
@@ -1104,7 +1132,7 @@ function capture(e) {
   const fileInput = path[0].localName === "input" && path[0].type === "file";
   if (fileInput && e.type === "click") e.preventDefault();
   if (fileInput && ["input", "change"].includes(e.type)) {
-    if (e.type === "input") giveFiles(target, [...path[0].files]);
+    if (e.type === "input") giveFiles(target, [...path[0].files], [...path[0].webkitEntries ?? []]);
     return;
   }
   if (inputPending && ["keydown", "keypress", "beforeinput"].includes(e.type)) e.preventDefault();
