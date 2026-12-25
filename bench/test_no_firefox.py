@@ -83,7 +83,7 @@ gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
 console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, gl.COMPILE_STATUS), gl.getParameter(gl.VERSION), gl.getError()]));
 </script>''')
         # Serve the established storage/crypto cases alongside the network fixture.
-        for name in ("storage", "crypto", "websocket", "images", "images-api", "permissions-storage", "media-types", "idb", "idb-native", "idb-release", "fetch-bytes", "document-input", "frame-transfers", "secondary-sheets", "rule-style", "idle-deadline", "link-preload", "stylesheet-list", "worker-timer-dispatch"):
+        for name in ("storage", "crypto", "websocket", "images", "images-api", "permissions-storage", "media-types", "idb", "idb-native", "idb-queue", "idb-release", "fetch-bytes", "document-input", "frame-transfers", "secondary-sheets", "rule-style", "idle-deadline", "link-preload", "stylesheet-list", "worker-timer-dispatch"):
             cls.root.joinpath(name + ".html").write_bytes((HERE / "bridge-cases" / (name + ".html")).read_bytes())
         for name in ("stylesheet-list.css", "link-preload.css", "link-preload.js", "images-a.png", "images-b.png", "images-bad.png",
                      "images-api.png", "images-api.jpg", "images-api.gif", "images-api.webp",
@@ -449,7 +449,7 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         self.assertGreater(data["api_process"]["calls"]["mediaType"], 0)
 
     def test_indexeddb(self):
-        for case in ("idb", "idb-native"):
+        for case in ("idb", "idb-native", "idb-queue"):
             with self.subTest(case=case):
                 result, data = self.run_page(case)
                 self.assert_standalone(result, data)
@@ -465,7 +465,7 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
         their order, aborts, cursors, indexes, structured clones, the errors, versionchange and
         blocked between connections, and a worker's connection beside the page's. On the direct
         route no IndexedDB call reaches the launcher's pipe."""
-        for case in ("idb", "idb-native"):
+        for case in ("idb", "idb-native", "idb-queue"):
             logs = {}
             for route, overrides in (("driver", {}), ("direct", {"MRT_DIRECT_FETCH": "1"})):
                 with self.subTest(case=case, route=route):

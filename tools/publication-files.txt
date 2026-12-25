@@ -75,6 +75,7 @@ bench/bridge-cases/hit-test-child.html
 bench/bridge-cases/hit-test.html
 bench/bridge-cases/idb-native-worker.js
 bench/bridge-cases/idb-native.html
+bench/bridge-cases/idb-queue.html
 bench/bridge-cases/idb-profile-seed.html
 bench/bridge-cases/idb-profile.html
 bench/bridge-cases/idb.html
@@ -1750,6 +1751,7 @@ bench/bridge-cases/frame-transfers.case.json
 bench/bridge-cases/hit-test.case.json
 bench/bridge-cases/html-or-foreign.case.json
 bench/bridge-cases/idb-profile.case.json
+bench/bridge-cases/idb-queue.case.json
 bench/bridge-cases/idb.case.json
 bench/bridge-cases/image-input.case.json
 bench/bridge-cases/image-layout.case.json

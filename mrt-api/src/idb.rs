@@ -128,9 +128,11 @@ struct Cursor {
     key: Key,
     primary: Key,
 }
-struct Pending {
-    req: Value,
-    result: Option<Value>,
+/// The answer to a queued request or commit, until its client's next call takes it.
+struct Answer {
+    client: String,
+    id: u64,
+    value: Value,
 }
 pub struct State {
     next: u64,
@@ -138,7 +140,10 @@ pub struct State {
     txs: BTreeMap<u64, Tx>,
     opens: BTreeMap<u64, Opening>,
     cursors: BTreeMap<u64, Cursor>,
-    pending: BTreeMap<u64, Pending>,
+    /// Requests and commits whose transaction waits for an earlier one.
+    pending: BTreeMap<u64, Value>,
+    /// Their answers, in the order they ran.
+    answers: Vec<Answer>,
     events: Vec<Value>,
 }
 impl Default for State {
@@ -150,6 +155,7 @@ impl Default for State {
             opens: BTreeMap::new(),
             cursors: BTreeMap::new(),
             pending: BTreeMap::new(),
+            answers: vec![],
             events: vec![],
         }
     }
@@ -421,36 +427,46 @@ impl State {
             self.dbs.get_mut(id).unwrap().closed = true;
         }
         let owned = txs.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
-        self.pending.retain(|_, p| !owned.contains(&number(&p.req, "tx")));
+        self.pending.retain(|_, req| !owned.contains(&number(req, "tx")));
+        self.answers.retain(|a| a.client != client);
         self.opens.retain(|_, o| o.client != client);
         self.events.retain(|e| text(e, "client") != client);
         Ok(json!({"connections":dbs.len(),"aborted":aborted}))
     }
     fn enqueue(&mut self, req: Value) -> Value {
         let id = self.id();
-        self.pending.insert(id, Pending { req, result: None });
+        self.pending.insert(id, req);
         json!({"pending":id})
     }
+    /// Runs every queued request and commit whose transaction can go on. A commit can let a request
+    /// queued before it run, so it goes over the queue again until nothing more runs.
     fn pump(&mut self, store: &Store, origin: &str) {
-        let ids = self.pending.keys().copied().collect::<Vec<_>>();
-        for id in ids {
-            let p = &self.pending[&id];
-            if p.result.is_some() {
-                continue;
+        loop {
+            let mut ran = false;
+            for id in self.pending.keys().copied().collect::<Vec<_>>() {
+                if !self.ready(number(&self.pending[&id], "tx")) {
+                    continue;
+                }
+                let req = self.pending.remove(&id).unwrap();
+                let result = match text(&req, "call") {
+                    "commit" => self.finish(number(&req, "tx"), false, store, origin),
+                    _ => self.execute(&req, store, origin),
+                };
+                self.answers.push(Answer {
+                    client: text(&req, "client").into(),
+                    id,
+                    value: result.unwrap_or_else(|e| json!({"throw":e.value()})),
+                });
+                ran = true;
             }
-            let req = p.req.clone();
-            let tx = number(&req, "tx");
-            if !self.ready(tx) {
-                continue;
+            if !ran {
+                return;
             }
-            let result = match text(&req, "call") {
-                "commit" => self.finish(tx, false, store, origin),
-                _ => self.execute(&req, store, origin),
-            };
-            self.pending.get_mut(&id).unwrap().result =
-                Some(result.unwrap_or_else(|e| json!({"throw":e.value()})));
         }
     }
+    /// Answers one call. Every reply also brings what its client waits for: the `versionchange`
+    /// events of its databases (`events`) and the answers to its queued requests (`answers`), so
+    /// that a client with many waiting transactions need not ask for each (B552).
     pub fn handle(&mut self, req: &Value, store: &Store) -> std::result::Result<Value, String> {
         let origin = text(req, "origin");
         let valid = url::Url::parse(origin).is_ok_and(|u| {
@@ -482,12 +498,17 @@ impl State {
                 true
             }
         });
+        let answers = self
+            .answers
+            .extract_if(.., |a| a.client == client)
+            .map(|a| json!({"id":a.id,"value":a.value}))
+            .collect::<Vec<_>>();
         Ok(match result {
             Ok(value) => {
                 let pending = value.get("pending").is_some() || value["state"]["kind"] == "pending";
-                json!({"value":value,"events":events,"ms":if pending{200}else{1},"native":true})
+                json!({"value":value,"events":events,"answers":answers,"ms":if pending{200}else{1},"native":true})
             }
-            Err(e) => json!({"throw":e.value(),"events":events,"ms":1,"native":true}),
+            Err(e) => json!({"throw":e.value(),"events":events,"answers":answers,"ms":1,"native":true}),
         })
     }
     fn run(&mut self, r: &Value, store: &Store, origin: &str) -> Result<Value> {
@@ -707,20 +728,6 @@ impl State {
                 }
             }
             "abort" => self.finish(number(r, "tx"), true, store, origin),
-            "result" => {
-                self.pump(store, origin);
-                let id = number(r, "id");
-                let p = self
-                    .pending
-                    .get_mut(&id)
-                    .ok_or_else(|| Error::named("InvalidStateError"))?;
-                if let Some(result) = p.result.take() {
-                    self.pending.remove(&id);
-                    Ok(result)
-                } else {
-                    Ok(json!({"pending":id}))
-                }
-            }
             _ => Err(Error::new(
                 "UnknownError",
                 format!("IndexedDB: unknown call {}", text(r, "call")),

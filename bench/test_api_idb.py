@@ -59,6 +59,7 @@ class IndexedDB(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='mrt-idb-')
         self.root = Path(self.tmp.name)
+        self.answers = {}   # by client: the answers to queued requests that replies brought, by id
         self.start()
 
     def start(self):
@@ -84,6 +85,8 @@ class IndexedDB(unittest.TestCase):
         self.assertTrue(line, self.proc.stderr.read() if self.proc.poll() is not None else 'API ended')
         reply=json.loads(line)
         self.assertNotIn('err',reply,reply)
+        for answer in reply['ok'].get('answers', ()):
+            self.answers.setdefault(req.get('client', ''), {})[answer['id']] = answer['value']
         return reply['ok']
 
     def call(self, call, **extra):
@@ -135,10 +138,10 @@ class IndexedDB(unittest.TestCase):
         db=self.open();first=self.tx(db);second=self.tx(db)
         self.request(first,'put',('one',1))
         pending=self.request(second,'get',(1,))['pending']
-        self.assertEqual(self.call('result',id=pending),{'pending':pending})
+        self.assertEqual(self.answers,{})
         other=self.tx(db,stores=('b',));self.request(other,'put',('other',1),store='b');self.call('commit',tx=other)
         self.call('commit',tx=first)
-        self.assertEqual(self.call('result',id=pending)['result'],'one')
+        self.assertEqual(self.answers[''].pop(pending)['result'],'one')
         self.call('commit',tx=second)
         tx=self.tx(db,'readonly',('a','b'))
         self.assertEqual(self.request(tx,'get',(1,),store='b')['result'],'other')
@@ -146,8 +149,35 @@ class IndexedDB(unittest.TestCase):
         reader=self.tx(db,'readonly');writer=self.tx(db)
         pending=self.request(writer,'put',('two',2))['pending']
         self.call('commit',tx=reader)
-        self.assertEqual(self.call('result',id=pending)['result'],2.0)
+        self.assertEqual(self.answers[''].pop(pending)['result'],2.0)
         self.call('commit',tx=writer)
+        self.assertEqual(self.answers,{'':{}})
+
+    def test_answers_come_with_any_call_of_their_client(self):
+        # (B552) each answer once, to the client that asked, in the order the requests ran
+        page=self.open(client='page');worker=self.open(client='worker')
+        def tx(db,client): return self.call('transaction',db=db,stores=['a'],mode='readwrite',client=client)['tx']
+        def put(t,client,key): return self.call('request',tx=t,store='a',method='put',args=[{'v':key},{'v':key}],client=client)
+        first=tx(page,'page');second=tx(worker,'worker');third=tx(page,'page')
+        self.assertNotIn('pending',put(first,'page',1))
+        late=put(third,'page',3)['pending']           # asked before the second transaction's
+        w=[put(second,'worker',k)['pending'] for k in (21,22)]
+        done=self.call('commit',tx=second,client='worker')['pending']
+        self.assertEqual(self.answers,{})
+        # the commit lets the whole second transaction run, and the third after it
+        reply=self.reply('commit',tx=first,client='page')
+        self.assertEqual([a['id'] for a in reply['answers']],[late])
+        reply=self.reply('poll',client='worker')
+        self.assertEqual([(a['id'],a['value'].get('result'),a['value'].get('complete')) for a in reply['answers']],
+                         [(w[0],21,None),(w[1],22,None),(done,None,True)])
+        for client in ('page','worker'):
+            self.assertEqual(self.reply('poll',client=client)['answers'],[])
+        # a window that went away gets none, and leaves none behind
+        self.call('commit',tx=third,client='page')
+        first=tx(page,'page');second=tx(worker,'worker');put(first,'page',4);put(second,'worker',5)
+        self.call('release',client='worker')
+        self.call('commit',tx=first,client='page')
+        self.assertEqual(self.reply('poll',client='worker')['answers'],[])
 
     def test_versionchange_blocking_and_upgrade_rollback(self):
         db=self.open();other=self.open()

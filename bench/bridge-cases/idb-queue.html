@@ -1,0 +1,65 @@
+<!doctype html><meta charset="utf-8"><title>Queued IndexedDB transactions</title>
+<script>
+// Transactions that wait for each other on one store (B552): all finish, in order, and a waiting
+// one's results come after the complete event of the one it waited for.
+window.__log = [];
+const L = (...a) => __log.push(a.map(x => JSON.stringify(x)).join(" "));
+const P = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+const end = tx => new Promise(r => { tx.oncomplete = () => r("complete"); tx.onabort = () => r("abort"); });
+(async () => {
+  const name = "mrt-queue-test";
+  await P(indexedDB.deleteDatabase(name));
+  const o = indexedDB.open(name, 1);
+  o.onupgradeneeded = () => { o.result.createObjectStore("s"); o.result.createObjectStore("t"); };
+  const db = await P(o);
+  {
+    const order = [], ends = [];
+    for (let i = 0; i < 4; i++) {
+      const tx = db.transaction("s", "readwrite"), s = tx.objectStore("s");
+      s.put(i, "k").onsuccess = () => {
+        order.push("put" + i);
+        s.get("k").onsuccess = e => order.push("nested" + e.target.result);
+      };
+      s.get("k").onsuccess = e => order.push("get" + e.target.result);
+      ends.push(new Promise(r => { tx.oncomplete = () => { order.push("complete" + i); r(); }; }));
+    }
+    await Promise.all(ends);
+    L("order", order.join(" "));
+  }
+  {
+    // a waiting transaction with no request, and a reader behind it
+    const order = [], first = db.transaction("s", "readwrite");
+    first.objectStore("s").put("last", "k");
+    const empty = db.transaction("s", "readwrite"), reader = db.transaction("s");
+    reader.objectStore("s").get("k").onsuccess = e => order.push("read " + e.target.result);
+    const done = [first, empty, reader].map((tx, i) => new Promise(r => { tx.oncomplete = () => { order.push("complete" + i); r(); }; }));
+    await Promise.all(done);
+    L("empty", order.join(" "));
+  }
+  {
+    // the one ahead aborts
+    const first = db.transaction("s", "readwrite"), d1 = end(first);
+    first.objectStore("s").put("aborted", "k").onsuccess = () => first.abort();
+    const second = db.transaction("s", "readwrite"), d2 = end(second);
+    const read = P(second.objectStore("s").get("k"));
+    L("after abort", await d1, await read, await d2);
+  }
+  {
+    // many, and the database closed while they wait
+    const ends = [];
+    for (let i = 0; i < 60; i++) {
+      const tx = db.transaction("t", "readwrite");
+      tx.objectStore("t").put(i, i);
+      ends.push(end(tx));
+    }
+    db.close();
+    const all = await Promise.all(ends);
+    L("many", all.length, all.every(x => x === "complete"));
+    const again = await P(indexedDB.open(name));
+    L("count", await P(again.transaction("t").objectStore("t").count()));
+    again.close();
+  }
+  await P(indexedDB.deleteDatabase(name));
+  L("done");
+})().catch(e => L("uncaught", e.name, e.message));
+</script>

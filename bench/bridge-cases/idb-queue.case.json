@@ -1,0 +1,4 @@
+{
+  "about": "IndexedDB transactions that wait for each other on one store, in the native store (B552): the order of results and complete events, one with no request, one behind an abort, and 60 with the database closed meanwhile",
+  "env": {"API_PROCESS": "all"}
+}

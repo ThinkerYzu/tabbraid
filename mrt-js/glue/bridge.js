@@ -13250,6 +13250,35 @@
   const idbAwaited = new Set();
   const idbLostPending = new Set();
   let idbReopen = false;
+  // The native store sends the answer to a queued request or commit with its reply to any later call
+  // of this window (idb.rs handle), so nothing asks for one: `idbWaiters` has what waits for an
+  // answer, by its id, and `idbAnswers` the answers that came before anything waited.
+  const idbWaiters = new Map(), idbAnswers = new Map();
+  function idbAwait(id, then) {
+    if (idbLostPending.has(id)) return then({ error: LOST_ANSWER, aborted: LOST_ANSWER });
+    if (idbAnswers.has(id)) {
+      const value = idbAnswers.get(id);
+      idbAnswers.delete(id);
+      return then(value);
+    }
+    idbWaiters.set(id, then);
+    pollNativeIdbLater();
+  }
+  function idbSettle(id, value) {
+    const then = idbWaiters.get(id);
+    if (!then) return idbAnswers.set(id, value);
+    idbWaiters.delete(id);
+    then(value);
+  }
+  // Each answer in a task of its own, behind the tasks the same reply makes due then: a transaction's
+  // `complete` comes before the results of the transaction that waited for it.
+  function idbAnswered(answers, ms) {
+    for (const { id, value } of answers) {
+      restoreKeys(value);
+      idbAwaited.delete(id);
+      global.__mrt.queueAt(idbTask(() => queueTask(idbTask(() => idbSettle(id, value)))), clockNow() + ms);
+    }
+  }
   global.__mrt.checkpointDatabases = () => {
     requireCheckpointServices();
     if (idbLiveTx.size || idbAwaited.size || idbCleanup.length) return null;
@@ -13283,7 +13312,10 @@
   const LOST_ANSWER = { name: "AbortError", message: "A request was aborted, for example through a call to IDBTransaction.abort." };
   bridgeLostHooks.push(() => {
     const live = [...idbLiveTx];
-    for (const id of idbAwaited) idbLostPending.add(id);
+    for (const id of idbAwaited) {
+      idbLostPending.add(id);
+      if (idbWaiters.has(id)) queueTask(idbTask(() => idbSettle(id, { error: LOST_ANSWER, aborted: LOST_ANSWER })));
+    }
     idbAwaited.clear();
     for (const tx of live) idbLostTx.add(tx._id);
     if (live.length) calls["idb-lost-transactions"] = (calls["idb-lost-transactions"] || 0) + live.length;
@@ -13319,15 +13351,18 @@
     try { bridge("idb", { call: "release" }); } catch (e) {}
   };
   // Native connections in another window/worker need versionchange delivery
-  // even while their owner makes no requests. Firefox's bridge has its own path.
+  // even while their owner makes no requests, and so do answers that wait for another
+  // window's transaction. Firefox's bridge has its own path.
   function pollNativeIdb() {
     idbPollQueued = false;
-    if (!idbNative || !idbDatabases.size) return;
+    if (!idbNative || !(idbDatabases.size || idbWaiters.size)) return;
     try { idb("poll", {}); } catch (e) {}
-    if (idbDatabases.size && !idbPollQueued) {
-      idbPollQueued = true;
-      global.__mrt.queueAt(pollNativeIdb, clockNow() + 100);
-    }
+    if (idbDatabases.size || idbWaiters.size) pollNativeIdbLater();
+  }
+  function pollNativeIdbLater() {
+    if (idbPollQueued) return;
+    idbPollQueued = true;
+    global.__mrt.queueAt(pollNativeIdb, clockNow() + 100);
   }
   function idb(call, args) {
     if (call === "result" && idbLostPending.has(args.id)) return { error: LOST_ANSWER, aborted: LOST_ANSWER };
@@ -13343,10 +13378,7 @@
     const reply = bridge("idb", { call, ...args });
     if (reply.native) {
       idbNative = true;
-      if (call !== "poll" && !idbPollQueued) {
-        idbPollQueued = true;
-        global.__mrt.queueAt(pollNativeIdb, clockNow() + 100);
-      }
+      if (call !== "poll") pollNativeIdbLater();
     }
     const v = reply.value;
     if (idbNative) restoreKeys(v);
@@ -13360,6 +13392,7 @@
     if (global.__mrt.idbTrace && idbNative) console.log("idb", call);
     else if (global.__mrt.idbTrace) console.log("idb", jsonStringify(objectAssign({ call }, args)).slice(0, 300), "->", jsonStringify(reply).slice(0, 300));
     if (reply.events && reply.events.length) firefoxEvents(reply.events);
+    if (reply.answers && reply.answers.length) idbAnswered(reply.answers, reply.ms);
     const t = reply.throw || (reply.value && reply.value.throw);
     if (t) throw idbException(t);
     return reply.value;
@@ -13466,6 +13499,7 @@
       this._error = null;
       this._onFinish = null;
       this._responses = [];
+      this._heldDeliveries = 0;
       // IDBDatabase::RegisterTransaction, and the pending list cleaned up after this task
       // (nsContentUtils::AddPendingIDBTransaction; IDBTransaction::Run)
       db._transactions.add(this);
@@ -13514,21 +13548,26 @@
     }
     // The oldest response not delivered yet: Firefox answers a transaction's requests in order. One it
     // has not answered (the transaction waits for an earlier one on the same stores, which may finish
-    // only after another of this page's tasks) is asked for again behind the tasks queued meanwhile;
-    // the transaction's other deliveries wait behind it.
+    // only after another of this page's tasks) is waited for (_whenAnswered); the transaction's other
+    // deliveries (`_heldDeliveries`) wait behind it.
     _deliverNext() {
       const next = this._responses[0];
       if (!next) return;
-      if (next.waiting) return idbRetry(() => this._deliverNext());
+      if (next.waiting) return void this._heldDeliveries++;
       next.waiting = true;
       this._whenAnswered(next.reply, reply => {
         this._responses.shift();
+        if (this._heldDeliveries) {
+          this._heldDeliveries--;
+          queueTask(idbTask(() => this._deliverNext()));
+        }
         // a check Firefox could make only once the transaction started: reported as the request's error
         this._deliver(next.request, reply.throw ? { error: reply.throw } : reply, next.apply);
       });
     }
     _whenAnswered(reply, then, polls = 0) {
       if (reply.pending !== undefined) {
+        if (idbNative) return idbAwait(reply.pending, then);
         const r = idb("result", { id: reply.pending });
         if (r.pending !== undefined) {
           if (polls < 300) return idbRetry(() => this._whenAnswered(reply, then, polls + 1));
@@ -13821,7 +13860,7 @@
     get objectStoreNames() { return stringList(this._stores); }
     transaction(storeNames, mode, options) {
       if (arguments.length < 1) throw new TypeError("IDBDatabase.transaction: At least 1 argument required, but only 0 passed");
-      if (this._closed) throw new DOMException(IDB_MSG.InvalidStateError, "InvalidStateError");
+      if (this._closed) throw new DOMException("IDBDatabase.transaction: Can't start a transaction on a closed database", "InvalidStateError");
       const stores = typeof storeNames === "string" ? [storeNames] : arrayFrom(storeNames, String);
       const args = { db: this._id, stores, mode: mode === undefined ? "readonly" : String(mode) };
       if (options && typeof options === "object" && options.durability !== undefined) args.durability = String(options.durability);
