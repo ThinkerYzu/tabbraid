@@ -673,6 +673,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_moz_available(self):
+        """Task b562b6c0 (B592): the boxes of a <marquee> and of what a page gives -moz-available, as in Firefox 162
+        (moz-available.firefox.json, the log of compare_bridge.py moz-available)."""
+        name = "moz-available.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("moz-available")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "moz-available.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/moz-available.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_cell_nowrap_quirks(self):
         """Task 4144a7b4 (B591): nowrap on a cell with a width, in quirks mode, as in Firefox 162
         (cell-nowrap-quirks.firefox.json, the log of compare_bridge.py cell-nowrap-quirks)."""

@@ -162,7 +162,6 @@ pub enum GenericSize<LengthPercent> {
     MinContent,
     #[animation(error)]
     FitContent,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     MozAvailable,
     #[animation(error)]
@@ -191,9 +190,7 @@ where
         if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) {
             f(&["anchor-size"]);
         }
-        if cfg!(feature = "gecko") {
-            f(&["-moz-available"]);
-        }
+        f(&["-moz-available"]);
         if crate::pref!("layout.css.stretch-size-keyword.enabled") {
             f(&["stretch"]);
         }
@@ -246,7 +243,6 @@ pub enum GenericMaxSize<LengthPercent> {
     MinContent,
     #[animation(error)]
     FitContent,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     MozAvailable,
     #[animation(error)]
@@ -273,9 +269,7 @@ where
             "min-content",
             "anchor-size",
         ]);
-        if cfg!(feature = "gecko") {
-            f(&["-moz-available"]);
-        }
+        f(&["-moz-available"]);
         if crate::pref!("layout.css.stretch-size-keyword.enabled") {
             f(&["stretch"]);
         }

@@ -10,7 +10,6 @@
 // Differences that follow from using the Rust types:
 //  - `StyleSize` is `GenericSize<NonNegativeLengthPercentage>`; Gecko's cbindgen output flattens
 //    the `NonNegative` wrapper away, so `AsLengthPercentage()` unwraps it here.
-//  - `-moz-available` does not exist in the servo configuration (`IsMozAvailable()` is false).
 //  - Gecko's `AnchorResolvedSize` (a reference-like wrapper that has resolved anchor functions) is
 //    the plain Rust value here: anchor positioning is not supported, so there is nothing to resolve.
 use crate::*;
@@ -167,9 +166,7 @@ pub trait StyleSizeLike {
     fn IsFitContent(&self) -> bool;
     fn IsStretch(&self) -> bool;
     fn IsWebkitFillAvailable(&self) -> bool;
-    fn IsMozAvailable(&self) -> bool {
-        false
-    }
+    fn IsMozAvailable(&self) -> bool;
     // The keyword that is the initial value: 'auto' for StyleSize, 'none' for StyleMaxSize.
     fn BehavesLikeInitialKeyword(&self) -> bool;
 
@@ -245,6 +242,9 @@ impl StyleSizeLike for StyleSize {
     fn IsWebkitFillAvailable(&self) -> bool {
         matches!(self, GenericSize::WebkitFillAvailable)
     }
+    fn IsMozAvailable(&self) -> bool {
+        matches!(self, GenericSize::MozAvailable)
+    }
     fn BehavesLikeInitialKeyword(&self) -> bool {
         matches!(self, GenericSize::Auto)
     }
@@ -283,6 +283,9 @@ impl StyleSizeLike for StyleMaxSize {
     }
     fn IsWebkitFillAvailable(&self) -> bool {
         matches!(self, GenericMaxSize::WebkitFillAvailable)
+    }
+    fn IsMozAvailable(&self) -> bool {
+        matches!(self, GenericMaxSize::MozAvailable)
     }
     fn BehavesLikeInitialKeyword(&self) -> bool {
         matches!(self, GenericMaxSize::None)

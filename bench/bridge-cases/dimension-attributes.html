@@ -2,8 +2,7 @@
 <meta charset="utf-8">
 <title>The width and height attributes, align on hr, caption and table, and size, color and noshade on hr (GAPS B563, B591)</title>
 <!-- Computed values are read in a container that is not displayed, so that they are the mapped ones and not
-     the sizes of the boxes. The width of a <marquee> without one, -moz-available, is read as auto: the
-     runtime's Stylo does not have that keyword. -->
+     the sizes of the boxes. -->
 <style>body { margin: 0; width: 400px; font: 20px/40px monospace } #css * { width: 11px; height: 12px } #css hr { margin: 3px } #css caption { caption-side: top }</style>
 <div id="hidden" style="display: none"></div>
 <div id="root"></div>
@@ -11,7 +10,7 @@
 const L = window.__log = [], root = document.getElementById("root"), hidden = document.getElementById("hidden");
 const r = v => Math.round(v * 2) / 2;
 const make = (tag, attrs = {}, ns) => { const e = ns ? document.createElementNS(ns, tag) : document.createElement(tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
-const size = e => { const s = getComputedStyle(e); return `${s.width} ${s.height}`.replace("-moz-available", "auto"); };
+const size = e => { const s = getComputedStyle(e); return `${s.width} ${s.height}`; };
 const VALUES = ["200", "007", "   00523   ", "\t\n5", "200.25", "200.", "200in", "200px", "200 %", "200abc", "200%", "200%abc", "20.5%", "200.%", "20.25e2", "1.2.3", "0.5", "0", "0.0", "0%", "0px",
   "-0", "-200", "-200%", "+200", "+-200", ".", ".5", ".5%", "", " ", "abc", "100000", "2147483648", "\u00a05"];
 const TAGS = ["table", "td", "th", "tr", "thead", "tbody", "tfoot", "col", "colgroup", "caption", "hr", "img", "iframe", "embed", "object", "video", "marquee", "audio", "div", "p", "pre", "button", "textarea", "li"];

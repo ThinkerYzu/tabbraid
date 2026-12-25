@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>The -moz-available size keyword, and a marquee's width (GAPS B592)</title>
+<style>body { margin: 0; width: 400px; font: 20px/40px monospace } .a { width: -moz-available } .b { display: inline-block; padding: 0 5px; margin: 0 7px }</style>
+<div id="hidden" style="display: none"></div>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root"), hidden = document.getElementById("hidden");
+const r = v => Math.round(v * 2) / 2;
+// The boxes of what has the class t in the markup, relative to the root.
+const boxes = (name, html) => {
+  root.innerHTML = html; const p = root.getBoundingClientRect();
+  L.push(`${name}: ${[...root.querySelectorAll(".t")].map(e => { const b = e.getBoundingClientRect(); return `${r(b.left - p.left)},${r(b.top - p.top)} ${r(b.width)}x${r(b.height)} (${getComputedStyle(e).width})`; }).join("; ")}`);
+};
+
+// a marquee
+const m = (attrs = "") => `<marquee class=t scrollamount=0 ${attrs}>ab</marquee>`;
+boxes("marquee", m());
+boxes("marquee between text", `x${m()}y`);
+boxes("marquee in 150px", `<div style="width: 150px; padding: 0 10px">${m()}</div>`);
+boxes("marquee with margins", m("hspace=20"));
+boxes("marquee with a border", m(`style="border: 3px solid; padding: 0 4px"`));
+boxes("marquee width=100", m("width=100"));
+boxes("marquee width=50%", m("width='50%'"));
+boxes("marquee width: auto", m(`style="width: auto"`));
+boxes("marquee max-width", m(`style="max-width: 120px"`));
+boxes("marquee up", m("direction=up"));
+boxes("marquee in a float", `<div class=t style="float: left">${m()}</div>`);
+boxes("marquee in a flex row", `<div style="display: flex"><span class=t>abc</span>${m()}</div>`);
+boxes("marquee in a grid", `<div style="display: grid; grid-template-columns: 100px 1fr">${m()}${m()}</div>`);
+boxes("marquee in a cell", `<table cellspacing=0 cellpadding=0 width=300><tr><td class=t width=100>${m()}<td class=t>b</table>`);
+
+// a page's own
+const a = (style, cls = "t") => `<div class="${cls}" style="${style}">ab</div>`;
+for (const p of ["width", "min-width", "max-width", "height", "min-height", "max-height", "inline-size", "block-size"]) {
+  const v = `${p}: -moz-available`;
+  boxes(`block ${p}`, a(v)); boxes(`inline-block ${p}`, a(v, "t b")); boxes(`float ${p}`, a(`float: left; ${v}`));
+  boxes(`${p} over 60px`, `<div style="height: 90px">${a(`width: 60px; height: 30px; ${v}`)}</div>`);
+  boxes(`absolute ${p}`, `<div style="position: relative; width: 200px; height: 90px">${a(`position: absolute; left: 10px; top: 5px; ${v}`)}</div>`);
+  boxes(`flex item ${p}`, `<div style="display: flex; height: 90px">${a(v)}${a("")}</div>`);
+  boxes(`column flex item ${p}`, `<div style="display: flex; flex-direction: column; align-items: start; height: 150px">${a(v)}${a("")}</div>`);
+  boxes(`grid item ${p}`, `<div style="display: grid; grid-template: 90px / 100px 200px; justify-items: start; align-items: start">${a(v)}${a(v)}</div>`);
+  boxes(`cell ${p}`, `<table cellspacing=0 cellpadding=0><tr><td class=t style="${v}">ab<td class=t>abcd</table>`);
+  boxes(`table ${p}`, `<table class=t cellspacing=0 cellpadding=0 style="${v}"><tr><td>ab</table>`);
+}
+boxes("flex-basis", `<div style="display: flex">${a("flex-basis: -moz-available")}${a("")}</div>`);
+boxes("beside a float", `<div style="float: left; width: 100px; height: 30px"></div>${a("overflow: hidden; width: -moz-available")}`);
+boxes("in a shrink-to-fit box", `<div class=t style="float: left"><div class="t a">ab</div>abcd</div>`);
+boxes("auto margins", a("width: -moz-available; max-width: 100px; margin: 0 auto"));
+boxes("border-box", a("box-sizing: border-box; width: -moz-available; padding: 0 10px; margin: 0 15px"));
+
+// CSSOM
+for (const p of ["width", "min-width", "max-width", "height", "min-height", "max-height", "inline-size", "min-inline-size", "max-block-size", "flex-basis", "flex", "margin-left", "left", "column-width", "grid-template-columns", "contain-intrinsic-width"]) {
+  const e = document.createElement("div"); e.style.setProperty(p, "-MOZ-Available"); hidden.append(e);
+  L.push(`${p}: supports ${CSS.supports(p, "-moz-available")}, style ${JSON.stringify(e.style.cssText)}, computed ${getComputedStyle(e).getPropertyValue(p)}`);
+}
+{ const e = document.createElement("div"); e.style.cssText = "width: 10px; width: -moz-available; width: -webkit-nonsense"; L.push(`fallback: ${e.style.cssText}`); }
+for (const attrs of ["", "direction=up", "width=30", "style='width: auto'"]) { hidden.innerHTML = m(attrs); const s = getComputedStyle(hidden.firstChild); L.push(`hidden marquee ${attrs}: ${s.width} ${s.height}`); }
+
+// changes by script
+{ root.innerHTML = `<div style="width: 300px">${a("display: inline-block")}</div>`; const e = root.querySelector(".t"), got = [], say = () => got.push(r(e.getBoundingClientRect().width));
+  say(); e.style.width = "-moz-available"; say(); e.parentNode.style.width = "250px"; say(); e.style.width = "min-content"; say(); e.style.maxWidth = "-moz-available"; e.style.width = "900px"; say(); L.push(`changes: ${got}`); }
+
+// an image, once it has its size: a small one, and one wider than its container
+(async () => {
+  for (const [w, h] of [[40, 20], [800, 200]]) {
+    root.innerHTML = `<div style="width: 300px; height: 90px"></div>`; const img = document.createElement("img");
+    await new Promise((done, failed) => { img.onload = done; img.onerror = failed; img.src = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'/>`; root.firstChild.append(img); });
+    for (const style of ["", "width: -moz-available", "min-width: -moz-available", "max-width: -moz-available", "height: -moz-available", "max-height: -moz-available", "width: -moz-available; height: 10px", "display: block; width: -moz-available; margin: 0 10px"]) {
+      img.style.cssText = style; const b = img.getBoundingClientRect(); L.push(`image ${w}x${h} ${style}: ${r(b.width)}x${r(b.height)}`);
+    }
+  }
+  L.push("end");
+})();
+</script>

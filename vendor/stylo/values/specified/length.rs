@@ -1767,7 +1767,6 @@ macro_rules! parse_size_non_length {
                 "min-content" | "-moz-min-content" => $size::MinContent,
                 "max-content" | "-moz-max-content" => $size::MaxContent,
                 "fit-content" | "-moz-fit-content" => $size::FitContent,
-                #[cfg(feature = "gecko")]
                 "-moz-available" => $size::MozAvailable,
                 "-webkit-fill-available" if $allow_webkit_fill_available => $size::WebkitFillAvailable,
                 "stretch" if is_stretch_enabled() => $size::Stretch,
