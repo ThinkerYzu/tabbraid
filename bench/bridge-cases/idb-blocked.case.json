@@ -1,0 +1,5 @@
+{
+  "about": "two IndexedDB opens or deletes of different databases made at once, in the native store: each whose own database still has an open connection gets blocked (e43f88d4)",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 14
+}

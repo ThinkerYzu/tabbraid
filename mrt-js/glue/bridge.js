@@ -14093,6 +14093,8 @@
     return reply.value;
   }
   // versionchange and forced close (BackgroundDatabaseChild::RecvVersionChange, RecvCloseAfterInvalidationComplete)
+  // (`versionChangeSent`: the connections that got versionchange, until the `blocked` state of the request
+  // for their database is looked at, in openStep)
   const versionChangeSent = new Set();
   function firefoxEvents(events) {
     for (const ev of events) {
@@ -14674,22 +14676,28 @@
     }
   }
 
-  // An open or delete request's states, as Firefox fires them, each delivered as a task
-  function openStep(request, fid, state, isDelete) {
+  // An open or delete request's states, as Firefox fires them, each delivered as a task. `name` is the
+  // request's database.
+  function openStep(request, fid, name, state, isDelete) {
     afterIdb(() => {
       switch (state.kind) {
         case "pending":
           // not done yet (blocked by another connection, or a slow disk): asked again until it is, as
           // Firefox leaves the request pending for as long as that takes
-          idbRetry(() => openWait(request, fid, isDelete));
+          idbRetry(() => openWait(request, fid, name, isDelete));
           return;
         case "blocked": {
           // Firefox's side cannot close a connection for the page, so it reports blocked; Gecko fires
-          // it only when a connection is still open once the versionchange events have run
-          const open = [...versionChangeSent].some(db => !db._closed);
-          versionChangeSent.clear();
+          // it only when a connection is still open once the versionchange events have run. Only this
+          // database's connections count: a request for another one can be blocked at the same time.
+          let open = false;
+          for (const db of versionChangeSent) {
+            if (!db._closed && db._name !== name) continue;
+            versionChangeSent.delete(db);
+            if (!db._closed) open = true;
+          }
           if (open) request.dispatchEvent(trustEvent(new IDBVersionChangeEvent("blocked", { oldVersion: state.oldVersion, newVersion: state.newVersion })));
-          openWait(request, fid, isDelete);
+          openWait(request, fid, name, isDelete);
           return;
         }
         case "error":
@@ -14722,7 +14730,7 @@
           request._setResult(db);
           tx._onFinish = () => {
             request._transaction = null;
-            openWait(request, fid, false);
+            openWait(request, fid, name, false);
           };
           const event = new IDBVersionChangeEvent("upgradeneeded", { oldVersion: state.oldVersion, newVersion: state.newVersion });
           request.dispatchEvent(trustEvent(event));
@@ -14732,8 +14740,8 @@
       }
     });
   }
-  function openWait(request, fid, isDelete) {
-    openStep(request, fid, idb("openWait", { req: fid }).state, isDelete);
+  function openWait(request, fid, name, isDelete) {
+    openStep(request, fid, name, idb("openWait", { req: fid }).state, isDelete);
   }
 
   class IDBFactory {
@@ -14747,14 +14755,15 @@
       if (version !== undefined) args.version = version;
       const r = idb("open", args);
       const request = new IDBOpenDBRequest(INTERNAL, null, null);
-      openStep(request, r.req, r.state, false);
+      openStep(request, r.req, args.name, r.state, false);
       return request;
     }
     deleteDatabase(name) {
       if (arguments.length < 1) throw new TypeError("IDBFactory.deleteDatabase: At least 1 argument required, but only 0 passed");
-      const r = idb("deleteDatabase", { name: String(name) });
+      name = String(name);
+      const r = idb("deleteDatabase", { name });
       const request = new IDBOpenDBRequest(INTERNAL, null, null);
-      openStep(request, r.req, r.state, true);
+      openStep(request, r.req, name, r.state, true);
       return request;
     }
     databases() {
