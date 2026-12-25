@@ -1,0 +1,80 @@
+<!doctype html>
+<!-- Whether a label's click and focus() scroll to the control, against release Firefox:
+     bench/compare_bridge.py label-focus-scroll (GAPS B595). Both give the control the focus. Gecko
+     scrolls to it only when the focus moves (nsFocusManager::SetFocusInner, Element::Focus), so not
+     to one that has it already. Each step starts with the control focused or not, and the page
+     scrolled so that it is above, below, beside or inside the viewport. Logged: the scroll position,
+     the active element, and the focus and click events of the step. (Every control is at whole
+     pixels: one whose center is at half a pixel is scrolled a pixel off, as in focus-method.) -->
+<html><head><meta charset="utf-8"><title>label-focus-scroll</title>
+<style>
+  body { margin: 0; width: 6000px; height: 8000px; position: relative; }
+  body > * { position: absolute; box-sizing: border-box; margin: 0; }
+  label { left: 100px; top: 3000px; width: 100px; height: 20px; }
+  #box, #text, #area, #host { left: 100px; top: 3040px; width: 100px; height: 20px; }
+  #text { left: 220px; }
+  #area { left: 340px; }
+  #host { left: 460px; }
+  #other { left: 0; top: 0; }
+</style></head><body>
+<input id="other">
+<label id="lbox" for="box">box</label><input id="box" type="checkbox">
+<label id="ltext" for="text">text</label><input id="text" value="some text">
+<label id="larea" for="area">area</label><textarea id="area">some text</textarea>
+<div id="host"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
+  $("host").attachShadow({ mode: "open", delegatesFocus: true }).innerHTML = "<input id=inner style='display: block; box-sizing: border-box; width: 80px; height: 20px'>";
+  let seen = null;
+  for (const type of ["focus", "blur", "click"])
+    document.addEventListener(type, e => { if (seen && e.target.nodeType === 1) seen.push(`${type} ${e.target.id}`); }, true);
+
+  const places = { above: [0, 6000], below: [0, 0], beside: [3000, 2900], "above and beside": [3000, 6000], inside: [0, 2900] };
+  const click = (C, init) => id => $("l" + id).dispatchEvent(new C("click", { bubbles: true, cancelable: true, composed: true, view: window, ...init }));
+  const acts = {
+    "label.click()": id => $("l" + id).click(),
+    "a MouseEvent at the label": click(MouseEvent, {}),
+    "a PointerEvent at the label": click(PointerEvent, { pointerType: "mouse", detail: 1 }),
+    "a PointerEvent of touch at the label": click(PointerEvent, { pointerType: "touch", detail: 1 }),
+    "a double click at the label": click(MouseEvent, { detail: 2 }),
+    "focus()": id => $(id).focus(),
+    "focus({preventScroll: false})": id => $(id).focus({ preventScroll: false }),
+    "focus({preventScroll: true})": id => $(id).focus({ preventScroll: true }),
+  };
+  function step(name, id, place, focused, act) {
+    if (focused) $(id).focus({ preventScroll: true });
+    else $("other").focus({ preventScroll: true });
+    scrollTo(...places[place]);
+    seen = [];
+    act(id);
+    log.push(`${name}, ${id} ${focused ? "focused" : "not focused"}, ${place}: scroll ${Math.round(scrollX)},${Math.round(scrollY)} active ${document.activeElement.id} events ${seen.join(", ")}`);
+    seen = null;
+  }
+  for (const id of ["box", "text", "area", "host"])
+    for (const [name, act] of Object.entries(acts)) {
+      if (id === "host" && !name.startsWith("focus")) continue;
+      for (const place of Object.keys(places)) for (const focused of [true, false]) step(name, id, place, focused, act);
+    }
+  // a second click at a label leaves the page where it was scrolled to since the first
+  $("other").focus({ preventScroll: true });
+  scrollTo(0, 0);
+  $("lbox").click();
+  log.push(`first click: scrollY ${scrollY > 0}`);
+  scrollTo(0, 130);
+  $("lbox").click();
+  log.push(`second click: scrollY ${scrollY}`);
+  // focus() scrolls after focus({preventScroll: true}) only once the focus has been elsewhere
+  $("other").focus({ preventScroll: true });
+  $("text").focus({ preventScroll: true });
+  $("text").focus();
+  log.push(`focus() after preventScroll: scrollY ${scrollY}`);
+  $("text").blur();
+  $("text").focus();
+  log.push(`focus() after blur(): scrolled ${scrollY !== 130}`);
+  log.push("done");
+})();
+</script>
+</body></html>

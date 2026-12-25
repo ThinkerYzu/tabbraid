@@ -6865,10 +6865,11 @@
   };
   // HTMLOrSVGElement focus(): a focusable element of the window's document takes the focus; unless
   // `preventScroll`, an axis on which no part of it is in the viewport scrolls to its center
-  // (nsFocusManager::ScrollIntoView: ScrollAxis(Center, IfNotVisible), less the line size). blur()
-  // of the focused element gives it back to the body. Not done: the window's own focus event at the
-  // first focus(), visibility within element scroll containers; a frame's document keeps its own
-  // focus, which the tab does not get (GAPS B153).
+  // (nsFocusManager::ScrollIntoView: ScrollAxis(Center, IfNotVisible), less the line size). Nothing
+  // happens, and nothing scrolls, when it has the focus already. blur() of the focused element gives
+  // it back to the body. Not done: the window's own focus event at the first focus(), visibility
+  // within element scroll containers; a frame's document keeps its own focus, which the tab does not
+  // get (GAPS B153).
   // As Gecko's HTMLOrForeignElement mixin, they are own members of HTMLElement.prototype and
   // SVGElement.prototype (MathML elements are HTMLElements here, B281), not of Element.prototype
   // (task ff330: Outlook's Keyborg saves HTMLElement.prototype's own focus and calls it).
@@ -21605,8 +21606,9 @@
     });
     const focus_ = function focus(options) {
       const area = this.ownerDocument === global.document ? focusableArea(this) : null;
-      if (!area) return;
-      if (focusedElement() !== area) moveFocus(area);
+      // (one that has the focus already is not scrolled to: Element::Focus, nsFocusManager::SetFocusInner)
+      if (!area || focusedElement() === area) return;
+      moveFocus(area);
       if (options !== null && typeof options === "object" && options.preventScroll) return;
       const r = area.getBoundingClientRect();
       const block = r.bottom <= 0 || r.top >= global.innerHeight, inline = r.right <= 0 || r.left >= global.innerWidth;
