@@ -7,7 +7,8 @@
 //   holds its parent's cross-origin view, and answers each message with the next count
 // - #opaque: a data: URL document, an opaque origin, whose script keeps a list too and answers
 // The page holds each frame's cross-origin view (twice for alpha: contentWindow and by name), an object
-// that the views must not reach, and the replies it got. `xorigin.ask(n)` posts n to both frames.
+// that the views must not reach, and the replies it got. `xorigin.ask(n)` posts n to both frames;
+// `xorigin.replaceOpaque()` removes #opaque and adds another data: frame.
 globalThis.xorigin = (() => {
   const log = [];
   const alpha = document.createElement("iframe");
@@ -51,5 +52,20 @@ globalThis.xorigin = (() => {
     }
     if (alpha.contentDocument !== null || opaque.contentDocument !== null) fail("contentDocument");
   };
+  // (task f73cc) the data: frame removed and a new one added; `replaced`: the frames' load events since,
+  // whether each one's window is closed, the frame count and the page's readyState
+  fixture.replaceOpaque = () => {
+    const loads = fixture.loads = [];
+    opaque.addEventListener("load", () => loads.push("removed"));
+    window.addEventListener("load", () => loads.push("page"));
+    opaque.remove();
+    const added = document.createElement("iframe");
+    added.addEventListener("load", () => loads.push("new"));
+    added.src = "data:text/html,<p>new</p>";
+    document.body.append(added);
+    fixture.added = added;
+  };
+  fixture.replaced = () =>
+    JSON.stringify([fixture.loads, fixture.opaque.closed, fixture.added.contentWindow.closed, frames.length, document.readyState]);
   return fixture;
 })();

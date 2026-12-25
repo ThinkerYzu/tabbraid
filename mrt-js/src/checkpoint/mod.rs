@@ -523,6 +523,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js writtenEnded", "save"),
     // (true only inside fireLoad's dispatch, never between tasks; GAPS B444)
     ("bridge.js loadDispatching", "save"),
+    // (task f73cc) what tells a frame's embedder that its load ended, called again when the frame is
+    // removed. A saved page's loads are over, so it would do nothing: a restored frame has none
+    ("bridge.js frameLoaded", "rebuild"),
     // (prelude.js's tables shared by all windows, reached first from bridge.js's `shared`)
     ("bridge.js shared.brands", "brands"),
     ("bridge.js shared.interfaceOfPrototype", "rebuild"),

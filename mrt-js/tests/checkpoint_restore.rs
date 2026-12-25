@@ -1163,7 +1163,8 @@ mod linux {
     }
 
     /// Check the other-origin frames fixture (task 64af4): the views' identity, origin checks and named
-    /// access; with `last`, the messages waiting at the save delivered once, then one more exchange.
+    /// access; with `last`, the messages waiting at the save delivered once, then one more exchange, then
+    /// the data: frame removed and another added.
     fn verify_xorigin(page: &mut Page, last: bool) {
         assert!(page.eval("xorigin.check();", "checkpoint-xorigin-verify"), "xorigin check failed");
         if !last {
@@ -1175,6 +1176,12 @@ mod linux {
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 100, 50);
         assert_eq!(page.eval_string("xorigin.log.join('|')", "checkpoint-xorigin-verify"), XORIGIN_LOG);
+        // (task f73cc) then remove the data: frame: its window closes, and no load event follows. A new
+        // data: frame still loads: one load event of its own, and the page's load state is as it was
+        assert!(page.eval("xorigin.replaceOpaque();", "checkpoint-xorigin-verify"));
+        let now = page.eval_number("performance.now()", "driver") as u32;
+        page.run_timers_stepwise(now + 300, 50);
+        assert_eq!(page.eval_string("xorigin.replaced()", "checkpoint-xorigin-verify"), r#"[["new"],true,false,2,"complete"]"#);
     }
     /// What the other-origin frames fixture's page received after three exchanges.
     const XORIGIN_LOG: &str = "from alpha alpha:1:true:http://localhost:8000 http://localhost:8001|from opaque opaque:1 null|\
