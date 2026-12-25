@@ -541,6 +541,10 @@ fn dispatch(
     if !sync_api::keeps_surrogates(&req["op"]) {
         surrogates::make_lossy(&mut req);
     }
+    // (only the launcher knows that the user agreed to send a form again: posted.rs)
+    if let Some(fields) = req.as_object_mut() {
+        fields.remove("postedForm");
+    }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
     req["ancestor"] = scope["ancestor"].clone();

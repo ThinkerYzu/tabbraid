@@ -2449,8 +2449,9 @@ class Injected(Actions):
             time.sleep(0.05)
         return now
 
-    def restored_log(self, page):
-        """The lines the page of bridge-cases/ logged over its reload and Back (window.__log)."""
+    def restored_log(self, page, opened=lambda: None):
+        """The lines the page of bridge-cases/ logged over its reload and Back (window.__log). `opened`
+        runs once it is open."""
         other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
         threading.Thread(target=other.serve_forever, daemon=True).start()
         self.addCleanup(other.server_close)
@@ -2460,6 +2461,7 @@ class Injected(Actions):
             (self.root / "site" / path.name.removesuffix(".in")).write_text(text)
         self.maxDiff = None
         info = self.open(page)
+        opened()
         end = time.monotonic() + 30
         log = None
         while log is None and time.monotonic() < end:
@@ -2700,6 +2702,124 @@ START
         """The same for frames that reload themselves."""
         self.assertEqual(self.restored_log("controls-restore-posted-reload.html"), firefox_log("controls-restore-posted-reload"))
 
+    def person(self, agree):
+        """A viewer whose user answers each question whether to send a form again with `agree`, until the
+        test ends. Returns the URLs asked about, a list that grows."""
+        asked, done = [], threading.Event()
+        def run():
+            session, after = None, 0
+            while not done.is_set():
+                try:
+                    if session is None:
+                        session, after = self.api("attach", {"runtime": "page", "viewport": [800, 600]})["session"], 0
+                    reply = self.api(f"poll?session={session}&after={after}")
+                    after = max([after] + [b["seq"] for b in reply["batches"]])
+                    if reply.get("question"):
+                        asked.append(reply["question"]["url"])
+                        self.api("answer", {"session": session, "id": reply["question"]["id"], "agree": agree})
+                except (OSError, ValueError):   # (the page was replaced: the session went with it)
+                    session = None
+                    done.wait(0.02)
+        thread = threading.Thread(target=run, daemon=True)
+        def end():
+            done.set()
+            thread.join(10)
+        self.addCleanup(end)
+        thread.start()
+        return asked
+
+    def posted_form(self, query):
+        """A page that is the answer to its own form, sent to it with `query`."""
+        name = "posted-form.html"
+        (self.root / "site" / name).write_text('<!doctype html><title>@REQUEST@</title><form id=f method=post><input name=a value=x></form>')
+        info = self.open(name)
+        self.value(info, f"() => {{ f.action = '{name}?{query}'; setTimeout(() => f.submit()); }}", "post")
+        return self.wait_info(info, lambda i: i["frames"] and i["frames"][0]["url"].endswith("?" + query))
+
+    def requests_of(self, query):
+        """How often the server was asked for posted_form's answer."""
+        return sum(n for (port, path), n in self.answers.items() if path.endswith("?" + query))
+
+    def test_posted_page_sent_again(self):
+        """When the person agrees, the reload sends the form again, with one beforeunload, and gives the
+        controls their states back, but not after no-store, as Firefox does after Resend (3c586)."""
+        script = "controls-restore-posted-reload-page"
+        asked = []
+        self.assertEqual(self.restored_log(script + ".html", lambda: asked.append(self.person(True))), firefox_log(script + ".resent"))
+        self.assertEqual(len(asked[0]), 5)
+
+    def test_posted_frames_sent_again(self):
+        """The same for frames that reload themselves, but those in a page of another origin, whose reload
+        is not made at all (GAPS B52): nobody is asked about them."""
+        asked = []
+        script = "controls-restore-posted-reload"
+        lines = lambda log, port: [line for line in log.split("\n") if line.startswith(("port:", "far:")) == port]
+        got = self.restored_log(script + ".html", lambda: asked.append(self.person(True)))
+        self.assertEqual(lines(got, False), lines(firefox_log(script + ".resent"), False))
+        self.assertEqual(lines(got, True), lines(firefox_log(script), True))
+        self.assertEqual(len(asked[0]), 4)
+
+    def test_question_answers(self):
+        """A question: Cancel leaves the page and asks the server for nothing; an answer to an earlier one, or
+        a second answer, does nothing; Send again sends the form once; a page that changed meanwhile is not
+        reloaded; and one whose form is gone is not asked about."""
+        now = self.posted_form("in")
+        reload = lambda key: self.value(self.info(now), "() => { setTimeout(() => location.reload()); }", key)
+        title = lambda key: self.value(self.info(now), "() => document.title", key)["value"]
+        session, batches = self.snapshot()
+        after = batches[-1]["seq"]
+        def poll(accept):
+            end = time.monotonic() + 10
+            while not accept(reply := self.api(f"poll?session={session}&after={after}")):
+                self.assertLess(time.monotonic(), end, reply)
+            return reply
+        def asked(key, before=None):
+            reload(key)
+            question = poll(lambda r: r.get("question", {}).get("id", before) != before)["question"]
+            self.assertTrue(question["url"].endswith("posted-form.html?in"))
+            return question["id"]
+        answer = lambda ident, agree: self.api("answer", {"session": session, "id": ident, "agree": agree})
+        first = asked("one")
+        self.assertIn("would send the form again", poll(lambda r: r.get("notice"))["notice"]["text"])
+        answer(first, False)
+        gone = poll(lambda r: True)
+        self.assertNotIn("question", gone)
+        self.assertNotIn("notice", gone)
+        answer(first, True)
+        second = asked("two")
+        answer(first, True)
+        self.assertEqual(poll(lambda r: True)["question"]["id"], second)
+        self.value(self.info(now), "() => { history.pushState(null, '', '?in'); }", "push")
+        answer(second, True)
+        self.assertIn("changed after you were asked", poll(lambda r: "changed" in r.get("notice", {}).get("text", ""))["notice"]["text"])
+        self.assertEqual((title("same"), self.requests_of("in")), ("POST 1 a=x", 1))
+        self.value(self.info(now), "() => { history.back(); }", "back")
+        third = asked("three")
+        doc = self.info(now)["frames"][0]["document_id"]
+        answer(third, True)
+        self.wait_info(now, lambda i: i["state"] == "ready" and i["frames"] and i["frames"][0]["document_id"] != doc)
+        self.assertEqual((title("sent"), self.requests_of("in")), ("POST 2 a=x", 2))
+        session, batches = self.snapshot()
+        after = batches[-1]["seq"]
+        for path in self.kept_answers():
+            path.unlink()
+        reload("gone")
+        reply = poll(lambda r: r.get("notice"))
+        self.assertIn("no longer kept", reply["notice"]["text"])
+        self.assertNotIn("question", reply)
+        self.assertEqual(self.requests_of("in"), 2)
+
+    def test_agent_does_not_send_again(self):
+        """page.navigate's reload asks nobody, and nothing a page sends the driver stands for the answer."""
+        now = self.posted_form("in")
+        asked = self.person(True)
+        doc = now["frames"][0]["document_id"]
+        self.control("page.navigate", {"operation_id": "reload", "runtime_id": now["runtime_id"], "document_id": doc, "action": "reload"})
+        self.wait_state("reload", ("failed", "completed"))
+        time.sleep(0.5)
+        self.assertEqual((asked, self.requests_of("in")), ([], 1))
+        self.assertEqual(self.info(now)["frames"][0]["document_id"], doc)
+
     def test_refused_reload_is_told(self):
         """page.navigate's reload of a form's answer fails and says why; the page still works, and can be
         left and gone back to."""
@@ -2726,7 +2846,8 @@ START
 
     def test_posted_page_that_was_not_kept(self):
         """A Back to a no-store answer shows a page that says so, and the form is not sent again; a further
-        Back goes on from there, and a reload asks with GET."""
+        Back goes on from there. A reload asks the person and sends the form again, or, when the form
+        is gone too, asks with GET."""
         name = "posted-form.html"
         (self.root / "site" / name).write_text('<!doctype html><title>@REQUEST@</title><form id=f method=post><input name=a value=x></form>')
         info = self.open(name)
@@ -2734,7 +2855,8 @@ START
         self.value(info, f"() => {{ f.action = '{name}?nostore'; setTimeout(() => f.submit()); }}", "post")
         now = there("?nostore")
         self.assertEqual(self.value(now, "() => document.title", "posted")["value"], "POST 1 a=x")
-        self.assertEqual(self.kept_answers(), [])
+        # (the form alone is kept)
+        self.assertEqual([sorted(json.loads(p.read_text())) for p in self.kept_answers()], [["form", "scope", "url"]])
         self.navigate(now, "away", "goto", url=self.base + "second.html")
         for n in range(2):
             now = self.navigate(self.info(info), f"back{n}", "back")
@@ -2745,9 +2867,20 @@ START
         self.assertEqual(self.value(now, "() => document.title", "first")["value"], "GET")
         now = self.navigate(now, "again", "forward")
         self.assertEqual(self.value(now, "() => document.title", "expired")["value"], "Document expired")
-        now = self.navigate(now, "reload")
-        self.assertEqual(self.value(now, "() => document.title", "reloaded")["value"], "GET")
-        self.assertEqual({k[1]: n for k, n in self.answers.items()}, {"/" + name: 2, f"/{name}?nostore": 2})
+        self.assertIn("asks you whether to send it again", self.value(now, "() => document.body.textContent", "text")["value"])
+        self.person(True)
+        doc = now["frames"][0]["document_id"]
+        self.value(now, "() => { setTimeout(() => location.reload()); }", "reload")
+        now = self.wait_info(now, lambda i: i["state"] == "ready" and i["frames"] and i["frames"][0]["document_id"] != doc)
+        self.assertEqual(self.value(now, "() => document.title", "reloaded")["value"], "POST 2 a=x")
+        for path in self.kept_answers():
+            path.unlink()
+        self.navigate(now, "leave", "goto", url=self.base + "second.html")
+        now = self.navigate(self.info(now), "return", "back")
+        self.assertIn("without the form's data", self.value(now, "() => document.body.textContent", "text2")["value"])
+        now = self.navigate(now, "reload2")
+        self.assertEqual(self.value(now, "() => document.title", "reloaded2")["value"], "GET")
+        self.assertEqual({k[1]: n for k, n in self.answers.items()}, {"/" + name: 2, f"/{name}?nostore": 3})
 
     def test_kept_answers_are_dropped(self):
         """page.clear_history drops the answers of earlier documents and keeps the page's own and its

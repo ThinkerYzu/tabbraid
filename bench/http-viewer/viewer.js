@@ -25,6 +25,29 @@ stopScript.onclick = () => {
   showSlowScript(slowScript);
   api("stop-script", {session, id: slowScript.id}).catch(() => { stopScript.disabled = false; });
 };
+// Whether to send a form again, to reload the page or frame that is its answer: {id, url}, as the last
+// poll said, until the user answers. The page goes on meanwhile. The bar lies over it, so that it
+// keeps its size, and takes no focus from it: a key typed for the page must not answer.
+const questionBar = document.getElementById("question");
+let question = null;
+function showQuestion(asked) {
+  if (asked?.id === question?.id) return;
+  question = asked || null;
+  questionBar.hidden = !question;
+  if (question) document.getElementById("question-text").textContent =
+    `To show ${question.url} again, the form must be sent again. That repeats what it did, such as a search or an order.`;
+}
+function answerQuestion(agree) {
+  if (!session || !question) return;
+  const {id} = question, current = session;
+  // (the notice says that the reload was not made)
+  notice = "";
+  questionBar.hidden = true;
+  connectedStatus();
+  api("answer", {session, id, agree}).catch(e => failed(e, current));
+}
+document.getElementById("send-again").onclick = () => answerQuestion(true);
+document.getElementById("cancel-question").onclick = () => answerQuestion(false);
 function connectedStatus() {
   if (slowScript) return;
   if (session && inputPending && !restoring && !navigating)
@@ -491,7 +514,7 @@ function disconnected(message) {
   session = null; ready = false; inputPending = false; events = []; hover = {}; restoring = null; scrollEcho = null;
   disconnect.disabled = true; connect.disabled = false; frame.style.pointerEvents = "none";
   historyState = null; historyPending = null; historyControls();
-  showSlowScript(null);
+  showSlowScript(null); showQuestion(null);
   status.textContent = message;
 }
 // Discrete input (keys, buttons, clicks, focus, form changes) is sent as soon as the task that
@@ -1181,7 +1204,7 @@ async function attach() {
   imageFailures = []; chosenFiles = []; closePicker();
   focusSeq = 0; focusWanted = null; keyScroll = null;
   navigating = null; notice = ""; noticeSeq = 0;
-  showSlowScript(null);
+  showSlowScript(null); showQuestion(null);
   historyState = null; historyPending = null; historyControls();
   let current = null;
   try {
@@ -1212,6 +1235,7 @@ async function attach() {
       if (reply.notice && reply.notice.seq !== noticeSeq) { noticeSeq = reply.notice.seq; notice = reply.notice.text; }
       if (reply.windows) handleWindows(reply.windows);
       if (reply.slowScript || slowScript) showSlowScript(reply.slowScript);
+      showQuestion(reply.question);
       if (navigating) { ready = false; discardInput(); historyControls(); frame.style.pointerEvents = "none"; status.textContent = "Loading " + navigating + "…"; }
       if (reply.mediaType) await api("media-type", {session: current, id: reply.mediaType.id, reply: media.capabilities(reply.mediaType.type)});
       for (const batch of reply.batches) {

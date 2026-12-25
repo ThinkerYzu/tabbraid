@@ -349,6 +349,38 @@ class Authorization(unittest.TestCase):
         self.assertEqual([referrer(second, entries, i) for i in range(3)], ["from 0", "from 0", "from 1"])
         self.assertEqual((referrer(second, [a, b, b], 1), referrer({}, entries, 1)), ("", ""))
 
+    def test_form_sent_again(self):
+        # (3c586) only a user's agreement, given to that runtime, lets a reload send a form again, once
+        f, ident = self.frames, "d" * 32
+        events = []
+        f.viewer = type("Viewer", (), {"ask_to_send_form": lambda self, fid, url, agreed: events.append((fid, url, agreed))})()
+        def asks(rt, **req):
+            req = {"op": "fetch", "navigate": True, "frame": True, "call": "start", "url": "http://a.test/x", "method": "GET", **req}
+            self.assertIsNone(f.authorize(rt, req))
+            self.assertNotIn("resend", req)
+            self.assertEqual(req["method"], "POST" if "postedForm" in req else "GET")
+            return req.get("postedForm")
+        def grant():
+            f.ask_to_send_form(self.page, "http://a.test/x", ident, True)
+            fid, url, agreed = events.pop()
+            self.assertEqual((fid, url), (None, "http://a.test/x"))
+            event = agreed()
+            self.assertEqual((event["type"], event["frame"]), ("viewer-resend", True))
+            return event["grant"]
+        self.assertIsNone(asks(self.page, postedForm=ident))
+        self.assertIsNone(asks(self.page, resend=1))        # (asked, not agreed)
+        n = grant()
+        for forged in (n + 1, str(n), True, None, [n]):
+            self.assertIsNone(asks(self.page, resend=forged, postedForm=ident))
+        self.assertIsNone(asks(self.b, resend=n))
+        self.assertIsNone(asks(self.page, resend=n, frame=False))
+        self.assertIsNone(asks(self.page, resend=n, call="poll"))
+        self.assertEqual(asks(self.page, resend=n), ident)
+        self.assertIsNone(asks(self.page, resend=n))
+        old, new = grant(), grant()
+        self.assertIsNone(asks(self.page, resend=old))
+        self.assertEqual(asks(self.page, op="navigate", resend=new), ident)
+
     def test_kept_frame_documents(self):
         # a page gone back to names a frame it had (B496): the driver opens the URL it kept for it, once,
         # and only what is the page's own

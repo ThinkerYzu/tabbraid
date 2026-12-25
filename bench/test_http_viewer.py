@@ -406,6 +406,63 @@ class Protocol(unittest.TestCase):
         self.assertEqual(v.session, session)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_question(self):
+        """The question whether to send a form again (3c586): the bar with its buttons, what each answers,
+        a new question in place of an old one, and none after a navigation starts."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        v = Viewer("demo", "https://example.test/", [800, 600])
+        service = Service("127.0.0.1:0", v).start()
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], headless=True)
+        answers = []
+        def ask(url):
+            v.navigation_notice(f"Not navigated to {url}: why", url)
+            v.ask_to_send_form(None, url, lambda: answers.append(url) or {"type": "viewer-resend"})
+        def shown(url, notice=False):
+            end = time.monotonic() + 10
+            while True:
+                now = browser.execute_script("""const bar = document.getElementById("question");
+                    return [bar.getBoundingClientRect().height > 0, document.getElementById("question-text").textContent,
+                        document.getElementById("status").textContent, document.activeElement.localName];""")
+                if now[0] == (url is not None) and (url is None or url in now[1]) and ("why" in now[2]) == notice:
+                    self.assertEqual(now[3], "body")
+                    return
+                self.assertLess(time.monotonic(), end, now)
+                time.sleep(0.03)
+        try:
+            browser.start_session()
+            ask("https://example.test/<b>first")     # (nobody is attached yet: the question waits)
+            browser.navigate(page_url(service.url))
+            shown("https://example.test/<b>first")
+            v.wait({"now": 0, "busy": True})
+            v.publish([["c", 0, [{"i": 1, "n": "html", "a": [], "c": []}]]], v.session)
+            shown("<b>first", True)
+            size = 'return document.getElementById("page").getBoundingClientRect().height'
+            high = browser.execute_script(size)
+            ask("https://example.test/second")
+            shown("/second", True)
+            browser.find_element("id", "cancel-question").click()
+            shown(None)
+            self.assertEqual((answers, v.question), ([], None))
+            self.assertEqual(browser.execute_script(size), high)     # (the page keeps its size)
+            ask("https://example.test/third")
+            shown("/third", True)
+            browser.find_element("id", "send-again").click()
+            shown(None)
+            self.assertEqual(answers, ["https://example.test/third"])
+            self.assertEqual([e for e in v.wait({"now": 0, "busy": True})["ok"]["events"] if e["type"] == "viewer-resend"], [{"type": "viewer-resend"}])
+            ask("https://example.test/fourth")
+            shown("/fourth", True)
+            v.navigation_started("https://example.test/next")
+            end = time.monotonic() + 10
+            while browser.execute_script('return !document.getElementById("question").hidden'):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.03)
+        finally:
+            firefox_exit.close(browser)
+            service.close()
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
     def test_browser_input_backpressure(self):
         from marionette_driver.marionette import Marionette
         import firefox_exit

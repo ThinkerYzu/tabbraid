@@ -11178,11 +11178,27 @@
   global.__mrt.evaluateJavascriptURL = evaluateJavascriptURL;
   // A navigation that is not made: the console says why, the input record keeps it, and the driver
   // shows it in the viewer (an op that only records)
-  function refuseNavigation(url, why) {
+  // (`more`: what the driver needs besides, for the question whether to send a form again)
+  function refuseNavigation(url, why, more) {
     report("console", "warn", ["navigation not made:", url, "(" + why + ")"]);
     input.unhandled.push(why + " " + url);
-    try { bridge("navigate", { url, refused: why }); } catch (e) {}
+    try { bridge("navigate", { url, refused: why, ...more }); } catch (e) {}
   }
+  // A reload of this frame that would send a form again: not made now. The viewer asks its user, as
+  // Firefox does, and the answer is a "viewer-resend" event (fireInput). Only for a frame that can be
+  // loaded again from here: not one in a parent of another origin (GAPS B52).
+  function askToSendForm(url) {
+    let el = null;
+    try { el = __mrtWindows(3); } catch (e) {}
+    if (el) mirror.resend = global;
+    refuseNavigation(url, "this is the answer to a form, and a reload would send the form again", el ? { form: keptAnswer() } : {});
+  }
+  // The reload again, after the user agreed: `grant` is the driver's number for that, good once
+  global.__mrt.sendFormAgain = grant => {
+    // (a frame that has gone on meanwhile has nothing to send; the driver checks the page itself)
+    if (isFrameWindow && !reloadSendsForm()) return;
+    navigateTo(pageURL.href, { replace: true, reload: true, resend: grant });
+  };
   // navigate(): `opts` {replace, reload, traverse, method, body, bodyBase64 (a body of
   // bytes, in place of `body`), contentType, target, noReferrer,
   // referrerPolicy, user, link, location, activated, form, started} (link: from a hyperlink, whose bad URL is
@@ -11282,7 +11298,7 @@
       // (the window's Location ends a submission that loads here at once, a link or form when its load starts)
       if (opts.location || opts.replace || opts.reload) endOwnSubmission();
       const submission = opts.submission && opts.submission();
-      navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, turn, form: !!opts.form,
+      navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form,
         request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
       if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
       if (submission) global.__mrt.queueTask(submission.settle);
@@ -11295,7 +11311,7 @@
       input.unhandled.push("navigation " + url.href);
       return;
     }
-    navigation.pending = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, traverse: opts.traverse,
+    navigation.pending = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse,
       method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
       referrerPolicy: opts.referrerPolicy || "", user: !!opts.user || navigation.input > 0,
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}) };
@@ -11519,14 +11535,15 @@
       nav = { url: pageURL.href, replace: true, method: "GET", user: navigation.input > 0, document: html };
     }
     // (no "Leave page?" prompt: a canceled beforeunload stops the navigation, and the viewer says so)
-    const before = trustEvent(events.create("BeforeUnloadEvent", "beforeunload", { cancelable: true }));
-    global.dispatchEvent(before);
-    if (before.defaultPrevented || (typeof before.returnValue === "string" && before.returnValue !== "")) {
-      return refuseNavigation(nav.url ?? nav.frame, "beforeunload canceled");
+    // (a reload whose user agreed to send the form again had its beforeunload before the question)
+    if (nav.resend === undefined) {
+      const before = trustEvent(events.create("BeforeUnloadEvent", "beforeunload", { cancelable: true }));
+      global.dispatchEvent(before);
+      if (before.defaultPrevented || (typeof before.returnValue === "string" && before.returnValue !== "")) {
+        return refuseNavigation(nav.url ?? nav.frame, "beforeunload canceled");
+      }
+      if (nav.reload && nav.frame !== undefined && reloadSendsForm()) return askToSendForm(nav.frame);
     }
-    // (Firefox asks the user here; the viewer has no question, and does what Cancel does)
-    if (nav.reload && nav.frame !== undefined && reloadSendsForm())
-      return refuseNavigation(nav.frame, "this is the answer to a form, and a reload would send the form again");
     // a frame's window: the frame element in its parent's window loads the URL, which blocks the
     // parent's load event until the frame's (nsFrameLoader's load of the frame's docshell). A parent
     // of another origin hides the element (frameElement is null): not loaded (GAPS B52).
@@ -11547,7 +11564,7 @@
       if (nav.reload) {
         parentMrt.keepFrameStates(el, global.__mrt.windowStates());
         parentMrt.loadFrame(el, blank ? "" : srcdoc ? documentSource ?? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
-          parentMrt.blockOnload("frame " + nav.frame), { reload: true });
+          parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend });
         return;
       }
       parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request);
@@ -16028,7 +16045,7 @@
   // (`byId`: each id's node at the last flush, for the owner's input, which names nodes by id;
   // `windows`: the window that mirrored each node, whose fireInput runs the input on it (a frame's).
   // Unlike `sent` it outlives a detach, so input queued before one still reaches its frame.)
-  const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0, pick: null, fileHolders: new Map(),
+  const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0, pick: null, resend: null, fileHolders: new Map(),
     full: true, removed: [], controls: new Set(), frames: new Set(), roots: new Set(), resync: new Set(), templates: new WeakMap(),
     images: new WeakMap(), resourcesTouched: new Set(), styles: new WeakMap() }));
   // A frame runtime of the HTTP viewer (B201, task d0ea9; the driver's env `remoteFrame`, its frame
@@ -17619,6 +17636,13 @@
       runControl(ev);
       return;
     }
+    // The user agreed to send a form again: of the frame that asked last (askToSendForm), or the page's
+    if (env.httpViewer && ev.type === "viewer-resend") {
+      const win = ev.frame ? mirror.resend : global;
+      mirror.resend = null;
+      if (win && !__mrtWindows(5, win)) win.__mrt.sendFormAgain(ev.grant);
+      return;
+    }
     if (env.httpViewer && ev.type === "viewer-history") {
       if ((ev.delta !== -1 && ev.delta !== 0 && ev.delta !== 1) || !numberIsSafeInteger(ev.task) || ev.task < 1) return;
       input.events++;
@@ -18933,7 +18957,7 @@
       if (/^data:/i.test(abs)) { answered(); openDataFrame(el, abs, unblock); return; }
       // (a submission's or link's own referrer policy, not the frame element's)
       // (a reload asks the server, with the frame element's policy)
-      const sent = !request ? {} : request.reload ? { cache: "reload" } : { ...request, referrerPolicy: request.initiator.referrerPolicy };
+      const sent = !request ? {} : request.reload ? { cache: "reload", ...(request.resend === undefined ? {} : { resend: request.resend }) } : { ...request, referrerPolicy: request.initiator.referrerPolicy };
       if (parseURL(abs).origin !== global.origin) {
         // of this runtime's site: a window in this runtime, as Firefox keeps a site's frames in one
         // process (SPEC decision 19); of another site: a runtime of its own

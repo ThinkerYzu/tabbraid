@@ -516,7 +516,8 @@ class Broker:
     def navigation_outcome(self, kind, url, message):
         """The viewer's navigation did not commit (`kind` failed: its load failed; refused: the runtime
         did not start it, as when beforeunload is cancelled): a page.navigate waiting for it fails,
-        and the document it started from stays."""
+        and the document it started from stays. Returns whether there was one."""
+        waited = False
         with self.lock:
             if kind == "failed" and self.slot is not None:
                 self.loading_injected = False   # (the destination is gone, with its frames)
@@ -527,6 +528,8 @@ class Broker:
                 if op.state == "navigating" and op.frame_id == "main":
                     self._fail(op, "navigation_failed" if kind == "failed" else "navigation_refused",
                                str(message)[:2000], "navigation", "started")
+                    waited = True
+        return waited
 
     def control_result(self, fid, req):
         """A runtime answered a control record (bridge.js runControl)."""

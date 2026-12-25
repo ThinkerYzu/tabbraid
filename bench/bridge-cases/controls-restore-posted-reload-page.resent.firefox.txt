@@ -1,0 +1,45 @@
+plain: POST 1 a=plain
+plain: reloaded: reload-page.html?plain, POST 2 a=plain, set, beforeunload,pagehide,unload
+plain: sent again: POST 3 a=plain
+nostore: POST 1 a=nostore
+nostore: reloaded: reload-page.html?nostore, POST 2 a=nostore, d, beforeunload,pagehide,unload
+nostore: sent again: POST 3 a=nostore
+see303: GET
+see303: reloaded: reload-page.html?after303, GET, set, beforeunload,pagehide,unload
+see303: sent again: GET
+keep307: POST 1 a=keep307
+keep307: reloaded: reload-page.html?after307, GET, set, beforeunload,pagehide,unload
+keep307: sent again: POST 3 a=keep307
+pushed: POST 1 a=pushed
+pushed: reloaded: reload-page.html?pushedOn, GET, set, beforeunload,pagehide,unload
+pushed: sent again: POST 2 a=pushed
+pushedSame: POST 1 a=pushedSame
+pushedSame: reloaded: reload-page.html?pushedSame, GET, set, beforeunload,pagehide,unload
+pushedSame: sent again: POST 3 a=pushedSame
+replaced: POST 1 a=replaced
+replaced: reloaded: reload-page.html?replacedOn, GET, set, beforeunload,pagehide,unload
+replaced: sent again: POST 2 a=replaced
+stateOnly: POST 1 a=stateOnly
+stateOnly: reloaded: reload-page.html?stateOnly, GET, set, beforeunload,pagehide,unload
+stateOnly: sent again: POST 3 a=stateOnly
+fragment: POST 1 a=fragment
+fragment: reloaded: reload-page.html?fragment#there, POST 2 a=fragment, set, beforeunload,pagehide,unload
+fragment: sent again: POST 3 a=fragment
+pushedHash: POST 1 a=pushedHash
+pushedHash: reloaded: reload-page.html?pushedHash#there, GET, set, beforeunload,pagehide,unload
+pushedHash: sent again: POST 3 a=pushedHash
+pushedBack: POST 1 a=pushedBack
+pushedBack: reloaded: reload-page.html?pushedBack, POST 2 a=pushedBack, set, beforeunload,pagehide,unload
+pushedBack: sent again: POST 3 a=pushedBack
+backPlain: POST 1 a=backPlain
+backPlain: reloaded: reload-page.html?backPlain, POST 2 a=backPlain, set, beforeunload,pagehide,unload
+backPlain: sent again: POST 3 a=backPlain
+backKeep307: POST 1 a=backKeep307
+backKeep307: reloaded: reload-page.html?back,after307, GET, set, beforeunload,pagehide,unload
+backKeep307: sent again: POST 3 a=backKeep307
+backPushed: POST 1 a=backPushed
+backPushed: reloaded: reload-page.html?pushedOn, GET, set, beforeunload,pagehide,unload
+backPushed: sent again: POST 2 a=backPushed
+backState: POST 1 a=backState
+backState: reloaded: reload-page.html?backState, GET, set, beforeunload,pagehide,unload
+backState: sent again: POST 3 a=backState

@@ -1424,10 +1424,12 @@ def reload_sends_form(posted, url, rewritten):
     return bool(answer_at(posted, url) and all(posted[2:]) and not rewritten)
 
 
-# why such a reload is not made. bridge.js has the same text, for a frame's.
+# why such a reload is not made at once: the viewer's user is asked first (Frames.ask_to_send_form).
+# bridge.js has the same text, for a frame's.
 FORM_NOT_SENT_AGAIN = "this is the answer to a form, and a reload would send the form again"
 
-# what the API process answers for a form's answer that it did not keep, or no longer has (posted.rs)
+# what the API process answers for a form's answer, or a form, that it did not keep, or no longer has
+# (posted.rs)
 ANSWER_NOT_KEPT = "the form's answer was not kept"
 
 # The page shown after a Back to such a document, in place of Firefox's "Document Expired" error page.
@@ -1437,6 +1439,8 @@ EXPIRED_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Document expired<
 <p>This page was the answer to a form that you sent, and it was not kept.
 <p>The form was not sent again. Reload asks for the page without the form's data.
 """
+# the same while the form is still there (reload_sends_form)
+EXPIRED_FORM_PAGE = EXPIRED_PAGE.replace(b"Reload asks for the page without the form's data.", b"Reload asks you whether to send it again.")
 
 
 def document_url(response_url, requested):
@@ -1850,6 +1854,10 @@ class ApiProcesses:
                 with contextlib.suppress(FileNotFoundError):
                     if f.stat().st_mtime < before:
                         os.unlink(f.path)
+
+    def has_form(self, ident):
+        """Whether the form of the answer `ident` is kept (only an answer without a redirect has one)."""
+        return isinstance(ident, str) and len(ident) == 32 and ident.isalnum() and os.path.exists(os.path.join(self.posted, ident))
 
     def site_lock(self, site):
         """The lock of `site`'s process: held for each of its requests (made at its first call)."""
@@ -2340,10 +2348,11 @@ FRAME_CONTROLS_S = 0.25
 def frame_submission(req, headers=()):
     """The method, body and headers of a frame's document request: a form's submission into the frame
     (frameOpen's or frameContext's `method`, `body` or `bodyBase64`, and `headers`; GAPS B462), else a GET;
-    `postedAnswer`: the kept answer to one, taken in place of a request (GAPS B526)."""
+    `postedAnswer`: the kept answer to one, taken in place of a request (GAPS B526); `postedForm`: the
+    answer whose form is sent again (Frames.agreed_form)."""
     return {"method": "POST" if req.get("method") == "POST" else "GET", "body": req.get("body"), "bodyBase64": req.get("bodyBase64"),
             "headers": [*headers, *(req.get("headers") or [])], **({"initiator": req["initiator"]} if req.get("initiator") else {}),
-            **({"postedAnswer": req["postedAnswer"]} if req.get("postedAnswer") else {})}
+            **{k: req[k] for k in ("postedAnswer", "postedForm") if req.get(k)}}
 
 
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls")
@@ -2511,6 +2520,9 @@ class Frames:
         # by context number (mrt-ctx-N): the runtime whose window opened it and the window's origin,
         # as the driver resolved them (Frames.authorize: a request names only its own contexts)
         self.context_owner = {}
+        # (ask_to_send_form) the user's last agreement, until it is used: its number -> (the runtime that
+        # may send a form again, the id of the answer to it)
+        self.form_grant, self.form_grants = 0, {}
         self.context_jobs = {}      # frameContext jobs in flight (context_job), by their API job's id
         self.ipc_denied = {}        # requests refused by Frames.authorize, by op (result `ipc_denied`)
         self.refused = []           # frames Firefox did not load (tracking protection)
@@ -3874,6 +3886,7 @@ class Frames:
         op_ = req["op"]
         # (GAPS B462) the window whose link or form navigates a frame, when it is not the frame's
         # parent: one of `rt`'s windows too, whose origin the frame's document request then carries
+        self.agreed_form(rt, req)
         initiator = req.pop("initiator", None)
         if initiator is not None:
             by = self.window_origin(rt, initiator.get("ctx")) if isinstance(initiator, dict) else None
@@ -3899,6 +3912,32 @@ class Frames:
             if self.site(req.get("url") or "") != self.site(origin + "/"):
                 return "frameContext is for a window of the requesting window's site"
         return None
+
+    def agreed_form(self, rt, req):
+        """The form that `req` sends again, as its `postedForm` (the answer's id): only for a reload with
+        the number of a user's agreement (`resend`) that was given to runtime `rt`, once. One a runtime
+        names itself is dropped: a page must not send a form again by itself."""
+        req.pop("postedForm", None)
+        grant = req.pop("resend", None)
+        if grant is None or req.get("call") in ("poll", "cancel") or not (
+                req["op"] in ("navigate", "frameContext") or (req["op"] == "fetch" and req.get("navigate") and req.get("frame"))):
+            return
+        grants = self.form_grants
+        owner, answer = grants.get(grant, (None, None)) if type(grant) is int else (None, None)
+        if owner is rt:
+            grants.pop(grant, None)
+            req.update(postedForm=answer, method="POST")
+
+    def ask_to_send_form(self, rt, url, answer, frame):
+        """Ask the viewer's user whether to send the form of `answer` (its id) again, for the reload of
+        the page of runtime `rt`, or of a `frame` in it, at `url`. If they agree, the runtime is told to
+        make the reload again, with a number that lets it (agreed_form)."""
+        def agreed():
+            self.form_grant += 1
+            # (one question at a time: what an earlier one allowed and was not used is void)
+            self.form_grants = {self.form_grant: (rt, answer)}
+            return {"type": "viewer-resend", "frame": frame, "grant": self.form_grant}
+        self.viewer.ask_to_send_form(rt.id, url, agreed)
 
     def _handle(self, rt, req):
         """A request other than a step."""
@@ -5314,6 +5353,8 @@ def run(name, url, app=None):
                          "initiatorSite": api_site(rt), "user": bool(req.get("user")), "cache": "reload" if req.get("reload") else "default", "bytes": True}
             if rt.doc:
                 fetch_req["doc"] = rt.doc
+            if req.get("postedForm"):
+                fetch_req["postedForm"] = req["postedForm"]
             answer = None
             if req.get("traverse") is not None or req.get("reload"):
                 # (what is kept has been through the first load's policy already)
@@ -5332,9 +5373,11 @@ def run(name, url, app=None):
             log_fetch(rt, fetch_req, reply)
             if answer and ANSWER_NOT_KEPT in str(reply.get("err")):
                 # (its id stays with it: a later Back to it does not ask the server either)
+                # Without the form a reload asks with GET, as after a redirect; the text says which.
+                form_kept = api.has_form(answer)
+                text = EXPIRED_FORM_PAGE if form_kept else EXPIRED_PAGE
                 got = {"url": url, "status": 200, "headers": [["content-type", "text/html;charset=utf-8"], ["cache-control", "no-store"]],
-                       "body": EXPIRED_PAGE.decode(), "raw": EXPIRED_PAGE, "referrer": "", "postedAnswer": answer,
-                       "redirected": True}     # (its text says that a reload asks with GET)
+                       "body": text.decode(), "raw": text, "referrer": "", "postedAnswer": answer, "redirected": not form_kept}
                 return start_destination(rt, req, new_api, n, got, entries, index, kind)
             if "err" in reply:
                 return None, reply["err"]
@@ -5437,13 +5480,25 @@ def run(name, url, app=None):
             viewer = frames.viewer
             hist = req.get("history") or {}
             current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
-            if rt is page and req.get("reload") and reload_sends_form(rt.posted, current, req.get("rewritten")):
-                # as if the user had answered Firefox's question with Cancel: the viewer has no question
-                req = {"url": req.get("url"), "refused": FORM_NOT_SENT_AGAIN}
+            of_page = rt is page and not req.get("refused")
+            form = req.get("form") if req.get("refused") else None
+            if of_page and req.get("reload"):
+                sends = reload_sends_form(rt.posted, current, req.get("rewritten"))
+                if req.get("postedForm") and not (sends and req["postedForm"] == rt.posted[0]):
+                    # (never the URL with GET in its place: the user agreed to something else)
+                    req = {"url": req.get("url"), "refused": "the page changed after you were asked"}
+                elif sends and not req.get("postedForm"):
+                    form = rt.posted[0]
+                    req = {"url": req.get("url"), "refused": FORM_NOT_SENT_AGAIN}
             if req.get("refused"):
                 if len(navigations) < 200:
                     navigations.append({"url": req.get("url"), "refused": req["refused"]})
-                viewer.navigation_notice(f"Not navigated to {req.get('url')}: {req['refused']}", req.get("url"))
+                kept = form is not None and api.has_form(form)
+                why = req["refused"] + (", whose data is no longer kept" if form is not None and not kept else "")
+                # (a page.navigate gets the refusal: an agent does not decide this for the user, nor do
+                # they get a question they did not cause)
+                if not viewer.navigation_notice(f"Not navigated to {req.get('url')}: {why}", req.get("url")) and kept:
+                    frames.ask_to_send_form(rt, req.get("url"), form, not of_page)
                 return {"ok": None}
             if rt is not page or frames.pending_page is not None:
                 return {"err": "another navigation is committing"}

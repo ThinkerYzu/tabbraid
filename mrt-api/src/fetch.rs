@@ -667,6 +667,15 @@ pub fn handle(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Res
     if let Some(id) = req["postedAnswer"].as_str().filter(|_| navigate) {
         return posted::kept(req, id);
     }
+    // (a reload of such an answer, which the user agreed to: the form is sent again)
+    let again;
+    let req = match req["postedForm"].as_str().filter(|_| navigate) {
+        Some(id) => {
+            again = posted::sent_again(req, id)?;
+            &again
+        }
+        None => req,
+    };
     let mut reply = handle_with_destination(req, net, stores, dest, timeout)?;
     if reply.as_object_mut().is_some_and(|r| r.remove("_posted").is_some()) {
         posted::keep(req, &mut reply);

@@ -1,0 +1,37 @@
+plain: load: localhost reload-frame.html?plain, POST 1 a=plain, d
+plain: load: localhost reload-frame.html?plain, POST 2 a=plain, set
+plain: sent again: load: localhost reload-frame.html?plain, POST 3 a=plain, d
+nostore: load: localhost reload-frame.html?nostore, POST 1 a=nostore, d
+nostore: load: localhost reload-frame.html?nostore, POST 2 a=nostore, d
+nostore: sent again: load: localhost reload-frame.html?nostore, POST 3 a=nostore, d
+see303: load: localhost reload-frame.html?after303, GET, d
+see303: load: localhost reload-frame.html?after303, GET, set
+see303: sent again: load: localhost reload-frame.html?after303, GET, d
+keep307: load: localhost reload-frame.html?after307, POST 1 a=keep307, d
+keep307: load: localhost reload-frame.html?after307, GET, set
+keep307: sent again: load: localhost reload-frame.html?after307, POST 3 a=keep307, d
+pushed: load: localhost reload-frame.html?pushed, POST 1 a=pushed, d
+pushed: load: localhost reload-frame.html?pushedOn, GET, set
+pushed: sent again: load: localhost reload-frame.html?pushed, POST 2 a=pushed, d
+pushedSame: load: localhost reload-frame.html?pushedSame, POST 1 a=pushedSame, d
+pushedSame: load: localhost reload-frame.html?pushedSame, GET, set
+pushedSame: sent again: load: localhost reload-frame.html?pushedSame, POST 3 a=pushedSame, d
+replaced: load: localhost reload-frame.html?replaced, POST 1 a=replaced, d
+replaced: load: localhost reload-frame.html?replacedOn, GET, set
+replaced: sent again: load: localhost reload-frame.html?replaced, POST 2 a=replaced, d
+fragment: load: localhost reload-frame.html?fragment, POST 1 a=fragment, d
+fragment: load: localhost reload-frame.html?fragment#there, POST 2 a=fragment, set
+fragment: sent again: load: localhost reload-frame.html?fragment, POST 3 a=fragment, d
+pushedHash: load: localhost reload-frame.html?pushedHash, POST 1 a=pushedHash, d
+pushedHash: load: localhost reload-frame.html?pushedHash#there, GET, set
+pushedHash: sent again: load: localhost reload-frame.html?pushedHash, POST 3 a=pushedHash, d
+again: load: localhost reload-frame.html?again, POST 1 a=again, d
+again: load: localhost reload-frame.html?again, POST 2 a=again, d
+again: load: localhost reload-frame.html?again, POST 3 a=again, set
+again: sent again: load: localhost reload-frame.html?again, POST 4 a=again, d
+port: load: localhost reload-frame.html?port, POST 1 a=port, d
+port: load: localhost reload-frame.html?port, POST 2 a=port, set
+port: sent again: load: localhost reload-frame.html?port, POST 3 a=port, d
+far: load: 127.0.0.1 reload-frame.html?far, POST 1 a=far, d
+far: load: 127.0.0.1 reload-frame.html?far, POST 2 a=far, set
+far: sent again: load: 127.0.0.1 reload-frame.html?far, POST 3 a=far, d

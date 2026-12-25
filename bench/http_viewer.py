@@ -168,7 +168,8 @@ def after_notice(viewer):
     """Whether a poll has news beyond batches: a notice, or a navigation's start or end, it has not
     given yet"""
     return (viewer.polled_notice != viewer.notice_seq or viewer.polled_navigating != viewer.navigating or
-            viewer.polled_windows != viewer.windows_seq or viewer.polled_slow != viewer.slow_seq)
+            viewer.polled_windows != viewer.windows_seq or viewer.polled_slow != viewer.slow_seq or
+            viewer.polled_question != viewer.question_seq)
 
 
 # (GAPS B448) How long a page script may run with no viewer attached, in seconds of script time: there
@@ -305,6 +306,11 @@ class Viewer:
         self.navigating = None
         self.notice = None
         self.notice_seq = 0
+        # whether to send a form again to reload its answer (ask_to_send_form): {"id", "url", "fid": the
+        # runtime that asked, "agreed"}, until it is answered or the document is left
+        self.question = None
+        self.question_seq = 0
+        self.polled_question = 0
         self.navigated_sessions = set()
         self.committed_at = None
         self.polled_notice = 0
@@ -412,6 +418,8 @@ class Viewer:
         with self.lock:
             ch = self.frames.pop(fid, None)
             self._forget_pieces(lambda of, data, at: of == fid)
+            if self.question and self.question["fid"] == fid:
+                self._ask(None)
             self._script_ended(fid)
             for ev in (ch or {}).get("events", []):
                 if ev.get("type") == "control":
@@ -641,6 +649,9 @@ class Viewer:
             result["navigation"] = {"state": "loading", "url": self.navigating}
         if self.notice:
             result["notice"] = {"seq": self.notice_seq, "text": self.notice}
+        if self.question:
+            result["question"] = {"id": self.question["id"], "url": self.question["url"]}
+        self.polled_question = self.question_seq
         changed = [w for w in self.windows.values() if w["seq"] > self.windows_floor]
         if changed:
             result["windows"] = sorted((dict(w) for w in changed), key=lambda w: w["seq"])
@@ -721,9 +732,38 @@ class Viewer:
             self.closed = True
         self.stop()
 
+    def ask_to_send_form(self, fid, url, agreed):
+        """Ask the user whether to send the form again whose answer is at `url` in runtime `fid`, in
+        place of any earlier question. If they agree, the runtime gets the event `agreed()`. The question
+        waits for a viewer to attach, and goes with the page's or the frame's document."""
+        with self.lock:
+            self._ask({"id": self.question_seq + 1, "url": str(url)[:2000], "fid": fid, "agreed": agreed, "notice": self.notice_seq})
+
+    def _ask(self, question):
+        self.question, self.question_seq = question, self.question_seq + 1
+        self._notify_all()
+
+    def answer_question(self, session, ident, agree):
+        """The user's answer. Nothing when the question is gone, or another has taken its place: they
+        agreed to the one they saw."""
+        with self.lock:
+            self._check(session)
+            question = self.question
+            if question is None or type(ident) is not int or question["id"] != ident:
+                return {}
+            self._ask(None)
+            if question["notice"] == self.notice_seq:
+                self.notice = None      # (it says why the reload was not made: the user knows)
+            fid = question["fid"]
+            if agree is True and (fid is None or fid in self.frames):
+                (self.events if fid is None else self.frames[fid]["events"]).append(question["agreed"]())
+            return {}
+
     def navigation_started(self, url):
         with self.lock:
             self.navigating = url
+            if self.question:
+                self._ask(None)
             self.navigating_windows = bool(self.open_windows())
             self._notify_all()
 
@@ -736,11 +776,12 @@ class Viewer:
             self.observer.navigation_outcome("failed", url, f"the load of {url} failed: {why}; the document stays")
 
     def navigation_notice(self, text, url=None):
+        """A navigation was not made, and `text` says why; whether it was a control client's
+        (page.navigate), which is told."""
         with self.lock:
             self.stats["navigation_refusals"] += 1
             self._notice(text)
-        if self.observer:
-            self.observer.navigation_outcome("refused", url, text)
+        return bool(self.observer and self.observer.navigation_outcome("refused", url, text))
 
     def _notice(self, text):
         self.notice, self.notice_seq = text[:2000], self.notice_seq + 1
@@ -1595,6 +1636,8 @@ class BaseService:
         if op == "detach":
             viewer.detach(req["session"])
             return {}
+        if op == "answer":
+            return viewer.answer_question(req["session"], req["id"], req["agree"])
         if op == "stop-script":
             return viewer.stop_script(req["session"], req["id"])
         if op == "stop":
