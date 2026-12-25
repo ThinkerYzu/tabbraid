@@ -553,6 +553,17 @@ static bool FillFields(JSContext* cx, int i, JS::HandleObject init, JS::HandleOb
   return true;
 }
 
+// DragEventInit's and initDragEvent's dataTransfer: a DataTransfer or null. `what` names it.
+static bool CheckDataTransfer(JSContext* cx, JS::HandleValue v, const char* what) {
+  if (v.isNullOrUndefined()) return true;
+  if (!v.isObject()) return ThrowTypeError(cx, "%s is not an object.", what);
+  JS::RootedValueArray<1> arg(cx);
+  arg[0].set(v);
+  JS::RootedValue yes(cx);
+  if (!CallMrtHook(cx, "isDataTransfer", arg, &yes)) return false;
+  return yes.isTrue() || ThrowTypeError(cx, "%s does not implement interface DataTransfer.", what);
+}
+
 // Constructs an event of interface `i` (the constructor's steps, for `new` and for createEvent):
 // `type` already a string, `init` the dictionary or null, `proto` the new object's prototype.
 static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleString type, JS::HandleObject init,
@@ -573,9 +584,7 @@ static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleStr
   }
   if (i == IFACE_DragEvent) {
     if (!InitMember(cx, init, "dataTransfer", &v)) return false;
-    if (!v.isNullOrUndefined() && (!v.isObject() || JS::IsCallable(&v.toObject()))) {
-      return ThrowTypeError(cx, "%s: 'dataTransfer' member of DragEventInit is not an object.", what);
-    }
+    if (!CheckDataTransfer(cx, v, (std::string(what) + ": 'dataTransfer' member of DragEventInit").c_str())) return false;
   }
   // (FormDataEventInit's formData is required)
   if (i == IFACE_FormDataEvent) {
@@ -1030,12 +1039,6 @@ static bool CompositionEvent_initCompositionEvent(JSContext* cx, unsigned argc, 
   return RecordSet(cx, record, "data", data);
 }
 
-// DragEventInit's and initDragEvent's dataTransfer: an object or null (the runtime has no
-// DataTransfer)
-static bool CheckDataTransfer(JSContext* cx, JS::HandleValue v, const char* what) {
-  if (v.isNullOrUndefined() || (v.isObject() && !JS::IsCallable(&v.toObject()))) return true;
-  return ThrowTypeError(cx, "%s is not an object.", what);
-}
 static bool DragEvent_initDragEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject record(cx, ReceiverRecord(args));

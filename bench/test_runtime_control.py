@@ -2747,6 +2747,36 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             picked = "gone NotAllowedError,list NotAllowedError" if name == "driver" else "gone NotSupportedError,list shown"
             step(name, act, "pick", [picked + ",date NotAllowedError", False, "v", popover])
 
+    def test_file_input_submission(self):
+        """The files a page puts in a file input are sent with its form: their bytes in multipart/form-data,
+        their names in the other encodings (task 7b792)."""
+        info = self.open("form.html")
+        self.click_keep()
+        self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', `<form id="files" method="post" target="to"><input type="file" name="f" multiple>
+                <input type="file" name="none"></form><iframe name="to"></iframe>`);
+            const f = document.getElementById('files'), t = new DataTransfer();
+            t.items.add(new File([Uint8Array.of(0, 255, 13)], 'a.bin', {type: 'a/b'}));
+            t.items.add(new File(['two'], 'b c.txt'));
+            f.elements.f.files = t.files;
+            const frame = document.querySelector('iframe[name=to]'), kinds = ['multipart/form-data', 'application/x-www-form-urlencoded', 'text/plain'];
+            return new Promise(done => {
+                const next = () => {
+                    if (!kinds.length) return done();
+                    f.enctype = kinds.shift(); f.action = '/second.html?' + kinds.length; f.submit();
+                };
+                frame.onload = next; next();
+            });
+        }""", "files")
+        self.assertEqual([path for path, _, _ in self.posted], ["/second.html?2", "/second.html?1", "/second.html?0"])
+        boundary = b"--" + self.posted[0][1].split("boundary=")[1].encode()
+        part = b'\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\nContent-Type: %s\r\n\r\n%s\r\n'
+        self.assertEqual(self.posted[0][2], boundary + part % (b"f", b"a.bin", b"a/b", b"\0\xff\r") + boundary +
+                         part % (b"f", b"b c.txt", b"application/octet-stream", b"two") + boundary +
+                         part % (b"none", b"", b"application/octet-stream", b"") + boundary + b"--\r\n")
+        self.assertEqual(self.posted[1][2], b"f=a.bin&f=b+c.txt&none=")
+        self.assertEqual(self.posted[2][2], b"f=a.bin\r\nf=b c.txt\r\nnone=\r\n")
+
     def test_click_submits_once(self):
         """form.submit() in a click's listener is dropped when the click submits the form too, and made
         when the listener cancels the click: a driver's click, the owner's, and Enter (task 6dd07)."""

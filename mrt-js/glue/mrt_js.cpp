@@ -6158,7 +6158,7 @@ static uint32_t CloneWithValues(JSContext* cx, uint32_t aNode, bool aDeep, uint3
   };
   for (size_t i = 0; i < count; i++) {
     args[1].setUndefined();
-    if (controlValue(ids[2 * i], &value) && value.isString()) {
+    if (controlValue(ids[2 * i], &value) && !value.isUndefined()) {
       args[1].set(value);
       if (controlValue(ids[2 * i + 1], &ignored)) continue;
     }

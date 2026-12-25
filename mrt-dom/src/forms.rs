@@ -929,7 +929,7 @@ impl Dom {
     /// control and input type), whether or not the control is barred from constraint validation:
     /// `required` with no value. A text-like input or a textarea must be mutable (not disabled or
     /// readonly) and have an empty value; a checkbox not checked; a radio's group must have a
-    /// required radio and none checked; a file input (no file is ever chosen here); a select
+    /// required radio and none checked; a file input with no files; a select
     /// with no selected option but its placeholder label option.
     pub fn value_missing(&self, id: NodeId) -> bool {
         let mutable = |id: NodeId| self.disabled_state(id) != Some(true) && self.attr_in(id, 0, "readonly").is_none();
@@ -945,7 +945,8 @@ impl Dom {
                 }
                 match t.as_str() {
                     "checkbox" => !self.input_checkedness(id),
-                    "file" => true,
+                    // (bridge.js keeps the files; a dirty value that is not empty says there are some)
+                    "file" => self.form_state(id) & (FORM_VALUE_DIRTY | FORM_VALUE_EMPTY) != FORM_VALUE_DIRTY,
                     _ if DEFAULT_MODE.contains(&t.as_str()) => false,
                     // (a default value such as "1." or "1,5": Gecko's input counts as empty for the
                     // placeholder, but its value is the number)

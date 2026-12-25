@@ -1953,7 +1953,7 @@
     out += flag("disabled", isDisabled(el)) + flag("readonly", native && has(el, "readonly") || attr(el, "aria-readonly") === "true");
     if (name === "select") out += selectMembers(el);
     else if (native && isSecret(el, type)) out += ',"filled":' + isFilled(el);
-    else if (type === "file") {} // (its files are not the page's to say, nor kept here)
+    else if (type === "file") {} // (its files are not the page's to say)
     else if (type === "contenteditable") out += textMember("value", innerTextOf(el, READ_VALUE, true, null), READ_VALUE);
     else if (type === "checkbox" || type === "radio" || type === "switch") {
       const state = native ? formState(el) : 0;

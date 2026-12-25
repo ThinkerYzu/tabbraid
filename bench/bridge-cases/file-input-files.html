@@ -1,0 +1,148 @@
+<!doctype html>
+<!-- The files of a file input, and DataTransfer, against release Firefox:
+     bench/compare_bridge.py file-input-files (GAPS B523). A page's own files put in an input with a
+     DataTransfer; what its value, validity, FormData, copies and reset make of them; the members of
+     DataTransfer, DataTransferItemList and DataTransferItem; and a DragEvent's dataTransfer. -->
+<html><head><meta charset="utf-8"><title>file-input-files</title></head><body><p>file input files</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", e.name, e.message); } };
+  const E = f => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } };
+  const here = document.getElementById("here");
+  const put = html => { here.innerHTML = html; return here.firstElementChild; };
+  const file = (name, text = name, type = "text/plain") => new File([text], name, { type, lastModified: 5 });
+  const transfer = (...files) => { const dt = new DataTransfer(); for (const f of files) dt.items.add(f); return dt; };
+  const names = list => [...list].map(f => f.name);
+  const items = dt => [...dt.items].map(i => i.kind + " " + i.type);
+  const all = dt => [items(dt), dt.types, names(dt.files), dt.items.length];
+
+  // the interfaces (webkitGetAsEntry is not there yet)
+  for (const n of ["DataTransfer", "DataTransferItemList", "DataTransferItem"]) {
+    const C = window[n], proto = C.prototype, own = Object.getOwnPropertyDescriptor(window, n);
+    L(n, C.name, C.length, String(C).replace(/\s+/g, " "), Object.getPrototypeOf(proto) === Object.prototype, own.enumerable, own.writable, own.configurable);
+    for (const key of [...Object.getOwnPropertyNames(proto).sort(), Symbol.iterator, Symbol.toStringTag]) {
+      if (!Object.hasOwn(proto, key) || key === "webkitGetAsEntry") continue;
+      const d = Object.getOwnPropertyDescriptor(proto, key);
+      L(n, String(key), d.get ? "get" + (d.set ? " set" : "") : typeof d.value === "function" ? "function " + d.value.name + " " + d.value.length : String(d.value), d.enumerable, d.configurable, d.writable ?? "");
+      T(`${n}.${String(key)} of another object`, () => { const f = d.get || d.value; return typeof f === "function" && key !== "constructor" && key !== Symbol.iterator ? f.call({}) : "none"; });
+    }
+    T(`${n} called`, () => C());
+    if (n !== "DataTransfer") T(`new ${n}`, () => new C());
+  }
+  T("iterator", () => DataTransferItemList.prototype[Symbol.iterator] === Array.prototype.values);
+  T("subclass", () => { class D extends DataTransfer { get own() { return 1; } } const d = new D(); d.setData("a/b", "c"); return [d.own, d instanceof DataTransfer, d.getData("a/b"), String(d)]; });
+
+  // a new one
+  T("new", () => { const d = new DataTransfer(); return [...all(d), d.dropEffect, d.effectAllowed, d.items === d.items, d.files === d.files, d.types === d.types, Object.isFrozen(d.types), d.mozCursor, d.mozUserCancelled, d.mozSourceNode, Object.keys(d), String(d.items), String(d.files)]; });
+  T("effects", () => ["none", "copy", "move", "copyMove", "link", "copyLink", "linkMove", "all", "uninitialized", "COPY", "", "x", null].map(v => { const d = new DataTransfer(); d.dropEffect = d.effectAllowed = "copy"; d.dropEffect = v; d.effectAllowed = v; return [d.dropEffect, d.effectAllowed]; }));
+  T("cursor", () => ["default", "auto", "x", "Default"].map(v => { const d = new DataTransfer(); d.mozCursor = "default"; d.mozCursor = v; return d.mozCursor; }));
+  T("read only", () => { "use strict"; const d = new DataTransfer(); return ["items", "types", "files"].map(k => { const v = d[k]; return E(() => { d[k] = 1; return d[k] === v; }); }); });
+
+  // strings
+  const FORMATS = ["text", "Text", "TEXT/PLAIN", "text/unicode", "url", "URL", "text/uri-list", "text/html", "a b", "x", "", "Files", "\u0130", "\u212a"];
+  for (const f of FORMATS) T(`setData ${f}`, () => { const d = new DataTransfer(); d.setData(f, "data"); return [...all(d), FORMATS.map(g => d.getData(g))]; });
+  T("setData again", () => { const d = new DataTransfer(); d.setData("a", "1"); d.setData("b", "2"); const i = d.items[0], t = d.types; d.setData("A", "3"); return [items(d), d.getData("a"), i === d.items[0], t === d.types, d.types]; });
+  T("setData values", () => [null, undefined, 1, {}, ""].map(v => { const d = new DataTransfer(); d.setData(v, v); return [items(d), d.getData(v)]; }));
+  for (const t of ["text/x-moz-url", "text/x-moz-url-data", "application/x-moz-file", "application/x-moz-custom-clipdata", "Application/X-Moz-File", "x-moz-a", "a/x-moz-b"]) {
+    T(`internal ${t}`, () => { const d = new DataTransfer(); return [E(() => d.setData(t, "1")), E(() => String(d.items.add("2", t))), E(() => String(d.items.add(file("f", "", t)))), items(d)]; });
+  }
+  T("url lists", () => ["http://a/\nhttp://b/", "#c\nhttp://a/", "#c\r\n http://a/ \r\nx", "#c", "", "\nhttp://a/", "#a\n", "#a\n#b\nx", " #a\nx", "\u00a0x\u00a0", "\fx\v"].map(v => { const d = new DataTransfer(); d.setData("url", v); return [d.getData("url"), d.getData("URL"), d.getData("text/uri-list")]; }));
+  T("clearData", () => [[], [undefined], [""], ["text"], ["A"], ["nothing"], [null], ["text/plain"], ["Files"]].map(args => { const d = transfer(file("f", "", "a")); d.setData("text", "1"); d.setData("a", "2"); d.setData("null", "3"); const t = d.types; const r = d.clearData(...args); return [r, ...all(d), t === d.types]; }));
+  T("clearData of nothing", () => { const d = new DataTransfer(); return [d.clearData(), d.clearData("x")]; });
+  T("arguments", () => { const d = new DataTransfer(); return [E(() => d.setData()), E(() => d.setData("a")), E(() => d.getData()), E(() => d.setData(Symbol(), "a").x) !== 1, E(() => d.setDragImage()), E(() => d.setDragImage(1, 2, 3)), E(() => d.setDragImage({}, 2, 3)), E(() => d.setDragImage(document, 2, 3)), E(() => d.setDragImage(here, 2, 3)), E(() => d.addElement()), E(() => d.addElement(null)), E(() => d.addElement({})), E(() => d.addElement(here))]; });
+
+  // items
+  T("add strings", () => { const d = new DataTransfer(), out = []; for (const a of [["1", "text"], ["2", "text/plain"], ["3", ""], ["4", "URL"], ["5", "a", 6], [null, undefined], [file("f"), "g"]]) out.push(E(() => { const i = d.items.add(...a); return [i.kind, i.type, i === d.items[d.items.length - 1], i.getAsFile()]; })); return [out, ...all(d), d.getData("undefined"), d.getData("g")]; });
+  T("add files", () => { const d = new DataTransfer(), f = file("f"), i = d.items.add(f), j = d.items.add(f), k = d.items.add(file("g", "", "Image/PNG")); return [i === d.items[0], i !== j, i.getAsFile() === f, d.files[0] === f, d.files[1] === f, k.type, ...all(d)]; });
+  T("add arguments", () => { const d = new DataTransfer(); return [[], [1], ["a"], [null], [{}], [new Blob(["x"])], [here]].map(a => E(() => String(d.items.add(...a)))); });
+  T("mixed", () => { const d = new DataTransfer(); d.items.add("1", "a"); d.items.add(file("f")); d.items.add("2", "b"); d.items.add(file("g")); const t = d.types; return [...all(d), t]; });
+  T("a file's type is no format", () => { const d = transfer(file("f", "x", "text/plain")); const before = d.getData("text"); d.setData("text", "1"); return [before, d.getData("text"), ...all(d)]; });
+  T("live", () => {
+    const d = new DataTransfer(), list = d.files, own = d.items, out = [];
+    const a = d.items.add(file("a")); out.push(d.files === list, names(list), 0 in list, list.item(0).name, list.item(1));
+    d.items.add(file("b")); d.setData("s", "1"); d.items.add(file("c")); out.push(names(list), Object.keys(list), Object.keys(own), own.length);
+    d.items.remove(1); out.push(names(list), items(d), Object.keys(own), 2 in list, list[2], own[3]);
+    d.items.remove(9); d.items.remove(-1); out.push(items(d)); d.items.remove("0"); out.push(items(d), names(list), a.kind, a.type, a.getAsFile() && a.getAsFile().name);
+    d.items.clear(); out.push(...all(d), d.files === list, d.items === own, list.length, list[0]);
+    d.items.clear(); d.items.add(file("z")); out.push(names(list));
+    return out;
+  });
+  T("remove", () => { const d = transfer(file("a"), file("b")); return [E(() => d.items.remove()), E(() => d.items.remove(4294967296)), names(d.files), E(() => d.items.remove(undefined)), names(d.files), E(() => d.items.remove(NaN)), names(d.files)]; });
+  T("getAsString arguments", () => { const d = transfer(file("a")); d.setData("s", "1"); return [...d.items].map(i => [E(() => i.getAsString()), E(() => i.getAsString(null)), E(() => i.getAsString(undefined)), E(() => i.getAsString(1)), E(() => i.getAsString({})), E(() => i.getAsString({ handleEvent() {} }))]); });
+  await new Promise(done => {
+    const d = transfer(file("a")), order = []; d.setData("s", "text");
+    d.items[0].getAsString(() => order.push("file"));
+    const s = d.items[1]; s.getAsString(function (...a) { order.push(["string", ...a, this === window]); });
+    d.setData("s", "changed"); d.items.clear(); s.getAsString(v => order.push(["after clear", v, s.kind, s.type]));
+    order.push("sync"); Promise.resolve().then(() => order.push("microtask"));
+    setTimeout(() => { L("getAsString", JSON.stringify(order)); done(); }, 50);
+  });
+
+  // a file input
+  T("set", () => {
+    const i = put("<input type=file>"), d = transfer(file("a.txt"), file("b.txt")), was = i.files, out = [];
+    let events = 0; i.oninput = i.onchange = () => events++;
+    i.files = d.files;
+    out.push(i.files === d.files, was.length, i.files.length, i.value, i.getAttribute("value"), events, i.webkitEntries.length, i.files[0] === d.files[0]);
+    d.items.add(file("c.txt")); out.push(names(i.files), i.value);
+    d.items.clear(); out.push(names(i.files), i.value, i.validity.valid);
+    return out;
+  });
+  T("the list changes, the files stay", () => { const f = put("<form><input type=file name=n required></form>"), d = transfer(file("a")); f[0].files = d.files; d.items.clear(); d.items.add(file("b")); d.items.add(file("c")); const copy = f[0].cloneNode(); return [names(f[0].files), names(new FormData(f).getAll("n")), f[0].value, names(copy.files), f[0].validity.valueMissing]; });
+  T("value", () => ["", "a", "a/b", "a\\b", "\u00e9 \"x\"", "a\nb"].map(n => { const i = put("<input type=file>"); i.files = transfer(file(n), file("second")).files; const v = i.value; return [v, E(() => { i.value = "x"; }), i.files.length, E(() => { i.value = ""; }), i.value, i.files.length]; }));
+  T("value null", () => { const i = put("<input type=file>"); i.files = transfer(file("a")).files; const l = i.files; i.value = null; return [i.value, i.files === l, l.length, i.files.length]; });
+  T("two inputs", () => { const f = put("<form><input type=file name=a><input type=file name=b multiple></form>"); f[0].files = f[1].files = transfer(file("x"), file("y")).files; const same = f[0].files === f[1].files; f[0].value = ""; return [same, names(f[0].files), names(f[1].files), names(new FormData(f).getAll("a")), names(new FormData(f).getAll("b"))]; });
+  T("null and others", () => { const i = put("<input type=file>"), l = transfer(file("a")).files; i.files = l; i.files = null; const a = i.files === l; i.files = undefined; return [a, i.files === l, E(() => { i.files = [file("b")]; }), i.files === l, E(() => { i.files = transfer(file("b")); }), i.value]; });
+  T("other types", () => { const i = put("<input>"), l = transfer(file("a")).files; i.files = l; const a = i.files; i.type = "file"; const b = i.files.length; i.files = l; i.type = "text"; const c = [i.files, i.value]; i.type = "file"; return [a, b, c, i.files.length, i.value, new DataTransfer().files.length]; });
+  T("FormData", () => {
+    const f = put("<form><input type=file name=n multiple><input type=file name=e><input type=file><input type=file name=d disabled></form>"), a = file("a", "12", "x/y"), b = file("b");
+    for (const i of f) if (i.name !== "e") i.files = transfer(a, b).files;
+    const d = new FormData(f);
+    return [[...d.keys()], d.getAll("n")[0] === a, d.getAll("n")[1] === b, d.get("e").name, d.get("e").size, d.get("e").type];
+  });
+  T("required", () => {
+    const f = put("<form><input type=file name=n required value=x></form>"), i = f[0], out = [], look = () => out.push([i.validity.valueMissing, i.checkValidity(), i.matches(":invalid"), i.validationMessage === ""]);
+    look(); i.files = transfer(file("a")).files; look(); i.files = new DataTransfer().files; look(); i.files = transfer(file("")).files; look(); i.value = ""; look();
+    i.files = transfer(file("a")).files; f.reset(); look(); out.push(i.files.length, i.value);
+    i.files = transfer(file("a")).files; i.type = "text"; i.removeAttribute("value"); look(); i.type = "file"; look();
+    i.files = transfer(file("a")).files; i.disabled = true; look();
+    return out;
+  });
+  T("copies", () => {
+    const p = put("<div><input type=file required></div>"), i = p.firstChild; i.files = transfer(file("a"), file("b")).files;
+    const copies = [i.cloneNode(), p.cloneNode(true).firstChild, document.importNode(i), document.implementation.createHTMLDocument("").importNode(i)];
+    // (Firefox works out the validity of a copy that is in no document only when it is next changed or put in one)
+    p.append(...copies.map(c => document.adoptNode(c)));
+    const out = copies.map(c => [c.files === i.files, names(c.files), c.files[0] === i.files[0], c.value, c.validity.valueMissing]);
+    copies[0].value = ""; out.push(names(i.files), names(copies[1].files));
+    p.innerHTML = p.innerHTML; out.push(p.firstChild.files.length);
+    return out;
+  });
+  T("moved to another document", () => { const i = put("<input type=file name=n>"); i.files = transfer(file("a")).files; const l = i.files, d = document.implementation.createHTMLDocument(""); d.adoptNode(i); return [i.files === l, i.value]; });
+  T("another window", () => {
+    const f = document.createElement("iframe"); here.append(f); const w = f.contentWindow, out = [];
+    const form = w.document.createElement("form"), i = w.document.createElement("input"); i.type = "file"; i.name = "n"; form.append(i); w.document.body.append(form);
+    i.files = transfer(file("a")).files; out.push(names(i.files), i.value, i.files instanceof FileList, names(new FormData(form).getAll("n")), names(new w.FormData(form).getAll("n")), names(i.cloneNode().files), names(document.importNode(i).files));
+    const d = new w.DataTransfer(); out.push(d instanceof w.DataTransfer, d instanceof DataTransfer, d.files instanceof w.FileList, d.items instanceof w.DataTransferItemList);
+    d.items.add(new w.File(["x"], "w")); const mine = put("<input type=file>"); mine.files = d.files; out.push(names(mine.files), mine.value, mine.files === d.files);
+    out.push(DataTransfer.prototype.getData.call(d, "x"), Object.getOwnPropertyDescriptor(DataTransfer.prototype, "files").get.call(d) === d.files);
+    return out;
+  });
+  T("the page's own members", () => {
+    const i = put("<input type=file>"), l = transfer(file("a")).files, name = Object.getOwnPropertyDescriptor(File.prototype, "name");
+    Object.defineProperty(File.prototype, "name", { configurable: true, get() { return "page's"; } });
+    try { i.files = l; return [i.value, i.files.length]; } finally { Object.defineProperty(File.prototype, "name", name); }
+  });
+
+  // a DragEvent's
+  T("DragEvent", () => { const d = transfer(file("a")), e = new DragEvent("drop", { dataTransfer: d }); let seen; here.addEventListener("drop", x => { seen = x.dataTransfer === d && names(x.dataTransfer.files); }, { once: true }); here.dispatchEvent(e); d.setData("a", "b"); return [seen, items(d)]; });
+  T("DragEvent others", () => [null, undefined, 5, "x", {}, [], () => {}, here, d => d].map(v => E(() => String(new DragEvent("drop", { dataTransfer: v }).dataTransfer))));
+  T("initDragEvent others", () => [new DataTransfer(), null, undefined, 5, {}, () => {}].map(v => E(() => { const e = document.createEvent("DragEvent"); e.initDragEvent("x", true, true, window, 0, 0, 0, 0, 0, false, false, false, false, 0, null, v); return String(e.dataTransfer); })));
+  T("structuredClone", () => [new DataTransfer(), transfer(file("a")).items].map(v => E(() => String(structuredClone(v)))));
+  here.textContent = "";
+  log.push("done");
+})();
+</script></body></html>

@@ -553,6 +553,11 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js shared.openPopovers", "nodes"),
     ("bridge.js fileEntries", "nodes"),
     ("bridge.js listLengths", "objects"),
+    ("bridge.js shared.listLengths", "objects"),
+    // (task 7b792) a file input's files, and the state of DataTransfers, their lists and their items
+    ("bridge.js inputFiles", "nodes"),
+    ("bridge.js shared.inputFiles", "nodes"),
+    ("bridge.js shared.dataTransfers", "objects"),
     ("bridge.js textareaValues", "nodes"),
     // (task 4400a) an output's default value, while its value is script's
     ("bridge.js outputDefaults", "nodes"),
@@ -899,6 +904,10 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("FormData", "save"),
     // (task 780bf) its length is in bridge.js's listLengths, an "objects" table
     ("FileList", "save"),
+    // (task 7b792) their state is in bridge.js's shared.dataTransfers
+    ("DataTransfer", "save"),
+    ("DataTransferItemList", "save"),
+    ("DataTransferItem", "save"),
     // (task fddfa) their state is in bridge.js's internalsStates and customStates
     ("ElementInternals", "save"),
     ("CustomStateSet", "save"),

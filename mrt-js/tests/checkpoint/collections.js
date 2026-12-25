@@ -87,6 +87,20 @@ if (lists.bridged) {
   button.popoverTargetElement = pop;
   button.commandForElement = document.getElementById("out");
   pop.showPopover();
+  // (task 7b792: an input with files from a DataTransfer, whose items then change; and one that is
+  // only the page's)
+  const picked = document.createElement("input"), transfer = new DataTransfer();
+  picked.type = "file";
+  picked.name = "picked";
+  picked.required = true;
+  transfer.setData("text", "carried");
+  transfer.items.add(new File(["one"], "one.txt", { type: "text/plain", lastModified: 5 }));
+  picked.files = transfer.files;
+  transfer.items.add(new File(["two"], "two.txt"));
+  lists.picked = picked;
+  lists.transfer = transfer;
+  lists.transferItem = transfer.items[1];
+  lists.transferTypes = transfer.types;
   select.selectedIndex = 2;
   lists.sheet = document.querySelector("style").sheet;
   lists.sheet.note = "sheet expando";

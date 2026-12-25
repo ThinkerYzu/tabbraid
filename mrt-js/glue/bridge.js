@@ -5878,7 +5878,8 @@
   // adapter __mrtList (op 0). DOMRectList and StyleSheetList stay JS interfaces of their pieces.
   const listNative = global.__mrtList;
   delete global.__mrtList;
-  const listLengths = new WeakMap();
+  // (one table for all windows: a page may give a list of one to another's member)
+  const listLengths = share("listLengths", () => new WeakMap());
   const weakMapCall = (name) => Function.prototype.call.bind(WeakMap.prototype[name]);
   const listLengthOf = weakMapCall("get"), listLengthSet = weakMapCall("set"), listLengthHas = weakMapCall("has");
   // (a native list's members as an array, undefined for anything else)
@@ -5914,12 +5915,14 @@
   const HTMLCollection = global.__mrt.nativeInterface("HTMLCollection");
   const DOMRectList = listClass("DOMRectList");
   const FileList = listClass("FileList");
-  const makeList = (C, items) => {
-    const list = objectCreate(C.prototype);
+  // the members of such a list written again, for a live one
+  const fillList = (list, items) => {
+    for (let i = listLengthOf(listLengths, list) || 0; i > items.length;) delete list[--i];
     for (let i = 0; i < items.length; i++) defineOwn(list, i, { value: items[i], writable: false, enumerable: true, configurable: true });
     listLengthSet(listLengths, list, items.length);
     return list;
   };
+  const makeList = (C, items) => fillList(objectCreate(C.prototype), items);
   // (the JS lists named WeakRef here, which put the engine's lazily resolved class on the global at
   // this place: kept so the global's key order stays the one the fixture pins, until stage 8)
   void WeakRef;
@@ -7505,7 +7508,9 @@
   global.__mrt.controlRead = { __proto__: null };
   // The dirty value of `el`, an input or textarea of this window: undefined for none, or set to `value`
   // (a string), with no event. For the C++ layer's copies of nodes (CloneWithValues).
+  // A file input's is the array of its files.
   global.__mrt.controlValue = (el, value) => {
+    if (el.localName === "input" && typeOf(el) === "file") return value === undefined ? inputFiles.get(el) : setInputFiles(el, value);
     const values = el.localName === "textarea" ? "area" : "input";
     if (value === undefined) return global.__mrt.controlRead[values](el);
     controlCopies[values](el, value);
@@ -7514,6 +7519,18 @@
   const controlCopies = { __proto__: null };
   const customValidity = share("customValidity", () => new WeakMap());
   const typeOf = el => (readAttribute(el, "type") || "").toLowerCase();
+  // The files of each file input that has some, as an array (Gecko's mFilesOrDirectories): what its
+  // value, a submission and a copy of it read. Its FileList can be another object's, a DataTransfer's
+  // for one, and change later without them. The arena's dirty bit says that there are files, for
+  // `required`.
+  const inputFiles = share("inputFiles", () => new WeakMap());
+  const setInputFiles = (el, files) => {
+    if (files.length) {
+      inputFiles.set(el, files);
+      formControlNative(5, el);
+    } else inputFiles.delete(el);
+    setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, files.length ? FORM_VALUE_DIRTY : 0);
+  };
   // each resettable control's reset algorithm (HTML #concept-form-reset-control; Gecko's Reset() of
   // HTMLInputElement, HTMLTextAreaElement and HTMLSelectElement), by local name, filled in where
   // the control's state is kept: its dirty value and checkedness dropped, so its value, checkedness
@@ -7817,13 +7834,14 @@
       }
       return changed ? decimalText(value, e) : v;
     };
-    // A file input's files and webkitEntries, by the input, made when first read. Both are always
-    // empty: the runtime has no file picker. A change of the files or of the type drops them
-    // (HTMLInputElement::AfterSetFilesOrDirectories).
+    // A file input's files and webkitEntries, by the input, made when first read. webkitEntries is
+    // always empty: only a choice of the owner's fills it, and the runtime has no file picker. A
+    // change of the files or of the type drops both (HTMLInputElement::AfterSetFilesOrDirectories).
     const fileLists = new WeakMap(), fileEntries = new WeakMap();
     const dropFiles = el => {
       fileLists.delete(el);
       fileEntries.delete(el);
+      setInputFiles(el, []);
     };
     const sanitizeColor = (el, v) => {
       const flags = (hasAttribute(el, "alpha") ? 1 : 0) + (/^display-p3$/i.test(readAttribute(el, "colorspace") || "") ? 2 : 0);
@@ -8024,7 +8042,9 @@
         const mode = valueMode(el);
         if (mode === "value") return inputValues.has(el) ? dirtyValue(el, typeOf(el)) : cleanValue(el, typeOf(el), readAttribute(el, "value") ?? "");
         if (mode === "default/on") return readAttribute(el, "value") ?? "on";
-        return mode === "filename" ? "" : readAttribute(el, "value") ?? "";
+        if (mode !== "filename") return readAttribute(el, "value") ?? "";
+        const files = inputFiles.get(el), name = files ? blobImpl(files[0]).name : "";
+        return name && "C:\\fakepath\\" + name;
       };
       const setValue = (el, v) => {
         const mode = valueMode(el);
@@ -8053,12 +8073,14 @@
       };
       def("HTMLInputElement", "files", function () {
             if (typeOf(this) !== "file") return null;
-            return fileLists.get(this) || keepFor(fileLists, this, brand(makeList(FileList, [])));
+            return fileLists.get(this) || keepFor(fileLists, this, brand(makeList(FileList, inputFiles.get(this) || [])));
           }, function (v) {
             if (v === null || v === undefined) return;
             if (!implementsInterface(v, "FileList")) throw new TypeError("HTMLInputElement.files setter: Value being assigned does not implement interface FileList.");
             if (typeOf(this) !== "file") return;
+            const files = itemsOf(v);
             dropFiles(this);
+            setInputFiles(this, files);
             keepFor(fileLists, this, v);
           });
       def("HTMLInputElement", "webkitEntries", function () {
@@ -11875,8 +11897,8 @@
   const DIRNAME_TYPES = new Set(["hidden", "text", "search", "tel", "url", "email", "password", "submit", "reset", "button", "month", "week"]);
   // The values of the form's controls (Gecko's SubmitNamesValues of each), as [name, a string or a
   // File] in tree order: each enabled control with a name, a checkbox or radio only when checked, the
-  // submitter alone of the buttons, an image button as name.x and name.y (its last click), a file input as an
-  // empty file (no files are picked here); a form-associated custom element's value, if it has one
+  // submitter alone of the buttons, an image button as name.x and name.y (its last click), a file input as its
+  // files or, with none, an empty file; a form-associated custom element's value, if it has one
   // (a FormData's entries, whatever the element's name). `encoding`: what a hidden _charset_ says
   function controlEntries(form, submitter, encoding) {
     const out = [];
@@ -11904,7 +11926,9 @@
       if (c.localName === "input" && (t === "checkbox" || t === "radio") && !c.checked) continue;
       if (c.localName === "select") {
         for (const o of selectOptions(c)) if (!optionDisabled(o) && o.selected) add(name, o.value);
-      } else if (c.localName === "input" && t === "file") add(name, createBlob(new MultipartBlobImpl([], "application/octet-stream", "")));
+      } else if (c.localName === "input" && t === "file") {
+        for (const file of inputFiles.get(c) || [createBlob(new MultipartBlobImpl([], "application/octet-stream", ""))]) add(name, file);
+      }
       else if (c.localName === "input" && t === "hidden" && /^_charset_$/i.test(name)) { add(name, encoding); continue; }
       // (a submit button with no value attribute submits its default label)
       else if (c.localName === "input" && t === "submit" && !hasAttribute(c, "value")) add(name, "Submit Query");
@@ -13677,8 +13701,8 @@
     return { native, type: makeValidBlobType(type) };
   };
   let blobImplOf, createBlob;
-  // (the pieces' way to it, set below)
-  const newBlob = impl => createBlob(impl);
+  // (the pieces' way to them, set below)
+  const newBlob = impl => createBlob(impl), blobImpl = v => blobImplOf(v);
   // MultipartBlobImpl::InitializeBlob over BlobSet
   const blobImplsOf = (parts, nativeEOL) => {
     const list = [];
@@ -13710,9 +13734,15 @@
   class BlobInterface {
     #impl;
     static {
+      realmMember(null, "Blob.impl", v => (#impl in v ? v.#impl : undefined));
       // the impl of a Blob, or null; with `member`, a brand check that throws as Gecko's
       blobImplOf = (v, member, iface = "Blob") => {
-        if ((typeof v === "object" || typeof v === "function") && v !== null && #impl in v) return v.#impl;
+        if ((typeof v === "object" || typeof v === "function") && v !== null) {
+          if (#impl in v) return v.#impl;
+          // (another window's Blob: its class has the field; undefined for anything else)
+          const impl = realmMember(v, "Blob.impl")(v);
+          if (impl) return impl;
+        }
         if (member) throw new TypeError(`'${member}' called on an object that does not implement interface ${iface}.`);
         return null;
       };
@@ -13892,6 +13922,196 @@
   defineOwn(FormData.prototype, Symbol.toStringTag, { value: "FormData", configurable: true });
   pairIterable(FormData, "FormData", o => o._list);
   define(global, "FormData", FormData);
+
+  // ---- DataTransfer, DataTransferItemList and DataTransferItem (dom/events; GAPS B523) ----
+  //
+  // Only what a page makes with new DataTransfer(), which it can always write to: the runtime has no
+  // drag or clipboard of its own to give one. The state of all three is in one table:
+  //   a DataTransfer      { dropEffect, effectAllowed, cursor, list, items, files, types }: `list` its
+  //                       DataTransferItemList, `items` its items in order, `files` its FileList and
+  //                       `types` its types array once read, else null
+  //   a list              { transfer }, its DataTransfer
+  //   an item             { file, type, data }: `data` a string, or for a `file` the File
+  // The list and the FileList are live: their members are written again at each change (syncTransfer).
+  // webkitGetAsEntry is not there, so that a page takes getAsFile: the runtime has no FileSystemEntry.
+  const TRANSFER_INTERFACES = ["DataTransfer", "DataTransferItemList", "DataTransferItem"];
+  global.__mrt.isDataTransfer = v => implementsInterface(v, "DataTransfer");
+  if (!isWorker) lazyGlobals(TRANSFER_INTERFACES, () => {
+    // @PIECE data-transfer
+    const states = share("dataTransfers", () => new WeakMap());
+    const illegal = name => ({ [name]: function () { throw new TypeError("Illegal constructor."); } })[name];
+    const DataTransferItemList = illegal("DataTransferItemList"), DataTransferItem = illegal("DataTransferItem");
+    const DataTransfer = { DataTransfer: function () {
+      if (new.target === undefined) throw new TypeError("DataTransfer constructor: 'new' is required");
+      brand(this, DataTransfer);
+      const st = { dropEffect: "none", effectAllowed: "none", cursor: "auto", list: makeList(DataTransferItemList, []), items: [], files: null, types: null };
+      states.set(brand(st.list), { transfer: this });
+      states.set(this, st);
+    } }.DataTransfer;
+    // the state of a list's DataTransfer
+    const transferOf = list => states.get(states.get(list).transfer);
+    const needArguments = (args, n, member) => {
+      if (args.length < n) throw new TypeError(`${member}: At least ${n} argument${n > 1 ? "s" : ""} required, but only ${args.length} passed`);
+    };
+    const needElement = (v, member) => {
+      if (v === null || (typeof v !== "object" && typeof v !== "function")) throw new TypeError(`${member}: Argument 1 is not an object.`);
+      if (!implementsInterface(v, "Element")) throw new TypeError(`${member}: Argument 1 does not implement interface Element.`);
+    };
+    const filesIn = st => st.items.map(item => states.get(item)).filter(item => item.file).map(item => item.data);
+    const syncTransfer = st => {
+      fillList(st.list, st.items);
+      if (st.files) fillList(st.files, filesIn(st));
+      st.types = null;
+    };
+    const lower = v => v.replace(/[A-Z]+/g, c => c.toLowerCase());
+    // DataTransfer::GetRealFormat
+    const realFormat = v => {
+      const format = lower(v);
+      return format === "text" || format === "text/unicode" ? "text/plain" : format === "url" ? "text/uri-list" : format;
+    };
+    // DataTransfer::PrincipalMaySetData: Gecko's internal types are not a page's to set
+    const checkType = type => {
+      if (type.includes("/x-moz-") && !type.startsWith("text/x-moz-url")) throw new DOMException("The operation is insecure.", "SecurityError");
+    };
+    // the state of the string item of a type (a file item's type is no format)
+    const stringItem = (st, type) => st.items.map(item => states.get(item)).find(item => !item.file && item.type === type);
+    const addItem = (st, file, type, data) => {
+      const item = brand(objectCreate(DataTransferItem.prototype));
+      states.set(item, { file, type, data });
+      st.items.push(item);
+      syncTransfer(st);
+      return item;
+    };
+    const members = (C, name, own) => {
+      for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors(own))) defineOwn(C.prototype, key, { ...desc, enumerable: true });
+      defineOwn(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      define(global, name, C);
+    };
+    const EFFECTS = ["none", "copy", "move", "copyMove", "link", "copyLink", "linkMove", "all", "uninitialized"];
+    members(DataTransfer, "DataTransfer", {
+      // (nothing is dragged with it, so the image and the element are not kept)
+      setDragImage(image, x, y) {
+        needArguments(arguments, 3, "DataTransfer.setDragImage");
+        needElement(image, "DataTransfer.setDragImage");
+        void (x >> 0, y >> 0);
+      },
+      getData(format) {
+        needArguments(arguments, 1, "DataTransfer.getData");
+        format = `${format}`;
+        const item = format === "" ? undefined : stringItem(states.get(this), realFormat(format));
+        if (!item) return "";
+        if (lower(format) !== "url") return item.data;
+        // (the first URL of the list, whose lines with a # are comments)
+        const line = item.data.split("\n").find(text => text[0] !== "#");
+        return line === undefined ? "" : line.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+      },
+      setData(format, data) {
+        needArguments(arguments, 2, "DataTransfer.setData");
+        format = `${format}`;
+        data = `${data}`;
+        if (format === "") return;
+        if (format === "application/x-moz-custom-clipdata") throw new DOMException("Operation is not supported", "NotSupportedError");
+        const st = states.get(this), type = realFormat(format), item = stringItem(st, type);
+        checkType(type);
+        if (!item) addItem(st, false, type, data);
+        else {
+          item.data = data;
+          st.types = null;
+        }
+      },
+      // (the strings of a format, or all of them: files stay)
+      clearData() {
+        const st = states.get(this), type = arguments[0] === undefined ? "" : realFormat(`${arguments[0]}`);
+        const kept = st.items.filter(item => { const s = states.get(item); return s.file || (type !== "" && s.type !== type); });
+        if (kept.length === st.items.length) return;
+        st.items = kept;
+        syncTransfer(st);
+      },
+      addElement(element) {
+        needArguments(arguments, 1, "DataTransfer.addElement");
+        needElement(element, "DataTransfer.addElement");
+      },
+      get dropEffect() { return states.get(this).dropEffect; },
+      set dropEffect(v) {
+        v = `${v}`;
+        if (v === "none" || v === "copy" || v === "move" || v === "link") states.get(this).dropEffect = v;
+      },
+      get effectAllowed() { return states.get(this).effectAllowed; },
+      set effectAllowed(v) {
+        v = `${v}`;
+        if (EFFECTS.includes(v)) states.get(this).effectAllowed = v;
+      },
+      get items() { return states.get(this).list; },
+      get types() {
+        const st = states.get(this);
+        if (st.types === null) {
+          const items = st.items.map(item => states.get(item)), types = items.filter(item => !item.file).map(item => item.type);
+          if (types.length < items.length) types.push("Files");
+          st.types = objectFreeze(types);
+        }
+        return st.types;
+      },
+      get files() {
+        const st = states.get(this);
+        return st.files ??= brand(makeList(FileList, filesIn(st)));
+      },
+      get mozCursor() { return states.get(this).cursor; },
+      set mozCursor(v) { states.get(this).cursor = `${v}` === "default" ? "default" : "auto"; },
+      get mozUserCancelled() { return false; },
+      get mozSourceNode() { return null; },
+    });
+    members(DataTransferItemList, "DataTransferItemList", {
+      add(data) {
+        if (arguments.length < 1) throw new TypeError("DataTransferItemList.add: 0 is not a valid argument count for any overload.");
+        const st = transferOf(this);
+        if (arguments.length > 1) {
+          data = `${data}`;
+          const type = realFormat(`${arguments[1]}`);
+          checkType(type);
+          if (stringItem(st, type)) throw new DOMException("Operation is not supported", "NotSupportedError");
+          return addItem(st, false, type, data);
+        }
+        const impl = blobImpl(data);
+        if (!impl || !impl.isFile) {
+          const isObject = data !== null && (typeof data === "object" || typeof data === "function");
+          throw new TypeError(`DataTransferItemList.add: Argument 1 ${isObject ? "does not implement interface File" : "is not an object"}.`);
+        }
+        checkType(impl.contentType);
+        return addItem(st, true, impl.contentType, data);
+      },
+      remove(index) {
+        needArguments(arguments, 1, "DataTransferItemList.remove");
+        const st = transferOf(this), i = Number(index) >>> 0;
+        if (i >= st.items.length) return;
+        st.items = st.items.filter((item, k) => k !== i);
+        syncTransfer(st);
+      },
+      clear() {
+        const st = transferOf(this);
+        st.items = [];
+        syncTransfer(st);
+      },
+      get length() { return listLengthOf(listLengths, this); },
+    });
+    defineOwn(DataTransferItemList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+    // (an item taken off its list keeps its data)
+    members(DataTransferItem, "DataTransferItem", {
+      getAsString(callback) {
+        needArguments(arguments, 1, "DataTransferItem.getAsString");
+        if (callback === null || callback === undefined) return;
+        if (typeof callback !== "function") throw new TypeError(`DataTransferItem.getAsString: Argument 1 is not ${typeof callback === "object" ? "callable" : "an object"}.`);
+        const item = states.get(this);
+        if (!item.file) global.__mrt.queueTask(callTask(callback, [item.data]));
+      },
+      getAsFile() {
+        const item = states.get(this);
+        return item.file ? item.data : null;
+      },
+      get kind() { return states.get(this).file ? "file" : "string"; },
+      get type() { return states.get(this).type; },
+    });
+    // @END data-transfer
+  }, TRANSFER_INTERFACES);
 
   // ---- FileReader and FileReaderSync (Gecko's dom/file/FileReader.cpp, FileReaderSync.cpp) ----
   //
@@ -14360,7 +14580,7 @@
   const idbClient = String(Date.now()) + ":" + String(mathRandom());
   // (task 3ccb9: and the streams, JS objects of data here, platform objects that never clone in Gecko)
   const isPlatform = v => (!isWorker && v instanceof Node) || v instanceof EventTarget || isPort(v) || keyStates.has(v) ||
-    global.__mrt.isStreamObject(v);
+    global.__mrt.isStreamObject(v) || TRANSFER_INTERFACES.some(name => implementsInterface(v, name));
   // a Blob's bytes for the codec; an object that only claims to be a Blob is cloned as an object
   const readBlob = (v, set) => {
     const impl = blobImplOf(v);

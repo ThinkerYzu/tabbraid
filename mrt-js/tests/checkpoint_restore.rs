@@ -1787,6 +1787,20 @@ mod linux {
                 const button = document.getElementById("button"), pop = document.getElementById("pop");
                 if (button.popoverTargetElement !== pop || button.commandForElement !== output) fail("button targets");
                 if (pop.togglePopover() !== false || pop.togglePopover() !== true) fail("open popover");
+                // (task 7b792) the files of an input, and a DataTransfer whose lists are still live
+                const { picked, transfer, transferItem } = lists, pickedForm = document.createElement("form");
+                pickedForm.append(picked);
+                const sent = new FormData(pickedForm).getAll("picked");
+                if (picked.value !== "C:\\fakepath\\one.txt" || picked.validity.valueMissing || sent.length !== 1 || sent[0] !== picked.files[0] ||
+                    sent[0].name !== "one.txt" || sent[0].size !== 3 || sent[0].lastModified !== 5) fail("an input's files");
+                if (picked.files !== transfer.files || transfer.files.length !== 2 || !(transfer instanceof DataTransfer) || transfer.items.length !== 3 ||
+                    transfer.items[1] !== transferItem || transferItem.getAsFile() !== sent[0] || transfer.types !== lists.transferTypes ||
+                    transfer.types.join() !== "text/plain,Files" || transfer.getData("text") !== "carried") fail("DataTransfer");
+                transfer.items.remove(1);
+                if (picked.files.length !== 1 || picked.files[0].name !== "two.txt" || picked.value !== "C:\\fakepath\\one.txt") fail("a restored DataTransfer changed");
+                picked.value = "";
+                if (picked.files.length !== 0 || !picked.validity.valueMissing) fail("an input's files dropped");
+                picked.remove();
                 if (output.value !== "now" || output.defaultValue !== "first") fail("output value " + output.value + " " + output.defaultValue);
                 if (select.selectedIndex !== 2 || select.value !== "three" || lists.options.selectedIndex !== 2 ||
                     document.querySelector("option:checked").textContent !== "three") fail("selectedness");
