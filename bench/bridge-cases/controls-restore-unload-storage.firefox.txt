@@ -1,0 +1,27 @@
+0: first script: pagehide=null unload=null both=null gone=null local=null cookie=undefined
+0: loaded: pagehide=null unload=null both=null gone=null local=null cookie=undefined
+0: pagehide
+0: unload
+1: first script: pagehide=from 0 unload=from 0 é😀 both=pagehide unload 0 gone=null local=from 0 cookie=from-0
+1: loaded: pagehide=from 0 unload=from 0 é😀 both=pagehide unload 0 gone=null local=from 0 cookie=from-0
+1: pagehide
+1: unload
+2: first script: pagehide=from 1 unload=from 1 é😀 both=pagehide unload 1 gone=null local=from 1 cookie=from-1
+2: loaded: pagehide=from 1 unload=from 1 é😀 both=pagehide unload 1 gone=null local=from 1 cookie=from-1
+2: pagehide
+2: unload
+3: first script: pagehide=from 2 unload=from 2 é😀 both=pagehide unload 2 gone=null local=from 2 cookie=from-2
+3: loaded: pagehide=from 2 unload=from 2 é😀 both=pagehide unload 2 gone=null local=from 2 cookie=from-2
+3: pagehide
+3: unload
+4: first script: pagehide=from 3 unload=from 3 é😀 both=pagehide unload 3 gone=null local=from 3 cookie=from-3
+4: loaded: pagehide=from 3 unload=from 3 é😀 both=pagehide unload 3 gone=null local=from 3 cookie=from-3
+4: pagehide
+4: unload
+5: first script: pagehide=from 4 unload=from 4 é😀 both=pagehide unload 4 gone=null local=from 4 cookie=from-4
+5: loaded: pagehide=from 4 unload=from 4 é😀 both=pagehide unload 4 gone=null local=from 4 cookie=from-4
+5: pagehide
+5: unload
+5: cleared
+6: first script: pagehide=null unload=null both=null gone=null local=from 5 cookie=from-5
+6: loaded: pagehide=null unload=null both=null gone=null local=from 5 cookie=from-5

@@ -2503,6 +2503,85 @@ const x = new XMLHttpRequest(); x.open("GET", "/slow?unloading", false); x.send(
         after = self.wait_info(info, lambda i: i["pid"] != info["pid"] and i["frames"])
         self.assertEqual(self.value(after, "() => [t.value, ran.length]", "after")["value"], ["x", 0])
 
+    def test_storage_written_while_unloading(self):
+        """The next document of the origin gets what the page's pagehide and unload listeners stored, in
+        its first script: over a reload, a link, replace, a form, another origin and Back (GAPS B529)."""
+        self.assertEqual(self.restored_log("controls-restore-unload-storage.html"), firefox_log("controls-restore-unload-storage"))
+
+    STORING = """<!doctype html><title>storing</title><script>
+window.ran = [];
+sessionStorage.setItem("left", (sessionStorage.getItem("left") || "") + " " + location.search);
+addEventListener("pagehide", () => { ran.push("pagehide"); sessionStorage.left += " pagehide"; });
+addEventListener("unload", () => { ran.push("unload"); SLOW });
+START
+</script>"""
+    ENDLESS = """const x = new XMLHttpRequest(); x.open("GET", "/slow?unloading", false); x.send(); for (;;) ;"""
+
+    def storing(self, name, slow="", start=""):
+        (self.root / "site" / name).write_text(self.STORING.replace("SLOW", slow).replace("START", start))
+
+    def poll(self, info, script, accept):
+        """The value of `script` in the page once `accept` takes it."""
+        end, n = time.monotonic() + 20, time.monotonic()
+        while not accept(got := self.value(info, script, f"poll{n}")["value"]):
+            self.assertLess(time.monotonic(), end, got)
+            time.sleep(0.05)
+            n = time.monotonic()
+        return got
+
+    def test_link_that_fails_after_unloading(self):
+        """A navigation elsewhere whose new runtime cannot take its document: the old page, unloaded by
+        then, stays with what its listeners did, and can be left."""
+        self.storing("storing.html")
+        self.driver_env = {"MRT_TEST_HELD_DOCUMENT_REFUSED": "refused"}
+        info = self.open("storing.html?a")
+        self.value(info, "() => { setTimeout(() => { location.href = 'storing.html?refused'; }); }", "go")
+        script = "() => [ran.join(), sessionStorage.left, location.search]"
+        self.assertEqual(self.poll(info, script, lambda v: v[0] == "pagehide,unload"), ["pagehide,unload", " ?a pagehide", "?a"])
+        self.assertEqual(self.info(info)["pid"], info["pid"])
+        self.done(info, "page.navigate", "again", action="goto", url=self.base + "storing.html?b")
+        after = self.info(info)
+        self.assertNotEqual(after["pid"], info["pid"])
+        self.assertEqual(self.value(after, script, "after")["value"], ["", " ?a pagehide pagehide ?b", "?b"])
+
+    def kill_unloading(self, info):
+        """Kill the page in its endless unload listener. Returns its successor's page.info."""
+        end = time.monotonic() + 20
+        while "unloading" not in self.slow:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+        old = self.info(info)["pid"]
+        os.kill(old, signal.SIGKILL)
+        return self.wait_info(info, lambda i: i["pid"] != old and i["frames"])
+
+    def test_page_ends_while_a_link_unloads_it(self):
+        """The old page's runtime dies in an unload listener: the navigation goes on, with what was sent
+        before."""
+        self.storing("storing.html", self.ENDLESS)
+        self.storing("next.html")
+        info = self.open("storing.html?a")
+        self.value(info, "() => { setTimeout(() => { location.href = 'next.html?b'; }); }", "go")
+        after = self.kill_unloading(info)
+        self.assertEqual(self.value(after, "() => sessionStorage.left", "after")["value"], " ?a ?b")
+
+    def test_startup_redirect_unloads(self):
+        """Pages that go on to another while they load are unloaded too, each once, and one that dies in
+        its unload listener is left all the same."""
+        self.storing("last.html")
+        self.storing("hop2.html", start="location.replace('last.html?c');")
+        self.storing("hop1.html", start="location.replace('hop2.html?b');")
+        self.storing("dies.html", self.ENDLESS, "location.replace('last.html?e');")
+        info = self.open("second.html")
+        self.value(info, "() => { setTimeout(() => { location.href = 'hop1.html?a'; }); }", "go")
+        info = self.wait_info(info, lambda i: i["url"].endswith("last.html?c") and i["frames"])
+        self.assertEqual(self.value(info, "() => [sessionStorage.left, history.length]", "chain")["value"],
+                         [" ?a pagehide ?b pagehide ?c", 2])
+        self.value(info, "() => { setTimeout(() => { location.href = 'dies.html?d'; }); }", "go-on")
+        info = self.kill_unloading(info)
+        self.assertTrue(info["url"].endswith("last.html?e"), info)
+        self.assertEqual(self.value(info, "() => sessionStorage.left", "died")["value"],
+                         " ?a pagehide ?b pagehide ?c pagehide ?d ?e")
+
     def test_no_store_controls(self):
         """A document sent with Cache-Control: no-store gets nothing back."""
         self.assertEqual(self.restored_log("controls-restore-nostore.html"), firefox_log("controls-restore-nostore"))

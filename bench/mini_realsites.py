@@ -2509,7 +2509,7 @@ class Frames:
         self.pending_page = None
         self.unloaded = False
         self.on_switch = None
-        # (controls): the old page's form controls' states after its pagehide and unload listeners
+        # (the old page's navigateDone): what its pagehide and unload listeners changed
         self.on_left = None
         # the last question to the frame runtimes for their controls' states (ask_controls): its
         # number, when it was sent, and the answers by frame id
@@ -3610,7 +3610,7 @@ class Frames:
     def load_until_ready(self, rt, limit=60):
         """Serve a destination until its first wait or startup navigation, held unanswered until
         it is the page. A wait follows parsing/DOMContentLoaded; a script can navigate earlier.
-        The old page meanwhile waits for its `navigate` reply. Returns None, or why it did not
+        The old page has unloaded and waits for its `navigateDone` reply. Returns None, or why it did not
         get there: it exited, or `limit` seconds passed (then it is killed)."""
         late = []
         timer = threading.Timer(limit, lambda: (late.append(True), rt.proc.kill()))
@@ -3694,7 +3694,13 @@ class Frames:
                 self.viewer.remove_frame(fid)
         self.on_switch(old, new)
         request, new.first_request = new.first_request, None
-        new.reply(self.wait(request) if request["op"] == "wait" else self.handle(new, request))
+        reply = self.wait(request) if request["op"] == "wait" else self.handle(new, request)
+        try:
+            new.reply(reply)
+        except BrokenPipeError:
+            # (its startup navigation unloaded it, and it ended or was killed: drive() finds its output's end)
+            if not new.killed and not new.ended_unloading:
+                raise
         return new
 
     def run_until_wait(self, rt):
@@ -4000,10 +4006,10 @@ class Frames:
                 return {"ok": None} if req.get("refused") else {"err": "navigation needs the HTTP viewer (VIEWER_HTTP); the bridge tab keeps the document (GAPS B151)"}
             return self.navigate(rt, req)
         if req["op"] == "navigateDone":
-            # the old page has unloaded: drive() switches to the new one
+            # the old page has unloaded: drive() switches to the new one once that is ready
             self.unloaded = True
-            if isinstance(req.get("controls"), dict) and self.on_left:
-                self.on_left(req["controls"])
+            if self.on_left:
+                self.on_left(req)
             return {"ok": None}
         if self.firefox_quit:
             return self.serve_without_firefox(rt, req)
@@ -4081,6 +4087,9 @@ class Frames:
                     if r.proc and not r.done:
                         r.proc.kill()
                 return
+            # (again if the new page's startup navigation has unloaded it already)
+            while self.unloaded and self.pending_page is not None and active is self.page:
+                active = self.switch_page()
             if active.done:
                 return
             line = active.proc.stdout.readline()
@@ -4138,8 +4147,6 @@ class Frames:
                 if not active.killed and not active.ended_unloading:
                     raise
                 continue  # (the stop watch killed it, or it ended as it unloaded: its output ends next)
-            if self.unloaded and self.pending_page is not None and active is self.page:
-                active = self.switch_page()
 
     def take_input(self):
         """The owner's input caught in the bridge tab since the last call (INPUT_CAPTURE)."""
@@ -5283,10 +5290,10 @@ def run(name, url, app=None):
             else:
                 doc_args = write_document(html, got)
             handoff_ms = (time.perf_counter() - t) * 1000
-            # A reload: the old document unloads before the new one's scripts run, which get the states
-            # its pagehide and unload listeners left (B497), as in Firefox. Only now: what can refuse
-            # the response is behind. Other navigations unload it once the new document is ready.
-            if req.get("reload") and not frames.unload_page(rt):
+            # The old document unloads before the new one's scripts run, which get what its pagehide and
+            # unload listeners left in storage (B529) and controls (B497), as in Firefox. Only now: what
+            # can refuse the response is behind.
+            if not frames.unload_page(rt):
                 return None, "the page was stopped"
             kept_url, controls, kept_frames = entry_controls.get(index, (None, None, {}))
             if kind == 0 or kept_url != entries[index]:
@@ -5333,14 +5340,14 @@ def run(name, url, app=None):
             return new, None
 
         def navigate(rt, req):
-            """A runtime's `navigate`: a refusal is recorded and shown; else the destination is loaded
-            into a new runtime, and once that one is ready the old page is told to unload
-            (`committed`), after which Frames.switch_page makes the new one the page. A failure
-            leaves the old document, and the viewer says why.
+            """A runtime's `navigate`: a refusal is recorded and shown; else the destination is fetched,
+            the old page is told to unload (`committed`, in start_destination), and the destination is
+            loaded into a new runtime, which Frames.switch_page makes the page once it is ready. A
+            failure leaves the old document, and the viewer says why.
 
-            A reload tells the old page to unload before the new runtime starts (start_destination):
-            what this returns is then the answer to the old page's `navigateDone`. If the new
-            runtime fails after that, the old document stays too, with its pagehide and unload run."""
+            What this returns answers the old page's `navigate` if the destination was refused before
+            the page unloaded, else its `navigateDone`. If the new runtime fails after that, the old
+            document stays too, with its pagehide and unload run."""
             viewer = frames.viewer
             if req.get("refused"):
                 if len(navigations) < 200:
@@ -5349,9 +5356,11 @@ def run(name, url, app=None):
                 return {"ok": None}
             if rt is not page or frames.pending_page is not None:
                 return {"err": "another navigation is committing"}
-            kept = req.get("sessionStorage") or {}
-            if kept.get("origin"):
-                tab_session[kept["origin"]] = kept.get("items") or []
+            def keep_session(req):
+                kept = req.get("sessionStorage") or {}
+                if kept.get("origin"):
+                    tab_session[kept["origin"]] = kept.get("items") or []
+            keep_session(req)
             hist = req.get("history") or {}
             current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
             leaving = int(hist.get("index") or 0)
@@ -5366,10 +5375,11 @@ def run(name, url, app=None):
             t = time.time()
             viewer.navigation_started(req["url"])
 
-            def left(controls):
-                # the states once the old document's pagehide and unload listeners have run
-                if leaving in entry_controls:
-                    entry_controls[leaving] = (current, kept_controls(controls, rt.no_store), entry_controls[leaving][2])
+            def left(done):
+                # what the old document's pagehide and unload listeners changed (its navigateDone)
+                keep_session(done)
+                if isinstance(done.get("controls"), dict) and leaving in entry_controls:
+                    entry_controls[leaving] = (current, kept_controls(done["controls"], rt.no_store), entry_controls[leaving][2])
             frames.on_left = left
             # (asked now too: a frame that is busy when the page is left has then answered once)
             asked = frames.ask_controls() if record["how"] in ("push", "traverse") else None

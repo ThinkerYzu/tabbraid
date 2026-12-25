@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-unload-storage</title>
+<!-- B529 (task 76cdd): the tab's next document of the origin gets what the page's pagehide and unload
+     listeners stored, already in its first script: over a reload, a link, location.replace, a form, a page
+     of another origin and Back. Logs what each load has. Its driver is that of
+     controls-restore-native.html (test_runtime_control.py Injected.test_storage_written_while_unloading). -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+const show = () => ["pagehide", "unload", "both", "gone"].map(k => `${k}=${sessionStorage.getItem(k)}`).join(" ") +
+  ` local=${localStorage.getItem("left")} cookie=${/left=([^;]*)/.exec(document.cookie)?.[1]}`;
+log(`first script: ${show()}`);
+</script>
+<a id="link" href="?link">link</a>
+<form id="form"><input name="form" value="1"></form>
+<script>
+addEventListener("pagehide", () => {
+  log("pagehide");
+  sessionStorage.setItem("pagehide", `from ${load}`);
+  sessionStorage.setItem("both", "pagehide");
+  localStorage.setItem("left", `from ${load}`);
+  document.cookie = `left=from-${load}`;
+});
+addEventListener("unload", () => {
+  log("unload");
+  sessionStorage.unload = `from ${load} \u00e9\ud83d\ude00`;
+  sessionStorage.both += ` unload ${load}`;
+  sessionStorage.removeItem("gone");
+  // (the last one: only what is stored after clear() is left)
+  if (load === 5) {
+    sessionStorage.clear();
+    sessionStorage.setItem("load", 6);
+    sessionStorage.setItem("lines", JSON.stringify([...lines, "5: cleared"]));
+  }
+});
+const steps = [
+  () => location.reload(),
+  () => document.getElementById("link").click(),
+  () => location.replace("?replace"),
+  () => document.getElementById("form").submit(),
+  () => { location.href = "http://localhost:@OTHER_PORT@/controls-restore-away.html"; },
+  () => { location.href = "controls-restore-away.html"; },
+];
+addEventListener("load", () => setTimeout(() => {
+  log(`loaded: ${show()}`);
+  if (load === steps.length) { window.__log = lines; return; }
+  sessionStorage.setItem("gone", `set by ${load}`);
+  steps[load]();
+}, 50));
+</script>
