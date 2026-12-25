@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- A Request's method, and the body a GET or HEAD cannot have, against release Firefox: bench/compare_bridge.py
-     request-method (GAPS B513). The cases are in request-method-worker.js, which runs them in the page and in a
+     request-method (GAPS B513, B536). The cases are in request-method-worker.js, which runs them in the page and in a
      worker; ws_echo.py's /h answers with the method it got. -->
 <html><head><meta charset="utf-8"><title>request-method</title></head><body><p>request method</p>
 <script src="request-method-worker.js"></script>

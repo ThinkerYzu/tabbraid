@@ -1771,6 +1771,9 @@
   function requestBaseURL() {
     return isWorker ? pageURL.href : documentBase();
   }
+  // A page's string as Gecko's error messages show it: they take it as a C string, which ends at a NUL
+  const upToNul = text => text.replace(/\0[^]*$/, "");
+  const missingArgument = member => new TypeError(`${member}: At least 1 argument required, but only 0 passed`);
   const invalidMethod = (member, method) => new TypeError(`${member}: Invalid request method ${method}.`);
   // The method a Request gets for init's `method` (FetchUtil::GetValidRequestMethod), or a TypeError in
   // `member`'s name: six methods are put in upper case, any other HTTP token stays as the page wrote it
@@ -1782,19 +1785,19 @@
       const code = method.charCodeAt(i);
       if (code > 255) throw new TypeError(`${member}: Cannot convert 'method' member of RequestInit to ByteString because the character at index ${i} has value ${code} which is greater than 255.`);
     }
-    // (the message takes the bytes as a C string of UTF-8)
+    // (the message takes the bytes as UTF-8)
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method) || ["CONNECT", "TRACE", "TRACK"].includes(upper))
-      throw invalidMethod(member, utf8OfByteString(method.replace(/\0[^]*$/, "")));
+      throw invalidMethod(member, utf8OfByteString(upToNul(method)));
     return ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper) ? upper : method;
   }
   // The URL of a request for `input` (GetRequestURL in Request.cpp): one with credentials is refused,
   // and an empty fragment is dropped
   function requestURL(input, member) {
-    input = `${input}`;
+    const refusal = reason => new TypeError(`${member}: ${upToNul(input)} is ${reason}.`);
     let url;
     try { url = parseURL(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL()); }
-    catch (e) { throw new TypeError(`${member}: ${input} is not a valid URL.`); }
-    if (url.username || url.password) throw new TypeError(`${member}: ${input} is an url with embedded credentials.`);
+    catch (e) { throw refusal("not a valid URL"); }
+    if (url.username || url.password) throw refusal("an url with embedded credentials");
     return url.hash ? url.href : url.href.replace(/#$/, "");
   }
   // The internal request that `new Request(input, init)` or `fetch(input, init)` makes, with the checks
@@ -1802,6 +1805,11 @@
   // Request whose body is taken is then used; a call that throws leaves it as it was.
   function newRequestState(input, init, member) {
     const inputReq = requestStateOf(input);
+    // The arguments' conversions come before any check: a URL is a UTF8String, and init a dictionary,
+    // for which null is an empty one (B536)
+    if (!inputReq) input = `${input}`.toWellFormed();
+    if (init === null) init = {};
+    if (typeof init !== "object" && typeof init !== "function") throw new TypeError(`${member}: Argument 2 can't be converted to a dictionary.`);
     const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
     // init's body, or else (also for null) the input Request's, which this one then takes
     const initBody = init.body == null ? null : bodyInit(bufferChecks(init.body, `${member}: 'body' member of RequestInit`));
@@ -1858,6 +1866,7 @@
     }
     constructor(input, init = {}) {
       brand(this, Request);
+      if (arguments.length < 1) throw missingArgument("Request constructor");
       this.#request = newRequestState(input, init, "Request constructor");
     }
     get url() { return this.#request.url; }
@@ -1988,7 +1997,12 @@
   }
   function fetch(input, init = {}) {
     try {
-      const req = newRequestState(input, init, `${isWorker ? "WorkerGlobalScope" : "Window"}.fetch`);
+      // (undefined or null is the global, as a [Global] interface's operation takes it)
+      const receiver = this ?? global, owner = isWorker ? "WorkerGlobalScope" : "Window", member = `${owner}.fetch`;
+      if (receiver !== global && (isWorker || !implementsInterface(receiver, "Window")))
+        throw new TypeError(`'fetch' called on an object that does not implement interface ${owner}.`);
+      if (arguments.length < 1) throw missingArgument(member);
+      const req = newRequestState(input, init, member);
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
         if (!r) throw new TypeError("NetworkError when attempting to fetch resource.");

@@ -17,6 +17,43 @@ self.requestMethodCases = async (log, server) => {
   log.push(`method whose toString throws: ${sync(() => new Request(URL_, { method: { toString() { throw new RangeError("mine"); } } }))}`);
   { let n = 0; const r = new Request(URL_, { get method() { n++; return "put"; } }); log.push(`method read ${n} times: ${r.method}`); }
 
+  // the URL: one that does not parse, or holds a user name or password, is refused (GAPS B536)
+  const urls = ["http://[", "http://a b/", "//", "http://", "https://h:99999/", "http://h:x/", "http://%zz/", "http://€ €/", "http://\ud800[", "http://a\0b/", "http://[?é", "http:// [\n", "nonsense:", "::", "",
+    "http://u:p@h/", "http://u@h/", "http://:p@h/", "http://@h/", "http://:@h/", "https://u:p@h/x?y#z", "ftp://u:p@h/", "ws://u:p@h/", "HTTP://U:P@H/", "//u:p@h/", "http://é:p@h/", "http://h/u:p@h", "mailto:u@h", "foo://u:p@h/", "blob:http://u:p@h/x", "data:,u:p@h",
+    "http://h/#", "http://h/#a", null, undefined, 1, {}, new URL("http://u:p@h/")];
+  const place = v => v.split(server).join("SERVER").replace(/http:\/\/(localhost|127\.0\.0\.1):\d+/g, "ORIGIN").replace(/[\ud800-\udfff]/gu, c => `\\u${c.charCodeAt(0).toString(16)}`);
+  for (const u of urls) log.push(`URL ${show(u)} ${typeof u}: ${place(sync(() => show(new Request(u).url)))}`);
+  log.push(`URL a symbol: ${sync(() => new Request(Symbol("x"))).slice(0, 16)}`);
+  log.push(`URL whose toString throws: ${sync(() => new Request({ toString() { throw new RangeError("mine"); } }))}`);
+  for (const u of ["http://[", "//", "http://a b/", "http://u:p@h/", "http://u@h/"]) log.push(`fetch URL ${u}: ${await attempt(() => fetch(u))}`);
+  { const p = sync(() => fetch("http://[")); log.push(`fetch returns a promise: ${p instanceof Promise}`); if (p instanceof Promise) p.catch(() => {}); }
+
+  // init: null is an empty one, and a value that is no object is refused
+  const notInits = [null, undefined, 0, 1, "", "a", true, false, 1n, Symbol("x"), [], () => {}, new Date(0), Object.create(null)];
+  for (const i of notInits) {
+    const name = typeof i === "function" ? "a function" : i instanceof Date ? "a Date" : i && Object.getPrototypeOf(i) === null ? "no prototype" : `${show(i)} ${typeof i}`;
+    log.push(`init ${name}: ${sync(() => { const r = new Request(URL_, i); return `${r.method} ${r.mode} ${r.credentials}`; })}`);
+  }
+  for (const i of [null, undefined, 1]) {
+    const a = post(), r = sync(() => new Request(a, i));
+    log.push(`a POST with init ${i}: ${r instanceof Request ? `${r.method} ${await attempt(() => r.text())}` : r} | ${a.bodyUsed}`);
+    log.push(`fetch init ${i}: ${await attempt(async () => (await (await fetch(`${server}/h?acao=echo`, i)).json()).method)}`);
+  }
+  log.push(`no arguments: ${sync(() => new Request())} | ${await attempt(() => fetch())}`);
+
+  // what fetch is called on
+  for (const [name, on] of Object.entries({ undefined: undefined, null: null, self, "an object": {}, "a number": 1, "a Request": new Request(URL_) }))
+    log.push(`fetch on ${name}: ${await attempt(async () => (await fetch.call(on, `${server}/h?acao=echo`, null)).status)}`);
+  log.push(`fetch of a bad URL on an object: ${await attempt(() => fetch.call({}, "http://["))}`);
+
+  // the first error of several
+  log.push(`a bad URL and init 1: ${sync(() => new Request("http://[", 1))}`);
+  log.push(`a bad URL and init null: ${sync(() => new Request("http://[", null))}`);
+  log.push(`a bad URL and CONNECT: ${sync(() => new Request("http://[", { method: "CONNECT" }))}`);
+  log.push(`credentials and only-if-cached: ${sync(() => new Request("http://u:p@h/", { cache: "only-if-cached" }))}`);
+  log.push(`a used POST and init 1: ${await (async () => { const a = post(); await a.text(); return sync(() => new Request(a, 1)); })()}`);
+  log.push(`a bad URL and a body: ${sync(() => new Request("http://[", { body: "a" }))}`);
+
   // the method of a given Request
   for (const m of ["patch", "put", "head"]) {
     const a = new Request(URL_, { method: m });
