@@ -863,6 +863,125 @@ class Headless(Service):
         self.run_async(flow())
         self.assertEqual(sorted(asked[-3:]), [("POST", "far", "q=2"), ("POST", "near", "q=1"), ("POST", "none", "")])
 
+    def test_slow_scripts_and_preloads_do_not_hold_the_page(self):
+        """B553: while preload links, inserted module scripts with their imports, and workers' scripts are
+        fetched, the page runs its timers and IndexedDB; then each runs once, in order, with its events"""
+        held = threading.Event()
+        asked = []
+        scripts = {
+            # (an inserted module's graph: two levels, one of them shared with the next script)
+            "top": "import {b} from '/s/b.js'; import '/s/shared.js'; log.push('top ' + b);",
+            "b": "import {c} from './c.js'; export const b = 'b' + c;",
+            "c": "export const c = 'c';",
+            "shared": "log.push('shared');",
+            "first": "import '/s/shared.js'; log.push('first');",
+            "second": "log.push('second ' + (document.currentScript !== null));",
+            "third": "log.push('third');",
+            "gone": "import '/s/missing.js'; log.push('never');",
+            "bad": "import '/s/syntax.js'; log.push('never');",
+            "syntax": "let let = 1;",
+            "late": "log.push('wrong src');",
+            "worker": "importScripts('/s/part.js'); postMessage('worker ' + part);",
+            "part": "self.part = 'part';",
+            "mworker": "import {c} from '/s/c.js'; postMessage('mworker ' + c);",
+        }
+        page = """<!doctype html><title>slow scripts</title><script>
+            const log = [];
+            onerror = m => { log.push('error ' + m); return true; };
+            onload = () => log.push('load');
+            setTimeout(() => log.push('timer'), 100);
+            const opened = indexedDB.open('probe', 1);
+            opened.onupgradeneeded = () => opened.result.createObjectStore('s');
+            opened.onsuccess = () => { opened.result.transaction('s').objectStore('s').get('x').onsuccess = () => log.push('idb'); };
+            const add = (tag, set, name) => {
+              const el = Object.assign(document.createElement(tag), set);
+              el.onload = () => log.push(name + ' loaded');
+              el.onerror = () => log.push(name + ' failed');
+              document.head.append(el);
+              return el;
+            };
+            const module = (name, set) => add('script', {type: 'module', src: '/s/' + name + '.js', ...set}, name);
+            module('top');
+            module('first', {async: false});
+            add('script', {src: '/s/second.js', async: false}, 'second');
+            module('third', {async: false}).src = '/s/late.js';
+            module('gone');
+            module('bad');
+            add('script', {type: 'module', textContent: "import {c} from '/s/c.js'; log.push('inline ' + c);"}, 'inline');
+            add('link', {rel: 'preload', as: 'fetch', href: '/s/c.js'}, 'pre-fetch');
+            add('link', {rel: 'preload', as: 'script', href: '/s/missing.js'}, 'pre-script');
+            add('link', {rel: 'preload', as: 'image', href: '/s/missing.png'}, 'pre-image');
+            add('link', {rel: 'preload', as: 'style', href: '/s/removed.css'}, 'pre-removed').remove();
+            for (const [name, type] of [['worker', 'classic'], ['mworker', 'module'], ['missing', 'classic']]) {
+              const w = new Worker('/s/' + name + '.js', {type});
+              w.onmessage = e => log.push(e.data);
+              w.onerror = () => log.push(name + ' worker failed');
+            }
+            </script>"""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.removeprefix("/s/").partition(".")[0]
+                if self.path != "/page":
+                    asked.append(self.path)
+                    held.wait(20)
+                text = page if self.path == "/page" else scripts.get(name)
+                try:
+                    self.send_response(404 if text is None else 200)
+                    self.send_header("Content-Type", "text/html" if self.path == "/page" else "text/javascript")
+                    self.send_header("Content-Length", str(len(text or "")))
+                    self.end_headers()
+                    self.wfile.write((text or "").encode())
+                except OSError:
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.addCleanup(held.set)
+        self.start(f"http://a.localhost:{site.server_port}/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+
+                async def until(script, want):
+                    end = time.monotonic() + 20
+                    while True:
+                        value = await self.value_of(client, rid, doc, script)
+                        if value == want or time.monotonic() > end:
+                            self.assertEqual(value, want)
+                            return
+                        await asyncio.sleep(0.1)
+
+                await until("() => log.slice().sort()", ["idb", "timer"])
+                # (longer than the 5 s after which the page's own waits give up)
+                await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
+                    window.beat = setInterval(() => { gap = Math.max(gap, Date.now() - last); last = Date.now(); }, 50); }""")
+                await asyncio.sleep(6)
+                self.assertLess(await self.value_of(client, rid, doc, "() => { clearInterval(beat); return gap; }"), 1000)
+                self.assertEqual(await self.value_of(client, rid, doc, "() => log.slice().sort()"), ["idb", "timer"])
+                held.set()
+                want = sorted(["idb", "timer", "load", "shared", "top bc", "top loaded", "first", "first loaded", "second true",
+                               "second loaded", "third", "third loaded", "gone failed", "error SyntaxError: let is a reserved identifier", "bad loaded", "inline c",
+                               "pre-fetch loaded", "pre-script failed", "pre-image failed", "worker part", "mworker c",
+                               "missing worker failed"])
+                await until("() => log.slice().sort()", want)
+                # the ordered scripts in their order; the load event after every script and preload
+                self.assertEqual(await self.value_of(client, rid, doc, "() => log.filter(e => /^(first|second|third)/.test(e))"),
+                                 ["first", "first loaded", "second true", "second loaded", "third", "third loaded"])
+                self.assertEqual(await self.value_of(client, rid, doc, "() => log.slice(log.indexOf('load') + 1).filter(e => !/worker/.test(e))"), [])
+        self.run_async(flow())
+        # each module fetched once for the page (c.js: also the preload and the module worker)
+        for name, count in {"top": 1, "b": 1, "shared": 1, "third": 1, "late": 0, "c": 3}.items():
+            self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")

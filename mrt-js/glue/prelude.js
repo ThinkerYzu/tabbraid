@@ -3221,7 +3221,8 @@
   // A <script type=module>: its graph fetched, linked and evaluated, then load at an external one, or
   // error when its graph could not be fetched (ScriptLoader::ProcessRequest and FireScriptAvailable).
   // Returns __mrtModuleScript's result: 0 evaluated, 1 not fetched, 2 threw; -1 when the element
-  // had already started (ScriptElement's mAlreadyStarted).
+  // had already started (ScriptElement's mAlreadyStarted). `loaded`: the URL its graph was loaded from
+  // before (bridge.js startModuleScript), used instead of its src.
   const alreadyStarted = share("alreadyStarted", () => new WeakSet());
   // The scripts the fragment parser (innerHTML, outerHTML, insertAdjacentHTML) or DOMParser made
   // never run, wherever they are inserted later: they are marked already started
@@ -3240,22 +3241,27 @@
       ranScripts.add(el);
     }
   }
+  // The URL of an external module script; null when its src is empty or does not parse
+  const moduleScriptURL = el => {
+    const src = readAttribute(el, "src") ?? "";
+    return src.trim() === "" ? null : global.__mrt.resolveURL(global.__mrt.documentSpec(src), global.__mrt.baseURL());
+  };
   const moduleRunTask = moduleRunElement => () => runModuleScript(moduleRunElement);
-  function runModuleScript(el) {
+  function runModuleScript(el, loaded) {
     if (alreadyStarted.has(el)) return -1;
     alreadyStarted.add(el);
-    const src = readAttribute(el, "src");
+    const inline = loaded === undefined && readAttribute(el, "src") === null;
     let result;
     // the module's evaluation is page code (ScriptLoader::EvaluateScript's nsAutoMicroTask)
-    if (src === null) {
+    if (inline) {
       result = callPage(__mrtModuleScript, undefined, [global.__mrt.baseURL(), global.__mrt.scriptText ? global.__mrt.scriptText(el) : el.textContent]);
     } else {
       // an empty or unparsable src: the error event, nothing fetched
-      const url = src.trim() === "" ? null : global.__mrt.resolveURL(global.__mrt.documentSpec(src), global.__mrt.baseURL());
+      const url = loaded ?? moduleScriptURL(el);
       result = url === null ? 1 : callPage(__mrtModuleScript, undefined, [url, null]);
     }
     if (result === 1) el.dispatchEvent(trustEvent(new Event("error")));
-    else if (src !== null) el.dispatchEvent(trustEvent(new Event("load")));
+    else if (!inline) el.dispatchEvent(trustEvent(new Event("load")));
     return result;
   }
   // HTML's insertion steps (a link's sheet, a script's preparation, a frame's window), a script's
@@ -4267,6 +4273,7 @@
     readDataURL,
     mimeTypeMatches,
     runModuleScript,
+    moduleScriptURL,
     isModuleScript,
     frameLoadTask,
     // page code the runtime calls (bridge.js): a callback with its microtask checkpoint

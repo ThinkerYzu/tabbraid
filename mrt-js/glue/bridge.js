@@ -2761,10 +2761,22 @@
       }
     } catch (e) { return undefined; }
   };
+  // The modules that inserted module scripts and module workers wait for (loadModuleGraph): "<type> <url>" ->
+  // { id, r, error, taken, waiting }: its job, then the answer or the error; `taken` when a load
+  // that cannot wait for the job's polls took the job; what to call once it has ended.
+  const moduleLoads = new Map();
   // The prefetched answer for a module; undefined when there is none or its job failed, and the
   // module is fetched as before.
   const takeModulePrefetch = (url, moduleType) => {
-    const key = moduleType + " " + url, id = modulePrefetches.get(key);
+    const key = moduleType + " " + url, load = moduleLoads.get(key);
+    if (load !== undefined) {
+      moduleLoads.delete(key);
+      if (load.error) throw load.error;
+      if (load.r) return load.r;
+      load.taken = true;
+      return waitForJob(load.id);
+    }
+    const id = modulePrefetches.get(key);
     if (id === undefined) return undefined;
     modulePrefetches.delete(key);
     return waitForJob(id);
@@ -2781,11 +2793,57 @@
       r = takeModulePrefetch(url, moduleType);
       if (r === undefined) r = bridge("fetch", moduleRequest(url, moduleType));
     } catch (e) { report("console", "error", ["module fetch:", url, e]); return null; }
-    if (!(r.status >= 200 && r.status < 300) || r.body == null) return null;
+    if (!r || !(r.status >= 200 && r.status < 300) || r.body == null) return null;
     const type = (r.headers.find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
     if (!global.__mrt.mimeTypeMatches(type, moduleType)) return null;
     return { url: r.url || url, text: r.body };
   };
+  // Loads the graph of a module script beside the page's other work (B553), as Gecko's module loader
+  // does: every module is fetched as a live job and put in the C++ layer's module map, so that running
+  // the script afterwards fetches nothing. False when the graph needed no waiting; otherwise true, and
+  // `done` is called in the task that saw the last answer.
+  //
+  // `url`: the script's, or an inline script's base URL with its `text`. A module that does not load
+  // is a failed entry in the map; the script's run finds it and reports the failure.
+  function loadModuleGraph(url, text, done) {
+    const asked = new Set();
+    let waiting = 0;
+    const need = (url, type) => {
+      const key = type + " " + url;
+      if (asked.has(key)) return;
+      asked.add(key);
+      let load = moduleLoads.get(key);
+      if (load === undefined) {
+        // (data: and blob: URLs are read at once)
+        let imports = __mrtModuleImports(url, type, null, url.startsWith("data:") || isBlobURL(url));
+        if (imports === null) {
+          let job = null;
+          try { job = bridge("fetch", { ...moduleRequest(url, type), call: "start" }); } catch (e) { job = null; }
+          if (job && job.job) load = startModuleLoad(key, job.job);
+          else imports = __mrtModuleImports(url, type, null, true);
+        }
+        if (imports !== null) { needAll(imports); return; }
+      }
+      waiting++;
+      load.waiting.push(() => {
+        waiting--;
+        needAll(__mrtModuleImports(url, type, null, true));
+        if (waiting === 0) done();
+      });
+    };
+    const needAll = imports => { for (const [url, type] of imports) need(url, type); };
+    if (text === null) need(url, "javascript");
+    else needAll(__mrtModuleImports(url, "javascript", text, true));
+    return waiting > 0;
+  }
+  function startModuleLoad(key, id) {
+    const load = { id, r: null, error: null, taken: false, waiting: [] };
+    moduleLoads.set(key, load);
+    const ended = () => { for (const f of load.waiting) f(); };
+    // (the poll after another load took the job fails: the module is in the map by then)
+    pollJob("fetch", id, {}, () => load.taken, r => { load.r = r; ended(); }, e => { load.error = e; ended(); });
+    return load;
+  }
   // (a module script, and an import() of a classic one, resolve against the document's base URL: its
   // <base href>, B440; an srcdoc frame's is its parent's, B383)
   global.__mrt.baseURL = () => documentBase();
@@ -2866,7 +2924,7 @@
     // ProcessScriptElement asks IsScriptEnabled first; GAPS B460)
     if (__mrtScriptsBlocked()) return;
     if (type === "module") {
-      const r = global.__mrt.runModuleScript(el);
+      const r = global.__mrt.runModuleScript(el, moduleScriptURLs.get(el));
       if (r === 1) scripts.module_fetch_failed++;
       else if (r === 2) scripts.module_failed++;
       else scripts.module++;
@@ -2938,6 +2996,21 @@
     while (orderedScripts.length && orderedScripts[0].ready <= clockNow()) orderedScripts.shift().run();
     if (orderedScripts.length && orderedScripts[0].ready !== Infinity) global.__mrt.queueAt(runOrderedScripts, orderedScripts[0].ready);
   };
+  // The URL an inserted module script's graph was loaded from: its src when it was inserted, whatever
+  // the page set since (ScriptElement freezes it)
+  const moduleScriptURLs = new WeakMap();
+  // Starts loading an inserted module script's graph with live jobs; whether `done` will be called.
+  const startModuleScript = (el, done) => {
+    if (!env.fetchAsync || __mrtScriptsBlocked()) return false;
+    if (!hasAttribute(el, "src")) {
+      const text = childText(el);
+      return /\b(?:im|ex)port\b/.test(text) && loadModuleGraph(global.__mrt.baseURL(), text, done);
+    }
+    const url = global.__mrt.moduleScriptURL(el);
+    if (url === null) return false;
+    moduleScriptURLs.set(el, url);
+    return loadModuleGraph(url, null, done);
+  };
   // An inserted module script's run, in a task. (task 9f3f1: a maker whose scope capture.js savedTask
   // knows, kind "insertedModule"; saved when the document's load has fired, so its unblocking does
   // nothing)
@@ -2949,10 +3022,21 @@
     const ordered = !hasAttribute(node, "async") && nonAsync.has(node);
     if (isModule(node)) {
       const run = insertedModuleTask(node, blockOnload("script module"));
-      // The module loader fetches during execution. Reserve its position before
-      // yielding so neither it nor a later classic script can overtake a dependency.
-      if (ordered && hasAttribute(node, "src")) {
-        orderedScripts.push({ node, ready: clockNow(), run });
+      // An ordered script's position is reserved now, so that neither it nor a later classic script
+      // overtakes a dependency. It runs once its graph has loaded and those before it have run.
+      const entry = ordered && hasAttribute(node, "src") ? { node, ready: Infinity, run } : null;
+      if (startModuleScript(node, () => {
+        if (!entry) { run(); return; }
+        entry.ready = clockNow();
+        if (orderedScripts[0] === entry) runOrderedScripts();
+      })) {
+        if (entry) orderedScripts.push(entry);
+        return;
+      }
+      // nothing to wait for, or no live jobs: the module loader fetches when the script runs
+      if (entry) {
+        entry.ready = clockNow();
+        orderedScripts.push(entry);
         if (orderedScripts.length === 1) global.__mrt.queueTask(runOrderedScripts);
       } else global.__mrt.queueTask(run);
     } else if (hasAttribute(node, "src")) {
@@ -4394,32 +4478,28 @@
     const type = (readAttribute(el, "type") || "").trim().toLowerCase();
     return type === "" || PRELOAD_TYPES[as](type) ? as : null;
   };
-  // The answer to the preload's request and whether it failed: {r, failed}; r.pending when Firefox
-  // would still be loading it
-  const fetchPreload = (el, as, url) => {
+  // The preload's request: [the bridge's operation, its arguments]
+  const preloadRequest = (el, as, url) => {
     const crossOrigin = readAttribute(el, "crossorigin");
     const referrerPolicy = readAttribute(el, "referrerpolicy") || "";
-    const credentials = (crossOrigin || "").toLowerCase() === "use-credentials" ? "include" : "same-origin";
-    let r = null;
-    try {
-      if (as === "image") {
-        r = bridge("image", { url, crossOrigin, referrerPolicy });
-        // (a later <img> of the same URL gets it from the cache, as Firefox's preload serves it)
-        if (r && r.ok) imageCache.set(url, { width: r.width | 0, height: r.height | 0 });
-        return { r, failed: !(r && r.ok) };
-      }
-      // a font is always fetched with CORS (FontPreloader); the others only with crossorigin
-      if (as === "font" || crossOrigin !== null) {
-        r = bridge("fetch", { url, method: "GET", headers: [], body: null, mode: "cors", credentials, referrerPolicy });
-      } else if (as === "fetch") {
-        r = bridge("fetch", { url, method: "GET", headers: [], body: null, mode: "no-cors", credentials: "include", referrerPolicy });
-      } else {
-        r = bridge("fetch", { url, method: "GET", headers: [], body: null, script: true, dest: as, referrerPolicy });
-      }
-    } catch (e) { return { r: null, failed: true }; }
-    if (!r) return { r, failed: true };
-    if (as === "style" || as === "script") return { r, failed: r.status < 200 || r.status > 299 };
-    return { r, failed: false };
+    if (as === "image") return ["image", { url, crossOrigin, referrerPolicy }];
+    // a font is always fetched with CORS (FontPreloader); the others only with crossorigin
+    if (as === "font" || crossOrigin !== null) {
+      const credentials = (crossOrigin || "").toLowerCase() === "use-credentials" ? "include" : "same-origin";
+      return ["fetch", { url, method: "GET", headers: [], body: null, mode: "cors", credentials, referrerPolicy }];
+    }
+    if (as === "fetch") return ["fetch", { url, method: "GET", headers: [], body: null, mode: "no-cors", credentials: "include", referrerPolicy }];
+    return ["fetch", { url, method: "GET", headers: [], body: null, script: true, dest: as, referrerPolicy }];
+  };
+  // Whether the preload failed, given its answer (null for a network error)
+  const preloadFailed = (as, url, r) => {
+    if (!r) return true;
+    if (as === "image") {
+      // (a later <img> of the same URL gets it from the cache, as Firefox's preload serves it)
+      if (r.ok) imageCache.set(url, { width: r.width | 0, height: r.height | 0 });
+      return !r.ok;
+    }
+    return (as === "style" || as === "script") && (r.status < 200 || r.status > 299);
   };
   const startPreload = el => {
     const as = preloadDestination(el);
@@ -4427,12 +4507,22 @@
     let url;
     try { url = parseURL(resolveInDocument(readAttribute(el, "href"))).href; } catch (e) { return; }
     const unblock = blockOnload("preload " + url);
-    const { r, failed } = fetchPreload(el, as, url);
-    if (r && r.pending) { unblock(); return; }
     // (a link removed meanwhile gets no event: UnbindFromTree cancels its preload)
-    afterNetwork(r, () => {
-      try { if (el.isConnected) el.dispatchEvent(trustEvent(new Event(failed ? "error" : "load"))); } finally { unblock(); }
-    });
+    const finish = r => {
+      try {
+        const failed = preloadFailed(as, url, r);
+        if (el.isConnected) el.dispatchEvent(trustEvent(new Event(failed ? "error" : "load")));
+      } finally { unblock(); }
+    };
+    const [op, request] = preloadRequest(el, as, url);
+    // With live jobs (the HTTP viewer) the page goes on while it loads (B553)
+    if (op === "image" ? env.imageAsync : env.fetchAsync) request.call = "start";
+    let r = null;
+    try { r = bridge(op, request); } catch (e) { r = null; }
+    if (r && r.job) pollJob(op, r.job, {}, () => !el.isConnected, finish, () => finish(null));
+    // (Firefox would still be loading it)
+    else if (r && r.pending) unblock();
+    else afterNetwork(r, () => finish(r));
   };
   // inserted by script: the load and its event in a task of its own
   global.__mrt.insertedLink = el => {
@@ -18358,6 +18448,15 @@
     // SEC_ALLOW_CROSS_ORIGIN_INHERITS_SEC_CONTEXT for importScripts). Any content type runs. Null when
     // it does not load.
     const fetchWorkerScript = (url, parsedLive, origin, isMainScript) => {
+      const local = localWorkerScript(url, parsedLive, origin);
+      if (local !== undefined) return local;
+      if (isMainScript && parseURL(url).origin !== config.owner) return null;
+      let r = null;
+      try { r = bridge("fetch", workerScriptRequest(url, isMainScript)); } catch (e) {}
+      return loadedScript(r);
+    };
+    // (undefined: from the network)
+    const localWorkerScript = (url, parsedLive, origin) => {
       if (/^data:/i.test(url)) {
         const d = global.__mrt.readDataURL(url);
         return d ? { status: 200, body: d.text } : null;
@@ -18366,10 +18465,26 @@
         const entry = __mrtBlobURL(2, url, origin, !!parsedLive, clockNow());
         return entry ? { status: 200, body: new TextDecoder().decode(entry[0]) } : null;
       }
-      if (isMainScript && parseURL(url).origin !== config.owner) return null;
-      let r = null;
-      try { r = bridge("fetch", { url, method: "GET", headers: [], body: null, script: true, dest: isMainScript ? "worker" : "script" }); } catch (e) {}
-      return r && r.status >= 200 && r.status < 300 && r.body != null ? r : null;
+      return undefined;
+    };
+    const workerScriptRequest = (url, isMainScript) =>
+      ({ url, method: "GET", headers: [], body: null, script: true, dest: isMainScript ? "worker" : "script" });
+    const loadedScript = r => (r && r.status >= 200 && r.status < 300 && r.body != null ? r : null);
+    // The worker's main script, given to `then` in a task. With live jobs the worker polls for it: the
+    // page's thread waits while a task of the worker runs (worker.rs), so a blocking fetch would hold
+    // the page until the server answered (B553). importScripts must block its caller, and still does.
+    const loadMainScript = then => {
+      const { url, blobLive, owner } = config;
+      if (env.fetchAsync && !/^data:/i.test(url) && !isBlobURL(url) && parseURL(url).origin === owner) {
+        let job = null;
+        try { job = bridge("fetch", { ...workerScriptRequest(url, true), call: "start" }); } catch (e) {}
+        if (job && job.job) {
+          pollJob("fetch", job.job, {}, () => false, r => then(loadedScript(r)), () => then(null));
+          return;
+        }
+      }
+      const r = fetchWorkerScript(url, blobLive, owner, true);
+      afterNetwork(r, () => then(r));
     };
     // WorkerGlobalScope::ImportScripts: every URL resolved first, then each fetched and run in order,
     // at once; one that does not load throws a NetworkError, one that does not compile its SyntaxError.
@@ -18448,11 +18563,16 @@
     // A module worker (WorkerModuleLoader): its graph fetched, linked and evaluated by the C++ layer's
     // module loader, which reports what it throws (workerError); a graph that does not load is a
     // plain error event at the Worker
-    const runModuleWorker = () => {
-      started = true;
+    // With live jobs the graph loads first, polled for as a classic worker's script is (loadMainScript).
+    const startModuleWorker = () => {
       const url = config.url;
       blobModuleParsedLive = u => u === url && config.blobLive;
-      const result = !/^data:/i.test(url) && parseURL(url).origin !== config.owner ? 1 : __mrtModuleScript(url);
+      const refused = !/^data:/i.test(url) && parseURL(url).origin !== config.owner;
+      if (refused || !env.fetchAsync || !loadModuleGraph(url, null, () => runModuleWorker(false))) runModuleWorker(refused);
+    };
+    const runModuleWorker = refused => {
+      started = true;
+      const result = refused ? 1 : __mrtModuleScript(config.url);
       if (result === 1 || result === 3) {
         out({ load: "failed" });
         closeScope();
@@ -18563,24 +18683,21 @@
         pageURL = scriptURL;
         bridgeContext = config.ctx;
         if (config.type === "module") {
-          global.__mrt.queueAt(runModuleWorker, at);
+          global.__mrt.queueAt(startModuleWorker, at);
           return;
         }
-        global.__mrt.queueAt(() => {
-          const r = fetchWorkerScript(config.url, config.blobLive, config.owner, true);
-          afterNetwork(r, () => {
-            const fail = () => { out({ load: "failed" }); closeScope(); };
-            if (!r) return fail();
-            started = true;
-            try {
-              const result = scope.runScript(r.body, config.url);
-              if (result !== 0) return fail();
-            } catch (e) {
-              reportError(e);
-            }
-            runEarly();
-          });
-        }, at);
+        global.__mrt.queueAt(() => loadMainScript(r => {
+          const fail = () => { out({ load: "failed" }); closeScope(); };
+          if (!r) return fail();
+          started = true;
+          try {
+            const result = scope.runScript(r.body, config.url);
+            if (result !== 0) return fail();
+          } catch (e) {
+            reportError(e);
+          }
+          runEarly();
+        }), at);
       },
       // a message from the parent (an envelope as JSON): a task at the parent's time, or waiting for
       // the script. A shared worker's is a connection ({connect}). A message for a port ({port, m})

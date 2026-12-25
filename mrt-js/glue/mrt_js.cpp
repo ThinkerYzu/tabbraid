@@ -8352,6 +8352,71 @@ NATIVE(Global_mrtScriptPosition) {
   return true;
 }
 
+static bool IgnoreLoadRequestedModules(JSContext* cx, JS::HandleValue aHostDefined) { return true; }
+static bool IgnoreLoadRequestedModulesError(JSContext* cx, JS::HandleValue aHostDefined, JS::HandleValue aError) {
+  return true;
+}
+
+// __mrtModuleImports(url, type, text, fetch): one module made ready for a graph that bridge.js loads
+// without blocking (loadModuleGraph), and the static imports below it that are not loaded yet, as
+// [[url, type], ...]. `text` null: the module at `url`, fetched (__mrt.fetchModule) and put in the
+// module map if it is not there; with `fetch` false one that is not there gives null. `text` a string:
+// an inline script with base URL `url`, compiled only to read its imports. A module that did not load
+// or compile, or has an import that does not resolve, gives the imports found before the error:
+// __mrtModuleScript meets the error again and reports it.
+NATIVE(Global_mrtModuleImports) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  ModuleLoader& loader = tJs->modules;
+  std::string url, type;
+  if (!ArgUTF8(cx, args.get(0), url) || !ArgUTF8(cx, args.get(1), type)) return false;
+  JS::ModuleType moduleType = type == "json" ? JS::ModuleType::JSON : JS::ModuleType::JavaScript;
+  std::unique_ptr<ModuleScript> inlineScript;
+  ModuleScript* ms;
+  if (args.get(2).isString()) {
+    JS::RootedString text(cx, args[2].toString());
+    ms = CreateModuleScript(cx, inlineScript, text, url, url, moduleType);
+  } else {
+    if (!JS::ToBoolean(args.get(3)) && !loader.mFetchedModules.count(ModuleMapKey(url, moduleType))) {
+      args.rval().setNull();
+      return true;
+    }
+    ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, url, moduleType};
+    StartModuleLoad(cx, &request);
+    ms = request.mModuleScript;
+  }
+  std::vector<std::unique_ptr<PendingImport>> imports;
+  JS::RootedObject module(cx, ms && !ms->HasParseError() ? ms->mModuleRecord.get() : nullptr);
+  if (module && JS::IsCyclicModule(module)) {
+    // The engine asks HostLoadImportedModule for each import that is missing. They are only listed:
+    // this load is left unfinished, and the script's own load asks again and finds them in the map.
+    std::vector<std::unique_ptr<PendingImport>> outer = std::move(loader.mPendingImports);
+    loader.mPendingImports.clear();
+    loader.mLoadingGraphs++;
+    JS::RootedValue hostDefined(cx, JS::UndefinedValue());
+    if (!JS::LoadRequestedModules(cx, module, hostDefined, IgnoreLoadRequestedModules, IgnoreLoadRequestedModulesError)) {
+      JS_ClearPendingException(cx);
+    }
+    loader.mLoadingGraphs--;
+    imports = std::move(loader.mPendingImports);
+    loader.mPendingImports = std::move(outer);
+  }
+  // (the record outlives its fetch info, which its private points to)
+  if (inlineScript && module) JS::SetModulePrivate(module, JS::UndefinedValue());
+  JS::RootedObject list(cx, JS::NewArrayObject(cx, 0));
+  if (!list) return false;
+  for (uint32_t i = 0; i < imports.size(); i++) {
+    JS::RootedValueArray<2> pair(cx);
+    if (!NewString(cx, imports[i]->mURI.data(), imports[i]->mURI.size(), pair[0])) return false;
+    JSString* t = JS_NewStringCopyZ(cx, imports[i]->mModuleType == JS::ModuleType::JSON ? "json" : "javascript");
+    if (!t) return false;
+    pair[1].setString(t);
+    JS::RootedObject entry(cx, JS::NewArrayObject(cx, pair));
+    if (!entry || !JS_SetElement(cx, list, i, entry)) return false;
+  }
+  args.rval().setObject(*list);
+  return true;
+}
+
 // __mrtModuleStats(): [fetches, failed fetches, modules in the map] for the report.
 NATIVE(Global_mrtModuleStats) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -9299,6 +9364,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtClassicScript", Global_mrtClassicScript, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtScriptPosition", Global_mrtScriptPosition, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtScriptsBlocked", Global_mrtScriptsBlocked, 0, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtModuleImports", Global_mrtModuleImports, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtModuleStats", Global_mrtModuleStats, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtReplaceChildren", Global_mrtReplaceChildren, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtSessionStorage", Global_mrtSessionStorage, 4, 0) ||
@@ -11436,6 +11502,7 @@ static bool InitWorkerGlobal(JSContext* cx, JS::HandleObject global, const char*
       !JS_DefineFunction(cx, global, "__mrtCheckpointBridge", Global_mrtCheckpointBridge, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtMirrorTake", Global_mrtMirrorTake, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtModuleScript", Global_mrtModuleScript, 2, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtModuleImports", Global_mrtModuleImports, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtModuleStats", Global_mrtModuleStats, 0, 0) ||
       !JS_DefineFunction(cx, global, "__mrtWorkerOut", Global_mrtWorkerOut, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtReportException", Global_mrtReportException, 3, 0) ||
