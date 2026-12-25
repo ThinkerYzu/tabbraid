@@ -1,0 +1,141 @@
+the page's load event waited for the answer: false; loads 1; "written" complete
+first load own, then write: said 0; loads 1; "written" complete
+first load own, then write without open: said 0; loads 1; "written" complete
+first load own, then open only: said 0; loads 0; no body loading
+first load own, then stop: said 0; loads 0; "" complete
+first load site, then write: said 0; loads 1; "written" complete
+first load site, then write without open: said 0; loads 1; "written" complete
+first load site, then open only: said 0; loads 0; no body loading
+first load site, then stop: said 0; loads 0; "" complete
+first load other, then write: said 0; loads 1; "written" complete
+first load other, then write without open: said 0; loads 1; "written" complete
+first load other, then open only: said 0; loads 0; no body loading
+first load other, then stop: said 0; loads 0; "" complete
+first load srcdoc, then write: said 0; loads 1; "written" complete
+first load srcdoc, then write without open: said 0; loads 1; "written" complete
+first load srcdoc, then open only: said 0; loads 0; no body loading
+first load srcdoc, then stop: said 0; loads 0; "" complete
+first load srcdoc, then nothing: said 0; loads 1; "srcdoc" complete
+first load blank, then write: said 0; loads 1; "written" complete
+first load blank, then write without open: said 0; loads 1; "written" complete
+first load blank, then open only: said 0; loads 0; no body loading
+first load blank, then stop: said 0; loads 0; "" complete
+first load blank, then nothing: said 0; loads 0; "" complete
+first load blank with a query, then write: said 0; loads 1; "written" complete
+first load blank with a query, then write without open: said 0; loads 1; "written" complete
+first load blank with a query, then open only: said 0; loads 0; no body loading
+first load blank with a query, then stop: said 0; loads 0; "" complete
+first load blank with a query, then nothing: said 0; loads 0; "" complete
+first load data, then write: said 0; loads 1; "written" complete
+first load data, then write without open: said 0; loads 1; "written" complete
+first load data, then open only: said 0; loads 0; no body loading
+first load data, then stop: said 0; loads 0; "" complete
+first load data, then nothing: said 0; loads 1; another origin
+first load javascript string, then write: said 0; loads 1; "written" complete
+first load javascript string, then write without open: said 0; loads 1; "written" complete
+first load javascript string, then open only: said 0; loads 0; no body loading
+first load javascript string, then stop: said 0; loads 0; "" complete
+first load javascript string, then nothing: said 0; loads 1; "string" complete
+first load javascript void, then write: said 0; loads 1; "written" complete
+first load javascript void, then write without open: said 0; loads 1; "written" complete
+first load javascript void, then open only: said 0; loads 0; no body loading
+first load javascript void, then stop: said 0; loads 0; "" complete
+first load javascript void, then nothing: said 0; loads 1; "" complete
+first load javascript write, then write: said 0; loads 1; "written" complete
+first load javascript write, then write without open: said 0; loads 1; "written" complete
+first load javascript write, then open only: said 0; loads 0; no body loading
+first load javascript write, then stop: said 0; loads 0; "" complete
+first load javascript write, then nothing: said 0; loads 1; "itself" complete
+first load javascript write, string, then write: said 0; loads 1; "written" complete
+first load javascript write, string, then write without open: said 0; loads 1; "written" complete
+first load javascript write, string, then open only: said 0; loads 0; no body loading
+first load javascript write, string, then stop: said 0; loads 0; "" complete
+first load javascript write, string, then nothing: said 0; loads 1; "itself" complete
+first load no src, then write: said 0; loads 1; "written" complete
+first load no src, then write without open: said 0; loads 1; "written" complete
+first load no src, then open only: said 0; loads 0; no body loading
+first load no src, then stop: said 0; loads 0; "" complete
+first load no src, then nothing: said 0; loads 0; "" complete
+first load own, write while it is fetched: said 0; loads 1; "written" complete
+first load own, open only while it is fetched: said 0; loads 0; no body loading
+first load own, stop while it is fetched: said 0; loads 0; "" complete
+first load site, write while it is fetched: said 0; loads 1; "written" complete
+first load site, open only while it is fetched: said 0; loads 0; no body loading
+first load site, stop while it is fetched: said 0; loads 0; "" complete
+first load other, write while it is fetched: said 0; loads 1; "written" complete
+first load other, open only while it is fetched: said 0; loads 0; no body loading
+lazy, then write: said 1; loads 2; "answer" complete
+src to own, write: said 0; loads 1; "written" complete
+src to own, write while it is fetched: said 0; loads 1; "written" complete
+src to own, stop: said 0; loads 0; "answer" complete
+src to own, stop while it is fetched: said 0; loads 0; "answer" complete
+src to site, write: said 0; loads 1; "written" complete
+src to site, write while it is fetched: said 0; loads 1; "written" complete
+src to site, stop: said 0; loads 0; "answer" complete
+src to site, stop while it is fetched: said 0; loads 0; "answer" complete
+src to other, write: said 0; loads 1; "written" complete
+src to other, write while it is fetched: said 0; loads 1; "written" complete
+src to other, stop: said 0; loads 0; "answer" complete
+location to own, write: said 0; loads 1; "written" complete
+location to own, write while it is fetched: said 0; loads 1; "written" complete
+location to own, stop: said 0; loads 0; "answer" complete
+location to own, stop while it is fetched: said 0; loads 0; "answer" complete
+location to site, write: said 0; loads 1; "written" complete
+location to site, write while it is fetched: said 0; loads 1; "written" complete
+location to site, stop: said 0; loads 0; "answer" complete
+location to site, stop while it is fetched: said 0; loads 0; "answer" complete
+location to other, write: said 0; loads 1; "written" complete
+location to other, write while it is fetched: said 0; loads 1; "written" complete
+location to other, stop: said 0; loads 0; "answer" complete
+replace to own, write: said 0; loads 1; "written" complete
+replace to own, write while it is fetched: said 0; loads 1; "written" complete
+replace to own, stop: said 0; loads 0; "answer" complete
+replace to own, stop while it is fetched: said 0; loads 0; "answer" complete
+replace to site, write: said 0; loads 1; "written" complete
+replace to site, write while it is fetched: said 0; loads 1; "written" complete
+replace to site, stop: said 0; loads 0; "answer" complete
+replace to site, stop while it is fetched: said 0; loads 0; "answer" complete
+replace to other, write: said 0; loads 1; "written" complete
+replace to other, write while it is fetched: said 0; loads 1; "written" complete
+replace to other, stop: said 0; loads 0; "answer" complete
+link to own, write: said 1; "answer" complete
+link to own, write while it is fetched: said 0; loads 1; "written" complete
+link to own, stop: said 1; loads 1; "answer" complete
+link to own, stop while it is fetched: said 0; loads 0; "answer" complete
+link to site, write: said 1; another origin
+link to site, write while it is fetched: said 0; loads 1; "written" complete
+link to site, stop: said 1; loads 1; another origin
+link to site, stop while it is fetched: said 0; loads 0; "answer" complete
+link to other, write: said 1; another origin
+link to other, write while it is fetched: said 0; loads 1; "written" complete
+link to other, stop: said 1; loads 1; another origin
+form to own, write: said 1; loads 1; "answer" complete
+form to own, write while it is fetched: said 0; loads 1; "written" complete
+form to own, stop: said 0; loads 0; "answer" complete
+form to own, stop while it is fetched: said 0; loads 0; "answer" complete
+form to site, write: said 1; loads 1; another origin
+form to site, write while it is fetched: said 0; loads 1; "written" complete
+form to site, stop: said 0; loads 0; "answer" complete
+form to site, stop while it is fetched: said 0; loads 0; "answer" complete
+form to other, write: said 1; loads 1; another origin
+form to other, write while it is fetched: said 0; loads 1; "written" complete
+form to other, stop: said 0; loads 0; "answer" complete
+srcdoc, write: said 0; loads 1; "written" complete
+srcdoc, stop: said 0; loads 0; "answer" complete
+blank, write: said 0; loads 1; "written" complete
+blank, stop: said 0; loads 0; "answer" complete
+javascript string, write: said 0; loads 1; "written" complete
+javascript string, stop: said 0; loads 0; "answer" complete
+location javascript, write: said 0; loads 1; "written" complete
+location javascript, stop: said 0; loads 0; "answer" complete
+reload, write: said 1; loads 1; "answer" complete
+reload, stop: said 0; loads 0; "answer" complete
+fragment, write: said 0; loads 1; "written" complete
+fragment, stop: said 0; loads 0; "answer" complete
+own script: location, then write: said 0; loads 2; "itself" complete
+own script: write, then location: said 1; "answer" complete
+own script: location, then write without open: said 0; loads 1; "itself" loading
+write, then src: said 1; "answer" complete
+write, then the same src: said 1; "answer" complete
+written with a frame, then write: said 0; loads 1; "written" complete
+done

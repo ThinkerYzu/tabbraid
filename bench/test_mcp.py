@@ -1022,13 +1022,23 @@ class Headless(Service):
         """A frame's navigation answered with 204 or 205 leaves its document and fires no load event, for
         documents of the page's origin, its site and another site (bridge-cases/frame-no-content.html,
         whose log in Firefox is beside it)"""
+        self.check_page_log("frame-no-content")
+
+    def test_document_open_ends_the_navigation_of_its_frame(self):
+        """document.open, write and stop() on a frame's document while the frame loads another one, of the
+        page's origin, its site or another site: what was written stays (bridge-cases/frame-open-loading.html,
+        whose log in Firefox is beside it)"""
+        self.check_page_log("frame-open-loading")
+
+    def check_page_log(self, case):
+        """The log of bridge-cases/<case>.html, once it ends with "done", is Firefox's"""
         bench = Path(__file__).resolve().parent
         ports = []
         for _ in range(2):
             server = subprocess.Popen([sys.executable, str(bench / "ws_echo.py"), "0"], stdout=subprocess.PIPE, text=True)
             self.addCleanup(lambda s=server: (s.kill(), s.wait(), s.stdout.close()))
             ports.append(int(server.stdout.readline().split()[1]))
-        self.start(f"http://localhost:{ports[0]}/doc/frame-no-content.html?ws2={ports[1]}")
+        self.start(f"http://localhost:{ports[0]}/doc/{case}.html?ws2={ports[1]}")
 
         async def flow():
             async with self.client() as client:
@@ -1040,7 +1050,7 @@ class Headless(Service):
                 return log
         self.maxDiff = None
         log = asyncio.run(asyncio.wait_for(flow(), 90))
-        self.assertEqual("\n".join(log), (bench / "bridge-cases" / "frame-no-content.firefox.txt").read_text().rstrip("\n"))
+        self.assertEqual("\n".join(log), (bench / "bridge-cases" / f"{case}.firefox.txt").read_text().rstrip("\n"))
 
     def test_frame_keeps_its_document_until_the_next_one_comes(self):
         """A frame with a document of another site keeps it while its next one, of any site, is fetched; a

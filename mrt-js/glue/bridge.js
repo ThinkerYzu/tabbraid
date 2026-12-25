@@ -11407,6 +11407,15 @@
     const owner = frameOwner();
     if (owner) owner.mrt.frameSubmission(owner.el);
   }
+  // Ends the navigation of this frame that has no document yet, for stop() and document.open: the
+  // frame keeps the document it has, and the embedder's load no longer waits for the other one.
+  function endFrameNavigation() {
+    const owner = isFrameWindow ? frameOwner() : null;
+    if (!owner) return;
+    owner.mrt.frameSubmission(owner.el);
+    owner.mrt.takeFrameTurn(owner.el);
+    owner.mrt.stopFrameLoad(owner.el);
+  }
   // Runs a javascript: URL in this frame's window, in a task, unless another navigation of the frame
   // starts before (prelude.js's frameTurn); a string is loaded as the frame's new document.
   //
@@ -14851,10 +14860,7 @@
   // starts later and loads (GAPS B507). A submission it loads no longer holds back its form's next
   // one (B481).
   define(global, "stop", () => {
-    const owner = isFrameWindow ? frameOwner() : null;
-    if (!owner) return;
-    owner.mrt.frameSubmission(owner.el);
-    owner.mrt.takeFrameTurn(owner.el);
+    endFrameNavigation();
   });
   // window.status: Gecko keeps the string and shows nothing (nsGlobalWindowInner::SetStatus);
   // guardGlobal makes it an accessor over windowValues
@@ -18526,6 +18532,11 @@
     // (Document::Open, which fires no readystatechange)
     documentOpened(doc) {
       if (doc !== document) return;
+      // Document::Open's Stop also ends the frame's navigation, or its answer would replace what is
+      // written (B581). A form or a reload that has not started yet is none, and loads afterwards; so
+      // does a clicked link, whose navigation starts in a task of its own.
+      const waiting = navigation.pending;
+      if (!(waiting && (waiting.form || waiting.reload))) endFrameNavigation();
       stopParserBlock();
       // A document opened during its own load ends that load, without its load event (Document::Open's
       // Stop): what scripts inserted is dropped. (The embedder is told in a task: what is written and
@@ -19869,6 +19880,7 @@
     rootWindowState,
     restoreRootWindow,
     frameReplaced,
+    stopFrameLoad,
     remoteFrameState,
     restoreRemoteFrame,
     remoteWindowTargets: () => Array.from(crossOriginWindows.keys()),

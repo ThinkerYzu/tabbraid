@@ -1,0 +1,6 @@
+{
+  "about": "document.open, write or stop() on the document of a frame that is loading another one (task f8f88, B581): first loads and later navigations, in the same task or while the answer is held back, and the page's load event. In the bridge tab for destinations of this origin; test_mcp.py runs those of other origins in the viewer",
+  "doc": true,
+  "url_suffix": "?to=own&ws2={ws2}",
+  "probe_every": 10
+}

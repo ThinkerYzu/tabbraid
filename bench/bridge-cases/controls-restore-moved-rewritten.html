@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>controls-restore-moved-rewritten</title>
-<!-- B528 (task ee953): frames that the page's script writes with document.open() at every load, as pages with written frames do, over a Back to the page. Driven as controls-restore-native.html. -->
+<!-- B528 (task ee953): frames that the page's script writes with document.open() at every load, as pages with written frames do, over a Back to the page. parsedOver is written while its src loads, which that ends (B581, task f8f88). Driven as controls-restore-native.html. -->
 <script>
 const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
 if (self === top) sessionStorage.setItem("load", load + 1);
@@ -12,6 +12,8 @@ const write = id => { const d = $(id).contentDocument; d.open(); d.write(`<!doct
 </script>
 <iframe id="parsed"></iframe>
 <script>write("parsed");</script>
+<iframe id="parsedOver" src="controls-restore-moved-frame.html?1"></iframe>
+<script>write("parsedOver");</script>
 <iframe id="loaded"></iframe>
 <iframe id="loadedOver" src="controls-restore-moved-frame.html?0"></iframe>
 <script>
