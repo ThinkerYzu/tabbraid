@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- The method of XMLHttpRequest.open against release Firefox: bench/compare_bridge.py xhr-method (GAPS B537).
+     The cases are in xhr-method-worker.js, which runs them in the page and in a worker; ws_echo.py's /h answers
+     with the method it got. -->
+<html><head><meta charset="utf-8"><title>xhr-method</title></head><body><p>xhr method</p>
+<script src="xhr-method-worker.js"></script>
+<script>
+(async function () {
+  const log = [], server = "http://localhost:@WS_PORT@";
+  try {
+    await xhrMethodCases(log, server);
+    const worker = new Worker("xhr-method-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = reject; worker.postMessage(server); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

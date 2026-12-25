@@ -1775,20 +1775,29 @@
   const upToNul = text => text.replace(/\0[^]*$/, "");
   const missingArgument = member => new TypeError(`${member}: At least 1 argument required, but only 0 passed`);
   const invalidMethod = (member, method) => new TypeError(`${member}: Invalid request method ${method}.`);
-  // The method a Request gets for init's `method` (FetchUtil::GetValidRequestMethod), or a TypeError in
-  // `member`'s name: six methods are put in upper case, any other HTTP token stays as the page wrote it
-  // ("patch"), and CONNECT, TRACE, TRACK and what is no token are refused.
-  function requestMethod(value, member) {
-    const method = `${value}`, upper = method.toUpperCase();
-    // (Web IDL's ByteString)
-    for (let i = 0; i < method.length; i++) {
-      const code = method.charCodeAt(i);
-      if (code > 255) throw new TypeError(`${member}: Cannot convert 'method' member of RequestInit to ByteString because the character at index ${i} has value ${code} which is greater than 255.`);
+  // A page's value as Web IDL's ByteString; `what` names it in the error
+  function byteString(value, what) {
+    const text = `${value}`;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code > 255) throw new TypeError(`${what} to ByteString because the character at index ${i} has value ${code} which is greater than 255.`);
     }
-    // (the message takes the bytes as UTF-8)
-    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method) || ["CONNECT", "TRACE", "TRACK"].includes(upper))
-      throw invalidMethod(member, utf8OfByteString(upToNul(method)));
+    return text;
+  }
+  // The method a request gets for the page's `method` (FetchUtil::GetValidRequestMethod): six methods are
+  // put in upper case, any other HTTP token stays as the page wrote it ("patch"). What is no token, and
+  // CONNECT, TRACE and TRACK, throw what `refusal` makes of the DOMException name Gecko has for them.
+  function validMethod(method, refusal) {
+    const upper = method.toUpperCase();
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method)) throw refusal("SyntaxError");
+    if (["CONNECT", "TRACE", "TRACK"].includes(upper)) throw refusal("SecurityError");
     return ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper) ? upper : method;
+  }
+  // The method a Request gets for init's `method`, or a TypeError in `member`'s name
+  function requestMethod(value, member) {
+    const method = byteString(value, `${member}: Cannot convert 'method' member of RequestInit`);
+    // (the message takes the bytes as UTF-8)
+    return validMethod(method, () => invalidMethod(member, utf8OfByteString(upToNul(method))));
   }
   // The URL of a request for `input` (GetRequestURL in Request.cpp): one with credentials is refused,
   // and an empty fragment is dropped
@@ -2249,6 +2258,7 @@
   global.__mrt.defineEventHandlers(XMLHttpRequestEventTarget.prototype,
     ["onloadstart", "onprogress", "onabort", "onerror", "onload", "ontimeout", "onloadend"]);
   class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
+  const unusableRequest = () => new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
   class XMLHttpRequest extends XMLHttpRequestEventTarget {
     constructor() {
       super(xhrToken);
@@ -2267,18 +2277,39 @@
       // nothing is sent as a body stream, so it gets no events
       this.upload = new XMLHttpRequestUpload(xhrToken);
     }
+    // XMLHttpRequestMainThread::Open: both arguments are converted, then the method and the URL are
+    // checked, and only then does the request before this one end. A worker's request (XMLHttpRequestWorker::Open)
+    // is let go of when a check fails: it ends without events, and only a new open() makes it usable again.
     open(method, url, async = true) {
+      if (arguments.length < 2) throw new TypeError(`XMLHttpRequest.open: ${arguments.length} is not a valid argument count for any overload.`);
+      method = byteString(method, "XMLHttpRequest.open: Cannot convert argument 1");
+      url = `${url}`.toWellFormed();
+      let resolved;
+      try {
+        method = validMethod(method, name => new DOMException(name === "SecurityError" ? "The operation is insecure." : "An invalid or illegal string was specified", name));
+        try { resolved = resolveInDocument(url, requestBaseURL()); }
+        catch (e) { throw isWorker ? unusableRequest() : new DOMException(`XMLHttpRequest.open: '${upToNul(url)}' is not a valid URL.`, "SyntaxError"); }
+      } catch (e) {
+        if (isWorker) {
+          this._fetchGeneration = null;
+          this._released = true;
+          this.status = 0;
+          this.statusText = "";
+        }
+        throw e;
+      }
       this._fetchGeneration = null;
-      this._method = String(method).toUpperCase();
-      try { this._url = resolveInDocument(url, requestBaseURL()); }
-      catch (e) { throw new DOMException("An invalid or illegal string was specified", "SyntaxError"); }
+      this._released = false;
+      this._method = method;
+      this._url = resolved;
       this._blobLive = isBlobURL(this._url) && __mrtBlobURL(3, this._url);
       this._async = async !== false;
       this.readyState = 1;
     }
-    setRequestHeader(k, v) { this._headers.append(k, v); }
-    getResponseHeader(k) { return this._responseHeaders.get(k); }
-    getAllResponseHeaders() { return (this._rawHeaders || [...this._responseHeaders]).map(([k, v]) => `${k}: ${v}\r\n`).join(""); }
+    _checkUsable() { if (this._released) throw unusableRequest(); }
+    setRequestHeader(k, v) { this._checkUsable(); this._headers.append(k, v); }
+    getResponseHeader(k) { this._checkUsable(); return this._responseHeaders.get(k); }
+    getAllResponseHeaders() { this._checkUsable(); return (this._rawHeaders || [...this._responseHeaders]).map(([k, v]) => `${k}: ${v}\r\n`).join(""); }
     // XMLHttpRequestMainThread::OverrideMimeType: kept parsed, for the text's charset (DetectCharset),
     // a document and a Blob's type. One that is no MIME type counts as application/octet-stream.
     overrideMimeType(mime) {
@@ -2322,6 +2353,9 @@
     }
     abort() { this._aborted = true; }
     send(body = null) {
+      // (converted first: a body's toString may call open() or abort())
+      body = bodyInit(body);
+      this._checkUsable();
       // the request goes out at send(), as in Firefox; an async one completes when its answer arrives
       // (afterNetwork), a sync one at once
       const request = () => {
@@ -2330,8 +2364,10 @@
         try { return forward(this._url, this._method, this._headers, body, this.withCredentials ? "include" : "same-origin", { bytes: true, async: this._async }); }
         catch (e) { report("console", "error", ["XMLHttpRequest:", e]); return null; }
       };
+      // aborted, navigated away, or opened again since
+      const ended = () => this._aborted || load.dropped() || this._fetchGeneration !== generation;
       const complete = r => {
-        if (this._aborted || load.dropped()) return;
+        if (ended()) return;
         // a long poll Firefox has not answered: the request stays in flight, no events
         if (r && r.pending) return;
         // an async answer goes through HEADERS_RECEIVED and LOADING first, each with its
@@ -2344,10 +2380,10 @@
           this._responseHeaders = new Headers(r.headers);
           this._rawHeaders = r.rawHeaders || null;
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
-          if (this._aborted || load.dropped()) return;
+          if (ended()) return;
           this.readyState = 3;
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
-          if (this._aborted || load.dropped()) return;
+          if (ended()) return;
         }
         this.readyState = 4;
         if (r) {
@@ -2388,7 +2424,7 @@
         const r = request();
         if (r?.job) {
           this._aborted = false;
-          receiveResponse(r, () => this._aborted || load.dropped() || this._fetchGeneration !== generation).then(response => {
+          receiveResponse(r, ended).then(response => {
             if (this._fetchGeneration === generation) complete(response);
           }, error => {
             if (this._fetchGeneration !== generation || this._aborted) return;

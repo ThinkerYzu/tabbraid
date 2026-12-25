@@ -1,0 +1,6 @@
+{
+  "about": "the method of XMLHttpRequest.open (GAPS B537), in the page and in a worker: methods kept, normalized and refused, what a refused open leaves of the request before it, the method the server gets",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}
