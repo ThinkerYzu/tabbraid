@@ -2213,6 +2213,8 @@ class Runtime(unittest.TestCase):
         page = "media-types.html" if media_case else ("webgl-demo.html" if self._testMethodName == "test_browser_webgl" else "demo.html")
         if base_case:
             page = "base-href-loads.html"
+        if self._testMethodName == "test_browser_color_scheme_meta":
+            source, page = HERE / "bridge-cases", "color-scheme-meta-child.html"
         if self._testMethodName == "test_browser_canvas2d":
             page = "canvas2d-demo.html"
         if self._testMethodName == "test_browser_editable":
@@ -6936,6 +6938,33 @@ onmessage = e => {{
             self.assertTrue(any(r["query"] == "plain" for r in self.corp_requests if r["by"] == "viewer"))
         except Exception:
             print("STYLES", seen, self.style_requests[-12:], log.read_text()[-3000:]); raise
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_color_scheme_meta(self):
+        """Task 1b26fccc (B524) in Firefox: the copy of a page with <meta name=color-scheme content=dark> is dark."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        state = """const p = document.querySelector('p');
+          if (!p) return null;
+          p.style.backgroundColor = 'canvas';
+          const cs = getComputedStyle(p);
+          return [p.textContent, cs.color, cs.backgroundColor];"""
+        seen = [None]
+        def ready():
+            seen[0] = browser.execute_script(state)
+            return seen[0] == ["child", "rgb(251, 251, 254)", "rgb(28, 27, 34)"]
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(ready, timeout=20)
+        except Exception:
+            print("COPY", seen); raise
         finally:
             firefox_exit.close(browser)
 

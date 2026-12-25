@@ -818,11 +818,11 @@ impl Dom {
     }
 
     /// The value of the attribute in namespace `ns` with local name `local`.
-    fn attr_in(&self, id: NodeId, ns: u8, local: &str) -> Option<&str> {
+    pub fn attr_in(&self, id: NodeId, ns: u8, local: &str) -> Option<&str> {
         self.find_attr_ns(id, ns, local).map(|i| self.attr_value(&self.attrs[i]))
     }
 
-    fn is_html_element(&self, id: NodeId, tag: &str) -> bool {
+    pub fn is_html_element(&self, id: NodeId, tag: &str) -> bool {
         let n = self.node(id);
         n.kind == Kind::Element && n.ns == NS_HTML && self.tag(id) == tag
     }

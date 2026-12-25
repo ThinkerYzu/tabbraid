@@ -69,6 +69,9 @@ pub(super) struct ExtraDeviceData {
     /// Whether the user prefers light mode or dark mode
     #[ignore_malloc_size_of = "Pure stack type"]
     prefers_color_scheme: PrefersColorScheme,
+    /// The color scheme of what has `color-scheme: normal` (Gecko's Document::DefaultColorScheme)
+    #[ignore_malloc_size_of = "Pure stack type"]
+    default_color_scheme: PrefersColorScheme,
     /// The capabilities of the primary pointer input
     #[ignore_malloc_size_of = "Pure stack type"]
     primary_pointer_capabilities: PointerCapabilities,
@@ -119,6 +122,7 @@ impl Device {
                 device_pixel_ratio,
                 quirks_mode,
                 prefers_color_scheme,
+                default_color_scheme: prefers_color_scheme,
                 primary_pointer_capabilities,
                 all_pointer_capabilities,
                 font_metrics_provider,
@@ -305,6 +309,13 @@ impl Device {
         self.extra.prefers_color_scheme
     }
 
+    /// Set the color scheme of what has `color-scheme: normal`: the one of the document's
+    /// `<meta name=color-scheme>`, or else the preferred one. The same applies to the `Stylist` as
+    /// for `set_color_scheme`.
+    pub fn set_default_color_scheme(&mut self, scheme: PrefersColorScheme) {
+        self.extra.default_color_scheme = scheme;
+    }
+
     /// Set the [`PointerCapbabilities`] value for the primary pointer on this [`Device`]
     ///
     /// Note that this does not update any associated `Stylist`. For this you must call
@@ -344,9 +355,10 @@ impl Device {
             return supports_dark_mode;
         }
 
-        // If either both or none are supported, then use the preferred color scheme
-        // to determine whether the user wants dark mode.
-        return self.color_scheme() == PrefersColorScheme::Dark;
+        // If both are supported, then use the preferred color scheme to determine whether the user
+        // wants dark mode. If none is, the document's default decides.
+        let scheme = if supports_dark_mode { self.extra.prefers_color_scheme } else { self.extra.default_color_scheme };
+        return scheme == PrefersColorScheme::Dark;
     }
 
     pub(crate) fn system_color(

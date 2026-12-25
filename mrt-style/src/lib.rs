@@ -230,6 +230,8 @@ pub struct StyleDom {
     sheet_cache: SheetCache,
     /// The viewport the device was made for (a new stylist needs a new device).
     viewport: (f32, f32),
+    /// See `meta_color_scheme`.
+    default_color_scheme: PrefersColorScheme,
     /// Which sheets the stylist and the shadow trees' author styles were built from, by tree (the
     /// document is `DOCUMENT`): a style build whose sheets are the same keeps them.
     sheets_signature: Vec<(NodeId, usize)>,
@@ -654,7 +656,7 @@ impl StyleDom {
         let quirks = quirks_of(dom.document_mode(doc));
         sheet_cache.used.clear();
         let tree = Tree::for_document(doc, dom, sheet_cache.guard.clone());
-        let device = make_device(quirks, viewport);
+        let device = make_device(quirks, viewport, PrefersColorScheme::Light);
         let mut sd = StyleDom {
             tree,
             stylist: Stylist::new(device, quirks),
@@ -666,6 +668,7 @@ impl StyleDom {
             sheet_invalidations: false,
             sheet_cache,
             viewport,
+            default_color_scheme: PrefersColorScheme::Light,
             sheets_signature: Vec::new(),
             markers: Mutex::default(),
             animation_events: Vec::new(),
@@ -712,7 +715,7 @@ impl StyleDom {
         self.sheet_invalidations = false;
 
         let quirks = quirks_of(self.tree.mode());
-        self.stylist = Stylist::new(make_device(quirks, self.viewport), quirks);
+        self.stylist = Stylist::new(make_device(quirks, self.viewport, self.default_color_scheme), quirks);
         let ua_sheets = FIREFOX_UA.iter().filter(|(name, _)| *name != "quirk.css" || quirks == QuirksMode::Quirks);
         self.ua_parse_errors.clear();
         for (name, sheet, errors) in ua_sheets_for(&self.tree, ua_sheets) {
@@ -867,6 +870,8 @@ impl StyleDom {
         let dom = &self.tree.dom;
         match op {
             RestyleOp::Everything => unreachable!(),
+            // (`page_sheets` read the document's color scheme already)
+            RestyleOp::MetaChanged => {}
             // Gecko: RestyleManager::ClearServoDataFromSubtree (over the flattened tree)
             RestyleOp::ClearSubtree(root) => {
                 let mut stack = vec![*root];
@@ -991,14 +996,14 @@ impl StyleDom {
     /// The `<style>` elements of a tree in tree order, not entering shadow trees below it (a shadow
     /// tree's styles are its own).
     fn style_elements(dom: &Dom, root: NodeId) -> Vec<NodeId> {
-        Self::sheet_owners(dom, root, &HashMap::new())
+        Self::sheet_owners(dom, root, &HashMap::new(), &mut Vec::new())
     }
 
     /// The `<style>` elements of a tree, and its `<link>` elements and `<?xml-stylesheet?>` PIs
     /// whose sheet loaded (`links`), in tree order, not entering shadow trees below it: the order of
     /// their sheets in the cascade, as Gecko inserts each sheet at its owner's tree position
-    /// (DocumentOrShadowRoot), whenever it loaded.
-    fn sheet_owners(dom: &Dom, root: NodeId, links: &HashMap<NodeId, std::sync::Arc<str>>) -> Vec<NodeId> {
+    /// (DocumentOrShadowRoot), whenever it loaded. The `<meta>` elements met on the way go to `metas`.
+    fn sheet_owners(dom: &Dom, root: NodeId, links: &HashMap<NodeId, std::sync::Arc<str>>, metas: &mut Vec<NodeId>) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -1011,6 +1016,9 @@ impl StyleDom {
             if links.contains_key(&id) && dom.is_linked_sheet_owner(id) {
                 out.push(id);
                 continue;
+            }
+            if dom.is_html_element(id, "meta") {
+                metas.push(id);
             }
             let kids: Vec<NodeId> = dom.children(id).collect();
             stack.extend(kids.into_iter().rev());
@@ -1102,10 +1110,20 @@ impl StyleDom {
 
     /// Every `<style>` element and loaded stylesheet `<link>` of the document's tree, in document
     /// order; then the document's adopted sheets, which come after them.
+    ///
+    /// The same walk finds the document's color scheme. A change of it makes the next
+    /// `update_style_set` build a new stylist and restyle everything, as Gecko does.
     fn page_sheets(&mut self, adopted: &mut HashMap<u32, DocumentStyleSheet>) -> Vec<DocumentStyleSheet> {
         let mut out = Vec::new();
         // (a disabled sheet stays in the document's list, and out of the cascade: StyleSheet::SetDisabled)
-        for id in Self::sheet_owners(&self.tree.dom, self.tree.doc, &self.link_sheets) {
+        let mut metas = Vec::new();
+        let owners = Self::sheet_owners(&self.tree.dom, self.tree.doc, &self.link_sheets, &mut metas);
+        let scheme = meta_color_scheme(&self.tree.dom, &metas);
+        if scheme != self.default_color_scheme {
+            self.default_color_scheme = scheme;
+            self.sheets_signature.clear();
+        }
+        for id in owners {
             if !self.tree.dom.owner_sheet_disabled(id) {
                 out.push(((id, u32::MAX), self.owner_sheet(id)));
             }
@@ -1648,9 +1666,16 @@ fn ua_sheets_for<'a>(tree: &Tree, sheets: impl Iterator<Item = &'a (&'static str
 }
 
 /// The device for a style build (Gecko's nsPresContext's): a screen of `viewport` CSS px at a device
-/// pixel ratio of 1, for a desktop.
-fn make_device(quirks: QuirksMode, viewport: (f32, f32)) -> Device {
-    Device::new(
+/// pixel ratio of 1, for a desktop. What has `color-scheme: normal` gets the colors of
+/// `default_color_scheme`.
+fn make_device(quirks: QuirksMode, viewport: (f32, f32), default_color_scheme: PrefersColorScheme) -> Device {
+    let mut initial = ComputedValues::initial_values_with_font_override(Font::initial_values());
+    if default_color_scheme == PrefersColorScheme::Dark {
+        // (nsStyleText's DefaultColor: the pref browser.display.foreground_color.dark)
+        let text = ServoArc::get_mut(&mut initial).unwrap().mutate_inherited_text();
+        text.set_color(style::color::AbsoluteColor::srgb_legacy(251, 251, 254, 1.0));
+    }
+    let mut device = Device::new(
         MediaType::screen(),
         quirks,
         euclid::Size2D::new(viewport.0, viewport.1),
@@ -1658,12 +1683,38 @@ fn make_device(quirks: QuirksMode, viewport: (f32, f32)) -> Device {
         euclid::Size2D::new(viewport.0, viewport.1),
         euclid::Scale::new(1.0),
         Box::new(NoFontMetrics),
-        ComputedValues::initial_values_with_font_override(Font::initial_values()),
+        initial,
         PrefersColorScheme::Light,
         // a desktop: a mouse
         Default::default(),
         Default::default(),
-    )
+    );
+    device.set_default_color_scheme(default_color_scheme);
+    device
+}
+
+/// The scheme for what has `color-scheme: normal` in document `doc` (Gecko's
+/// Document::DefaultColorScheme), read from its tree as it is now.
+pub fn document_color_scheme(dom: &Dom, doc: NodeId) -> PrefersColorScheme {
+    let mut metas = Vec::new();
+    StyleDom::sheet_owners(dom, doc, &HashMap::new(), &mut metas);
+    meta_color_scheme(dom, &metas)
+}
+
+/// The scheme that a document's `<meta>` elements, in tree order, give what has `color-scheme:
+/// normal`: that of the first `<meta name=color-scheme>` whose content is a valid `color-scheme`
+/// value (Gecko's Document::RecomputeColorScheme). Dark when it names dark and not light; the user
+/// always prefers light here.
+fn meta_color_scheme(dom: &Dom, metas: &[NodeId]) -> PrefersColorScheme {
+    use style::values::specified::color::ColorSchemeFlags;
+    let flags = metas
+        .iter()
+        .filter(|&&m| dom.attr_in(m, 0, "name").is_some_and(|n| n.eq_ignore_ascii_case("color-scheme")))
+        .find_map(|&m| cssom::parse_color_scheme(dom.attr_in(m, 0, "content")?));
+    match flags {
+        Some(f) if f.contains(ColorSchemeFlags::DARK) && !f.contains(ColorSchemeFlags::LIGHT) => PrefersColorScheme::Dark,
+        _ => PrefersColorScheme::Light,
+    }
 }
 
 /// The children of `node` in the flattened tree (Gecko: StyleChildrenIterator): a host's shadow

@@ -1,0 +1,9 @@
+{
+  "about": "<meta name=color-scheme>: the colors of a page it makes dark, which element counts, and its changes (GAPS B524). The preference is as in release Firefox: Nightly's prefers-color-scheme follows the element too",
+  "profile": {
+    "perms": [],
+    "prefs": {
+      "layout.css.prefers-color-scheme.meta-tag.enabled": false
+    }
+  }
+}

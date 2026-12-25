@@ -39,7 +39,7 @@ fn main() {
             for op in &r.ops {
                 let node = match op {
                     RestyleOp::ClearSubtree(n) | RestyleOp::Hint(n, _) | RestyleOp::Inserted(n) | RestyleOp::Snapshot(n, _) => Some(*n),
-                    RestyleOp::Everything => None,
+                    RestyleOp::Everything | RestyleOp::MetaChanged => None,
                 };
                 if node.is_none_or(wanted) {
                     println!("{flush} restyle {op:?}");
@@ -69,7 +69,7 @@ fn main() {
         use mrt_js::mrt_style::restyle::RestyleOp;
         for flush in mrt_js::flushrec::recorded_flushes(&dir).into_iter().filter(|n| (first..=last).contains(n)) {
             let r = mrt_js::flushrec::read_flush(&dir, flush);
-            let mut counts = [0usize; 5];
+            let mut counts = [0usize; 6];
             for op in &r.ops {
                 counts[match op {
                     RestyleOp::ClearSubtree(_) => 0,
@@ -77,9 +77,10 @@ fn main() {
                     RestyleOp::Inserted(_) => 2,
                     RestyleOp::Snapshot(..) => 3,
                     RestyleOp::Everything => 4,
+                    RestyleOp::MetaChanged => 5,
                 }] += 1;
             }
-            println!("{flush}: C {} H {} I {} S {} E {}", counts[0], counts[1], counts[2], counts[3], counts[4]);
+            println!("{flush}: C {} H {} I {} S {} E {} M {}", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
         }
         return;
     }

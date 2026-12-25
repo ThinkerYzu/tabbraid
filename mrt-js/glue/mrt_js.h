@@ -303,6 +303,8 @@ int32_t mrt_dom_is_rtl(void* host, uint32_t id, const char* value, size_t len);
 void mrt_dom_hard_wrap(const char* s, size_t s_len, uint32_t cols, const char** out, size_t* len);
 // Whether `v` is a valid value of an input of type `t`: number, date, time or datetime-local.
 int32_t mrt_dom_input_value_is_valid(const char* t, size_t t_len, const char* v, size_t v_len);
+// The value of a color input for the string `v`, valid until the next call: flags 1 alpha, 2 display-p3.
+void mrt_dom_color_value(void* host, uint32_t id, int32_t flags, const char* v, size_t v_len, const char** out, size_t* len);
 // An element's language, valid until the DOM changes; 0 when nothing says.
 int32_t mrt_dom_language(void* host, uint32_t id, const char** out, size_t* len);
 // createHTMLDocument: a new document (with a title element if has_title).

@@ -7825,11 +7825,10 @@
       fileLists.delete(el);
       fileEntries.delete(el);
     };
-    const styleNative = global.__mrtStyle;
     const sanitizeColor = (el, v) => {
-      const flags = (hasAttribute(el, "alpha") ? "a" : "") + (/^display-p3$/i.test(readAttribute(el, "colorspace") || "") ? "p" : "");
+      const flags = (hasAttribute(el, "alpha") ? 1 : 0) + (/^display-p3$/i.test(readAttribute(el, "colorspace") || "") ? 2 : 0);
       if (!flags && (v === "" || /^#[0-9a-f]{6}$/i.test(v))) return v.toLowerCase() || "#000000";
-      return styleNative(11, "", flags, v, false);
+      return formControlNative(25, el, flags, v);
     };
     // A number input's value goes through the number format of its language (ICUUtils): `format` as the
     // input shows a number, `point` its decimal separator. null for a language ICU does not know.

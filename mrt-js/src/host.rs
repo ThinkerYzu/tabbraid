@@ -3129,6 +3129,17 @@ extern "C" fn mrt_dom_language(h: *mut c_void, id: u32, out: *mut *const c_char,
     1
 }
 
+/// The value of the `<input type=color>` `id` for the string `value` (`cssom::color_well_value`): `flags`
+/// 1 for an `alpha` attribute, 2 for colorspace=display-p3. The colors are those of its node document.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_color_value(h: *mut c_void, id: u32, flags: i32, value: *const c_char, value_len: usize, out: *mut *const c_char, out_len: *mut usize) {
+    let h = unsafe { host(h) };
+    let (width, height) = crate::viewport();
+    let scheme = mrt_style::document_color_scheme(&h.dom, h.dom.node_document(id));
+    let color = mrt_style::cssom::color_well_value(unsafe { text(value, value_len) }, flags & 1 != 0, flags & 2 != 0, (width as f32, height as f32), scheme);
+    h.give(color, out, out_len);
+}
+
 /// `matches` (closest 0: `id` or 0) and `closest` (1: the nearest inclusive ancestor matching, or 0);
 /// -1 for a selector that does not parse.
 #[unsafe(no_mangle)]
@@ -4028,8 +4039,6 @@ extern "C" fn mrt_style_op(
     let h = unsafe { host(h) };
     let (css, name, value) = unsafe { (text(css, css_len), text(name, name_len), text(value, value_len)) };
     let mode = h.dom.mode;
-    let (width, height) = crate::viewport();
-    let viewport = (width as f32, height as f32);
     let (result, ret) = match op {
         0 => (cssom::property_value(css, name, mode), 1),
         1 => (cssom::property_priority(css, name, mode).to_string(), 1),
@@ -4051,8 +4060,6 @@ extern "C" fn mrt_style_op(
             Some(text) => (text, 1),
             None => (String::new(), 0),
         },
-        // (name: "a" for an alpha attribute, "p" for colorspace=display-p3)
-        11 => (cssom::color_well_value(value, name.contains('a'), name.contains('p'), viewport), 1),
         _ => (String::new(), 0),
     };
     h.give(result, out, out_len);

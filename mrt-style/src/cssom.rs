@@ -9,6 +9,7 @@
 //! The mini runtime keeps the attribute text, not the block, so every call parses it again; the
 //! caller writes a changed text back through `setAttribute`.
 
+use style::queries::values::PrefersColorScheme;
 use style::servo_arc::Arc as ServoArc;
 use style::properties::{
     parse_one_declaration_into, parse_style_attribute, Importance, PropertyDeclarationBlock, PropertyId,
@@ -121,19 +122,11 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     parse_one_declaration_into(&mut declarations, id, value, Origin::Author, &url_data(), None, ParsingMode::DEFAULT, style::context::QuirksMode::NoQuirks, CssRuleType::Style).is_ok()
 }
 
-/// An `<input type=color>`'s value for the string `value` (HTMLInputElement.cpp's
-/// MaybeComputeColorOrBlack and SerializeColor): any CSS color, black when it does not parse, as
-/// `#rrggbb`, or as `color()` when the input has an `alpha` attribute or its `colorspace` is display-p3.
-/// System colors, `light-dark()` and lengths are those of a document with that `viewport`, whatever the
-/// element's own style says.
-pub fn color_well_value(value: &str, alpha: bool, display_p3: bool, viewport: (f32, f32)) -> String {
-    use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
-    use style::parser::ParserContext;
-    crate::ensure_prefs();
-    let url_data = url_data();
-    let context = ParserContext::new(
+/// The context to parse a CSS value that is in no style sheet, as an author's in no-quirks mode.
+fn author_value_context(url_data: &UrlExtraData) -> style::parser::ParserContext<'_> {
+    style::parser::ParserContext::new(
         Origin::Author,
-        &url_data,
+        url_data,
         Some(CssRuleType::Style),
         ParsingMode::DEFAULT,
         style::context::QuirksMode::NoQuirks,
@@ -141,8 +134,30 @@ pub fn color_well_value(value: &str, alpha: bool, display_p3: bool, viewport: (f
         None,
         None,
         /* attr_taint */ Default::default(),
-    );
-    let device = crate::make_device(style::context::QuirksMode::NoQuirks, viewport);
+    )
+}
+
+/// The schemes that `value` names, or None when it is not a valid `color-scheme` value (Gecko's
+/// Servo_ColorScheme_Parse).
+pub(crate) fn parse_color_scheme(value: &str) -> Option<style::values::specified::color::ColorSchemeFlags> {
+    use style::parser::Parse;
+    let url_data = url_data();
+    let context = author_value_context(&url_data);
+    let scheme = cssparser::Parser::new(value).parse_entirely(|i| style::values::specified::ColorScheme::parse(&context, i));
+    scheme.ok().map(|s| s.bits)
+}
+
+/// An `<input type=color>`'s value for the string `value` (HTMLInputElement.cpp's
+/// MaybeComputeColorOrBlack and SerializeColor): any CSS color, black when it does not parse, as
+/// `#rrggbb`, or as `color()` when the input has an `alpha` attribute or its `colorspace` is display-p3.
+/// System colors, `light-dark()` and lengths are those of a document with that `viewport` and
+/// `color_scheme` (`document_color_scheme`), whatever the element's own style says.
+pub fn color_well_value(value: &str, alpha: bool, display_p3: bool, viewport: (f32, f32), color_scheme: PrefersColorScheme) -> String {
+    use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
+    crate::ensure_prefs();
+    let url_data = url_data();
+    let context = author_value_context(&url_data);
+    let device = crate::make_device(style::context::QuirksMode::NoQuirks, viewport, color_scheme);
     let parsed = style::values::specified::Color::parse_and_compute(&context, &mut cssparser::Parser::new(value), Some(&device));
     let color = parsed.map_or(AbsoluteColor::BLACK, |c| c.resolve_to_absolute(&AbsoluteColor::BLACK));
     let mut color = color.to_color_space(if display_p3 { ColorSpace::DisplayP3 } else { ColorSpace::Srgb });

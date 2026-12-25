@@ -216,3 +216,27 @@ fn a_new_sheet_after_a_state_change_reads_no_attributes_from_the_snapshot() {
         dom.insert_child(head, style, NONE);
     });
 }
+
+// `<meta name=color-scheme>` sets the colors of what has `color-scheme: normal`, and a change of it
+// restyles the page, although the element itself has no style (task 1b26fccc, B524).
+#[test]
+fn a_color_scheme_meta_restyles_everything() {
+    const DARK_TEXT: &str = "rgb(251, 251, 254)";
+    let page = "<!DOCTYPE html><html><head><meta name=color-scheme></head><body><b>a</b></body></html>";
+    let set = |value: &'static str| {
+        move |dom: &mut Dom, r: &mut RestyleRecorder| {
+            let meta = elements(dom, "meta")[0];
+            r.attribute_will_change(dom, meta, "content");
+            dom.set_attribute(meta, "content", value);
+            r.attribute_changed(dom, meta, "content");
+            assert!(!r.is_empty());
+        }
+    };
+    for (value, text) in [("dark", DARK_TEXT), ("only dark", DARK_TEXT), ("DARK", DARK_TEXT), ("light dark", "rgb(0, 0, 0)"), ("normal", "rgb(0, 0, 0)"), ("dark, light", "rgb(0, 0, 0)")] {
+        check_dom(Dom::parse(page), set(value));
+        let dom = Dom::parse(&page.replace("name=color-scheme", &format!("name=color-scheme content='{value}'")));
+        let mut sd = StyleDom::new(dom, (800.0, 600.0));
+        sd.resolve();
+        assert_eq!(color(&sd, elements(&sd.tree.dom, "b")[0]), text, "{value}");
+    }
+}

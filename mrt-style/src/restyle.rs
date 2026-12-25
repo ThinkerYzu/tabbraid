@@ -48,6 +48,10 @@ pub enum RestyleOp {
     Inserted(NodeId),
     /// The element's snapshot, for Stylo's invalidation.
     Snapshot(NodeId, ElementSnapshotData),
+    /// The `name` or `content` of a `<meta>` changed: the next style build reads the document's color
+    /// scheme again, as every build does. The op makes that build happen, although no style of the
+    /// element itself changes.
+    MetaChanged,
     /// Everything is to be restyled: a sheet changed, or the log was too long.
     Everything,
 }
@@ -459,6 +463,10 @@ impl RestyleRecorder {
     /// parts are, and `lang` in any namespace (`xml:lang`) the element's, where `:lang()` goes by the
     /// nearest language around an element (Gecko: AttributeChangeRequiresSubtreeRestyle).
     pub fn attribute_changed(&mut self, dom: &Dom, element: NodeId, name: &str) {
+        // (first: a <meta> in a <head> that is not displayed has no style data)
+        if matches!(name, "name" | "content") && dom.is_html_element(element, "meta") {
+            self.push(RestyleOp::MetaChanged);
+        }
         if !self.styled.contains(&element) {
             return;
         }

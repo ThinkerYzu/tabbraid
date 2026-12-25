@@ -1,0 +1,82 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="Color-Scheme" content="dark" id="first"><title>color-scheme meta</title>
+<style>
+  #plain { background-color: canvas; border: 1px solid; }
+  #ld { color: light-dark(red, blue); }
+  #light { color-scheme: light; color: canvastext; background-color: canvas; }
+  #both { color-scheme: light dark; color: canvastext; background-color: canvas; }
+  #initial { color: initial; }
+  @media (prefers-color-scheme: dark) { #media { color: lime; } }
+</style></head><body>
+<div id="plain">plain</div><div id="ld">ld</div><div id="light">light</div><div id="both">both</div><div id="initial">initial</div><div id="media">media</div>
+<a id="link" href="#x">link</a><button id="button">button</button><input id="text"><table id="table"><tr><td id="cell">cell</td></tr></table>
+<input type="color" id="well" value="canvas"><div id="host"></div>
+<script>
+window.__log = [];
+(async () => {
+  const log = window.__log, $ = id => document.getElementById(id), first = $("first");
+  const T = async (name, f) => { let r; try { r = await f(); } catch (e) { r = String(e); } log.push(name + ": " + (typeof r === "string" ? r : JSON.stringify(r))); };
+  const root = $("host").attachShadow({ mode: "open" });
+  root.innerHTML = "<style>i { background-color: buttonface }</style><i>shadow</i>";
+  const color = el => getComputedStyle(el).color + " " + getComputedStyle(el).backgroundColor;
+  // the color of an element without its own, one with light-dark(), and a color input
+  const well = (doc = document) => { const i = doc.createElement("input"); i.type = "color"; i.value = "canvas"; return i.value; };
+  const short = () => [getComputedStyle($("plain")).backgroundColor, getComputedStyle($("ld")).color, well()];
+  const all = () => {
+    const out = [color(document.documentElement), color(document.body)];
+    for (const id of ["plain", "ld", "light", "both", "initial", "media", "link", "button", "text", "table", "cell"]) out.push(id + " " + color($(id)));
+    out.push("shadow " + color(root.querySelector("i")), "border " + getComputedStyle($("plain")).borderTopColor, "scheme " + getComputedStyle(document.body).colorScheme);
+    return out;
+  };
+  const meta = (content, name = "color-scheme") => { const m = document.createElement("meta"); m.name = name; if (content !== null) m.content = content; return m; };
+
+  await T("loaded", all);
+  await T("media queries", () => [matchMedia("(prefers-color-scheme: dark)").matches, matchMedia("(prefers-color-scheme: light)").matches]);
+  await T("removed", () => { first.remove(); return all(); });
+  await T("put back", () => { document.head.append(first); return short(); });
+  for (const v of ["light", "dark", "DARK", "only dark", "dark only", "only", "light dark", "dark light", "normal", "dark normal", "dark, light", "dark;", "dark foo", "foo", "", " dark ", "inherit", "\"dark\"", "da\\72k", "/**/dark"])
+    await T("content " + JSON.stringify(v), () => { first.content = v; return short(); });
+  await T("no content", () => { first.removeAttribute("content"); return short(); });
+  first.content = "dark";
+  for (const n of ["x", "COLOR-SCHEME", " color-scheme", "color-scheme"]) await T("name " + JSON.stringify(n), () => { first.name = n; return short(); });
+  await T("no name", () => { first.removeAttribute("name"); return short(); });
+  first.name = "color-scheme";
+  await T("an attribute in a namespace", () => { first.setAttributeNS("urn:x", "x:content", "light"); return short(); });
+
+  // the first valid one in tree order counts
+  const a = meta("light"), b = meta("bad,"), c = meta(null);
+  await T("a light one before", () => { document.head.prepend(a); return short(); });
+  await T("moved after", () => { document.head.append(a); return short(); });
+  await T("an invalid one before", () => { document.head.prepend(b, c); return short(); });
+  await T("only the last left", () => { first.remove(); return short(); });
+  a.remove(); b.remove(); c.remove();
+  await T("in the body", () => { $("plain").append(first); return short(); });
+  await T("in a subtree that is removed", () => { const d = document.createElement("div"); d.append(first); document.body.append(d); const on = short(); d.remove(); return [on, short()]; });
+  await T("in a shadow tree", () => { root.append(first); return short(); });
+  await T("in a template", () => { const t = document.createElement("template"); t.content.append(first); document.body.append(t); return short(); });
+  await T("in SVG's namespace", () => { const m = document.createElementNS("http://www.w3.org/2000/svg", "meta"); m.setAttribute("name", "color-scheme"); m.setAttribute("content", "dark"); document.head.append(m); const r = short(); m.remove(); return r; });
+  await T("in innerHTML", () => { const d = document.createElement("div"); d.innerHTML = "<meta name=color-scheme content=dark>"; document.body.append(d); const on = short(); d.innerHTML = ""; return [on, short()]; });
+
+  // the root element's own color-scheme
+  await T("under a light root", () => { document.head.append(first); document.documentElement.style.colorScheme = "light"; const r = [color(document.documentElement), ...short()]; document.documentElement.style.colorScheme = ""; return r; });
+  await T("under a dark root", () => { first.content = "light"; document.documentElement.style.colorScheme = "dark"; const r = [color(document.documentElement), ...short()]; document.documentElement.style.colorScheme = ""; return r; });
+
+  // documents of their own
+  await T("another document", () => {
+    const d = document.implementation.createHTMLDocument("x"), before = well(d);
+    first.content = "dark"; const page = well(d);
+    first.content = "light"; const m = meta("dark"); d.head.append(d.adoptNode(m));
+    return [before, page, well(d), well()];
+  });
+  await T("a frame", async () => {
+    const f = document.createElement("iframe"); f.src = "color-scheme-meta-child.html";
+    await new Promise(r => { f.onload = r; document.body.append(f); });
+    const d = f.contentDocument, see = () => [f.contentWindow.getComputedStyle(d.querySelector("p")).color, well(d), ...short()];
+    const out = [see(), d.querySelector("input").value];
+    d.querySelector("meta").remove(); out.push(see());
+    first.content = "dark"; out.push(see());
+    f.remove(); return out;
+  });
+  first.remove();
+  log.push("done");
+})();
+</script></body></html>

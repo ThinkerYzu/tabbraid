@@ -129,8 +129,8 @@
     const show = () => { for (const v of ["canvas", "buttonface", "light-dark(red, blue)"]) { i.value = v; out.push(i.value); } };
     document.documentElement.style.colorScheme = "dark"; show();
     document.documentElement.style.colorScheme = "";
-    // (not a <meta name=color-scheme> of "dark", which the runtime does not read)
     meta.name = "color-scheme"; meta.content = "light dark"; document.head.append(meta); show();
+    meta.content = "dark"; show();
     meta.remove();
     return out;
   });

@@ -5003,6 +5003,7 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  22 its parent element in the flat tree, or null: a slot in a closed root too, so never for the page
 //  23 the text of its own text children, without its child elements' (OwnText)
 //  24 (document): the element that gives its title, or null (TitleElement)
+//  25 (flags, value): the value of a color input for a string (mrt_dom_color_value)
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5137,6 +5138,14 @@ NATIVE(Global_mrtFormControl) {
       return NewString(cx, text.data(), text.size(), args.rval());
     }
     case 24: return Wrap(cx, TitleElement(id), args.rval());
+    case 25: {
+      std::string value;
+      if (!ArgUTF8(cx, args.get(3), value)) return false;
+      const char* s;
+      size_t len;
+      mrt_dom_color_value(tJs->host, id, args.get(2).toInt32(), value.data(), value.size(), &s, &len);
+      return NewString(cx, s, len, args.rval());
+    }
     case 9: {
       LifecycleCallbackArgs restored;
       restored.mState = std::make_shared<JS::PersistentRootedValue>(cx, args.get(2));

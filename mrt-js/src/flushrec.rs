@@ -180,6 +180,7 @@ pub fn encode_ops(ops: &[RestyleOp]) -> Vec<u8> {
                 }
             }
             RestyleOp::Everything => put_u32(&mut out, 4),
+            RestyleOp::MetaChanged => put_u32(&mut out, 5),
         }
     }
     out
@@ -211,6 +212,7 @@ pub fn decode_ops(b: &[u8]) -> Vec<RestyleOp> {
                 )
             }
             4 => RestyleOp::Everything,
+            5 => RestyleOp::MetaChanged,
             tag => panic!("flush record: unknown op {tag}"),
         };
         ops.push(op);
