@@ -90,6 +90,7 @@ console.log("WEBGL " + JSON.stringify([Array.from(px), gl.getShaderParameter(s, 
                      "images-api.bmp", "images-api.ico", "images-api-rotated.jpg"):
             cls.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
 
+        cls.root.joinpath("idb-queue.js").write_bytes((HERE / "bridge-cases/idb-queue.js").read_bytes())
         cls.root.joinpath("idb-native-worker.js").write_bytes((HERE / "bridge-cases/idb-native-worker.js").read_bytes())
         cls.root.joinpath("permissions-storage-worker.js").write_bytes((HERE / "bridge-cases/permissions-storage-worker.js").read_bytes())
 

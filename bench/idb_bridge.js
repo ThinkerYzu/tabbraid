@@ -10,7 +10,9 @@
 // as it does a page's transaction. When the runtime's transaction is not active, a request is made
 // directly, outside the chain, so that Firefox raises its own TransactionInactiveError.
 //
-// Every reply carries `events`: what Firefox fired at the databases meanwhile (versionchange, close).
+// Every reply carries `events`: what Firefox fired at the databases meanwhile (versionchange, close),
+// and `answers`: those that earlier calls of the same client left pending and Firefox has given since,
+// in Firefox's order.
 const [req] = arguments;
 const done = arguments[arguments.length - 1];
 const W = window.wrappedJSObject;
@@ -19,8 +21,9 @@ const TEMP_STORE = "\u0000mrt-keepalive";
 // ids start at the time the sandbox was made, so that a bridge tab made after another one was dropped
 // never gives an id the runtime still holds from the old one (bridge.js bridgeLost)
 const S = globalThis.__mrtIdb || (globalThis.__mrtIdb = { next: Date.now() * 1000, objs: new Map(), events: [] });
-// (the answers Firefox has not given yet that the runtime will ask for: answer())
-if (!S.waiting) S.waiting = new Set();
+// The answers Firefox has given and no reply has taken yet, in its order, by the runtime's client (a
+// window or worker): answer()
+if (!S.answers) S.answers = new Map();
 const put = o => { const id = S.next++; S.objs.set(id, o); return id; };
 const get = id => {
   const o = S.objs.get(id);
@@ -153,19 +156,16 @@ function inTx(rec, inactive, fn) {
 // An answer Firefox may not have yet: a transaction waits for an earlier one on the same stores to
 // finish, and that one may be waiting for the runtime's next task (its commit, a connection it closes
 // on versionchange). The runtime's thread is blocked in this call, so the call waits only QUICK ms,
-// long enough for an answer Firefox has at hand; what is not there is kept under an id the runtime asks
-// for again ("result", "openWait") after the reply's `ms`, running its other tasks meanwhile (task
-// 80d08: waiting 200 ms, or an open's 5 s, inside the call kept Facebook's page thread blocked for
-// two minutes on answers that waited on that thread).
+// long enough for an answer Firefox has at hand. What is not there gets an id: a request's or commit's
+// answer goes with a later reply (`answers`; the runtime polls when it makes no other call), an open's
+// next state is asked for again ("openWait") after the reply's `ms`. The runtime runs its other tasks
+// meanwhile (task 80d08: waiting 200 ms, or an open's 5 s, inside the call kept Facebook's page thread
+// blocked for two minutes on answers that waited on that thread).
 const QUICK = 25;
-// The retry delay of a pending answer, growing with each ask up to `cap`, or to 100 ms per answer
-// Firefox has not given yet (S.waiting, at most 5 s): the runtime asks for each on its own, and an
-// ask holds its thread for a round trip (about 12 ms on the phone), so 50 answers asked every 200 ms
-// took all of the thread and the transaction they waited for (a cursor's walk, a round trip a step)
-// hardly moved, while the page made more (Facebook in the background, task 80d08). This keeps the
-// asks near ten a second. The runtime's limit of asks (300 results, 30 opens: bridge.js) spans at least 59 s
-// and 44 s, against the old waits' 60 s
-const retry = (o, cap) => (o.asks = Math.min(Math.max(cap, Math.min(5000, 100 * S.waiting.size)), (o.asks || 5) * 2));
+// The retry delay of a pending open, growing with each ask up to 2 s: an ask holds the runtime's thread
+// for a round trip (about 12 ms on the phone, task 80d08). The runtime's limit of 30 asks (bridge.js)
+// spans at least 44 s
+const retry = o => (o.asks = Math.min(2000, (o.asks || 5) * 2));
 // Waits up to `ms` for `done()`, through message-port turns: a hidden tab's timers run at most once a
 // second (and under budget throttling far later), but a port's messages are not delayed
 function within(ms, done) {
@@ -180,20 +180,27 @@ function within(ms, done) {
     ch.port2.postMessage(0);
   });
 }
-async function answer(promise, ms = QUICK) {
-  const o = { done: false, value: null };
-  promise.then(v => { o.done = true; o.value = v; });
-  await within(ms, () => o.done);
-  if (o.done) return o.value;
-  S.waiting.add(o);
-  promise.then(() => S.waiting.delete(o));
-  return { pending: put(o), retryMs: retry(o, 200) };
-}
-function result(id) {
-  const o = get(id);
-  if (!o.done) return { pending: id, retryMs: retry(o, 200) };
-  S.objs.delete(id);
+// The answer itself when Firefox gives it in time and before any other the client has not taken yet;
+// else a pending id. An answer behind others stays in the list, so that the runtime delivers it after
+// them: one transaction's `complete` after that of the transaction it waited for (B561).
+async function answer(promise) {
+  const client = req.client, o = { id: S.next++, done: false, value: null };
+  promise.then(value => {
+    o.done = true;
+    o.value = value;
+    if (!S.answers.has(client)) S.answers.set(client, []);
+    S.answers.get(client).push(o);
+  });
+  await within(QUICK, () => o.done);
+  const given = S.answers.get(client);
+  if (!given || given[0] !== o) return { pending: o.id };
+  given.shift();
   return o.value;
+}
+function takeAnswers() {
+  const given = S.answers.get(req.client) || [];
+  S.answers.delete(req.client);
+  return given.map(o => ({ id: o.id, value: o.value }));
 }
 
 // The states of an open or delete request, in the order Firefox fires them.
@@ -222,7 +229,7 @@ async function nextState(id, ms) {
   const o = get(id);
   await within(ms, () => o.states.length > 0);
   if (o.states.length) return o.states.shift();
-  return { kind: "pending", retryMs: retry(o, 2000) };
+  return { kind: "pending", retryMs: retry(o) };
 }
 
 // A request's result, or the cursor's next position.
@@ -368,8 +375,8 @@ async function run() {
       rec.done = true;
       return answer(rec.result);
     }
-    case "result":
-      return result(req.id);
+    case "poll":
+      return null; // for the reply's events and answers
     case "abort": {
       const rec = get(req.tx);
       rec.done = true;
@@ -381,13 +388,13 @@ async function run() {
 }
 
 // `ms`: how long Firefox took over the call, which the runtime lets pass on its clock before it
-// delivers the answer (SPEC decision 20); for a pending answer, when to ask again (`retryMs`)
+// delivers the answer (SPEC decision 20); for a pending open, when to ask again (`retryMs`)
 const t0 = Date.now();
 const took = ok => {
-  const r = ok && typeof ok === "object" && (ok.retryMs || (ok.state && ok.state.retryMs));
+  const r = ok && ok.state && ok.state.retryMs;
   if (!r) return Date.now() - t0;
-  if (ok.state) delete ok.state.retryMs; else delete ok.retryMs;
+  delete ok.state.retryMs;
   return r;
 };
-run().then(ok => done({ ok: { value: ok === undefined ? null : ok, events: S.events.splice(0), ms: took(ok) } }),
-           e => done({ ok: { throw: errOf(e), events: S.events.splice(0), ms: Date.now() - t0 } }));
+run().then(ok => done({ ok: { value: ok === undefined ? null : ok, events: S.events.splice(0), answers: takeAnswers(), ms: took(ok) } }),
+           e => done({ ok: { throw: errOf(e), events: S.events.splice(0), answers: takeAnswers(), ms: Date.now() - t0 } }));

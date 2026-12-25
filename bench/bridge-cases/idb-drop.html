@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>The bridge tab dropped while IndexedDB transactions wait</title>
+<script>
+// In the runtime the transactions abort with the tab; in Firefox they complete. Both must finish each one.
+window.__log = [];
+const L = (...a) => __log.push(a.map(x => JSON.stringify(x)).join(" "));
+const P = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+(async () => {
+  const name = "mrt-drop-test";
+  await P(indexedDB.deleteDatabase(name));
+  const o = indexedDB.open(name, 1);
+  o.onupgradeneeded = () => o.result.createObjectStore("s");
+  const db = await P(o), order = [], ends = [];
+  for (let i = 0; i < 3; i++) {
+    const tx = db.transaction("s", "readwrite"), s = tx.objectStore("s");
+    const note = (r, n) => { r.onsuccess = () => order.push(n + i); r.onerror = e => { e.preventDefault(); order.push(n + "error" + i); }; };
+    note(s.put(i, "k"), "put"); note(s.get("k"), "get");
+    ends.push(new Promise(r => { tx.oncomplete = () => { order.push("complete" + i); r(); }; tx.onabort = () => { order.push("abort" + i); r(); }; }));
+  }
+  if (window.__mrt && __mrt.dropBridge) __mrt.dropBridge();
+  await Promise.race([Promise.all(ends), new Promise(r => setTimeout(r, 8000))]);
+  const count = kind => order.filter(x => x.startsWith(kind)).length;
+  L("finished", count("complete") + count("abort"), "requests", count("put") + count("get"));
+  const tx = db.transaction("s", "readwrite");
+  tx.objectStore("s").put("again", "k");
+  await new Promise(r => { tx.oncomplete = r; });
+  L("again", await P(db.transaction("s").objectStore("s").get("k")));
+  db.close(); L("done");
+})().catch(e => L("uncaught", e.name, e.message));
+</script>

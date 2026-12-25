@@ -1,0 +1,3 @@
+{
+  "about": "the checks of idb-queue (idb-queue.js) on the Firefox bridge route: no result comes before the finish event of the transaction it waited for (B561)"
+}

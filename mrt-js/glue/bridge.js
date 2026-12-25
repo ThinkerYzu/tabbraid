@@ -13503,7 +13503,8 @@
   define(global, "__mrtAfterMicrotasks", () => {});
   const ensureIndexedDB = lazyGlobals(["IDBVersionChangeEvent", "IDBFactory", "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex", "IDBCursor", "IDBCursorWithValue", "IDBKeyRange", "IDBRequest", "IDBOpenDBRequest", "DOMStringList"], () => {
   // @PIECE indexeddb
-  let idbNative = false, idbPollQueued = false;
+  const IDB_POLL_FIRST = 10;
+  let idbNative = false, idbPollQueued = false, idbPollMs = IDB_POLL_FIRST;
   const idbDatabases = new Map(); // Firefox's id -> IDBDatabase, while open
   // The record owns the material, never a runtime id or checkpoint handle.
   // Keep the page policy even for keys generated internally as extractable.
@@ -13556,9 +13557,9 @@
     const ms = idbLastMs, task = idbTask(fn);
     return ms > 0 ? global.__mrt.queueAt(task, clockNow() + ms) : queueTask(task);
   };
-  // asking Firefox again for an answer it does not have yet: after the time Firefox waited for it in
-  // the last call (at least a millisecond), so that the clock moves on as Firefox's did, and reaches
-  // the deliveries Firefox's answer may wait for (an earlier transaction's, due later)
+  // asking again for an open's next state, which Firefox does not have yet: after the delay its last
+  // reply gave (at least a millisecond), so that the clock moves on as Firefox's did, and reaches the
+  // deliveries Firefox's answer may wait for (an earlier transaction's, due later)
   const idbRetry = fn => global.__mrt.queueAt(idbTask(fn), clockNow() + mathMax(1, idbLastWait));
   // The bridge tab dropped (bridge()'s bridgeLost): the transactions it held are gone, so they are
   // aborted here without asking it (`idbLostTx`), and the open databases are opened again at their
@@ -13574,9 +13575,9 @@
   const idbAwaited = new Set();
   const idbLostPending = new Set();
   let idbReopen = false;
-  // The native store sends the answer to a queued request or commit with its reply to any later call
-  // of this window (idb.rs handle), so nothing asks for one: `idbWaiters` has what waits for an
-  // answer, by its id, and `idbAnswers` the answers that came before anything waited.
+  // The answer to a queued request or commit comes with the reply to any later call of this window
+  // (idb.rs handle, idb_bridge.js answer), so nothing asks for one: `idbWaiters` has what waits for
+  // an answer, by its id, and `idbAnswers` the answers that came before anything waited.
   const idbWaiters = new Map(), idbAnswers = new Map();
   function idbAwait(id, then) {
     if (idbLostPending.has(id)) return then({ error: LOST_ANSWER, aborted: LOST_ANSWER });
@@ -13585,6 +13586,7 @@
       idbAnswers.delete(id);
       return then(value);
     }
+    if (!idbWaiters.size) idbPollMs = IDB_POLL_FIRST;
     idbWaiters.set(id, then);
     pollNativeIdbLater();
   }
@@ -13609,8 +13611,9 @@
   const idbArrived = [];
   let idbFinishEvents = 0;
   function idbAnswered(answers, ms) {
+    idbPollMs = IDB_POLL_FIRST;
     for (const { id, value } of answers) {
-      restoreKeys(value);
+      if (idbNative) restoreKeys(value);
       idbAwaited.delete(id);
       idbArrived.push({ id, value });
       global.__mrt.queueAt(idbTask(idbSettleNext), clockNow() + ms);
@@ -13646,10 +13649,7 @@
     idbDatabases.set(db._id, db);
     if (reply.native) {
       idbNative = true;
-      if (!idbPollQueued) {
-        idbPollQueued = true;
-        global.__mrt.queueAt(pollNativeIdb, clockNow() + 100);
-      }
+      pollNativeIdbLater();
     }
     return () => {
       idbDatabases.delete(reply.value.id);
@@ -13699,20 +13699,23 @@
   };
   // Native connections in another window/worker need versionchange delivery
   // even while their owner makes no requests, and so do answers that wait for another
-  // window's transaction. Firefox's bridge has its own path.
+  // window's transaction. The Firefox bridge is polled only while an answer is awaited (B561): after
+  // 10 ms, then twice as long each time without an answer, up to 200 ms, as a poll holds this thread
+  // for a round trip (about 12 ms on the phone).
+  const idbPollNeeded = () => idbWaiters.size > 0 || (idbNative && idbDatabases.size > 0);
   function pollNativeIdb() {
     idbPollQueued = false;
-    if (!idbNative || !(idbDatabases.size || idbWaiters.size)) return;
+    if (!idbPollNeeded()) return;
     try { idb("poll", {}); } catch (e) {}
-    if (idbDatabases.size || idbWaiters.size) pollNativeIdbLater();
+    if (idbPollNeeded()) pollNativeIdbLater();
   }
   function pollNativeIdbLater() {
     if (idbPollQueued) return;
     idbPollQueued = true;
-    global.__mrt.queueAt(pollNativeIdb, clockNow() + 100);
+    global.__mrt.queueAt(pollNativeIdb, clockNow() + (idbNative ? 100 : idbPollMs));
+    idbPollMs = mathMin(200, idbPollMs * 2);
   }
   function idb(call, args) {
-    if (call === "result" && idbLostPending.has(args.id)) return { error: LOST_ANSWER, aborted: LOST_ANSWER };
     if (call === "openWait" && idbLostPending.has(args.req)) return { state: { kind: "error", error: LOST_ANSWER } };
     if (args.tx !== undefined && idbLostTx.has(args.tx)) {
       if (call === "abort" || call === "commit") return { aborted: null };
@@ -13729,8 +13732,7 @@
     }
     const v = reply.value;
     if (idbNative) restoreKeys(v);
-    if (call === "result" && !(v && v.pending !== undefined)) idbAwaited.delete(args.id);
-    else if (v && v.pending !== undefined) idbAwaited.add(v.pending);
+    if (v && v.pending !== undefined) idbAwaited.add(v.pending);
     if (call === "openWait" && !(v && v.state && v.state.kind === "pending")) idbAwaited.delete(args.req);
     else if ((call === "open" || call === "deleteDatabase") && v && v.state && v.state.kind === "pending") idbAwaited.add(v.req);
     idbLastMs = idbPending(reply.value) ? 0 : reply.ms || 0;
@@ -13739,7 +13741,7 @@
     if (global.__mrt.idbTrace && idbNative) console.log("idb", call);
     else if (global.__mrt.idbTrace) console.log("idb", jsonStringify(objectAssign({ call }, args)).slice(0, 300), "->", jsonStringify(reply).slice(0, 300));
     if (reply.events && reply.events.length) firefoxEvents(reply.events);
-    if (reply.answers && reply.answers.length) idbAnswered(reply.answers, reply.ms);
+    if (reply.answers && reply.answers.length) idbAnswered(reply.answers, idbLastMs);
     const t = reply.throw || (reply.value && reply.value.throw);
     if (t) throw idbException(t);
     return reply.value;
@@ -13915,24 +13917,9 @@
         this._deliver(next.request, reply.throw ? { error: reply.throw } : reply, next.apply);
       });
     }
-    _whenAnswered(reply, then, polls = 0) {
-      if (reply.pending !== undefined) {
-        if (idbNative) return idbAwait(reply.pending, then);
-        let r;
-        try { r = idb("result", { id: reply.pending }); } catch (e) {
-          // Firefox refused the request when its turn came: its transaction was aborted meanwhile
-          const refused = { name: e.name, message: e.message };
-          r = { error: refused, aborted: refused };
-        }
-        if (r.pending !== undefined) {
-          if (polls < 300) return idbRetry(() => this._whenAnswered(reply, then, polls + 1));
-          const none = { name: "UnknownError", message: "bridge: no answer from Firefox" };
-          return then({ error: none, aborted: none });
-        }
-        if (idbLastMs > 0) return afterIdb(() => then(r));
-        reply = r;
-      }
-      then(reply);
+    _whenAnswered(reply, then) {
+      if (reply.pending !== undefined) idbAwait(reply.pending, then);
+      else then(reply);
     }
     _deliver(request, reply, apply) {
       this._answered = true;
@@ -13978,7 +13965,13 @@
       if (this._sentCommitOrAbort) return;
       this._sentCommitOrAbort = true;
       if (this._state !== "committing") this._state = "committing";
-      const result = idb("commit", { tx: this._id });
+      let result;
+      try { result = idb("commit", { tx: this._id }); } catch (e) {
+        // this call found the bridge tab gone (bridgeLostHooks aborted the transaction) and the new tab
+        // does not know it: `abort` still has to fire
+        if (!idbLostTx.has(this._id)) throw e;
+        result = { aborted: null };
+      }
       if (result.pending === undefined) this._holdAnswers();
       afterIdb(() => this._whenAnswered(result, r => this._fireCompleteOrAbort(r)));
     }
@@ -14013,7 +14006,6 @@
     // with them, so its requests fail without theirs.
     _failRest() {
       this._holdAnswers();
-      if (!idbNative) return;
       const failed = { error: LOST_ANSWER };
       for (const response of this._responses) {
         const id = response.reply.pending;

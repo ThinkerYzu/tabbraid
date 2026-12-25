@@ -5079,7 +5079,7 @@ def run(name, url, app=None):
                 row[1] += (time.perf_counter() - t_op) * 1000
                 pending = isinstance(v, dict) and (v.get("pending") is not None or (v.get("state") or {}).get("kind") == "pending")
                 row[3] += pending
-                # a pending reply's ms is when to ask again (idb_bridge.js), not Firefox's time
+                # a pending open's ms is when to ask again (idb_bridge.js), not Firefox's time
                 row[2] += 0 if pending else (ok.get("ms") or 0)
                 if os.environ.get("IDB_LOG") == "1" and len(idb_log) < 20000:
                     idb_log.append([round(time.time() - t0, 3), req.get("call"), req.get("tx", req.get("id", req.get("req", req.get("db")))),

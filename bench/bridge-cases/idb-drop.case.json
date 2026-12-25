@@ -1,0 +1,3 @@
+{
+  "about": "the bridge tab dropped while three IndexedDB transactions wait for each other: every request and transaction still gets its event, and the database works in the new tab (B561)"
+}

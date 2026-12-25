@@ -76,6 +76,11 @@ bench/bridge-cases/hit-test.html
 bench/bridge-cases/idb-native-worker.js
 bench/bridge-cases/idb-native.html
 bench/bridge-cases/idb-queue.html
+bench/bridge-cases/idb-queue.js
+bench/bridge-cases/idb-queue-bridge.html
+bench/bridge-cases/idb-queue-bridge.case.json
+bench/bridge-cases/idb-drop.html
+bench/bridge-cases/idb-drop.case.json
 bench/bridge-cases/idb-profile-seed.html
 bench/bridge-cases/idb-profile.html
 bench/bridge-cases/idb.html
