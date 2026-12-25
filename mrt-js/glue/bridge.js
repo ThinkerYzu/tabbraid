@@ -4609,6 +4609,50 @@
   let parserDeferred = [];
   const deferredScript = el => (isModule(el) ? !hasAttribute(el, "async")
     : hasAttribute(el, "defer") && hasAttribute(el, "src") && !hasAttribute(el, "async"));
+  // The deferred module scripts whose graph is still loading
+  const loadingModules = new WeakSet();
+  // Starts loading a module script that the load's parser reached, beside the page's other work (B558);
+  // false when the script is to run where the caller would run it.
+  //
+  // An async one runs in the task that saw its last answer, and the load event waits for it. A deferred
+  // one is in loadingModules until its graph is there, and the end of the parse waits for it.
+  const startParsedModule = el => {
+    // (what a script-created parser meets loads through writtenScript: B557)
+    if (!isModule(el) || ran.has(el) || global.__mrt.scriptCreatedParser(document)) return false;
+    if (deferredScript(el)) {
+      if (startModuleScript(el, () => { loadingModules.delete(el); if (parseEnd) runParseEnd(parseEnd); })) loadingModules.add(el);
+      return false;
+    }
+    const unblock = blockOnload("script module");
+    if (startModuleScript(el, insertedModuleTask(el, unblock))) return true;
+    unblock();
+    return false;
+  };
+  // The end of the parse, from the first deferred script to the load step: { scripts, steps }, the
+  // deferred scripts still to run and what follows them (afterDeferredScripts); null when it is over.
+  let parseEnd = null;
+  const endParse = scripts => {
+    parseEnd = { scripts, steps: [] };
+    runParseEnd(parseEnd);
+  };
+  // Runs the deferred scripts in tree order. At a module whose graph is still loading it returns, and
+  // that graph's last answer calls it again; the page's tasks run meanwhile, as in Firefox.
+  function runParseEnd(end) {
+    while (parseEnd === end && end.scripts.length) {
+      if (loadingModules.has(end.scripts[0])) return;
+      runScriptElement(end.scripts.shift(), false);
+    }
+    if (parseEnd !== end) return;
+    parseEnd = null;
+    cancelParsedPrefetches();
+    for (const step of end.steps) step();
+  }
+  // Whether `step` has to wait for the deferred scripts; it is then called after them.
+  const afterDeferredScripts = step => {
+    if (parseEnd === null) return false;
+    parseEnd.steps.push(step);
+    return true;
+  };
   // Runs a script the parser reached, where the parser is.
   const runParserScript = el => {
     fireParsedLinkEvents();
@@ -16785,6 +16829,7 @@
       dropParserBlock();
       dropWrittenLoads();
       writtenParsing = writtenEnded = false;
+      parseEnd = null;
       loadGeneration++;
       onloadBlockCount = 0;
       onloadBlockers.clear();
@@ -16812,6 +16857,7 @@
     // event now if nothing blocks it, else in a task after the last unblocking; then `loaded`. A
     // cross-origin frame's runtime tells the driver, which passes the load on to its embedder.
     documentLoaded(loaded) {
+      if (afterDeferredScripts(() => this.documentLoaded(loaded))) return;
       loadArmed = true;
       onLoaded = () => {
         if (isFrameRuntime) bridge("frameLoaded", { frame: rootFrameId });
@@ -16833,12 +16879,15 @@
     // async) waits for the end of the document (ScriptLoader's mDeferRequests); then readyState
     // "interactive" and the deferred scripts in tree order, before DOMContentLoaded. An async script
     // runs where the parser is, not when its fetch completes as in Firefox (the bridge's fetches
-    // complete at once).
+    // complete at once). With live jobs a module script's graph loads beside the page's other work
+    // (startParsedModule): an async one runs once it is there, and what follows the parse waits for a
+    // deferred one (runParseEnd).
     parsedLink(el) { loadParsedLink(el); },
     parserScript(el) {
       // a script in a template's contents, or one a script took out of the document, does not run
       // (ScriptLoader::ProcessScriptElement needs it in the composed document)
       if (!el.isConnected || el.ownerDocument !== document) return;
+      if (startParsedModule(el)) return;
       if (deferredScript(el)) { parserDeferred.push(el); return; }
       runParserScript(el);
     },
@@ -16862,6 +16911,13 @@
       if (writtenParsing) dropWrittenLoads();
       writtenSheets.clear();
       parserDeferred = [];
+      if (parseEnd) {
+        const end = parseEnd;
+        // As in Firefox, a module whose graph is still loading is dropped and the other deferred scripts
+        // run. The steps after them still come: the embedder waits for the load.
+        end.scripts = end.scripts.filter(el => !loadingModules.has(el));
+        global.__mrt.queueTask(() => { if (parseEnd === end) runParseEnd(end); });
+      }
       readyState = "loading";
       writtenParsing = true;
       writtenEnded = false;
@@ -16892,8 +16948,7 @@
       this.setReadyState("interactive");
       const list = parserDeferred;
       parserDeferred = [];
-      for (const el of list) runScriptElement(el, false);
-      cancelParsedPrefetches();
+      endParse(list);
     },
     // A frame's document's scripts, all after the whole document is parsed (GAPS B8: a frame's
     // document is still parsed in one go), in the order above: the parser-blocking and async ones
@@ -16911,15 +16966,16 @@
       for (const n of document.childNodes) if (n.nodeType === 7) loadParsedLink(n);
       for (const el of ordered) {
         if (html(el, "link")) loadParsedLink(el);
-        else if (!deferredScript(el)) { fireParsedLinkEvents(); runScriptElement(el, false); }
+        else if (!startParsedModule(el) && !deferredScript(el)) { fireParsedLinkEvents(); runScriptElement(el, false); }
       }
       this.setReadyState("interactive");
-      for (const el of all) if (deferredScript(el)) runScriptElement(el, false);
+      endParse(all.filter(deferredScript));
     },
     // realsite's DOMContentLoaded step: the events of the parsed links after the last script,
     // DOMContentLoaded, then the events of the links whose media does not match (before the window's
     // load, the driver's next step)
     domContentLoaded() {
+      if (afterDeferredScripts(() => this.domContentLoaded())) return;
       fireParsedLinkEvents();
       scrollInitialFragment();
       document.dispatchEvent(trustEvent(new Event("DOMContentLoaded", { bubbles: true })));
@@ -18142,6 +18198,7 @@
     windowClosed() {
       dropParserBlock();
       dropWrittenLoads();
+      parseEnd = null;
       // (before the document's channel closes: the releases may go over the document's direct channel)
       if (idbRelease.run) idbRelease.run();
       if (wsRelease.run) wsRelease.run();

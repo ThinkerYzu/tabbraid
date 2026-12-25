@@ -445,6 +445,14 @@ class Driver(unittest.TestCase):
     def test_pending_import(self):
         """B555: a page is not saved while a module of an import() is being fetched, as with any request
         in flight; once the import has settled it is, and the restored page has the module"""
+        self.pending_module("""onload = () => import("./graph.js").then(m => { value = m.next(); console.log("import " + value); });""")
+
+    def test_pending_parsed_module(self):
+        """B558: the same for a module script in the page's HTML, which holds DOMContentLoaded and load"""
+        self.pending_module("", """<script type=module>import {next} from "./graph.js"; value = next();</script>
+          <script type=module>console.log("import " + value);</script>""")
+
+    def pending_module(self, script, html=""):
         held, asked = threading.Event(), threading.Event()
 
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -466,9 +474,9 @@ class Driver(unittest.TestCase):
         self.url = f"http://localhost:{slow.server_port}/top.html"
         (self.root / "site" / "top.html").write_text("""<!doctype html><script>
           let n = 0, value = "none";
-          onload = () => import("./graph.js").then(m => { value = m.next(); console.log("import " + value); });
+          %s
           setInterval(() => console.log("tick " + ++n + " " + value), 100);
-        </script>""")
+        </script>%s""" % (script, html))
         (self.root / "site" / "graph.js").write_text("import {base} from './leaf.js'; let count = base; export const next = () => ++count;")
         (self.root / "site" / "leaf.js").write_text("export const base = 41;")
         saved = self.root / "saved"

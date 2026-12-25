@@ -1433,6 +1433,122 @@ class Headless(Service):
                 self.assertEqual(await self.value_of(client, rid, doc, "() => loads.at(-1)"), "page")
         self.run_async(flow())
 
+    PARSED_MODULES = {
+        "top": "import {b} from '/s/b.js'; import '/s/shared.js'; log.push('top ' + b);",
+        "b": "import {c} from './c.js'; export const b = 'b' + c;",
+        "c": "export const c = 'c';",
+        "shared": "log.push('shared');",
+        "deferred": "log.push('deferred');",
+        "gone": "import '/s/missing.js'; log.push('never');",
+        "throws": "log.push('throws'); throw new Error('thrown');",
+        "async": "import '/s/shared.js'; log.push('async');",
+        "fast": "log.push('fast');",
+        "wrong": "log.push('wrong src');",
+        "framed": "parent.log.push('frame module');",
+    }
+    PARSED_MODULE_PAGES = {
+        "/page": """<!doctype html><title>parsed modules</title><script>
+            const log = window.log = [];
+            onerror = m => { log.push(m); return true; };
+            document.onreadystatechange = () => log.push(document.readyState);
+            document.addEventListener('DOMContentLoaded', () => log.push('content loaded'));
+            onload = () => log.push('load');
+            const told = (el, name) => { el.onload = () => log.push(name + ' loaded'); el.onerror = () => log.push(name + ' failed'); };
+            setTimeout(() => { log.push('timer'); top1.src = '/s/wrong.js'; }, 100);
+            const opened = indexedDB.open('probe', 1);
+            opened.onupgradeneeded = () => opened.result.createObjectStore('s');
+            opened.onsuccess = () => { opened.result.transaction('s').objectStore('s').get('x').onsuccess = () => log.push('idb'); };
+            </script>
+            <script type=module src=/s/top.js id=top1 onload="log.push('top loaded')"></script>
+            <script defer src=/s/deferred.js></script>
+            <script type=module>import {c} from '/s/c.js'; log.push('inline ' + c);</script>
+            <script type=module src=/s/gone.js onerror="log.push('gone failed')"></script>
+            <script type=module async src=/s/async.js></script>
+            <script type=module async src=/s/fast.js></script>
+            <script type=module src=/s/throws.js onload="log.push('throws loaded')"></script>
+            <script type=module>log.push('plain');</script>
+            <iframe src=/frame onload="log.push('frame loaded')"></iframe>
+            <script>log.push('parser');</script>""",
+        "/frame": """<!doctype html><script>
+            setTimeout(() => parent.log.push('frame timer'), 100);
+            document.addEventListener('DOMContentLoaded', () => parent.log.push('frame content loaded'));
+            </script><script type=module src=/s/framed.js></script>""",
+    }
+
+    def test_slow_parsed_modules_do_not_hold_the_page(self):
+        """B558: while module scripts in the page's HTML, and in a frame's, are fetched, the page runs its
+        timers and IndexedDB; the deferred scripts then run in order, before DOMContentLoaded and load"""
+        held = threading.Event()
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.removeprefix("/s/").partition(".")[0]
+                page = self.server.pages.get(self.path)
+                text = self.server.scripts.get(name) if page is None else page
+                if page is None:
+                    asked.append(self.path)
+                    # (five are held: a sixth would take the last connection to the host)
+                    if name not in ("fast", "deferred", "throws"):
+                        held.wait(20)
+                try:
+                    self.send_response(404 if text is None else 200)
+                    self.send_header("Content-Type", "text/javascript" if page is None else "text/html")
+                    self.send_header("Content-Length", str(len(text or "")))
+                    self.end_headers()
+                    self.wfile.write((text or "").encode())
+                except OSError:
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        site.scripts, site.pages = self.PARSED_MODULES, self.PARSED_MODULE_PAGES
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.addCleanup(held.set)
+        self.start(f"http://a.localhost:{site.server_port}/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+
+                async def until(script, want):
+                    end = time.monotonic() + 20
+                    while True:
+                        value = await self.value_of(client, rid, doc, script)
+                        if value == want or time.monotonic() > end:
+                            self.assertEqual(value, want)
+                            return
+                        await asyncio.sleep(0.1)
+
+                early = sorted(["parser", "interactive", "timer", "idb", "fast", "frame timer"])
+                await until("() => log.slice().sort()", early)
+                # (longer than the 5 s after which the page's own waits give up)
+                await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
+                    window.beat = setInterval(() => { gap = Math.max(gap, Date.now() - last); last = Date.now(); }, 50); }""")
+                await asyncio.sleep(6)
+                self.assertLess(await self.value_of(client, rid, doc, "() => { clearInterval(beat); return gap; }"), 1000)
+                self.assertEqual(await self.value_of(client, rid, doc, "() => log.slice().sort()"), early)
+                held.set()
+                # (shared.js runs with whichever of its importers is ready first)
+                ordered = ["top bc", "top loaded", "deferred", "inline c", "gone failed", "throws", "Error: thrown", "throws loaded",
+                           "plain", "content loaded", "complete", "load"]
+                framed = ["frame module", "frame content loaded", "frame loaded"]
+                await until("() => log.slice().sort()", sorted(early + ordered + framed + ["shared", "async"]))
+                log = await self.value_of(client, rid, doc, "() => log")
+                self.assertEqual([e for e in log if e in ordered], ordered)
+                self.assertEqual([e for e in log if e in framed], framed)
+                self.assertEqual(log[-1], "load")
+                self.assertLess(log.index("shared"), min(log.index("top bc"), log.index("async")))
+        self.run_async(flow())
+        for name, count in {"top": 1, "b": 1, "c": 1, "shared": 1, "missing": 1, "wrong": 0, "framed": 1}.items():
+            self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")
