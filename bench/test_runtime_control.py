@@ -2306,25 +2306,57 @@ class Actions(Evaluate):
             self.assertEqual(click[-1][:4], [0, 0, 0, 0], op)
 
     def test_members_of_mouse_events(self):
-        """page.click's events have whole coordinates, their pressure and the mouse as input source, and
-        auxclick and contextmenu are PointerEvents (GAPS B568; Firefox 162's, bridge case
-        mouse-event-members)."""
+        """page.click's events have Firefox 162's order and members, measured with real clicks (GAPS B568,
+        B594; bridge case mouse-event-members): whole coordinates, pointer id 0, detail 0 in the pointer
+        events but not in click, auxclick and contextmenu, which are PointerEvents too, and contextmenu
+        while the right button is down."""
         info = self.open("form.html")
         self.value(info, """() => {
             window.events = [];
-            document.getElementById('keep').style.cssText = 'position: absolute; left: 20.3px; top: 30.7px; width: 51.5px; height: 21.5px';
-            for (const type of ['pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'contextmenu'])
-              document.getElementById('keep').addEventListener(type, e => events.push([type, e.constructor.name, e.mozInputSource, e.mozPressure,
-                [e.screenX, e.screenY, e.clientX, e.clientY, e.pageX, e.pageY, e.x, e.y].every(Number.isInteger)]));
+            const keep = document.getElementById('keep');
+            keep.style.cssText = 'position: absolute; left: 20.3px; top: 30.7px; width: 51.5px; height: 21.5px';
+            for (const type of ['over', 'enter', 'move', 'down', 'up', 'out', 'leave'].flatMap(t => ['pointer' + t, 'mouse' + t]).concat('click', 'auxclick', 'contextmenu'))
+              keep.addEventListener(type, e => {
+                events.push([type, e.constructor.name, e.button, e.buttons, e.detail, e.pointerId ?? null, e.pressure ?? null, e.mozPressure, e.mozInputSource,
+                  [e.screenX, e.screenY, e.clientX, e.clientY, e.pageX, e.pageY, e.x, e.y].every(Number.isInteger)]);
+                if (type === window.cancelled) e.preventDefault();
+              });
         }""", "listen")
-        for button, last in (("left", ["click"]), ("middle", ["auxclick"]), ("right", ["auxclick", "contextmenu"])):
-            self.value(info, "() => { events.length = 0; }", "clear-" + button)
-            self.done(info, "page.click", button, target={"selector": "#keep"}, button=button)
-            events = self.value(info, "() => events", "events-" + button)["value"]
-            self.assertEqual([e for e in events if e[0] != "pointermove"],
-                             [["pointerdown", "PointerEvent", 1, 0.5, True], ["mousedown", "MouseEvent", 1, 0.5, True],
-                              ["pointerup", "PointerEvent", 1, 0, True], ["mouseup", "MouseEvent", 1, 0, True]]
-                             + [[type, "PointerEvent", 1, 0, True] for type in last], button)
+
+        def pointer(type, button, buttons=0, detail=0):
+            pressure = 0.5 if buttons else 0
+            return [type, "PointerEvent", button, buttons, detail, 0, pressure, pressure, 1, True]
+
+        def mouse(type, button, buttons=0, detail=0):
+            return [type, "MouseEvent", button, buttons, detail, None, None, 0.5 if buttons else 0, 1, True]
+
+        def click(name, button, cancelled=None):
+            self.value(info, "() => { events.length = 0; window.cancelled = " + json.dumps(cancelled) + "; }", "clear-" + name)
+            self.done(info, "page.click", name, target={"selector": "#keep"}, button=button)
+            return self.value(info, "() => events", "events-" + name)["value"]
+
+        moves = [pointer("pointermove", -1), mouse("mousemove", 0)]
+        enter = [pointer("pointerover", -1), pointer("pointerenter", -1), mouse("mouseover", 0), mouse("mouseenter", 0)]
+        left = [pointer("pointerdown", 0, 1), mouse("mousedown", 0, 1, 1), pointer("pointerup", 0), mouse("mouseup", 0, 0, 1), pointer("click", 0, 0, 1)]
+        middle = [pointer("pointerdown", 1, 4), mouse("mousedown", 1, 4, 1), pointer("pointerup", 1), mouse("mouseup", 1, 0, 1), pointer("auxclick", 1, 0, 1)]
+        right = [pointer("pointerdown", 2, 2), mouse("mousedown", 2, 2, 1), pointer("contextmenu", 2, 2, 1),
+                 pointer("pointerup", 2), mouse("mouseup", 2, 0, 1), pointer("auxclick", 2, 0, 1)]
+        self.assertEqual(click("left", "left"), enter + moves + left)
+        self.assertEqual(click("middle", "middle"), moves + middle)
+        self.assertEqual(click("right", "right"), moves + right)
+        # cancelling the press does not stop contextmenu
+        self.assertEqual(click("mousedown", "right", "mousedown"), moves + right)
+        self.assertEqual(click("pointerdown", "right", "pointerdown"), moves + [e for e in right if e[0] not in ("mousedown", "mouseup")])
+        # contextmenu has a task of its own: what mousedown queued runs before it
+        self.value(info, """() => {
+            events.length = 0; window.cancelled = null;
+            document.getElementById('keep').addEventListener('mousedown', () => setTimeout(() => events.push(['timer']), 0), { once: true });
+        }""", "queue")
+        self.done(info, "page.click", "tasks", target={"selector": "#keep"}, button="right")
+        order = [e[0] for e in self.value(info, "() => events", "order")["value"]]
+        self.assertIn("timer", order)
+        self.assertLess(order.index("mousedown"), order.index("timer"))
+        self.assertLess(order.index("timer"), order.index("pointerup"), order)
 
     def test_label_of_a_delegating_host(self):
         """A click on the label of a form-associated custom element whose shadow root delegates focus

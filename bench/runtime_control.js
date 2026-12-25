@@ -742,21 +742,28 @@
     return cancelled;
   }
   const modifierFields = m => ({ ctrlKey: !!m.ctrl, shiftKey: !!m.shift, altKey: !!m.alt, metaKey: !!m.meta });
-  // A mouse or pointer event at the point `p`. The mouse is at whole pixels, as Firefox's is.
-  function mouse(run, target, type, p, extra) {
+  // A mouse or pointer event at the point `p`, with Firefox's members (GAPS B568, B594).
+  //
+  // The mouse is at whole pixels, and its pointer id is 0. `press` has the members of a button's
+  // press or release: `buttons`, the ones still down, and `detail`, the click count. Of the
+  // PointerEvents only click, auxclick and contextmenu have the count; the others' detail is 0. In
+  // a move no button changed: `button` is -1 in its PointerEvents and 0 in its MouseEvents.
+  function mouse(run, target, type, p, press, related) {
     const pointer = sliceOf(type, 0, 7) === "pointer";
     const bubbles = !test(/(enter|leave)$/, type);
     const x = floor(p.x), y = floor(p.y);
     const fields = assign(modifierFields(run.modifiers), {
       clientX: x, clientY: y, screenX: floor(p.screenX), screenY: floor(p.screenY), x, y,
       pageX: floor(x + call(on.prim.scrollX, on.win) + 0.5), pageY: floor(y + call(on.prim.scrollY, on.win) + 0.5),
-      button: run.button, buttons: 0, detail: 0, view: on.win,
-    }, extra || {});
+      button: press ? run.button : pointer ? -1 : 0, buttons: press ? press.buttons : 0,
+      detail: press && !pointer ? press.detail : 0, view: on.win,
+    });
+    if (related !== undefined) fields.relatedTarget = related;
     fields.mozInputSource = 1;
     fields.mozPressure = fields.buttons ? 0.5 : 0;
-    // (a click is a PointerEvent too, whose pointer id is 0 in Firefox; so are auxclick and contextmenu)
+    // (these are PointerEvents too)
     const click = type === "click" || type === "auxclick" || type === "contextmenu";
-    if (pointer || click) assign(fields, { pointerId: click ? 0 : 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: fields.mozPressure });
+    if (pointer || click) assign(fields, { pointerId: 0, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: fields.mozPressure });
     return fire(run, target, pointer || click ? "PointerEvent" : "MouseEvent", type, { bubbles, cancelable: bubbles, composed: true, view: on.win }, fields);
   }
   // The click that Enter or Space makes at a focused button or link: no pointer (id -1), and
@@ -775,16 +782,16 @@
     const fromChain = from ? ancestry(from) : [], toChain = to ? ancestry(to) : [];
     const inTo = n => inList(toChain, n), inFrom = n => inList(fromChain, n);
     if (from) {
-      mouse(run, from, "pointerout", p, { relatedTarget: to });
-      for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "pointerleave", p, { relatedTarget: to });
-      mouse(run, from, "mouseout", p, { relatedTarget: to });
-      for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "mouseleave", p, { relatedTarget: to });
+      mouse(run, from, "pointerout", p, null, to);
+      for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "pointerleave", p, null, to);
+      mouse(run, from, "mouseout", p, null, to);
+      for (let i = 0; i < fromChain.length; i++) if (!inTo(fromChain[i])) mouse(run, fromChain[i], "mouseleave", p, null, to);
     }
     if (!to) return;
-    mouse(run, to, "pointerover", p, { relatedTarget: from });
-    for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "pointerenter", p, { relatedTarget: from });
-    mouse(run, to, "mouseover", p, { relatedTarget: from });
-    for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "mouseenter", p, { relatedTarget: from });
+    mouse(run, to, "pointerover", p, null, from);
+    for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "pointerenter", p, null, from);
+    mouse(run, to, "mouseover", p, null, from);
+    for (let i = toChain.length - 1; i >= 0; i--) if (!inFrom(toChain[i])) mouse(run, toChain[i], "mouseenter", p, null, from);
   }
   // The pointer moves to `path` (hitPath's). A document sees it leave for a frame as a move to the
   // frame element, and a frame's sees it come from and go to nothing, as in Firefox: first the
@@ -906,30 +913,40 @@
     run.button = BUTTONS[button];
     const path = hitPath(pointOf(el));
     const p = path[0], hit = p.el;
-    const bit = [1, 4, 2][run.button];
+    const pressed = { buttons: [1, 4, 2][run.button], detail: 1 }, released = { buttons: 0, detail: 1 };
     run.target = hit;
     // press: one task (pointerdown, mousedown and the focus they move)
     hover(run, path);
-    const downCancelled = mouse(run, hit, "pointerdown", p, { buttons: bit, detail: 1 });
+    const downCancelled = mouse(run, hit, "pointerdown", p, pressed);
     // (a cancelled pointerdown suppresses the compatibility mouse events)
-    const mouseDownCancelled = downCancelled ? true : mouse(run, hit, "mousedown", p, { buttons: bit, detail: 1 });
+    const mouseDownCancelled = downCancelled ? true : mouse(run, hit, "mousedown", p, pressed);
     if (!mouseDownCancelled) {
       const was = focusedNow().el;
       focusDocument();
       const focused = focusFrom(hit);
       if (focused && focused !== was && (isTextControl(focused) || editingHost(focused))) caretToEnd(focused);
     }
-    // release, in the next task
-    return () => {
+    const stillThere = () => {
       if (!call(nodeConnected, hit)) throw makeError("stale_node", "the target left the document between press and release");
-      mouse(run, hit, "pointerup", p, { detail: 1 });
-      if (!downCancelled) mouse(run, hit, "mouseup", p, { detail: 1 });
-      if (run.button === 0) activateClick(run, hit, () => mouse(run, hit, "click", p, { detail: 1 }));
-      else {
-        mouse(run, hit, "auxclick", p, { detail: 1 });
-        if (run.button === 2) mouse(run, hit, "contextmenu", p, { detail: 1 });
-      }
+    };
+    // release, in the next task
+    const release = () => {
+      stillThere();
+      mouse(run, hit, "pointerup", p, released);
+      if (!downCancelled) mouse(run, hit, "mouseup", p, released);
+      if (run.button === 0) activateClick(run, hit, () => mouse(run, hit, "click", p, released));
+      else mouse(run, hit, "auxclick", p, released);
       return null;
+    };
+    if (run.button !== 2) return release;
+    // The right button's contextmenu, in a task between the two
+    //
+    // Firefox on Linux sends it with the button still down, also when the page cancelled
+    // pointerdown or mousedown.
+    return () => {
+      stillThere();
+      mouse(run, hit, "contextmenu", p, pressed);
+      return release;
     };
   }
 
