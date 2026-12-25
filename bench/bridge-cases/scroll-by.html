@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>scroll-by</title>
+<!-- The events of an instant scrollBy of an element (task b3d33). It is a relative scroll, so APZ,
+     Firefox's scrolling in the compositor, sends a scrollend of its own after the next paint: a second
+     one when the scroll was made between frames. A scroll to a position (scrollTo, scrollTop,
+     scrollIntoView) has one. Each change is made in a task between frames and in an animation frame
+     callback, and logged some frames later. scroll-by-page.html: the document. -->
+<style>
+body { margin: 0; }
+.s { overflow: auto; width: 100px; height: 100px; }
+.s i { display: block; height: 50px; }
+#page { width: 3000px; height: 3000px; }
+</style>
+<div id="boxes"></div>
+<div id="page"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const frame = () => new Promise(r => requestAnimationFrame(r));
+const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))));
+let events = [];
+const watch = (target, name) => {
+  for (const type of ["scroll", "scrollend"]) target.addEventListener(type, () => events.push(`${name}:${type}`));
+};
+// (APZ's scrollend comes from another process: on a busy machine a frame or two later)
+async function step(name, el, change) {
+  const before = el.scrollTop;
+  change();
+  const now = el.scrollTop;
+  await frames(); await frames();
+  log(`${name}: ${before} -> ${now}, later ${el.scrollTop} [${events}]`);
+  events = [];
+}
+const cut = s => s.firstChild.remove(), by = s => s.scrollBy(0, 20);
+(async () => {
+  await frames();
+  for (const [name, change, style = ""] of [
+    ["scrollBy", by], ["options", s => s.scrollBy({ top: -20, behavior: "instant" })],
+    ["twice", s => { by(s); by(s); }], ["and back", s => { by(s); s.scrollBy(0, -20); }],
+    ["nothing", s => s.scrollBy(0, 0)], ["to the end", s => s.scrollBy(0, 99999)],
+    ["then scrollTop", s => { by(s); s.scrollTop = 300; }], ["after scrollTop", s => { s.scrollTop = 300; by(s); }],
+    ["then scrollTop back", s => { by(s); s.scrollTop = 500; }],
+    ["after scroll anchoring", s => { cut(s); by(s); }], ["then scroll anchoring", s => { by(s); cut(s); }],
+    ["against scroll anchoring", s => { cut(s); s.scrollBy(0, 50); }],
+    ["scrollTo", s => s.scrollTo(0, 520)], ["scrollIntoView", s => s.children[12].scrollIntoView()],
+    ["overflow hidden", by, "overflow: hidden"], ["invisible", by, "visibility: hidden"],
+    ["far below", by, "position: absolute; top: 2800px"],
+  ]) {
+    for (const inFrame of [false, true]) {
+      $("boxes").innerHTML = `<div class="s" style="${style}">${"<i></i>".repeat(40)}</div>`;
+      const s = $("boxes").firstChild;
+      watch(s, "s");
+      s.scrollTop = 500;
+      await frames(); await frames(); events = [];
+      if (inFrame) await frame();
+      await step(`${name}${inFrame ? ", in a frame" : ""}`, s, () => change(s));
+    }
+  }
+  log("done");
+})().catch(e => log(`failed: ${e}`));
+</script>

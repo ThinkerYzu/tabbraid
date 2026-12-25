@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>scroll-by-page</title>
+<!-- As scroll-by.html, for the document: an instant scrollBy of the window or the scrolling element
+     made between frames gives scroll, scrollend and, after the next paint, APZ's scrollend. -->
+<style>
+body { margin: 0; }
+#page { width: 3000px; height: 3000px; }
+</style>
+<div id="page"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const frame = () => new Promise(r => requestAnimationFrame(r));
+const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))));
+let events = [];
+const watch = (target, name) => {
+  for (const type of ["scroll", "scrollend"]) target.addEventListener(type, () => events.push(`${name}:${type}`));
+};
+// (APZ's scrollend comes from another process: on a busy machine a frame or two later)
+async function step(name, el, change) {
+  const before = el.scrollTop;
+  change();
+  const now = el.scrollTop;
+  await frames(); await frames();
+  log(`${name}: ${before} -> ${now}, later ${el.scrollTop} [${events}]`);
+  events = [];
+}
+watch(document, "document");
+(async () => {
+  const page = document.documentElement, by = () => scrollBy(0, 20);
+  await frames();
+  for (const [name, change] of [
+    ["scrollBy", by], ["the element's scrollBy", () => page.scrollBy(0, 20)],
+    ["and back", () => { by(); scrollBy(0, -20); }], ["then scrollTo", () => { by(); scrollTo(0, 300); }],
+    ["after scrollTo", () => { scrollTo(0, 300); by(); }], ["scrollTo", () => scrollTo(0, 520)],
+    ["after scroll anchoring", () => { $("page").firstChild.remove(); by(); }],
+    ["scrollLeft after scroll anchoring", () => { $("page").firstChild.remove(); page.scrollLeft = 30; }],
+    ["scrollTo left after scroll anchoring", () => { $("page").firstChild.remove(); scrollTo({ left: 30 }); }],
+  ]) {
+    for (const inFrame of [false, true]) {
+      $("page").innerHTML = "<div style='height:200px'></div><div style='height:200px'></div><div style='height:2000px'></div>";
+      scrollTo(0, 1000);
+      await frames(); await frames(); events = [];
+      if (inFrame) await frame();
+      await step(`${name}${inFrame ? ", in a frame" : ""}`, page, change);
+    }
+  }
+  log("done");
+})().catch(e => log(`failed: ${e}`));
+</script>

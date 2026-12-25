@@ -1,0 +1,3 @@
+{
+  "about": "the scroll and scrollend events of the window's and the scrolling element's instant scrollBy (task b3d33): between frames APZ sends a second scrollend, in a frame it does not"
+}

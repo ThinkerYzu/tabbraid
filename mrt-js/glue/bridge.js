@@ -1028,16 +1028,19 @@
     return [mathMax(0, el.scrollWidth - v.width), mathMax(0, el.scrollHeight - v.height)];
   };
   // ScrollContainerFrame::ScrollToCSSPixels, instant: clamped to the range, whole pixels (`round`:
-  // half up, or half down for scrollIntoView, whose range lets Gecko take the lower pixel)
-  function pageScrollTo(x, y, round = mathRound) {
+  // half up, or half down for scrollIntoView, whose range lets Gecko take the lower pixel).
+  // `relative`: scrollBy's, which APZ ends as it ends scroll anchoring's moves (apzScrollEnds, below)
+  function pageScrollTo(x, y, round = mathRound, relative = false) {
     if (isFrameWindow || isWorker) return;
     const [mx, my] = scrollRange();
     x = round(mathMin(mathMax(0, x), mx));
     y = round(mathMin(mathMax(0, y), my));
-    if (x === rootScroll.x && y === rootScroll.y) return;
+    const fromX = rootScroll.x, fromY = rootScroll.y;
+    if (x === fromX && y === fromY) return;
     setRootScroll(x, y);
     rootScroll.seq++;
     rootScroll.anchors.length = 0;
+    if (relative) return postRelativeScrollEvents(null, rootScroll, fromX, fromY);
     apzScrollEnds.own.add(rootScroll);
     postRootScrollEvents();
   }
@@ -1071,8 +1074,20 @@
     if (typeof o !== "object" && typeof o !== "function") throw new TypeError(`${what}: Argument 1 can't be converted to a dictionary.`);
     return [o.left === undefined ? undefined : num(o.left), o.top === undefined ? undefined : num(o.top)];
   }
-  const scrollTo = (args, what) => { const [l, t] = scrollArgs(args, what); pageScrollTo(l ?? rootScroll.x, t ?? rootScroll.y); };
-  const scrollBy = (args, what) => { const [l, t] = scrollArgs(args, what); pageScrollTo(rootScroll.x + (l ?? 0), rootScroll.y + (t ?? 0)); };
+  // the root offset after a layout flush, where scroll anchoring or a clamp may move it (an offset of
+  // 0, 0 cannot move); Gecko flushes before it reads the offset or scrolls from it
+  const flushedRootScroll = () => {
+    if (rootScroll.x || rootScroll.y) syncScrollAdjustments(true);
+    return rootScroll;
+  };
+  const scrollTo = (args, what) => {
+    const [l, t] = scrollArgs(args, what), from = flushedRootScroll();
+    pageScrollTo(l ?? from.x, t ?? from.y);
+  };
+  const scrollBy = (args, what) => {
+    const [l, t] = scrollArgs(args, what), from = flushedRootScroll();
+    pageScrollTo(from.x + (l ?? 0), from.y + (t ?? 0), mathRound, true);
+  };
   // Element scroll containers (task 0bec4): an element with a frame whose `overflow` is not `visible`
   // or `clip` (other than the scrolling element) scrolls its content by its own offset in CSS px,
   // kept here per element and shared by the windows (`byElement`: {x, y, seq, sent, posted}). Layout
@@ -1106,23 +1121,28 @@
     const [cw, ch, sw, sh] = __mrtClientScroll(el);
     return [round(mathMin(mathMax(0, x), mathMax(0, sw - cw))), round(mathMin(mathMax(0, y), mathMax(0, sh - ch)))];
   };
-  // the page moved the element: its new offset, numbered for the tab's "escroll"
+  // the page moved the element: its new offset, numbered for the tab's "escroll" (the caller posts the
+  // events)
   const moveElementScroll = (el, x, y) => {
     const state = setElementScroll(el, x, y);
     state.seq = ++elementScroll.seq;
     elementScroll.changed = true;
     elementScroll.anchors.delete(el);
-    apzScrollEnds.own.add(state);
     return state;
   };
   // ScrollContainerFrame::ScrollToCSSPixels on an element's, instant: clamped to its scroll range.
   // It ends a smooth scroll of the element going on (CompleteAsyncScroll), even when it does not move.
-  function elementScrollTo(el, x, y, round = mathRound) {
+  // `relative`: as pageScrollTo's.
+  function elementScrollTo(el, x, y, round = mathRound, relative = false) {
     [x, y] = clampElementScroll(el, x, y, round);
     const old = elementOffset(el);
     if (old.smooth) old.smooth = null;
-    if (x === old.x && y === old.y) return;
-    postElementScrollEvents(el, moveElementScroll(el, x, y));
+    const fromX = old.x, fromY = old.y;
+    if (x === fromX && y === fromY) return;
+    const state = moveElementScroll(el, x, y);
+    if (relative) return postRelativeScrollEvents(el, state, fromX, fromY);
+    apzScrollEnds.own.add(state);
+    postElementScrollEvents(el, state);
   }
   function fireElementScrollEvent(el, type) {
     const e = new UIEvent(type, { bubbles: false, cancelable: type === "scroll", view: null });
@@ -1174,17 +1194,19 @@
   };
   // an offset on one axis with an adjustment `d` and its limit `m` (null or undefined: none)
   const adjusted = (v, d, m) => (m === null || m === undefined ? v + d : mathMin(v + d, m));
-  // APZ's scrollend (GAPS B585, task 74a28). Gecko's compositor takes such a move with the next
-  // paint, and then posts a scrollend of its own (AsyncPanZoomController::NotifyLayersUpdated's
-  // SendTransformBeginAndEnd, ScrollContainerFrame::SetTransformingByAPZ). Scroll anchoring posts one
-  // on the main thread too, with its scroll; a clamp does not. An event waiting is not posted twice, so:
-  // - moved by a read in a task between frames: the scroll events come before the paint, and APZ's
-  //   scrollend after it. Scroll anchoring then gives scroll, scrollend, scrollend.
+  // APZ's scrollend (GAPS B585, tasks 74a28 and b3d33). Such a move is relative in Gecko, and so is
+  // an instant scrollBy (ScrollOrigin::Relative). Its compositor takes it with the next paint, and
+  // then posts a scrollend of its own (AsyncPanZoomController::NotifyLayersUpdated's
+  // SendTransformBeginAndEnd, ScrollContainerFrame::SetTransformingByAPZ). Scroll anchoring and
+  // scrollBy post one on the main thread too, with their scroll; a clamp does not. An event waiting
+  // is not posted twice, so:
+  // - moved in a task between frames: the scroll events come before the paint, and APZ's scrollend
+  //   after it. Scroll anchoring and scrollBy then give scroll, scrollend, scrollend.
   // - moved in a frame (an animation frame callback, or the paint's own layout): the paint comes
   //   first, and there is one scrollend.
-  // APZ posts none when the page also scrolled the container before the paint (`own`: the scroll
-  // states), or when the moves add up to nothing. `moved`: by scroll state, what was moved between
-  // frames: its element (null: the root) and the offset before.
+  // APZ posts none when the page also scrolled the container to a position (scrollTo, scrollTop)
+  // before the paint (`own`: the scroll states), or when the moves add up to nothing. `moved`: by
+  // scroll state, what was moved between frames: its element (null: the root) and the offset before.
   const apzScrollEnds = share("apzScrollEnds", () => ({ own: new Set(), moved: new Map() }));
   // Whether APZ scrolls the element: one that shows, does not hide its overflow on both axes, and is
   // in the part of the page that Firefox paints in advance. ADAPTER: that part is taken as one
@@ -1198,9 +1220,9 @@
     const margins = [mathMin(h, rootScroll._y), 0, w, 0, h, 0, mathMin(w, rootScroll._x), 0, 0, 0, 0, 0, 0, 0, 0, 0];
     return __mrtIntersections(document, null, margins, [el])[9] === 1;
   };
-  // The scroll events of a move that scroll anchoring, or a clamp (`clamped`), made; (x, y): the
-  // offset before it
-  function postAdjustmentEvents(el, state, x, y, clamped) {
+  // The scroll events of a relative move: scroll anchoring's, a clamp's (`clamped`) or scrollBy's;
+  // (x, y): the offset before it
+  function postRelativeScrollEvents(el, state, x, y, clamped = 0) {
     let end = !clamped;
     if (shared.clock.inFrame) end = end || el === null || apzScrolls(el);
     else if (!apzScrollEnds.moved.has(state)) apzScrollEnds.moved.set(state, { el, x, y });
@@ -1253,7 +1275,7 @@
         rootScroll._x = x;
         rootScroll._y = y;
         rootScroll.seq++;
-        postAdjustmentEvents(null, rootScroll, fromX, fromY, clamped);
+        postRelativeScrollEvents(null, rootScroll, fromX, fromY, clamped);
       } else {
         let state = elementScroll.byElement.get(el);
         if (!state) elementScroll.byElement.set(el, state = { x: 0, y: 0, seq: 0, sent: 0, posted: false });
@@ -1266,7 +1288,7 @@
         state.y = y;
         state.seq = ++elementScroll.seq;
         elementScroll.changed = true;
-        postAdjustmentEvents(el, state, fromX, fromY, clamped);
+        postRelativeScrollEvents(el, state, fromX, fromY, clamped);
       }
       if (shared.intersectionObservers) shared.intersectionObservers.scheduled = true;
     }
@@ -1322,7 +1344,7 @@
         smooth.toY - (done ? 0 : (smooth.toY - smooth.fromY) * left), mathRound);
       const types = [];
       if (nx !== state.x || ny !== state.y) {
-        moveElementScroll(el, nx, ny);
+        apzScrollEnds.own.add(moveElementScroll(el, nx, ny));
         types.push(["scroll", true]);
       }
       if (done) {
@@ -1340,21 +1362,17 @@
     global.__mrt.requestScroll(step);
   }
   // an element's scroll to (x, y): smooth or instant as `behavior` and its style say
-  const scrollElement = (el, x, y, behavior, round) =>
-    (smoothBehavior(el, behavior) ? elementSmoothScrollTo : elementScrollTo)(el, x, y, round);
+  // (`relative`: scrollBy's)
+  const scrollElement = (el, x, y, behavior, round, relative) =>
+    (smoothBehavior(el, behavior) ? elementSmoothScrollTo : elementScrollTo)(el, x, y, round, relative);
   {
     // [Replaceable] attributes: a page's assignment makes an own value
     const replaceable = (name, get) => getter(global, name, get, v => define(global, name, v));
-    // nsGlobalWindowOuter::GetScrollXY: a scrolled window flushes layout first (content that got
-    // shorter, or scroll anchoring, may move the offset)
-    const scrollXY = () => {
-      if (rootScroll.x || rootScroll.y) syncScrollAdjustments(true);
-      return rootScroll;
-    };
-    replaceable("scrollX", () => scrollXY().x);
-    replaceable("scrollY", () => scrollXY().y);
-    replaceable("pageXOffset", () => scrollXY().x);
-    replaceable("pageYOffset", () => scrollXY().y);
+    // (nsGlobalWindowOuter::GetScrollXY: a scrolled window flushes layout first)
+    replaceable("scrollX", () => flushedRootScroll().x);
+    replaceable("scrollY", () => flushedRootScroll().y);
+    replaceable("pageXOffset", () => flushedRootScroll().x);
+    replaceable("pageYOffset", () => flushedRootScroll().y);
   }
   // a frame's about:blank or about:srcdoc has its parent's origin (the principal it inherits)
   getter(global, "origin", () => (isFrameWindow && pageURL.protocol === "about:" ? parseURL(cookiePrincipal()).origin : pageURL.origin));
@@ -6053,29 +6071,26 @@
     const toNumber = v => { const n = Number(v); return numberIsFinite(n) ? n : 0; };
     // (Element::ScrollTop flushes layout: here when the offset is not 0, which only then can move)
     const flushedOffset = (el, axis) => {
-      if (isScrollingElement(el)) {
-        if (rootScroll.x || rootScroll.y) syncScrollAdjustments(true);
-        return rootScroll[axis];
-      }
+      if (isScrollingElement(el)) return flushedRootScroll()[axis];
       const o = elementOffset(el);
       if (o.x || o.y) syncScrollAdjustments(true);
       return elementOffset(el)[axis];
     };
     getter(Element.prototype, "scrollTop", function () { return flushedOffset(this, "y"); },
       function (v) {
-        if (isScrollingElement(this)) pageScrollTo(rootScroll.x, toNumber(v));
+        if (isScrollingElement(this)) pageScrollTo(flushedRootScroll().x, toNumber(v));
         else if (isScrollContainer(this)) scrollElement(this, elementOffset(this).x, toNumber(v));
       });
     getter(Element.prototype, "scrollLeft", function () { return flushedOffset(this, "x"); },
       function (v) {
-        if (isScrollingElement(this)) pageScrollTo(toNumber(v), rootScroll.y);
+        if (isScrollingElement(this)) pageScrollTo(toNumber(v), flushedRootScroll().y);
         else if (isScrollContainer(this)) scrollElement(this, toNumber(v), elementOffset(this).y);
       });
     // (ScrollToOptions' behavior: the one-argument form's)
     function elementScrollArgs(el, args, what, by) {
       const [l, t] = scrollArgs(args, what), o = elementOffset(el);
       const behavior = args.length < 2 && args[0] !== null && typeof args[0] === "object" ? args[0].behavior : undefined;
-      if (by) scrollElement(el, o.x + (l ?? 0), o.y + (t ?? 0), behavior);
+      if (by) scrollElement(el, o.x + (l ?? 0), o.y + (t ?? 0), behavior, mathRound, true);
       else scrollElement(el, l ?? o.x, t ?? o.y, behavior);
     }
     define(Element.prototype, "scroll", function scroll() {
@@ -19175,9 +19190,10 @@
           if (!isScrollContainer(el)) continue;
           const can = (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight) || (dy < 0 && el.scrollTop > 0) ||
             (dx > 0 && el.scrollLeft + el.clientWidth < el.scrollWidth) || (dx < 0 && el.scrollLeft > 0);
-          if (can) { el.scrollBy(dx, dy); return; }
+          // (not scrollBy: a wheel turn has one scrollend)
+          if (can) { el.scrollTo(el.scrollLeft + dx, el.scrollTop + dy); return; }
         }
-        global.scrollBy(dx, dy);
+        global.scrollTo(global.scrollX + dx, global.scrollY + dy);
       } })]);
     }
     const keyFields = value => {

@@ -2118,6 +2118,10 @@ bench/bridge-cases/rejection-frames.html
 bench/bridge-cases/root-scroll-size.html
 bench/bridge-cases/rule-style.html
 bench/bridge-cases/scroll-anchoring.html
+bench/bridge-cases/scroll-by.case.json
+bench/bridge-cases/scroll-by.html
+bench/bridge-cases/scroll-by-page.case.json
+bench/bridge-cases/scroll-by-page.html
 bench/bridge-cases/scroll-clamp.case.json
 bench/bridge-cases/scroll-clamp.html
 bench/bridge-cases/scroll-size-nested.case.json
