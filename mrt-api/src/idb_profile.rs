@@ -289,6 +289,7 @@ const IMMUTABLE_ARRAY_BUFFER: u32 = NULL + 37;
 const TYPED_ARRAY_V1_MIN: u32 = 0xFFFF0100;
 const TYPED_ARRAY_V1_MAX: u32 = TYPED_ARRAY_V1_MIN + 8;
 const DOM_BLOB: u32 = 0xFFFF8001;
+const DOM_FILELIST: u32 = 0xFFFF8003;
 const DOM_FILE: u32 = 0xFFFF8005;
 const DOM_EXPANDED_PRINCIPAL: u32 = 0xFFFF8012;
 const DOM_SYSTEM_PRINCIPAL: u32 = 0xFFFF800C;
@@ -634,7 +635,21 @@ impl<'a> Reader<'a> {
             }
             DOM_BLOB | DOM_FILE => {
                 let id = self.object();
-                self.blob(id, tag == DOM_FILE, data)?
+                let [bytes, kind, name, modified] = self.blob(tag == DOM_FILE, data)?;
+                json!(["bl", id, bytes, kind, name, modified])
+            }
+            // its files, which are no objects a back reference can point to
+            DOM_FILELIST => {
+                let id = self.object();
+                let mut files = vec![];
+                for _ in 0..data {
+                    let (tag, index) = self.pair()?;
+                    if tag != DOM_FILE {
+                        return Err(format!("a FileList with clone tag {tag:#x}"));
+                    }
+                    files.push(self.blob(true, index)?);
+                }
+                json!(["fl", id, files])
             }
             t if t <= FLOAT_MAX => number(f64::from_bits(((t as u64) << 32) | data as u64)),
             t => return Err(format!("clone tag {t:#x}")),
@@ -726,8 +741,8 @@ impl<'a> Reader<'a> {
         Ok(String::from_utf8_lossy(&self.bytes(n as usize)?).into_owned())
     }
     /// ReadBlobOrFile: size, type, and a File's lastModified and name; the bytes are the file
-    /// file_ids names at `index`.
-    fn blob(&mut self, id: u64, file: bool, index: u32) -> R<Value> {
+    /// file_ids names at `index`. The bytes, type, name and lastModified, as clone_codec.js has them.
+    fn blob(&mut self, file: bool, index: u32) -> R<[Value; 4]> {
         self.bytes(8)?;
         let kind = self.utf8()?;
         let (name, modified) = if file {
@@ -738,7 +753,7 @@ impl<'a> Reader<'a> {
         };
         let token = self.tokens.get(index as usize).ok_or("a Blob without its file")?;
         let bytes = std::fs::read(self.files.join(token)).map_err(|e| format!("a Blob's file {token}: {e}"))?;
-        Ok(json!(["bl", id, STANDARD.encode(bytes), kind, name, modified]))
+        Ok([json!(STANDARD.encode(bytes)), json!(kind), name, modified])
     }
 }
 

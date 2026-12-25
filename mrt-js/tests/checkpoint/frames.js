@@ -64,6 +64,10 @@ globalThis.framesFixture = (() => {
     inner.contentWindow.port.postMessage("hello");
     fixture.waiting.port2.postMessage("w1");
     fixture.waiting.port2.postMessage({ n: 2 });
+    // (task 1f649) a FileList in a waiting message
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["one"], "one.txt", { type: "text/plain", lastModified: 5 }));
+    fixture.waiting.port2.postMessage(transfer.files);
   };
   return fixture;
 })();

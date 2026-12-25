@@ -5981,8 +5981,8 @@
   const listLengths = share("listLengths", () => new WeakMap());
   const weakMapCall = (name) => Function.prototype.call.bind(WeakMap.prototype[name]);
   const listLengthOf = weakMapCall("get"), listLengthSet = weakMapCall("set"), listLengthHas = weakMapCall("has");
-  // (a native list's members as an array, undefined for anything else)
-  const nativeItems = list => listNative(2, list);
+  // (a native list's members as an array, undefined for anything else; a worker has no native lists)
+  const nativeItems = list => (listNative ? listNative(2, list) : undefined);
   const listLength = (list, member, name) => {
     const items = nativeItems(list);
     if (items) return items.length;
@@ -7320,7 +7320,7 @@
   // an envelope's value and ports, made in this realm; throws when it cannot be decoded
   const decodeEnvelope = env => {
     const ports = receivePorts(env);
-    return { value: CODEC.decode(env.d, global, ports), ports: objectFreeze(ports) };
+    return { value: CODEC.decode(env.d, global, makeFileList, ports), ports: objectFreeze(ports) };
   };
   // a message from the other side, dispatched at `target` (MessageEventRunnable::DispatchDOMEvent,
   // PostMessageRunnable::DispatchMessage): a messageerror when it cannot be decoded
@@ -8196,7 +8196,7 @@
       };
       def("HTMLInputElement", "files", function () {
             if (typeOf(this) !== "file") return null;
-            return fileLists.get(this) || keepFor(fileLists, this, brand(makeList(FileList, inputFiles.get(this) || [])));
+            return fileLists.get(this) || keepFor(fileLists, this, makeFileList(inputFiles.get(this) || []));
           }, function (v) {
             if (v === null || v === undefined) return;
             if (!implementsInterface(v, "FileList")) throw new TypeError("HTMLInputElement.files setter: Value being assigned does not implement interface FileList.");
@@ -8948,7 +8948,7 @@
   const restoreState = encoded => {
     const entry = historyEntries()[historyState.index];
     entry.url = pageURL.href;
-    entry.state = CODEC.decode(encoded, global);
+    entry.state = CODEC.decode(encoded, global, makeFileList);
   };
   // this window's document's URL, referrer, history.state and states, as JSON: another window's __mrt is
   // asked for them
@@ -14225,7 +14225,7 @@
       },
       get files() {
         const st = states.get(this);
-        return st.files ??= brand(makeList(FileList, filesIn(st)));
+        return st.files ??= makeFileList(filesIn(st));
       },
       get mozCursor() { return states.get(this).cursor; },
       set mozCursor(v) { states.get(this).cursor = `${v}` === "default" ? "default" : "auto"; },
@@ -14759,6 +14759,9 @@
     if (impl) set(readBlobImpl(impl));
     return !!impl;
   };
+  // a FileList's files for the codec, null for an object that only claims to be one; and a new FileList
+  const readFileList = v => (implementsInterface(v, "FileList") ? itemsOf(v) : null);
+  const makeFileList = files => brand(makeList(FileList, files));
   // which exception an object with DOMException's or QuotaExceededError's class string is, by their
   // native getters, which accept only real ones (of any window): null when it is neither
   const exceptionGetter = (C, key) => objectGetOwnPropertyDescriptor(C.prototype, key).get;
@@ -14767,7 +14770,7 @@
     try { reflectApply(exceptionName, v, []); } catch { return null; }
     try { reflectApply(exceptionQuota, v, []); return "QuotaExceededError"; } catch { return "DOMException"; }
   };
-  const cloneOptions = { isPlatform, readBlob, fail: CLONE_FAIL, exceptionKind };
+  const cloneOptions = { isPlatform, readBlob, readFileList, fail: CLONE_FAIL, exceptionKind };
   // IndexedDB itself is a piece (task 4c904), made when the page first names one of its interfaces
   // or reads indexedDB. Until then the hooks stand in: with no database open there is nothing to
   // clean up after the microtasks, to report or to lose.
@@ -14813,7 +14816,7 @@
     }
   };
   const encodeKey = k => CODEC.encode(k, { fail: CLONE_FAIL });
-  const decodeValue = j => CODEC.decode(j, global);
+  const decodeValue = j => CODEC.decode(j, global, makeFileList);
   const idbException = e => (e.name === "TypeError" ? new TypeError(e.message) : new DOMException(e.message, e.name));
   const IDB_MSG = {
     InvalidStateError: "An attempt was made to use an object that is not, or is no longer, usable",
@@ -19175,7 +19178,7 @@
     if (m.kind === "windowNavigate") { navigateTo(m.url, { referrer: m.referrer || "" }); return; }
     const source = auxiliaryWindow(m.from);
     let data;
-    try { data = CODEC.decode(m.data, global); } catch (e) {
+    try { data = CODEC.decode(m.data, global, makeFileList); } catch (e) {
       global.dispatchEvent(trustEvent(new global.MessageEvent("messageerror", { origin: m.origin, source })));
       return;
     }

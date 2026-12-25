@@ -6,7 +6,7 @@
 // item is a tag. Objects get an id in the order they are first met, so shared and cyclic references
 // come back as they were (["r", id]), as JS_WriteStructuredClone keeps them. The types are those the
 // structured clone algorithm carries in Firefox. Standalone IndexedDB also carries CryptoKeys (ck). A Blob or File is
-// carried, with its bytes; a DOM node or a function fails with DataCloneError (`fail`), and the
+// carried, with its bytes, and a FileList with its files; a DOM node or a function fails with DataCloneError (`fail`), and the
 // caller lets Firefox raise its own error. The objects in a message's transfer list that are not
 // buffers (MessagePorts) are ["tp", index] into that list: `transferIndex(v)` gives the index (-1 when
 // `v` is not in it), and `decode` takes the received objects as `transferred`.
@@ -24,19 +24,38 @@
     return u8;
   };
   const classOf = v => Object.prototype.toString.call(v).slice(8, -1);
+  // A Blob or File made by `g`'s own constructors, from arrays and options of its realm: its bytes, its
+  // type, and a File's name and lastModified (a null name for a Blob)
+  const makeBlob = (g, [b64, type, name, lastModified]) => {
+    const parts = new g.Array(), opts = new g.Object();
+    parts.push(fromB64(b64, g.Uint8Array));
+    opts.type = type;
+    if (name === null) return new g.Blob(parts, opts);
+    opts.lastModified = lastModified;
+    return new g.File(parts, name, opts);
+  };
 
   // `unwrap(v)` gives the object to read (Firefox's side waives Xrays); `bytes(buffer, offset, length)`
   // views a buffer's bytes (Firefox's side makes the view in the page's realm: typed array data cannot
   // be read over Xrays); `isPlatform(v)` is true for an object the clone cannot carry;
   // `readBlob(v, set)` is false when `v` is not a real Blob, else true, and calls `set` with its
   // bytes, now or later (Firefox reads a Blob only asynchronously: the caller waits before it sends
-  // the encoding); `exceptionKind(v, cls)` is the interface of an object whose class string is
+  // the encoding); `readFileList(v)` is a FileList's files in an array, or null when `v` is not a real
+  // one; `exceptionKind(v, cls)` is the interface of an object whose class string is
   // DOMException or QuotaExceededError, "DOMException" for a plain one, or null when `v` is not an
   // exception at all (the default trusts the class string). Throws `fail` for what cannot be cloned, after calling `onFail` with it.
   function encode(value, { unwrap = v => v, bytes = (b, o, l) => new Uint8Array(b, o, l), isPlatform = () => false,
-                           readBlob = () => false, readKey = null, fail, onFail = () => {}, transferIndex = () => -1,
+                           readBlob = () => false, readFileList = () => null, readKey = null, fail, onFail = () => {}, transferIndex = () => -1,
                            exceptionKind = (v, cls) => cls }) {
     const seen = new Map();
+    // makeBlob's four items for a Blob or File, added to `out`; false when it is not a real one
+    const putBlob = (out, v, isFile) => {
+      const at = out.length;
+      if (!readBlob(v, u8 => { out[at] = toB64(u8); })) return false;
+      out[at] ??= null; // (the bytes may come later)
+      out.push(String(v.type), isFile ? String(v.name) : null, isFile ? v.lastModified : null);
+      return true;
+    };
     const enc = v => {
       switch (typeof v) {
         case "string": case "boolean": return v;
@@ -61,12 +80,24 @@
       const cls = classOf(v);
       if (cls === "Blob" || cls === "File") {
         // ["bl", id, bytes, type, a File's name and lastModified or null]
-        const out = ["bl", seen.size, null];
-        if (readBlob(v, u8 => { out[2] = toB64(u8); })) {
+        const out = ["bl", seen.size];
+        if (putBlob(out, v, cls === "File")) {
           seen.set(v, out[1]);
-          const isFile = cls === "File";
-          out.push(String(v.type), isFile ? String(v.name) : null, isFile ? v.lastModified : null);
           return out;
+        }
+      }
+      if (cls === "FileList") {
+        // ["fl", id, its files' bytes, type, name and lastModified]. The files get no id, as in Gecko's
+        // WriteFileList: one that is also elsewhere in the value comes back as another object
+        const files = readFileList(v);
+        if (files) {
+          const id = seen.size;
+          seen.set(v, id);
+          return ["fl", id, files.map(file => {
+            const out = [];
+            if (!putBlob(out, file, true)) { onFail(file); throw fail; }
+            return out;
+          })];
         }
       }
       if (isPlatform(v)) { onFail(v); throw fail; }
@@ -107,8 +138,8 @@
   }
 
   // `g` is the global whose constructors make the objects (Firefox's side: the page's window, so the
-  // values are the page's own).
-  function decode(json, g, transferred = []) {
+  // values are the page's own); `makeFileList(files)` makes a FileList of it from an array of its Files.
+  function decode(json, g, makeFileList, transferred = []) {
     const refs = [];
     const dec = x => {
       if (x === null || typeof x !== "object") return x;
@@ -153,15 +184,8 @@
           const u8 = fromB64(x[3], g.Uint8Array), T = g[x[2]];
           return (refs[x[1]] = x[2] === "DataView" ? new T(u8.buffer) : new T(u8.buffer, 0, u8.byteLength / T.BYTES_PER_ELEMENT));
         }
-        case "bl": {
-          // made by the global's own constructors, from arrays and options of its realm
-          const parts = new g.Array(), opts = new g.Object();
-          parts.push(fromB64(x[2], g.Uint8Array));
-          opts.type = x[3];
-          if (x[4] === null) return (refs[x[1]] = new g.Blob(parts, opts));
-          opts.lastModified = x[5];
-          return (refs[x[1]] = new g.File(parts, x[4], opts));
-        }
+        case "bl": return (refs[x[1]] = makeBlob(g, x.slice(2)));
+        case "fl": return (refs[x[1]] = makeFileList(x[2].map(file => makeBlob(g, file))));
         case "o": {
           const o = new g.Object();
           refs[x[1]] = o;

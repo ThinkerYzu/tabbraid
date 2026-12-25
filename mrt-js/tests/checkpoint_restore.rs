@@ -1676,17 +1676,18 @@ mod linux {
             page.eval_string(logs, "checkpoint-frames-verify"),
             format!("win-self:true,win-up:true,p1:hello,frame timer|{frame_seen}")
         );
-        // the waiting port started gets its two messages in order; a message back reaches the frame's port
+        // the waiting port started gets its three messages in order; a message back reaches the frame's port
         assert!(page.eval(
             "{ const fx = framesFixture; fx.log.length = 0; frames[0].eval('state.seen.length = 0');\
-             fx.waiting.port1.onmessage = e => fx.log.push('w:' + JSON.stringify(e.data)); fx.channel.port1.postMessage('back'); }",
+             fx.waiting.port1.onmessage = e => fx.log.push('w:' + (e.data instanceof FileList ? \
+               [e.data.length, e.data[0].name, e.data[0].size, e.data[0].type, e.data[0].lastModified].join('/') : JSON.stringify(e.data))); fx.channel.port1.postMessage('back'); }",
             "checkpoint-frames-verify"
         ));
         let now = page.eval_number("performance.now()", "driver") as u32;
         page.run_timers_stepwise(now + 100, 50);
         assert_eq!(
             page.eval_string("framesFixture.log.join() + '|' + frames[0].eval('state.seen.join()')", "checkpoint-frames-verify"),
-            r#"w:"w1",w:{"n":2}|port:back"#
+            r#"w:"w1",w:{"n":2},w:1/one.txt/3/text/plain/5|port:back"#
         );
         assert!(page.eval(
             "framesFixture.before = frames[0]; document.getElementById('inner').srcdoc = '<p id=q>second</p>';",

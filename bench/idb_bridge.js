@@ -39,12 +39,26 @@ const bytes = (b, o, l) => (b instanceof ArrayBuffer ? new Uint8Array(b, o, l) :
 // A Blob in a result is read through a Response of this sandbox (Firefox reads a Blob only
 // asynchronously); the reads of one reply are collected in `blobReads`, and the reply waits for them
 let blobReads = null;
+// Whether `v` is an object of a DOM interface, of the page's realm or of this sandbox's (a cursor's value),
+// by a getter of the interface that throws for anything else: instanceof knows one realm only
+const implementer = (name, member) => {
+  const getter = Object.getOwnPropertyDescriptor(window[name].prototype, member).get;
+  return v => { try { getter.call(v); return true; } catch (e) { return false; } };
+};
+const isBlob = implementer("Blob", "size"), isFileList = implementer("FileList", "length");
 const readBlob = (v, set) => {
-  if (!(v instanceof W.Blob)) return false;
+  if (!isBlob(v)) return false;
   blobReads.push(new window.Response(v).arrayBuffer().then(ab => set(bytes(ab, 0, ab.byteLength))));
   return true;
 };
-const enc = v => CODEC.encode(v, { unwrap, bytes, readBlob, fail: FAIL });
+const readFileList = v => (isFileList(v) ? Array.from({ length: v.length }, (_, i) => v[i]) : null);
+// a FileList of the page's realm: only a DataTransfer makes one that has files
+const makeFileList = files => {
+  const transfer = new W.DataTransfer();
+  for (const file of files) transfer.items.add(file);
+  return transfer.files;
+};
+const enc = v => CODEC.encode(v, { unwrap, bytes, readBlob, readFileList, fail: FAIL });
 // A key's buffers made in this sandbox: Gecko's Key::EncodeJSVal takes a binary key only when it is an
 // ArrayBuffer or view of the caller's compartment (ArrayBufferOrView::fromObject does not unwrap), so a
 // buffer of the page's realm is not a valid key here (DataError); the rest of a key is the page's
@@ -55,8 +69,8 @@ const VALUE_ARG = { put: 0, add: 0, update: 0 };
 // raises its own DataCloneError for a function)
 const arg = (a, isValue) => {
   if (a.fail) return () => {};
-  if (!a.range) return CODEC.decode(a.v, isValue ? W : KEY_G);
-  const [lower, upper, lowerOpen, upperOpen] = a.range.map((x, i) => (i < 2 ? CODEC.decode(x, KEY_G) : x));
+  if (!a.range) return CODEC.decode(a.v, isValue ? W : KEY_G, makeFileList);
+  const [lower, upper, lowerOpen, upperOpen] = a.range.map((x, i) => (i < 2 ? CODEC.decode(x, KEY_G, makeFileList) : x));
   if (lower === undefined) return window.IDBKeyRange.upperBound(upper, upperOpen);
   if (upper === undefined) return window.IDBKeyRange.lowerBound(lower, lowerOpen);
   return window.IDBKeyRange.bound(lower, upper, lowerOpen, upperOpen);

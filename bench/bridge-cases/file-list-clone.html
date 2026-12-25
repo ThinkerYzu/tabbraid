@@ -1,0 +1,85 @@
+<!doctype html>
+<!-- A FileList through the structured clone, against release Firefox: bench/compare_bridge.py
+     file-list-clone (GAPS B577). structuredClone; postMessage to this window, a frame, a port and a
+     worker, and back from the worker; history.state; IndexedDB. The copy is a FileList of the receiver
+     with copies of the files. -->
+<html><head><meta charset="utf-8"><title>file-list-clone</title></head><body><p>file list clone</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const E = e => `${e.name}: ${e.message}`;
+  const T = (title, f) => { try { L(title, JSON.stringify(f())); } catch (e) { L(title, "throws", E(e)); } };
+  const A = async (title, f) => {
+    try { L(title, JSON.stringify(await Promise.race([f(), new Promise((_, no) => setTimeout(() => no(new Error("no answer")), 8000))]))); } catch (e) { L(title, "throws", E(e)); }
+  };
+  const here = document.getElementById("here");
+  const file = (name, bytes = [name], type = "text/plain") => new File(bytes, name, { type, lastModified: 5 });
+  const list = (...files) => { const dt = new DataTransfer(); for (const f of files) dt.items.add(f); return dt.files; };
+  const two = () => list(file("a.txt"), file("\u00e9 b", [new Uint8Array([0, 128, 255])], "Image/PNG"));
+  const describe = async (l, w = window) => [String(l), l instanceof w.FileList, Object.getPrototypeOf(l) === w.FileList.prototype, l.length, Object.keys(l),
+    await Promise.all([...l].map(async f => [f instanceof w.File, f.name, f.type, f.size, f.lastModified, [...new Uint8Array(await f.arrayBuffer())]]))];
+
+  await A("structuredClone", async () => { const l = two(), c = structuredClone(l); return [c !== l, c[0] !== l[0], c.item(1).name, c.item(2), await describe(c)]; });
+  await A("empty", () => describe(structuredClone(list())));
+  await A("an input's", async () => { here.innerHTML = "<input type=file>"; const i = here.firstChild, none = structuredClone(i.files); i.files = two(); return [none.length, await describe(structuredClone(i.files))]; });
+  T("set on an input", () => { here.innerHTML = "<input type=file>"; const i = here.firstChild, c = structuredClone(two()); i.files = c; return [i.files === c, i.value]; });
+  T("a copy is not live", () => { const dt = new DataTransfer(); dt.items.add(file("a")); const c = structuredClone(dt.files); dt.items.add(file("b")); return [c.length, dt.files.length]; });
+  T("same list twice", () => { const l = two(), c = structuredClone({ a: l, b: [l] }); return [c.a === c.b[0], c.a.length]; });
+  T("same file twice", () => { const f = file("a"), c = structuredClone(list(f, f)); return [c.length, c[0] === c[1]]; });
+  T("a file in and out of a list", () => { const f = file("a"), l = list(f), c = structuredClone([f, l, f]), d = structuredClone([l, f]); return [c[0] === c[2], c[0] === c[1][0], d[0][0] === d[1]]; });
+  T("references after a list", () => { const o = { n: 1 }, c = structuredClone([two(), o, two(), o, new Map([[o, two()]])]); return [c[1] === c[3], c[4].get(c[1]).length, c[2][1].name]; });
+  T("own properties", () => { const l = two(); l.note = "x"; return ["note" in structuredClone(l)]; });
+  T("not a list", () => { const o = Object.create(FileList.prototype), p = { [Symbol.toStringTag]: "FileList", a: 1 }; return [o, p].map(v => { const c = structuredClone(v); return [String(c), c instanceof FileList, Object.keys(c)]; }); });
+  T("fails beside a list", () => structuredClone([two(), () => {}]));
+  await A("CustomEvent and MessageEvent", async () => { const l = two(); return [new MessageEvent("x", { data: l }).data === l, new CustomEvent("x", { detail: l }).detail === l]; });
+
+  const message = target => new Promise(r => target.addEventListener("message", e => r(e.data), { once: true }));
+  await A("this window", async () => { const m = message(window); postMessage({ l: two() }, "*"); return describe((await m).l); });
+  await A("a port", async () => { const { port1, port2 } = new MessageChannel(), m = message(port2); port2.start(); port1.postMessage(two()); return describe(await m); });
+  await A("a frame", async () => {
+    const f = document.createElement("iframe"); here.append(f); const w = f.contentWindow, m = message(w);
+    w.postMessage(two(), "*"); const l = await m;
+    const there = w.structuredClone(two());
+    return [await describe(l, w), l instanceof FileList, await describe(there, w)];
+  });
+  await A("a worker", async () => {
+    const w = new Worker(URL.createObjectURL(new Blob([`onmessage = async e => {
+      const l = e.data.l, c = structuredClone(l);
+      const texts = await Promise.all([...c].map(f => f.text()));
+      postMessage([l instanceof FileList, String(l), l.length, l[0] instanceof File, [...l].map(f => [f.name, f.type, f.size, f.lastModified]), c !== l, c instanceof FileList, texts]);
+      postMessage(l);
+    }`])));
+    const got = []; const both = new Promise((r, no) => { w.onerror = e => no(new Error(e.message)); w.onmessage = e => { if (got.push(e.data) === 2) r(); }; });
+    w.postMessage({ l: two() }); await both; w.terminate();
+    return [got[0], await describe(got[1])];
+  });
+  await A("history.state", async () => { const l = two(); history.replaceState({ l }, ""); const s = history.state; history.replaceState(null, ""); return [s.l !== l, await describe(s.l)]; });
+
+  await A("IndexedDB", async () => {
+    const P = r => new Promise((yes, no) => { r.onsuccess = () => yes(r.result); r.onerror = e => { e.preventDefault(); no(r.error); }; });
+    await P(indexedDB.deleteDatabase("file-list-clone"));
+    const r = indexedDB.open("file-list-clone", 1);
+    r.onupgradeneeded = () => {
+      r.result.createObjectStore("s").createIndex("length", "l.length");
+      r.result.createObjectStore("path", { keyPath: "l.length" });
+    };
+    const db = await P(r), out = [], f = file("shared"), l = two();
+    const tx = () => db.transaction("s", "readwrite").objectStore("s");
+    await P(tx().put(l, 1));
+    await P(tx().put({ l, again: l, f, own: list(f), empty: list() }, 2));
+    out.push(await describe(await P(tx().get(1))));
+    const v = await P(tx().get(2));
+    out.push(v.l === v.again, v.f === v.own[0], v.own[0].name, await describe(v.empty), await describe(v.l));
+    out.push(await new Promise(r => { const q = tx().openCursor(1); q.onsuccess = () => r(q.result.value); }).then(x => describe(x)));
+    out.push((await P(tx().getAll())).map(x => String(x)), await P(tx().index("length").count()));
+    const E2 = async f => { try { return String(await P(f())); } catch (e) { return e.name; } };
+    out.push(await E2(() => tx().put(1, l)), await E2(() => tx().put(1, [l])), await E2(() => db.transaction("path", "readwrite").objectStore("path").put({ l })));
+    db.close(); await P(indexedDB.deleteDatabase("file-list-clone"));
+    return out;
+  });
+  here.textContent = "";
+  log.push("done");
+})();
+</script></body></html>

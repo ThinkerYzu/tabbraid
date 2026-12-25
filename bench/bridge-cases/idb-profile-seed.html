@@ -15,6 +15,14 @@
     r.onerror = () => rej(r.error);
   });
 
+  // a FileList twice, one of its files on its own, an object after them met twice, and an empty FileList
+  function fileLists() {
+    const transfer = new DataTransfer(), after = { n: 1 };
+    for (const name of ["one.txt", "two.txt"]) transfer.items.add(new File([name], name, { type: "text/x-list", lastModified: 7 }));
+    const list = transfer.files;
+    return { list, again: list, file: list[0], after, afterAgain: after, none: new DataTransfer().files };
+  }
+
   // one value of each kind the structured clone stores, under out-of-line keys of each key type
   function values() {
     const shared = { s: 1 };
@@ -47,6 +55,7 @@
                   new EvalError("e"), new ReferenceError("r")]],
       ["blob", { blob: new Blob(["blob text"], { type: "text/plain" }),
                  file: new File(["file\u00e9"], "name.txt", { type: "text/x-test", lastModified: 1700000000000 }) }],
+      ["filelist", fileLists()],
       ["large", big],
     ];
   }

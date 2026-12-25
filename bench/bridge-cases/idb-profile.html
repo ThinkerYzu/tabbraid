@@ -30,6 +30,7 @@
     if (t === "Boolean" || t === "Number" || t === "String" || t === "BigInt") return "W" + t + "(" + d(v.valueOf()) + ")";
     if (t === "Error") return "Err(" + v.constructor.name + "," + v.name + "," + JSON.stringify(v.message) + ")";
     if (t === "File") { blobs.push(v); return "File(" + v.name + "," + v.size + "," + v.type + "," + v.lastModified + ")"; }
+    if (t === "FileList") return "FileList(" + Array.from(v, d).join(",") + ")";
     if (t === "Blob") { blobs.push(v); return "Blob(" + v.size + "," + v.type + ")"; }
     if (Array.isArray(v)) return "[" + Array.from({ length: v.length }, (_, i) => i in v ? d(v[i]) : "hole").join(",") + "](" + v.length + ")";
     if (v.self === v) return "{cyclic:" + d(v.name) + "}";
@@ -69,6 +70,8 @@
     await cursor(out, null, "next", c => L("out", d(c.key), d(c.value)));
     const refs = await P(out.get("refs"));
     L("refs shared", refs.a === refs.b, refs.list[0] === refs.a, refs.list[1] === refs.cyclic, refs.cyclic.self === refs.cyclic);
+    const lists = await P(out.get("filelist"));
+    L("filelist shared", lists.list === lists.again, lists.list instanceof FileList, lists.list[0] === lists.file, lists.after === lists.afterAgain, lists.none.length);
     const map = await P(out.get("map"));
     const mk = Array.from(map.keys());
     L("map shared", mk[2] === map.get(mk[2]));
