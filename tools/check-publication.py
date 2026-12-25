@@ -14,6 +14,9 @@ missing = sorted(path for path in approved if not (ROOT / path).is_file())
 if unapproved or missing:
     for path in unapproved:
         print("Review and explicitly allowlist new tracked file:", path, file=sys.stderr)
+    if unapproved:
+        print("Check each for private data (docs/publication.md), then add its path to "
+              "tools/publication-files.txt, or stop tracking it.", file=sys.stderr)
     for path in missing:
         print("Missing approved source/fixture:", path, file=sys.stderr)
     raise SystemExit(1)
