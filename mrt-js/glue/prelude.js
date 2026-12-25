@@ -3890,9 +3890,12 @@
     const win = el.contentWindow;
     if (!doc || !win) { unblock(); return; }
     win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url));
-    win.__mrt.runDocument(() => {
-      imageDocumentSized(doc);
-      el.dispatchEvent(trustEvent(new Event("load")));
+    // (`stopped`: another navigation cancelled this load, bridge.js cancelLoads)
+    win.__mrt.runDocument(stopped => {
+      if (!stopped) {
+        imageDocumentSized(doc);
+        el.dispatchEvent(trustEvent(new Event("load")));
+      }
       unblock();
     }, global.__mrt.frameStatesFor ? global.__mrt.frameStatesFor(el, url) : undefined);
   }

@@ -1,0 +1,118 @@
+<!doctype html>
+<!-- What a script inserts in a frame's document and is still loading when the document goes, against
+     release Firefox: bench/compare_bridge.py inserted-loads-navigated (GAPS B561). ws_echo.py's /h
+     answers after the delay the URL asks for. Each case runs in two frames at once, one whose document is
+     written and one whose document is loaded (srcdoc). Each URL is asked for once. A case has a host of its
+     own (cN.localhost) and needs at most 6 connections (Firefox's limit for a host), so that the delays
+     decide the order though several cases run at once. Each frame keeps its own log, printed in the
+     frames' order. -->
+<html><head><title>inserted-loads-navigated</title><meta charset="utf-8"></head>
+<body>
+<script>
+window.__log = [];
+const port = new URLSearchParams(location.search).get("ws");
+let urls = 0;
+// (HOST: the case's; a document comes from the page's own site, so that its window is in reach)
+const url = (delay, type, body, status = 200) => `http://${type === "text/html" ? "" : "HOST"}localhost:${port}/h?acao=*&id=${++urls}&delay=${delay}&status=${status}&type=${type}&body=${encodeURIComponent(body)}`;
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const frames = [];
+window.ran = (index, win, what) => {
+  let doc;
+  try { doc = win.document; } catch (e) { frames[index].log.push(`${what}: another origin`); return; }
+  frames[index].log.push(`${what}: ${doc ? `${doc.readyState}${doc.getElementById("next") ? ", next document" : ""}` : "no document"}`);
+};
+// an inline script around `code`, which has `put`: inserts an element and logs its events. The
+// document's own events are logged too, unless `first` is empty
+const events = `{ const own = document;
+  own.addEventListener("readystatechange", () => top.ran(INDEX, window, "readystatechange"));
+  addEventListener("load", () => { if (document === own) top.ran(INDEX, window, "window load"); }); }`;
+const inline = (code, first = events) => `<script>{ ${first}
+const put = (tag, name, set) => {
+  const el = document.createElement(tag);
+  el.onload = () => top.ran(INDEX, window, name + " load event");
+  el.onerror = () => top.ran(INDEX, window, name + " error event");
+  Object.assign(el, set);
+  document.documentElement.append(el);
+  return el;
+}; ${code} }</scr` + "ipt>";
+const js = (name, delay) => url(delay, "text/javascript", `top.ran(INDEX,window,"${name} runs")`);
+const script = (name, delay, more = "") => `put("script", "${name}", { src: ${JSON.stringify(js(name, delay))}, ${more} });`;
+const sheet = (name, delay, more = "") => `put("link", "${name}", { rel: "stylesheet", href: "${url(delay, "text/css", "i{width:50px}")}", ${more} });`;
+const next = "<i id=next></i>";
+const go = f => { f.el.srcdoc = next; };
+let cases = 0;
+// one case: `html()` in a written and in a loaded frame, and `act` after `after` ms
+const run = async (name, html, act = go, { after = 200, settle = 700, kinds = ["written", "loaded"], close = true } = {}) => {
+  const host = `c${++cases}.`;
+  const made = kinds.map(kind => {
+    const el = document.createElement("iframe"), index = frames.length, f = { name: `${name}, ${kind}`, el, log: [] };
+    frames.push(f);
+    el.addEventListener("load", () => ran(index, el.contentWindow, "frame load"));
+    const text = html().replaceAll("INDEX", index).replaceAll("HOST", host);
+    if (kind === "loaded") el.srcdoc = text;
+    document.body.append(el);
+    if (kind === "written") {
+      f.log.length = 0; // (the initial document's load event)
+      el.contentDocument.open();
+      el.contentDocument.write(text);
+      if (close) el.contentDocument.close();
+    }
+    return f;
+  });
+  await wait(after);
+  made.forEach((f, i) => { f.log.push("act"); act(f, frames.indexOf(f)); });
+  await wait(settle);
+};
+addEventListener("load", async () => {
+  const all = [];
+  const both = (...args) => all.push(args);
+  both("script and sheet", () => inline(script("script", 500) + sheet("sheet", 500)));
+  both("sheet first", () => inline(sheet("sheet", 500) + script("script", 500)));
+  // (one of the ordered ones has loaded and waits for the one before it)
+  both("ordered", () => inline(script("ordered 1", 1000, "async: false") + script("ordered 2", 50, "async: false")), go, { after: 500 });
+  both("ordered, all under way", () => inline(script("ordered 1", 500, "async: false") + script("ordered 2", 500, "async: false")));
+  both("sheet of other media", () => inline(sheet("print sheet", 500, 'media: "print"')));
+  both("sheets of both media", () => inline(sheet("sheet", 500) + sheet("print sheet", 500, 'media: "print"')));
+  both("print sheet first", () => inline(sheet("print sheet", 500, 'media: "print"') + sheet("sheet", 500)));
+  both("after the load event", () => inline(`setTimeout(() => { ${script("script", 500)} ${sheet("sheet", 500)} }, 100);`), go, { after: 300 });
+  both("elements removed", () => inline(`const s = ${script("script", 500)} const l = ${sheet("sheet", 500)} s.remove(); l.remove();`));
+  both("script moved to the page", () => inline(`const s = ${script("script", 500)} setTimeout(() => top.document.body.append(s), 50);`));
+  // (without listeners: Firefox's document.open removes them, B342)
+  both("opened again", () => inline(script("script", 500, "onload: null, onerror: null") + sheet("sheet", 500, "onload: null, onerror: null"), ""), f => {
+    const doc = f.el.contentDocument;
+    doc.open(); doc.write(next); doc.close();
+  });
+  both("frame removed", () => inline(script("script", 500) + sheet("sheet", 500), ""), f => f.el.remove());
+  both("fragment", () => inline(script("script", 500) + sheet("sheet", 500)), f => { f.el.contentWindow.location.hash = "x"; }, { kinds: ["loaded"] });
+  // (the loads are cancelled when the navigation starts, not when its answer comes)
+  both("slow answer", () => inline(script("script", 400) + sheet("sheet", 400)), f => { f.el.src = url(500, "text/html", next); f.el.removeAttribute("srcdoc"); });
+  both("its own navigation", () => inline(script("script", 400) + sheet("sheet", 400) + `window.leave = () => { location.href = ${JSON.stringify(url(500, "text/html", next))}; };`), f => f.el.contentWindow.leave());
+  both("no content", () => inline(script("script", 600) + sheet("sheet", 600)), (f, index) => {
+    f.el.contentWindow.location.href = url(50, "text/html", "", 204);
+    setTimeout(() => ran(index, f.el.contentWindow, "later"), 400);
+  });
+  both("no content after the load event", () => inline(`setTimeout(() => { ${script("script", 600)} ${sheet("sheet", 600)} }, 100);`), (f, index) => {
+    f.el.contentWindow.location.href = url(50, "text/html", "", 204);
+    setTimeout(() => ran(index, f.el.contentWindow, "later"), 400);
+  }, { after: 300 });
+  // (what an error event's listener inserts then)
+  both("inserted again", () => inline(`const s = ${script("script", 500)} s.onerror = () => { top.ran(INDEX, window, "script error event"); ${script("second", 100)} };`));
+  both("left open", () => inline(script("script", 500) + sheet("sheet", 500)), go, { kinds: ["written"], close: false });
+  both("held back", () => inline(script("script", 50) + script("ordered", 50, "async: false") + sheet("sheet", 500)) + `<script src='${js("blocking", 500)}'></scr` + "ipt>", go, { kinds: ["written"] });
+  // a frame in the frame
+  const inner = () => JSON.stringify(inline(script("script", 500) + sheet("sheet", 500))).replaceAll("</", "<\\/");
+  const nested = () => `const f = document.createElement("iframe"); f.srcdoc = ${inner()}; f.onload = () => top.ran(INDEX, window, "inner frame load"); document.documentElement.append(f);`;
+  both("nested", () => inline(nested()));
+  both("nested, and a script of its own", () => inline(nested() + script("own script", 500)));
+  // (five at once)
+  while (all.length) await Promise.all(all.splice(0, 5).map(args => run(...args).catch(e => __log.push(`${args[0]}: ${e}`))));
+  // (Firefox cancels the loads of a document in no fixed order: their error events are sorted)
+  for (const f of frames) for (let i = 0, end; i < f.log.length; i = end + 1) {
+    for (end = i; end < f.log.length && f.log[end].includes(" error event: "); ) end++;
+    f.log.splice(i, end - i, ...f.log.slice(i, end).sort());
+  }
+  for (const f of frames) for (const line of f.log) __log.push(`${f.name}: ${line}`);
+  __log.push("done");
+});
+</script>
+</body></html>

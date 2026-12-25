@@ -1,0 +1,8 @@
+{
+  "about": "scripts and stylesheets that a script inserts in a frame's document, written or loaded, which is navigated, opened again or removed while they load (GAPS B561): the error events, and that none of them runs in the next document",
+  "url_suffix": "?ws={ws}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 17
+}

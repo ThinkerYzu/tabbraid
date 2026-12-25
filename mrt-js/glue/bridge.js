@@ -3024,8 +3024,8 @@
   global.__mrt.scriptAsyncSet = el => nonAsync.add(el);
   // the ordered inserted scripts in insertion order: each runs once it has arrived and those before
   // it have run
-  // (`ready`: when its answer is there; Infinity while its live fetch job is under way, until the
-  // job settles it and runs the list)
+  // ({ node, ready, run, unblock }; `ready`: when its answer is there; Infinity while its live fetch
+  // job is under way, until the job settles it and runs the list)
   const orderedScripts = [];
   const runOrderedScripts = () => { if (!holdsScripts()) runArrivedScripts(); };
   const runArrivedScripts = () => {
@@ -3074,54 +3074,64 @@
   // An inserted module script's run, in a task. (task 9f3f1: a maker whose scope capture.js savedTask
   // knows, kind "insertedModule"; saved when the document's load has fired, so its unblocking does
   // nothing)
+  // (nothing runs once its frame has another document: B561)
   const insertedModuleTask = (moduleTaskNode, moduleTaskUnblock) => () => {
-    try { runScriptElement(moduleTaskNode, true); } finally { moduleTaskUnblock(); }
+    try { if (moduleTaskNode.ownerDocument === document) runScriptElement(moduleTaskNode, true); } finally { moduleTaskUnblock(); }
   };
-  global.__mrt.insertedScript = node => loadInsertedScript(node, blockOnload);
-  // (`block`: what holds the load events back, blockOnload or, for an async script in document.write's
-  // text, blockWrittenLoads, whose `dropped` says that the script must no longer run)
+  global.__mrt.insertedScript = node => loadInsertedScript(node, blockInsertedLoad);
+  // (`block`: what holds the load events back and says whether the script must still run,
+  // blockInsertedLoad or, for an async script in document.write's text, blockWrittenLoads)
   function loadInsertedScript(node, block) {
     // (one a parser reached stays the parser's when a script moves it: it is already started)
     if (ran.has(node) || parserStarted.has(node)) return;
     const ordered = !hasAttribute(node, "async") && nonAsync.has(node);
     if (isModule(node)) {
-      const unblock = block("script module"), runModule = insertedModuleTask(node, unblock);
-      const run = unblock.dropped ? () => { if (!unblock.dropped()) runModule(); } : runModule;
+      // nothing to wait for, or no live jobs: the module loader fetches when the script runs, in a task
+      // that a checkpoint can save
+      const unordered = !(ordered && hasAttribute(node, "src"));
+      let unblock = null;
+      const run = () => { if (!unblock.dropped()) insertedModuleTask(node, unblock)(); };
       const loaded = () => { unblock.element = null; runLoadedScript(run); };
       // An ordered script's position is reserved now, so that neither it nor a later classic script
       // overtakes a dependency. It runs once its graph has loaded and those before it have run.
-      const entry = ordered && hasAttribute(node, "src") ? { node, ready: Infinity, run } : null;
-      if (startModuleScript(node, () => {
+      const entry = unordered ? null : { node, ready: Infinity, run, unblock: null };
+      const loads = startModuleScript(node, () => {
+        if (unblock.dropped()) return;
         if (!entry) { loaded(); return; }
         entry.ready = clockNow();
         if (orderedScripts[0] === entry) runOrderedScripts();
-      })) {
-        if (entry) orderedScripts.push(entry);
+      });
+      if (!loads && !entry && !writtenParsing) {
+        global.__mrt.queueTask(insertedModuleTask(node, blockOnload("script module")));
         return;
       }
-      // nothing to wait for, or no live jobs: the module loader fetches when the script runs
+      unblock = block("script module", node);
       if (entry) {
-        entry.ready = clockNow();
+        entry.unblock = unblock;
         orderedScripts.push(entry);
+        if (loads) return;
+        entry.ready = clockNow();
         if (orderedScripts.length === 1) global.__mrt.queueTask(runOrderedScripts);
-      } else global.__mrt.queueTask(writtenParsing ? loaded : run); // (only `run` can be in a checkpoint)
+      } else if (!loads) global.__mrt.queueTask(loaded);
     } else if (hasAttribute(node, "src")) {
       // fetched now, run when its answer arrives (SPEC decision 20); a script whose async was set to
       // false by script keeps its place among the others like it (Gecko's ordered async list:
       // ScriptLoader::mNonAsyncExternalScriptInsertedRequests)
-      const unblock = block("script " + readAttribute(node, "src")), { dropped } = unblock;
+      const unblock = block("script " + readAttribute(node, "src"), node), { dropped } = unblock;
       const run = () => {
-        if (dropped && dropped()) return;
+        if (dropped()) return;
         try { runScriptElement(node, true); } finally { unblock(); }
       };
       // (one that failed to load has its error event at once: ScriptLoader::HandleLoadError)
       const loaded = ({ r }) => {
+        if (dropped()) return;
         unblock.element = null;
         if (r && r.status >= 200 && r.status < 300) runLoadedScript(run); else run();
       };
       // with live jobs: run in the task that sees the answer, an ordered one once those before it ran
-      const entry = ordered ? { node, ready: Infinity, run } : null;
+      const entry = ordered ? { node, ready: Infinity, run, unblock } : null;
       if (startScriptJob(node, f => {
+        if (dropped()) return;
         if (!entry) { loaded(f); return; }
         entry.ready = clockNow();
         if (orderedScripts[0] === entry) runOrderedScripts();
@@ -3132,7 +3142,7 @@
       const f = fetchScriptSource(node);
       if (ordered) {
         const ready = clockNow() + ((f.r && f.r.ms) || 0);
-        orderedScripts.push({ node, ready, run });
+        orderedScripts.push({ node, ready, run, unblock });
         if (orderedScripts.length === 1) global.__mrt.queueAt(runOrderedScripts, ready);
       } else afterNetwork(f.r, () => loaded(f));
     }
@@ -4598,12 +4608,24 @@
     else if (r && r.pending) unblock();
     else afterNetwork(r, () => finish(r));
   };
+  // Whether the sheet's media does not match, so that nothing waits for it (SheetLoadData::ShouldDefer)
+  const sheetDefers = el => {
+    const media = ownerAttribute(el, "media");
+    return media !== null && media.trim() !== "" && !matchMedia(media).matches;
+  };
   // inserted by script: the load and its event in a task of its own
   global.__mrt.insertedLink = el => {
     if (nodeTypeOf(el) !== 7) startPreload(el);
     if (!linkLoadsSheet(el)) return;
-    const unblock = blockOnload("sheet " + (nodeTypeOf(el) === 7 ? piSheetURL(el) : readAttribute(el, "href")));
-    loadSheetBeside(el, f => { try { el.dispatchEvent(trustEvent(new Event(applyLinkSheet(el, f)))); } finally { unblock(); } });
+    const unblock = blockInsertedLoad("sheet " + (nodeTypeOf(el) === 7 ? piSheetURL(el) : readAttribute(el, "href")), el, sheetDefers(el) ? "defers" : "blocks");
+    loadSheetBeside(el, f => {
+      if (unblock.dropped()) return;
+      // (a link taken out of its document meanwhile gets no event)
+      try {
+        const type = applyLinkSheet(el, f);
+        if (el.isConnected) el.dispatchEvent(trustEvent(new Event(type)));
+      } finally { unblock(); }
+    }, unblock.dropped);
   };
   // Loads the link's sheet beside the page's other work; `finish` gets what fetchLinkSheet returns, in
   // a task. (`aborted`: says that the sheet is no longer wanted; the job is then cancelled, and
@@ -4643,6 +4665,8 @@
     : hasAttribute(el, "defer") && hasAttribute(el, "src") && !hasAttribute(el, "async"));
   // The deferred module scripts whose graph is still loading
   const loadingModules = new WeakSet();
+  // Those whose load a navigation of the frame cancelled: each has its error event in its turn
+  const cancelledScripts = new WeakSet();
   // Starts loading a module script that the load's parser reached, beside the page's other work (B558);
   // false when the script is to run where the caller would run it.
   //
@@ -4655,11 +4679,15 @@
       if (startModuleScript(el, () => { loadingModules.delete(el); if (parseEnd) runParseEnd(parseEnd); })) loadingModules.add(el);
       return false;
     }
-    const unblock = blockOnload("script module");
-    const run = insertedModuleTask(el, unblock);
-    if (startModuleScript(el, () => runLoadedScript(run))) return true;
-    unblock();
-    return false;
+    let unblock = null;
+    const run = () => { if (!unblock.dropped()) insertedModuleTask(el, unblock)(); };
+    if (!startModuleScript(el, () => {
+      if (unblock.dropped()) return;
+      unblock.element = null;
+      runLoadedScript(run);
+    })) return false;
+    unblock = blockInsertedLoad("script module", el);
+    return true;
   };
   // The classic scripts with a src that a parser reached and whose answer is not taken yet, with live jobs
   // (B560): element -> { name, id, polling }, the URL, the fetch job, whether pollJob waits for it.
@@ -4704,16 +4732,19 @@
     const load = isParsedAsync(el) ? parsedScripts.get(el) : undefined;
     if (load === undefined) return false;
     parsedScripts.delete(el);
-    const unblock = blockOnload("script " + load.name);
+    const unblock = blockInsertedLoad("script " + load.name, el);
     const run = () => {
+      if (unblock.dropped()) return;
       try { if (el.ownerDocument === document) runScriptElement(el, false); } finally { unblock(); }
     };
     // (one that failed to load has its error event at once, as an inserted one)
     const loaded = r => {
+      if (unblock.dropped()) return;
+      unblock.element = null;
       prefetched.set(el, { name: load.name, r });
       if (r && r.status >= 200 && r.status < 300) runLoadedScript(run); else run();
     };
-    pollJob("fetch", load.id, {}, () => false, loaded, e => { report("console", "error", ["script fetch:", load.name, e]); loaded(null); });
+    pollJob("fetch", load.id, {}, unblock.dropped, loaded, e => { report("console", "error", ["script fetch:", load.name, e]); loaded(null); });
     return true;
   };
   // The script the load's parser waits for: { el, ready }, `ready` once its answer is there; null when it
@@ -4767,7 +4798,9 @@
     }
     while (parseEnd === end && end.scripts.length) {
       if (loadingModules.has(end.scripts[0]) || awaitsSource(end.scripts[0], goOn)) return;
-      runScriptElement(end.scripts.shift(), false);
+      const el = end.scripts.shift();
+      if (cancelledScripts.has(el)) failCancelled(el);
+      else runScriptElement(el, false);
     }
     if (parseEnd !== end) return;
     parseEnd = null;
@@ -4864,20 +4897,32 @@
   let writtenDeferred = [];
   // the stylesheets that hold scripts back
   let writtenSheets = new Set();
-  // blockLoads for the load of `element`. The function returned has `dropped`: whether the load is no
-  // longer wanted; `element`, null once it has loaded; and `sheet`: for a stylesheet "blocks" or
-  // "defers", whether its media matches, else null.
-  function blockWrittenLoads(what, element, sheet = null) {
-    const unblock = blockLoads(what);
+  // what scripts inserted, and the async module scripts of the document's own text: as writtenLoads
+  const insertedLoads = new Set();
+  // Adds the load of `element` to `loads`; `unblock` lets the load events go on. The function returned
+  // ends it. It has `dropped`: whether the load is no longer wanted; `element`, null once it has loaded;
+  // `sheet`: for a stylesheet "blocks" or "defers", whether its media matches, else null; `turn`: the
+  // frame's navigation (frameTurn) under way or done when it started; and `inTurn`: whether the script
+  // has its place in orderedScripts or writtenDeferred.
+  function trackLoad(loads, unblock, element, sheet) {
     let dropped = false;
-    const end = () => { if (writtenLoads.delete(end)) unblock(); };
+    const end = () => { if (loads.delete(end)) unblock(); };
     end.element = element;
     end.sheet = sheet;
+    end.turn = ownFrameTurn();
     end.dropped = () => dropped;
     end.drop = () => { dropped = true; end(); };
-    writtenLoads.add(end);
+    loads.add(end);
     return end;
   }
+  function ownFrameTurn() {
+    try {
+      const el = global.frameElement;
+      return el ? el.ownerDocument.defaultView.__mrt.frameTurn(el) : 0;
+    } catch (e) { return 0; }
+  }
+  const blockWrittenLoads = (what, element, sheet = null) => trackLoad(writtenLoads, blockLoads(what), element, sheet);
+  const blockInsertedLoad = (what, element, sheet = null) => trackLoad(insertedLoads, blockOnload(what), element, sheet);
   // The parser was stopped before its end, or the document or its window goes: nothing the parser met
   // runs or applies any more (ScriptLoader::ParsingComplete(aTerminated)).
   function dropWrittenLoads() {
@@ -4885,48 +4930,150 @@
     writtenSheets.clear();
     for (const end of [...writtenLoads]) end.drop();
   }
-  // The frame starts to load another document: what this written one still loads is cancelled
-  // (nsDocShell::InternalLoad's Stop; B560). Fires error at each stylesheet's link and, once the parser
-  // had ended, at each async or deferred script; a parser stopped before its end drops its scripts
-  // without one (ScriptLoader::ParsingComplete). A stylesheet of other media gets none while one
-  // before it loads, as its own load has not started (css::Loader::MaybeDeferLoad).
+  // The same for what scripts inserted
+  function dropInsertedLoads() {
+    orderedScripts.length = 0;
+    for (const end of [...insertedLoads]) end.drop();
+  }
+  // a cancelled script counts as started: put in again, it does not run
+  function failCancelled(el) {
+    ran.add(el);
+    el.dispatchEvent(trustEvent(new Event("error")));
+  }
+  // The frame starts to load another document (its navigation `turn`): what this one still loads is
+  // cancelled, and what its frames load (nsDocShell::InternalLoad's Stop; B560, B561). Then come the
+  // error events: at each stylesheet's link and at each script. A script that has loaded and waited for
+  // one before it runs now.
   //
-  // Returns what to call if the document stays after all (an answer without content): it is then
-  // complete, without a load event. Null when the document was not loading.
-  function stopWrittenLoads() {
-    if (!writtenParsing && !writtenEnded) return null;
-    const stopped = document, failed = [];
-    let sheetLoads = false;
-    for (const { element, sheet } of writtenLoads) {
-      if (element === null || (sheet === null ? writtenParsing : sheet === "defers" && sheetLoads)) continue;
-      if (sheet !== null) sheetLoads = true;
-      failed.push(element);
+  // Without an event go:
+  // - every script, when the script-created parser had not ended (ScriptLoader::ParsingComplete)
+  // - a stylesheet of other media, while one before it loads: its own load has not started
+  //   (css::Loader::MaybeDeferLoad)
+  //
+  // Returns what to call if the document stays after all (an answer without content), or null.
+  function stopLoads(turn) {
+    const events = [], stays = cancelLoads(events, turn);
+    for (const run of events) run();
+    return stays;
+  }
+  // Cancels the loads, and adds to `events` what runs the error events. Returns what stopLoads does.
+  //
+  // The document becomes complete, without its load event. A written one does so only if it stays. One
+  // that waited for nothing but its frames has all its load events, as they have ended.
+  // (`turn`: a load that started after this navigation did goes on until the new document comes; null in
+  // a frame of the frame, where all are cancelled)
+  function cancelLoads(events, turn) {
+    const stopped = document, stays = [];
+    let framesStopped = false;
+    for (const el of arrayFrom(reflectApply(qsaOwn, stopped, ["iframe, frame"]))) {
+      const win = crossFrameOf.has(el) ? null : frameWindowOf(el);
+      if (win && win.__mrt && win.__mrt.cancelLoads) { stays.push(win.__mrt.cancelLoads(events, null)); framesStopped = true; }
     }
+    if (document !== stopped) return null;
+    // (`parsing`: what a script-created parser or a loaded document's parser had still to come to is
+    // dropped; the latter waits at a script, parseEnd.ahead)
+    const end = parseEnd, waits = end !== null && !!end.ahead?.length;
+    const parsing = writtenParsing || waits, written = writtenParsing || writtenEnded;
+    if (framesStopped && onloadBlockCount === 0) {
+      if (writtenEnded) global.__mrt.writtenLoadTask(stopped)();
+      else fireLoad();
+      if (document !== stopped) return null;
+    }
+
+    // What is under way ends: `failed` are the elements that get an error event, `inTurn` the scripts
+    // that keep their order.
+    const goesOn = end => turn !== null && end.turn === turn;
+    const failed = [], inTurn = [];
+    let sheetLoads = false;
+    for (const list of [orderedScripts, writtenDeferred]) {
+      const all = list.splice(0);
+      for (const entry of all) {
+        if (entry.unblock && goesOn(entry.unblock)) list.push(entry);
+        else if (!parsing) inTurn.push(entry);
+        if (entry.unblock) entry.unblock.inTurn = true;
+      }
+    }
+    const loadedInTurn = new Set(inTurn.filter(({ ready }) => (typeof ready === "number" ? ready <= clockNow() : ready)));
+    const own = [...writtenLoads, ...insertedLoads].filter(end => !goesOn(end));
+    for (const { element, sheet, inTurn } of own) {
+      if (element === null || inTurn || (sheet === null ? parsing : sheet === "defers" && sheetLoads)) continue;
+      if (sheet !== null) sheetLoads = true;
+      failed.push({ element, sheet });
+    }
+    const waiting = new Set(arrayFrom(loadedInTurn, entry => entry.unblock));
+
+    // The load events: none of this document's come any more.
     writtenEnded = false;
-    stopParserBlock();
-    dropWrittenLoads();
-    if (writtenParsing) {
+    if (written) stopParserBlock();
+    const stopsParser = writtenParsing;
+    if (stopsParser) {
       writtenParsing = false;
       global.__mrt.stopParser(stopped);
-      global.__mrt.setReadyState("interactive");
     }
-    for (const el of failed) if (el.ownerDocument === stopped) el.dispatchEvent(trustEvent(new Event("error")));
+    // (`then` tells the embedder; a document opened during its load has one until its own load events)
+    const loading = loadArmed && !loadFired, then = onLoaded;
+    if (loading) loadFired = true;
+    onLoaded = null;
+    writtenSheets.clear();
+    for (const end of own) if (!waiting.has(end)) end.drop();
+    if (stopsParser) global.__mrt.setReadyState("interactive");
+    else if (loading && !written) global.__mrt.setReadyState("complete");
+    if (then) then(true);
+
+    // The end of the parse waits for scripts: it goes on without them, to a document that is complete
+    // without a load event (documentLoaded). When the parser still waited, no script runs any more, and
+    // DOMContentLoaded comes after the document is complete.
+    if (end !== null && parseEnd === end) {
+      loadCancelled = true;
+      if (waits) {
+        end.ahead = null;
+        end.scripts = [];
+        heldScripts.length = 0;
+        if (!written) {
+          global.__mrt.setReadyState("interactive");
+          global.__mrt.setReadyState("complete");
+        }
+        if (parseEnd === end) runParseEnd(end);
+      } else {
+        for (const el of end.scripts) {
+          const loads = loadingModules.delete(el) || awaitsSource(el, () => {});
+          if (loads) cancelledScripts.add(el);
+          cancelParsedScript(el);
+        }
+      }
+    }
+    events.push(() => {
+      for (const { element, sheet } of failed) {
+        if (sheet === null) failCancelled(element);
+        else if (element.isConnected && element.ownerDocument === stopped) element.dispatchEvent(trustEvent(new Event("error")));
+      }
+      for (const entry of inTurn) {
+        if (document !== stopped) return;
+        if (loadedInTurn.has(entry)) entry.run();
+        else failCancelled(entry.node);
+      }
+      if (end !== null && parseEnd === end) runParseEnd(end);
+    });
     return () => {
-      if (document !== stopped || writtenParsing || writtenEnded || readyState !== "interactive") return;
+      for (const stay of stays) if (stay) stay();
+      if (!written || document !== stopped || writtenParsing || writtenEnded || readyState !== "interactive") return;
       if (!loadArmed) loadFired = true;
       global.__mrt.setReadyState("complete");
     };
   }
-  global.__mrt.stopWrittenLoads = stopWrittenLoads;
+  // (set while the end of the parse goes on after a navigation cancelled the load)
+  let loadCancelled = false;
+  objectAssign(global.__mrt, { stopLoads, cancelLoads });
   // whether a script element has something to run that its parser would load (runScriptElementNow's checks)
   const loadsScript = el => !ran.has(el) && !__mrtScriptsBlocked() && (isModule(el)
     || hasAttribute(el, "src") && !hasAttribute(el, "nomodule") && CLASSIC.has((readAttribute(el, "type") || "").trim().toLowerCase()));
   function deferWrittenScript(el) {
-    const entry = { ready: true, run: () => { if (el.ownerDocument === document) runScriptElement(el, false); } };
+    const entry = { node: el, ready: true, run: () => { if (el.ownerDocument === document) runScriptElement(el, false); }, unblock: null };
     writtenDeferred.push(entry);
     if (!loadsScript(el)) return;
     const runNow = entry.run, unblock = blockWrittenLoads("script " + (readAttribute(el, "src") ?? "module"), el);
     entry.ready = false;
+    entry.unblock = unblock;
     entry.run = () => { try { runNow(); } finally { unblock(); } };
     const loaded = () => {
       if (unblock.dropped()) return;
@@ -5053,8 +5200,7 @@
   };
   const loadParsedLink = el => {
     if (!linkLoadsSheet(el)) return;
-    const media = ownerAttribute(el, "media");
-    const defer = media !== null && media.trim() !== "" && !matchMedia(media).matches;
+    const defer = sheetDefers(el);
     if (writtenParsing) loadWrittenSheet(el, !defer);
     else (defer ? deferredLinkEvents : parsedLinkEvents).push([el, loadLinkSheet(el)]);
   };
@@ -17021,9 +17167,10 @@
       readyState = "loading";
       dropParserBlock();
       dropWrittenLoads();
+      dropInsertedLoads();
       heldScripts.length = 0;
       holdTimer = null;
-      writtenParsing = writtenEnded = false;
+      writtenParsing = writtenEnded = loadCancelled = false;
       parseEnd = null;
       loadStopped = false;
       cancelParsedPrefetches();
@@ -17055,10 +17202,18 @@
     // cross-origin frame's runtime tells the driver, which passes the load on to its embedder.
     documentLoaded(loaded) {
       if (afterDeferredScripts(() => this.documentLoaded(loaded))) return;
-      const told = () => {
+      // (`stopped`: the load was cancelled, so the frame element gets no load event)
+      const told = stopped => {
         if (isFrameRuntime) bridge("frameLoaded", { frame: rootFrameId });
-        if (loaded) loaded();
+        if (loaded) loaded(stopped);
       };
+      if (loadCancelled) {
+        loadCancelled = loadStopped = false;
+        loadFired = true;
+        if (readyState !== "complete" && !writtenParsing && !writtenEnded) this.setReadyState("complete");
+        told(true);
+        return;
+      }
       if (loadStopped) {
         // (the load events are the written document's: writtenLoadTold)
         loadStopped = false;
@@ -17131,6 +17286,19 @@
     documentOpened(doc) {
       if (doc !== document) return;
       stopParserBlock();
+      // A document opened during its own load ends that load, without its load event (Document::Open's
+      // Stop): what scripts inserted is dropped. (The embedder is told in a task: what is written and
+      // closed in this one blocks the embedder's load by then.)
+      if (!writtenParsing && !writtenEnded && loadArmed && !loadFired) {
+        const then = onLoaded;
+        onLoaded = null;
+        loadFired = true;
+        dropInsertedLoads();
+        loadGeneration++;
+        onloadBlockCount = 0;
+        onloadBlockers.clear();
+        if (then) global.__mrt.queueTask(() => then(true));
+      } else if (parserWait !== null || (parseEnd !== null && !parseEnd.running)) dropInsertedLoads();
       // (what a parser that reached its end left loading still runs, the deferred scripts after the
       // new parser's end: ScriptLoader::BeginDeferringScripts)
       if (writtenParsing) dropWrittenLoads();
@@ -17525,7 +17693,7 @@
     // (first of all the document the frame has stops loading, whose error events may navigate or remove
     // the frame)
     const turn = global.__mrt.frameTurn(el), done = loaded, before = crossFrameOf.has(el) ? null : frameWindowOf(el);
-    const stays = before && before.__mrt ? before.__mrt.stopWrittenLoads() : null;
+    const stays = before && before.__mrt ? before.__mrt.stopLoads(turn) : null;
     if (global.__mrt.frameTurn(el) !== turn) { done(); return; }
     if (stays) loaded = () => {
       if (global.__mrt.frameTurn(el) === turn && frameWindowOf(el) === before) stays();
@@ -17687,8 +17855,8 @@
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url));
-    win.__mrt.runDocument(() => {
-      el.dispatchEvent(trustEvent(new Event("load")));
+    win.__mrt.runDocument(stopped => {
+      if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
     }, frameStatesFor(el, url));
   }
@@ -18033,8 +18201,8 @@
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
     win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore);
-    win.__mrt.runDocument(() => {
-      el.dispatchEvent(trustEvent(new Event("load")));
+    win.__mrt.runDocument(stopped => {
+      if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
     }, frameStatesFor(el, r.url));
   }
@@ -18461,6 +18629,7 @@
     windowClosed() {
       dropParserBlock();
       dropWrittenLoads();
+      dropInsertedLoads();
       parseEnd = null;
       heldScripts.length = 0;
       holdTimer = null;

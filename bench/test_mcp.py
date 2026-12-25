@@ -1602,7 +1602,7 @@ class Headless(Service):
                 await until(["early loading,late loading", "interactive", False])
                 # the navigation cancels the loads when it starts, not when its answer comes
                 await self.value_of(client, rid, doc, "() => { log.length = 0; moved.src = '/s/next.html'; }")
-                errors = ",".join(f"{name} error interactive" for name in ["sheet", "async", "defer", "module", "moduleasync"])
+                errors = ",".join(f"{name} error interactive" for name in ["sheet", "async", "moduleasync", "defer", "module"])  # (Firefox's order varies)
                 await until([errors, "interactive", False])
                 held["sheet"].set()
                 held["cancelled"].set()
@@ -1797,6 +1797,71 @@ class Headless(Service):
             ((), {"page": ["end", "content loaded", "same loaded", "load"], "same": ["written", "quick", "written content", "written load"]}),
             (("deferred",), {}),
         ])
+
+    def test_inserted_loads_are_cancelled(self):
+        """B561: a navigation of a frame cancels what scripts inserted in its document and the module scripts
+        of its text, before the new document has come: an error event at each, in Firefox's order, and none
+        runs in the new document. A script that waited for a cancelled one runs in the old document"""
+        names = ["slow", "sheet", "module", "dep", "parsed", "ready", "first", "third", "blocking", "next"]
+        held = {name: threading.Event() for name in names}
+        held["ready"].set()
+        page = """<!doctype html><title>inserted loads</title><body><script>
+            const logs = { ordered: [], deferred: [], waits: [], inserted: [], nested: [] }, frames = {};
+            window.ran = (win, name) => logs[win.name || win.parent.name].push(name + ' ' + win.document.readyState);
+            const close = '</scr' + 'ipt>';
+            const events = name => ` onload="top.ran(window, '${name} load')" onerror="top.ran(window, '${name} error')"`;
+            const ext = (kind, name) => `<script ${kind} src="/s/${name}.js?${kind.replace(/\\W/g, '')}"${events(name)}>${close}`;
+            const put = `const put = (tag, name, set) => { const el = Object.assign(document.createElement(tag), set);
+              el.onload = () => top.ran(window, name + ' load'); el.onerror = () => top.ran(window, name + ' error');
+              document.documentElement.append(el); };`;
+            const loads = `<script>${put} put('script', 'slow', { src: '/s/slow.js' }); put('link', 'sheet', { rel: 'stylesheet', href: '/s/sheet.css' });${close}`;
+            const make = (name, html) => {
+              const f = frames[name] = document.createElement('iframe');
+              f.name = name;
+              f.srcdoc = html;
+              document.body.append(f);
+            };
+            // (these first: with 6 loads held, a later one waits for its connection)
+            make('ordered', `<script>${put} put('script', 'first', { async: false, src: '/s/first.js' }); put('script', 'ready', { async: false, src: '/s/ready.js?o' });${close}`);
+            make('deferred', `<script>document.addEventListener('DOMContentLoaded', () => top.ran(window, 'DOMContentLoaded'));${close}` +
+              ext('type=module', 'first') + ext('defer', 'ready') + ext('defer', 'third') + ext('type=module', 'ready'));
+            // (the parser waits at a script)
+            make('waits', `<script>document.addEventListener('DOMContentLoaded', () => top.ran(window, 'DOMContentLoaded'));
+              document.addEventListener('readystatechange', () => top.ran(window, 'state'));${close}` + loads + ext('', 'blocking') + ext('defer', 'ready') + ext('', 'ready'));
+            make('inserted', loads + `<script>put('script', 'module', { type: 'module', src: '/s/module.js' });
+              put('script', 'ordered module', { type: 'module', async: false, src: '/s/module.js?2' });
+              put('script', 'inline module', { type: 'module', text: 'import "/s/dep.js"; top.ran(window, "inline module")' });${close}` + ext('type=module async', 'parsed'));
+            make('nested', `<iframe></iframe><script>document.querySelector('iframe').srcdoc = ${JSON.stringify(loads).replaceAll('</', '<\\\\/')};${close}`);
+            const all = f => Object.keys(logs).map(f);
+            const state = () => all(name => [logs[name].join(), frames[name].contentDocument.readyState, !!frames[name].contentDocument.getElementById('next')]);
+            </script>"""
+        types = {"sheet": ("text/css", "i { width: 50px }"), "next": ("text/html", "<i id=next></i>")}
+        self.held_page(page, held.get, lambda name: types.get(name) or ("text/javascript", f"top.ran(window, '{name}');"))
+
+        async def flow():
+            async with self.client() as client:
+                rid, doc, until = await self.page_state(client)
+                await until([["", state, False] for state in ("interactive", "interactive", "loading", "interactive", "interactive")])
+                await asyncio.sleep(0.7)  # (the answers that are there have come)
+                await until([["", state, False] for state in ("interactive", "interactive", "loading", "interactive", "interactive")])
+                await self.value_of(client, rid, doc, "() => { for (const name in frames) { frames[name].removeAttribute('srcdoc'); frames[name].src = '/s/next.html?' + name; } }")
+                errors = lambda *names: ",".join(f"{name} error complete" for name in names)
+                want = [
+                    errors("first") + ",ready complete,ready load complete",
+                    "first error interactive,ready interactive,ready load interactive,third error interactive,"
+                    "ready interactive,ready load interactive,DOMContentLoaded interactive",
+                    "state interactive,state complete,DOMContentLoaded complete," + errors("sheet"),
+                    errors("slow", "sheet", "module", "inline module", "parsed", "ordered module"),
+                    errors("slow", "sheet"),
+                ]
+                await until([[log, "complete", False] for log in want])
+                for name in names[:-1]:
+                    held[name].set()
+                await asyncio.sleep(0.5)
+                await until([[log, "complete", False] for log in want])
+                held["next"].set()
+                await until([[log, "complete", True] for log in want])
+        self.run_async(flow())
 
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
