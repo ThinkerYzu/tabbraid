@@ -2559,6 +2559,11 @@ const x = new XMLHttpRequest(); x.open("GET", "/slow?unloading", false); x.send(
         self.assertEqual(self.restored_log("controls-restore-moved-written.html").splitlines()[-2:],
                          ["1: written: about:blank, no control", "1: writtenOver: moved-frame.html?0, d"])
 
+    def test_frames_written_at_every_load(self):
+        """The same frames when the page's script writes them at each load, during the parse or at the
+        load event: after Back they have what was written, as in Firefox."""
+        self.assertEqual(self.restored_log("controls-restore-moved-rewritten.html"), firefox_log("controls-restore-moved-rewritten"))
+
     def test_posted_frames_restored(self):
         """After Back a frame that showed the answer to a form's POST shows that answer again, and the
         server is asked for nothing: frames of the page's site, another port and another site, and those

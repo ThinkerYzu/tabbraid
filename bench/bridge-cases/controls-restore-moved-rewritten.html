@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-moved-rewritten</title>
+<!-- B528 (task ee953): frames that the page's script writes with document.open() at every load, as pages with written frames do, over a Back to the page. Driven as controls-restore-native.html. -->
+<script>
+const load = Number(sessionStorage.getItem("load") || 0), lines = JSON.parse(sessionStorage.getItem("lines") || "[]");
+if (self === top) sessionStorage.setItem("load", load + 1);
+const log = s => { lines.push(`${load}: ${s}`); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+addEventListener("unload", () => {});
+const $ = id => document.getElementById(id);
+const write = id => { const d = $(id).contentDocument; d.open(); d.write(`<!doctype html><input id=t value="written ${id}">`); d.close(); };
+</script>
+<iframe id="parsed"></iframe>
+<script>write("parsed");</script>
+<iframe id="loaded"></iframe>
+<iframe id="loadedOver" src="controls-restore-moved-frame.html?0"></iframe>
+<script>
+addEventListener("load", () => { write("loaded"); write("loadedOver"); });
+if (self === top) addEventListener("load", () => setTimeout(() => {
+  for (const f of document.querySelectorAll("iframe")) {
+    const t = f.contentDocument.getElementById("t");
+    log(`${f.id}: ${t ? t.value : "no control"}, ${f.contentDocument.querySelectorAll("iframe").length} frames`);
+    if (t) t.value = `set ${load} ${f.id}`;
+  }
+  if (load < 1) location.href = "controls-restore-away.html"; else window.__log = lines;
+}, 500));
+</script>
