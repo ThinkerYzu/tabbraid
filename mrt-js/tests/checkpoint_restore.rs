@@ -4613,7 +4613,7 @@ mod linux {
             assert!(ops.contains(&json!(["history", 4, 5, 0])), "{ops:?}");
             let navigate = logged.iter().find(|r| r["op"] == "navigate").expect("navigate request");
             assert_eq!((&navigate["url"], &navigate["traverse"]), (&json!(HISTORY_EARLIER), &json!(0)), "{navigate}");
-            assert_eq!(navigate["history"], json!({ "entries": entries, "index": 3 }), "{navigate}");
+            assert_eq!(navigate["history"], json!({ "entries": entries, "index": 3, "own": [false, true, true, true, true] }), "{navigate}");
             let image: Value = read_image(&first);
             let history = &image["graph"]["history"];
             assert_eq!((&history["url"], &history["index"], &history["scrollRestoration"]),
