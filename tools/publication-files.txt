@@ -2070,6 +2070,8 @@ bench/bridge-cases/inserted-loads-navigated.html
 bench/bridge-cases/label-click.actions.json
 bench/bridge-cases/label-click.case.json
 bench/bridge-cases/label-click.html
+bench/bridge-cases/label-focus-scroll.case.json
+bench/bridge-cases/label-focus-scroll.html
 bench/bridge-cases/label-image-point.actions.json
 bench/bridge-cases/label-image-point.case.json
 bench/bridge-cases/label-image-point.html
