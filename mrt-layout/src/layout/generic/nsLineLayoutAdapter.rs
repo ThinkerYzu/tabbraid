@@ -653,9 +653,16 @@ impl nsIFrame {
     // nothing here reads them); the areas (made to contain the frame's own bounds, as Gecko does) are
     // stored per frame for StoredOverflowAreas. A transformed frame's areas are transformed, as
     // Gecko's (task 33620).
+    // ADAPTER: a scroll container keeps its scrolled content's scrollable overflow to itself (Gecko's
+    // ScrollContainerFrame::Reflow, SetOverflowAreasToDesiredBounds), so the frame that stands for one
+    // stores its own box; its scroll size is computed from its lines or children. Its ink overflow
+    // still holds the content's: display lists only use it to skip frames.
     pub fn FinishAndStoreOverflow(&self, aOverflowAreas: &mut OverflowAreas, aNewSize: nsSize) {
         let bounds = nsRect::new(0, 0, aNewSize.width, aNewSize.height);
         aOverflowAreas.UnionAllWith(bounds);
+        if crate::driver::IsScrollContainerStandIn(*self) {
+            *aOverflowAreas.ScrollableOverflow_mut() = bounds;
+        }
         /* If we're transformed, transform the overflow rect by the current
          * transformation. */
         if self.IsTransformed() {

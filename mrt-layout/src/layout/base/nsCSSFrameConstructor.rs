@@ -7889,6 +7889,20 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_container_keeps_its_content_out_of_the_overflow_around_it() {
+        // CSS Overflow 3, 2.2: what a box clips is not in the scrollable overflow of the boxes around it.
+        for inner in ["overflow:auto", "overflow:hidden;display:flex", "overflow:scroll;display:grid", "overflow:auto;float:left", "overflow:auto;position:absolute;top:0"] {
+            let html = format!("{BODY}<div style='position:relative;height:100px'><section><aside style='width:50px;height:300px;{inner}'><p style='margin:0;flex:none;width:4000px;height:6000px'></p></aside></section></div></body></html>");
+            let (result, _) = layout(&html);
+            let div = find_first(result.mViewport, "div").unwrap();
+            assert_eq!(div.ScrollableOverflowRect().YMost(), 300 * PX, "{inner}");
+            let aside = find_first(result.mViewport, "aside").unwrap();
+            let (_, _, sw, sh) = crate::driver::ClientAreaAndScrollSize(aside);
+            assert_eq!((sw, sh), (4000.0, 6000.0), "{inner}");
+        }
+    }
+
+    #[test]
     fn display_contents_flattens_the_element() {
         // CSS Display 3: display:contents generates no box for the element, its children take part
         // in the parent's formatting context.

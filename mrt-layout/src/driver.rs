@@ -1393,12 +1393,9 @@ fn UnionChildOverflow(aFrame: nsIFrame, aOverflowAreas: &mut OverflowAreas, aAsI
 }
 
 /// Adds to `aOverflow` the scrollable overflow `aFrame`'s children give the root scroll range, in the
-/// coordinates where `aFrame` is at `aOrigin`: each child's border box and, unless the child stands
-/// for a scroll container, what its own children stick out. ADAPTER: the stored overflow of a block
-/// Gecko would make a scroll container holds its scrolled content (the port has no scroll container
-/// frames), which Gecko's ScrollContainerFrame keeps to itself, so the frames are walked instead of
-/// reading the canvas's overflow. A child whose stored overflow is within its box is not entered, and
-/// a transformed one counts with its stored (transformed) overflow.
+/// coordinates where `aFrame` is at `aOrigin`: each child's border box and what its own children stick
+/// out. A child whose stored overflow is within its box is not entered (a scroll container's always
+/// is: FinishAndStoreOverflow), and a transformed one counts with its stored (transformed) overflow.
 fn UnionScrolledOverflow(aFrame: nsIFrame, aOrigin: nsPoint, aOverflow: &mut nsRect) {
     let mut lists = Vec::new();
     aFrame.GetChildLists(&mut lists);
@@ -1413,7 +1410,7 @@ fn UnionScrolledOverflow(aFrame: nsIFrame, aOrigin: nsPoint, aOverflow: &mut nsR
             let bounds = child.GetRect() - child.GetPosition() + origin;
             *aOverflow = aOverflow.UnionEdges(bounds);
             let stored = child.ScrollableOverflowRect() + origin;
-            if bounds.Contains__nsRect(stored) || StandsForScrollContainer(child, aFrame) {
+            if bounds.Contains__nsRect(stored) {
                 continue;
             }
             if child.IsTransformed() {
@@ -1423,19 +1420,6 @@ fn UnionScrolledOverflow(aFrame: nsIFrame, aOrigin: nsPoint, aOverflow: &mut nsR
             }
         }
     }
-}
-
-/// Whether `aFrame` (a child of `aParent`) is a block Gecko would make a scroll container. The root
-/// element's overflow, or else the body's, is the viewport's (Gecko's PropagateScrollToViewport,
-/// not ported: those blocks scroll nothing).
-fn StandsForScrollContainer(aFrame: nsIFrame, aParent: nsIFrame) -> bool {
-    let isRoot = |f: nsIFrame| f.GetParent().is_some_and(|p| p.IsCanvasFrame() && p.PrincipalChildList_FirstChild() == Some(f));
-    if !aFrame.StyleDisplay().IsScrollableOverflow() || !aFrame.IsBlockFrameOrSubclass() || isRoot(aFrame) {
-        return false;
-    }
-    let isBody = aFrame.GetContent().is_some_and(|c| c.IsHTMLElement(nsGkAtoms::body));
-    let rootVisible = isRoot(aParent) && !aParent.StyleDisplay().IsScrollableOverflow();
-    !(isBody && rootVisible)
 }
 
 /// Moves every child frame of `aFrame`, in each of its child lists, by `aDelta` (app units).

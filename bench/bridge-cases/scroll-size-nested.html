@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- scrollWidth/Height around a scroll container: its own box counts for the boxes outside it, the
+     content it clips does not (task 4834af15, B586), against release Firefox:
+     bench/compare_bridge.py scroll-size-nested. The last lines are the document's own size, which the
+     500px and taller contents would exceed. -->
+<html><head><title>nested scroll sizes</title>
+<style>
+  body { margin: 0; font: 16px/20px sans-serif; }
+  .o { width: 100px; height: 100px; overflow: auto; position: relative; }
+  .i { width: 100px; height: 150px; overflow: auto; }
+  .c { width: 4000px; height: 6000px; }
+  .m { margin-top: 10px; }
+</style></head>
+<body>
+<div class="o" id="task"><div style="overflow:auto;width:100px;height:400px"><p style="margin:0;width:400px;height:600px"></p></div><b style="display:block;width:500px;height:100px"></b></div>
+<div class="o" id="block"><div class="i"><div class="c"></div></div></div>
+<div class="o" id="hidden"><div class="i" style="overflow:hidden"><div class="c"></div></div></div>
+<div class="o" id="one-axis"><div class="i" style="overflow:hidden auto"><div class="c"></div></div></div>
+<div class="o" id="deep"><div><section><div class="i"><div class="c"></div></div></section></div></div>
+<div class="o" id="thrice"><div class="i" id="middle"><div class="i" style="width:200px;height:300px"><div class="c"></div></div></div></div>
+<div class="o" id="flex-inner"><div class="i" style="display:flex"><div class="c" style="flex:none"></div></div></div>
+<div class="o" id="grid-inner"><div class="i" style="display:grid"><div class="c"></div></div></div>
+<div class="o" id="flex-outer" style="display:flex"><div class="i" style="flex:none"><div class="c"></div></div></div>
+<div class="o" id="inline-block">x<span class="i" style="display:inline-block;vertical-align:top"><span class="c" style="display:block"></span></span></div>
+<div class="o" id="float"><div class="i" style="float:left"><div class="c"></div></div></div>
+<div class="o" id="abs"><div class="i" style="position:absolute;top:30px;left:20px"><div class="c"></div></div></div>
+<div class="o" id="rel"><div class="i" style="position:relative;top:30px;left:20px"><div class="c"></div></div></div>
+<div class="o" id="abs-content"><div class="i" style="position:relative"><div class="c" style="position:absolute;top:50px"></div></div></div>
+<div class="o" id="abs-escapes"><div class="i"><div style="position:absolute;top:300px;left:200px;width:50px;height:50px"></div></div></div>
+<div class="o" id="table"><table style="border-spacing:0"><tr><td style="padding:0"><div class="i"><div class="c"></div></div></td></tr></table></div>
+<div class="o" id="moved"><div class="i" style="transform:translate(30px,40px)"><div class="c"></div></div></div>
+<div class="o" id="scaled"><div class="i" style="transform:scale(2);transform-origin:0 0"><div class="c"></div></div></div>
+<div class="o" id="visible" style="overflow:visible;height:150px"><div class="i"><div class="c"></div></div></div>
+<div class="o" id="plain-inner"><div style="width:100px;height:150px"><div style="width:400px;height:600px"></div></div></div>
+<script>
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  const size = e => [e.clientWidth, e.clientHeight, e.scrollWidth, e.scrollHeight].join(" ");
+  // the end of the scroll range, as a script finds it
+  const end = e => { e.scrollTo(99999, 99999); return e.scrollLeft + "," + e.scrollTop; };
+  for (const e of document.querySelectorAll(".o")) {
+    log.push([e.id, size(e), "inner", size(e.firstElementChild)].join(" "));
+  }
+  log.push("middle " + size($("middle")));
+  const page = () => [document.documentElement.scrollWidth > innerWidth, document.documentElement.scrollHeight - $("plain-inner").getBoundingClientRect().bottom - scrollY].join(" ");
+  log.push("page " + page());
+  log.push("task end " + end($("task")));
+  $("task").querySelector("b").remove();
+  log.push("task shorter " + $("task").scrollLeft + "," + $("task").scrollTop + " " + size($("task")));
+  // an inner box scrolled to its end leaves the outer size as it is
+  const inner = $("block").firstElementChild;
+  log.push("inner end " + end(inner) + " outer " + size($("block")));
+  log.push("block end " + end($("block")) + " inner " + size(inner));
+  // the inner box stops and starts to scroll
+  inner.style.overflow = "visible";
+  log.push("inner visible " + size($("block")));
+  inner.style.overflow = "clip auto";
+  log.push("inner auto " + size($("block")));
+  inner.firstElementChild.style.height = "7000px";
+  log.push("content grows " + size($("block")) + " inner " + size(inner));
+  log.push("page " + page());
+  log.push("done");
+</script></body></html>
