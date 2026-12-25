@@ -1,0 +1,4 @@
+{
+  "about": "the background attribute of body and of table elements as their background-image in getComputedStyle (GAPS B511): which elements and URLs, the document's encoding, a base URL that changes, and the cascade",
+  "doc": true
+}

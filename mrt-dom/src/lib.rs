@@ -304,6 +304,10 @@ impl Names {
     pub fn get(&self, id: u32) -> &str {
         &self.list[id as usize]
     }
+    /// The number of `s`, if it was interned.
+    pub fn find(&self, s: &str) -> Option<u32> {
+        self.index.get(s).copied()
+    }
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -383,6 +387,14 @@ pub struct Dom {
     /// Each document's character encoding other than UTF-8 (`Document::mCharacterSet`): a document
     /// decoded from a response in another (loaded.rs, B282). Page state, kept through hibernation.
     pub document_encodings: HashMap<NodeId, &'static encoding_rs::Encoding>,
+    /// The `background` attribute of each element that maps it to style, as written, and its URL as it
+    /// was resolved when the attribute was set; None for an invalid one (mrt-style's background.rs,
+    /// GAPS B511). Not saved: a restored document resolves them again.
+    pub background_urls: HashMap<NodeId, (String, Option<String>)>,
+    /// The first `<base href>` of each document that has one, as `background_urls` needs it: the
+    /// element, its href as written, and what that resolved to when it was set; None for one that gives
+    /// no base URL. Not saved either.
+    pub base_urls: HashMap<NodeId, (NodeId, String, Option<String>)>,
     /// The content type of each document whose type the `CT_*` bits do not name: a loaded image,
     /// text or media document's (its response's MIME type essence). Kept through hibernation.
     pub document_content_types: HashMap<NodeId, Box<str>>,
@@ -564,6 +576,8 @@ impl Dom {
             custom_states: HashMap::new(),
             image_states: HashMap::new(),
             document_encodings: HashMap::new(),
+            background_urls: HashMap::new(),
+            base_urls: HashMap::new(),
             document_content_types: HashMap::new(),
             template_owners: HashMap::new(),
             radio_groups: RadioGroups::default(),
@@ -1880,7 +1894,25 @@ impl Dom {
         // the copy belongs to the original's document (nsNodeUtils::CloneNodeImpl)
         let doc = self.node_document(id);
         self.place_in(copy, doc);
+        self.copy_background_urls(id, copy, deep);
         (copy, values)
+    }
+
+    /// Give a clone the background URLs of its original, whatever the base URL is now: a cloned
+    /// attribute keeps its parsed value (nsAttrValue).
+    fn copy_background_urls(&mut self, original: NodeId, copy: NodeId, deep: bool) {
+        if self.background_urls.is_empty() {
+            return;
+        }
+        let mut pairs = vec![(original, copy)];
+        while let Some((from, to)) = pairs.pop() {
+            if let Some(url) = self.background_urls.get(&from).cloned() {
+                self.background_urls.insert(to, url);
+            }
+            if deep {
+                pairs.extend(self.children(from).zip(self.children(to)));
+            }
+        }
     }
 
     /// `innerHTML`, `outerHTML` and `insertAdjacentHTML`: `html` parsed in the context of `context`
@@ -2840,7 +2872,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, image_states, document_encodings, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, image_states, document_encodings, background_urls: HashMap::new(), base_urls: HashMap::new(), document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -2945,7 +2977,8 @@ impl Dom {
                 + self.form_state.capacity() * 9
                 + self.parser_forms.owners.capacity() * 9
                 + self.custom_states.values().map(|v| v.iter().map(|s| s.len() + 16).sum::<usize>() + 40).sum::<usize>()
-                + self.image_states.capacity() * 17,
+                + self.image_states.capacity() * 17
+                + self.background_urls.values().map(|(v, u)| v.len() + u.as_ref().map_or(0, |u| u.len()) + 64).sum::<usize>(),
         }
     }
 }

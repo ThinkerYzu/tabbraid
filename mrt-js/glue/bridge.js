@@ -616,6 +616,14 @@
   // ---- the page's address, the browser's identity ----
 
   let pageURL = parseURL("about:blank");
+  const documentURLNative = global.__mrtDocumentURL;
+  delete global.__mrtDocumentURL;
+  // The page's URL is `url` from now on. The style of the document's background attributes needs it
+  // too, as the base URL without a <base> (GAPS B511).
+  function setPageURL(url) {
+    pageURL = url;
+    if (!isWorker && global.document) documentURLNative(global.document, fallbackBase());
+  }
   // (the pieces' view of it as it is now)
   const currentPageURL = () => pageURL;
   // the document's principal URL, which document.cookie reads (its host and path): the URL it was
@@ -9532,7 +9540,7 @@
       if (!url || !canRewriteURL(url)) throw new DOMException(`Cannot use '${url ? url.href : spec}' as a URL from '${pageURL.href}'.`, "SecurityError");
     }
     entry.state = clone;
-    pageURL = url;
+    setPageURL(url);
     entry.url = url.href;
   };
   // This window's History: what the interface's methods do when called on this window's `history`
@@ -9553,7 +9561,7 @@
         saveHistoryScroll();
         historyState.index = to;
         documentBase(); // resolve a <base href> not read yet, before the URL moves
-        pageURL = parseURL(entries[to].url);
+        setPageURL(parseURL(entries[to].url));
         global.dispatchEvent(trustEvent(new PopStateEvent("popstate", { state: entries[to].state })));
         if (historyState.scrollRestoration === "auto") {
           if (entries[to].scroll) pageScrollTo(...entries[to].scroll);
@@ -9624,7 +9632,7 @@
       return entry;
     });
     if (pageURL.protocol !== "about:") documentBaseKept = { restoredFrom: pageURL.href };
-    pageURL = current;
+    setPageURL(current);
     historyState.entries = made;
     historyState.index = index;
     historyState.scrollRestoration = scrollRestoration;
@@ -10042,7 +10050,7 @@
       entries.splice(historyState.index + 1, entries.length, { url: url.href, state: null });
       historyState.index = entries.length - 1;
     }
-    pageURL = url;
+    setPageURL(url);
     scrollToFragment(url);
     if (old !== url.href) {
       global.__mrt.queueTask(eventTask(global, "hashchange", { oldURL: old, newURL: url.href }, "HashChangeEvent"));
@@ -16309,7 +16317,7 @@
   objectAssign(global.__mrt, {
     principalURL: () => cookiePrincipal(),
     setURL(u) {
-      pageURL = parseURL(u);
+      setPageURL(parseURL(u));
       principalURL = pageURL.href;
       // the runtime's first window: its site is the runtime's (SPEC decision 19)
       shared.rootURL = u;
@@ -16323,7 +16331,7 @@
       documentNoStore = noStore;
       documentSource = source;
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
-      pageURL = parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href));
+      setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
       readyState = "loading";
       loadGeneration++;
@@ -16602,7 +16610,7 @@
   // cross-origin src gets its own mini runtime (SPEC decision 15), not built yet: the frame stays at
   // about:blank (GAPS B52).
   if (isFrameWindow) {
-    pageURL = parseURL("about:blank");
+    setPageURL(parseURL("about:blank"));
     readyState = "complete";
   }
   // ---- the standalone viewer's opt-in ad frame pilot (task ded77, DESIGN "Frame lazy-loading policy") ----

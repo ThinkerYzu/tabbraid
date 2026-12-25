@@ -9,6 +9,7 @@ pub mod cssom;
 pub mod computed;
 pub mod restyle;
 pub mod animations;
+pub mod background;
 
 use std::cell::Cell;
 use std::collections::HashMap;

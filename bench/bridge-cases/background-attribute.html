@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<!-- The `background` attribute as the background-image of getComputedStyle (B511). -->
+<html><head><meta charset="utf-8"><title>background-attribute</title>
+<style>.none { background-image: none } .child { background-image: inherit } .color { background: #010203 }</style></head>
+<body background="parsed.png?é"><p>background attribute</p>
+<table background="t.png" id="parsed"><thead background="h.png"><tr background="r.png"><th background="c.png">x</th></tr></thead></table>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const ascii = s => String(s).replaceAll(location.origin, "").replace(/[^ -~]/g, c => "\\x" + c.charCodeAt(0).toString(16));
+  const image = el => ascii(el.ownerDocument.defaultView.getComputedStyle(el).backgroundImage);
+  const add = (name, f) => { let v; try { v = f(); } catch (e) { v = "throws " + e.name; } log.push(name + ": " + v); };
+  const make = (tag, value, doc = document) => {
+    const el = doc.createElement(tag);
+    if (value !== undefined) el.setAttribute("background", value);
+    (doc === document ? here : doc.body).append(el);
+    return el;
+  };
+
+  // parsed ones
+  add("parsed body", () => image(document.body));
+  for (const el of document.querySelectorAll("#parsed, #parsed [background]")) add("parsed " + el.localName, () => image(el));
+
+  // which elements
+  for (const tag of ["body", "table", "caption", "colgroup", "col", "thead", "tbody", "tfoot", "tr", "td", "th", "div", "p", "html", "img"]) add("element " + tag, () => image(make(tag, "/x.png")));
+  add("element of no namespace", () => { const el = document.createElementNS(null, "td"); el.setAttribute("background", "/x.png"); here.append(el); return image(el); });
+  add("attribute in a namespace", () => { const el = make("td"); el.setAttributeNS("urn:x", "q:background", "/x.png"); return image(el); });
+  add("not in the document", () => { const el = document.createElement("td"); el.setAttribute("background", "/x.png"); return image(el); });
+
+  // values
+  for (const value of ["", " ", "a.png", " a.png ", "#f", "?q", "//h.example/a", "http://[", "http://h.example:99999/", "HTTP://H.example/a b", "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+    "javascript:1", "about:blank", "foo:bar", "/a\"b\\c'd(e)", "/a\nb", "/p\u00e9?\u00e9\u3042#\u00e9", "none", "url(a.png)"]) add("value " + ascii(value), () => image(make("td", value)));
+
+  // the document's encoding
+  for (const label of ["windows-1252", "windows-1251", "shift_jis", "utf-16le", "utf-8"]) {
+    const win = await new Promise(resolve => {
+      const f = document.createElement("iframe");
+      f.onload = () => resolve(f.contentWindow);
+      f.src = "/h?type=" + encodeURIComponent("text/html;charset=" + label) + "&body64=" + encodeURIComponent(btoa("<!doctype html><body><p>x</p>"));
+      here.append(f);
+    });
+    for (const tag of ["body", "table", "td"]) add(label + " " + tag, () => {
+      const el = tag === "body" ? win.document.body : make(tag, undefined, win.document);
+      el.setAttribute("background", "/p\u00e9?\u00e9\u0416\u3042#\u00e9");
+      return image(el);
+    });
+  }
+  // a frame with no URL of its own
+  for (const how of ["about:blank", "srcdoc"]) {
+    const f = document.createElement("iframe");
+    if (how === "srcdoc") await new Promise(resolve => { f.onload = resolve; f.srcdoc = "<body background='s.png'>"; here.append(f); });
+    else here.append(f);
+    const doc = f.contentDocument;
+    if (how === "srcdoc") add(how + " body", () => image(doc.body));
+    add(how + " td", () => image(make("td", "s.png", doc)));
+  }
+
+  // changes
+  const td = make("td", "one.png");
+  add("before", () => image(td));
+  td.setAttribute("background", "two.png");
+  add("set", () => image(td));
+  td.removeAttribute("background");
+  add("removed", () => image(td));
+  td.setAttribute("background", "one.png");
+  add("set again", () => image(td));
+  td.getAttributeNode("background").value = "three.png";
+  add("by its Attr", () => image(td));
+  add("clone", () => { const c = td.cloneNode(); here.append(c); return image(c); });
+
+  // a changed base URL
+  const base = document.createElement("base");
+  base.href = "/base/";
+  document.head.append(base);
+  add("base added", () => image(td));
+  td.setAttribute("bgcolor", "#040506");
+  add("base added, restyled", () => image(td));
+  add("base added, body", () => image(document.body));
+  td.setAttribute("background", "three.png");
+  add("same value set", () => image(td));
+  td.setAttribute("background", "four.png");
+  add("new value set", () => image(td));
+  add("base, new element", () => image(make("td", "new.png")));
+  add("base, parsed", () => { const t = document.createElement("div"); t.innerHTML = "<table background=in.png>"; here.append(t); return image(t.firstChild); });
+  add("base, clone", () => { const c = document.body.cloneNode(); here.append(c); return image(c); });
+  base.remove();
+  add("base removed", () => image(td));
+  add("base removed, restyled", () => { td.setAttribute("bgcolor", "#070809"); return image(td); });
+  const page = location.href;
+  history.replaceState(null, "", "/elsewhere/page");
+  add("replaceState, new element", () => image(make("td", "new.png")));
+  add("replaceState, old element", () => { td.setAttribute("bgcolor", "#0a0b0c"); return image(td); });
+  history.replaceState(null, "", page);
+  // a relative <base href>, not read before the URL changes
+  const relative = document.createElement("base");
+  relative.setAttribute("href", "in/");
+  document.head.append(relative);
+  history.replaceState(null, "", "/elsewhere/page");
+  add("replaceState, relative base", () => image(make("td", "new.png")));
+  relative.setAttribute("href", "javascript:1");
+  add("a javascript: base", () => image(make("td", "new.png")));
+  relative.remove();
+  history.replaceState(null, "", page);
+
+  // the cascade
+  const full = el => { const cs = getComputedStyle(el); return ["background-image", "background-color", "background-repeat", "background"].map(p => ascii(cs.getPropertyValue(p))).join(" | "); };
+  add("with bgcolor", () => { const el = make("td", "/x.png"); el.setAttribute("bgcolor", "#010203"); return full(el); });
+  add("a rule's none", () => { const el = make("td", "/x.png"); el.className = "none"; return full(el); });
+  add("a rule's background", () => { const el = make("td", "/x.png"); el.className = "color"; return full(el); });
+  add("style", () => { const el = make("td", "/x.png"); el.style.backgroundImage = "none"; return full(el); });
+  add("style revert", () => { const el = make("td", "/x.png"); el.style.backgroundImage = "revert"; return full(el); });
+  add("a child that inherits", () => { const el = make("td", "/x.png"), c = document.createElement("p"); c.className = "child"; el.append(c); return full(c); });
+  add("::before", () => ascii(getComputedStyle(make("td", "/x.png"), "::before").backgroundImage));
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

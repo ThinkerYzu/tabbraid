@@ -615,6 +615,7 @@ mrt-style/assets/firefox-ua/scrollbars.css
 mrt-style/assets/firefox-ua/svg.css
 mrt-style/assets/firefox-ua/ua.css
 mrt-style/src/animations.rs
+mrt-style/src/background.rs
 mrt-style/src/bin/stylecount.rs
 mrt-style/src/computed.rs
 mrt-style/src/cssom.rs
@@ -1639,6 +1640,7 @@ bench/bridge-cases/url-encoding.html
 bench/bridge-cases/url-parser-worker.js
 bench/bridge-cases/url-parser.case.json
 bench/bridge-cases/url-parser.html
+bench/bridge-cases/background-attribute.html
 bench/bridge-cases/url-search-params-worker.js
 bench/bridge-cases/url-search-params.html
 bench/bridge-cases/form-in-table-child.html
@@ -1810,6 +1812,7 @@ bench/bridge-cases/touch-events.case.json
 bench/bridge-cases/trusted-types-enforced.case.json
 bench/bridge-cases/trusted-types.case.json
 bench/bridge-cases/url-encoding.case.json
+bench/bridge-cases/background-attribute.case.json
 bench/bridge-cases/url-search-params.case.json
 bench/bridge-cases/web-locks.case.json
 bench/bridge-cases/webgl-native.case.json

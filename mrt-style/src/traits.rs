@@ -745,6 +745,13 @@ impl<'a> TElement for H<'a> {
                     _ => {}
                 }
             }
+            // Gecko: nsGenericHTMLElement::MapBackgroundInto. The URL was resolved when the attribute was
+            // set (background.rs); one that is not valid maps to nothing.
+            if a.ns == 0 && &**name == "background" && crate::background::maps_background(&self.t().dom, self.id) {
+                if let Some((_, Some(url))) = self.t().dom.background_urls.get(&self.id) {
+                    push_css(&format!("background-image:url(\"{}\")", url.replace('\\', "\\\\").replace('"', "\\\"")));
+                }
+            }
             if *name == local_name!("bgcolor") {
                 if let Some((r, g, b)) = color(value) {
                     use style::color::AbsoluteColor;
