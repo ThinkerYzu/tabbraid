@@ -16808,6 +16808,14 @@
   // the document's mode for the copy (task 32304): 2 quirks, else 0; limited quirks is not told
   // apart (compatMode reads CSS1Compat for it, as in Gecko)
   const mirrorMode = () => (document.compatMode === "BackCompat" ? 2 : 0);
+  // the document's language for the copy, "" for none (task 6ab882f4): from its response's
+  // Content-Language or a <meta>, neither of which the copy has. :lang() matches by it.
+  const mirrorLanguage = () => formStateOf(document, 3);
+  // a frame document's language when it changed, before the nodes that came with the change
+  function mirrorFrameLanguage(rec, ops) {
+    const language = mirrorLanguage();
+    if (language !== rec.l) { rec.l = language; ops.push(["flang", rec.i, language]); }
+  }
   const adoptedText = () => proxyCSS((document.adoptedStyleSheets || []).map(sh => arrayFrom(sh.cssRules, r => r.cssText).join("\n")).join("\n"), document.baseURI);
   // what changed since the last flush, sent to the bridge tab; at most every 100 ms unless `force`
   function mirrorFlush(force) {
@@ -16864,6 +16872,8 @@
       // the page's mode, with each snapshot: the viewer serves its copy in the same one
       const mode = mirrorMode();
       if (mirror.snapshot || mode !== mirror.mode) { mirror.mode = mode; ops.push(["mode", mode]); }
+      const language = mirrorLanguage();
+      if (mirror.snapshot || language !== mirror.language) { mirror.language = language; ops.push(["lang", language]); }
       const count = historyEntries().length;
       const state = jsonStringify([historyState.index, count, mirror.historyAck]);
       if (mirror.snapshot || state !== mirror.history) {
@@ -16924,7 +16934,7 @@
 
   // A frame runtime's flush (B201): its document as a frame document of the page's copy, ["rf",
   // frame id, spec] when the copy does not have it (a snapshot), else what changed in it (its base
-  // URL and adopted sheets as "fu" and "fadopted"); its own element scrolling, controls, images and
+  // URL, language and adopted sheets as "fu", "flang" and "fadopted"); its own element scrolling, controls, images and
   // media as the page's. Not sent: the page's URL, mode, history, root scroll and focus, which are
   // the page's (the frame's own root scroll and focus are not mirrored, GAPS B201).
   function mirrorFlushRemote(dirty) {
@@ -16938,8 +16948,9 @@
       const at = ops.push(null) - 1;
       ops[at] = ["rf", remoteFrame, global.__mrt.mirrorDocument(ops)];
     } else {
-      mirrorChanges(dirty, ops);
       const rec = mirror.sent.get(document);
+      mirrorFrameLanguage(rec, ops);
+      mirrorChanges(dirty, ops);
       const base = mirrorBase(), adopted = adoptedText();
       if (base !== rec.u) { rec.u = base; ops.push(["fu", rec.i, base]); }
       if (adopted !== rec.adopted) { rec.adopted = adopted; ops.push(["fadopted", rec.i, adopted]); }
@@ -18668,6 +18679,7 @@
       let rec = mirror.sent.get(doc);
       if (rec) {
         mirror.byId.set(rec.i, doc);
+        mirrorFrameLanguage(rec, ops);
         mirrorChildren(doc, rec, ops);
         const base = mirrorBase(), adopted = adoptedText();
         if (base !== rec.u) { rec.u = base; ops.push(["fu", rec.i, base]); }
@@ -18676,13 +18688,13 @@
       }
       const i = mirror.ids.get(doc) || mirror.next++;
       mirror.ids.set(doc, i);
-      rec = { i, k: "", u: mirrorBase(), adopted: adoptedText() };
+      rec = { i, k: "", u: mirrorBase(), l: mirrorLanguage(), adopted: adoptedText() };
       mirror.sent.set(doc, rec);
       mirror.windows.set(doc, global);
       mirror.byId.set(i, doc);
       const kids = arrayFrom(childNodes(doc)).filter(k => k.nodeType === 1 || k.nodeType === 8).map(k => mirrorSpec(k, ops));
       rec.k = kids.map(k => (typeof k === "number" ? k : k.i)).join(",");
-      return { i, u: rec.u, c: kids, adopted: rec.adopted, q: mirrorMode() };
+      return { i, u: rec.u, c: kids, adopted: rec.adopted, q: mirrorMode(), l: rec.l };
     },
     mirrorBase,
     // (HTTP viewer) an <img> of this window's document that the copy could not load (GAPS B229)

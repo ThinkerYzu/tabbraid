@@ -567,6 +567,20 @@ function resourceBase(head) {
   base.href = documentBase(head.ownerDocument);
   return base;
 }
+// The language of each document of the copy that was given one (task 6ab882f4): what :lang() matches
+// by where no lang attribute is around. Set by putting in a <meta>: the document keeps the language when
+// the element leaves, as Gecko reads it only then (Document::ProcessMETATag). A <meta> cannot take a
+// language away, but a list without a tag in it (",") is the same as none, for :lang() and for the style.
+const docLanguages = new WeakMap();
+function documentLanguage(doc, language) {
+  if ((docLanguages.get(doc) ?? "") === language) return;
+  docLanguages.set(doc, language);
+  const meta = doc.createElementNS(XHTML, "meta");
+  meta.httpEquiv = "content-language";
+  meta.content = language || ",";
+  (doc.documentElement || doc).append(meta);
+  meta.remove();
+}
 function adoptedStyle(doc, text) {
   let el = doc.getElementById("__mrt_adopted");
   if (!el && doc.head) { el = doc.createElement("style"); el.id = "__mrt_adopted"; doc.head.append(el); }
@@ -613,7 +627,7 @@ function frameDocument(el, spec) {
     holder.replaceChildren();
     docBases.set(holder, spec.u);
     nodes.set(spec.i, holder); ids.set(holder, spec.i);
-    state = {el, id: spec.i, doc: holder, url: spec.u, adopted: spec.adopted || "", q: spec.q === 2 ? 2 : 0};
+    state = {el, id: spec.i, doc: holder, url: spec.u, adopted: spec.adopted || "", q: spec.q === 2 ? 2 : 0, language: spec.l || ""};
     docStates.set(spec.i, state);
     holder.append(...spec.c.map(c => build(c, holder)));
   }
@@ -640,6 +654,7 @@ function moveFrameDocument(state, doc) {
   state.doc = doc;
   // (a document's replaceChildren() refuses a second root element before it removes the first)
   doc.replaceChildren();
+  documentLanguage(doc, state.language);
   doc.append(...moved);
   for (const {node, data} of customs.values()) if (node.ownerDocument === doc) defineCustom(doc.defaultView, node.localName, data);
   // (shadow roots built in the windowless holder, or in the frame's previous document, get their
@@ -959,6 +974,7 @@ function apply(batch) {
   const doc = frame.contentDocument, win = frame.contentWindow;
   const caret = batch.snapshot ? null : editableSelection(doc);
   for (const op of batch.ops) if (op[0] === "u") pageURL = op[1]; else if (op[0] === "base") pageBase = op[1];
+  for (const op of batch.ops) if (op[0] === "lang") documentLanguage(doc, op[1]);
   if (doc.head) resourceBase(doc.head);
   if (batch.snapshot) {
     historyState = null;
@@ -975,7 +991,7 @@ function apply(batch) {
     (restoring ? [restoring.x, restoring.y] : [win.scrollX, win.scrollY]) : null;
   for (const [kind, id, arg, fourth, fifth, sixth] of batch.ops) {
     if (kind === "u") { pageURL = id; continue; }
-    if (kind === "base") continue;
+    if (kind === "base" || kind === "lang") continue;
     if (kind === "history") {
       historyState = {index: id, count: arg};
       if (fourth === historyPending) historyPending = null;
@@ -1018,6 +1034,12 @@ function apply(batch) {
       if (!state) throw new Error("Unknown mirror document " + id);
       if (kind === "fu") { state.url = arg; docBases.set(state.doc, arg); if (state.doc.head) resourceBase(state.doc.head); }
       else { state.adopted = arg; adoptedStyle(state.doc, arg); }
+    } else if (kind === "flang") {
+      const state = docStates.get(id);
+      if (!state) throw new Error("Unknown mirror document " + id);
+      state.language = arg;
+      // (one that waits for its frame's document gets it there: moveFrameDocument)
+      if (!pendingFrames.has(state)) documentLanguage(state.doc, arg);
     } else if (kind === "a") {
       attrs(node, arg);
       if (node.localName === "canvas" && node.namespaceURI === XHTML && !gpu?.canvases.get(id)) c2d?.show(id, node);

@@ -1,0 +1,5 @@
+p { margin: 0; color: rgb(0, 0, 0); }
+p:lang(fr) { color: rgb(0, 0, 200); }
+p:lang(de) { color: rgb(200, 0, 0); }
+p:lang(es) { color: rgb(0, 120, 0); }
+p:lang(it) { color: rgb(120, 0, 120); }

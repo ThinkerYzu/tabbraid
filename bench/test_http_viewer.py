@@ -2132,6 +2132,13 @@ class Runtime(unittest.TestCase):
                 try: self.wfile.write(data)
                 except (BrokenPipeError, ConnectionResetError): pass
 
+            def end_headers(self):
+                # (task 6ab882f4) language.html's documents: the language their URL asks for
+                language = parse_qs(urlsplit(self.path).query).get("language") if "_language" in runtime._testMethodName else None
+                if language:
+                    self.send_header("Content-Language", language[0])
+                super().end_headers()
+
             def do_GET(self):
                 if "base_href" in runtime._testMethodName:
                     # (task c6e96) every request, with who asked
@@ -2605,6 +2612,10 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
             page = "modes-quirks.html"
         if self._testMethodName in ("test_modes_standards", "test_browser_modes_standards"):
             page = "modes-standards.html"
+        if self._testMethodName in ("test_language", "test_browser_language"):
+            self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+            threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+            page = f"language.html?language=fr&far={self.server2.server_port}"
         if self._testMethodName in ("test_image_resources", "test_browser_image_resources"):
             page = "image-corp.html"
         if self._testMethodName in ("test_style_resources", "test_browser_style_resources"):
@@ -2957,6 +2968,16 @@ onmessage = e => {{
 
     def test_modes_standards(self):
         self.assertEqual(self.modes({"child": "modes-quirks-child.html"}), ([0], {"child": 2}))
+
+    def test_language(self):
+        """The snapshot has each document's language (task 6ab882f4): the page's "lang" op, a frame spec's l."""
+        frames = {"child": "language-child.html?language=de", "meta": "language-meta.html", "plain": "language-child.html"}
+        loaded = lambda e: all(e.get(name, {}).get("f", {}).get("u", "").endswith("/" + file) for name, file in frames.items())
+        session, batches, elements = self.frame_snapshot(loaded)
+        self.assertTrue(loaded(elements), elements)
+        self.assertEqual([op[1] for op in batches[0]["ops"] if op[0] == "lang"], ["fr"])
+        self.assertEqual({name: elements[name]["f"]["l"] for name in frames}, {"child": "de", "meta": "fr", "plain": ""})
+        self.call("detach", {"session": session})
 
     def collect(self, session, ready, batches=None, limit=15):
         """The session's batches after `batches` (its earlier ones), polled until `ready(elements by
@@ -5993,6 +6014,74 @@ onmessage = e => {{
     def test_browser_modes_standards(self):
         reference = self.browser_modes("modes-standards.html", ["child"], ("modes-quirks.html", ["child"]))
         self.assertEqual([v[0] for v in reference["modes-standards.html"].values()], ["CSS1Compat", "BackCompat"])
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_language(self):
+        """:lang() matches in each document of the copy what it matches in the same document in Firefox
+        (task 6ab882f4), also after a <meta> comes, changes and leaves, after frames load other
+        documents, after a navigation to a page without a language, and after a new attach."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        colors = "return Object.fromEntries([...document.querySelectorAll('p[id]')].map(p => [p.id, getComputedStyle(p).color]));"
+        url = f"http://localhost:{self.server.server_port}/language.html?language=fr&far={self.server2.server_port}"
+        def into(viewer, *path):
+            browser.switch_to_frame()
+            for id in (["page"] if viewer else []) + list(path):
+                browser.switch_to_frame(browser.find_element("id", id))
+        def documents(viewer, frames):
+            values = {}
+            for path in [()] + [(f,) for f in frames]:
+                into(viewer, *path)
+                values["/".join(path)] = browser.execute_script(colors)
+            return values
+        def settled(viewer, frames, reached):
+            last = None
+            end = time.monotonic() + 15
+            while time.monotonic() < end:
+                try:
+                    last = documents(viewer, frames)
+                    if reached(last):
+                        break
+                except Exception as e:
+                    last = repr(e)
+                time.sleep(0.2)
+            return last
+        frames = ["child", "meta", "plain", "far"]
+        blue, red, green, purple, black = "rgb(0, 0, 200)", "rgb(200, 0, 0)", "rgb(0, 120, 0)", "rgb(120, 0, 120)", "rgb(0, 0, 0)"
+        page = {"first": blue, "own": red}
+        inserted, altered = {"inserted": green}, {"altered": green, "removed": green}
+        rest = {"meta": {"first": blue}, "far": {"first": purple}}
+        steps = [(None, frames, {"": page, "child": {"first": red}, "plain": {"first": black}, **rest}),
+                 ("insert", frames, {"": page | inserted, "child": {"first": red}, "plain": {"first": black}, **rest}),
+                 ("alter", frames, {"": page | inserted | altered, "child": {"first": red}, "plain": {"first": black}, **rest}),
+                 ("swap", frames, {"": page | inserted | altered, "child": {"first": black}, "plain": {"first": green}, **rest}),
+                 ("go", [], {"": {"first": black}})]
+        connected = lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")')
+        def attached():
+            browser.switch_to_frame()
+            browser.navigate(self.viewer_url)
+            self.until(connected)
+        try:
+            browser.set_context("content")
+            for viewer in (False, True):
+                attached() if viewer else browser.navigate(url)
+                for button, names, wanted in steps:
+                    with self.subTest(viewer=viewer, step=button):
+                        if button:
+                            if viewer:
+                                browser.switch_to_frame()
+                                self.until(connected)
+                            into(viewer)
+                            browser.find_element("id", button).click()
+                        self.assertEqual(settled(viewer, names, lambda v: v == wanted), wanted)
+            # a new copy of a page whose document has no language, in a new document of the viewer
+            attached()
+            self.assertEqual(settled(True, [], lambda v: v == steps[-1][2]), steps[-1][2])
+        finally:
+            firefox_exit.close(browser)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_shadow_adopted(self):

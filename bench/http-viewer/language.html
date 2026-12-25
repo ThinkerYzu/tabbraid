@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Document language</title><link rel="stylesheet" href="language.css"></head><body>
+<!-- The copy's documents have the language of the page's (task 6ab882f4, bench/test_http_viewer.py
+     test_*language): the page and #child from their Content-Language header (?language= makes the
+     test's server send it), #meta from its <meta>, #far in another runtime, #plain has none. -->
+<p id="first">page</p>
+<p id="own" lang="de">its own lang</p>
+<button id="insert">insert a meta</button> <button id="alter">alter and remove it</button> <button id="swap">swap frames</button>
+<p><a id="go" href="language-child.html">To a page without a language</a></p>
+<iframe id="child" src="language-child.html?language=de" width="200" height="60"></iframe>
+<iframe id="meta" src="language-meta.html" width="200" height="60"></iframe>
+<iframe id="plain" src="language-child.html" width="200" height="60"></iframe>
+<iframe id="far" width="200" height="60"></iframe>
+<script>
+const byId = id => document.getElementById(id);
+const far = new URLSearchParams(location.search).get("far");
+byId("far").src = `http://127.0.0.1:${far}/language-child.html?language=it,nl`;
+// (a class of its own: else Firefox gives the new <p> the style of #first, without matching it)
+const add = id => { const p = document.createElement("p"); p.id = p.className = id; p.textContent = id; document.body.append(p); };
+let meta;
+byId("insert").onclick = () => {
+  meta = document.createElement("meta");
+  meta.httpEquiv = "content-language"; meta.content = "es";
+  document.head.append(meta);
+  add("inserted");
+};
+byId("alter").onclick = () => { meta.content = "it"; add("altered"); meta.remove(); add("removed"); };
+// a frame whose document had a language gets one without, and the reverse
+byId("swap").onclick = () => { byId("child").src = "language-child.html?none"; byId("plain").src = "language-child.html?language=es"; };
+</script>
+</body></html>

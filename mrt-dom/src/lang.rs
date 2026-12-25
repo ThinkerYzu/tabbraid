@@ -134,6 +134,11 @@ impl Dom {
         })
     }
 
+    /// The content language of document `doc`, a language tag or a list of them with commas; "" for none.
+    pub fn content_language(&self, doc: NodeId) -> &str {
+        self.content_languages.get(&doc).map_or("", |list| list)
+    }
+
     /// Give document `doc` the language of its response's `Content-Language` header.
     ///
     /// Call it before or after the document is parsed: a `<meta>` in it comes first either way.
@@ -216,6 +221,7 @@ mod tests {
         let find = |dom: &Dom, tag: &str| (1..dom.nodes.len() as NodeId).find(|&n| dom.is_html_element(n, tag)).unwrap();
         let (body, b) = (find(&dom, "body"), find(&dom, "b"));
         dom.set_language_from_header(DOCUMENT, "fr");
+        assert_eq!((dom.content_language(DOCUMENT), dom.content_language(body)), ("pt, nl-CH", ""));
         assert!(dom.matches_lang(body, "pt") && dom.matches_lang(body, "*-CH") && !dom.matches_lang(body, "fr"));
         assert!(!dom.matches_lang(b, "pt"));
 

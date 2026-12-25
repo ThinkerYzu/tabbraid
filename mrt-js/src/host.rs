@@ -4486,6 +4486,17 @@ extern "C" fn mrt_dom_set_language_from_header(h: *mut c_void, doc: u32, value: 
     }
 }
 
+/// The content language of document `doc` (mrt_dom::Dom::content_language), "" for none.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_content_language(h: *mut c_void, doc: u32, out: *mut *const c_char, len: *mut usize) {
+    let h = unsafe { host(h) };
+    let language = h.dom.content_language(doc);
+    unsafe {
+        *out = language.as_ptr() as *const c_char;
+        *len = language.len();
+    }
+}
+
 /// An `XMLHttpRequest` response's document from its bytes (mrt_dom::Dom::load_response_document):
 /// HTML when `html`, else XML of type `ty`; 0 for an XML one that is not well-formed when
 /// `null_on_error`.
