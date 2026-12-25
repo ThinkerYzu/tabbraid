@@ -4803,6 +4803,9 @@ mod linux {
             let states = &sent["states"];
             assert!(states[0].is_null() && states[1].is_null() && states[3].is_null(), "{navigate}");
             assert_eq!((&states[2][2]["n"], &states[4]), (&json!(1), &json!(["o", 0, { "n": 4 }])), "{navigate}");
+            // (the offsets each entry was left at: none for the earlier document's; the second entry's is
+            // the image's, as the page was not at that entry after the restore)
+            assert_eq!(sent["scrolls"], json!([null, [0, 0], [0, 0], [0, 0], [0, 0]]), "{navigate}");
             let image: Value = read_image(&first);
             let history = &image["graph"]["history"];
             assert_eq!((&history["url"], &history["index"], &history["scrollRestoration"]),
