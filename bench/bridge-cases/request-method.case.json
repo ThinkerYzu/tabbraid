@@ -1,5 +1,5 @@
 {
-  "about": "a Request's method, URL and init, and the body a GET or HEAD cannot have (GAPS B513, B536), in the page and in a worker: methods kept, normalized and refused, no-cors, what a refusal leaves of the given Request, fetch",
+  "about": "a Request's method, URL and init, and the body a GET or HEAD cannot have (GAPS B513, B536), and init's other members (B587), in the page and in a worker: methods kept, normalized and refused, no-cors, what a refusal leaves of the given Request, fetch",
   "env": {
     "API_PROCESS": "all"
   }

@@ -356,13 +356,14 @@
     // a request made in the API process (mini_realsites.py API_PROCESS) needs whose it is: the
     // global's origin and its document's URL, the referrer (the tab's fetch takes both from its own
     // document and ignores them)
+    // (`requestReferrer`: the one a fetch's Request has instead, "" for none; the tab's fetch takes it too)
     // and the referrer policy its <meta name=referrer> set; a worker from the network has none of its
     // document's policies (`docless`: its own response would set them), a blob: or data: one inherits
     // (webgl: the images its textures load, GAPS B169; mediaResource: a media element's, loaded by
     // the HTTP viewer through the API process, GAPS B172)
     if (op === "fetch" || op === "image" || op === "webgl" || op === "mediaResource") {
       const meta = docMetaReferrer();
-      req = { ...req, origin: global.origin, referrer: referrerURL(), ...(meta ? { metaReferrer: meta } : {}),
+      req = { ...req, origin: global.origin, referrer: args.requestReferrer ?? referrerURL(), ...(meta ? { metaReferrer: meta } : {}),
         ...(isWorker && !/^(blob|data):/i.test(referrerURL()) ? { docless: true } : {}) };
     }
     // as do a WebSocket (its origin, whether it is a secure context: the mixed-content check, and
@@ -1846,21 +1847,92 @@
     if (["CONNECT", "TRACE", "TRACK"].includes(upper)) throw refusal("SecurityError");
     return ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper) ? upper : method;
   }
-  // The method a Request gets for init's `method`, or a TypeError in `member`'s name
-  function requestMethod(value, member) {
-    const method = byteString(value, `${member}: Cannot convert 'method' member of RequestInit`);
+  // The method a Request gets for init's `method`, a ByteString, or a TypeError in `member`'s name
+  function requestMethod(method, member) {
     // (the message takes the bytes as UTF-8)
     return validMethod(method, () => invalidMethod(member, utf8OfByteString(upToNul(method))));
   }
+  // `spec` parsed against the document's base URL, or the worker's (ParseURL in Request.cpp); throws
+  // where it does not parse. A relative one ends at a NUL (nsStandardURL::Resolve takes a C string).
+  const parseRequestSpec = spec =>
+    parseURL(encodeSpec(SCHEME.test(spec) ? spec : upToNul(spec), requestBaseURL(), () => "UTF-8"), requestBaseURL());
   // The URL of a request for `input` (GetRequestURL in Request.cpp): one with credentials is refused,
   // and an empty fragment is dropped
   function requestURL(input, member) {
     const refusal = reason => new TypeError(`${member}: ${upToNul(input)} is ${reason}.`);
     let url;
-    try { url = parseURL(encodeSpec(input, requestBaseURL(), () => "UTF-8"), requestBaseURL()); }
+    try { url = parseRequestSpec(input); }
     catch (e) { throw refusal("not a valid URL"); }
     if (url.username || url.password) throw refusal("an url with embedded credentials");
     return url.hash ? url.href : url.href.replace(/#$/, "");
+  }
+  // The referrer of a request that leaves it to the browser: the document's URL, or the worker's
+  const CLIENT_REFERRER = "about:client";
+  // The referrer a request gets for init's `referrer`: "" for none, and the client's for a URL that is
+  // not of this global's origin
+  function requestReferrer(spec, member) {
+    if (spec === "") return "";
+    let url;
+    try { url = parseRequestSpec(spec); }
+    catch (e) { throw new TypeError(`${member}: Invalid referrer URL ${upToNul(spec)}.`); }
+    return url.origin !== "null" && url.origin === global.origin ? url.href : CLIENT_REFERRER;
+  }
+  // RequestInit's enumerations: each one's name and values
+  const REQUEST_ENUMS = {
+    __proto__: null,
+    cache: ["RequestCache", ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"]],
+    credentials: ["RequestCredentials", ["omit", "same-origin", "include"]],
+    duplex: ["RequestDuplex", ["half"]],
+    mode: ["RequestMode", ["same-origin", "no-cors", "cors", "navigate"]],
+    priority: ["RequestPriority", ["high", "low", "auto"]],
+    redirect: ["RequestRedirect", ["follow", "error", "manual"]],
+    referrerPolicy: ["ReferrerPolicy", ["", "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "unsafe-url",
+      "same-origin", "strict-origin", "strict-origin-when-cross-origin"]],
+  };
+  // The members of the page's `init` as Web IDL converts a RequestInit: each read once, in the
+  // alphabetical order of the reads below. A member that is not there is undefined; `any` tells
+  // whether one is.
+  function requestInit(init, member) {
+    let any = false;
+    const read = (name, convert) => {
+      const value = init[name];
+      if (value === undefined) return undefined;
+      any = true;
+      return convert(value);
+    };
+    const enumeration = name => read(name, value => {
+      const text = `${value}`, [type, values] = REQUEST_ENUMS[name];
+      if (!values.includes(text))
+        throw new TypeError(`${member}: '${upToNul(text.toWellFormed())}' (value of '${name}' member of RequestInit) is not a valid value for enumeration ${type}.`);
+      return text;
+    });
+    const isObject = value => value !== null && (typeof value === "object" || typeof value === "function");
+    return {
+      body: read("body", value => (value === null ? null : bodyInit(bufferChecks(value, `${member}: 'body' member of RequestInit`)))),
+      cache: enumeration("cache"),
+      credentials: enumeration("credentials"),
+      duplex: enumeration("duplex"),
+      headers: read("headers", value => {
+        if (!isObject(value))
+          throw new TypeError(`${member}: 'headers' member of RequestInit could not be converted to any of: sequence<sequence<ByteString>>, record<ByteString, ByteString>.`);
+        return new Headers(value);
+      }),
+      integrity: read("integrity", value => `${value}`),
+      keepalive: read("keepalive", value => !!value),
+      method: read("method", value => byteString(value, `${member}: Cannot convert 'method' member of RequestInit`)),
+      mode: enumeration("mode"),
+      priority: enumeration("priority"),
+      redirect: enumeration("redirect"),
+      referrer: read("referrer", value => `${value}`.toWellFormed()),
+      referrerPolicy: enumeration("referrerPolicy"),
+      // (only checked: a request does not follow it yet, GAPS B108)
+      signal: read("signal", value => {
+        if (value !== null && !isObject(value)) throw new TypeError(`${member}: 'signal' member of RequestInit is not an object.`);
+        if (value !== null && !isAbortSignal(value)) throw new TypeError(`${member}: 'signal' member of RequestInit does not implement interface AbortSignal.`);
+        return value;
+      }),
+      any,
+    };
   }
   // The internal request that `new Request(input, init)` or `fetch(input, init)` makes, with the checks
   // of Gecko's Request::Constructor in its order. `member` names the caller in the errors. A given
@@ -1872,19 +1944,24 @@
     if (!inputReq) input = `${input}`.toWellFormed();
     if (init === null) init = {};
     if (typeof init !== "object" && typeof init !== "function") throw new TypeError(`${member}: Argument 2 can't be converted to a dictionary.`);
-    const from = (k, d) => (init[k] !== undefined ? init[k] : inputReq ? inputReq[k] : d);
+    const given = requestInit(init, member);
+    const from = (k, d) => given[k] ?? (inputReq ? inputReq[k] : d);
     // init's body, or else (also for null) the input Request's, which this one then takes
-    const initBody = init.body == null ? null : bodyInit(bufferChecks(init.body, `${member}: 'body' member of RequestInit`));
+    const initBody = given.body ?? null;
     const taken = initBody === null ? inputReq : null;
     if (taken && taken.bodyUsed) throw bodyConsumed(member);
     const url = inputReq ? inputReq.url : requestURL(input, member);
     const mode = from("mode", "cors"), cache = from("cache", "default");
-    // (MSG_ONLY_IF_CACHED_WITHOUT_SAME_ORIGIN)
-    if (cache === "only-if-cached" && mode !== "same-origin")
+    if (mode === "navigate") throw new TypeError(`${member}: Invalid request mode navigate.`);
+    // Any member of init takes a given Request's referrer and policy away
+    const referrer = given.referrer !== undefined ? requestReferrer(given.referrer, member) : inputReq && !given.any ? inputReq.referrer : CLIENT_REFERRER;
+    const referrerPolicy = given.referrerPolicy ?? (inputReq && !given.any ? inputReq.referrerPolicy : "");
+    // (MSG_ONLY_IF_CACHED_WITHOUT_SAME_ORIGIN; not for the cache mode of a given Request)
+    if (given.cache === "only-if-cached" && mode !== "same-origin")
       throw new TypeError(`${member}: Request mode '${mode}' was used, but request cache mode 'only-if-cached' can only be used with request mode 'same-origin'.`);
-    const given = init.method, method = given !== undefined ? requestMethod(given, member) : inputReq ? inputReq.method : "GET";
+    const method = given.method !== undefined ? requestMethod(given.method, member) : inputReq ? inputReq.method : "GET";
     if (mode === "no-cors" && !["GET", "HEAD", "POST"].includes(method)) throw invalidMethod(member, method);
-    const headers = new Headers(init.headers || (inputReq ? inputReq.headers : undefined));
+    const headers = given.headers ?? new Headers(inputReq ? inputReq.headers : undefined);
     let body = taken ? taken.body : initBody;
     if (body !== null && (method === "GET" || method === "HEAD")) throw new TypeError(`${member}: HEAD or GET Request cannot have a body.`);
     const form = formDataBody(body);
@@ -1904,8 +1981,10 @@
       credentials: from("credentials", "same-origin"),
       mode, cache,
       redirect: from("redirect", "follow"),
-      referrerPolicy: from("referrerPolicy", ""),
-      keepalive: !!from("keepalive", false),
+      referrer, referrerPolicy,
+      integrity: from("integrity", ""),
+      // (InternalRequest::GetRequestConstructorCopy leaves a given Request's keepalive out)
+      keepalive: given.keepalive ?? false,
     };
     // a blob: URL's revoked flag, taken when it is parsed (BlobURLProtocolHandler::CreateNewURI)
     if (isBlobURL(url)) request.blobLive = inputReq ? inputReq.blobLive : __mrtBlobURL(3, url);
@@ -1938,7 +2017,11 @@
     get mode() { return this.#request.mode; }
     get cache() { return this.#request.cache; }
     get redirect() { return this.#request.redirect; }
+    get destination() { this.#request; return ""; }
+    get referrer() { return this.#request.referrer; }
     get referrerPolicy() { return this.#request.referrerPolicy; }
+    get integrity() { return this.#request.integrity; }
+    get duplex() { this.#request; return "half"; }
     get keepalive() { return this.#request.keepalive; }
     get bodyUsed() { return this.#request.bodyUsed; }
     clone() {
@@ -1948,6 +2031,7 @@
       // the constructor took the body; a clone leaves it
       request.body = body;
       request.bodyUsed = false;
+      copy.#request.keepalive = request.keepalive;
       return copy;
     }
     // the body mixin, over the body the request was made with
@@ -2075,7 +2159,8 @@
         }));
       }
       const r = forward(req.url, req.method, req.headers, req.body, req.credentials,
-        { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive });
+        { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive,
+          ...(req.referrer === CLIENT_REFERRER ? {} : { requestReferrer: req.referrer }) });
       if (r.pending && !r.job) return new Promise(() => {});
       if (isFrameWindow) return new Promise((resolve, reject) => {
         // (a navigation of the frame ends it: FetchDriver's OnStopRequest, B562)
@@ -2098,7 +2183,8 @@
   define(global, "Headers", Headers);
   define(global, "Response", Response);
   define(global, "Request", Request);
-  define(global, "fetch", fetch);
+  // (enumerable, as every operation of an interface is)
+  defineOwn(global, "fetch", { __proto__: null, value: fetch, writable: true, configurable: true, enumerable: true });
 
   // ---- Cache Storage (GAPS B418, task 33941; Gecko's dom/cache) ----
   //
