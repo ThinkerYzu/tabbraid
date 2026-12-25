@@ -2607,6 +2607,11 @@ class Injected(Actions):
         pushState or replaceState got (GAPS B580)."""
         self.assertEqual(self.restored_log("controls-restore-state-changed.html"), firefox_log("controls-restore-state-changed"))
 
+    def test_undefined_history_state(self):
+        """A state of undefined stays undefined, not null, in history.state and popstate, at once and after a
+        Back or a reload (GAPS B583)."""
+        self.assertEqual(self.restored_log("controls-restore-state-undefined.html"), firefox_log("controls-restore-state-undefined"))
+
     def test_referrer_restored(self):
         """The page has the document.referrer it had after a Back or a reload, also at a URL that pushState or
         replaceState gave, and at one URL reached from two pages (task 3e8c323c)."""

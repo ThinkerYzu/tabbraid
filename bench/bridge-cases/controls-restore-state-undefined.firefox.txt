@@ -1,0 +1,31 @@
+load, at first null : history.state null
+-- at once
+never set: history.state null
+replaceState(undefined): history.state undefined
+replaceState(null): history.state null
+pushState(undefined): history.state undefined
+pushState(null): history.state null
+pushState({a: undefined}): true undefined
+a new event: null null
+popstate undefined ?undefined: history.state undefined
+-- Back to undefined
+popstate null ?null: history.state null
+-- Forward to null
+popstate undefined ?undefined: history.state undefined
+-- Back to undefined again
+load, at first undefined ?undefined: history.state undefined
+-- reload
+popstate null ?null: history.state null
+-- Forward to null after the reload
+popstate undefined ?undefined: history.state undefined
+-- Back to undefined after the reload
+load, at first undefined ?undefined: history.state undefined
+-- away and Back
+popstate null ?undefined#f: history.state null
+after a fragment: history.state null
+popstate undefined ?undefined: history.state undefined
+-- Back to before the fragment
+load, at first undefined ?undefined: history.state undefined
+-- undefined set in pagehide, away and Back
+frame: history.state undefined
+frame after its reload: history.state undefined

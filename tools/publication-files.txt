@@ -1872,6 +1872,8 @@ bench/bridge-cases/file-input-files.case.json
 bench/http-viewer/choose-files.html
 bench/bridge-cases/controls-restore-state-changed.html
 bench/bridge-cases/controls-restore-state-changed.firefox.txt
+bench/bridge-cases/controls-restore-state-undefined.html
+bench/bridge-cases/controls-restore-state-undefined.firefox.txt
 bench/bridge-cases/highlight-api.html
 bench/bridge-cases/highlight-api.case.json
 bench/bridge-cases/view-transition-api.html

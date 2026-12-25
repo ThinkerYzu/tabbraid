@@ -239,6 +239,25 @@ onpopstate = e => { console.log("TICK popped " + e.state.n + " " + location.sear
         left = restored.left[0]["history"]
         self.assertEqual((left["index"], left["own"], left["states"]), (0, history["own"], history["states"]))
 
+    def test_page_with_an_undefined_history_state(self):
+        """(task 2c1db8c4) A page whose history.state is undefined, not null: so it is after a restore, for
+        the current entry, whose state was read before the save, and for the one before it."""
+        (self.root / "page.html").write_text("""<!doctype html><script>
+history.replaceState(undefined, ""); history.pushState(undefined, "", "?two");
+let n = 0; const tick = () => { console.log("TICK " + n++ + " " + history.state); if (n === 45) history.back(); setTimeout(tick, 20); };
+onload = () => setTimeout(tick, 20);
+onpopstate = e => console.log("TICK popped " + e.state + " " + location.search);
+</script>""")
+        image = self.root / "page.ckpt"
+        with unittest.mock.patch.dict(globals(), ENV=dict(ENV, httpViewer=True)):
+            source = Runtime(self.args(), stop_after(40, save=30, path=image)).run()
+            self.assertEqual(source.code, 0, source.stderr[-2000:])
+            self.assertNotIn("error", source.saved[0], source.saved[0])
+            restored = Runtime(self.args() + ["--restore", str(image)], stop_after(60)).run()
+        self.assertEqual(restored.code, 0, restored.stderr[-2000:])
+        self.assertIn("popped undefined ", restored.ticks())
+        self.assertEqual({t.split(" ", 1)[1].strip() for t in restored.ticks()}, {"undefined"})
+
     def test_page_with_a_forms_answer(self):
         """(task b2333) A page gone back to, whose frame shows the kept answer to a form: saved and
         restored, the frame still names that answer when the page is left."""

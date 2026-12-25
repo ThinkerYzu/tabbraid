@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controls-restore-state-undefined</title>
+<!-- B583 (task 2c1db8c4): a state of undefined given to pushState or replaceState, beside one of null and
+     none at all: history.state at once, popstate's state, and both after a reload and a Back. The steps and
+     the driver are those of controls-restore-state.html.in. -->
+<script>
+// (no back-forward cache: every return to another document loads it)
+addEventListener("unload", () => {});
+const lines = JSON.parse(sessionStorage.getItem("lines") || "[]"), atStart = history.state;
+const log = s => { lines.push(s); sessionStorage.setItem("lines", JSON.stringify(lines)); };
+const now = () => `history.state ${history.state}`;
+const steps = [
+  ["at once", () => {
+    log(`never set: ${now()}`);
+    history.replaceState(undefined, "");
+    log(`replaceState(undefined): ${now()}`);
+    history.replaceState(null, "");
+    log(`replaceState(null): ${now()}`);
+    history.pushState(undefined, "", "?undefined");
+    log(`pushState(undefined): ${now()}`);
+    history.pushState(null, "", "?null");
+    log(`pushState(null): ${now()}`);
+    history.pushState({ a: undefined }, "", "?inside");
+    log(`pushState({a: undefined}): ${"a" in history.state} ${history.state.a}`);
+    log(`a new event: ${new PopStateEvent("popstate", { state: undefined }).state} ${new PopStateEvent("popstate").state}`);
+    history.go(-2);
+  }],
+  ["Back to undefined", () => history.forward()],
+  ["Forward to null", () => history.back()],
+  ["Back to undefined again", () => location.reload()],
+  ["reload", () => history.forward()],
+  ["Forward to null after the reload", () => history.back()],
+  ["Back to undefined after the reload", () => { location.href = "controls-restore-away.html"; }],
+  ["away and Back", () => { location.hash = "f"; log(`after a fragment: ${now()}`); setTimeout(() => history.back(), 50); }],
+  ["Back to before the fragment", () => {
+    leaving = true;
+    history.replaceState("a text", "");
+    location.href = "controls-restore-away.html";
+  }],
+  ["undefined set in pagehide, away and Back", () => {
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    frame.onload = () => {
+      frame.onload = () => { log(`frame after its reload: history.state ${frame.contentWindow.history.state}`); next(); };
+      const inner = frame.contentWindow;
+      inner.history.replaceState(undefined, "");
+      log(`frame: history.state ${inner.history.state}`);
+      inner.location.reload();
+    };
+    frame.src = "controls-restore-state-undefined.html?frame";
+  }],
+];
+let leaving = false;
+const next = () => {
+  const step = Number(sessionStorage.getItem("step") || 0);
+  if (step === steps.length) { window.__log = lines; return; }
+  sessionStorage.setItem("step", step + 1);
+  log(`-- ${steps[step][0]}`);
+  steps[step][1]();
+};
+const arrived = what => { log(`${what} ${location.search}${location.hash}: ${now()}`); if (!location.hash) setTimeout(next, 50); };
+// (the frame is this page too, and does nothing by itself)
+if (parent === window) {
+  addEventListener("pagehide", () => { if (leaving) history.replaceState(undefined, ""); });
+  addEventListener("popstate", e => arrived(`popstate ${e.state}`));
+  addEventListener("load", () => arrived(`load, at first ${atStart}`));
+}
+</script>
+<body>

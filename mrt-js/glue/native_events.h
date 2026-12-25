@@ -1565,8 +1565,8 @@ static const EventMember kCloseEventMembers[] = {EV_FIELD("wasClean", D_FALSE), 
                                                  EV_END};
 static const EventMember kErrorEventMembers[] = {EV_FIELD("message", D_EMPTY), EV_FIELD("filename", D_EMPTY), EV_FIELD("lineno", D_ZERO),
                                                  EV_FIELD("colno", D_ZERO), EV_FIELD("error", D_UNDEF), EV_END};
+static const EventMember kPopStateEventMembers[] = {EV_FIELD("state", D_NULL), EV_END};
 // (the defaults the JS glue gave: 0 for a member it had no default for)
-static const EventMember kPopStateEventMembers[] = {EV_FIELD("state", D_ZERO), EV_END};
 static const EventMember kStorageEventMembers[] = {EV_FIELD("key", D_NULL), EV_FIELD("oldValue", D_NULL), EV_FIELD("newValue", D_NULL),
                                                    EV_FIELD("url", D_EMPTY), EV_FIELD("storageArea", D_NULL), EV_END};
 static const EventMember kProgressEventMembers[] = {EV_FIELD("loaded", D_ZERO), EV_FIELD("total", D_ZERO),

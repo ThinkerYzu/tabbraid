@@ -11179,12 +11179,22 @@
     delete given.scrolls;
     return historyState.entries;
   };
-  const cloneState = state => (state === undefined || state === null ? null : bridgeEncode(encodeMessage(state, [], "local").d));
+  // The text for an entry of a state the page gave. undefined has one too, and stays undefined (GAPS B583).
+  const cloneState = state => (state === null ? null : bridgeEncode(encodeMessage(state, [], "local").d));
   // The current entry's state as the page sees it, made now if it was not since the entry became current.
   const currentState = () => {
     const { state } = historyEntries()[historyState.index];
     historyState.made ??= { state: state === null ? null : CODEC.decode(jsonParse(state), global, cloneMakers) };
     return historyState.made.state;
+  };
+  // Fire popstate at this window with `state`, the current entry's state as the page sees it.
+  //
+  // The state is set after the event is made: in the dictionary undefined would mean the default,
+  // null (GAPS B583). The window's PopStateEvent is not used, as a page may have replaced it.
+  const firePopState = state => {
+    const event = events.create("PopStateEvent", "popstate", null);
+    events.setFields(event, { state });
+    global.dispatchEvent(trustEvent(event));
   };
   // Whether pushState and replaceState may give the document the URL `url` (Document::CanRewriteURL).
   //
@@ -11238,7 +11248,7 @@
         historyState.made = null;
         documentBase(); // resolve a <base href> not read yet, before the URL moves
         setPageURL(parseURL(entries[to].url));
-        global.dispatchEvent(trustEvent(new PopStateEvent("popstate", { state: currentState() })));
+        firePopState(currentState());
         if (historyState.scrollRestoration === "auto") {
           if (entries[to].scroll) pageScrollTo(...entries[to].scroll);
           else scrollToFragment(pageURL);
@@ -11764,8 +11774,7 @@
     if (old.hash !== url.hash) {
       global.__mrt.queueTask(eventTask(global, "hashchange", { oldURL: old.href, newURL: url.href }, "HashChangeEvent"));
     }
-    // (not made with the window's PopStateEvent, which a page may have replaced: it would throw here)
-    global.dispatchEvent(trustEvent(events.create("PopStateEvent", "popstate", { state: null })));
+    firePopState(null);
   }
   // The page's sessionStorage, as the driver keeps it for the tab's next document: [[key, value]...]
   const sessionItems = () => __mrtSessionStorage(pageURL.origin, "names").map(k => [k, __mrtSessionStorage(pageURL.origin, "getItem", k)]);
