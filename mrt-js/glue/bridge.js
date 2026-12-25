@@ -2765,7 +2765,7 @@
       }
     } catch (e) { return undefined; }
   };
-  // The modules that inserted module scripts and module workers wait for (loadModuleGraph): "<type> <url>" ->
+  // The modules that inserted module scripts, import()s and module workers wait for (loadModuleGraph): "<type> <url>" ->
   // { id, r, error, taken, waiting }: its job, then the answer or the error; `taken` when a load
   // that cannot wait for the job's polls took the job; what to call once it has ended.
   const moduleLoads = new Map();
@@ -2802,14 +2802,14 @@
     if (!global.__mrt.mimeTypeMatches(type, moduleType)) return null;
     return { url: r.url || url, text: r.body };
   };
-  // Loads the graph of a module script beside the page's other work (B553), as Gecko's module loader
+  // Loads the graph of a module script or import() beside the page's other work (B553), as Gecko's module loader
   // does: every module is fetched as a live job and put in the C++ layer's module map, so that running
   // the script afterwards fetches nothing. False when the graph needed no waiting; otherwise true, and
   // `done` is called in the task that saw the last answer.
   //
-  // `url`: the script's, or an inline script's base URL with its `text`. A module that does not load
-  // is a failed entry in the map; the script's run finds it and reports the failure.
-  function loadModuleGraph(url, text, done) {
+  // `url`: the script's, or an inline script's base URL with its `text`; `type`: the module's. A module
+  // that does not load is a failed entry in the map; the script's run finds it and reports the failure.
+  function loadModuleGraph(url, text, done, type = "javascript") {
     const asked = new Set();
     let waiting = 0;
     const need = (url, type) => {
@@ -2836,7 +2836,7 @@
       });
     };
     const needAll = imports => { for (const [url, type] of imports) need(url, type); };
-    if (text === null) need(url, "javascript");
+    if (text === null) need(url, type);
     else needAll(__mrtModuleImports(url, "javascript", text, true));
     return waiting > 0;
   }
@@ -2848,6 +2848,27 @@
     pollJob("fetch", id, {}, () => load.taken, r => { load.r = r; ended(); }, e => { load.error = e; ended(); });
     return load;
   }
+  // An import() (B555): with live jobs its graph loads first, and then `task`(closure) settles its
+  // promise. Imports settle as their graphs finish, as in Firefox; those of one module share its jobs
+  // and settle in the order they were made.
+  //
+  // The document's load event waits for the graph (Gecko's channels are in its load group), not for
+  // the module's run: Firefox fires load first, so an import() that the module's code makes then
+  // delays it no more. After the load, `task` runs in the task that saw the last answer.
+  global.__mrt.startImport = (url, moduleType, task, closure) => {
+    const loading = !isWorker && !loadFired;
+    let unblock = null;
+    if (env.fetchAsync && loadModuleGraph(url, null, () => {
+      if (!loading) { task(closure); return; }
+      unblock();
+      // (queued a task later: other imports that end with this answer unblock the load first)
+      global.__mrt.queueTask(() => global.__mrt.queueTask(task, closure));
+    }, moduleType)) {
+      if (loading) unblock = blockOnload("import " + url);
+      return;
+    }
+    global.__mrt.queueTask(task, closure);
+  };
   // (a module script, and an import() of a classic one, resolve against the document's base URL: its
   // <base href>, B440; an srcdoc frame's is its parent's, B383)
   global.__mrt.baseURL = () => documentBase();

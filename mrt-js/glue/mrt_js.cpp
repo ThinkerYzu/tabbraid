@@ -7701,9 +7701,9 @@ static const JSFunctionSpec kConsoleFns[] = {
 // StartFetchingModuleDependencies: LoadRequestedModules (its callback form, which Gecko uses for
 // chrome modules and workers) queues the static imports HostLoadImportedModule is asked for, and
 // they are fetched and compiled depth first, the imports of each module fetched together
-// (LoadImportGroup) as Gecko's run in parallel. A dynamic import() still
-// completes in a later task, as Gecko's does from the network: the fetch, the graph and
-// FinishLoadingImportedModule run as a 0 ms task (__mrt.queueTask). The script element's side
+// (LoadImportGroup) as Gecko's run in parallel. A dynamic import() completes in a later task, as
+// Gecko's does from the network: DynamicImportTask, which __mrt.startImport queues. In the HTTP viewer
+// that hook first loads the graph beside the page's other work (bridge.js). The script element's side
 // (when a module script runs, its load and error events) is in prelude.js; fetching and URL parsing
 // are __mrt.fetchModule and __mrt.resolveURL there, the bridge's versions in bridge.js.
 // No import maps, no module preloading, no SRI; JavaScript and JSON modules only.
@@ -8070,7 +8070,8 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
   }
 
   if (isDynamicImport) {
-    // the rest of the load is a task of its own (Gecko's fetch completes from the network)
+    // the rest of the load is a task of its own (Gecko's fetch completes from the network), which
+    // __mrt.startImport(url, type, task, closure) queues or runs once the graph's modules are fetched
     // (no referrer: it only records the module on an importing module, which the module map does
     // here too; the shell's loader passes none either)
     JS::RootedObject closure(cx, JS_NewPlainObject(cx));
@@ -8082,11 +8083,15 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
     }
     JSFunction* fun = JS_NewFunction(cx, DynamicImportTask, 1, 0, "DynamicImportTask");
     if (!fun) return false;
-    JS::RootedValueArray<2> args(cx);
-    args[0].setObject(*JS_GetFunctionObject(fun));
-    args[1].setObject(*closure);
+    JS::RootedValueArray<4> args(cx);
+    args[0].set(urlValue);
+    args[2].setObject(*JS_GetFunctionObject(fun));
+    args[3].setObject(*closure);
+    JSString* type = JS_NewStringCopyZ(cx, moduleType == JS::ModuleType::JSON ? "json" : "javascript");
+    if (!type) return false;
+    args[1].setString(type);
     JS::RootedValue rval(cx);
-    if (!CallMrtHook(cx, "queueTask", args, &rval)) {
+    if (!CallMrtHook(cx, "startImport", args, &rval)) {
       JS_ReportErrorNumberASCII(cx, js::GetErrorMessage, nullptr, JSMSG_DYNAMIC_IMPORT_FAILED, url.c_str());
       return false;
     }

@@ -1213,6 +1213,128 @@ class Headless(Service):
                 self.assertEqual(await self.value_of(client, rid, doc, "() => loads.slice(-2)"), ["kept", "page"])
         self.run_async(flow())
 
+    IMPORTS = {
+        # (a graph of two levels, one module of it shared with the next import)
+        "top": "import {b} from '/s/b.js'; import '/s/shared.js'; log.push('top runs'); export const v = 'top ' + b;",
+        "b": "import {c} from './c.js'; export const b = 'b' + c;",
+        "c": "export const c = 'c';",
+        "shared": "log.push('shared runs'); export const v = 'shared';",
+        "gone": "import '/s/missing.js'; log.push('never');",
+        "bad": "import '/s/syntax.js'; log.push('never');",
+        "syntax": "let let = 1;",
+        "throws": "throw new Error('thrown');",
+        "quick": "export const v = 'quick';",
+        "chain": "export const v = (await import('/s/last.js')).v + ' of chain';",
+        "last": "export const v = 'last';",
+        "worker": "import('/s/c.js').then(m => postMessage('worker ' + m.c)); setTimeout(() => postMessage('worker timer'), 100);",
+    }
+    IMPORT_PAGE = """<!doctype html><title>slow imports</title><script>
+        const log = [];
+        onload = () => log.push('load');
+        setTimeout(() => log.push('timer'), 100);
+        const opened = indexedDB.open('probe', 1);
+        opened.onupgradeneeded = () => opened.result.createObjectStore('s');
+        opened.onsuccess = () => { opened.result.transaction('s').objectStore('s').get('x').onsuccess = () => log.push('idb'); };
+        const told = (name, promise) => promise.then(m => log.push(name + ': ' + m), e => log.push(name + ' failed: ' + e.name));
+        told('top', import('/s/top.js').then(m => m.v));
+        told('top again', import('/s/top.js').then(m => m.v));
+        told('json', import('/s/data.json', {with: {type: 'json'}}).then(m => m.default.v));
+        told('missing', import('/s/missing.js'));
+        told('quick', import('/s/quick.js').then(m => m.v));
+        told('data', import('data:text/javascript,export const v = 1').then(m => m.v));
+        const blob = URL.createObjectURL(new Blob(['export const v = 2'], {type: 'text/javascript'}));
+        told('blob', import(blob).then(m => m.v));
+        new Worker('/s/worker.js').onmessage = e => log.push(e.data);
+        // (made later: with those above they would take all 6 connections to the host)
+        const more = () => {
+          told('shared', import('/s/shared.js').then(m => m.v));
+          told('gone', import('/s/gone.js'));
+          told('bad', import('/s/bad.js'));
+          told('throws', import('/s/throws.js'));
+          told('chain', import('/s/chain.js').then(m => m.v));
+        };
+        </script>"""
+
+    def test_slow_imports_do_not_hold_the_page(self):
+        """B555: while the modules of import() calls are fetched, the page and its workers run their timers,
+        IndexedDB and other imports; then each import settles, each module fetched and run once"""
+        held = threading.Event()
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.removeprefix("/s/").partition(".")[0]
+                kind, text = "text/javascript", self.server.scripts.get(name)
+                if self.path == "/page":
+                    kind, text = "text/html", self.server.page
+                elif self.path == "/s/data.json":
+                    kind, text = "application/json", '{"v": "json"}'
+                if self.path != "/page":
+                    asked.append(self.path)
+                    if name not in ("quick", "worker"):
+                        held.wait(20)
+                try:
+                    self.send_response(404 if text is None else 200)
+                    self.send_header("Content-Type", kind)
+                    self.send_header("Content-Length", str(len(text or "")))
+                    self.end_headers()
+                    self.wfile.write((text or "").encode())
+                except OSError:
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        site.scripts, site.page = self.IMPORTS, self.IMPORT_PAGE
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.addCleanup(held.set)
+        self.start(f"http://a.localhost:{site.server_port}/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+
+                async def until(script, want):
+                    end = time.monotonic() + 20
+                    while True:
+                        value = await self.value_of(client, rid, doc, script)
+                        if value == want or time.monotonic() > end:
+                            self.assertEqual(value, want)
+                            return
+                        await asyncio.sleep(0.1)
+
+                early = sorted(["idb", "timer", "quick: quick", "data: 1", "blob: 2", "worker timer"])
+                await until("() => log.slice().sort()", early)
+                # (longer than the 5 s after which the page's own waits give up)
+                await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
+                    window.beat = setInterval(() => { gap = Math.max(gap, Date.now() - last); last = Date.now(); }, 50); }""")
+                await asyncio.sleep(6)
+                self.assertLess(await self.value_of(client, rid, doc, "() => { clearInterval(beat); return gap; }"), 1000)
+                self.assertEqual(await self.value_of(client, rid, doc, "() => log.slice().sort()"), early)
+                held.set()
+                first = early + ["load", "shared runs", "top runs", "top: top bc", "top again: top bc", "json: json",
+                                 "missing failed: TypeError", "worker c"]
+                await until("() => log.slice().sort()", sorted(first))
+                # as Firefox: the load event once the last graph has arrived, then that graph's run
+                order = await self.value_of(client, rid, doc, "() => log.filter(e => /^(load|top|shared)/.test(e))")
+                self.assertEqual(order, ["load", "shared runs", "top runs", "top: top bc", "top again: top bc"])
+                await self.value_of(client, rid, doc, "() => more()")
+                await until("() => log.slice().sort()", sorted(first + [
+                    "shared: shared", "gone failed: TypeError", "bad failed: SyntaxError", "throws failed: Error",
+                    "chain: last of chain"]))
+                # an import() after the load, of a module that is there
+                await self.value_of(client, rid, doc, "() => { told('later', import('/s/top.js').then(m => m.v)); }")
+                await until("() => log.at(-1)", "later: top bc")
+        self.run_async(flow())
+        # (c.js: for the page and for the worker)
+        for name, count in {"top": 1, "b": 1, "shared": 1, "missing": 1, "last": 1, "c": 2}.items():
+            self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
+
     def test_frame_replacement(self):
         """A cross-origin child frame navigated by its parent: a new document, the old one stale, one frame"""
         self.start(self.base + "app.html")

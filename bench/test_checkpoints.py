@@ -442,6 +442,51 @@ class Driver(unittest.TestCase):
         with ws_echo.WSLOG_LOCK:
             self.assertEqual(sum(entry["tag"] == "checkpoint-reconnect" for entry in ws_echo.WSLOG), 2)
 
+    def test_pending_import(self):
+        """B555: a page is not saved while a module of an import() is being fetched, as with any request
+        in flight; once the import has settled it is, and the restored page has the module"""
+        held, asked = threading.Event(), threading.Event()
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/leaf.js":
+                    asked.set()
+                    held.wait(20)
+                super().do_GET()
+
+        slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(self.root / "site")))
+        slow.daemon_threads = True
+        threading.Thread(target=slow.serve_forever, daemon=True).start()
+        self.addCleanup(slow.server_close)
+        self.addCleanup(slow.shutdown)
+        self.addCleanup(held.set)
+        self.url = f"http://localhost:{slow.server_port}/top.html"
+        (self.root / "site" / "top.html").write_text("""<!doctype html><script>
+          let n = 0, value = "none";
+          onload = () => import("./graph.js").then(m => { value = m.next(); console.log("import " + value); });
+          setInterval(() => console.log("tick " + ++n + " " + value), 100);
+        </script>""")
+        (self.root / "site" / "graph.js").write_text("import {base} from './leaf.js'; let count = base; export const next = () => ++count;")
+        (self.root / "site" / "leaf.js").write_text("export const base = 41;")
+        saved = self.root / "saved"
+        save = {"CHECKPOINT_SAVE": str(saved), "CHECKPOINT_SAVE_AFTER": "2", "CHECKPOINT_EXIT": "1"}
+        out, top, _ = self.drive("pending", RUN_SECONDS="5", **save)
+        self.assertTrue(asked.is_set(), out[-3000:])
+        result = [json.loads(l.split(" ", 1)[1]) for l in out.splitlines() if l.startswith("CHECKPOINT ")]
+        self.assertEqual(len(result), 1, out[-3000:])
+        self.assertIn("in-flight network request", result[0].get("error", ""), result[0])
+        self.assertFalse(saved.exists())
+        self.assertIn("tick 10 none", top)
+        held.set()
+        out, top, _ = self.drive("settled", **save)
+        self.assertIn("import 42", top)
+        self.assertTrue((saved / "manifest.json").exists(), out[-3000:])
+        out, top, _ = self.drive("restored", CHECKPOINT_RESTORE=str(saved), RUN_SECONDS="4")
+        self.assertTrue(top and all(line.endswith(" 42") for line in top), (out[-3000:], top[:5]))
+
     def test_rollback_when_a_runtime_refuses(self):
         """A frame runtime that cannot be saved: nothing is published, the page's image is not kept, and
         both runtimes go on exchanging messages."""

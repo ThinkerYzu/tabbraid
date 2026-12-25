@@ -4273,6 +4273,9 @@
     // the imports one module asked for, [[url, type], ...], before they are fetched one by one
     // (mrt_js.cpp LoadImportGroup): bridge.js starts their fetches together; nothing here
     prefetchModules() {},
+    // an import() (mrt_js.cpp HostLoadImportedModule): `task`(closure) fetches what is missing of the
+    // module's graph and settles the import's promise; bridge.js loads the graph first
+    startImport(url, moduleType, task, closure) { addTimer(task, 0, [closure], false); },
     // the scripts and stylesheets the document's source asks for, before it is parsed (realsite.rs):
     // bridge.js starts their fetches together; nothing here
     prefetchParsed() {},
