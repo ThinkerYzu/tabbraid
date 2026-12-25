@@ -1,0 +1,3 @@
+{
+  "about": "the boxes of slotted nodes and of what follows them when their slot leaves the shadow tree (GAPS B530): remove(), innerHTML, textContent, replaceChildren, a move, in a removed display: contents parent, with a second slot of the same name, manual slots, nested hosts, and slots that come back"
+}

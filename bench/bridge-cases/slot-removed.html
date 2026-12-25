@@ -1,0 +1,160 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>slot-removed</title>
+<!-- B530 (task b7c78): when a slot leaves its shadow tree, the nodes it held have no boxes, and what follows
+     moves up; with another slot of that name, they are there instead (Gecko's ShadowRoot::RemoveSlot). -->
+<style>
+  body { margin: 0; font: 16px/20px monospace; }
+  .host { width: 200px; }
+  .host > b { display: block; height: 20px; }
+</style>
+<div id="area"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const area = document.getElementById("area");
+const make = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+
+// One host with children <b id=k> and <b id=n slot=n>, text or not, and a box after it.
+const setup = (html, init, light = "<b id=k></b><b id=n slot=n></b>") => {
+  area.innerHTML = `<div id=h class=host>${light}</div><p id=after style="margin:0;height:10px"></p>`;
+  const h = document.getElementById("h"), r = h.attachShadow({ mode: "open", ...init });
+  r.innerHTML = html;
+  return { h, r, slot: r.querySelector("slot") };
+};
+const box = el => {
+  if (!el) return "none";
+  const b = el.getBoundingClientRect();
+  return `${b.left},${b.top} ${b.width}x${b.height} offset ${el.offsetWidth}x${el.offsetHeight}`;
+};
+const show = (what, h) => {
+  const kids = [...h.querySelectorAll("b, i")].map(e => `${e.id}: ${box(e)} [${getComputedStyle(e).color}]`);
+  const shadow = h.shadowRoot ? [...h.shadowRoot.querySelectorAll("u, div")].map(e => `${e.id}: ${box(e)}`) : [];
+  log(`${what}: ${[...kids, ...shadow].join("; ")}; host ${h.offsetHeight}; after ${box(document.getElementById("after"))}`);
+};
+
+// ---- the ways a slot goes, for a slot without a box and one with a box ----
+const WAYS = {
+  "remove()": (r, s) => s.remove(),
+  "innerHTML": r => { r.innerHTML = ""; },
+  "textContent": r => { r.textContent = ""; },
+  "replaceChildren": r => r.replaceChildren(),
+  "replaceWith": (r, s) => s.replaceWith(make("u", { id: "new", textContent: "u" })),
+  "move to the document": (r, s) => area.append(s),
+  "move to a detached node": (r, s) => make("div").append(s),
+};
+for (const style of ["", "display:block", "display:block;height:5px", "display:none"]) {
+  for (const [way, go] of Object.entries(WAYS)) {
+    const { h, r, slot } = setup(`<slot style="${style}"></slot>`);
+    show(`[${style}] before ${way}`, h);
+    go(r, slot);
+    show(`[${style}] after ${way}`, h);
+  }
+}
+
+// ---- in a parent that goes ----
+for (const style of ["", "display:contents"]) {
+  const { h, r } = setup(`<div id=p style="${style}"><u id=u style="display:block;height:3px"></u><div id=q style="${style}"><slot></slot></div></div><slot name=n></slot>`);
+  show(`in a parent [${style}]`, h);
+  r.getElementById("p").remove();
+  show(`parent [${style}] removed`, h);
+}
+
+// ---- text, and what an element holds ----
+{
+  const { h, slot } = setup("<slot></slot>", {}, "one <b id=k><i id=i>two</i></b> three");
+  show("text", h);
+  slot.remove();
+  show("text, no slot", h);
+}
+
+// ---- another slot of that name takes the nodes; it had fallback content ----
+{
+  const { h, r, slot } = setup('<slot></slot><div id=mid style="height:7px"></div><slot id=second><u id=fb style="display:block;height:9px"></u></slot>');
+  show("two slots", h);
+  slot.remove();
+  show("the second takes them", h);
+  r.getElementById("second").remove();
+  show("no slot", h);
+  r.append(slot);
+  show("the first is back", h);
+}
+{
+  const { h, r, slot } = setup('<div id=mid style="height:7px"></div><slot><u id=fb style="display:block;height:9px"></u></slot>');
+  const first = make("slot");
+  show("one slot with fallback content", h);
+  r.prepend(first);
+  h.offsetHeight; // (a layout with both)
+  first.remove();
+  show("and gone", h);
+}
+
+// ---- moves inside the shadow tree ----
+{
+  const { h, r, slot } = setup('<slot></slot><div id=mid style="height:7px"></div>');
+  show("before a move", h);
+  r.append(slot);
+  show("append moves it", h);
+  if (r.moveBefore) r.moveBefore(slot, r.firstChild);
+  show("moveBefore moves it", h);
+}
+
+// ---- the style is new when a slot comes back ----
+{
+  const { h, r, slot } = setup("<style>slot { color: rgb(1, 2, 3) } .x::slotted(b) { color: rgb(4, 5, 6); height: 30px !important }</style><slot></slot>");
+  show("color", h);
+  slot.remove();
+  h.style.color = "rgb(7, 8, 9)";
+  show("no slot", h);
+  slot.className = "x";
+  r.append(slot);
+  show("back with ::slotted", h);
+  slot.remove();
+  slot.className = "";
+  slot.style.color = "inherit";
+  r.append(slot);
+  show("back without", h);
+}
+
+// ---- manual slots ----
+{
+  const { h, r, slot } = setup('<slot></slot><div id=mid style="height:7px"></div><slot id=second></slot>', { slotAssignment: "manual" });
+  const [k, n] = h.children, second = r.getElementById("second");
+  slot.assign(k); second.assign(n);
+  show("manual", h);
+  slot.remove();
+  show("manual, first removed", h);
+  r.append(slot);
+  show("manual, first is last", h);
+  r.innerHTML = "";
+  show("manual, empty", h);
+}
+
+// ---- a slot in the light tree of an inner host, and an inner host with its slot in a removed element ----
+{
+  const { h, r } = setup("<div id=inner><slot></slot></div>");
+  const inner = r.getElementById("inner"), ir = inner.attachShadow({ mode: "open" });
+  ir.innerHTML = "<slot></slot>";
+  show("nested", h);
+  ir.firstChild.remove();
+  show("the inner slot removed", h);
+  ir.append(make("slot"));
+  show("the inner slot back", h);
+  inner.firstChild.remove();
+  show("the outer slot removed", h);
+  inner.append(make("slot"));
+  show("the outer slot back", h);
+  inner.remove();
+  show("the inner host removed", h);
+}
+
+// ---- several changes before one layout ----
+{
+  const { h, r, slot } = setup("<slot></slot><slot name=n></slot>");
+  show("several", h);
+  slot.remove(); r.lastChild.name = ""; h.append(make("b", { id: "k2" }));
+  show("removed, renamed, added", h);
+  r.firstChild.remove(); r.append(slot); slot.remove(); h.firstChild.remove();
+  show("back and gone", h);
+}
+</script>

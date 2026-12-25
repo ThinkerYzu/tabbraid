@@ -559,6 +559,19 @@ impl RestyleRecorder {
         self.shadow_attached(host);
     }
 
+    /// Call when `nodes`, children of `host`, lose their slot because it leaves `host`'s shadow tree:
+    /// as `slot_assignment_changed`, and the nodes' own style data goes too. The next style build
+    /// clears over the flattened tree of then, which no longer has them (Gecko:
+    /// ShadowRoot::RemoveSlot, PresShell::DestroyFramesForAndRestyle).
+    pub fn slots_will_be_removed(&mut self, host: NodeId, nodes: &[NodeId]) {
+        for &n in nodes {
+            if self.styled.contains(&n) {
+                self.push(RestyleOp::ClearSubtree(n));
+            }
+        }
+        self.slot_assignment_changed(host);
+    }
+
     fn is_everything(&self) -> bool {
         matches!(self.ops.as_slice(), [RestyleOp::Everything])
     }

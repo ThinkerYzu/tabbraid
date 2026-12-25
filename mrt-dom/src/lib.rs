@@ -13,7 +13,7 @@ pub use sink::{DocumentParser, ParserObserver};
 pub use xml::XmlParser;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Node id. 0 means "no node"; 1 is the document.
 pub type NodeId = u32;
@@ -1664,6 +1664,35 @@ impl Dom {
             return nodes.iter().copied().filter(|&n| self.node(n).parent == host).collect();
         }
         self.children(host).filter(|&c| self.assigned_slot(c) == slot).collect()
+    }
+
+    /// The nodes assigned to the slots in `node`'s subtree (`node` included), when `node` is in a
+    /// shadow tree: children of that tree's host, in tree order. They lose their slots when `node`
+    /// leaves the tree. Slots of shadow trees nested in the subtree are not looked at, as they stay
+    /// with their hosts.
+    pub fn nodes_slotted_under(&self, node: NodeId) -> Vec<NodeId> {
+        let root = self.containing_shadow(node);
+        if root == NONE || self.node(self.host(root)).first_child == NONE {
+            return Vec::new();
+        }
+        let mut leaving = self.slots(node);
+        if self.is_slot(node) {
+            leaving.push(node);
+        }
+        if leaving.is_empty() {
+            return Vec::new();
+        }
+        let leaving: HashSet<NodeId> = leaving.into_iter().collect();
+        let children = self.children(self.host(root)).filter(|&c| matches!(self.node(c).kind, Kind::Element | Kind::Text));
+        if self.node(root).flags & SR_MANUAL_SLOTS != 0 {
+            return children.filter(|c| self.manual_slot_of.get(c).is_some_and(|s| leaving.contains(s))).collect();
+        }
+        // (the first slot of each name takes the nodes: one walk of the tree, not one for each child)
+        let mut taker: HashMap<&str, NodeId> = HashMap::new();
+        for s in self.slots(root) {
+            taker.entry(self.slot_element_name(s)).or_insert(s);
+        }
+        children.filter(|&c| taker.get(self.slot_name(c)).is_some_and(|s| leaving.contains(s))).collect()
     }
 
     /// `slot.assign(...nodes)` (HTML #dom-slot-assign, translated from Gecko's
@@ -3554,6 +3583,33 @@ mod tests {
         assert_eq!(back.dump(), d.dump());
         assert!(back.dump().contains("#shadow-root (closed)"));
         assert_eq!(back.shadow_roots, d.shadow_roots);
+    }
+
+    // task b7c78 (B530): the nodes that lose their slot when a part of the shadow tree goes
+    #[test]
+    fn nodes_slotted_under_a_node() {
+        let mut d = Dom::parse(
+            "<!doctype html><body><div id=h><template shadowrootmode=open><p id=p><slot id=s1 name=a></slot><slot id=s2></slot></p><slot id=s3></slot><i id=i></i></template><b id=x slot=a></b>t<!--c--><b id=y></b><b id=z slot=none></b></div></body>",
+        );
+        let by_id = |d: &Dom, id: &str| (0..d.nodes.len() as NodeId).find(|&n| d.node(n).kind == Kind::Element && d.get_attribute(n, "id") == Some(id)).unwrap();
+        let [h, p, s1, s2, s3, i, x, y] = ["h", "p", "s1", "s2", "s3", "i", "x", "y"].map(|id| by_id(&d, id));
+        let t = d.node(x).next_sibling;
+        assert_eq!(d.nodes_slotted_under(p), vec![x, t, y]);
+        assert_eq!((d.nodes_slotted_under(s1), d.nodes_slotted_under(s2)), (vec![x], vec![t, y]));
+        // a later slot of the name holds nothing until the first is gone; no slot, no shadow tree
+        assert_eq!((d.nodes_slotted_under(s3), d.nodes_slotted_under(i), d.nodes_slotted_under(h)), (vec![], vec![], vec![]));
+        assert!(d.remove_child(p, s2));
+        assert_eq!((d.nodes_slotted_under(s3), d.nodes_slotted_under(s2)), (vec![t, y], vec![]));
+        // manual assignment goes by the assigned nodes, not the names
+        let m = d.create_element("div");
+        let root = d.attach_shadow(m, SR_MANUAL_SLOTS).unwrap();
+        let (slot, c1, c2) = (d.create_element("slot"), d.create_element("b"), d.create_element("b"));
+        d.insert_child(root, slot, NONE);
+        d.insert_child(m, c1, NONE);
+        d.insert_child(m, c2, NONE);
+        assert_eq!(d.nodes_slotted_under(slot), vec![]);
+        d.assign_slot(slot, &[c2]);
+        assert_eq!(d.nodes_slotted_under(slot), vec![c2]);
     }
 
     // task d5d70 (B25): manual slot assignment (`slot.assign()`): order, moves between slots, first

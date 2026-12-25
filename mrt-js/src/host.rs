@@ -816,6 +816,22 @@ impl Host {
             mNextSiblingHasNextSibling: next != NONE && self.dom.node(next).next_sibling != NONE,
         });
         self.shells.get_mut(&doc).unwrap().frame_ops.push(removed);
+        self.slots_will_be_removed(child);
+    }
+
+    /// `child` is about to leave its parent: the host whose shadow tree it is in is restyled and
+    /// reframed if a slot in `child`'s subtree holds nodes.
+    ///
+    /// The layout thread applies the removal once the DOM has changed. The slot has no nodes by then,
+    /// so their frames would not be found under it and would stay (GAPS B530).
+    fn slots_will_be_removed(&mut self, child: NodeId) {
+        let nodes = self.dom.nodes_slotted_under(child);
+        if nodes.is_empty() {
+            return;
+        }
+        let host_el = self.dom.host(self.dom.containing_shadow(child));
+        self.restyle(host_el, |r, _| r.slots_will_be_removed(host_el, &nodes));
+        self.frame_op(host_el, FrameOp::Reframe(host_el));
     }
 
     /// A node was inserted, or another frame op, if the node is connected (the frames of a detached
