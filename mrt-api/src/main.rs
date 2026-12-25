@@ -25,6 +25,8 @@ mod fetch;
 mod fetch_jobs;
 mod gl;
 mod image;
+#[path = "../../mrt-js/src/integrity.rs"]
+mod integrity;
 mod idb;
 mod media;
 mod permissions;

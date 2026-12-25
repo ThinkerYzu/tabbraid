@@ -4569,6 +4569,14 @@ extern "C" fn mrt_dom_document_charset(h: *mut c_void, doc: u32, out: *mut *cons
     h.give(s.to_string(), out, len);
 }
 
+/// [`crate::integrity::matches`] for `__mrtIntegrity`.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_integrity_matches(integrity: *const c_char, integrity_len: usize, body: *const u8, body_len: usize) -> bool {
+    // (an empty array's pointer may be null)
+    let body = if body_len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(body, body_len) } };
+    crate::integrity::matches(unsafe { text(integrity, integrity_len) }, body)
+}
+
 /// A string encoded as a form's submission sends it (mrt_dom::encoding), for __mrtEncode. `op` 0: the
 /// name of the encoding `label` gives a submission, "" for none; 1: `s` in that encoding, one
 /// character per byte; 2: `s`, a URL's query, percent-encoded in it. Needs no host: a worker's

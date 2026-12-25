@@ -57,6 +57,8 @@ bench/bridge-cases/fetch-coep-cl.html
 bench/bridge-cases/fetch-coep-cl.html.headers
 bench/bridge-cases/fetch-coep.html
 bench/bridge-cases/fetch-coep.html.headers
+bench/bridge-cases/fetch-integrity-worker.js
+bench/bridge-cases/fetch-integrity.html.in
 bench/bridge-cases/fetch-policy.html.in
 bench/bridge-cases/fetch-policy.html.headers.in
 bench/bridge-cases/fetch-xframe-child.html
@@ -480,6 +482,7 @@ mrt-js/src/bin/jscount.rs
 mrt-js/src/bin/realsite.rs
 mrt-js/src/flushrec.rs
 mrt-js/src/host.rs
+mrt-js/src/integrity.rs
 mrt-js/src/lib.rs
 mrt-js/src/procmem.rs
 mrt-js/src/procmem/linux.rs
@@ -1734,6 +1737,7 @@ bench/bridge-cases/face-features.case.json
 bench/bridge-cases/fetch-bytes.case.json
 bench/bridge-cases/fetch-coep-cl.case.json
 bench/bridge-cases/fetch-coep.case.json
+bench/bridge-cases/fetch-integrity.case.json
 bench/bridge-cases/fetch-policy.case.json
 bench/bridge-cases/fetch-xframe.case.json
 bench/bridge-cases/fetch.case.json

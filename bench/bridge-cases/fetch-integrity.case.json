@@ -1,0 +1,6 @@
+{
+  "about": "fetch with an integrity: which hashes count and how they are written, the strongest algorithm, network, data: and blob: URLs, opaque, redirected, compressed, empty and error responses, in the page and in a worker",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

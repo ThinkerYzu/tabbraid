@@ -9207,6 +9207,7 @@ static bool Global_mrtSetLegacyHook(JSContext* cx, unsigned argc, JS::Value* vp)
 // reuses the inner window then).
 static bool Global_mrtWorker(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtBlobURL(JSContext* cx, unsigned argc, JS::Value* vp);
+static bool Global_mrtIntegrity(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtCompression(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtDebuggerEval(JSContext* cx, unsigned argc, JS::Value* vp);
 static bool Global_mrtFramePolicy(JSContext* cx, unsigned argc, JS::Value* vp);
@@ -9490,6 +9491,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtSetLegacyHook", Global_mrtSetLegacyHook, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtWorker", Global_mrtWorker, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtBlobURL", Global_mrtBlobURL, 6, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtIntegrity", Global_mrtIntegrity, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
@@ -10268,6 +10270,26 @@ NATIVE(Global_mrtBlobURL) {
   }
   JS_ReportErrorASCII(cx, "__mrtBlobURL: unknown op");
   return false;
+}
+
+// __mrtIntegrity(integrity, bytes): whether `bytes`, a Uint8Array, has the hash that `integrity` asks
+// for (src/integrity.rs): bridge.js's fetch of a blob: URL.
+NATIVE(Global_mrtIntegrity) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  std::string integrity;
+  if (!ArgUTF8(cx, args.get(0), integrity)) return false;
+  JS::AutoCheckCannotGC nogc;
+  JSObject* array = JS::Uint8Array::unwrap(args.get(1).isObject() ? &args.get(1).toObject() : nullptr).asObject();
+  if (!array) {
+    JS_ReportErrorASCII(cx, "__mrtIntegrity: bytes must be a Uint8Array");
+    return false;
+  }
+  size_t length;
+  bool shared;
+  uint8_t* data;
+  js::GetUint8ArrayLengthAndData(array, &length, &shared, &data);
+  args.rval().setBoolean(mrt_integrity_matches(integrity.data(), integrity.size(), data, length));
+  return true;
 }
 
 // ---- CompressionStream and DecompressionStream (dom/compression) ----
@@ -11645,6 +11667,7 @@ static bool InitWorkerGlobal(JSContext* cx, JS::HandleObject global, const char*
       !JS_DefineFunction(cx, global, "__mrtInvoke", Global_mrtInvoke, 6, 0) ||
       !JS_DefineFunction(cx, global, "__mrtDebuggerEval", Global_mrtDebuggerEval, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtBlobURL", Global_mrtBlobURL, 6, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtIntegrity", Global_mrtIntegrity, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||

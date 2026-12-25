@@ -530,6 +530,9 @@
   // Strings in an encoding (mrt_js.cpp's Global_mrtEncode)
   const encodeNative = global.__mrtEncode;
   delete global.__mrtEncode;
+  // (integrity, bytes): whether the bytes have the hash it asks for
+  const integrityMatches = global.__mrtIntegrity;
+  delete global.__mrtIntegrity;
   // `query`, a "?" and what follows it in a URL of `scheme`, percent-encoded in the encoding named
   // `charset`: UTF-8 whatever it is for ws: and wss:, as in NS_NewURI. An ASCII query and a scheme
   // that is not special: as written.
@@ -2211,7 +2214,9 @@
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
         if (!r) throw new TypeError("NetworkError when attempting to fetch resource.");
-        return new Promise(resolve => afterNetwork(r, () => {
+        const matches = req.integrity === "" || integrityMatches(req.integrity, r.bytes);
+        return new Promise((resolve, reject) => afterNetwork(r, () => {
+          if (!matches) { reject(new TypeError("NetworkError when attempting to fetch resource.")); return; }
           const response = new Response(r.bytes, r);
           response._bodyBlob = r.blob;
           resolve(response);
@@ -2219,6 +2224,7 @@
       }
       const r = forward(req.url, req.method, req.headers, req.body, req.credentials,
         { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive,
+          ...(req.integrity === "" ? {} : { integrity: req.integrity.toWellFormed() }),
           ...(req.referrer === CLIENT_REFERRER ? {} : { requestReferrer: req.referrer }) });
       if (r.pending && !r.job) return new Promise(() => {});
       if (isFrameWindow) return new Promise((resolve, reject) => {

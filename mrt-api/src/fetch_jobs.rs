@@ -590,6 +590,26 @@ mod tests {
         assert!(jobs.handle(&start, &stores).unwrap_err().contains("capacity"));
     }
     #[test]
+    fn a_response_is_checked_against_the_integrity() {
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let mut jobs = Jobs::default();
+        let (url, _) = counting_server();
+        // the hashes of "ok" and of nothing
+        let (good, bad) = ("sha256-Jok2eyBcFs4y7UIAlCuLix4mLfxw2byfvHfElpmk8d8=", "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
+        let mut run = |url: &str, integrity: &str| {
+            let mut start = live_start(url);
+            start["integrity"] = json!(integrity);
+            let id = jobs.handle(&start, &stores).unwrap()["job"].clone();
+            poll_until_done(&mut jobs, &stores, &id)
+        };
+        assert_eq!(run("data:,ok", good).unwrap()["status"], 200);
+        assert_eq!(run("data:,ok", "sha1-AAAA").unwrap()["status"], 200);
+        assert!(run("data:,ok", bad).unwrap_err().contains("integrity"));
+        // (an opaque response is refused, whatever its hash)
+        assert_eq!(run(&url, "").unwrap()["type"], "opaque");
+        assert!(run(&url, good).unwrap_err().contains("integrity"));
+    }
+    #[test]
     fn real_job_delivers_bytes_and_errors() {
         let stores = Arc::new(Mutex::new(Stores::default()));
         let mut jobs = Jobs::default();

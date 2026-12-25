@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::cookie;
+use crate::integrity;
 use crate::policy::{self, Doc, trustworthy};
 use crate::posted;
 use crate::store::{Store, Stores, site_of};
@@ -56,6 +57,8 @@ const NAVIGATION_LIMIT: Duration = Duration::from_secs(30);
 /// Fetch's redirect limit (Gecko's network.http.redirection-limit)
 const MAX_REDIRECTS: usize = 20;
 const NETWORK_ERROR: &str = "TypeError: NetworkError when attempting to fetch resource.";
+/// Why a response that its request does not accept (Request::accepts) is a network error
+const INTEGRITY: &str = "the response does not match the request's integrity";
 /// the replay proxy's recorded duration (replay_addon.py)
 const RECORDED_MS: &str = "x-mrt-recorded-ms";
 /// the largest media answer read (B172): a range answer is far smaller; a server that ignores Range
@@ -511,6 +514,17 @@ struct Request {
     /// A top-level navigation's (destination "document"): the initiator's site, and whether the
     /// owner's input started it (Sec-Fetch-User)
     navigation: Option<Navigation>,
+    /// The hashes that fetch() asked for, one of which the response's body must have
+    /// (integrity.rs), or ""
+    integrity: String,
+}
+
+impl Request {
+    /// "Main fetch" step 19, as FetchDriver::OnStopRequest makes it: whether this request may have a
+    /// response of this tainting and body, the body that a filtered response hides included
+    fn accepts(&self, tainting: &str, body: &[u8]) -> bool {
+        self.integrity.is_empty() || (tainting != "opaque" && integrity::matches(&self.integrity, body))
+    }
 }
 
 struct Navigation {
@@ -872,6 +886,7 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
         destination: destination.to_string(),
         cache,
         meta_referrer: s("metaReferrer"),
+        integrity: s("integrity"),
         navigation: navigate.then(|| Navigation {
             initiator_site: s("initiatorSite"),
             user: req.get("user").and_then(Value::as_bool).unwrap_or(false),
@@ -960,6 +975,9 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             if bytes.len() as u64 > r.body_limit { return Err(network("response body limit exceeded")); }
             let headers = vec![("content-type".to_string(), mime.clone()), ("content-length".to_string(), bytes.len().to_string())];
             let type_ = if tainting == "basic" { "basic" } else { tainting };
+            if !r.accepts(tainting, &bytes) {
+                return Err(network(INTEGRITY));
+            }
             if tainting == "opaque" {
                 return Ok(opaque(r.no_body, total_ms));
             }
@@ -1184,6 +1202,13 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                     if tainting == "opaque" {
                         return Err(network("no-cors with redirect mode manual"));
                     }
+                    // (the redirect's own body is what is checked)
+                    if !r.integrity.is_empty() {
+                        let body = decode_body(answer.body, header(&answer.headers, "content-encoding"), r.body_limit).map_err(Failure::Network)?;
+                        if !r.accepts(tainting, &body) {
+                            return Err(network(INTEGRITY));
+                        }
+                    }
                     return Ok(json!({ "status": 0, "statusText": "", "url": url.as_str(), "redirected": url_list.len() > 1,
                                        "type": "opaqueredirect", "headers": [], "body": if r.no_body { Value::Null } else { json!("") },
                                        "bodyBase64": Value::Null, "took": total_ms }));
@@ -1249,10 +1274,16 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             }
             // (a sheet's body is css::Loader's to parse: the viewer's stylesheet loads, task 6ba8a)
             if !matches!(r.destination.as_str(), "image" | "video" | "audio" | "style") && !r.script {
+                if !r.accepts(tainting, &[]) {
+                    return Err(network(INTEGRITY));
+                }
                 return Ok(opaque(r.no_body, total_ms));
             }
         }
         let body = decode_body(answer.body, header(&answer.headers, "content-encoding"), r.body_limit).map_err(Failure::Network)?;
+        if !r.accepts(tainting, &body) {
+            return Err(network(INTEGRITY));
+        }
         let content_type = header(&answer.headers, "content-type").unwrap_or("").to_string();
         // (the media pipeline reads the internal response's headers, Content-Range among them)
         let media = matches!(r.destination.as_str(), "video" | "audio");

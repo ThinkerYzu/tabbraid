@@ -270,6 +270,8 @@ void mrt_dom_encode_text(uint32_t op, const char* label, size_t label_len, const
 // The URL parser (src/url.rs): false for a string that is no valid URL, or a setter that does nothing.
 bool mrt_url_parse(const char* spec, size_t spec_len, const char* base, size_t base_len, const char** out, size_t* len);
 bool mrt_url_set(const char* href, size_t href_len, uint32_t part, const char* value, size_t value_len, const char** out, size_t* len);
+// Whether a body has the hash an `integrity` asks for (src/integrity.rs)
+bool mrt_integrity_matches(const char* integrity, size_t integrity_len, const uint8_t* body, size_t body_len);
 void mrt_dom_document_content_type(void* host, uint32_t doc, const char** out, size_t* len);
 // XSLT's result document: its content type (unless ct is null) and the encoding of a charset label
 void mrt_dom_set_document_info(void* host, uint32_t doc, const char* ct, size_t ct_len, const char* charset, size_t charset_len);

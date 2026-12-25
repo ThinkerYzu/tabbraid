@@ -483,8 +483,8 @@ const PENDING_MS = """ + str(PENDING_MS) + """;
     }
     case "fetch": {
       const init = {method: req.method || "GET", credentials: req.credentials || "same-origin", headers: req.headers || [], redirect: req.redirect || "follow"};
-      // the page's mode (an opaque answer for no-cors), cache, referrer policy and keepalive
-      for (const k of ["mode", "cache", "referrerPolicy", "keepalive"]) if (req[k] !== undefined && req[k] !== "") init[k] = req[k];
+      // the page's mode (an opaque answer for no-cors), cache, referrer policy, keepalive and integrity
+      for (const k of ["mode", "cache", "referrerPolicy", "keepalive", "integrity"]) if (req[k] !== undefined && req[k] !== "") init[k] = req[k];
       if (req.requestReferrer !== undefined) init.referrer = req.requestReferrer;
       // a binary request body (YouTube's protobuf POSTs) comes as base64
       if (init.method !== "GET" && init.method !== "HEAD") {

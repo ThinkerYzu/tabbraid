@@ -11,6 +11,7 @@ mod direct_fetch;
 pub mod preload_scan;
 pub use direct_fetch::take_held_document;
 mod host;
+mod integrity;
 pub mod procmem;
 mod url;
 mod worker;

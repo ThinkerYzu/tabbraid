@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- A response checked against its request's integrity, against release Firefox: bench/compare_bridge.py
+     fetch-integrity. The cases are in fetch-integrity-worker.js, which runs them in the page and in a worker;
+     ws_echo.py's /h gives the responses. -->
+<html><head><meta charset="utf-8"><title>fetch-integrity</title></head><body><p>fetch integrity</p>
+<script src="fetch-integrity-worker.js"></script>
+<script>
+(async function () {
+  const log = [], servers = ["http://localhost:@WS_PORT@", "http://localhost:@PAGE_PORT@"];
+  try {
+    await fetchIntegrityCases(log, servers);
+    const worker = new Worker("fetch-integrity-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = reject; worker.postMessage(servers); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>
